@@ -165,11 +165,11 @@ impl TemplateRegistry {
     /// [`release_pool_claims`](mtui_testreport::TestReport::release_pool_claims)
     /// (arbiter ownership + remote pool-claim lock) then
     /// [`HostsGroup::close`](mtui_hosts::HostsGroup)`(None)` (per-host operation
-    /// lock + graceful disconnect) under `remove_close_timeout`. Only once that
-    /// returns is the entry dropped and, if active, the pointer repointed to the
-    /// next remaining entry — so a reader never observes a half-torn-down active
-    /// report. A no-op if `rrid` is absent. Returns per-host teardown failures
-    /// and straggler names for best-effort logging.
+    /// lock + graceful disconnect), each under `remove_close_timeout`. Only once
+    /// that returns is the entry dropped and, if active, the pointer repointed to
+    /// the next remaining entry — so a reader never observes a half-torn-down
+    /// active report. A no-op if `rrid` is absent. Returns per-host teardown
+    /// failures and straggler names for best-effort logging.
     pub async fn remove(&mut self, rrid: &str) -> RemoveReport {
         if !self.entries.contains_key(rrid) {
             return RemoveReport::default();
@@ -184,8 +184,10 @@ impl TemplateRegistry {
         let timeout = remove_close_timeout();
         if let Some(entry) = self.entries.get(rrid).cloned() {
             let mut report = entry.lock().await;
-            // Best-effort, and before disconnecting: a no-op without pooling.
-            report.release_pool_claims().await;
+            // Before disconnecting; a no-op without pooling.
+            for host in report.release_pool_claims_within(timeout).await {
+                tracing::warn!("still releasing the pool claim on {host}");
+            }
             // Snapshot hostnames so a straggler (the whole close exceeding the
             // budget) can still be named per host.
             let hosts = report.base_mut().targets.names();
