@@ -24,7 +24,9 @@ use mtui_hosts::{
     Target,
 };
 use mtui_testreport::reports::CommandSetGap;
-use mtui_testreport::{NullReport, TestReport, UpdateKind, make_testreport};
+use mtui_testreport::{
+    LoadCancelled, LoadContext, NullReport, TestReport, UpdateKind, make_testreport_with,
+};
 use mtui_types::UpdateID;
 use mtui_types::enums::{TargetState, Workflow};
 use mtui_types::hostlog::HostLog;
@@ -1482,7 +1484,7 @@ impl Session {
     /// Loads a template into the registry and, when requested, connects its
     /// reference hosts.
     ///
-    /// 1. [`make_testreport`] loads the report from its teregen document (or
+    /// 1. [`make_testreport_with`] loads the report from its teregen document (or
     ///    returns a null report on failure, which [`TemplateRegistry::add`] silently ignores).
     /// 2. The report is registered and, with a real RRID, made active.
     ///    Re-loading an already-loaded RRID replaces its stored report;
@@ -1498,46 +1500,57 @@ impl Session {
     /// report was substituted. A thin wrapper over `load_update_reported` that
     /// discards the failure reason.
     ///
-    /// `force_continue` is forwarded to [`make_testreport`]'s argument of the
-    /// same name — the non-interactive escape hatch for a stale template
-    /// hash. REPL startup and `regenerate`'s post-job reload pass `false`:
-    /// the former has a REPL prompter to answer the question interactively,
-    /// the latter reloads a template TeReGen just regenerated, not refused.
+    /// `force_continue` is forwarded as [`make_testreport_with`]'s
+    /// [`LoadContext::force_continue`] — the non-interactive escape hatch for a
+    /// stale template hash. REPL startup and `regenerate`'s post-job reload pass
+    /// `false`: the former has a REPL prompter to answer the question
+    /// interactively, the latter reloads a template TeReGen just regenerated,
+    /// not refused.
+    ///
+    /// # Errors
+    ///
+    /// [`LoadCancelled`] when the session's cancel token stopped the load while
+    /// it waited for TeReGen; the registry is untouched.
     pub async fn load_update(
         &mut self,
         update: &UpdateID,
         autoconnect: bool,
         kind: UpdateKind,
         force_continue: bool,
-    ) -> String {
-        self.load_update_reported(update, autoconnect, kind, force_continue)
-            .await
-            .0
+    ) -> Result<String, LoadCancelled> {
+        Ok(self
+            .load_update_reported(update, autoconnect, kind, force_continue)
+            .await?
+            .0)
     }
 
     /// [`load_update`](Self::load_update) that also returns *why* a load failed.
     ///
     /// Returns `(rrid, load_error)`: on failure an empty RRID plus the
-    /// diagnostic [`make_testreport`] stashed on the substituted null report
-    /// (document fetch / gitea / hash failure), so `load_template` can
-    /// surface the real cause instead of a bare "could not load".
+    /// diagnostic [`make_testreport_with`] stashed on the substituted null report
+    /// (document fetch / gitea / hash failure), so `load_template` can surface
+    /// the real cause instead of a bare "could not load". A cancelled load is
+    /// the `Err`, as in [`load_update`](Self::load_update).
     pub(crate) async fn load_update_reported(
         &mut self,
         update: &UpdateID,
         autoconnect: bool,
         kind: UpdateKind,
         force_continue: bool,
-    ) -> (String, Option<String>) {
-        let report = make_testreport(
+    ) -> Result<(String, Option<String>), LoadCancelled> {
+        let report = make_testreport_with(
             update,
             self.config.clone(),
             kind,
             autoconnect,
-            self.is_repl,
-            self.prompter.as_ref(),
-            force_continue,
+            LoadContext {
+                is_repl: self.is_repl,
+                prompter: self.prompter.as_ref(),
+                force_continue,
+                cancel: self.cancel_token(),
+            },
         )
-        .await;
+        .await?;
         let rrid = report.id();
         let pending = report.base().autoconnect_pending;
         // Capture the reason before `add_or_replace` moves (and, for the null
@@ -1589,7 +1602,7 @@ impl Session {
         if pending && !rrid.is_empty() {
             self.autoconnect_active(&rrid).await;
         }
-        (rrid, load_error)
+        Ok((rrid, load_error))
     }
 
     /// Connects the active report's reference hosts (the deferred half of
@@ -3372,7 +3385,8 @@ mod tests {
         let update = UpdateID::parse(rrid).unwrap();
         let loaded = s
             .load_update(&update, true, UpdateKind::Kernel, false)
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(loaded, rrid);
         assert!(s.templates.contains(rrid));
@@ -3396,7 +3410,8 @@ mod tests {
 
         let update = UpdateID::parse(rrid).unwrap();
         s.load_update(&update, true, UpdateKind::Kernel, false)
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(
             s.metadata().base().lock_comment,
@@ -3419,7 +3434,8 @@ mod tests {
 
         let update = UpdateID::parse(rrid).unwrap();
         s.load_update(&update, true, UpdateKind::Kernel, false)
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(s.metadata().base().lock_comment, "");
     }
@@ -3438,7 +3454,8 @@ mod tests {
 
         let update = UpdateID::parse(rrid).unwrap();
         s.load_update(&update, true, UpdateKind::Kernel, false)
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(s.metadata().base().lock_comment, "");
     }
@@ -3471,7 +3488,8 @@ mod tests {
         let update = UpdateID::parse(rrid).unwrap();
         let loaded = s
             .load_update(&update, true, UpdateKind::Kernel, false)
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(loaded, rrid);
         assert!(
@@ -3499,7 +3517,8 @@ mod tests {
         let update = UpdateID::parse("SUSE:Maintenance:1:1").unwrap();
         let (loaded, reason) = s
             .load_update_reported(&update, true, UpdateKind::Auto, false)
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(loaded, "");
         assert!(s.templates.is_empty());
