@@ -1209,6 +1209,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_unbounded_release_pool_claims_still_drops_ownership() {
+        let owner: Owner = ("reg-1".to_owned(), "SUSE:Maintenance:1:1".to_owned());
+        let arbiter: &'static HostArbiter = Box::leak(Box::new(HostArbiter::new()));
+        assert!(arbiter.try_acquire("h1", &owner));
+        let mut base = TestReportBase::new(config());
+        base.arbiter = Some(arbiter);
+        base.owner = Some(owner);
+        base.pool_claims.insert("h1".to_owned());
+        let mut r = MetaReport { base };
+
+        r.release_pool_claims().await;
+
+        assert!(r.base().pool_claims.is_empty());
+        assert!(r.base().arbiter.unwrap().owner_of("h1").is_none());
+    }
+
+    #[tokio::test]
     async fn release_pool_claims_clears_state_and_names_only_the_hung_host_on_timeout() {
         use mtui_hosts::{MockConnection, POOL_LOCK_PATH, Target};
         use mtui_types::enums::TargetState;
