@@ -1254,6 +1254,16 @@ impl HostsGroup {
         .await;
     }
 
+    /// Each host's [`Target::leftovers`], keyed by hostname, omitting hosts
+    /// that left nothing.
+    #[must_use]
+    pub fn leftovers(&self) -> BTreeMap<String, crate::HostLeftovers> {
+        self.targets()
+            .map(|t| (t.hostname().to_owned(), t.leftovers()))
+            .filter(|(_, l)| !l.is_empty())
+            .collect()
+    }
+
     /// Reports the lock state of every host in the group to `sink`.
     ///
     /// For each host in sorted name
