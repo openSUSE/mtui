@@ -32,7 +32,7 @@ pub use connection::{
 pub use error::{HostError, LockRefusal, Result, UploadRefusal};
 pub use prompter::{Prompter, Reader};
 pub use target::{
-    Check, CheckArgs, CheckFailure, Clock, Command, ContendedSurface, Doer, HostArbiter,
+    Check, CheckArgs, CheckFailure, Clock, CloseRelease, Command, ContendedSurface, Doer, HostArbiter, HostLeftovers,
     HostOutput, HostPlan, HostsGroup, InstallOperation, LockOutcome, LockOwner, LostHold,
     LostHoldKind, LostHoldProof, OpLockHolders, Operation, OperationGroup, OperationReport, Owner,
     POOL_LOCK_PATH, PackageQuerier, PlanProvider, PoolLock, RebootFailure, RebootFailureCause,
