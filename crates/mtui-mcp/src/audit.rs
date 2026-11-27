@@ -1470,6 +1470,16 @@ mod tests {
         );
     }
 
+    /// A sub-delimiter is legal in userinfo, so it must not end the masking
+    /// and leave the password in the record.
+    #[test]
+    fn masking_a_url_covers_sub_delimiters_in_its_userinfo() {
+        assert_eq!(
+            mask_secrets("curl https://u:p$a(s;s@h.example/x"),
+            "curl https://***@h.example/x"
+        );
+    }
+
     #[test]
     fn sanitize_plain_argv_passes_through_unchanged() {
         let kwargs: Map<String, Value> =
