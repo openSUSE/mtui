@@ -13,7 +13,7 @@ pub const TRUNCATION_MARK: &str = "…[truncated]";
 /// on is dropped: `ESC`-introduced sequences (CSI, OSC/DCS/SOS/PM/APC and their
 /// terminators, and the two-character forms), the 8-bit C1 introducers (U+009B
 /// is CSI and U+009D is OSC, invisible to an `ESC`-only filter), every other
-/// control character, and the bidi overrides/isolates.
+/// control character, and every [invisible format character](is_invisible_format).
 ///
 /// `\n` and `\t` survive; `\r` does not, because alone it lets a line overwrite
 /// the prefix already printed before it.
@@ -43,7 +43,7 @@ pub fn sanitize_external(text: &str, limit: Option<usize>) -> String {
                 false
             }
             '\n' | '\t' => true,
-            c => !(c.is_control() || is_bidi_control(c)),
+            c => !(c.is_control() || is_invisible_format(c)),
         };
         if keep {
             if kept == limit {
@@ -57,10 +57,31 @@ pub fn sanitize_external(text: &str, limit: Option<usize>) -> String {
     out
 }
 
-/// The bidi overrides and isolates (U+202A–U+202E, U+2066–U+2069): not terminal
-/// control, but the other way external text forges the line around it.
-fn is_bidi_control(c: char) -> bool {
-    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+/// Whether `c` is a format character that renders nothing yet changes what a
+/// reader sees: bidi controls reorder the line, zero-width characters split a
+/// word, and tag characters carry text only a program reads.
+///
+/// The format characters (General_Category=Cf, Unicode 16.0) that draw nothing,
+/// so not the prepended concatenation marks, plus the unassigned rest of
+/// U+2060–U+206F and of the tag block. Default-ignorables outside Cf
+/// (variation selectors, Hangul fillers, CGJ) are out of scope.
+#[must_use]
+pub fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
 }
 
 /// Consumes the rest of an `ESC`-introduced sequence, the `ESC` already taken.
@@ -163,6 +184,96 @@ mod tests {
         assert_eq!(clean("a\r\u{7}\u{8}\u{b}\u{c}\u{7f}\0b"), "ab");
         // Bidi override — reorders the rendered line without any control byte.
         assert_eq!(clean("a\u{202e}b\u{2069}"), "ab");
+    }
+
+    /// Each range of [`is_invisible_format`] with the code points just outside
+    /// it: the ends are dropped, the neighbours kept, so a range can neither
+    /// shrink nor widen unnoticed.
+    #[test]
+    fn invisible_format_ranges_and_their_neighbours() {
+        let ranges: &[(u32, u32)] = &[
+            (0xad, 0xad),
+            (0x61c, 0x61c),
+            (0x180e, 0x180e),
+            (0x200b, 0x200f),
+            (0x202a, 0x202e),
+            (0x2060, 0x206f),
+            (0xfeff, 0xfeff),
+            (0xfff9, 0xfffb),
+            (0x13430, 0x1343f),
+            (0x1bca0, 0x1bca3),
+            (0x1d173, 0x1d17a),
+            (0xe0000, 0xe007f),
+        ];
+        let ch = |cp: u32| char::from_u32(cp).unwrap();
+        for &(first, last) in ranges {
+            for cp in [first, last] {
+                assert!(is_invisible_format(ch(cp)), "U+{cp:04X} must be dropped");
+                assert_eq!(clean(&format!("a{}b", ch(cp))), "ab", "U+{cp:04X}");
+            }
+            for cp in [first - 1, last + 1] {
+                assert!(!is_invisible_format(ch(cp)), "U+{cp:04X} must be kept");
+            }
+        }
+        // The variation selector supplement, past the tag block.
+        assert!(!is_invisible_format('\u{e0100}'));
+    }
+
+    /// The prepended concatenation marks are format characters that draw a
+    /// sign, so they are kept.
+    #[test]
+    fn prepended_concatenation_marks_are_kept() {
+        for c in [
+            '\u{600}',
+            '\u{601}',
+            '\u{602}',
+            '\u{603}',
+            '\u{604}',
+            '\u{605}',
+            '\u{6dd}',
+            '\u{70f}',
+            '\u{890}',
+            '\u{891}',
+            '\u{8e2}',
+            '\u{110bd}',
+            '\u{110cd}',
+        ] {
+            assert!(!is_invisible_format(c), "U+{:04X}", u32::from(c));
+        }
+    }
+
+    /// Dropped characters do not spend the budget either.
+    #[test]
+    fn invisible_format_characters_do_not_spend_the_budget() {
+        assert_eq!(sanitize_external("\u{e0041}\u{e0042}ab", Some(2)), "ab");
+    }
+
+    /// The cost of dropping the joiners: an emoji ZWJ sequence falls apart
+    /// into its emoji, and a Persian word loses its non-joiner.
+    #[test]
+    fn joiners_are_dropped_from_emoji_and_persian_text() {
+        assert_eq!(
+            clean("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}"),
+            "\u{1f468}\u{1f469}\u{1f467}"
+        );
+        assert_eq!(
+            clean("\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}"),
+            "\u{645}\u{6cc}\u{62e}\u{648}\u{627}\u{647}\u{645}"
+        );
+    }
+
+    /// Visible text survives: accents, CJK, an emoji with its presentation
+    /// selector, and the Arabic number sign, a format character that draws.
+    #[test]
+    fn sanitize_external_keeps_ordinary_non_ascii_text() {
+        for text in [
+            "Příliš žluťoučký kůň",
+            "漢字かな交じり文",
+            "build ok \u{1f389} \u{2764}\u{fe0f}",
+            "\u{600}\u{661}\u{662}",
+        ] {
+            assert_eq!(clean(text), text);
+        }
     }
 
     #[test]
