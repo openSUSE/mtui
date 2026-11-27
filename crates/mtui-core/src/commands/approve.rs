@@ -45,7 +45,6 @@ enum Backend {
 /// for confirmation in the REPL (default no) and refuses non-interactively
 /// unless `--accept-head SHA` names the PR head as it is now; a missing token
 /// or a failed call always refuses.
-/// Unlocks PI reference hosts afterwards.
 pub struct Approve;
 
 #[async_trait]
