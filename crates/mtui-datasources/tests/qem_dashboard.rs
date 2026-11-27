@@ -4,6 +4,7 @@
 //! The pure-helper and async-timeout assertions are colocated unit tests in
 //! `src/qem_dashboard/`.
 
+use super::log_capture::capture_logs;
 use mtui_datasources::http::{HttpClient, VerifyPolicy};
 use mtui_datasources::qem_dashboard::{DashboardAutoOpenQA, QemDashboardClient, QemIncident};
 use mtui_types::{RequestReviewID, UpdateSource};
@@ -468,4 +469,161 @@ async fn run_withholds_results_when_any_install_job_failed() {
 
     assert!(dashboard.results.is_none());
     assert!(dashboard.pp.concat().contains("Failed jobs:"));
+}
+
+/// Mounts one incident setting (7) answering `jobs`, and no update settings.
+async fn mount_incident_jobs(server: &MockServer, jobs: serde_json::Value) {
+    Mock::given(method("GET"))
+        .and(path("/api/incident_settings/12358"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"id": 7, "settings": {}}])))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/update_settings/12358"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/jobs/incident/7"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(jobs))
+        .mount(server)
+        .await;
+}
+
+/// The block is the dashboard's job names and settings; `openqa_summary`
+/// prints it. The failed-jobs column is padded on what is shown, counted in
+/// characters: `évité` is 5 characters but 7 bytes.
+#[tokio::test]
+async fn pp_is_sanitized_and_stays_aligned() {
+    let server = MockServer::start().await;
+    let job = |id: i64, name: &str| {
+        json!({
+            "job_id": id, "name": name, "status": "failed", "distri": "sle",
+            "flavor": "Ser\u{1b}[1mver\u{9b}0m\u{202e}", "arch": "x86_64",
+            "version": "15-SP5\u{1b}[2J", "build": ":12358:bash", "obsolete": false
+        })
+    };
+    mount_incident_jobs(
+        &server,
+        json!([
+            job(1001, "ev\u{1b}[31m\nil\u{9b}2J\u{202e}x"),
+            job(1002, "évité\t"),
+            job(1003, "longer")
+        ]),
+    )
+    .await;
+
+    let mut dashboard = dashboard_for(&server).await;
+    dashboard.run().await.unwrap();
+
+    let pp = dashboard.pp.concat();
+    assert!(
+        pp.contains("version: 15-SP5 - flavor: Server - arch: x86_64 -> failed: 3, total: 3\n"),
+        "{pp:?}"
+    );
+    assert!(
+        pp.contains(
+            "    15-SP5 / Server / x86_64 (3 failed):\n\
+             \x20     ev ilx  https://openqa.example.com/tests/1001\n\
+             \x20     évité   https://openqa.example.com/tests/1002\n\
+             \x20     longer  https://openqa.example.com/tests/1003\n"
+        ),
+        "{pp:?}"
+    );
+    assert!(
+        !pp.contains(['\u{1b}', '\u{9b}', '\u{202e}', '\t']),
+        "{pp:?}"
+    );
+}
+
+/// Grouping uses the raw values and cleaning happens only when printing, so
+/// two versions that differ only in a control character stay two groups, and
+/// one that is nothing but control characters is shown as `unknown`.
+#[tokio::test]
+async fn pp_groups_on_the_raw_values() {
+    let server = MockServer::start().await;
+    let job = |id: i64, version: &str| {
+        json!({
+            "job_id": id, "name": "qam-bash", "status": "failed", "distri": "sle",
+            "flavor": "Server", "arch": "x86_64", "version": version,
+            "build": ":12358:bash", "obsolete": false
+        })
+    };
+    mount_incident_jobs(
+        &server,
+        json!([
+            job(1001, "15-SP5"),
+            job(1002, "15-SP5\u{1b}[2J"),
+            job(1003, "\u{9b}2J\u{202e}")
+        ]),
+    )
+    .await;
+
+    let mut dashboard = dashboard_for(&server).await;
+    dashboard.run().await.unwrap();
+
+    let pp = dashboard.pp.concat();
+    assert_eq!(
+        pp.matches("    15-SP5 / Server / x86_64 (1 failed):\n")
+            .count(),
+        2,
+        "{pp:?}"
+    );
+    assert!(
+        pp.contains("    unknown / Server / x86_64 (1 failed):\n"),
+        "{pp:?}"
+    );
+}
+
+/// The openQA host is the configured instance, which may carry credentials.
+#[tokio::test]
+async fn pp_masks_credentials_in_the_openqa_host() {
+    let server = MockServer::start().await;
+    mount_incident_jobs(
+        &server,
+        json!([{"job_id": 1001, "name": "qam-bash", "status": "failed", "obsolete": false}]),
+    )
+    .await;
+    let rrid: RequestReviewID = "SUSE:Maintenance:12358:199773".parse().unwrap();
+    let incident =
+        QemIncident::with_client(rrid.clone(), client_for(&server), UpdateSource::Obs, None).await;
+    let mut dashboard = DashboardAutoOpenQA::new(
+        "https://alice:s3cret@openqa.example.com",
+        &incident,
+        rrid,
+        4,
+    );
+    dashboard.run().await.unwrap();
+
+    let pp = dashboard.pp.concat();
+    assert!(
+        pp.contains("qam-bash  https://***@openqa.example.com/tests/1001\n"),
+        "{pp:?}"
+    );
+    assert!(!pp.contains("s3cret"), "{pp:?}");
+}
+
+/// A dropped job's name is the dashboard's text; it must not start a log record.
+#[tokio::test]
+async fn dropped_obsolete_job_logs_its_name_on_one_line() {
+    let server = MockServer::start().await;
+    mount_incident_jobs(
+        &server,
+        json!([{"job_id": 1003, "name": "a\nforged \u{1b}[31mrec\u{9b}2Jord\u{202e}", "status": "failed", "obsolete": true}]),
+    )
+    .await;
+    let mut dashboard = dashboard_for(&server).await;
+    let logs = capture_logs(|| async {
+        dashboard.run().await.unwrap();
+    })
+    .await;
+
+    let line = logs
+        .lines()
+        .find(|l| l.starts_with("dropping obsoleted"))
+        .unwrap_or_else(|| panic!("the obsolete job was never dropped: {logs:?}"));
+    assert_eq!(
+        line,
+        "dropping obsoleted incident job Some(1003) (a\\nforged record)"
+    );
 }

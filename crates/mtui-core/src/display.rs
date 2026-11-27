@@ -484,7 +484,7 @@ pub(crate) fn page(text: &[String], writer: &mut dyn FnMut(&str)) {
 
 #[cfg(test)]
 pub(crate) use mtui_types::sanitize::TRUNCATION_MARK;
-pub(crate) use mtui_types::sanitize::sanitize_external;
+pub(crate) use mtui_types::sanitize::{sanitize_external, sanitize_line};
 
 /// The VT100 default geometry, used when the terminal size is unknowable.
 pub const DEFAULT_TERM_COLS: u16 = 80;

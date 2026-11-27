@@ -190,6 +190,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- openQA's, the QEM Dashboard's and the build-check logs' text is sanitised
+  before mtui shows it: escape sequences, control characters and bidirectional
+  overrides no longer reach the output of `openqa_jobs`, `openqa_overview` or
+  `openqa_summary`. A newline or tab in a build, job name, setting, version
+  label or build-check line is shown as a space, so it can neither pass for a
+  row of its own nor shift a column, and Dashboard text in mtui's log stays on
+  one line. Credentials embedded in `[url] testreports` are masked in the
+  build-check URLs these commands print and in the ones `openqa_overview
+  --export` and `export` write into the report document, and credentials in
+  the configured openQA URL are masked in the job URLs `openqa_summary`
+  prints.
 - The filter mtui runs over text it did not author before showing or logging
   it (the REPL pager, checker output, OBS and TeReGen text, masked
   URLs) now also drops the invisible format characters, not only the
