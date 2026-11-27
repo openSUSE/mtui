@@ -1,0 +1,14 @@
+---
+source: crates/mtui-core/src/commands/showdiff.rs
+expression: out
+---
+Source diff analysis:
+
+  Invisible characters, shown as <U+XXXX>:
+    spec files: 11 (lines 3, 4, 5, 6, 7 and 2 more lines)
+    changes files: 2 (lines 12, 14)
+
+  Patches added in spec file:
+    0 - fix<U+202E>.patch  (not in changelog)
+
+  Patch application: %autosetup/%autopatch (apply check skipped)

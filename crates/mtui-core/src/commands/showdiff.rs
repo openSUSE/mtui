@@ -3,11 +3,16 @@
 //! An OBS/osc `source.diff` is a concatenation of `header:` / `-----` delimited
 //! sections (`changes files:`, `old:`, `new:`, `spec files:`, repeated `other
 //! changes:`), *not* a plain unified diff, so it is parsed section by section.
-//! `show_diff` pages the raw file; `analyze_diff` cross-checks patch definitions
+//! `show_diff` pages the file; `analyze_diff` cross-checks patch definitions
 //! against application and surfaces review-relevant references. On a
 //! Gitea-workflow update the only diff is the product pull request's, which
 //! carries no package source: `show_diff` shows it under a warning and fails,
 //! `analyze_diff` refuses without fetching it.
+//!
+//! Both write each [invisible format character](is_invisible_format) as
+//! `<U+XXXX>` and say where they found one: in a diff under review it is
+//! evidence, not noise to pass on or drop. The parsers read the diff as it is;
+//! only what is printed is revealed.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -19,6 +24,7 @@ use std::sync::LazyLock;
 
 use mtui_datasources::{Gitea, Osc, sanitize_url};
 use mtui_types::enums::RequestKind;
+use mtui_types::sanitize::is_invisible_format;
 
 use super::apicall::{gitea_client, is_gitea_workflow, osc_client};
 use super::support::{complete_with_templates, one_line, page_output};
@@ -51,8 +57,13 @@ static VERSION_BUMP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^[+-]\s*(?:Version:|%(?:define|global)\s+\S*ver\w*\b)").unwrap()
 });
 
-/// A parsed `(header, body_lines)` section of a `source.diff`.
-type Section = (String, Vec<String>);
+/// A parsed section of a `source.diff`.
+struct Section {
+    header: String,
+    /// The 1-based number, in the whole diff, of the first body line.
+    first_line: usize,
+    body: Vec<String>,
+}
 
 /// Splits a `source.diff` into `(header, body)` sections, each starting with a
 /// `header:` line immediately followed by a `-----` underline. Preamble before
@@ -60,8 +71,11 @@ type Section = (String, Vec<String>);
 fn split_sections(text: &str) -> Vec<Section> {
     let lines: Vec<&str> = text.split('\n').collect();
     let mut sections: Vec<Section> = Vec::new();
-    let mut header = String::new();
-    let mut body: Vec<String> = Vec::new();
+    let mut current = Section {
+        header: String::new(),
+        first_line: 1,
+        body: Vec::new(),
+    };
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
@@ -69,15 +83,19 @@ fn split_sections(text: &str) -> Vec<Section> {
             && i + 1 < lines.len()
             && SECTION_UNDERLINE.is_match(lines[i + 1])
         {
-            sections.push((std::mem::take(&mut header), std::mem::take(&mut body)));
-            header = cap[1].to_owned();
+            let next = Section {
+                header: cap[1].to_owned(),
+                first_line: i + 3,
+                body: Vec::new(),
+            };
+            sections.push(std::mem::replace(&mut current, next));
             i += 2;
             continue;
         }
-        body.push(line.to_owned());
+        current.body.push(line.to_owned());
         i += 1;
     }
-    sections.push((header, body));
+    sections.push(current);
     sections
 }
 
@@ -85,8 +103,8 @@ fn split_sections(text: &str) -> Vec<Section> {
 fn section_bodies<'a>(sections: &'a [Section], name: &str) -> Vec<&'a [String]> {
     sections
         .iter()
-        .filter(|(h, _)| h == name)
-        .map(|(_, b)| b.as_slice())
+        .filter(|s| s.header == name)
+        .map(|s| s.body.as_slice())
         .collect()
 }
 
@@ -153,6 +171,88 @@ fn archives(bodies: &[&[String]]) -> Vec<String> {
         }
     }
     names
+}
+
+/// Line numbers named before the rest are only counted.
+const FIRST_LINES: usize = 5;
+
+/// `word`, or its plural when `n` is not 1.
+fn plural(n: usize, word: &str) -> String {
+    if n == 1 {
+        word.to_owned()
+    } else {
+        format!("{word}s")
+    }
+}
+
+/// `text` with each invisible format character written as `<U+XXXX>`.
+///
+/// A `<` that starts a literal `<U+` is written the same way, as `<U+003C>`,
+/// so every `<U+XXXX>` in the result stands for one character of `text`.
+fn reveal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (i, c) in text.char_indices() {
+        if is_invisible_format(c) || (c == '<' && text[i + 1..].starts_with("U+")) {
+            out.push_str(&format!("<U+{:04X}>", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Where invisible characters were found: their count and the 1-based numbers
+/// of the lines holding them.
+struct Hits {
+    count: usize,
+    lines: Vec<usize>,
+}
+
+impl Hits {
+    /// The hits in `lines`, the first of which is line `first_line`.
+    fn scan(first_line: usize, lines: &[impl AsRef<str>]) -> Self {
+        let mut hits = Self {
+            count: 0,
+            lines: Vec::new(),
+        };
+        for (i, line) in lines.iter().enumerate() {
+            let found = line
+                .as_ref()
+                .chars()
+                .filter(|&c| is_invisible_format(c))
+                .count();
+            if found > 0 {
+                hits.count += found;
+                hits.lines.push(first_line + i);
+            }
+        }
+        hits
+    }
+
+    /// `10 invisible characters`.
+    fn counted(&self) -> String {
+        format!(
+            "{} {}",
+            self.count,
+            plural(self.count, "invisible character")
+        )
+    }
+
+    /// `line 3`, or `lines 3, 4, 5, 6, 7 and 2 more lines`.
+    fn locations(&self) -> String {
+        let shown: Vec<String> = self
+            .lines
+            .iter()
+            .take(FIRST_LINES)
+            .map(ToString::to_string)
+            .collect();
+        let mut out = format!("{} {}", plural(self.lines.len(), "line"), shown.join(", "));
+        let rest = self.lines.len().saturating_sub(FIRST_LINES);
+        if rest > 0 {
+            out.push_str(&format!(" and {rest} more {}", plural(rest, "line")));
+        }
+        out
+    }
 }
 
 /// Fetches a request's source diff from its review backend.
@@ -301,9 +401,9 @@ impl ProductPr {
     }
 }
 
-/// Shows the update's source diff: the OBS source diff, or on a Gitea-workflow
-/// update the product pull request's diff, then fails because no package
-/// source was reviewed.
+/// Shows the update's source diff, invisible characters revealed: the OBS
+/// source diff, or on a Gitea-workflow update the product pull request's diff,
+/// then fails because no package source was reviewed.
 pub struct ShowDiff;
 
 #[async_trait]
@@ -314,7 +414,7 @@ impl Command for ShowDiff {
 
     fn about(&self) -> Option<&'static str> {
         Some(
-            "Shows the update's source diff: the OBS source diff, or on a Gitea-workflow update the product pull request's diff, then fails because no package source was reviewed.",
+            "Shows the update's source diff, with invisible characters written as <U+XXXX>: the OBS source diff, or on a Gitea-workflow update the product pull request's diff, then fails because no package source was reviewed.",
         )
     }
 
@@ -336,7 +436,24 @@ impl Command for ShowDiff {
                 .display
                 .println(&format!("warning: {}", pr.summary()));
         }
-        let lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
+        let raw: Vec<&str> = text.split('\n').collect();
+        let hits = Hits::scan(1, &raw);
+        let mut lines: Vec<String> = Vec::with_capacity(raw.len() + 2);
+        // Also first: a capped MCP reply or a pager quit early still gets the count.
+        if hits.count > 0 {
+            lines.push(format!(
+                "warning: {} shown as <U+XXXX>; see the end for the lines",
+                hits.counted()
+            ));
+        }
+        lines.extend(raw.iter().map(|line| reveal(line)));
+        if hits.count > 0 {
+            lines.push(format!(
+                "warning: {} shown as <U+XXXX>, on {}",
+                hits.counted(),
+                hits.locations()
+            ));
+        }
         page_output(session, &lines).await;
         product.map_or(Ok(()), |pr| Err(CommandError::Other(pr.summary())))
     }
@@ -373,6 +490,7 @@ impl Command for AnalyzeDiff {
         let spec_lines = flatten(&sections, "spec files");
         if spec_lines.is_empty() {
             session.display.println("No spec mentioned in source.diff");
+            print_invisible(&mut session.display, &sections);
             return Ok(());
         }
 
@@ -401,7 +519,7 @@ impl Command for AnalyzeDiff {
             if changes_text.contains(filename.as_str()) {
                 mentioned.push(filename.clone());
             } else {
-                tracing::warn!(patch = %filename, "patch isn't mentioned in any changelog");
+                tracing::warn!(patch = %reveal(filename), "patch isn't mentioned in any changelog");
             }
         }
 
@@ -415,6 +533,35 @@ impl Command for AnalyzeDiff {
             &changes_text,
         );
         Ok(())
+    }
+}
+
+/// The invisible-character finding, one row per section holding any; nothing
+/// for a clean diff.
+fn print_invisible(d: &mut crate::display::CommandPromptDisplay, sections: &[Section]) {
+    let mut header_printed = false;
+    for section in sections {
+        let hits = Hits::scan(section.first_line, &section.body);
+        if hits.count == 0 {
+            continue;
+        }
+        if !header_printed {
+            d.println("  Invisible characters, shown as <U+XXXX>:");
+            header_printed = true;
+        }
+        let name = if section.header.is_empty() {
+            "(before the first section)"
+        } else {
+            &section.header
+        };
+        d.println(&format!(
+            "    {name}: {} ({})",
+            hits.count,
+            hits.locations()
+        ));
+    }
+    if header_printed {
+        d.println("");
     }
 }
 
@@ -433,16 +580,17 @@ impl AnalyzeDiff {
         let d = &mut session.display;
         d.println("Source diff analysis:");
         d.println("");
+        print_invisible(d, sections);
 
         let old_archives = archives(&section_bodies(sections, "old"));
         let new_archives = archives(&section_bodies(sections, "new"));
         if !old_archives.is_empty() || !new_archives.is_empty() {
             d.println("  Source archives:");
             for name in &old_archives {
-                d.println(&format!("    - {name}"));
+                d.println(&format!("    - {}", reveal(name)));
             }
             for name in &new_archives {
-                d.println(&format!("    + {name}"));
+                d.println(&format!("    + {}", reveal(name)));
             }
             d.println("");
         }
@@ -457,7 +605,7 @@ impl AnalyzeDiff {
                 } else {
                     "  (not in changelog)"
                 };
-                d.println(&format!("    {i} - {filename}{marker}"));
+                d.println(&format!("    {i} - {}{marker}", reveal(filename)));
             }
         }
         d.println("");
@@ -465,7 +613,7 @@ impl AnalyzeDiff {
         if !removed_patches.is_empty() {
             d.println("  Patches removed from spec file:");
             for (i, filename) in removed_patches.iter().enumerate() {
-                d.println(&format!("    {i} - {filename}"));
+                d.println(&format!("    {i} - {}", reveal(filename)));
             }
             d.println("");
         }
@@ -483,7 +631,7 @@ impl AnalyzeDiff {
         if !bumps.is_empty() {
             d.println("  Version / macro changes:");
             for line in &bumps {
-                d.println(&format!("    {line}"));
+                d.println(&format!("    {}", reveal(line)));
             }
             d.println("");
         }
@@ -496,7 +644,7 @@ impl AnalyzeDiff {
             d.println("  References in changelog:");
             d.println(&format!(
                 "    {}",
-                references.into_iter().collect::<Vec<_>>().join(", ")
+                reveal(&references.into_iter().collect::<Vec<_>>().join(", "))
             ));
         }
     }
@@ -531,6 +679,11 @@ mod tests {
         let s = split_sections(text);
         assert_eq!(section_bodies(&s, "spec files").len(), 1);
         assert_eq!(section_bodies(&s, "changes files").len(), 1);
+        let firsts: Vec<(&str, usize)> = s
+            .iter()
+            .map(|s| (s.header.as_str(), s.first_line))
+            .collect();
+        assert_eq!(firsts, [("", 1), ("spec files", 4), ("changes files", 7)]);
     }
 
     #[test]
@@ -667,6 +820,216 @@ mod tests {
         assert!(!out.contains("fourth"), "should have quit early: {out}");
     }
 
+    /// One invisible character of each class, on lines 3–8: a bidi override,
+    /// an isolate, two directional marks, three zero-width characters, a BOM
+    /// and two tag characters.
+    const INVISIBLE_DIFF: &str = "spec files:\n-----\n+a\u{202e}b\n+c\u{2066}d\n+e\u{200e}f\u{61c}\n+g\u{200b}h\u{200d}i\u{2060}\n+\u{feff}j\n+k\u{e0041}\u{e0042}\n";
+
+    /// The diff with each `<U+XXXX>` read back as its character.
+    fn decode(shown: &str) -> String {
+        let re = Regex::new(r"<U\+([0-9A-F]{4,6})>").unwrap();
+        re.replace_all(shown, |c: &regex::Captures| {
+            char::from_u32(u32::from_str_radix(&c[1], 16).unwrap())
+                .unwrap()
+                .to_string()
+        })
+        .into_owned()
+    }
+
+    async fn show_diff_output(diff: &str) -> String {
+        let (mut session, buf, _dir) = session_with_diff(diff);
+        ShowDiff
+            .call(&mut session, &matches(&ShowDiff, &[]))
+            .await
+            .unwrap();
+        buf.contents()
+    }
+
+    async fn analyze_diff_output(diff: &str) -> String {
+        let (mut session, buf, _dir) = session_with_diff(diff);
+        AnalyzeDiff
+            .call(&mut session, &matches(&AnalyzeDiff, &[]))
+            .await
+            .unwrap();
+        buf.contents()
+    }
+
+    /// A diff under review shows each invisible character, and says how many
+    /// there were before and after it, and where.
+    #[tokio::test]
+    async fn show_diff_reveals_invisible_characters_headless() {
+        let out = show_diff_output(INVISIBLE_DIFF).await;
+        assert!(
+            !out.chars().any(mtui_types::sanitize::is_invisible_format),
+            "{out:?}"
+        );
+        assert!(out.contains("\n+a<U+202E>b\n"), "{out}");
+        assert!(out.contains("\n+k<U+E0041><U+E0042>\n"), "{out}");
+        insta::assert_snapshot!(out);
+    }
+
+    /// Every `<U+XXXX>` in the output stands for one character of the diff: a
+    /// literal `<U+` is escaped too, on a line of its own or beside a real one.
+    #[tokio::test]
+    async fn show_diff_output_reads_back_as_the_diff() {
+        let diff = "+literal <U+202E> text\n+x\u{202e} <U+202E> <U+ <\n";
+        let out = show_diff_output(diff).await;
+        let body: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            body[1..3],
+            [
+                "+literal <U+003C>U+202E> text",
+                "+x<U+202E> <U+003C>U+202E> <U+003C>U+ <"
+            ],
+            "{out}"
+        );
+        assert_eq!(
+            decode(&body[1..4].join("\n")),
+            diff.trim_end_matches('\n').to_owned() + "\n"
+        );
+        assert_eq!(
+            body[0],
+            "warning: 1 invisible character shown as <U+XXXX>; see the end for the lines"
+        );
+        assert_eq!(
+            body[4],
+            "warning: 1 invisible character shown as <U+XXXX>, on line 2"
+        );
+    }
+
+    /// Ordinary text, `<` and `U+` included, passes as it is, with no warning.
+    #[tokio::test]
+    async fn show_diff_leaves_a_clean_diff_alone() {
+        let diff = "+a < b, U+202E\n+\u{e9}t\u{e9} \u{6f22}\u{5b57} \u{1f389} \u{2764}\u{fe0f}\n";
+        assert_eq!(show_diff_output(diff).await, diff.to_owned() + "\n");
+    }
+
+    #[tokio::test]
+    async fn show_diff_names_how_many_lines_it_does_not_list() {
+        let diff = "+\u{200b}\n".repeat(7);
+        let out = show_diff_output(&diff).await;
+        assert!(
+            out.ends_with(
+                "warning: 7 invisible characters shown as <U+XXXX>, on lines 1, 2, 3, 4, 5 and 2 more lines\n"
+            ),
+            "{out}"
+        );
+    }
+
+    /// The REPL pager drops invisible characters from what it prints, so the
+    /// diff is revealed before it is paged; and the count comes first, so a
+    /// reader who quits on the first screen still has it.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    #[allow(unsafe_code)]
+    async fn show_diff_reveals_invisible_characters_in_the_repl_pager() {
+        use mtui_hosts::Prompter;
+
+        // SAFETY: `ACCTEST_*` is process-global, hence `#[serial(env)]`.
+        unsafe {
+            std::env::set_var("ACCTEST_COLS", "200");
+            std::env::set_var("ACCTEST_ROWS", "4");
+        }
+        let (mut session, buf, _dir) = session_with_diff(INVISIBLE_DIFF);
+        session.is_repl = true;
+        session.set_prompter(Prompter::new(std::sync::Arc::new(|_t: String| {
+            Box::pin(async move { Ok("q".to_owned()) })
+                as std::pin::Pin<
+                    Box<dyn std::future::Future<Output = std::io::Result<String>> + Send>,
+                >
+        })));
+        let res = ShowDiff.call(&mut session, &matches(&ShowDiff, &[])).await;
+        // SAFETY: still inside the `#[serial(env)]` critical section.
+        unsafe {
+            std::env::remove_var("ACCTEST_COLS");
+            std::env::remove_var("ACCTEST_ROWS");
+        }
+        res.unwrap();
+        let out = buf.contents();
+        assert_eq!(
+            out,
+            "warning: 10 invisible characters shown as <U+XXXX>; see the end for the lines\n\
+             spec files:\n-----\n"
+        );
+
+        let (mut session, buf, _dir) = session_with_diff(INVISIBLE_DIFF);
+        session.is_repl = true;
+        // SAFETY: as above.
+        unsafe {
+            std::env::set_var("ACCTEST_COLS", "200");
+            std::env::set_var("ACCTEST_ROWS", "100");
+        }
+        let res = ShowDiff.call(&mut session, &matches(&ShowDiff, &[])).await;
+        // SAFETY: as above.
+        unsafe {
+            std::env::remove_var("ACCTEST_COLS");
+            std::env::remove_var("ACCTEST_ROWS");
+        }
+        res.unwrap();
+        let out = buf.contents();
+        assert!(out.contains("\n+g<U+200B>h<U+200D>i<U+2060>\n"), "{out}");
+        assert!(
+            out.contains("\nwarning: 10 invisible characters shown as <U+XXXX>, on lines"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn analyze_diff_reports_invisible_characters_per_section() {
+        let diff = format!(
+            "{INVISIBLE_DIFF}+Patch1:  fix\u{202e}.patch\nchanges files:\n-----\n+- fix\u{200b}\n+- ok\n+- also\u{202e}\n"
+        );
+        let out = analyze_diff_output(&diff).await;
+        assert!(
+            !out.chars().any(mtui_types::sanitize::is_invisible_format),
+            "{out:?}"
+        );
+        assert!(
+            out.contains("    0 - fix<U+202E>.patch  (not in changelog)\n"),
+            "{out}"
+        );
+        insta::assert_snapshot!(out);
+    }
+
+    /// The finding does not depend on there being a spec file to analyse, nor
+    /// on the diff having sections at all, as a Gitea pull request's does not.
+    #[tokio::test]
+    async fn analyze_diff_reports_invisible_characters_without_a_spec() {
+        let out = analyze_diff_output("changes files:\n-----\n+- a\u{e0041}\n").await;
+        assert!(out.contains("No spec mentioned in source.diff"), "{out}");
+        assert!(out.contains("    changes files: 1 (line 3)\n"), "{out}");
+
+        let gitea = "diff --git a/x.c b/x.c\n--- a/x.c\n+++ b/x.c\n@@ -1 +1 @@\n-a\n+a\u{200b}\n";
+        let out = analyze_diff_output(gitea).await;
+        assert_eq!(
+            out,
+            "No spec mentioned in source.diff\n  Invisible characters, shown as <U+XXXX>:\n    (before the first section): 1 (line 6)\n\n"
+        );
+    }
+
+    /// The parsers read the diff as it is, so revealing a character neither
+    /// adds nor removes a finding; only what is printed shows `<U+200D>`.
+    #[tokio::test]
+    async fn analyze_diff_parses_the_diff_as_it_is() {
+        let spec = "spec files:\n-----\n+Patch2:  b.patch\n";
+        // `\w` takes the joiner, so these still match...
+        let out = analyze_diff_output(&format!(
+            "new:\n-----\n foo.tar.gz\u{200d}\n{spec}changes files:\n-----\n+- jsc#PED\u{200d}-1\n"
+        ))
+        .await;
+        assert!(out.contains("    + foo.tar.gz<U+200D>\n"), "{out}");
+        assert!(out.contains("    jsc#PED<U+200D>-1\n"), "{out}");
+        // ...and these still do not: no word boundary before the joiner.
+        let out =
+            analyze_diff_output(&format!("{spec}changes files:\n-----\n+- bsc#1\u{200d}\n")).await;
+        assert!(!out.contains("References in changelog"), "{out}");
+        let out = analyze_diff_output(&format!("{spec}+%patch2\u{200d} -p1\n")).await;
+        assert!(out.contains("(apply check skipped)"), "{out}");
+        let out =
+            analyze_diff_output(&format!("{spec}+%patch2 -p1\n+%autosetup\u{200d} -p1\n")).await;
+        assert!(!out.contains("(apply check skipped)"), "{out}");
+    }
+
     #[tokio::test]
     async fn analyze_diff_no_spec_reports_message() {
         let (mut session, buf, _dir) = session_with_diff("preamble only\n");
@@ -711,6 +1074,7 @@ changes files:
         assert!(out.contains("References in changelog:"), "{out}");
         assert!(out.contains("CVE-2024-1234"), "{out}");
         assert!(out.contains("bsc#1200000"), "{out}");
+        assert!(!out.contains("Invisible characters"), "{out}");
     }
 
     /// A `Version:`-only bump, with no `%define`/`%global`, must still produce
@@ -1116,6 +1480,51 @@ https://src.suse.de/api/v1/repos/products/SLFO/pulls/7819 was read, not the pack
                 "the update's source was not reviewed: only the product pull request \
 (unknown) was read, not the package pull requests"
             );
+        }
+
+        /// The product diff is revealed too: the not-reviewed warning stays
+        /// first, the count follows it, and the command still fails.
+        #[tokio::test]
+        async fn show_diff_reveals_invisible_characters_in_a_product_diff() {
+            let server = serve_product_diff("+new\u{202e}line\n+plain\n").await;
+            let (mut session, buf, _dir) = gitea_session(&server);
+
+            let err = ShowDiff
+                .call(&mut session, &matches(&ShowDiff, &[]))
+                .await
+                .unwrap_err();
+
+            let out = buf.contents();
+            assert_eq!(
+                lines(&out),
+                [
+                    WARNING,
+                    "warning: 1 invisible character shown as <U+XXXX>; see the end for the lines",
+                    "+new<U+202E>line",
+                    "+plain",
+                    "warning: 1 invisible character shown as <U+XXXX>, on line 1",
+                ],
+                "{out}"
+            );
+            assert_eq!(err.to_string(), WARNING.trim_start_matches("warning: "));
+        }
+
+        /// The refusal reads no cached diff either, so it reports nothing of
+        /// what that diff holds.
+        #[tokio::test]
+        async fn analyze_diff_refuses_before_scanning_a_cached_diff() {
+            let server = MockServer::start().await;
+            let (mut session, buf, dir) = gitea_session(&server);
+            std::fs::write(dir.path().join("source.diff"), "+new\u{202e}line\n").unwrap();
+
+            let err = AnalyzeDiff
+                .call(&mut session, &matches(&AnalyzeDiff, &[]))
+                .await
+                .unwrap_err();
+
+            assert_eq!(buf.contents(), "");
+            assert_eq!(err.to_string(), WARNING.trim_start_matches("warning: "));
+            assert!(server.received_requests().await.unwrap().is_empty());
         }
     }
 }

@@ -1,0 +1,15 @@
+---
+source: crates/mtui-core/src/commands/showdiff.rs
+expression: out
+---
+warning: 10 invisible characters shown as <U+XXXX>; see the end for the lines
+spec files:
+-----
++a<U+202E>b
++c<U+2066>d
++e<U+200E>f<U+061C>
++g<U+200B>h<U+200D>i<U+2060>
++<U+FEFF>j
++k<U+E0041><U+E0042>
+
+warning: 10 invisible characters shown as <U+XXXX>, on lines 3, 4, 5, 6, 7 and 1 more line
