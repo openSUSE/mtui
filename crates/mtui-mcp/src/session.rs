@@ -4249,6 +4249,121 @@ mod tests {
         assert!(err.stderr.contains("was not reviewed"), "{err}");
     }
 
+    /// On a Gitea-workflow report both warnings head the capped output: the
+    /// not-reviewed one first, the invisible-character count next.
+    #[tokio::test]
+    async fn show_diff_keeps_both_warnings_in_a_capped_product_diff() {
+        let mut config = Config::default();
+        config.mcp_max_output_bytes = 600;
+        let sess = session(config);
+        load_with_hosts(
+            &sess,
+            LOCK_RRID_A,
+            &[("host-alpha", MockConnection::new("host-alpha"))],
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let diff = format!("+a\u{202e}b\n{}", "+product line\n".repeat(500));
+        std::fs::write(dir.path().join("source.diff"), diff).expect("write source.diff");
+        {
+            let guard = sess.session().lock().await;
+            let entry = guard.templates.handle(LOCK_RRID_A).expect("A is loaded");
+            let mut report = entry.lock().await;
+            let base = report.base_mut();
+            base.path = Some(dir.path().join("log"));
+            base.document = Some(
+                mtui_types::fixtures::SLFO_GITEA
+                    .parse()
+                    .expect("SLFO fixture parses"),
+            );
+            base.update_source = mtui_types::UpdateSource::Git;
+        }
+
+        let err = sess
+            .run_command(&Arc::new(register_all()), "show_diff", &[])
+            .await
+            .expect_err("show_diff fails on a product-only diff");
+
+        let out: Vec<&str> = err.stdout.lines().collect();
+        assert!(
+            out[0].starts_with("warning: the source of ansible-trento, "),
+            "{out:?}"
+        );
+        assert_eq!(
+            out[1..3],
+            [
+                "warning: 1 invisible character shown as <U+XXXX>; see the end for the lines",
+                "+a<U+202E>b",
+            ],
+            "{out:?}"
+        );
+        assert!(err.stdout.contains("max_output_bytes=600"), "{out:?}");
+        assert!(!err.stdout.contains(", on line 1"), "{out:?}");
+    }
+
+    /// Runs `show_diff` over MCP on `diff`, with output capped at `cap` bytes.
+    async fn show_diff_over_mcp(diff: &str, cap: usize) -> String {
+        let mut config = Config::default();
+        config.mcp_max_output_bytes = cap;
+        let sess = session(config);
+        load_with_hosts(
+            &sess,
+            LOCK_RRID_A,
+            &[("host-alpha", MockConnection::new("host-alpha"))],
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("source.diff"), diff).expect("write source.diff");
+        let entry = sess
+            .session()
+            .lock()
+            .await
+            .templates
+            .handle(LOCK_RRID_A)
+            .expect("A is loaded");
+        entry.lock().await.base_mut().path = Some(dir.path().join("log"));
+
+        let registry = Arc::new(register_all());
+        let argv = ["-T".to_owned(), LOCK_RRID_A.to_owned()];
+        sess.run_command(&registry, "show_diff", &argv)
+            .await
+            .expect("show_diff reads the checkout's source.diff")
+    }
+
+    /// Over MCP the diff reaches a client that would read an invisible
+    /// character as text, so `show_diff` writes it out and counts it there too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn show_diff_reveals_invisible_characters_over_mcp() {
+        let out = show_diff_over_mcp("+a\u{202e}b\n", 100_000).await;
+        assert!(out.contains("\n+a<U+202E>b\n"), "{out:?}");
+        assert!(
+            out.contains("warning: 1 invisible character shown as <U+XXXX>, on line 1\n"),
+            "{out:?}"
+        );
+    }
+
+    /// A reply cut at `max_output_bytes` loses the closing warning, so the
+    /// count is also given before the diff.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn show_diff_keeps_the_count_in_a_capped_reply() {
+        let diff = format!("+a\u{202e}b\n{}", "+filler line\n".repeat(200));
+        let out = show_diff_over_mcp(&diff, 400).await;
+        assert!(
+            out.contains("max_output_bytes=400"),
+            "the reply was capped: {out:?}"
+        );
+        assert!(
+            !out.contains(", on line 1"),
+            "the closing warning was cut: {out:?}"
+        );
+        assert!(
+            out.contains(
+                "warning: 1 invisible character shown as <U+XXXX>; see the end for the lines\n"
+            ),
+            "{out:?}"
+        );
+    }
+
     /// #524, generalising the `list_hosts` symptom above to a *path*-taking
     /// command: a scoped dispatch that loses `Session::activate`'s
     /// `try_lock_owned` on the report entry must refuse, never act on the
