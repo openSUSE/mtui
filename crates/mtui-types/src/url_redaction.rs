@@ -5,9 +5,10 @@
 //! requested; only the copy that reaches a log line, error message, prompt or
 //! stored command log goes through these helpers.
 //!
-//! [`sanitize_url`] also drops control characters and bidi overrides, for text
-//! that is shown. [`mask_userinfo`] and [`sanitize_urls_in_text`] mask userinfo
-//! only, for a record of what ran and for text that is stored and parsed.
+//! [`sanitize_url`] also drops control and invisible format characters, for
+//! text that is shown. [`mask_userinfo`] and [`sanitize_urls_in_text`] mask
+//! userinfo only, for a record of what ran and for text that is stored and
+//! parsed.
 //!
 //! This is not secret detection: only the userinfo of a `scheme://` authority
 //! (and, for [`sanitize_url`], a bare `…@…` string) is masked. A password
@@ -151,7 +152,7 @@ mod tests {
     /// what a terminal would act on goes, while the host stays readable and the
     /// userinfo is still masked.
     #[test]
-    fn sanitize_url_drops_control_and_bidi_characters() {
+    fn sanitize_url_drops_control_and_invisible_characters() {
         assert_eq!(
             sanitize_url(
                 "https://us\u{9b}2Jer:p\u{202e}w@host.example/a\u{1b}[31mb?q=\u{202e}1\n2#f\u{7}"
@@ -165,6 +166,11 @@ mod tests {
         assert_eq!(
             sanitize_url("alice:s3cret@host\u{202e}.example/x"),
             "***@host.example/x"
+        );
+        // Invisible format characters go too; the userinfo is masked before.
+        assert_eq!(
+            sanitize_url("https://u\u{200b}:p@host\u{200d}.example/a\u{e0041}b"),
+            "https://***@host.example/ab"
         );
     }
 
