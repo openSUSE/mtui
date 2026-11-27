@@ -20,7 +20,9 @@
 use std::path::PathBuf;
 
 use mtui_config::options::Config;
-use mtui_testreport::{LoadCancelled, LoadContext, UpdateKind, make_testreport_with};
+use mtui_testreport::{
+    LoadCancelled, LoadContext, UpdateKind, make_testreport, make_testreport_with,
+};
 use mtui_types::{UpdateID, Workflow};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -290,6 +292,39 @@ async fn make_testreport_ingest_404_yields_null_report_with_p3_d5_text() {
     )
     .await
     .expect("not cancelled");
+
+    assert!(!report.is_loaded());
+    assert_eq!(
+        report.base().load_error.as_deref(),
+        Some("no document yet — run `regenerate` first")
+    );
+}
+
+/// The uncancellable entry point keeps its seven-argument shape and result.
+#[tokio::test]
+async fn make_testreport_without_a_token_still_yields_a_null_report() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/reports/{MAINT_RRID}")))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = cfg(tmp.path().to_path_buf());
+    config.teregen_api_v2 = server.uri();
+    let update = UpdateID::parse(MAINT_RRID).unwrap();
+
+    let report = make_testreport(
+        &update,
+        config,
+        UpdateKind::Kernel,
+        false,
+        false,
+        None,
+        false,
+    )
+    .await;
 
     assert!(!report.is_loaded());
     assert_eq!(
