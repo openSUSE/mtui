@@ -130,6 +130,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- The filter mtui runs over text it did not author before showing or logging
+  it (the REPL pager, checker output, OBS and TeReGen text, masked
+  URLs) now also drops the invisible format characters, not only the
+  bidirectional overrides and isolates: zero-width characters (U+200B–U+200D,
+  the word joiner, the BOM), the soft hyphen, the directional marks (LRM, RLM,
+  ALM), the Unicode tag characters (U+E0000–U+E007F), which carry an invisible
+  copy of ASCII text, and the other format characters that draw nothing. The
+  zero-width joiner and non-joiner go too, so an emoji sequence built with
+  U+200D shows as its separate emoji, and Persian and Indic text that uses
+  them loses them. The format characters that draw a sign (the Arabic number
+  signs and their kin) are kept, and so are variation selectors. Output that
+  does not pass through this filter, such as headless and MCP `run`,
+  `show_log` and `show_diff`, is not changed.
 - `export` no longer logs credentials embedded in the configured openQA URL
   when an install log fails to download.
 - More of TeReGen's text is sanitised before mtui shows it: escape sequences,
