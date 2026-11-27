@@ -20,6 +20,8 @@ use crate::clock::utc_today;
 use crate::error::OqaSearchError;
 use crate::http::{HttpClient, MAX_API_BODY, sanitize_url};
 use crate::qem_dashboard::IncidentKey;
+use mtui_types::sanitize::sanitize_log;
+use mtui_types::url_redaction::sanitize_urls_in_text;
 
 use super::heuristics::{
     AGGREGATED_EXCLUDED_VERSIONS, AGGREGATED_GROUPS_TERMS, AGGREGATED_NAME_MAP, EXCLUDED_GROUPS,
@@ -785,7 +787,7 @@ pub async fn single_incidents(
             async move {
                 let Some(group_id) = group_id else {
                     let note = format!("no openQA job group found for version {version}");
-                    tracing::warn!("{note}");
+                    tracing::warn!("{}", sanitize_log(&note, None));
                     return (
                         idx,
                         VersionResult {
@@ -941,7 +943,10 @@ async fn scan_aggregated_for_version(
         let jobs = match oqa_request(oqa, &job_path).await {
             Ok(v) => v,
             Err(e) => {
-                tracing::debug!("aggregated query for {version}/{build} failed: {e}");
+                tracing::debug!(
+                    "aggregated query for {}/{build} failed: {e}",
+                    sanitize_log(version, None)
+                );
                 continue;
             }
         };
@@ -1027,6 +1032,8 @@ pub async fn build_checks(
                 let test_pattern = test_pattern.clone();
                 async move {
                     let log_url = format!("{base_url}/{}", urlencoding::encode(&log));
+                    // Shown and exported into the report: masked, otherwise as requested.
+                    let shown_url = sanitize_urls_in_text(&log_url);
                     let log_text = match fetch_url_content(http, &log_url).await {
                         Ok(t) => t,
                         Err(e) => {
@@ -1040,7 +1047,7 @@ pub async fn build_checks(
                             return (
                                 idx,
                                 BuildCheckResult {
-                                    url: log_url,
+                                    url: shown_url,
                                     ..Default::default()
                                 },
                             );
@@ -1055,7 +1062,7 @@ pub async fn build_checks(
                     (
                         idx,
                         BuildCheckResult {
-                            url: log_url,
+                            url: shown_url,
                             matches,
                             summary,
                         },

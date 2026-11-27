@@ -194,4 +194,41 @@ mod tests {
         assert!(matches!(result, Err(CommandError::Other(_))));
         assert!(!out.contains("No openQA results"), "{out}");
     }
+    /// The block is the dashboard's job names and settings, and its job URLs
+    /// are built on the configured openQA instance, which may carry
+    /// credentials. A newline or tab in a name can neither forge a row nor
+    /// shift the URL column.
+    #[tokio::test]
+    async fn prints_the_block_sanitized() {
+        let server = dashboard_server(json!([
+            job(
+                1002,
+                "qam-\u{1b}[31mbash\u{9b}2J\u{202e}\n  passed\tx",
+                "failed"
+            ),
+            job(1003, "qam-zypper", "failed"),
+        ]))
+        .await;
+        let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        session.set_workflow(Workflow::Auto);
+        session.config.qem_dashboard_api = format!("{}/api", server.uri());
+        session.config.openqa_instance = server.uri().replace("http://", "http://alice:s3cret@");
+        let args = matches(&OpenQASummary, &[]);
+        OpenQASummary.call(&mut session, &args).await.unwrap();
+
+        let out = buf.contents();
+        let host = server.uri().replace("http://", "http://***@");
+        assert!(
+            out.contains(&format!(
+                "      qam-bash   passed x  {host}/tests/1002\n\
+                 \x20     qam-zypper           {host}/tests/1003\n"
+            )),
+            "{out:?}"
+        );
+        assert!(
+            !out.contains(['\u{1b}', '\u{9b}', '\u{202e}', '\t']),
+            "{out:?}"
+        );
+        assert!(!out.contains("s3cret"), "{out:?}");
+    }
 }

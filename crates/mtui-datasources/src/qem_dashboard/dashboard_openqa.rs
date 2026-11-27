@@ -32,7 +32,8 @@ use futures::stream::{self, StreamExt};
 use serde_json::Value;
 use tokio::time::timeout;
 
-use mtui_types::{OpenQAResult, RequestReviewID, URLs};
+use mtui_types::sanitize::{sanitize_line, sanitize_log};
+use mtui_types::{OpenQAResult, RequestReviewID, URLs, sanitize_url};
 
 use crate::error::QemDashboardError;
 use crate::openqa::{OPENQA_INSTALL_DISTRI, install_logfile_for};
@@ -427,7 +428,7 @@ impl DashboardAutoOpenQA {
                             tracing::debug!(
                                 "dropping obsoleted {source} job {:?} ({})",
                                 normalized.id,
-                                normalized.test
+                                sanitize_log(&normalized.test, None)
                             );
                             continue;
                         }
@@ -529,14 +530,15 @@ impl DashboardAutoOpenQA {
             tracing::debug!("No dashboard jobs - no results");
             return Vec::new();
         }
+        let host = sanitize_url(host);
         let mut ret = vec![
             "\n".to_string(),
             "Results from openQA jobs:\n".to_string(),
             "=========================\n".to_string(),
             "\n".to_string(),
         ];
-        Self::pretty_print_section(&mut ret, host, "Incident jobs", jobs, "incident");
-        Self::pretty_print_section(&mut ret, host, "Aggregate jobs", jobs, "aggregate");
+        Self::pretty_print_section(&mut ret, &host, "Incident jobs", jobs, "incident");
+        Self::pretty_print_section(&mut ret, &host, "Aggregate jobs", jobs, "aggregate");
         ret
     }
 
@@ -561,7 +563,7 @@ impl DashboardAutoOpenQA {
                 section.iter().map(|j| val(&j.build)).collect();
             if builds.len() == 1 {
                 let b = builds.into_iter().next().unwrap();
-                ret.push(format!("  build: {b}\n"));
+                ret.push(format!("  build: {}\n", shown(&b)));
                 hoisted_build = Some(b);
             }
         }
@@ -647,7 +649,11 @@ impl DashboardAutoOpenQA {
             ret.push(format!(
                 "  {} - archs: {} -> {} ({n_archs} arch{})\n",
                 format_folded_header(source, fold_key, hoisted),
-                archs.join(", "),
+                archs
+                    .iter()
+                    .map(|a| shown(a))
+                    .collect::<Vec<_>>()
+                    .join(", "),
                 counts.format(),
                 if n_archs == 1 { "" } else { "es" }
             ));
@@ -664,8 +670,14 @@ impl DashboardAutoOpenQA {
                     continue;
                 }
                 ret.push(failed_group_header(source, key, fjobs.len(), hoisted));
-                let width = fjobs.iter().map(|j| j.test.len()).max().unwrap_or(0);
+                // Counts characters: wide or combining characters still misalign.
+                let width = fjobs
+                    .iter()
+                    .map(|j| sanitize_line(&j.test).chars().count())
+                    .max()
+                    .unwrap_or(0);
                 for job in fjobs {
+                    let test = sanitize_line(&job.test);
                     let url = job.job_url(host);
                     let suffix = if url.is_empty() {
                         String::new()
@@ -673,12 +685,9 @@ impl DashboardAutoOpenQA {
                         format!("  {url}")
                     };
                     if job.result == "failed" {
-                        ret.push(format!("      {:<width$}{suffix}\n", job.test));
+                        ret.push(format!("      {test:<width$}{suffix}\n"));
                     } else {
-                        ret.push(format!(
-                            "      {:<width$}  [{}]{suffix}\n",
-                            job.test, job.result
-                        ));
+                        ret.push(format!("      {test:<width$}  [{}]{suffix}\n", job.result));
                     }
                 }
             }
@@ -718,6 +727,17 @@ fn val(value: &str) -> String {
     }
 }
 
+/// A group-key part as printed: grouping uses the raw value, so two values
+/// that differ only in what cleaning strips stay two groups.
+fn shown(part: &str) -> String {
+    val(&sanitize_line(part))
+}
+
+/// A group key as printed.
+fn shown_key(key: &(String, String, String)) -> (String, String, String) {
+    (shown(&key.0), shown(&key.1), shown(&key.2))
+}
+
 /// The 3-tuple group key for a job.
 fn group_key(job: &NormalizedJob, source: &str) -> (String, String, String) {
     if source == "aggregate" {
@@ -737,7 +757,7 @@ fn format_group_header(
     key: &(String, String, String),
     hoisted_build: bool,
 ) -> String {
-    let (a, b, arch) = (&key.0, &key.1, &key.2);
+    let (a, b, arch) = shown_key(key);
     if source == "aggregate" {
         if hoisted_build {
             format!("    product: {a} - arch: {arch}")
@@ -751,6 +771,7 @@ fn format_group_header(
 
 /// The folded all-passed header.
 fn format_folded_header(source: &str, fold_key: &[String], hoisted_build: bool) -> String {
+    let fold_key: Vec<String> = fold_key.iter().map(|p| shown(p)).collect();
     if source == "aggregate" {
         if hoisted_build {
             format!("    product: {}", fold_key[0])
@@ -769,7 +790,7 @@ fn failed_group_header(
     n_failed: usize,
     hoisted_build: bool,
 ) -> String {
-    let (a, b, arch) = (&key.0, &key.1, &key.2);
+    let (a, b, arch) = shown_key(key);
     if source == "aggregate" {
         if hoisted_build {
             format!("    {a} / {arch} ({n_failed} failed):\n")
