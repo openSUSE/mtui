@@ -619,7 +619,10 @@ impl TeReGen {
 /// char boundary. Anything else (HTML, empty, no string `error`) is `None`.
 fn error_text(bytes: &[u8]) -> Option<String> {
     let value = serde_json::from_slice::<Value>(bytes).ok()?;
-    let text = value.get("error")?.as_str().filter(|t| !t.trim().is_empty())?;
+    let text = value
+        .get("error")?
+        .as_str()
+        .filter(|t| !t.trim().is_empty())?;
     Some(text[..text.floor_char_boundary(MAX_DETAIL_LEN)].to_owned())
 }
 
