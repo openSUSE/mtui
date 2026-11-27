@@ -39,6 +39,7 @@ use crate::http::{
 pub mod auth;
 pub mod document;
 pub mod tokens;
+pub mod verdict;
 
 use document::MAX_DETAIL_LEN;
 use mtui_types::sanitize::sanitize_log;
@@ -50,6 +51,7 @@ pub use document::{
     is_valid_artifact_name,
 };
 pub use tokens::{CachedToken, TokenStore, describe_age};
+pub use verdict::{Decision, VerdictRefusal, verdict_gate};
 
 /// What TeReGen answered to `POST /reports/{id}/regenerate`.
 ///
