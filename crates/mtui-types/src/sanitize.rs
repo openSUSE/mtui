@@ -146,6 +146,13 @@ pub fn sanitize_log(text: &str, limit: Option<usize>) -> String {
     sanitize_external(text, limit).replace('\n', "\\n")
 }
 
+/// [`sanitize_external`] for a table cell or status line: `\n` and `\t`
+/// become a space, so the text can neither start a row nor shift a column.
+#[must_use]
+pub fn sanitize_line(text: &str) -> String {
+    sanitize_external(text, None).replace(['\n', '\t'], " ")
+}
+
 /// An ECMA-48 intermediate byte (0x20–0x2F).
 fn is_intermediate(c: char) -> bool {
     ('\u{20}'..='\u{2f}').contains(&c)
@@ -158,6 +165,14 @@ mod tests {
     /// Shorthand for the unbounded filter.
     fn clean(text: &str) -> String {
         sanitize_external(text, None)
+    }
+
+    #[test]
+    fn sanitize_line_keeps_one_line_and_one_column() {
+        assert_eq!(
+            sanitize_line("a\u{1b}[31m\nb\tc\u{9b}2J\u{202e}\r"),
+            "a b c"
+        );
     }
 
     #[test]

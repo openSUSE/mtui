@@ -9,6 +9,7 @@ use mtui_datasources::oqa_search as oqa;
 use super::row_budget::{crush, row_notice};
 use crate::command::{Command, Scope};
 use crate::commands::support::{require_update, resolve_dashboard_key, template_completion};
+use crate::display::sanitize_line;
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
 
@@ -307,9 +308,10 @@ impl Command for OpenQAJobs {
         let notes = fetch_notes(superseded, fetched.complete);
 
         if jobs.is_empty() {
-            let msg = session
-                .display
-                .yellow(&format!("No openQA jobs for build {build:?}"));
+            let msg = session.display.yellow(&format!(
+                "No openQA jobs for build \"{}\"",
+                sanitize_line(&build)
+            ));
             session.display.println(&msg);
             if pending_count > 0 {
                 let pending = session
@@ -329,11 +331,12 @@ impl Command for OpenQAJobs {
         }
         let summary = counts
             .iter()
-            .map(|(k, v)| format!("{k}={v}"))
+            .map(|(k, v)| format!("{}={v}", sanitize_line(k)))
             .collect::<Vec<_>>()
             .join(", ");
         session.display.println(&format!(
-            "openQA jobs for build {build} ({}): {summary}",
+            "openQA jobs for build {} ({}): {summary}",
+            sanitize_line(&build),
             jobs.len()
         ));
         if pending_count > 0 {
@@ -359,24 +362,28 @@ impl Command for OpenQAJobs {
         };
         let crushed = crush(windowed, |j| j.url.clone(), anomaly_severity);
         for j in &crushed.kept {
+            // Padded after cleaning; the width counts characters, not display columns.
+            let shown = format!("{:<15}", sanitize_line(&j.result));
             let result = if is_pending(j) {
-                session.display.yellow(&format!("{:<15}", j.result))
+                session.display.yellow(&shown)
             } else if PASSING.contains(&j.result.as_str()) {
-                session.display.green(&format!("{:<15}", j.result))
+                session.display.green(&shown)
             } else if NEUTRAL.contains(&j.result.as_str()) {
-                session.display.yellow(&format!("{:<15}", j.result))
+                session.display.yellow(&shown)
             } else {
-                session.display.red(&format!("{:<15}", j.result))
+                session.display.red(&shown)
             };
-            let settings = job_settings(j);
+            let arch = sanitize_line(&j.arch);
+            let test = sanitize_line(&j.test);
+            let settings = sanitize_line(&job_settings(j));
             if settings.is_empty() {
                 session
                     .display
-                    .println(&format!("  {result} {:<8} {}  {}", j.arch, j.test, j.url));
+                    .println(&format!("  {result} {arch:<8} {test}  {}", j.url));
             } else {
                 session.display.println(&format!(
-                    "  {result} {:<8} {}  [{settings}]  {}",
-                    j.arch, j.test, j.url
+                    "  {result} {arch:<8} {test}  [{settings}]  {}",
+                    j.url
                 ));
             }
         }
@@ -731,6 +738,61 @@ mod tests {
         buf.contents()
     }
 
+    /// The build is the Dashboard's `BUILD`, and openQA lists every job posted
+    /// with it, so each printed field is server text.
+    #[tokio::test]
+    async fn prints_the_build_and_job_fields_sanitized() {
+        let build = "BUILD-\u{1b}[31m42\u{9b}2J\u{202e}\nforged";
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/incident_settings/1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"settings": {"BUILD": build, "DISTRI": "sle", "VERSION": "15-SP5"}}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/jobs"))
+            .and(query_param("build", build))
+            .and(query_param_is_missing("before"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"jobs": [{
+                    "id": 1, "test": "bo\u{1b}[31mo\u{9b}2Jt\u{202e}\n  passed\tx",
+                    "result": "failed\u{1b}[0m\u{9b}0m\u{202e}",
+                    "state": "done", "clone_id": null,
+                    "settings": {
+                        "ARCH": "x86\u{1b}[2J\u{9b}1m_64\u{202e}", "FLAVOR": "Server\u{9d}0;title\u{7}",
+                        "VERSION": "15-SP6", "MACHINE": "64bit\u{202e}"
+                    }
+                }]})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/jobs"))
+            .and(query_param("before", "1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "jobs": [] })),
+            )
+            .mount(&server)
+            .await;
+
+        let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        let uri = server.uri();
+        let args = matches(
+            &OpenQAJobs,
+            &["--url-dashboard-qam", &uri, "--url-openqa", &uri],
+        );
+        OpenQAJobs.call(&mut session, &args).await.unwrap();
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "openQA jobs for build BUILD-42 forged (1): failed=1\n\n\
+                 \x20 failed          x86_64   boot   passed x  [15-SP6 Server 64bit]  {uri}/t1\n"
+            )
+        );
+    }
+
     /// Listed job rows (each carries its `/t<id>` URL).
     fn row_lines(out: &str) -> Vec<&str> {
         out.lines().filter(|l| l.contains("/t")).collect()
@@ -1074,5 +1136,79 @@ mod tests {
             "{}",
             buf.contents()
         );
+    }
+    /// The empty-result line names the build too; it must not lean on `Debug`
+    /// escaping, whose escape set is not a documented contract.
+    #[tokio::test]
+    async fn no_jobs_line_prints_the_build_sanitized() {
+        let build = "B\u{1b}[31m\u{9b}2J\u{202e}\n1\t2";
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/incident_settings/1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"settings": {"BUILD": build, "DISTRI": "sle", "VERSION": "15-SP5"}}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/jobs"))
+            .and(query_param("build", build))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "jobs": [] })),
+            )
+            .mount(&server)
+            .await;
+        let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        let uri = server.uri();
+        let args = matches(
+            &OpenQAJobs,
+            &["--url-dashboard-qam", &uri, "--url-openqa", &uri],
+        );
+        OpenQAJobs.call(&mut session, &args).await.unwrap();
+        assert_eq!(buf.contents(), "No openQA jobs for build \"B 1 2\"\n");
+    }
+
+    /// The job URLs are built on the openQA client's base URL; a configured
+    /// instance URL carrying credentials must not reach the output.
+    #[tokio::test]
+    async fn job_urls_carry_no_credential() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/incident_settings/1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"settings": {"BUILD": "B1", "DISTRI": "sle", "VERSION": "15-SP5"}}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/jobs"))
+            .and(query_param_is_missing("before"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"jobs": [{
+                    "id": 7, "test": "boot", "result": "passed", "state": "done",
+                    "clone_id": null, "settings": {"ARCH": "x86_64"}
+                }]})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/jobs"))
+            .and(query_param("before", "7"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "jobs": [] })),
+            )
+            .mount(&server)
+            .await;
+        let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        let uri = server.uri();
+        let with_userinfo = uri.replace("http://", "http://alice:s3cret@");
+        let args = matches(
+            &OpenQAJobs,
+            &["--url-dashboard-qam", &uri, "--url-openqa", &with_userinfo],
+        );
+        OpenQAJobs.call(&mut session, &args).await.unwrap();
+        let out = buf.contents();
+        assert!(out.ends_with(&format!("boot  {uri}/t7\n")), "{out:?}");
+        assert!(!out.contains("alice") && !out.contains("s3cret"), "{out:?}");
     }
 }

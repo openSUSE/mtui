@@ -1595,3 +1595,104 @@ async fn incident_jobs_missing_jobs_key_mid_paging_is_incomplete() {
     assert!(found.jobs.is_empty());
     assert!(found.complete);
 }
+
+/// The build-check URL is shown and exported into the report document, and
+/// `[url] testreports` may carry credentials: they are masked where the row is
+/// built, and the rest of the URL is kept as it was requested.
+#[tokio::test]
+async fn build_check_urls_carry_no_credential() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(BUILD_CHECKS_PATH))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(r#"<a href="bash.x86_64.log">x</a>"#),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{BUILD_CHECKS_PATH}/bash.x86_64.log")))
+        .respond_with(ResponseTemplate::new(200).set_body_string(LOG_SHORT))
+        .mount(&server)
+        .await;
+
+    let url_qam = server.uri().replace("http://", "http://alice:s3cret@");
+    let out = build_checks(
+        &client(),
+        "Maintenance",
+        "12358",
+        199773,
+        &["bash".to_string()],
+        &url_qam,
+        None,
+        4,
+    )
+    .await;
+
+    assert_eq!(out.len(), 1);
+    assert!(!out[0].matches.is_empty(), "the log must have been read");
+    assert_eq!(
+        out[0].url,
+        format!(
+            "{}{BUILD_CHECKS_PATH}/bash.x86_64.log",
+            server.uri().replace("http://", "http://***@")
+        )
+    );
+}
+
+/// The version label is the Dashboard's text; it must not start a log record.
+#[tokio::test]
+async fn unknown_version_warns_on_one_sanitized_line() {
+    let server = MockServer::start().await;
+    mount_job_groups(&server, vec![job_group(490, "SLE 15 SP5 Core Incidents")]).await;
+
+    let version = "99-SP99\nforged \u{1b}[31mrecord\u{9b}2J\u{202e}".to_string();
+    let logs = capture_logs(|| async {
+        single_incidents_of(&server.uri(), ":12358:bash", &[version], 4).await;
+    })
+    .await;
+
+    let line = logs
+        .lines()
+        .find(|l| l.starts_with("no openQA job group"))
+        .unwrap_or_else(|| panic!("the missing-group arm never ran: {logs:?}"));
+    assert_eq!(
+        line,
+        "no openQA job group found for version 99-SP99\\nforged record"
+    );
+}
+
+/// As above, for the aggregated scan's failed-query line.
+#[tokio::test]
+async fn aggregated_query_failure_logs_the_version_on_one_line() {
+    let server = MockServer::start().await;
+    mount_job_groups(
+        &server,
+        vec![job_group(367, "Core Maintenance Updates 15-SP5")],
+    )
+    .await;
+    // The overview query is not mounted, so every day's query fails.
+
+    let version = "15-SP5\nforged \u{1b}[31mrecord\u{9b}2J\u{202e}".to_string();
+    let logs = capture_logs(|| async {
+        aggregated_updates_of(
+            &server.uri(),
+            "12358",
+            &[version],
+            1,
+            &["core".to_string()],
+            4,
+        )
+        .await;
+    })
+    .await;
+
+    let line = logs
+        .lines()
+        .find(|l| l.starts_with("aggregated query for"))
+        .unwrap_or_else(|| panic!("the failed-query arm never ran: {logs:?}"));
+    assert!(
+        line.starts_with("aggregated query for 15-SP5\\nforged record/"),
+        "{line:?}"
+    );
+    assert!(!line.contains(['\u{1b}', '\u{9b}', '\u{202e}']), "{line:?}");
+}

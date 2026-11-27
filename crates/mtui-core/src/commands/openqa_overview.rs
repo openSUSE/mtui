@@ -3,11 +3,13 @@
 use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 use mtui_datasources::oqa_search as oqa;
+use mtui_datasources::sanitize_url;
 
 use crate::command::{Command, Scope};
 use crate::commands::support::{
     require_document, require_update, resolve_dashboard_key, template_completion,
 };
+use crate::display::sanitize_line;
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
 
@@ -558,19 +560,19 @@ fn title_case(s: &str) -> String {
 /// Prints one PASSED/FAILED/RUNNING/MISSING/ERROR row: `version -> url` (or a bare
 /// `version`), the status label colored by state, then any note in yellow.
 fn print_version_row(session: &mut Session, row: &oqa::VersionResult) {
+    let version = sanitize_line(&row.version);
+    let note = sanitize_line(&row.note);
     if row.status == "missing" {
-        let msg = session
-            .display
-            .yellow(&format!("{} -> {}", row.version, row.note));
+        let msg = session.display.yellow(&format!("{version} -> {note}"));
         session.display.println(&msg);
         return;
     }
     if row.url.is_empty() {
-        session.display.println(&row.version);
+        session.display.println(&version);
     } else {
         session
             .display
-            .println(&format!("{} -> {}", row.version, row.url));
+            .println(&format!("{version} -> {}", sanitize_url(&row.url)));
     }
 
     let label = match row.status.as_str() {
@@ -596,17 +598,19 @@ fn print_version_row(session: &mut Session, row: &oqa::VersionResult) {
     };
     session.display.println(&label);
 
-    if !row.note.is_empty() {
-        let note = session.display.yellow(&row.note);
+    if !note.is_empty() {
+        let note = session.display.yellow(&note);
         session.display.println(&note);
     }
 }
 
 /// Prints one build-check entry.
 fn print_build_check(session: &mut Session, entry: &oqa::BuildCheckResult) {
-    session.display.println(&entry.url);
+    session.display.println(&sanitize_url(&entry.url));
     for line in &entry.matches {
-        session.display.println(&format!("  {line}"));
+        session
+            .display
+            .println(&format!("  {}", sanitize_line(line)));
     }
 }
 
@@ -747,6 +751,51 @@ mod tests {
         assert!(!out.contains("FAILED"));
     }
 
+    /// The version label is the Dashboard's, and it reaches the URL and the
+    /// note too.
+    #[test]
+    fn version_row_prints_server_text_sanitized() {
+        let (mut session, buf) = empty_session();
+        let mut row = version_row(
+            "error",
+            "http://oqa/x?version=15\u{1b}[2J\u{9b}2J\u{202e}",
+            0,
+            0,
+            "no group for 15\u{1b}[1m\u{9b}2J\u{202e}\tPASSED",
+        );
+        row.version = "15-\u{1b}]52;c;Zm9v\u{7}SP5\u{9b}2J\u{202e}\nPASSED".to_owned();
+        print_version_row(&mut session, &row);
+        assert_eq!(
+            buf.contents(),
+            "15-SP5 PASSED -> http://oqa/x?version=15\nERROR\nno group for 15 PASSED\n"
+        );
+
+        let (mut session, buf) = empty_session();
+        row.status = "missing".to_owned();
+        print_version_row(&mut session, &row);
+        assert_eq!(buf.contents(), "15-SP5 PASSED -> no group for 15 PASSED\n");
+    }
+
+    /// Build-check lines come from the output of upstream test suites, and the
+    /// URL from `[url] testreports`, which may carry credentials.
+    #[test]
+    fn build_check_prints_url_and_lines_sanitized() {
+        let (mut session, buf) = empty_session();
+        let entry = oqa::BuildCheckResult {
+            url: "http://alice:s3cret@qam/\u{1b}[2J\u{9b}2J\u{202e}bash.log".to_owned(),
+            matches: vec![
+                "\u{1b}[32m5 tests passed\u{1b}[0m".to_owned(),
+                "1 failed\u{9b}2J\u{202e}\r\n  2 passed".to_owned(),
+            ],
+            summary: String::new(),
+        };
+        print_build_check(&mut session, &entry);
+        assert_eq!(
+            buf.contents(),
+            "http://***@qam/bash.log\n  5 tests passed\n  1 failed   2 passed\n"
+        );
+    }
+
     #[test]
     fn version_row_labels_are_colored_under_always() {
         use crate::commands::testkit::Buffer;
@@ -852,6 +901,102 @@ mod tests {
         assert!(out.contains("Build checks:"), "{out}");
         assert!(out.contains("document: testing.openqa updated"), "{out}");
         assert!(session.metadata().base().document_dirty);
+    }
+
+    /// The configured openQA and QAM URLs may carry credentials; neither the
+    /// printed rows nor the rows `--export` writes into the document carry them.
+    /// The version URL is built on the openQA client's base URL, the build-check
+    /// URL on `[url] testreports` and masked where the row is built.
+    #[tokio::test]
+    async fn exported_urls_carry_no_credential() {
+        use wiremock::matchers::{method, path, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/api/incident_settings/.*$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"version": "15-SP5", "settings": {"BUILD": ":1:bash", "DISTRI": "sle"}}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/job_groups"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": 490, "name": "SLE 15 SP5 Core Incidents", "template": "tpl"}
+            ])))
+            .mount(&server)
+            .await;
+        let checks = "/testreports/SUSE:Maintenance:1:1/build_checks";
+        Mock::given(method("GET"))
+            .and(path(checks))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"<a href="bash.x86_64.log">x</a><a href="bash.s390x.log">y</a>"#,
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("{checks}/bash.x86_64.log")))
+            .respond_with(ResponseTemplate::new(200).set_body_string("5 tests passed\n"))
+            .mount(&server)
+            .await;
+        // An unreadable log still yields a row, with its URL.
+        Mock::given(method("GET"))
+            .and(path(format!("{checks}/bash.s390x.log")))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+
+        let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        session.metadata_mut().base_mut().document = Some(maintenance_document());
+        let uri = server.uri();
+        let with_userinfo = uri.replace("http://", "http://alice:s3cret@");
+        let args = matches(
+            &OpenQAOverview,
+            &[
+                "--export",
+                "--no-aggregated",
+                "--url-dashboard-qam",
+                &uri,
+                "--url-openqa",
+                &with_userinfo,
+                "--url-qam",
+                &with_userinfo,
+            ],
+        );
+        OpenQAOverview.call(&mut session, &args).await.unwrap();
+
+        let out = buf.contents();
+        assert!(!out.contains("alice") && !out.contains("s3cret"), "{out}");
+        let document = session.metadata().base().document.clone().unwrap();
+        let extra = &document.testing.openqa.expect("openqa exported").extra;
+        assert!(
+            !serde_json::to_string(extra).unwrap().contains("s3cret"),
+            "{extra:?}"
+        );
+        let version_url = extra["single_incidents"][0]["url"].as_str().unwrap();
+        assert!(
+            version_url.starts_with(&format!("{uri}/tests/overview?")),
+            "{version_url}"
+        );
+        let masked = uri.replace("http://", "http://***@");
+        let urls: Vec<&str> = extra["build_checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["url"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                format!("{masked}{checks}/bash.x86_64.log"),
+                format!("{masked}{checks}/bash.s390x.log"),
+            ]
+        );
     }
 
     /// The job-group list is large, so both openQA sections share one fetch.
