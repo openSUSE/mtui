@@ -795,7 +795,7 @@ async fn query_version_status(
         return Ok(VersionResult {
             version: version.to_string(),
             url: print_url,
-            status: "running".to_string(),
+            status: mtui_types::report_document::testing::OPENQA_ROW_RUNNING.to_string(),
             running_count: running,
             ..Default::default()
         });

@@ -10,10 +10,10 @@
 
 use mtui_datasources::openqa::kernel::KernelOpenQA;
 use mtui_types::OpenQAResult;
+use mtui_types::report_document::testing::{
+    KERNEL_BLOCK_BEGIN as BLOCK_BEGIN, KERNEL_BLOCK_END as BLOCK_END,
+};
 use mtui_types::report_document::{Regression, Req};
-
-const BLOCK_BEGIN: &str = "[mtui export: kernel openQA results - rewritten by every export]";
-const BLOCK_END: &str = "[end of mtui export]";
 
 /// Builds `testing.regression` from the kernel connectors' rendered result
 /// matrices, wrapped in marker lines so a re-export can find and replace it

@@ -9,6 +9,23 @@ use serde_json::Value;
 
 use super::{Req, Verdict};
 
+/// The line `export` opens its kernel openQA block in
+/// `testing.regression.comment` with.
+pub const KERNEL_BLOCK_BEGIN: &str =
+    "[mtui export: kernel openQA results - rewritten by every export]";
+/// The line that closes [`KERNEL_BLOCK_BEGIN`]'s block.
+pub const KERNEL_BLOCK_END: &str = "[end of mtui export]";
+
+/// The `testing.openqa` keys `export` parks the `openqa_overview` row sets
+/// under.
+pub const OPENQA_SINGLE_INCIDENTS: &str = "single_incidents";
+/// See [`OPENQA_SINGLE_INCIDENTS`].
+pub const OPENQA_AGGREGATED_UPDATES: &str = "aggregated_updates";
+/// See [`OPENQA_SINGLE_INCIDENTS`].
+pub const OPENQA_BUILD_CHECKS: &str = "build_checks";
+/// The `status` of an overview row whose openQA jobs were still running.
+pub const OPENQA_ROW_RUNNING: &str = "running";
+
 /// Grouped by the source of a result (`testing`).
 ///
 /// Schema-**open** (`additionalProperties: true`): `extra` preserves

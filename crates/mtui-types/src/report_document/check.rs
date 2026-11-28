@@ -1,0 +1,1001 @@
+//! What a report document still owes: the fields the template asks the tester
+//! to answer, the sections the workflow writes, and verdicts that contradict
+//! each other (errors), plus rows only the tester can explain (warnings).
+//!
+//! Pure: the caller supplies the workflow (the loaded template's; the document
+//! does not store it) and whether an install log exists.
+
+use std::fmt;
+
+use serde::ser::{Serialize, SerializeStruct, Serializer};
+use serde_json::Value;
+
+use super::testing::{
+    KERNEL_BLOCK_BEGIN, KERNEL_BLOCK_END, OPENQA_AGGREGATED_UPDATES, OPENQA_ROW_RUNNING,
+    OPENQA_SINGLE_INCIDENTS,
+};
+use super::{InstallCheck, ReportDocument, Req, Verdict};
+use crate::enums::Workflow;
+
+/// How much a [`Finding`] weighs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FindingSeverity {
+    /// Owed before the report is finished.
+    Error,
+    /// Needs the tester's explanation; mtui cannot judge it.
+    Warning,
+}
+
+impl FindingSeverity {
+    /// The wire spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warning => "warning",
+        }
+    }
+}
+
+impl fmt::Display for FindingSeverity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// What a [`Finding`] is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FindingCode {
+    /// An owed field is `null`, or a string that is empty or only whitespace.
+    Unanswered,
+    /// A section the workflow writes, or the tester fills, is absent.
+    MissingSection,
+    /// The report verdict is `PASSED` over a `FAILED` install or regression.
+    Contradiction,
+    /// The report verdict is `FAILED` with no comment saying why.
+    RejectReason,
+    /// An install check row that does not show the update installed.
+    InstallRow,
+    /// The regression comment holds only the kernel export's block.
+    ExportOnly,
+    /// A `PASSED` report over overview rows still running at export.
+    OpenqaRunning,
+    /// Install checks are recorded but no install log is.
+    NoInstallLog,
+}
+
+impl FindingCode {
+    /// Every code, errors first.
+    #[cfg(test)]
+    const ALL: [Self; 8] = [
+        Self::Unanswered,
+        Self::MissingSection,
+        Self::Contradiction,
+        Self::RejectReason,
+        Self::InstallRow,
+        Self::ExportOnly,
+        Self::OpenqaRunning,
+        Self::NoInstallLog,
+    ];
+
+    /// The code's severity.
+    #[must_use]
+    pub const fn severity(self) -> FindingSeverity {
+        match self {
+            Self::Unanswered | Self::MissingSection | Self::Contradiction | Self::RejectReason => {
+                FindingSeverity::Error
+            }
+            Self::InstallRow | Self::ExportOnly | Self::OpenqaRunning | Self::NoInstallLog => {
+                FindingSeverity::Warning
+            }
+        }
+    }
+
+    /// The wire spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unanswered => "unanswered",
+            Self::MissingSection => "missing-section",
+            Self::Contradiction => "contradiction",
+            Self::RejectReason => "reject-reason",
+            Self::InstallRow => "install-row",
+            Self::ExportOnly => "export-only",
+            Self::OpenqaRunning => "openqa-running",
+            Self::NoInstallLog => "no-install-log",
+        }
+    }
+}
+
+impl fmt::Display for FindingCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One thing the document still owes. `message` may quote document text
+/// (a refhost, a package name): sanitise it before printing. Serialises as
+/// `{code, severity, pointer, message}`, the severity the code's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    pub code: FindingCode,
+    /// RFC 6901 pointer to the field or section concerned.
+    pub pointer: String,
+    pub message: String,
+}
+
+impl Finding {
+    fn new(code: FindingCode, pointer: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            pointer: pointer.into(),
+            message: message.into(),
+        }
+    }
+
+    /// The finding's severity, its code's.
+    #[must_use]
+    pub const fn severity(&self) -> FindingSeverity {
+        self.code.severity()
+    }
+}
+
+impl Serialize for FindingCode {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl Serialize for Finding {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut s = serializer.serialize_struct("Finding", 4)?;
+        s.serialize_field("code", self.code.as_str())?;
+        s.serialize_field("severity", self.severity().as_str())?;
+        s.serialize_field("pointer", &self.pointer)?;
+        s.serialize_field("message", &self.message)?;
+        s.end()
+    }
+}
+
+/// Error and warning counts of a set of findings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+pub struct Tally {
+    pub errors: usize,
+    pub warnings: usize,
+}
+
+impl Tally {
+    /// Counts `findings` by severity.
+    #[must_use]
+    pub fn of(findings: &[Finding]) -> Self {
+        findings.iter().fold(Self::default(), |mut t, f| {
+            match f.severity() {
+                FindingSeverity::Error => t.errors += 1,
+                FindingSeverity::Warning => t.warnings += 1,
+            }
+            t
+        })
+    }
+}
+
+/// `1 error, 2 warnings`: the nouns agree with their counts.
+impl fmt::Display for Tally {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let noun =
+            |n: usize, one: &'static str, many: &'static str| if n == 1 { one } else { many };
+        write!(
+            f,
+            "{} {}, {} {}",
+            self.errors,
+            noun(self.errors, "error", "errors"),
+            self.warnings,
+            noun(self.warnings, "warning", "warnings")
+        )
+    }
+}
+
+/// The most running overview rows one `openqa-running` finding names.
+const MAX_ROWS_NAMED: usize = 3;
+
+/// Says which workflow a `missing-section` finding was judged under: the
+/// loaded template's, which the document does not store.
+fn judged_under(workflow: Workflow) -> String {
+    format!(
+        " [judged under the {workflow} workflow of the loaded template; set_workflow changes it]"
+    )
+}
+
+fn blank(text: &Req<String>) -> bool {
+    text.as_deref().is_none_or(|t| t.trim().is_empty())
+}
+
+/// Every finding about `doc` under `workflow`, errors first, each group in
+/// document order. The install-log warning needs a file read and is
+/// [`install_log_finding`]'s.
+#[must_use]
+pub fn check(doc: &ReportDocument, workflow: Workflow) -> Vec<Finding> {
+    let mut out = Vec::new();
+    owe_value(&mut out, "/verdict", doc.verdict.is_none());
+    if doc.verdict.0 == Some(Verdict::Failed) && blank(&doc.comment) {
+        out.push(Finding::new(
+            FindingCode::RejectReason,
+            "/comment",
+            "the report verdict is FAILED and no comment says why",
+        ));
+    }
+    for (key, issue) in doc.issues.iter().filter(|(_, i)| i.new != Some(true)) {
+        let base = format!("/issues/{key}");
+        owe_value(
+            &mut out,
+            &format!("{base}/reproducer"),
+            issue.reproducer.is_none(),
+        );
+        owe_value(&mut out, &format!("{base}/status"), issue.status.is_none());
+        owe_text(&mut out, &format!("{base}/comment"), &issue.comment);
+    }
+    if let Some(review) = &doc.review {
+        let source = &review.source;
+        owe_value(
+            &mut out,
+            "/review/source/new_version_or_package",
+            source.new_version_or_package.is_none(),
+        );
+        owe_value(
+            &mut out,
+            "/review/source/all_tracked_issues_documented",
+            source.all_tracked_issues_documented.is_none(),
+        );
+        owe_value(
+            &mut out,
+            "/review/source/untracked_changes",
+            source.untracked_changes.is_none(),
+        );
+        owe_text(&mut out, "/review/source/comment", &source.comment);
+        let log = &review.build_log;
+        owe_value(
+            &mut out,
+            "/review/build_log/test_suite_present",
+            log.test_suite_present.is_none(),
+        );
+        owe_value(
+            &mut out,
+            "/review/build_log/test_suite_sufficient",
+            log.test_suite_sufficient.is_none(),
+        );
+        if log.test_suite_present.0 == Some(true) {
+            owe_value(
+                &mut out,
+                "/review/build_log/test_suite_passed",
+                log.test_suite_passed.is_none(),
+            );
+        }
+        owe_text(&mut out, "/review/build_log/comment", &log.comment);
+    }
+    let testing = &doc.testing;
+    match &testing.install {
+        Some(install) => {
+            owe_value(
+                &mut out,
+                "/testing/install/verdict",
+                install.verdict.is_none(),
+            );
+            owe_text(&mut out, "/testing/install/comment", &install.comment);
+        }
+        None if workflow == Workflow::Manual => out.push(Finding::new(
+            FindingCode::MissingSection,
+            "/testing/install",
+            format!(
+                "absent: the manual workflow records its install checks here (export with \
+                 hosts){}",
+                judged_under(workflow)
+            ),
+        )),
+        None => {}
+    }
+    match &testing.regression {
+        Some(regression) => {
+            owe_value(
+                &mut out,
+                "/testing/regression/verdict",
+                regression.verdict.is_none(),
+            );
+            owe_text(&mut out, "/testing/regression/comment", &regression.comment);
+        }
+        None => {
+            let why = match workflow {
+                Workflow::Manual => {
+                    Some("absent: the manual workflow's regression summary goes here")
+                }
+                Workflow::Kernel => {
+                    Some("absent: the kernel workflow's export writes its openQA results here")
+                }
+                Workflow::Auto => None,
+            };
+            if let Some(why) = why {
+                out.push(Finding::new(
+                    FindingCode::MissingSection,
+                    "/testing/regression",
+                    format!("{why}{}", judged_under(workflow)),
+                ));
+            }
+        }
+    }
+    if doc.verdict.0 == Some(Verdict::Passed) {
+        let sub = [
+            ("install", testing.install.as_ref().map(|i| i.verdict.0)),
+            (
+                "regression",
+                testing.regression.as_ref().map(|r| r.verdict.0),
+            ),
+        ];
+        for (name, verdict) in sub {
+            if verdict == Some(Some(Verdict::Failed)) {
+                out.push(Finding::new(
+                    FindingCode::Contradiction,
+                    format!("/testing/{name}/verdict"),
+                    format!("{name} is FAILED while the report verdict is PASSED"),
+                ));
+            }
+        }
+    }
+
+    if let Some(install) = &testing.install {
+        for (index, row) in install.checks.iter().enumerate() {
+            if let Some(why) = install_row_problem(row) {
+                out.push(Finding::new(
+                    FindingCode::InstallRow,
+                    format!("/testing/install/checks/{index}"),
+                    format!("{}: {why}", row.refhost),
+                ));
+            }
+        }
+    }
+    if let Some(comment) = testing
+        .regression
+        .as_ref()
+        .and_then(|r| r.comment.as_deref())
+        && export_block_only(comment)
+    {
+        out.push(Finding::new(
+            FindingCode::ExportOnly,
+            "/testing/regression/comment",
+            "holds only the kernel export's block; add your own summary",
+        ));
+    }
+    if doc.verdict.0 == Some(Verdict::Passed)
+        && let Some(openqa) = &testing.openqa
+    {
+        let rows = running_rows(&openqa.extra);
+        if let Some(first) = rows.first() {
+            let mut named = rows
+                .iter()
+                .take(MAX_ROWS_NAMED)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            if rows.len() > MAX_ROWS_NAMED {
+                named.push_str(", …");
+            }
+            let noun = if rows.len() == 1 {
+                "row was"
+            } else {
+                "rows were"
+            };
+            out.push(Finding::new(
+                FindingCode::OpenqaRunning,
+                first.clone(),
+                format!(
+                    "{} openqa_overview {noun} still running at the last export, but the report \
+                     verdict is PASSED: {named}",
+                    rows.len()
+                ),
+            ));
+        }
+    }
+    out.sort_by_key(|f| f.code.severity());
+    out
+}
+
+/// The `no-install-log` warning: `doc` records install checks and
+/// `has_install_log` says no log backs them.
+#[must_use]
+pub fn install_log_finding(doc: &ReportDocument, has_install_log: bool) -> Option<Finding> {
+    let checks = doc.testing.install.as_ref()?;
+    (!checks.checks.is_empty() && !has_install_log).then(|| {
+        Finding::new(
+            FindingCode::NoInstallLog,
+            "/testing/install/checks",
+            "install checks are recorded but no install log was found",
+        )
+    })
+}
+
+/// An `unanswered` finding for an owed field that is `null`.
+fn owe_value(out: &mut Vec<Finding>, pointer: &str, unanswered: bool) {
+    if unanswered {
+        out.push(Finding::new(
+            FindingCode::Unanswered,
+            pointer,
+            "not answered",
+        ));
+    }
+}
+
+/// An `unanswered` finding for an owed string that is `null` or blank.
+fn owe_text(out: &mut Vec<Finding>, pointer: &str, text: &Req<String>) {
+    match text.as_deref() {
+        None => owe_value(out, pointer, true),
+        Some(t) if t.trim().is_empty() => out.push(Finding::new(
+            FindingCode::Unanswered,
+            pointer,
+            "empty or only whitespace",
+        )),
+        Some(_) => {}
+    }
+}
+
+/// Why `row` does not show the update installed, if it does not.
+fn install_row_problem(row: &InstallCheck) -> Option<String> {
+    match row.verdict.0 {
+        None => return Some("row verdict not answered".to_owned()),
+        Some(Verdict::Failed) => return Some("row verdict is FAILED".to_owned()),
+        Some(Verdict::Passed) => {}
+    }
+    if row.before.is_empty() && row.after.is_empty() {
+        return Some("no package listed before or after the update".to_owned());
+    }
+    if row.before == row.after {
+        return Some("no package version changed".to_owned());
+    }
+    row.before
+        .keys()
+        .find(|name| !row.after.contains_key(*name))
+        .map(|name| format!("package {name} is missing after the update"))
+}
+
+/// Whether `comment` holds the kernel export's marked block and nothing else.
+/// Finds the block the way the export's splice does: the first end marker and
+/// the last begin marker before it.
+fn export_block_only(comment: &str) -> bool {
+    let Some(end) = comment.find(KERNEL_BLOCK_END) else {
+        return false;
+    };
+    let Some(start) = comment[..end].rfind(KERNEL_BLOCK_BEGIN) else {
+        return false;
+    };
+    let outside = format!(
+        "{}{}",
+        &comment[..start],
+        &comment[end + KERNEL_BLOCK_END.len()..]
+    );
+    outside.trim().is_empty()
+}
+
+/// Pointers of the overview rows in `extra` whose `status` is running.
+fn running_rows(extra: &std::collections::BTreeMap<String, Value>) -> Vec<String> {
+    let running =
+        |row: &Value| row.get("status").and_then(Value::as_str) == Some(OPENQA_ROW_RUNNING);
+    let rows = |key: &str| {
+        extra
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+    };
+    let mut out: Vec<String> = rows(OPENQA_SINGLE_INCIDENTS)
+        .filter(|(_, row)| running(row))
+        .map(|(i, _)| format!("/testing/openqa/{OPENQA_SINGLE_INCIDENTS}/{i}"))
+        .collect();
+    for (g, group) in rows(OPENQA_AGGREGATED_UPDATES) {
+        let versions = group.get("versions").and_then(Value::as_array);
+        for (v, row) in versions.into_iter().flatten().enumerate() {
+            if running(row) {
+                out.push(format!(
+                    "/testing/openqa/{OPENQA_AGGREGATED_UPDATES}/{g}/versions/{v}"
+                ));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::fixtures::{MAINTENANCE_OBS, MAINTENANCE_OPENQA_L3, MAXIMAL, PI, SLFO_GITEA};
+
+    fn value(raw: &str) -> Value {
+        serde_json::from_str(raw).unwrap()
+    }
+
+    fn doc(v: &Value) -> ReportDocument {
+        v.to_string().parse().unwrap()
+    }
+
+    fn findings(v: &Value, workflow: Workflow) -> Vec<(FindingCode, String)> {
+        check(&doc(v), workflow)
+            .into_iter()
+            .map(|f| (f.code, f.pointer))
+            .collect()
+    }
+
+    fn has(v: &Value, workflow: Workflow, code: FindingCode, pointer: &str) -> bool {
+        findings(v, workflow).contains(&(code, pointer.to_owned()))
+    }
+
+    /// Answers every owed field a generated document leaves open.
+    fn answer(v: &mut Value) {
+        v["verdict"] = json!("PASSED");
+        for issue in v["issues"].as_object_mut().unwrap().values_mut() {
+            issue["reproducer"] = json!(false);
+            issue["status"] = json!("NOT_REPRODUCIBLE");
+            issue["comment"] = json!("checked the changelog");
+        }
+        if v["review"].is_object() {
+            let source = &mut v["review"]["source"];
+            for key in [
+                "new_version_or_package",
+                "all_tracked_issues_documented",
+                "untracked_changes",
+            ] {
+                if source[key].is_null() {
+                    source[key] = json!(false);
+                }
+            }
+            source["comment"] = json!("diff reviewed");
+            let log = &mut v["review"]["build_log"];
+            for key in [
+                "test_suite_present",
+                "test_suite_sufficient",
+                "test_suite_passed",
+            ] {
+                if log[key].is_null() {
+                    log[key] = json!(true);
+                }
+            }
+            log["comment"] = json!("build logs reviewed");
+        }
+    }
+
+    /// The maximal fixture with its one failed row dropped and its regression
+    /// passed: a manual report a tester has finished.
+    fn finished_manual() -> Value {
+        let mut v = value(MAXIMAL);
+        v["testing"]["install"]["checks"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        v["testing"]["regression"]["verdict"] = json!("PASSED");
+        v
+    }
+
+    fn block(body: &str) -> String {
+        format!("{KERNEL_BLOCK_BEGIN}\n{body}\n{KERNEL_BLOCK_END}")
+    }
+
+    fn finished_kernel() -> Value {
+        let mut v = value(MAINTENANCE_OBS);
+        answer(&mut v);
+        v["testing"]["regression"] = json!({
+            "verdict": "PASSED",
+            "comment": format!("no regression in the kernel runs\n\n{}", block("ltp: passed")),
+        });
+        v
+    }
+
+    fn finished_auto(raw: &str) -> Value {
+        let mut v = value(raw);
+        answer(&mut v);
+        v
+    }
+
+    #[test]
+    fn a_finished_report_of_each_workflow_has_no_finding() {
+        for (name, v, workflow) in [
+            ("manual", finished_manual(), Workflow::Manual),
+            ("kernel", finished_kernel(), Workflow::Kernel),
+            (
+                "auto obs",
+                finished_auto(MAINTENANCE_OPENQA_L3),
+                Workflow::Auto,
+            ),
+            ("auto gitea", finished_auto(SLFO_GITEA), Workflow::Auto),
+            ("auto pi", finished_auto(PI), Workflow::Auto),
+        ] {
+            assert_eq!(findings(&v, workflow), [], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_generated_report_owes_every_open_answer() {
+        let got = findings(&value(MAINTENANCE_OBS), Workflow::Auto);
+        let unanswered: Vec<&str> = got
+            .iter()
+            .filter(|(c, _)| *c == FindingCode::Unanswered)
+            .map(|(_, p)| p.as_str())
+            .collect();
+        assert_eq!(
+            unanswered,
+            [
+                "/verdict",
+                "/issues/bnc#1276308/reproducer",
+                "/issues/bnc#1276308/status",
+                "/issues/bnc#1276308/comment",
+                "/review/source/untracked_changes",
+                "/review/source/comment",
+                "/review/build_log/test_suite_sufficient",
+                "/review/build_log/comment",
+            ]
+        );
+        assert_eq!(got.len(), unanswered.len());
+    }
+
+    #[test]
+    fn a_whitespace_string_is_unanswered() {
+        let mut v = finished_manual();
+        v["testing"]["install"]["comment"] = json!(" \n\t");
+        assert!(has(
+            &v,
+            Workflow::Manual,
+            FindingCode::Unanswered,
+            "/testing/install/comment"
+        ));
+        let f = check(&doc(&v), Workflow::Manual);
+        assert_eq!(f[0].message, "empty or only whitespace");
+    }
+
+    #[test]
+    fn test_suite_passed_is_owed_only_while_a_test_suite_is_present() {
+        let pointer = "/review/build_log/test_suite_passed";
+        let mut v = finished_auto(MAINTENANCE_OBS);
+        v["review"]["build_log"]["test_suite_present"] = json!(false);
+        v["review"]["build_log"]["test_suite_passed"] = Value::Null;
+        assert!(!has(&v, Workflow::Auto, FindingCode::Unanswered, pointer));
+        v["review"]["build_log"]["test_suite_present"] = json!(true);
+        assert!(has(&v, Workflow::Auto, FindingCode::Unanswered, pointer));
+    }
+
+    #[test]
+    fn the_top_comment_reviewer_and_filed_issues_are_not_owed() {
+        let mut v = finished_manual();
+        v["comment"] = Value::Null;
+        v["people"]["reviewer"]["name"] = Value::Null;
+        let issue = &mut v["issues"]["bsc#1234567"];
+        assert_eq!(issue["new"], json!(true));
+        issue["reproducer"] = Value::Null;
+        issue["status"] = Value::Null;
+        issue["comment"] = json!(" ");
+        assert_eq!(findings(&v, Workflow::Manual), []);
+    }
+
+    #[test]
+    fn an_issue_nobody_filed_owes_its_answers() {
+        let mut v = finished_manual();
+        v["issues"]["bsc#1234567"]
+            .as_object_mut()
+            .unwrap()
+            .remove("new");
+        v["issues"]["bsc#1234567"]["status"] = Value::Null;
+        assert_eq!(
+            findings(&v, Workflow::Manual),
+            [(
+                FindingCode::Unanswered,
+                "/issues/bsc#1234567/status".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_report_without_review_has_no_review_finding() {
+        let v = value(PI);
+        assert!(v.get("review").is_none());
+        assert!(
+            findings(&v, Workflow::Auto)
+                .iter()
+                .all(|(_, p)| !p.starts_with("/review"))
+        );
+    }
+
+    #[test]
+    fn a_missing_section_depends_on_the_workflow() {
+        let mut v = finished_manual();
+        let testing = v["testing"].as_object_mut().unwrap();
+        testing.remove("install");
+        testing.remove("regression");
+        let missing = |workflow| -> Vec<String> {
+            findings(&v, workflow)
+                .into_iter()
+                .filter(|(c, _)| *c == FindingCode::MissingSection)
+                .map(|(_, p)| p)
+                .collect()
+        };
+        assert_eq!(
+            missing(Workflow::Manual),
+            ["/testing/install", "/testing/regression"]
+        );
+        assert_eq!(missing(Workflow::Kernel), ["/testing/regression"]);
+        assert_eq!(missing(Workflow::Auto), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_missing_section_names_the_workflow_it_was_judged_under() {
+        let mut v = finished_manual();
+        v["testing"] = json!({});
+        let f = check(&doc(&v), Workflow::Kernel);
+        assert_eq!(
+            f[0].message,
+            "absent: the kernel workflow's export writes its openQA results here [judged \
+             under the kernel workflow of the loaded template; set_workflow changes it]"
+        );
+    }
+
+    #[test]
+    fn many_running_rows_are_named_up_to_a_bound() {
+        let mut v = finished_auto(MAINTENANCE_OPENQA_L3);
+        let rows: Vec<Value> = (0..5)
+            .map(|_| json!({"version": "12", "status": OPENQA_ROW_RUNNING}))
+            .collect();
+        v["testing"]["openqa"][OPENQA_SINGLE_INCIDENTS] = json!(rows);
+        let f = check(&doc(&v), Workflow::Auto);
+        assert_eq!(f.len(), 1);
+        assert!(
+            f[0].message.starts_with("5 openqa_overview rows"),
+            "{}",
+            f[0].message
+        );
+        assert!(
+            f[0].message.ends_with("single_incidents/2, …"),
+            "{}",
+            f[0].message
+        );
+    }
+
+    #[test]
+    fn a_finding_serialises_with_its_codes_severity() {
+        let f = check(&doc(&value(MAXIMAL)), Workflow::Manual);
+        assert_eq!(
+            serde_json::to_value(&f[0]).unwrap(),
+            json!({
+                "code": "contradiction",
+                "severity": "error",
+                "pointer": "/testing/regression/verdict",
+                "message": "regression is FAILED while the report verdict is PASSED",
+            })
+        );
+    }
+
+    #[test]
+    fn an_empty_testing_object_is_missing_its_sections() {
+        let mut v = finished_manual();
+        v["testing"] = json!({});
+        assert!(has(
+            &v,
+            Workflow::Manual,
+            FindingCode::MissingSection,
+            "/testing/install"
+        ));
+    }
+
+    #[test]
+    fn a_passed_verdict_over_a_failed_part_is_a_contradiction() {
+        let v = value(MAXIMAL);
+        assert!(has(
+            &v,
+            Workflow::Manual,
+            FindingCode::Contradiction,
+            "/testing/regression/verdict"
+        ));
+        let mut v = finished_manual();
+        v["testing"]["install"]["verdict"] = json!("FAILED");
+        assert!(has(
+            &v,
+            Workflow::Manual,
+            FindingCode::Contradiction,
+            "/testing/install/verdict"
+        ));
+        v["verdict"] = json!("FAILED");
+        assert!(
+            !findings(&v, Workflow::Manual)
+                .iter()
+                .any(|(c, _)| *c == FindingCode::Contradiction)
+        );
+    }
+
+    #[test]
+    fn a_failed_report_needs_a_reason() {
+        let mut v = finished_manual();
+        v["verdict"] = json!("FAILED");
+        assert!(!has(
+            &v,
+            Workflow::Manual,
+            FindingCode::RejectReason,
+            "/comment"
+        ));
+        v["comment"] = json!("  ");
+        assert!(has(
+            &v,
+            Workflow::Manual,
+            FindingCode::RejectReason,
+            "/comment"
+        ));
+        v["comment"] = Value::Null;
+        assert!(has(
+            &v,
+            Workflow::Manual,
+            FindingCode::RejectReason,
+            "/comment"
+        ));
+    }
+
+    #[test]
+    fn an_install_row_that_shows_no_update_is_a_warning() {
+        let row = "/testing/install/checks/0";
+        let base = finished_manual();
+        assert!(!has(&base, Workflow::Manual, FindingCode::InstallRow, row));
+        let cases: [(&str, Value); 5] = [
+            ("verdict", json!({"verdict": null})),
+            ("failed", json!({"verdict": "FAILED"})),
+            (
+                "unchanged",
+                json!({"after": {"examplepkg": "1.2.2-1.1.x86_64"}}),
+            ),
+            ("empty", json!({"before": {}, "after": {}})),
+            (
+                "removed",
+                json!({"after": {"examplepkg-devel": "1.2.3-1.1.x86_64"}}),
+            ),
+        ];
+        for (name, patch) in cases {
+            let mut v = base.clone();
+            for (k, val) in patch.as_object().unwrap() {
+                v["testing"]["install"]["checks"][0][k] = val.clone();
+            }
+            assert!(
+                has(&v, Workflow::Manual, FindingCode::InstallRow, row),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_install_row_message_names_the_refhost_and_the_reason() {
+        let mut v = finished_manual();
+        v["testing"]["install"]["checks"][0]["after"] = json!({});
+        let f = check(&doc(&v), Workflow::Manual);
+        assert_eq!(
+            f[0].message,
+            "host-x86-1.suse.de: package examplepkg is missing after the update"
+        );
+        assert_eq!(f[0].severity(), FindingSeverity::Warning);
+    }
+
+    #[test]
+    fn a_regression_comment_of_only_the_export_block_is_a_warning() {
+        let pointer = "/testing/regression/comment";
+        let mut v = finished_kernel();
+        assert!(!has(&v, Workflow::Kernel, FindingCode::ExportOnly, pointer));
+        v["testing"]["regression"]["comment"] = json!(format!("\n{}\n", block("ltp: passed")));
+        assert!(has(&v, Workflow::Kernel, FindingCode::ExportOnly, pointer));
+        v["testing"]["regression"]["comment"] =
+            json!(format!("{}\nchecked by hand", block("ltp: passed")));
+        assert!(!has(&v, Workflow::Kernel, FindingCode::ExportOnly, pointer));
+    }
+
+    #[test]
+    fn a_passed_report_over_a_running_overview_row_is_a_warning() {
+        let mut v = finished_auto(MAINTENANCE_OPENQA_L3);
+        v["testing"]["openqa"][OPENQA_SINGLE_INCIDENTS] = json!([
+            {"version": "12-SP5", "status": "passed"},
+            {"version": "12", "status": OPENQA_ROW_RUNNING},
+        ]);
+        v["testing"]["openqa"][OPENQA_AGGREGATED_UPDATES] = json!([
+            {"group": "core", "versions": [{"version": "12", "status": OPENQA_ROW_RUNNING}]},
+        ]);
+        let running: Vec<Finding> = check(&doc(&v), Workflow::Auto)
+            .into_iter()
+            .filter(|f| f.code == FindingCode::OpenqaRunning)
+            .collect();
+        assert_eq!(running.len(), 1, "one finding however many rows run");
+        assert_eq!(running[0].pointer, "/testing/openqa/single_incidents/1");
+        assert_eq!(
+            running[0].message,
+            "2 openqa_overview rows were still running at the last export, but the report \
+             verdict is PASSED: /testing/openqa/single_incidents/1, \
+             /testing/openqa/aggregated_updates/0/versions/0"
+        );
+        v["verdict"] = json!("FAILED");
+        v["comment"] = json!("openQA still running");
+        assert!(
+            !findings(&v, Workflow::Auto)
+                .iter()
+                .any(|(c, _)| *c == FindingCode::OpenqaRunning)
+        );
+    }
+
+    #[test]
+    fn recorded_install_checks_without_a_log_are_a_warning() {
+        let manual = doc(&finished_manual());
+        assert_eq!(
+            install_log_finding(&manual, false).map(|f| (f.code, f.pointer)),
+            Some((
+                FindingCode::NoInstallLog,
+                "/testing/install/checks".to_owned()
+            ))
+        );
+        assert_eq!(install_log_finding(&manual, true), None);
+        let mut v = finished_manual();
+        v["testing"]["install"]["checks"] = json!([]);
+        assert_eq!(install_log_finding(&doc(&v), false), None);
+        assert_eq!(install_log_finding(&doc(&finished_kernel()), false), None);
+    }
+
+    #[test]
+    fn errors_come_before_warnings() {
+        let f = check(&doc(&value(MAXIMAL)), Workflow::Manual);
+        let first_warning = f
+            .iter()
+            .position(|f| f.severity() == FindingSeverity::Warning)
+            .unwrap();
+        assert!(
+            f[..first_warning]
+                .iter()
+                .all(|f| f.severity() == FindingSeverity::Error)
+        );
+        assert!(
+            f[first_warning..]
+                .iter()
+                .all(|f| f.severity() == FindingSeverity::Warning)
+        );
+        assert!(first_warning > 0);
+    }
+
+    #[test]
+    fn the_tally_counts_by_severity_and_agrees_in_number() {
+        let f = check(&doc(&value(MAXIMAL)), Workflow::Manual);
+        let tally = Tally::of(&f);
+        assert_eq!(
+            tally,
+            Tally {
+                errors: 1,
+                warnings: 1
+            }
+        );
+        assert_eq!(tally.to_string(), "1 error, 1 warning");
+        assert_eq!(
+            Tally {
+                errors: 0,
+                warnings: 2
+            }
+            .to_string(),
+            "0 errors, 2 warnings"
+        );
+    }
+
+    #[test]
+    fn each_code_has_its_severity_and_spelling() {
+        for code in FindingCode::ALL {
+            assert_eq!(
+                serde_json::to_value(code).unwrap(),
+                json!(code.as_str()),
+                "{code}"
+            );
+        }
+        let errors: Vec<&str> = FindingCode::ALL
+            .into_iter()
+            .filter(|c| c.severity() == FindingSeverity::Error)
+            .map(FindingCode::as_str)
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                "unanswered",
+                "missing-section",
+                "contradiction",
+                "reject-reason"
+            ]
+        );
+    }
+}
