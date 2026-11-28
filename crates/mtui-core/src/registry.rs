@@ -153,6 +153,7 @@ pub fn register_all() -> Registry {
     registry.register(Arc::new(commands::ListBugs));
     registry.register(Arc::new(commands::ListMetadata));
     registry.register(Arc::new(commands::ListHosts));
+    registry.register(Arc::new(commands::CheckHosts));
     registry.register(Arc::new(commands::ListTimeout));
     registry.register(Arc::new(commands::ListUpdateCommands));
     registry.register(Arc::new(commands::ListSessions));
@@ -329,9 +330,9 @@ mod tests {
     fn register_all_command_count() {
         // 9 Wave 1 + 14 Wave 2 + 18 Wave 3 + 12 Wave 4 + 4 follow-ups
         // (export, list_refhosts, load_template, list_locks) + reload_openqa +
-        // set_workflow + openqa_summary + review_state + 3 REPL-only (help, edit, teregen_login)
-        // = 64.
-        assert_eq!(register_all().names().count(), 64);
+        // set_workflow + openqa_summary + review_state + check_hosts + 3 REPL-only
+        // (help, edit, teregen_login) = 65.
+        assert_eq!(register_all().names().count(), 65);
     }
 
     #[test]
