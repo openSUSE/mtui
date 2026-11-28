@@ -94,6 +94,16 @@ pub enum TeregenV2Error {
 /// `CommandError`.
 pub(crate) const MAX_DETAIL_LEN: usize = 2048;
 
+/// Pointers kept in [`TeregenV2WriteError::Invalid`]; the rest are counted.
+pub(crate) const MAX_POINTERS: usize = 20;
+
+/// Characters kept of each pointer in [`TeregenV2WriteError::Invalid`].
+pub(crate) const MAX_POINTER_LEN: usize = 200;
+
+/// Bytes the quoted pointers of [`TeregenV2WriteError::Invalid`] may take,
+/// leaving room for the `(+N more)` tail within [`MAX_DETAIL_LEN`].
+const POINTER_LIST_BUDGET: usize = MAX_DETAIL_LEN - 32;
+
 /// The precondition governing a [`TeregenV2::upload_document`] write.
 ///
 /// Named, not an `Option`, so an update cannot accidentally go out
@@ -182,10 +192,18 @@ pub enum TeregenV2WriteError {
     /// `422 {"error":"invalid document","pointers":[…]}` — schema validation
     /// failed. The server checks this *before* the precondition, so it can mask
     /// a genuine `412`.
-    #[error("the document failed schema validation: {}", pointers.join(", "))]
+    #[error(
+        "the document failed schema validation: {}",
+        render_pointers(pointers, *omitted)
+    )]
     Invalid {
-        /// RFC 6901 pointers naming the offending locations, verbatim.
+        /// RFC 6901 pointers naming the offending locations, in server order,
+        /// each sanitised to one line of at most 200 characters; at most 20
+        /// are kept, and only as many as fit 2048 bytes once quoted.
         pointers: Vec<String>,
+        /// How many further entries the server sent: those past the bounds
+        /// and those that are not strings.
+        omitted: usize,
     },
 
     /// `428 {"error":"precondition required"}` — an unconditional update
@@ -534,16 +552,8 @@ impl TeregenV2 {
                 let bytes = read_body_capped(response, MAX_API_BODY)
                     .await
                     .unwrap_or_default();
-                let pointers = serde_json::from_slice::<serde_json::Value>(&bytes)
-                    .ok()
-                    .and_then(|v| v.get("pointers").and_then(|p| p.as_array().cloned()))
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(str::to_owned))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                Err(TeregenV2WriteError::Invalid { pointers })
+                let (pointers, omitted) = invalid_pointers(&bytes);
+                Err(TeregenV2WriteError::Invalid { pointers, omitted })
             }
             428 => Err(TeregenV2WriteError::PreconditionRequired),
             // Conservative fallback: an unrecognised body reads as
@@ -825,6 +835,54 @@ fn error_detail(bytes: &[u8]) -> String {
     cap_detail(&sanitize_external(&detail, None).replace(['\n', '\t'], " "))
 }
 
+/// The `pointers` of a 422 body, each cleaned to one line and the list
+/// bounded, and how many entries were not kept (non-strings included).
+fn invalid_pointers(bytes: &[u8]) -> (Vec<String>, usize) {
+    let entries = serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|v| v.get("pointers").and_then(|p| p.as_array().cloned()))
+        .unwrap_or_default();
+    let mut kept = Vec::new();
+    let mut used = 0;
+    for pointer in entries.iter().filter_map(serde_json::Value::as_str) {
+        let pointer = clean_pointer(pointer);
+        let cost = format!("{pointer:?}").len() + ", ".len();
+        if kept.len() == MAX_POINTERS || used + cost > POINTER_LIST_BUDGET {
+            break;
+        }
+        used += cost;
+        kept.push(pointer);
+    }
+    let omitted = entries.len() - kept.len();
+    (kept, omitted)
+}
+
+/// One 422 pointer as a single printable line of at most [`MAX_POINTER_LEN`]
+/// kept characters, marked where cut.
+fn clean_pointer(pointer: &str) -> String {
+    sanitize_external(pointer, Some(MAX_POINTER_LEN)).replace(['\n', '\t'], " ")
+}
+
+/// The pointers of [`TeregenV2WriteError::Invalid`], each quoted so a comma or
+/// an empty one cannot pass for a separator, then the count not shown.
+fn render_pointers(pointers: &[String], omitted: usize) -> String {
+    if pointers.is_empty() && omitted == 0 {
+        return "(TeReGen named no location)".to_owned();
+    }
+    let mut out = pointers
+        .iter()
+        .map(|p| format!("{p:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if omitted > 0 {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&format!("(+{omitted} more)"));
+    }
+    out
+}
+
 /// `text` cut to [`MAX_DETAIL_LEN`] on a char boundary.
 pub(crate) fn cap_detail(text: &str) -> String {
     text[..text.floor_char_boundary(MAX_DETAIL_LEN)].to_owned()
@@ -860,6 +918,93 @@ mod tests {
         assert_eq!(
             error_detail("plain \u{1b}[31mbo\tdy".as_bytes()),
             "plain bo dy"
+        );
+    }
+
+    fn invalid(body: serde_json::Value) -> String {
+        let (pointers, omitted) = invalid_pointers(body.to_string().as_bytes());
+        TeregenV2WriteError::Invalid { pointers, omitted }.to_string()
+    }
+
+    /// Mutation caught: joining the pointers unquoted, which renders the empty
+    /// one as `, ,` and lets the others forge a count and an entry.
+    #[test]
+    fn invalid_pointers_cannot_forge_entries() {
+        assert_eq!(
+            invalid(serde_json::json!({"pointers": [
+                "\u{1b}[2J", "/a, +99 more", "/b\", \"/x", "/c"
+            ]})),
+            r#"the document failed schema validation: "", "/a, +99 more", "/b\", \"/x", "/c""#
+        );
+    }
+
+    /// Mutation caught: dropping non-string entries without counting them.
+    #[test]
+    fn invalid_non_string_pointers_are_counted() {
+        assert_eq!(
+            invalid(serde_json::json!({"pointers": ["/a", 5, null]})),
+            r#"the document failed schema validation: "/a" (+2 more)"#
+        );
+        assert_eq!(
+            invalid(serde_json::json!({"pointers": [5]})),
+            "the document failed schema validation: (+1 more)"
+        );
+    }
+
+    /// Mutation caught: rendering a missing list as nothing after the colon.
+    #[test]
+    fn invalid_without_pointers_says_so() {
+        for body in [
+            serde_json::json!({"error": "invalid document"}),
+            serde_json::json!({"pointers": "/a"}),
+            serde_json::json!({"pointers": []}),
+        ] {
+            assert_eq!(
+                invalid(body.clone()),
+                "the document failed schema validation: (TeReGen named no location)",
+                "{body}"
+            );
+        }
+    }
+
+    /// Mutation caught: dropping the count cap keeps all 25 pointers.
+    #[test]
+    fn invalid_pointers_are_capped_in_number() {
+        let pointers: Vec<String> = (0..MAX_POINTERS + 5).map(|i| format!("/{i}")).collect();
+        let (kept, omitted) = invalid_pointers(
+            serde_json::json!({ "pointers": pointers })
+                .to_string()
+                .as_bytes(),
+        );
+        assert_eq!(kept, pointers[..MAX_POINTERS]);
+        assert_eq!(omitted, 5);
+    }
+
+    /// Mutations caught: dropping the per-pointer cap keeps a pointer whole;
+    /// dropping the list budget renders past [`MAX_DETAIL_LEN`].
+    #[test]
+    fn invalid_pointers_are_capped_in_length_and_in_total() {
+        let pointers: Vec<String> = (0..MAX_POINTERS)
+            .map(|i| format!("/{i}/{}", "x".repeat(1000)))
+            .collect();
+        let (kept, omitted) = invalid_pointers(
+            serde_json::json!({ "pointers": pointers })
+                .to_string()
+                .as_bytes(),
+        );
+        assert!(!kept.is_empty() && omitted > 0, "{} {omitted}", kept.len());
+        assert_eq!(kept.len() + omitted, MAX_POINTERS);
+        for p in &kept {
+            let cut = p
+                .strip_suffix(mtui_types::sanitize::TRUNCATION_MARK)
+                .unwrap_or_else(|| panic!("{p}"));
+            assert_eq!(cut.chars().count(), MAX_POINTER_LEN, "{p}");
+        }
+        let rendered = render_pointers(&kept, omitted);
+        assert!(rendered.len() <= MAX_DETAIL_LEN, "{}", rendered.len());
+        assert!(
+            rendered.ends_with(&format!(" (+{omitted} more)")),
+            "{rendered}"
         );
     }
 

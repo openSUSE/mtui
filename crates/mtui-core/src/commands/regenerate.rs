@@ -15,7 +15,6 @@ use crate::commands::apicall::teregen_client;
 use crate::commands::support::{
     document_edits_guard, one_line, require_update, template_completion,
 };
-use crate::display::sanitize_external;
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
 use crate::template_scope::canonical_template_name;
@@ -432,7 +431,7 @@ fn is_job_id(id: &str) -> bool {
 fn print_refusal(session: &mut Session, error: &str, force: bool, ignore_inconsistent: bool) {
     session.display.println(&format!(
         "Regeneration refused: {}",
-        sanitize_external(error, Some(500))
+        one_line(error, Some(500))
     ));
     println_retry_hint(session, force, ignore_inconsistent);
 }
@@ -441,7 +440,7 @@ fn print_refusal(session: &mut Session, error: &str, force: bool, ignore_inconsi
 fn print_failure(session: &mut Session, rrid: &str, failed: &str) {
     session.display.println(&format!(
         "Regeneration request for {rrid} failed: {}",
-        sanitize_external(failed, Some(500))
+        one_line(failed, Some(500))
     ));
 }
 
@@ -580,6 +579,41 @@ mod tests {
             );
             assert!(out.contains("Retry with --force"), "{flags:?}: {out}");
         }
+    }
+
+    /// TeReGen's refusal text stays on the refusal line. Mutation caught: a
+    /// newline in it forging a second line.
+    #[tokio::test]
+    async fn a_refusal_reason_is_one_line() {
+        let out = regenerate_output(
+            ResponseTemplate::new(409)
+                .set_body_json(serde_json::json!({"error": "edited\nRetry with nothing"})),
+            &["--no-wait"],
+        )
+        .await;
+        assert!(
+            out.contains("Regeneration refused: edited Retry with nothing\n"),
+            "{out:?}"
+        );
+    }
+
+    /// TeReGen's failure text stays on the failure line. Mutation caught: a
+    /// newline in it forging a second line.
+    #[tokio::test]
+    async fn a_failure_reason_is_one_line() {
+        let out = regenerate_output(
+            ResponseTemplate::new(500)
+                .set_body_json(serde_json::json!({"error": "db\nRegeneration refused: forged"})),
+            &["--no-wait"],
+        )
+        .await;
+        assert!(
+            out.contains(
+                "Regeneration request for SUSE:Maintenance:1:1 failed: TeReGen answered \
+                 500 Internal Server Error: db Regeneration refused: forged"
+            ),
+            "{out:?}"
+        );
     }
 
     /// A 500 or a validator's 400 is a failed request: no flag lifts it, so no

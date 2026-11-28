@@ -190,6 +190,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- `commit` cleans the pointers TeReGen names when it refuses a document as
+  invalid: escape sequences, control characters and bidirectional overrides
+  are dropped and a newline shows as a space, so each pointer stays on one
+  line. Each is quoted, so a comma in one or an empty one cannot pass for
+  another entry; at most 20 are shown, each cut to 200 characters and the
+  whole list to 2048 bytes, and the rest, with any entry that is not text,
+  are counted as `(+N more)`. A refusal that names no location says so.
+  `regenerate`'s refusal and failure lines likewise keep TeReGen's text on
+  one line.
 - A config file that fails to parse is now reported by file, line, column and
   reason only, without quoting the offending source line, so a mistake on
   `[gitea] token` or `[slack] token` no longer prints the token to the terminal
