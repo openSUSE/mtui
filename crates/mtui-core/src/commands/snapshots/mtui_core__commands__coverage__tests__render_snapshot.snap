@@ -2,7 +2,7 @@
 source: crates/mtui-core/src/commands/coverage.rs
 expression: "render(&report, Workflow::Auto, None).join(\"\\n\")"
 ---
-WARNING: 1 test platforms could not be read from the document; nothing is matched against them
+WARNING: 1 test platform could not be read from the document; nothing is matched against it
 install coverage: 6 slots: 2 checked, 2 owed, 1 no-refhost, 0 not expected, 1 unreadable; 2 unmatched checks
   owed          sles 15 5 aarch64
   owed          sles 15 5 ppc64le

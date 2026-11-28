@@ -278,6 +278,10 @@ fn assess(
     CoverageReport { rows, unmatched }
 }
 
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
 /// The reply: warnings first, then a summary, the rows, the checks that count
 /// for no slot and what the workflow means for them. Every line passes through
 /// [`one_line`], as the document and the inventory supply most of its text.
@@ -295,20 +299,27 @@ fn render(
     }
     let unreadable = report.count(|s| *s == SlotState::Unreadable);
     if unreadable > 0 {
+        let (them, s) = if unreadable == 1 {
+            ("it", "")
+        } else {
+            ("them", "s")
+        };
         lines.push(format!(
-            "WARNING: {unreadable} test platforms could not be read from the document; \
-             nothing is matched against them"
+            "WARNING: {unreadable} test platform{s} could not be read from the document; \
+             nothing is matched against {them}"
         ));
     }
+    let slots = report.rows.len();
+    let unmatched = report.unmatched.len();
     lines.push(format!(
-        "install coverage: {} slots: {} checked, {} owed, {} no-refhost, {} not expected, \
-         {unreadable} unreadable; {} unmatched checks",
-        report.rows.len(),
+        "install coverage: {slots} slot{}: {} checked, {} owed, {} no-refhost, {} not expected, \
+         {unreadable} unreadable; {unmatched} unmatched check{}",
+        plural(slots),
         report.count(|s| matches!(s, SlotState::Checked { .. })),
         report.count(|s| *s == SlotState::Owed),
         report.count(|s| *s == SlotState::NoRefhost),
         report.count(|s| *s == SlotState::NotExpected),
-        report.unmatched.len()
+        plural(unmatched)
     ));
     for row in &report.rows {
         let mut line = format!("  {:<12}  {} {}", row.state.label(), row.platform, row.arch);
@@ -697,10 +708,44 @@ mod tests {
         let out = render(&report, Workflow::Manual, None);
         assert_eq!(
             out[0],
-            "WARNING: 1 test platforms could not be read from the document; nothing is \
-             matched against them"
+            "WARNING: 1 test platform could not be read from the document; nothing is \
+             matched against it"
         );
         assert!(out[1].contains(" 1 unreadable;"), "{out:?}");
+    }
+
+    /// Counted nouns: singular for one, plural otherwise.
+    #[test]
+    fn counted_nouns_agree_with_their_count() {
+        let store = fixture_inventory();
+        let one = assess(
+            &obs_doc(vec![sles155(&["x86_64"])], vec![check("stray.example.com")]),
+            Some(&store),
+            Workflow::Manual,
+        );
+        assert_eq!(
+            render(&one, Workflow::Manual, None)[0],
+            "install coverage: 1 slot: 0 checked, 1 owed, 0 no-refhost, 0 not expected, \
+             0 unreadable; 1 unmatched check"
+        );
+        let two = assess(
+            &obs_doc(
+                vec![sles155(&[]), sles155(&[""]), sles155(&["s390x"])],
+                vec![check("stray.example.com"), check("other.example.com")],
+            ),
+            Some(&store),
+            Workflow::Manual,
+        );
+        let out = render(&two, Workflow::Manual, None);
+        assert_eq!(
+            out[..2],
+            [
+                "WARNING: 2 test platforms could not be read from the document; nothing is \
+                 matched against them",
+                "install coverage: 3 slots: 0 checked, 0 owed, 1 no-refhost, 0 not expected, \
+                 2 unreadable; 2 unmatched checks",
+            ]
+        );
     }
 
     /// A base that does not survive the query (here a `;` splits the segment)
