@@ -12,12 +12,11 @@
 use std::collections::BTreeMap;
 
 use mtui_datasources::OpenQAOverviewResult;
+use mtui_types::report_document::testing::{
+    OPENQA_AGGREGATED_UPDATES as AGGREGATED_UPDATES_KEY, OPENQA_BUILD_CHECKS as BUILD_CHECKS_KEY,
+    OPENQA_SINGLE_INCIDENTS as SINGLE_INCIDENTS_KEY,
+};
 use serde_json::Value;
-
-/// Named `testing.openqa.extra` keys the three row sets park under.
-const SINGLE_INCIDENTS_KEY: &str = "single_incidents";
-const AGGREGATED_UPDATES_KEY: &str = "aggregated_updates";
-const BUILD_CHECKS_KEY: &str = "build_checks";
 
 /// Builds the `testing.openqa.extra` entries for `overview`'s row sets.
 ///
@@ -98,6 +97,47 @@ mod tests {
         assert_eq!(
             extra[SINGLE_INCIDENTS_KEY][0]["version"],
             Value::String("15-SP5".into())
+        );
+    }
+
+    /// The rows as this module writes them, not as a test spells them, are what
+    /// the report check reads.
+    #[test]
+    fn the_report_check_reads_running_rows_as_written_here() {
+        use mtui_types::Workflow;
+        use mtui_types::report_document::check::{FindingCode, check};
+        use mtui_types::report_document::testing::OPENQA_ROW_RUNNING;
+        use mtui_types::report_document::{ReportDocument, Req, Verdict};
+
+        let running = || VersionResult {
+            version: "12".into(),
+            status: OPENQA_ROW_RUNNING.into(),
+            ..Default::default()
+        };
+        let overview = OpenQAOverviewResult {
+            single_incidents: vec![running()],
+            aggregated_updates: vec![GroupResult {
+                group: "core".into(),
+                versions: vec![running()],
+            }],
+            ..Default::default()
+        };
+        let mut doc: ReportDocument = mtui_types::fixtures::MAINTENANCE_OPENQA_L3.parse().unwrap();
+        doc.verdict = Req(Some(Verdict::Passed));
+        doc.testing
+            .openqa
+            .get_or_insert_with(Default::default)
+            .extra
+            .extend(openqa_extra_from_overview(&overview));
+        let running: Vec<_> = check(&doc, Workflow::Auto)
+            .into_iter()
+            .filter(|f| f.code == FindingCode::OpenqaRunning)
+            .collect();
+        assert_eq!(running.len(), 1);
+        assert!(
+            running[0].message.starts_with("2 openqa_overview rows"),
+            "{}",
+            running[0].message
         );
     }
 
