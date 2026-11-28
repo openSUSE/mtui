@@ -442,17 +442,17 @@ and nothing is written there.
   inventory resolves for that slot with the testplatform query `add_host`
   builds: `checked` (with the host), `no-refhost`, `owed`, `not expected` (an
   uncovered slot in the kernel workflow, which records no install check) or
-  `unreadable` (the platform's base, addon or archs could not be read back,
-  so nothing is matched against it; a warning line comes first). Unlike
+  `unreadable` (the platform's base, addon or archs could not be read back, so
+  nothing is matched against it; a warning line comes first). Unlike
   `add_host`, which draws one host for identical queries, every declared
-  platform and arch gets its own row. A check counts for one slot at most;
-  the checks that count for none are listed with the reason: the inventory
-  is unavailable, the host is not in it, the host serves no declared slot, or
+  platform and arch gets its own row. A check counts for one slot at most; the
+  checks that count for none are listed with the reason: the inventory is
+  unavailable, the host is not in it, the host serves no declared slot, or
   every slot it serves is counted for another check. It contacts no host and
-  does not judge what a check shows. A report with no declared platforms is
-  an error, never "nothing owed"; when the inventory cannot be read, the
-  first line says so and no slot is `checked` or `no-refhost`. In the auto workflow openQA
-  install jobs are not counted against the slots.
+  does not judge what a check shows. A report with no declared platforms is an
+  error, never "nothing owed"; when the inventory cannot be read, the first
+  line says so and no slot is `checked` or `no-refhost`. In the auto workflow
+  openQA install jobs are not counted against the slots.
 - The `openqa_overview` and `openqa_jobs` tools hide their operator override
   flags (`--url-openqa`, `--url-dashboard-qam`, `--url-qam`, `--test-pattern`,
   `--no-fetch`, #410): a headless client uses the operator's configured
