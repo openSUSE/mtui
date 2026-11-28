@@ -257,8 +257,15 @@ pub async fn incident_jobs(
     }
     let query = format!("build={}", urlencoding::encode(build));
     let openqa_trimmed = oqa.base_url().as_str().trim_end_matches('/').to_owned();
-    let (fetched, complete) =
-        fetch_all_jobs(oqa, &query, &openqa_trimmed, MAX_INCIDENT_JOBS, |_| false).await?;
+    let (fetched, complete) = fetch_all_jobs(
+        oqa,
+        &query,
+        &openqa_trimmed,
+        MAX_INCIDENT_JOBS,
+        OqaSearchError::from,
+        |_| false,
+    )
+    .await?;
 
     // Newest first, so the first non-obsoleted job seen of each scenario is
     // its latest.
@@ -387,13 +394,15 @@ fn failed_modules(job: &serde_json::Value) -> Option<Vec<String>> {
 /// `limit` per page is still read to the end. It stops incomplete when a page
 /// has no job ids or `before` does not move to older jobs (the next page could
 /// not be asked for), or past `cap` jobs; then the newest `cap` jobs read
-/// are kept. It stops complete as soon as
+/// are kept. A failed request is turned into an error by `describe`. It
+/// stops complete as soon as
 /// `enough` says the jobs read so far answer the caller.
 async fn fetch_all_jobs(
     oqa: &ruoqa::Client,
     query: &str,
     openqa_trimmed: &str,
     cap: usize,
+    describe: fn(ruoqa::Error) -> OqaSearchError,
     mut enough: impl FnMut(&[FetchedJob]) -> bool,
 ) -> Result<(Vec<FetchedJob>, bool), OqaSearchError> {
     let mut jobs: Vec<FetchedJob> = Vec::new();
@@ -404,7 +413,10 @@ async fn fetch_all_jobs(
         if let Some(id) = before {
             path.push_str(&format!("&before={id}"));
         }
-        let data = oqa_request(oqa, &path).await?;
+        let data = oqa
+            .request(Method::GET, &path, None)
+            .await
+            .map_err(describe)?;
         // A response without a `jobs` list ends paging: complete when it is
         // the first page (no jobs), incomplete once jobs were read.
         let Some(page) = data.get("jobs").and_then(|j| j.as_array()) else {
@@ -475,11 +487,15 @@ pub async fn scenario_history(
         .collect::<Vec<_>>()
         .join("&");
     let openqa_trimmed = oqa.base_url().as_str().trim_end_matches('/').to_owned();
-    let (fetched, complete) =
-        fetch_all_jobs(oqa, &query, &openqa_trimmed, MAX_HISTORY_JOBS, |jobs| {
-            other_builds(jobs, scenario, own_builds, max_builds).len() >= max_builds
-        })
-        .await?;
+    let (fetched, complete) = fetch_all_jobs(
+        oqa,
+        &query,
+        &openqa_trimmed,
+        MAX_HISTORY_JOBS,
+        cause_only,
+        |jobs| other_builds(jobs, scenario, own_builds, max_builds).len() >= max_builds,
+    )
+    .await?;
     let builds = other_builds(&fetched, scenario, own_builds, max_builds);
     let jobs_without_build = fetched
         .iter()
@@ -490,6 +506,20 @@ pub async fn scenario_history(
         builds,
         jobs_read: fetched.len(),
         jobs_without_build,
+    })
+}
+
+/// A history read's failure without its request URL: the six scenario
+/// filters would push the status past a row's length cap, and the row names
+/// the scenario already.
+fn cause_only(e: ruoqa::Error) -> OqaSearchError {
+    OqaSearchError::Http(match &e {
+        ruoqa::Error::Request { status, .. } => format!("openQA answered {status}"),
+        ruoqa::Error::Connection { source, .. } => match crate::http::root_cause(source) {
+            Some(cause) => format!("could not connect: {cause}"),
+            None => "could not connect".to_owned(),
+        },
+        _ => crate::openqa::client::describe(&e),
     })
 }
 
