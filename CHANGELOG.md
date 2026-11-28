@@ -18,8 +18,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   TeReGen's 404 on the document answers `"published": false` with "No report
   is published for <RRID>"; every other failure is an error naming its cause.
   An empty file says so (`"empty": true`). Every result carries `"source":
-  "published"`, and a `note` when the session holds uncommitted local changes
-  to the same update. Nothing loaded and no host is touched, and only
+  "published"`, and a `note` when the session holds unsaved report-document
+  edits to the same update. Nothing loaded and no host is touched, and only
   anonymous GET requests are sent. `checkers` gains `--rrid <RRID>`, reading
   the checker runs of an update that is not loaded, once, whatever is loaded,
   without waiting on a loaded template's lock. **MCP schema note:** three new tools, and the `checkers` tool gains
