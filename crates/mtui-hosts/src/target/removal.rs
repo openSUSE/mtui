@@ -59,7 +59,7 @@ const PROTECTED: &[&str] = &[
     "zypper",
 ];
 
-/// The kernel flavours in [`PROTECTED`]; a bootable host has at least one.
+/// The kernel flavours in [`PROTECTED`].
 pub(crate) fn kernel_flavours() -> impl Iterator<Item = &'static str> {
     PROTECTED
         .iter()
