@@ -584,6 +584,38 @@ mod tests {
         assert!(!out.contains(unsafe_chars), "{out:?}");
     }
 
+    /// A 422's pointers are TeReGen's text: each reaches the error as one clean
+    /// line. Mutation caught: keeping the pointers verbatim.
+    #[tokio::test]
+    async fn document_path_422_pointers_are_sanitized() {
+        let doc_id = "SUSE:Maintenance:1:1";
+        let server = MockServer::start().await;
+        let (_dir, store_file) = store_path();
+        mount_auth_success(&server).await;
+        Mock::given(method("PUT"))
+            .and(wpath(format!("/reports/{doc_id}")))
+            .respond_with(ResponseTemplate::new(422).set_body_json(serde_json::json!({
+                "error": "invalid document",
+                "pointers": ["/a\u{1b}[31m\u{202e}b\nforged", "/c"],
+            })))
+            .mount(&server)
+            .await;
+        let (mut session, _buf) = session_with_hosts(doc_id, &["h1"], "ok");
+        let _tmp = set_bare_report_wd(&mut session);
+        session.metadata_mut().base_mut().document = Some(minimal_document(doc_id));
+        session.metadata_mut().base_mut().document_etag = Some("\"x\"".to_owned());
+        let client = teregen_v2_client(&server, store_file);
+        let err = commit_document(&mut session, &client).await.unwrap_err();
+        let CommandError::Other(m) = &err else {
+            panic!("{err:?}");
+        };
+        assert!(
+            m.ends_with(r#"schema validation: "/ab forged", "/c""#),
+            "{m:?}"
+        );
+        assert!(!m.contains(['\u{1b}', '\u{202e}', '\n']), "{m:?}");
+    }
+
     #[tokio::test]
     async fn document_path_no_etag_sends_zero_requests() {
         let server = MockServer::start().await;

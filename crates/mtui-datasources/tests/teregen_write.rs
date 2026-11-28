@@ -14,6 +14,7 @@ use mtui_datasources::teregen::{
 };
 use mtui_datasources::{HttpClient, MAX_API_BODY, VerifyPolicy};
 use mtui_types::report_document::ReportDocument;
+use mtui_types::sanitize::TRUNCATION_MARK;
 use std::str::FromStr;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -405,7 +406,7 @@ async fn invalid_document_surfaces_pointers_in_order() {
         )
         .await
         .unwrap_err();
-    let TeregenV2WriteError::Invalid { pointers } = err else {
+    let TeregenV2WriteError::Invalid { pointers, omitted } = err else {
         panic!("expected Invalid, got {err:?}");
     };
     assert_eq!(
@@ -414,6 +415,53 @@ async fn invalid_document_surfaces_pointers_in_order() {
             "/install/targets/0/arch".to_string(),
             "/people/testers".to_string()
         ]
+    );
+    assert_eq!(omitted, 0);
+}
+
+/// The rendered list stays within the 2048-byte cap every TeReGen detail has,
+/// with each pointer cut and the rest counted. Mutation caught: dropping the
+/// list budget.
+#[tokio::test]
+async fn invalid_document_bounds_the_rendered_pointer_list() {
+    let server = MockServer::start().await;
+    let (_dir, store_file) = store_path();
+    mount_auth_success(&server).await;
+    let pointers: Vec<String> = (0..25)
+        .map(|i| format!("/{i}/{}", "x".repeat(1000)))
+        .collect();
+    Mock::given(method("PUT"))
+        .and(path(format!("/reports/{RRID}")))
+        .respond_with(ResponseTemplate::new(422).set_body_json(serde_json::json!({
+            "error": "invalid document",
+            "pointers": pointers,
+        })))
+        .mount(&server)
+        .await;
+
+    let err = client(&server, store_file)
+        .upload_document(
+            RRID,
+            &minimal_document(RRID),
+            &Precondition::Match("\"x\"".to_owned()),
+        )
+        .await
+        .unwrap_err();
+    let rendered = err.to_string();
+    let list = rendered
+        .strip_prefix("the document failed schema validation: ")
+        .unwrap_or_else(|| panic!("{rendered}"));
+    assert!(list.len() <= 2048, "{}", list.len());
+    let TeregenV2WriteError::Invalid { pointers, omitted } = err else {
+        panic!("expected Invalid, got {err:?}");
+    };
+    assert_eq!(pointers.len() + omitted, 25);
+    assert!(list.ends_with(&format!(" (+{omitted} more)")), "{list}");
+    assert!(
+        pointers
+            .iter()
+            .all(|p| p.ends_with(TRUNCATION_MARK) && p.len() < 1000),
+        "{pointers:?}"
     );
 }
 
