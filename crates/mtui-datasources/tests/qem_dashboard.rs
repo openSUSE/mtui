@@ -627,3 +627,90 @@ async fn dropped_obsolete_job_logs_its_name_on_one_line() {
         "dropping obsoleted incident job Some(1003) (a\\nforged record)"
     );
 }
+
+/// All-passed groups fold across archs into one row whose version, flavor
+/// and archs are the dashboard's text.
+#[tokio::test]
+async fn pp_folded_row_is_sanitized() {
+    let server = MockServer::start().await;
+    let job = |id: i64, arch: &str| {
+        json!({
+            "job_id": id, "name": "qam-bash", "status": "passed", "distri": "sle",
+            "flavor": "Server-DVD-Incidents\u{9b}0m\u{202e}", "arch": arch,
+            "version": "15-SP5\u{1b}[2J", "build": ":12358:bash", "obsolete": false
+        })
+    };
+    mount_incident_jobs(
+        &server,
+        json!([job(1001, "x86_64\u{1b}[1m"), job(1002, "s390x\u{202e}")]),
+    )
+    .await;
+
+    let mut dashboard = dashboard_for(&server).await;
+    dashboard.run().await.unwrap();
+
+    let pp = dashboard.pp.concat();
+    assert_eq!(
+        pp,
+        "\nResults from openQA jobs:\n\
+         =========================\n\
+         \nIncident jobs:\n\
+         \x20 Summary:\n\
+         \x20     version: 15-SP5 - flavor: Server-DVD-Incidents - archs: x86_64, s390x \
+         -> passed: 2, total: 2 (2 arches)\n\
+         \x20 All jobs passed.\n\
+         \n"
+    );
+}
+
+/// The aggregate build shared by every job is hoisted onto a line of its own.
+#[tokio::test]
+async fn pp_hoisted_build_is_sanitized() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/incident_settings/12358"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/update_settings/12358"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "id": 23, "incidents": [{"number": 12358, "project": "SUSE:Maintenance:12358", "type": "smelt"}],
+            "product": "SLES-15-SP5\u{1b}[31m\u{202e}", "arch": "x86_64",
+            "build": "20240101-1", "repohash": "abc123",
+            "settings": {"DISTRI": "sle", "VERSION": "15-SP5"}
+        }])))
+        .mount(&server)
+        .await;
+    let job = |id: i64, arch: &str| {
+        json!({
+            "job_id": id, "name": "mau-webserver@64bit", "status": "passed", "distri": "sle",
+            "flavor": "Server-DVD-Updates", "arch": arch, "version": "15-SP5",
+            "build": "20240101-1\u{9b}2J\u{202e}", "obsolete": false
+        })
+    };
+    Mock::given(method("GET"))
+        .and(path("/api/jobs/update/23"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([job(1002, "x86_64"), job(1004, "s390x")])),
+        )
+        .mount(&server)
+        .await;
+
+    let mut dashboard = dashboard_for(&server).await;
+    dashboard.run().await.unwrap();
+
+    let pp = dashboard.pp.concat();
+    assert_eq!(
+        pp,
+        "\nResults from openQA jobs:\n\
+         =========================\n\
+         \nAggregate jobs:\n\
+         \x20 build: 20240101-1\n\
+         \x20 Summary:\n\
+         \x20     product: SLES-15-SP5 - archs: x86_64, s390x -> passed: 2, total: 2 (2 arches)\n\
+         \x20 All jobs passed.\n\
+         \n"
+    );
+}
