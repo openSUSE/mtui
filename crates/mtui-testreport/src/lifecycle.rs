@@ -246,7 +246,9 @@ pub async fn make_testreport_with(
             info!(error = %sanitize_log(&e, REASON_LIMIT), "TestReport isn't loaded");
             return Ok(Box::new(null_with_error(
                 checkout_config,
-                format!("Gitea API call failed: {e}"),
+                format!(
+                    "Gitea API call failed: {e}; check the pull request in Gitea, then load again"
+                ),
             )));
         }
         HashCheck::Mismatch { .. } => {

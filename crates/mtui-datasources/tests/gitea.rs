@@ -38,6 +38,9 @@ fn gitea_for(server: &MockServer) -> Gitea {
 }
 
 const PR_PATH: &str = "/api/v1/repos/owner/repo/pulls/1";
+const SHA1_A: &str = "0123456789abcdef0123456789abcdef01234567";
+const SHA1_B: &str = "89abcdef0123456789abcdef0123456789abcdef";
+const SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const COMMENTS_PATH: &str = "/api/v1/repos/owner/repo/issues/1/comments";
 /// The authenticated-user lookup used to resolve the token owner's login.
 const USER_PATH: &str = "/api/v1/user";
@@ -354,21 +357,21 @@ async fn approve_if_head_posts_only_while_the_head_is_the_one_vetted() {
     .await;
     mount_post_comment(&server).await;
     mount_user(&server, USER).await;
-    mount_head(&server, "abc").await;
+    mount_head(&server, SHA1_A).await;
 
     gitea_for(&server)
-        .approve_if_head(None, "abc")
+        .approve_if_head(None, SHA1_A)
         .await
         .unwrap();
     assert_eq!(posts(&server.received_requests().await.unwrap()), 1);
 
     let err = gitea_for(&server)
-        .approve_if_head(None, "old")
+        .approve_if_head(None, SHA1_B)
         .await
         .unwrap_err();
     assert!(
         matches!(&err, GiteaError::HeadMoved { expected, actual }
-            if expected == "old" && actual == "abc"),
+            if expected == SHA1_B && actual == SHA1_A),
         "{err:?}"
     );
     assert_eq!(
@@ -528,18 +531,43 @@ async fn comment_posts_body() {
 }
 
 #[tokio::test]
-async fn get_hash_returns_head_sha() {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path(PR_PATH))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(json!({ "head": { "sha": "abc123def456" } })),
-        )
-        .mount(&server)
-        .await;
+async fn get_hash_returns_a_sha1_or_sha256_head() {
+    for sha in [SHA1_A, SHA256] {
+        let server = MockServer::start().await;
+        mount_head(&server, sha).await;
+        assert_eq!(gitea_for(&server).get_hash().await.unwrap(), sha);
+    }
+}
 
-    let sha = gitea_for(&server).get_hash().await.unwrap();
-    assert_eq!(sha, "abc123def456");
+/// Mutations caught: dropping or loosening the length check passes the short
+/// or an over-long value, dropping the hex check passes the escape sequence
+/// (exactly 40 characters) and the `zz` value, accepting uppercase passes the
+/// uppercase SHA, and quoting the field puts it in the error.
+#[tokio::test]
+async fn get_hash_refuses_a_malformed_head_without_quoting_it() {
+    let escaped = format!("{}\u{1b}[2J\n", &SHA1_A[..35]);
+    assert_eq!(escaped.len(), 40, "premise: only the hex check refuses it");
+    let non_hex = format!("{}zz", &SHA1_A[..38]);
+    let upper = SHA1_A.to_ascii_uppercase();
+    let long1 = format!("{SHA1_A}0");
+    let long256 = format!("{SHA256}0");
+    for sha in [
+        escaped.as_str(),
+        "abc123",
+        non_hex.as_str(),
+        upper.as_str(),
+        long1.as_str(),
+        long256.as_str(),
+    ] {
+        let server = MockServer::start().await;
+        mount_head(&server, sha).await;
+        let err = gitea_for(&server).get_hash().await.unwrap_err();
+        let expected = format!("{}{PR_PATH} - malformed head.sha", server.uri());
+        assert!(
+            matches!(&err, GiteaError::FailedCall(m) if *m == expected),
+            "{sha:?}: {err:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -591,13 +619,13 @@ async fn request_sends_authorization_token_header() {
         .and(path(PR_PATH))
         .and(header("Authorization", "token tok"))
         .respond_with(
-            ResponseTemplate::new(200).set_body_json(json!({ "head": { "sha": "deadbeef" } })),
+            ResponseTemplate::new(200).set_body_json(json!({ "head": { "sha": SHA1_A } })),
         )
         .mount(&server)
         .await;
 
     // Succeeds only if the Authorization header matched.
-    assert_eq!(gitea_for(&server).get_hash().await.unwrap(), "deadbeef");
+    assert_eq!(gitea_for(&server).get_hash().await.unwrap(), SHA1_A);
 }
 
 #[tokio::test]
