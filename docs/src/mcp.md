@@ -450,9 +450,9 @@ and nothing is written there.
   unavailable, the host is not in it, the host serves no declared slot, or
   every slot it serves is counted for another check. It contacts no host and
   does not judge what a check shows. A report with no declared platforms is an
-  error, never "nothing owed"; when the inventory cannot be read, the first
-  line says so and no slot is `checked` or `no-refhost`. In the auto workflow
-  openQA install jobs are not counted against the slots.
+  error, never "nothing owed"; when the inventory cannot be read or holds no
+  hosts, the first line says so and no slot is `checked` or `no-refhost`. In
+  the auto workflow openQA install jobs are not counted against the slots.
 - The `openqa_overview` and `openqa_jobs` tools hide their operator override
   flags (`--url-openqa`, `--url-dashboard-qam`, `--url-qam`, `--test-pattern`,
   `--no-fetch`, #410): a headless client uses the operator's configured

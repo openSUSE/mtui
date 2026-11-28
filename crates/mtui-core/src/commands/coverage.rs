@@ -394,8 +394,17 @@ impl Command for Coverage {
         let workflow = session.metadata().workflow();
         let config = session.config.clone();
         let inventory = resolve_inventory(&config).await;
-        let report = assess(&doc, inventory.as_ref().ok(), workflow);
-        let error = inventory.as_ref().err().map(ToString::to_string);
+        // An empty store (an empty file, or every row dropped as malformed)
+        // would excuse every slot as `no-refhost`.
+        let (store, error) = match &inventory {
+            Ok(store) if store.hosts().is_empty() => (
+                None,
+                Some("the refhosts inventory holds no hosts".to_owned()),
+            ),
+            Ok(store) => (Some(store), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        let report = assess(&doc, store, workflow);
         for line in render(&report, workflow, error.as_deref()) {
             session.display.println(&line);
         }
@@ -933,6 +942,38 @@ mod tests {
         let first = out.lines().next().unwrap_or_default();
         assert!(
             first.starts_with("WARNING: refhosts inventory unavailable ("),
+            "{out}"
+        );
+        assert!(out.contains("owed          sles 15 5 x86_64"), "{out}");
+        assert!(
+            out.contains(
+                "host-nbg-x86 (SLE-Product-SLES 15-SP5 x86_64): refhosts inventory unavailable"
+            ),
+            "{out}"
+        );
+    }
+
+    /// An inventory that loads but holds no hosts (an empty file, or every
+    /// row dropped as malformed) excuses no slot either.
+    #[tokio::test]
+    async fn inventory_without_hosts_is_unavailable() {
+        let (_dir, mut session, buf) = session_with_inventory(false);
+        std::fs::write(&session.config.refhosts_path, "").unwrap();
+        session.metadata_mut().base_mut().document = Some(obs_doc(
+            vec![sles155(&["x86_64"])],
+            vec![check("host-nbg-x86")],
+        ));
+        Coverage
+            .call(&mut session, &matches(&Coverage, &[]))
+            .await
+            .unwrap();
+        let out = buf.contents();
+        assert_eq!(
+            out.lines().next(),
+            Some(
+                "WARNING: refhosts inventory unavailable (the refhosts inventory holds no \
+                 hosts): no slot is excused as no-refhost and no check is matched"
+            ),
             "{out}"
         );
         assert!(out.contains("owed          sles 15 5 x86_64"), "{out}");
