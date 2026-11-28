@@ -135,6 +135,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- The `checkers` MCP tool is advertised read-only (`readOnlyHint: true`): it
+  only reads TeReGen. As for every read-only tool, the audit log keeps its
+  outcome record but no longer writes a pre-dispatch `intent` record for it.
+  **MCP schema note:** `checkers`' `readOnlyHint` changes from false to true.
 - `list_refhosts --pool` labels the slot of a host with no product version
   `sles x86_64` instead of `sles- x86_64`: the trailing hyphen is gone.
 - `list_refhosts --testplatform` refuses a query that requests no slot — no
