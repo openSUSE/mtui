@@ -668,8 +668,8 @@ impl Session {
     pub fn fork_for_call(&self, display: CommandPromptDisplay) -> Self {
         // A host added on a fork while nothing is loaded would land in this
         // private `null` and be lost with the fork. Two mechanisms keep that
-        // unreachable: nothing loaded never forks (`resolve_command_rrids`
-        // returns `None`, which `command_lock` maps to the exclusive arm), and
+        // unreachable: nothing loaded never forks (`resolve_command_templates`
+        // returns `NullReport`, which `command_lock` maps to the exclusive arm), and
         // that exclusive path releases the canonical active guard on the way out
         // so a later fork's `activate` can re-lock the entry. The second half is
         // enforced in `mtui-mcp`.

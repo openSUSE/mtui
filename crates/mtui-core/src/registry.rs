@@ -347,8 +347,8 @@ mod tests {
     /// (#523) and only a recognised `show` is scoped — an unknown subcommand and
     /// an empty argv fall through to the canonical session, so a subcommand added
     /// later cannot silently start writing a fork. The fallthrough is pinned
-    /// *here* and not on the lock shape: `resolve_command_rrids` also gives up on
-    /// an argv it cannot parse, so `command_lock` would answer `Exclusive` for
+    /// *here* and not on the lock shape: `resolve_command_templates` also gives up
+    /// on an argv it cannot parse, so `command_lock` would answer `Exclusive` for
     /// these rows whichever way the predicate went. `config` addresses no
     /// template, so `-T … show` no longer parses and falls through too.
     #[test]
