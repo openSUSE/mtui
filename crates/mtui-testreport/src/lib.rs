@@ -24,7 +24,8 @@ pub use authoring::manual::install_from_hosts;
 pub use authoring::overview::openqa_extra_from_overview;
 pub use authoring::{ChecksScope, author_document};
 pub use commit_upload::{
-    CollectError, Collected, CommitReport, CommitUploadError, collect_artifacts, upload_current,
+    CHECKERS_LOG, CollectError, Collected, CommitReport, CommitUploadError, collect_artifacts,
+    has_install_log, is_install_log_name, upload_current,
 };
 pub use document_refresh::{RefreshError, Refreshed, refresh_document};
 pub use export::{

@@ -43,6 +43,7 @@ mod openqa_overview;
 mod openqa_summary;
 mod regenerate;
 mod reload_openqa;
+mod report_check;
 mod request_review;
 mod review_state;
 pub(crate) mod row_budget;
@@ -111,6 +112,7 @@ pub use openqa_overview::OpenQAOverview;
 pub use openqa_summary::OpenQASummary;
 pub use regenerate::Regenerate;
 pub use reload_openqa::ReloadOpenQA;
+pub use report_check::{ReportCheck, ReportCheckError};
 pub use request_review::RequestReview;
 pub use review_state::ReviewState;
 pub use simpleset::{SetLogLevel, SetWorkflow};
@@ -1604,6 +1606,12 @@ mod mcp_nonempty_success_guard {
                 let (s, b) = hosts();
                 (s, b, argv(&[]))
             }
+            "report_check" => {
+                let (mut s, b) = hosts();
+                s.metadata_mut().base_mut().document =
+                    Some(super::testkit::teregen::minimal_document(RRID));
+                (s, b, argv(&[]))
+            }
             // Host & session management.
             "remove_host" => {
                 let (s, b) = session_with_hosts(RRID, &["h1", "h2"], "ok");
@@ -1890,6 +1898,8 @@ mod document_required_guard {
             ("export", &[]),
             ("openqa_overview", &["--export"]),
             ("approve", &["--reviewer", "x"]),
+            ("report_check", &[]),
+            ("report_check", &["--source", "server"]),
         ];
         for (name, argv) in table {
             let command = registry.get(name).expect("registered");
@@ -1975,6 +1985,7 @@ mod explicit_and_fanout_scope_guard {
         "show_log",
         "show_update_repos",
         "set_workflow",
+        "report_check",
     ];
 
     #[test]

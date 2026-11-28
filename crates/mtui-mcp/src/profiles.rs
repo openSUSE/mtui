@@ -50,6 +50,7 @@ pub const CORE: &[&str] = &[
     // report lifecycle
     "export",
     "commit",
+    "report_check",
     "comment",
     "approve",
     "reject",

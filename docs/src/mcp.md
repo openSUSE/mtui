@@ -735,6 +735,61 @@ and nothing is written there.
   `all_templates: true` the call is refused. Repository URLs are masked like
   every other URL mtui prints, and reasons and names are reduced to one
   printable line.
+- `report_check` (read-only) lists what the report document still owes
+  before it can be approved. `source` is `local` (default: the loaded
+  document, uncommitted edits included) or `server` (TeReGen's stored copy,
+  the one `approve` reads, fetched without credentials). Errors: `unanswered`
+  (an owed field that is `null`, or a string that is empty or only
+  whitespace: `verdict`; each issue's `reproducer`, `status` and `comment`
+  unless a tester filed it; with `review`, its three source questions, the
+  build-log `test_suite_present`, `test_suite_sufficient` and both comments,
+  and `test_suite_passed` only while `test_suite_present` is true; `verdict`
+  and `comment` of `testing.install` and `testing.regression` where present),
+  `missing-section` (`testing.install` and `testing.regression` on the manual
+  workflow, `testing.regression` on the kernel workflow, nothing on auto),
+  `contradiction` (a `PASSED` report over a `FAILED` install or regression
+  verdict) and `reject-reason` (a `FAILED` report with no comment). Warnings:
+  `install-row` (a row whose verdict is not `PASSED`, that lists no package,
+  changes no version or loses a package), `export-only` (a regression comment
+  holding only the kernel export's block), `openqa-running` (one finding for
+  a `PASSED` report over exported `openqa_overview` rows still `running`,
+  naming how many and the first three) and `no-install-log` (install checks
+  but no install log). The top `comment`, the reviewer and `new_issues` are
+  not owed, and nothing judges whether an answer is right.
+
+  The workflow is the loaded template's (`set_workflow`, manual unless set),
+  not something the document stores, so the same copy can owe sections under
+  one workflow and none under another; each `missing-section` message names
+  the workflow it was judged under. An install log is a `*.log` file other
+  than `checkers.log`: locally in the install logs directory, read as
+  `commit` collects it (absent or not a directory holds none); on the server
+  in `install_logs/` or `uploads/`, or, from a server that names no
+  directory, an uploaded one. `uploads/` also holds the committed `results/`
+  files, so a `.log` among those counts as well: the warning can miss a
+  report whose only logs are results, never the other way round.
+
+  With `json: true` the reply is one JSON object, counts first:
+
+  ```json
+  {"ok": false, "errors": 1, "warnings": 0, "id": "SUSE:Maintenance:1:2",
+   "source": "server", "workflow": "manual", "verdict": "PASSED",
+   "etag": "\"abc\"", "dirty": false, "listed": 1,
+   "omitted": {"errors": 0, "warnings": 0},
+   "findings": [{"code": "unanswered", "severity": "error",
+     "pointer": "/testing/regression/comment", "message": "not answered"}]}
+  ```
+
+  `ok` is true only when the check ran and found no error. At most 50
+  findings are listed, every error before any warning; `listed` says how
+  many and `omitted` how many of each were left out, and the counts cover
+  all. `etag` is the server copy's, or for `local` the one the loaded copy
+  was read or committed at, and `null` while the loaded copy has uncommitted
+  edits. A server read that fails (a 404, an error status, a transport error,
+  a body that does not parse, or a failed artifact listing) fails the tool
+  naming the cause; it never answers `ok`. Without `json` the reply is the
+  same as text, the summary first, as for `show_update_repos`. `json` never
+  fans out, as for `show_update_repos`. With no document loaded it refuses
+  like the report tools.
 
 ## Report document tools
 

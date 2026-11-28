@@ -309,6 +309,28 @@ pub(crate) fn require_update(
         })
 }
 
+/// The scope of a command whose `--json` prints one document: it never fans
+/// out, so `--all-templates` is refused and, with several templates loaded,
+/// `-T` picks one.
+///
+/// # Errors
+///
+/// [`CommandError::Other`] for `--json` with `--all-templates`.
+pub(crate) fn single_json_scope(
+    args: &ArgMatches,
+    scope: crate::command::Scope,
+) -> Result<crate::command::Scope, CommandError> {
+    if !args.get_flag("json") {
+        return Ok(scope);
+    }
+    if args.try_get_one::<bool>("all_templates").ok().flatten() == Some(&true) {
+        return Err(CommandError::Other(
+            "--json reports one template; drop --all-templates and pick one with -T".to_owned(),
+        ));
+    }
+    Ok(crate::command::Scope::Explicit)
+}
+
 /// Guards a command body that reads or writes the report document.
 ///
 /// # Errors

@@ -231,7 +231,7 @@ fn stream_read_from<R: BufRead>(
 }
 
 /// The loose file readable and listed beside the directory roots.
-pub(crate) const CHECKERS_LOG: &str = "checkers.log";
+pub(crate) use mtui_testreport::CHECKERS_LOG;
 const BUILD_CHECKS: &str = "build_checks";
 const RESULTS: &str = "results";
 
