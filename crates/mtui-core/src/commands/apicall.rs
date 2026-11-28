@@ -45,6 +45,15 @@ pub(crate) fn require_committed_report(
     uncommitted_report_guard(session, &rrid.to_string(), verb)
 }
 
+/// The workflow `approve` checks the server copy's content under, when
+/// `[report] approve_check` turns that on.
+pub(crate) fn approve_content_check(session: &Session) -> Option<mtui_types::Workflow> {
+    session
+        .config
+        .report_approve_check
+        .then(|| session.metadata().workflow())
+}
+
 /// The report-document verdict gate on a Gitea pull request: TeReGen's copy,
 /// read immediately before posting, must allow `decision`.
 pub(crate) async fn require_gitea_verdict(
@@ -59,12 +68,18 @@ pub(crate) async fn require_gitea_verdict(
         .http_client()
         .map_err(|e| CommandError::Other(format!("could not build TeReGen client: {e}")))?;
     let v2 = TeregenV2::with_client(http, &session.config.teregen_api_v2);
-    verdict_gate(&v2, rrid, decision).await.map_err(|refusal| {
-        CommandError::Other(format!(
-            "gitea {decision} failed: {}",
-            one_line(&refusal.to_string(), None)
-        ))
-    })?;
+    let check = match decision {
+        Decision::Approve => approve_content_check(session),
+        Decision::Reject => None,
+    };
+    verdict_gate(&v2, rrid, decision, check)
+        .await
+        .map_err(|refusal| {
+            CommandError::Other(format!(
+                "gitea {decision} failed: {}",
+                one_line(&refusal.to_string(), None)
+            ))
+        })?;
     // A cancel during the read stops the post; a refusal it found outranks it.
     if session.cancel_requested() {
         return Err(CommandError::Cancelled(format!(
@@ -1866,5 +1881,41 @@ mod tests {
                 vec!["--allow-stale"]
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod content_check_tests {
+    use super::*;
+    use crate::commands::testkit::session_with_hosts;
+    use crate::commands::testkit::teregen::{decided_document_json, stored, teregen_answering};
+    use mtui_types::Workflow;
+    use mtui_types::report_document::Verdict;
+
+    const ID: &str = "SUSE:SLFO:1.2:5";
+
+    #[test]
+    fn the_content_check_names_the_workflow_only_when_turned_on() {
+        let (mut session, _buf) = session_with_hosts(ID, &[], "ok");
+        session.metadata_mut().base_mut().workflow = Workflow::Kernel;
+        assert_eq!(approve_content_check(&session), None);
+        session.config.report_approve_check = true;
+        assert_eq!(approve_content_check(&session), Some(Workflow::Kernel));
+    }
+
+    /// `reject` keeps its own checks with the key on: a `FAILED` copy with a
+    /// comment passes though it lacks the manual workflow's sections.
+    #[tokio::test]
+    async fn reject_is_not_content_checked() {
+        let body = decided_document_json(ID, "slfo", Some(Verdict::Failed), Some("broken"));
+        let teregen = teregen_answering(ID, "slfo", 0, stored(&body)).await;
+        let (mut session, _buf) = session_with_hosts(ID, &[], "ok");
+        session.config.teregen_api_v2 = teregen.uri();
+        session.config.report_approve_check = true;
+        session.metadata_mut().base_mut().workflow = Workflow::Manual;
+        let rrid = RequestReviewID::parse(ID).unwrap();
+        require_gitea_verdict(&mut session, &rrid, Decision::Reject)
+            .await
+            .unwrap();
     }
 }

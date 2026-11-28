@@ -1135,8 +1135,91 @@ async fn approve_with(api: &MockServer, teregen: &MockServer) -> Result<(), ObsE
         &rrid(),
         USER,
         &[],
+        None,
     )
     .await
+}
+
+/// `approve` with the opt-in content check under `workflow`: the document read
+/// for the verdict is the one checked, and an error finding posts nothing.
+#[tokio::test]
+async fn the_content_check_refuses_an_unfinished_document_and_posts_nothing() {
+    let api = MockServer::start().await;
+    let teregen = MockServer::start().await;
+    mount_assigned_request(&api).await;
+    mount_document(&teregen, document(Some("PASSED"), None)).await;
+    mount_post_request(&api, "56789").await;
+
+    let err = qam::approve(
+        &client_for(&api),
+        &v2_for(&teregen),
+        "http://unused",
+        &rrid(),
+        USER,
+        &[],
+        Some(mtui_types::Workflow::Auto),
+    )
+    .await
+    .unwrap_err();
+
+    let msg = err.to_string();
+    assert!(
+        msg.contains(
+            "still owes 7 errors under the auto workflow of the loaded template \
+             (set_workflow changes it): unanswered /issues/bnc#1276308/reproducer"
+        ),
+        "{msg}"
+    );
+    assert!(msg.contains(" and 2 more;"), "{msg}");
+    assert_eq!(post_count(&api).await, 0);
+    assert_eq!(teregen.received_requests().await.unwrap().len(), 1);
+}
+
+/// Warnings never refuse: a document whose only finding is an install row
+/// approves with the content check on. Mutation caught: dropping the error
+/// filter.
+#[tokio::test]
+async fn the_content_check_approves_a_document_with_only_warnings() {
+    let api = MockServer::start().await;
+    let teregen = MockServer::start().await;
+    mount_assigned_request(&api).await;
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&document(Some("PASSED"), Some("ok"))).unwrap();
+    let issue = &mut doc["issues"]["bnc#1276308"];
+    issue["reproducer"] = false.into();
+    issue["status"] = "NOT_REPRODUCIBLE".into();
+    issue["comment"] = "checked the changelog".into();
+    doc["review"]["source"]["untracked_changes"] = false.into();
+    doc["review"]["source"]["comment"] = "diff reviewed".into();
+    doc["review"]["build_log"]["test_suite_sufficient"] = false.into();
+    doc["review"]["build_log"]["comment"] = "build logs reviewed".into();
+    let target = doc["install"]["targets"][0].clone();
+    doc["testing"]["install"] = serde_json::json!({
+        "verdict": "PASSED",
+        "comment": "installed",
+        "checks": [{
+            "target": {"product": target["product"], "version": target["version"], "arch": target["arch"]},
+            "refhost": "h1",
+            "verdict": "PASSED",
+            "before": target["binaries"],
+            "after": target["binaries"],
+        }],
+    });
+    mount_document(&teregen, doc.to_string()).await;
+    mount_post_request(&api, "56789").await;
+
+    qam::approve(
+        &client_for(&api),
+        &v2_for(&teregen),
+        "http://unused",
+        &rrid(),
+        USER,
+        &[],
+        Some(mtui_types::Workflow::Auto),
+    )
+    .await
+    .unwrap();
+    assert_eq!(post_count(&api).await, 1);
 }
 
 async fn reject_with(api: &MockServer, teregen: &MockServer) -> Result<(), ObsError> {
@@ -1224,6 +1307,7 @@ async fn approve_group_refused() {
         &rrid(),
         USER,
         &["qam-sle".to_owned()],
+        None,
     )
     .await
     .unwrap_err();
@@ -1316,9 +1400,17 @@ async fn approve_refused_when_the_document_host_is_unreachable() {
         "http://127.0.0.1:1",
     );
 
-    let err = qam::approve(&client_for(&api), &v2, "http://unused", &rrid(), USER, &[])
-        .await
-        .unwrap_err();
+    let err = qam::approve(
+        &client_for(&api),
+        &v2,
+        "http://unused",
+        &rrid(),
+        USER,
+        &[],
+        None,
+    )
+    .await
+    .unwrap_err();
 
     assert!(
         err.to_string().contains("cannot read the report document"),
@@ -1353,6 +1445,7 @@ async fn approve_skips_the_document_for_pi() {
         &target,
         USER,
         &[],
+        None,
     )
     .await
     .unwrap();

@@ -3,9 +3,10 @@
 
 use std::fmt;
 
-use mtui_types::RequestReviewID;
-use mtui_types::report_document::Verdict;
+use mtui_types::report_document::check::{Finding, FindingSeverity, check};
+use mtui_types::report_document::{ReportDocument, Verdict};
 use mtui_types::sanitize::sanitize_external;
+use mtui_types::{RequestReviewID, Workflow};
 use thiserror::Error;
 
 use super::document::{DocumentFetch, MAX_DETAIL_LEN, TeregenV2};
@@ -14,6 +15,8 @@ use super::document::{DocumentFetch, MAX_DETAIL_LEN, TeregenV2};
 /// [`MAX_DETAIL_LEN`] bytes, arrives whole with room for the error's own
 /// words; a parse error repeating a huge value does not.
 const MAX_CAUSE: usize = 2 * MAX_DETAIL_LEN;
+/// The most findings an [`Unfinished`](VerdictRefusal::Unfinished) refusal names.
+const MAX_NAMED: usize = 5;
 
 /// The review decision a [`verdict_gate`] is asked to allow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +89,23 @@ pub enum VerdictRefusal {
         /// The verdict the document holds.
         found: Option<Verdict>,
     },
+    /// The document still owes a `report_check` error; only with the opt-in
+    /// content check.
+    #[error(
+        "report document for {rrid} still owes {count} under the {workflow} workflow of the \
+         loaded template (set_workflow changes it): {named}; run `report_check --source \
+         server`, fix and `commit` the report first (refusing to approve)",
+        count = owed_count(.findings.len()),
+        named = Named(.findings)
+    )]
+    Unfinished {
+        /// The report the document belongs to.
+        rrid: String,
+        /// The workflow the document was checked under.
+        workflow: Workflow,
+        /// The error findings, in check order.
+        findings: Vec<Finding>,
+    },
     /// A `FAILED` document without a reason to reject on.
     #[error(
         "report document for {rrid} has no comment; set one and `commit` the report \
@@ -97,20 +117,39 @@ pub enum VerdictRefusal {
     },
 }
 
-/// The report document's `verdict` and top-level `comment`, fetched fresh.
+fn owed_count(n: usize) -> String {
+    format!("{n} {}", if n == 1 { "error" } else { "errors" })
+}
+
+/// The first [`MAX_NAMED`] findings as `code pointer`, one printable line.
+struct Named<'a>(&'a [Finding]);
+
+impl fmt::Display for Named<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let named: Vec<String> = self
+            .0
+            .iter()
+            .take(MAX_NAMED)
+            .map(|x| format!("{} {}", x.code, x.pointer))
+            .collect();
+        let line = sanitize_external(&named.join(", "), Some(MAX_CAUSE)).replace(['\n', '\t'], " ");
+        f.write_str(&line)?;
+        match self.0.len().saturating_sub(MAX_NAMED) {
+            0 => Ok(()),
+            more => write!(f, " and {more} more"),
+        }
+    }
+}
+
+/// The report document, fetched fresh.
 ///
 /// # Errors
 ///
 /// The cause, ready to embed in a refusal: no document, a stale one, or the
 /// transport/status failure.
-async fn report_verdict(
-    v2: &TeregenV2,
-    rrid: &RequestReviewID,
-) -> Result<(Option<Verdict>, Option<String>), String> {
+async fn report_document(v2: &TeregenV2, rrid: &RequestReviewID) -> Result<ReportDocument, String> {
     match v2.fetch_document(&rrid.to_string(), None).await {
-        Ok(DocumentFetch::Fresh { document, .. }) => {
-            Ok((document.verdict.0, document.comment.0.clone()))
-        }
+        Ok(DocumentFetch::Fresh { document, .. }) => Ok(*document),
         Ok(DocumentFetch::NotModified) => {
             Err("the server answered 304 to an unconditional request".to_owned())
         }
@@ -119,7 +158,8 @@ async fn report_verdict(
 }
 
 /// Whether TeReGen's copy of `rrid`'s report document, fetched fresh, allows
-/// `decision`.
+/// `decision`. With `content_check`, an approval also needs the document to
+/// have no `report_check` error under that workflow; it reads the same copy.
 ///
 /// # Errors
 ///
@@ -128,16 +168,17 @@ pub async fn verdict_gate(
     v2: &TeregenV2,
     rrid: &RequestReviewID,
     decision: Decision,
+    content_check: Option<Workflow>,
 ) -> Result<(), VerdictRefusal> {
-    let (verdict, comment) =
-        report_verdict(v2, rrid)
-            .await
-            .map_err(|cause| VerdictRefusal::Unreadable {
-                rrid: rrid.to_string(),
-                decision,
-                // It can carry TeReGen's own words; keep it one printable line.
-                cause: sanitize_external(&cause, Some(MAX_CAUSE)).replace(['\n', '\t'], " "),
-            })?;
+    let document = report_document(v2, rrid)
+        .await
+        .map_err(|cause| VerdictRefusal::Unreadable {
+            rrid: rrid.to_string(),
+            decision,
+            // It can carry TeReGen's own words; keep it one printable line.
+            cause: sanitize_external(&cause, Some(MAX_CAUSE)).replace(['\n', '\t'], " "),
+        })?;
+    let (verdict, comment) = (document.verdict.0, document.comment.0.as_deref());
     if verdict != Some(decision.required()) {
         return Err(VerdictRefusal::WrongVerdict {
             rrid: rrid.to_string(),
@@ -150,6 +191,19 @@ pub async fn verdict_gate(
             rrid: rrid.to_string(),
         });
     }
+    if let (Decision::Approve, Some(workflow)) = (decision, content_check) {
+        let findings: Vec<Finding> = check(&document, workflow)
+            .into_iter()
+            .filter(|f| f.severity() == FindingSeverity::Error)
+            .collect();
+        if !findings.is_empty() {
+            return Err(VerdictRefusal::Unfinished {
+                rrid: rrid.to_string(),
+                workflow,
+                findings,
+            });
+        }
+    }
     Ok(())
 }
 
@@ -158,6 +212,19 @@ mod tests {
     use super::*;
 
     const ID: &str = "SUSE:Maintenance:1:56789";
+
+    /// `unanswered` findings at `pointers`, as the check reports them.
+    fn unanswered(pointers: &[&str]) -> Vec<Finding> {
+        let doc: ReportDocument = mtui_types::fixtures::PI.parse().unwrap();
+        let template = check(&doc, Workflow::Auto).remove(0);
+        pointers
+            .iter()
+            .map(|p| Finding {
+                pointer: (*p).to_owned(),
+                ..template.clone()
+            })
+            .collect()
+    }
 
     /// The refusals are a user-facing contract shared by both backends: pin
     /// every one byte for byte.
@@ -200,6 +267,29 @@ mod tests {
                 },
                 "report document for SUSE:Maintenance:1:56789 has verdict PASSED, not FAILED; \
                  set it and `commit` the report first (refusing to reject)",
+            ),
+            (
+                VerdictRefusal::Unfinished {
+                    rrid: rrid(),
+                    workflow: Workflow::Auto,
+                    findings: unanswered(&["/verdict"]),
+                },
+                "report document for SUSE:Maintenance:1:56789 still owes 1 error under the auto \
+                 workflow of the loaded template (set_workflow changes it): unanswered \
+                 /verdict; run `report_check --source server`, fix and `commit` the report first \
+                 (refusing to approve)",
+            ),
+            (
+                VerdictRefusal::Unfinished {
+                    rrid: rrid(),
+                    workflow: Workflow::Manual,
+                    findings: unanswered(&["/a\nforged", "/b", "/c", "/d", "/e", "/f", "/g"]),
+                },
+                "report document for SUSE:Maintenance:1:56789 still owes 7 errors under the \
+                 manual workflow of the loaded template (set_workflow changes it): unanswered \
+                 /a forged, unanswered /b, unanswered /c, unanswered /d, unanswered /e and 2 more; run \
+                 `report_check --source server`, fix and `commit` the report first (refusing to \
+                 approve)",
             ),
             (
                 VerdictRefusal::NoComment { rrid: rrid() },

@@ -12,7 +12,8 @@ use mtui_types::sanitize::sanitize_log;
 
 use crate::command::{Command, Scope};
 use crate::commands::apicall::{
-    gitea_client, is_gitea_workflow, osc_client, require_committed_report, require_gitea_verdict,
+    approve_content_check, gitea_client, is_gitea_workflow, osc_client, require_committed_report,
+    require_gitea_verdict,
 };
 use crate::commands::commit::{ReviewAction, prepare_reviewer};
 use crate::commands::support::{
@@ -185,7 +186,7 @@ impl Command for Approve {
             }
             Backend::Obs(osc) => {
                 tracing::info!("Approving request {}", rrid.review_id);
-                osc.approve(&groups)
+                osc.approve(&groups, approve_content_check(session))
                     .await
                     .map_err(|e| CommandError::Other(format!("obs approve failed: {e}")))?;
                 // The approval has happened: a failed read must not turn it into a failure.
@@ -1233,7 +1234,7 @@ mod tests {
         use crate::commands::testkit::teregen::{
             CancelWhileReading, decided_document_json, document_json, document_reads,
             mount_auth_success, mount_report, set_bare_report_wd, stored, teregen_answering,
-            unknown_verdict_document_json, write_oscrc, writes,
+            unknown_verdict_document_json, warnings_only, write_oscrc, writes,
         };
 
         const ID: &str = "SUSE:SLFO:1.2:5";
@@ -1873,6 +1874,86 @@ mod tests {
                     "{verdict}"
                 );
             }
+        }
+
+        /// `[report] approve_check` refuses a `PASSED` server copy that still
+        /// owes the manual workflow's sections, posting nothing, from the one
+        /// document read. Mutations caught: ignoring the key (posts), or
+        /// checking only on OBS.
+        #[tokio::test]
+        async fn the_opt_in_content_check_refuses_an_unfinished_server_copy() {
+            let gitea = gitea_approving("abc").await;
+            let teregen = teregen_expecting(0).await;
+            let (mut session, _tmp) = gitea_session(HashCheck::Ok, &gitea.uri(), &teregen);
+            session.config.report_approve_check = true;
+            session.metadata_mut().base_mut().workflow = mtui_types::Workflow::Manual;
+
+            let err = Approve
+                .call(&mut session, &matches(&Approve, &[]))
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::Other(m)
+                    if m.starts_with("gitea approve failed: report document for SUSE:SLFO:1.2:5 \
+                        still owes 2 errors under the manual workflow of the loaded template \
+                        (set_workflow changes it): missing-section /testing/install, \
+                        missing-section /testing/regression;")
+                        && m.ends_with("(refusing to approve)")),
+                "{err:?}"
+            );
+            assert_eq!(approvals(&gitea).await, 0);
+            assert_eq!(
+                document_reads(&teregen.received_requests().await.unwrap(), ID),
+                1
+            );
+        }
+
+        /// The same unfinished copy approves with the key off, as before it
+        /// existed, and with it on under a workflow that owes nothing more.
+        #[tokio::test]
+        async fn the_content_check_is_off_by_default_and_follows_the_workflow() {
+            for (on, workflow) in [
+                (false, mtui_types::Workflow::Manual),
+                (true, mtui_types::Workflow::Auto),
+            ] {
+                let gitea = gitea_approving("abc").await;
+                let teregen = teregen_expecting(0).await;
+                let (mut session, _tmp) = gitea_session(HashCheck::Ok, &gitea.uri(), &teregen);
+                assert!(!mtui_config::Config::default().report_approve_check);
+                session.config.report_approve_check = on;
+                session.metadata_mut().base_mut().workflow = workflow;
+
+                Approve
+                    .call(&mut session, &matches(&Approve, &[]))
+                    .await
+                    .unwrap_or_else(|e| panic!("{on} {workflow}: {e:?}"));
+                assert_eq!(approvals(&gitea).await, 1, "{on} {workflow}");
+                assert_eq!(
+                    document_reads(&teregen.received_requests().await.unwrap(), ID),
+                    1,
+                    "{on} {workflow}: one read of TeReGen's copy, as before the key"
+                );
+                assert_eq!(teregen.received_requests().await.unwrap().len(), 1);
+            }
+        }
+
+        /// Warnings never refuse: a copy whose only finding is an install row
+        /// approves with the key on. Mutation caught: dropping the error filter.
+        #[tokio::test]
+        async fn a_copy_with_only_warnings_approves_with_the_content_check_on() {
+            let gitea = gitea_approving("abc").await;
+            let teregen =
+                teregen_answering(ID, "slfo", 0, stored(&warnings_only(ID, "slfo"))).await;
+            let (mut session, _tmp) = gitea_session(HashCheck::Ok, &gitea.uri(), &teregen);
+            session.config.report_approve_check = true;
+            session.metadata_mut().base_mut().workflow = mtui_types::Workflow::Auto;
+
+            Approve
+                .call(&mut session, &matches(&Approve, &[]))
+                .await
+                .unwrap();
+            assert_eq!(approvals(&gitea).await, 1);
         }
 
         #[tokio::test]
@@ -2658,6 +2739,102 @@ mod tests {
             want.extend((0..10).map(|i| format!("still open: review by group qam-g{i}")));
             want.push("still open: 5 more".to_owned());
             assert_eq!(lines, want);
+        }
+    }
+
+    /// The OBS arm of `approve` with `[report] approve_check`: the copy the
+    /// verdict gate reads is checked under the loaded workflow.
+    mod obs_content_check {
+        use wiremock::matchers::{method, path as wpath};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        use super::*;
+        use crate::commands::testkit::NoOscrc;
+        use crate::commands::testkit::teregen::{
+            decided_document_json, warnings_only, write_oscrc,
+        };
+        use mtui_types::Workflow;
+        use mtui_types::report_document::Verdict;
+
+        const ID: &str = "SUSE:Maintenance:1:56789";
+
+        /// `alice` holds the accepted qam-sle review, so only the gate decides.
+        const REQUEST: &str = "<request id='56789'><state name='review'/>\
+             <review state='accepted' by_group='qam-sle'>\
+             <history who='alice' when='2020-01-01T00:00:00'>\
+             <description>Review got accepted</description></history></review></request>";
+
+        /// One mock playing OBS and TeReGen, serving `doc` as the stored copy.
+        async fn server(doc: String) -> MockServer {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(wpath("/request/56789"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(REQUEST))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(wpath("/request/56789"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("<status code='ok'/>"))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(wpath(format!("/reports/{ID}")))
+                .respond_with(ResponseTemplate::new(200).set_body_string(doc))
+                .mount(&server)
+                .await;
+            server
+        }
+
+        async fn approve(server: &MockServer, on: bool, workflow: Workflow) -> CommandResult {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut session, _buf) = session_with_hosts(ID, &["h1"], "ok");
+            session.config.obs_api_url = server.uri();
+            session.config.teregen_api_v2 = server.uri();
+            session.config.report_approve_check = on;
+            session.metadata_mut().base_mut().workflow = workflow;
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), server));
+            Approve.call(&mut session, &matches(&Approve, &[])).await
+        }
+
+        async fn posts(server: &MockServer) -> usize {
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == wiremock::http::Method::POST)
+                .count()
+        }
+
+        /// Mutation caught: the OBS arm passing no workflow to the gate.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn an_unfinished_copy_is_refused_and_nothing_is_posted() {
+            let doc = decided_document_json(ID, "maintenance", Some(Verdict::Passed), Some("ok"));
+            let server = server(doc).await;
+            let err = approve(&server, true, Workflow::Manual).await.unwrap_err();
+            assert!(
+                matches!(&err, CommandError::Other(m)
+                    if m.starts_with("obs approve failed: ")
+                        && m.contains("still owes 2 errors under the manual workflow")),
+                "{err:?}"
+            );
+            assert_eq!(posts(&server).await, 0);
+        }
+
+        /// The same copy approves with the key off; a warnings-only copy
+        /// approves with it on.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn the_key_off_or_warnings_only_approve() {
+            let doc = decided_document_json(ID, "maintenance", Some(Verdict::Passed), Some("ok"));
+            let off = server(doc).await;
+            approve(&off, false, Workflow::Manual).await.unwrap();
+            assert_eq!(posts(&off).await, 1);
+
+            let warned = server(warnings_only(ID, "maintenance")).await;
+            approve(&warned, true, Workflow::Auto).await.unwrap();
+            assert_eq!(posts(&warned).await, 1);
         }
     }
 }

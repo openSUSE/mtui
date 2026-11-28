@@ -374,6 +374,31 @@ pub(crate) mod testkit {
             with_top_fields(id, kind, verdict, serde_json::json!(comment))
         }
 
+        /// A `PASSED` [`document_json`] whose only `report_check` finding under
+        /// the auto workflow is a warning: an install row whose version did not
+        /// change.
+        pub(crate) fn warnings_only(id: &str, kind: &str) -> String {
+            let mut doc: serde_json::Value = serde_json::from_str(&decided_document_json(
+                id,
+                kind,
+                Some(Verdict::Passed),
+                Some("ok"),
+            ))
+            .expect("fixture is JSON");
+            doc["testing"]["install"] = serde_json::json!({
+                "verdict": "PASSED",
+                "comment": "installed on h1",
+                "checks": [{
+                    "target": {"product": "n", "version": "v", "arch": "x86_64"},
+                    "refhost": "h1",
+                    "verdict": "PASSED",
+                    "before": {"a": "1-1.x86_64"},
+                    "after": {"a": "1-1.x86_64"},
+                }],
+            });
+            doc.to_string()
+        }
+
         /// [`document_json`] whose top `verdict` is `text`, a value outside the
         /// schema's `PASSED`/`FAILED` vocabulary, with a comment.
         pub(crate) fn unknown_verdict_document_json(id: &str, kind: &str, text: &str) -> String {

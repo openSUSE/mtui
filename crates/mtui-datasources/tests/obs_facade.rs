@@ -218,7 +218,7 @@ async fn approve_happy_path_accepts_via_injected_client() {
         .await;
 
     let osc = Osc::with_factory(Config::default(), pi_rrid(), factory_for(server.uri()));
-    osc.approve(&[]).await.unwrap();
+    osc.approve(&[], None).await.unwrap();
 }
 
 /// The pre-report checks of `approve` run on their own and post nothing.
@@ -396,14 +396,16 @@ async fn maintenance_approve_and_reject_read_the_verdict_from_the_configured_ter
         .up_to_n_times(1)
         .mount(&teregen)
         .await;
-    osc.approve(&[]).await.expect("PASSED verdict approves");
+    osc.approve(&[], None)
+        .await
+        .expect("PASSED verdict approves");
 
     Mock::given(method("GET"))
         .and(path("/reports/SUSE:Maintenance:1:56789"))
         .respond_with(ResponseTemplate::new(200).set_body_string(doc(None, None)))
         .mount(&teregen)
         .await;
-    let err = osc.approve(&[]).await.unwrap_err();
+    let err = osc.approve(&[], None).await.unwrap_err();
     assert!(err.to_string().contains("not PASSED"), "{err}");
     let err = osc.reject(&[], "regression", "m").await.unwrap_err();
     assert!(err.to_string().contains("not FAILED"), "{err}");

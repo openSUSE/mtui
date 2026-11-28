@@ -39,6 +39,7 @@ Config {
         "tools-b",
     ],
     target_min_root_free: 512,
+    report_approve_check: false,
     lock_reap_stale: true,
     lock_stale_age: 28,
     pool_reap_stale: true,

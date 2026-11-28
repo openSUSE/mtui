@@ -2,7 +2,7 @@
 //!
 //! The on-disk format is **sectioned TOML** (`[mtui]`, `[connection]`,
 //! `[refhosts]`, `[url]`, `[qem_dashboard]`, `[teregen]`, `[openqa]`,
-//! `[target]`, `[gitea]`, `[slack]`, `[lock]`, `[mcp]`, `[obs]`); `RawConfig`
+//! `[target]`, `[gitea]`, `[slack]`, `[report]`, `[lock]`, `[mcp]`, `[obs]`); `RawConfig`
 //! mirrors it for serde, [`Config`] is the flattened, fully-typed view the rest
 //! of the workspace consumes. Every serde field defaults, so an empty or
 //! partial document deserialises into all-defaults. Scalar defaults are values
@@ -337,6 +337,13 @@ pub(crate) struct SlackSection {
     pub watch_timeout: Option<u64>,
 }
 
+/// `[report]` table — what the report document must hold before `approve`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct ReportSection {
+    pub approve_check: Option<bool>,
+}
+
 /// `[lock]` table — remote-lock behaviour on target hosts: stale-lock reaping
 /// on connect and the host-arbitration pool-claim wait queue.
 #[derive(Debug, Default, Deserialize)]
@@ -408,6 +415,7 @@ pub(crate) struct RawConfig {
     pub target: TargetSection,
     pub gitea: GiteaSection,
     pub slack: SlackSection,
+    pub report: ReportSection,
     pub lock: LockSection,
     pub mcp: McpSection,
     pub obs: ObsSection,
@@ -458,6 +466,7 @@ impl RawConfig {
         take!(slack, api_url);
         take!(slack, poll_interval);
         take!(slack, watch_timeout);
+        take!(report, approve_check);
         take!(lock, reap_stale);
         take!(lock, stale_age);
         take!(lock, pool_reap_stale);
@@ -604,6 +613,11 @@ pub struct Config {
     /// Free space (MiB) on `/` below which `check_hosts` fails the host;
     /// `0` never fails it.
     pub target_min_root_free: u64,
+
+    // [report]
+    /// Whether `approve` refuses while TeReGen's copy of the report document
+    /// has a `report_check` error. Opt-in.
+    pub report_approve_check: bool,
 
     // [lock]
     /// On connect, force-remove a pre-existing remote lock older than
@@ -752,6 +766,7 @@ impl Default for Config {
             slack_api_url: "https://slack.com/api".to_owned(),
             slack_poll_interval: 120,
             slack_watch_timeout: 3600,
+            report_approve_check: false,
             target_tempdir: PathBuf::from("/tmp"),
             target_protected_packages: Vec::new(),
             target_required_packages: Vec::new(),
@@ -931,6 +946,7 @@ impl Config {
                 "slack_watch_timeout",
                 d.slack_watch_timeout
             ),
+            report_approve_check: raw.report.approve_check.unwrap_or(d.report_approve_check),
             target_tempdir: raw
                 .target
                 .tempdir
@@ -1242,6 +1258,15 @@ pub(crate) mod tests {
         // A malformed value falls back to the default (lenient loading).
         let bad: RawConfig = toml::from_str("[gitea]\nurl = \"not a url\"\n").unwrap();
         assert_eq!(Config::from_raw(bad).gitea_url, "https://src.suse.de");
+    }
+
+    #[test]
+    fn the_approve_check_is_off_until_explicitly_enabled() {
+        assert!(!Config::default().report_approve_check);
+        let raw: RawConfig = toml::from_str("[report]\napprove_check = true\n").unwrap();
+        let mut merged = RawConfig::default();
+        merged.merge(raw);
+        assert!(Config::from_raw(merged).report_approve_check);
     }
 
     #[test]

@@ -41,6 +41,7 @@ Config {
         "ca-certificates-a",
     ],
     target_min_root_free: 2048,
+    report_approve_check: true,
     lock_reap_stale: false,
     lock_stale_age: 18,
     pool_reap_stale: false,

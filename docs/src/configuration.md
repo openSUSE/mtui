@@ -234,6 +234,14 @@ token = "xoxb-…"
 channel = "#qam-review"
 ```
 
+### `[report]`
+
+What the report document must hold before `approve` posts.
+
+| Key | Type | Default | Meaning |
+|-----|------|---------|---------|
+| `approve_check` | bool | `false` | When `true`, `approve` refuses while TeReGen's copy of the report document has a `report_check` error (`unanswered`, `missing-section`, `contradiction`), naming the findings. It runs on the document the verdict gate already reads, on OBS and Gitea alike, so it costs no extra request; warnings never refuse, and `reject` is unchanged. Like the verdict gate it does not apply to a Product Increment. `missing-section` follows the loaded template's workflow (`set_workflow`, manual unless set), which the refusal names: the same server copy can pass under one workflow and be refused under another. |
+
 ### `[lock]`
 
 Remote-lock behaviour on target hosts, so concurrent testers can share a fleet.

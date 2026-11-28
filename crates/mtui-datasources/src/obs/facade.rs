@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mtui_config::Config;
-use mtui_types::RequestReviewID;
+use mtui_types::{RequestReviewID, Workflow};
 
 use crate::http::HttpClient;
 use crate::obs::auth::ObsSignatureAuth;
@@ -182,18 +182,33 @@ impl Osc {
     }
 
     /// Approve the review for the acting user (group-approve is refused).
+    /// With `content_check`, the report document must also have no
+    /// `report_check` error under that workflow.
     ///
     /// # Errors
     ///
     /// Returns [`ObsError`] on any credential, transport, parse, or
     /// workflow-precondition failure (the failure is also logged).
-    pub async fn approve(&self, groups: &[String]) -> Result<(), ObsError> {
+    pub async fn approve(
+        &self,
+        groups: &[String],
+        content_check: Option<Workflow>,
+    ) -> Result<(), ObsError> {
         let cfg = self.config.clone();
         let rrid = self.rrid.clone();
         let groups = groups.to_vec();
         self.run(move |client, user| async move {
             let v2 = TeregenV2::with_client(client.http().clone(), &cfg.teregen_api_v2);
-            qam::approve(&client, &v2, &cfg.fancy_reports_url, &rrid, &user, &groups).await
+            qam::approve(
+                &client,
+                &v2,
+                &cfg.fancy_reports_url,
+                &rrid,
+                &user,
+                &groups,
+                content_check,
+            )
+            .await
         })
         .await
     }
