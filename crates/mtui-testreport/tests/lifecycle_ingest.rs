@@ -1428,7 +1428,7 @@ async fn an_unparseable_document_is_sanitized_in_the_load_error() {
     config.teregen_api_v2 = teregen.uri();
     let update = UpdateID::parse(MAINT_RRID).unwrap();
 
-    let report = make_testreport(
+    let report = make_testreport_with(
         &update,
         config,
         UpdateKind::Kernel,
