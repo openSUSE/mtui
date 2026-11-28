@@ -954,7 +954,7 @@ mod tests {
         let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
         session.metadata_mut().base_mut().document = Some(maintenance_document());
         let uri = server.uri();
-        let with_userinfo = uri.replace("http://", "http://alice:s3cret@");
+        let with_userinfo = uri.replace("http://", "http://alice:p$a(s;s@");
         let args = matches(
             &OpenQAOverview,
             &[
@@ -971,11 +971,11 @@ mod tests {
         OpenQAOverview.call(&mut session, &args).await.unwrap();
 
         let out = buf.contents();
-        assert!(!out.contains("alice") && !out.contains("s3cret"), "{out}");
+        assert!(!out.contains("alice") && !out.contains("p$a(s;s"), "{out}");
         let document = session.metadata().base().document.clone().unwrap();
         let extra = &document.testing.openqa.expect("openqa exported").extra;
         assert!(
-            !serde_json::to_string(extra).unwrap().contains("s3cret"),
+            !serde_json::to_string(extra).unwrap().contains("p$a(s;s"),
             "{extra:?}"
         );
         let version_url = extra["single_incidents"][0]["url"].as_str().unwrap();

@@ -20,7 +20,7 @@ use crate::error::OqaSearchError;
 use crate::http::{HttpClient, MAX_API_BODY, sanitize_url};
 use crate::qem_dashboard::IncidentKey;
 use mtui_types::sanitize::sanitize_log;
-use mtui_types::url_redaction::sanitize_urls_in_text;
+use mtui_types::url_redaction::mask_userinfo;
 
 use super::heuristics::{
     AGGREGATED_EXCLUDED_VERSIONS, AGGREGATED_GROUPS_TERMS, AGGREGATED_NAME_MAP, EXCLUDED_GROUPS,
@@ -1052,7 +1052,7 @@ pub async fn build_checks(
                 async move {
                     let log_url = format!("{base_url}/{}", urlencoding::encode(&log));
                     // Shown and exported into the report: masked, otherwise as requested.
-                    let shown_url = sanitize_urls_in_text(&log_url);
+                    let shown_url = mask_userinfo(&log_url);
                     let log_text = match fetch_url_content(http, &log_url).await {
                         Ok(t) => t,
                         Err(e) => {
