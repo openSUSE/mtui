@@ -1615,7 +1615,7 @@ async fn build_check_urls_carry_no_credential() {
         .mount(&server)
         .await;
 
-    let url_qam = server.uri().replace("http://", "http://alice:s3cret@");
+    let url_qam = server.uri().replace("http://", "http://alice:p$a(s;s@");
     let out = build_checks(
         &client(),
         "Maintenance",
