@@ -157,7 +157,7 @@ expression: pretty
       "type": "object"
     },
     "name": "checkers",
-    "read_only": false
+    "read_only": true
   },
   {
     "input_schema": {

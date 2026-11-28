@@ -84,6 +84,7 @@ const READ_ONLY_EXACT: &[&str] = &[
     "openqa_summary",
     "review_state",
     "coverage",
+    "checkers",
 ];
 
 /// A synthesised MCP tool as plain data; [`crate::server`] converts it into an
@@ -1085,6 +1086,7 @@ mod tests {
             "openqa_jobs",
             "openqa_summary",
             "coverage",
+            "checkers",
             "list_hosts",
         ] {
             assert!(descriptor(&tools, ro).read_only, "{ro} should be read-only");
