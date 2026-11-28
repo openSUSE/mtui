@@ -168,6 +168,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- `openqa_jobs` ends each red row (the rows `--failed` keeps) with the names of
+  the job's failed modules, at most five and `+N` for the rest, read from the
+  job listing it already fetches, so it makes no extra request. A red job with
+  no failed module shows openQA's `reason`, `no failed module; openQA gives no
+  reason` when the listing gives it empty, or `no failed module (reason not in
+  the listing)` when the listing has none; a job the listing gives no module
+  list for says its failed modules are `unknown`. Module names (cut at 80
+  characters, `?` when unnamed) and reasons (cut at 200) are printed without
+  control or bidi characters. Passing and pending rows are unchanged (#904).
+  **MCP note:** no schema change; the `openqa_jobs` result's red rows are
+  longer.
 - `show_diff` and `analyze_diff` show the characters a source diff can hide its
   intent behind (bidirectional overrides, isolates and marks, zero-width
   characters, the BOM, Unicode tag characters, and control characters other than

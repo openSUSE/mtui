@@ -301,8 +301,33 @@ fn fetched_job(job: &serde_json::Value, openqa_trimmed: &str) -> FetchedJob {
             version,
             machine,
             url: format!("{openqa_trimmed}/t{id}"),
+            failed_modules: failed_modules(job),
+            // No captured listing here shows `reason`, so an absent key stays unknown.
+            reason: match job.get("reason") {
+                Some(serde_json::Value::String(r)) => Some(r.clone()),
+                Some(serde_json::Value::Null) => Some(String::new()),
+                _ => None,
+            },
         },
     }
+}
+
+/// The names of `job`'s modules whose result is `failed`, `None` without a
+/// `modules` list. The entry shape is [`crate::openqa::base::JobModule`]'s.
+fn failed_modules(job: &serde_json::Value) -> Option<Vec<String>> {
+    let modules = job.get("modules")?.as_array()?;
+    Some(
+        modules
+            .iter()
+            .filter(|m| m.get("result").and_then(|r| r.as_str()) == Some("failed"))
+            .map(|m| {
+                m.get("name")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("")
+                    .to_owned()
+            })
+            .collect(),
+    )
 }
 
 /// Read the jobs of the URL-encoded `build`, newest (highest id) first, and

@@ -83,6 +83,13 @@ pub struct JobResult {
     pub machine: String,
     /// The browser-facing job URL (`.../t<id>`).
     pub url: String,
+    /// The names of the job's modules whose result is `failed`, in listing
+    /// order; `None` when the listing carried no module list for the job, so
+    /// which modules failed is unknown.
+    pub failed_modules: Option<Vec<String>>,
+    /// openQA's `reason` for the job's result: empty when the listing gives
+    /// it as empty or `null`, `None` when the listing has no `reason` key.
+    pub reason: Option<String>,
 }
 
 /// The structured payload produced by the `openqa_overview` command.

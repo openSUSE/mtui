@@ -1696,3 +1696,60 @@ async fn aggregated_query_failure_logs_the_version_on_one_line() {
     );
     assert!(!line.contains(['\u{1b}', '\u{9b}', '\u{202e}']), "{line:?}");
 }
+
+// --- failed modules ---
+
+/// Each listed job names its `failed` modules and carries openQA's `reason`;
+/// a job the listing gives no module list for has unknown failed modules,
+/// not an empty list.
+#[tokio::test]
+async fn incident_jobs_name_failed_modules_and_keep_the_reason() {
+    let server = MockServer::start().await;
+    let job = |id: i64, test: &str, extra: serde_json::Value| {
+        let mut job = oqa_job(id, test, "64bit", "failed");
+        job.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        job
+    };
+    mount_single_page(
+        &server,
+        serde_json::json!({
+            "jobs": [
+                job(1, "modules", serde_json::json!({"modules": [
+                    {"name": "boot", "category": "x", "result": "passed"},
+                    {"name": "zypper_lr", "category": "x", "result": "failed"},
+                    {"name": "soft", "category": "x", "result": "softfailed"},
+                    {"name": "yast", "category": "x", "result": "failed"}
+                ]})),
+                job(2, "none_failed", serde_json::json!({
+                    "modules": [], "reason": "the reason openQA gives"
+                })),
+                job(3, "no_list", serde_json::json!({})),
+                job(4, "empty_reason", serde_json::json!({"modules": [], "reason": ""})),
+                job(5, "null_reason", serde_json::json!({"modules": [], "reason": null})),
+            ]
+        }),
+    )
+    .await;
+
+    let found = incident_jobs(&oqa_client(&server.uri()), ":b", false)
+        .await
+        .expect("ok");
+    let by_test = |t: &str| found.jobs.iter().find(|j| j.test == t).unwrap();
+    assert_eq!(
+        by_test("modules").failed_modules,
+        Some(vec!["zypper_lr".to_owned(), "yast".to_owned()])
+    );
+    assert_eq!(by_test("modules").reason, None);
+    assert_eq!(by_test("none_failed").failed_modules, Some(Vec::new()));
+    assert_eq!(
+        by_test("none_failed").reason.as_deref(),
+        Some("the reason openQA gives")
+    );
+    assert_eq!(by_test("no_list").failed_modules, None);
+    // An absent `reason` is not one openQA gave as empty.
+    assert_eq!(by_test("no_list").reason, None);
+    assert_eq!(by_test("empty_reason").reason.as_deref(), Some(""));
+    assert_eq!(by_test("null_reason").reason.as_deref(), Some(""));
+}

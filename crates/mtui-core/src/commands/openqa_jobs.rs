@@ -9,7 +9,7 @@ use mtui_datasources::oqa_search as oqa;
 use super::row_budget::{add_window_args, crush, window};
 use crate::command::{Command, Scope};
 use crate::commands::support::{
-    openqa_client_err, require_update, resolve_dashboard_key, session_http,
+    one_line, openqa_client_err, require_update, resolve_dashboard_key, session_http,
     session_openqa_transport, template_completion,
 };
 use crate::display::sanitize_line;
@@ -29,6 +29,20 @@ const TERMINAL_STATES: &[&str] = &["done", "cancelled"];
 fn is_pending(job: &oqa::JobResult) -> bool {
     !TERMINAL_STATES.contains(&job.state.as_str())
 }
+
+/// Whether a job finished red: the rows `--failed` keeps.
+fn is_failed(job: &oqa::JobResult) -> bool {
+    !is_pending(job)
+        && !PASSING.contains(&job.result.as_str())
+        && !NEUTRAL.contains(&job.result.as_str())
+}
+
+/// Failed modules named on a red row before the rest is folded into `+N`.
+const SHOWN_MODULES: usize = 5;
+/// Characters of a module name kept on a row.
+const MODULE_NAME_LIMIT: usize = 80;
+/// Characters of openQA's reason kept on a row.
+const REASON_LIMIT: usize = 200;
 
 /// Narrowing flags named in the truncation notice.
 const JOBS_HINT: &str = "--failed/--arch/--test/--flavor/--version/--limit/--offset";
@@ -261,18 +275,13 @@ impl Command for OpenQAJobs {
                 && flavor_filter.as_ref().is_none_or(|f| &j.flavor == f)
                 && version_filter.as_ref().is_none_or(|v| &j.version == v)
         };
-        let is_failed = |j: &oqa::JobResult| {
-            !is_pending(j)
-                && !PASSING.contains(&j.result.as_str())
-                && !NEUTRAL.contains(&j.result.as_str())
-        };
         let mut jobs = fetched.jobs;
         jobs.retain(|j| matches(j));
         // Counted before `--failed` filters them out, so the message reflects
         // reality regardless of the active filter.
         let pending_count = jobs.iter().filter(|j| is_pending(j)).count();
         if only_failed {
-            jobs.retain(|j| is_failed(j));
+            jobs.retain(is_failed);
         }
         // Earlier attempts the same filters would have listed.
         let superseded = fetched
@@ -345,13 +354,14 @@ impl Command for OpenQAJobs {
             let arch = sanitize_line(&j.arch);
             let test = sanitize_line(&j.test);
             let settings = sanitize_line(&job_settings(j));
+            let modules = failed_modules_cell(j);
             if settings.is_empty() {
                 session
                     .display
-                    .println(&format!("  {result} {arch:<8} {test}  {}", j.url));
+                    .println(&format!("  {result} {arch:<8} {test}  {}{modules}", j.url));
             } else {
                 session.display.println(&format!(
-                    "  {result} {arch:<8} {test}  [{settings}]  {}",
+                    "  {result} {arch:<8} {test}  [{settings}]  {}{modules}",
                     j.url
                 ));
             }
@@ -360,6 +370,45 @@ impl Command for OpenQAJobs {
             session.display.println(&notice);
         }
         Ok(())
+    }
+}
+
+/// What ends a red row: its failed modules, or why there is none. Empty for
+/// any other row.
+fn failed_modules_cell(job: &oqa::JobResult) -> String {
+    if !is_failed(job) {
+        return String::new();
+    }
+    match &job.failed_modules {
+        None => "  failed modules: unknown (the listing carries no module list)".to_owned(),
+        Some(names) if names.is_empty() => match &job.reason {
+            None => "  no failed module (reason not in the listing)".to_owned(),
+            Some(reason) => {
+                let reason = one_line(reason, Some(REASON_LIMIT));
+                if reason.trim().is_empty() {
+                    "  no failed module; openQA gives no reason".to_owned()
+                } else {
+                    format!("  no failed module: {reason}")
+                }
+            }
+        },
+        Some(names) => {
+            let shown = names
+                .iter()
+                .take(SHOWN_MODULES)
+                .map(|n| match one_line(n, Some(MODULE_NAME_LIMIT)) {
+                    n if n.trim().is_empty() => "?".to_owned(),
+                    n => n,
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let rest = names.len().saturating_sub(SHOWN_MODULES);
+            if rest > 0 {
+                format!("  failed modules: {shown} +{rest}")
+            } else {
+                format!("  failed modules: {shown}")
+            }
+        }
     }
 }
 
@@ -751,7 +800,8 @@ mod tests {
             buf.contents(),
             format!(
                 "openQA jobs for build BUILD-42 forged (1): failed=1\n\n\
-                 \x20 failed          x86_64   boot   passed x  [15-SP6 Server 64bit]  {uri}/t1\n"
+                 \x20 failed          x86_64   boot   passed x  [15-SP6 Server 64bit]  {uri}/t1  \
+                 failed modules: unknown (the listing carries no module list)\n"
             )
         );
     }
@@ -1173,5 +1223,190 @@ mod tests {
         let out = buf.contents();
         assert!(out.ends_with(&format!("boot  {uri}/t7\n")), "{out:?}");
         assert!(!out.contains("alice") && !out.contains("s3cret"), "{out:?}");
+    }
+
+    /// `job` with extra top-level fields (`modules`, `reason`, ...).
+    fn job_with(
+        id: i64,
+        test: &str,
+        result: &str,
+        state: &str,
+        extra: serde_json::Value,
+    ) -> serde_json::Value {
+        let mut job = job(id, test, result, state, DVD);
+        job.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        job
+    }
+
+    /// A `modules` list of `failed` modules named `names`, plus a passed one.
+    fn failed(names: &[&str]) -> serde_json::Value {
+        let mut modules: Vec<_> = names
+            .iter()
+            .map(|n| serde_json::json!({"name": n, "category": "c", "result": "failed"}))
+            .collect();
+        modules.push(serde_json::json!({"name": "boot", "category": "c", "result": "passed"}));
+        serde_json::json!({ "modules": modules })
+    }
+
+    /// The listed row of the job with `id`.
+    fn row_of(out: &str, id: i64) -> String {
+        let suffix = format!("/t{id}");
+        out.lines()
+            .find(|l| l.split_whitespace().any(|w| w.ends_with(&suffix)))
+            .unwrap_or_else(|| panic!("no row for t{id}: {out}"))
+            .to_owned()
+    }
+
+    /// The text after a row's job URL.
+    fn row_tail(out: &str, id: i64) -> String {
+        let row = row_of(out, id);
+        let suffix = format!("/t{id}");
+        row[row.find(&suffix).unwrap() + suffix.len()..].to_owned()
+    }
+
+    /// Red rows end with their failed modules (five, then `+N`), or why there
+    /// is none; passing and pending rows are unchanged; and no request is made
+    /// beyond the build listing.
+    #[tokio::test]
+    async fn red_rows_name_failed_modules_from_the_listing() {
+        let jobs = vec![
+            job_with(
+                1,
+                "many",
+                "failed",
+                "done",
+                failed(&["m1", "m2", "m3", "m4", "m5", "m6", "m7"]),
+            ),
+            job_with(2, "two", "failed", "done", failed(&["zypper_lr", "yast"])),
+            job_with(
+                3,
+                "timeout",
+                "timeout_exceeded",
+                "done",
+                serde_json::json!({"modules": [], "reason": "the reason openQA gives"}),
+            ),
+            job_with(
+                4,
+                "noreason",
+                "incomplete",
+                "done",
+                serde_json::json!({"modules": []}),
+            ),
+            job_with(
+                8,
+                "emptyreason",
+                "incomplete",
+                "done",
+                serde_json::json!({"modules": [], "reason": ""}),
+            ),
+            job_with(
+                9,
+                "nameless",
+                "failed",
+                "done",
+                serde_json::json!({"modules": [{"category": "c", "result": "failed"}]}),
+            ),
+            job_with(5, "nolist", "failed", "done", serde_json::json!({})),
+            job_with(6, "green", "passed", "done", failed(&["odd"])),
+            job_with(7, "pending", "none", "running", failed(&["odd"])),
+        ];
+        let server = server_with_jobs(serde_json::json!({ "jobs": jobs })).await;
+        let uri = server.uri();
+        let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        let args = matches(
+            &OpenQAJobs,
+            &["--url-dashboard-qam", &uri, "--url-openqa", &uri],
+        );
+        OpenQAJobs.call(&mut session, &args).await.unwrap();
+        let out = buf.contents();
+
+        assert_eq!(row_tail(&out, 1), "  failed modules: m1, m2, m3, m4, m5 +2");
+        assert_eq!(row_tail(&out, 2), "  failed modules: zypper_lr, yast");
+        assert_eq!(
+            row_tail(&out, 3),
+            "  no failed module: the reason openQA gives"
+        );
+        assert_eq!(
+            row_tail(&out, 4),
+            "  no failed module (reason not in the listing)"
+        );
+        assert_eq!(
+            row_tail(&out, 8),
+            "  no failed module; openQA gives no reason"
+        );
+        assert_eq!(row_tail(&out, 9), "  failed modules: ?");
+        assert_eq!(
+            row_tail(&out, 5),
+            "  failed modules: unknown (the listing carries no module list)"
+        );
+        assert_eq!(row_tail(&out, 6), "");
+        assert_eq!(row_tail(&out, 7), "");
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.url.path() == "/api/incident_settings/1"
+                    || r.url.query_pairs().any(|(k, _)| k == "build")
+                    || r.url.query_pairs().any(|(k, _)| k == "before")),
+            "only the build listing is read: {requests:?}"
+        );
+    }
+
+    /// Module names and reasons come from openQA: escape sequences, C1
+    /// controls and bidi overrides are dropped before printing.
+    #[tokio::test]
+    async fn module_names_and_reasons_are_printed_without_controls() {
+        let hostile = "a\u{1b}[31mb\u{9b}2Jc\u{202e}d\nnext";
+        let out = run_with(
+            vec![
+                job_with(1, "mods", "failed", "done", failed(&[hostile])),
+                job_with(
+                    2,
+                    "why",
+                    "incomplete",
+                    "done",
+                    serde_json::json!({"modules": [], "reason": hostile}),
+                ),
+            ],
+            &[],
+        )
+        .await;
+        assert_eq!(row_tail(&out, 1), "  failed modules: abcd next");
+        assert_eq!(row_tail(&out, 2), "  no failed module: abcd next");
+        for bad in ['\u{1b}', '\u{9b}', '\u{202e}'] {
+            assert!(!out.contains(bad), "{bad:?} printed: {out:?}");
+        }
+    }
+
+    /// Module names and reasons are cut to a bounded length, so one row
+    /// cannot grow without limit.
+    #[tokio::test]
+    async fn module_names_and_reasons_are_bounded() {
+        let long = "x".repeat(1000);
+        let out = run_with(
+            vec![
+                job_with(1, "mods", "failed", "done", failed(&[&long])),
+                job_with(
+                    2,
+                    "why",
+                    "incomplete",
+                    "done",
+                    serde_json::json!({"modules": [], "reason": long}),
+                ),
+            ],
+            &[],
+        )
+        .await;
+        let mark = mtui_types::sanitize::TRUNCATION_MARK;
+        assert_eq!(
+            row_tail(&out, 1),
+            format!("  failed modules: {}{mark}", "x".repeat(MODULE_NAME_LIMIT))
+        );
+        assert_eq!(
+            row_tail(&out, 2),
+            format!("  no failed module: {}{mark}", "x".repeat(REASON_LIMIT))
+        );
     }
 }
