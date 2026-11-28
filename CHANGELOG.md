@@ -208,6 +208,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- A Gitea pull request's head is accepted only as a 40- or 64-character
+  lowercase hex commit id; anything else fails the read with "malformed
+  head.sha" and is not shown: `approve` refuses, loading a git-backed
+  template stops as a failed Gitea call (saying to check the pull request,
+  then load again) instead of offering to regenerate, and `review_state`
+  reports the pull request's row as failed. Wherever these show or compare
+  the pull request's head — `approve`'s mismatch prompt, its `PR head is …`
+  refusal, the moved-head error and its log, and `review_state`'s head and
+  stale-review check — it is therefore a validated commit id, and
+  `--accept-head` takes it exactly as git prints it. The hash the report
+  records is not checked this way.
 - `commit` cleans the pointers TeReGen names when it refuses a document as
   invalid: escape sequences, control characters and bidirectional overrides
   are dropped and a newline shows as a space, so each pointer stays on one

@@ -38,6 +38,9 @@ fn gitea_for(server: &MockServer) -> Gitea {
 }
 
 const PR_PATH: &str = "/api/v1/repos/owner/repo/pulls/1";
+const SHA1_A: &str = "0123456789abcdef0123456789abcdef01234567";
+const SHA1_B: &str = "89abcdef0123456789abcdef0123456789abcdef";
+const SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const COMMENTS_PATH: &str = "/api/v1/repos/owner/repo/issues/1/comments";
 /// The authenticated-user lookup used to resolve the token owner's login.
 const USER_PATH: &str = "/api/v1/user";
@@ -354,21 +357,21 @@ async fn approve_if_head_posts_only_while_the_head_is_the_one_vetted() {
     .await;
     mount_post_comment(&server).await;
     mount_user(&server, USER).await;
-    mount_head(&server, "abc").await;
+    mount_head(&server, SHA1_A).await;
 
     gitea_for(&server)
-        .approve_if_head(None, "abc")
+        .approve_if_head(None, SHA1_A)
         .await
         .unwrap();
     assert_eq!(posts(&server.received_requests().await.unwrap()), 1);
 
     let err = gitea_for(&server)
-        .approve_if_head(None, "old")
+        .approve_if_head(None, SHA1_B)
         .await
         .unwrap_err();
     assert!(
         matches!(&err, GiteaError::HeadMoved { expected, actual }
-            if expected == "old" && actual == "abc"),
+            if expected == SHA1_B && actual == SHA1_A),
         "{err:?}"
     );
     assert_eq!(
@@ -528,18 +531,64 @@ async fn comment_posts_body() {
 }
 
 #[tokio::test]
-async fn get_hash_returns_head_sha() {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path(PR_PATH))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(json!({ "head": { "sha": "abc123def456" } })),
-        )
-        .mount(&server)
-        .await;
+async fn get_hash_returns_a_sha1_or_sha256_head() {
+    for sha in [SHA1_A, SHA256] {
+        let server = MockServer::start().await;
+        mount_head(&server, sha).await;
+        assert_eq!(gitea_for(&server).get_hash().await.unwrap(), sha);
+    }
+}
 
-    let sha = gitea_for(&server).get_hash().await.unwrap();
-    assert_eq!(sha, "abc123def456");
+/// Mutations caught: dropping or loosening the length check passes the short
+/// or an over-long value, dropping the hex check passes the escape sequence
+/// (exactly 40 characters) and the `zz` value, accepting uppercase passes the
+/// uppercase SHA, and quoting the field puts it in the error.
+#[tokio::test]
+async fn get_hash_refuses_a_malformed_head_without_quoting_it() {
+    let escaped = format!("{}\u{1b}[2J\n", &SHA1_A[..35]);
+    assert_eq!(escaped.len(), 40, "premise: only the hex check refuses it");
+    let non_hex = format!("{}zz", &SHA1_A[..38]);
+    let upper = SHA1_A.to_ascii_uppercase();
+    let long1 = format!("{SHA1_A}0");
+    let long256 = format!("{SHA256}0");
+    for sha in [
+        escaped.as_str(),
+        "abc123",
+        non_hex.as_str(),
+        upper.as_str(),
+        long1.as_str(),
+        long256.as_str(),
+    ] {
+        let server = MockServer::start().await;
+        mount_head(&server, sha).await;
+        let err = gitea_for(&server).get_hash().await.unwrap_err();
+        let expected = format!("{}{PR_PATH} - malformed head.sha", server.uri());
+        assert!(
+            matches!(&err, GiteaError::FailedCall(m) if *m == expected),
+            "{sha:?}: {err:?}"
+        );
+    }
+}
+
+/// `pull_state` reads the head through the same check, so a malformed one is
+/// neither shown nor compared. Mutation caught: reading `head.sha` raw there.
+#[tokio::test]
+async fn pull_state_refuses_a_malformed_head_without_quoting_it() {
+    let server = MockServer::start().await;
+    mount_comments(&server, json!([])).await;
+    mount_pull(
+        &server,
+        "abc\u{1b}[2J",
+        "open",
+        json!([review(3, "qam-sle-review", "APPROVED", "abc\u{1b}[2J")]),
+    )
+    .await;
+    let err = gitea_for(&server).pull_state().await.unwrap_err();
+    let expected = format!("{}{PR_PATH} - malformed head.sha", server.uri());
+    assert!(
+        matches!(&err, GiteaError::FailedCall(m) if *m == expected),
+        "{err:?}"
+    );
 }
 
 #[tokio::test]
@@ -591,13 +640,13 @@ async fn request_sends_authorization_token_header() {
         .and(path(PR_PATH))
         .and(header("Authorization", "token tok"))
         .respond_with(
-            ResponseTemplate::new(200).set_body_json(json!({ "head": { "sha": "deadbeef" } })),
+            ResponseTemplate::new(200).set_body_json(json!({ "head": { "sha": SHA1_A } })),
         )
         .mount(&server)
         .await;
 
     // Succeeds only if the Authorization header matched.
-    assert_eq!(gitea_for(&server).get_hash().await.unwrap(), "deadbeef");
+    assert_eq!(gitea_for(&server).get_hash().await.unwrap(), SHA1_A);
 }
 
 #[tokio::test]
@@ -1100,11 +1149,11 @@ async fn mount_pull(server: &MockServer, head: &str, state: &str, reviews: serde
     mount_pull_json(server, pr_json(head, state), reviews).await;
 }
 
-/// The gate of a PR at head `abc` (open) with `reviews` and no comments.
+/// The gate of a PR at head [`SHA1_A`] (open) with `reviews` and no comments.
 async fn gate_for(reviews: serde_json::Value) -> PullReviewGate {
     let server = MockServer::start().await;
     mount_comments(&server, json!([])).await;
-    mount_pull(&server, "abc", "open", reviews).await;
+    mount_pull(&server, SHA1_A, "open", reviews).await;
     gitea_for(&server).pull_state().await.unwrap().gate
 }
 
@@ -1128,14 +1177,14 @@ async fn pull_state_reads_the_holder_head_base_and_an_owed_review() {
     .await;
     mount_pull(
         &server,
-        "abc",
+        SHA1_A,
         "open",
         json!([review(3, "qam-sle-review", "REQUEST_REVIEW", "")]),
     )
     .await;
     let state = gitea_for(&server).pull_state().await.unwrap();
     assert_eq!(state.owner.as_deref(), Some("alice"));
-    assert_eq!(state.head, "abc");
+    assert_eq!(state.head, SHA1_A);
     assert_eq!(state.base.as_deref(), Some("main"));
     assert_eq!(state.created.as_deref(), Some(ts(1).as_str()));
     let PullReviewGate::Known(gate) = &state.gate else {
@@ -1163,13 +1212,13 @@ async fn pull_state_reads_the_holder_head_base_and_an_owed_review() {
 /// skipped, and an approval on an older commit is stale.
 #[tokio::test]
 async fn pull_state_takes_the_latest_live_group_verdict() {
-    let mut dismissed = review(9, "qam-sle-review", "REQUEST_CHANGES", "abc");
+    let mut dismissed = review(9, "qam-sle-review", "REQUEST_CHANGES", SHA1_A);
     dismissed["dismissed"] = json!(true);
     let gate = gate_for(json!([
         review(3, "qam-sle-review", "REQUEST_REVIEW", ""),
-        review(5, "qam-sle-review", "APPROVED", "old"),
+        review(5, "qam-sle-review", "APPROVED", SHA1_B),
         dismissed,
-        review(11, "someone", "REQUEST_CHANGES", "abc"),
+        review(11, "someone", "REQUEST_CHANGES", SHA1_A),
     ]))
     .await;
     assert!(known(PullVerdict::Approved, true, false)(&gate), "{gate:?}");
@@ -1177,11 +1226,11 @@ async fn pull_state_takes_the_latest_live_group_verdict() {
 
 #[tokio::test]
 async fn a_stale_flag_marks_an_approval_on_the_head_stale() {
-    let mut approved = review(5, "qam-sle-review", "APPROVED", "abc");
+    let mut approved = review(5, "qam-sle-review", "APPROVED", SHA1_A);
     approved["stale"] = json!(true);
     let gate = gate_for(json!([approved])).await;
     assert!(known(PullVerdict::Approved, true, false)(&gate), "{gate:?}");
-    let fresh = gate_for(json!([review(5, "qam-sle-review", "APPROVED", "abc")])).await;
+    let fresh = gate_for(json!([review(5, "qam-sle-review", "APPROVED", SHA1_A)])).await;
     assert!(
         known(PullVerdict::Approved, false, false)(&fresh),
         "{fresh:?}"
@@ -1195,13 +1244,13 @@ async fn a_stale_flag_marks_an_approval_on_the_head_stale() {
 async fn comments_and_drafts_do_not_decide() {
     let gate = gate_for(json!([
         review(3, "qam-sle-review", "REQUEST_REVIEW", ""),
-        review(5, "qam-sle-review", "PENDING", "abc"),
+        review(5, "qam-sle-review", "PENDING", SHA1_A),
     ]))
     .await;
     assert!(known(PullVerdict::Owed, false, false)(&gate), "{gate:?}");
     let after_verdict = gate_for(json!([
-        review(3, "qam-sle-review", "APPROVED", "abc"),
-        review(4, "qam-sle-review", "COMMENT", "abc"),
+        review(3, "qam-sle-review", "APPROVED", SHA1_A),
+        review(4, "qam-sle-review", "COMMENT", SHA1_A),
     ]))
     .await;
     assert!(
@@ -1209,7 +1258,7 @@ async fn comments_and_drafts_do_not_decide() {
         "{after_verdict:?}"
     );
     let re_requested = gate_for(json!([
-        review(3, "qam-sle-review", "COMMENT", "abc"),
+        review(3, "qam-sle-review", "COMMENT", SHA1_A),
         review(4, "qam-sle-review", "REQUEST_REVIEW", ""),
     ]))
     .await;
@@ -1218,7 +1267,7 @@ async fn comments_and_drafts_do_not_decide() {
     };
     assert_eq!(gate.verdict, PullVerdict::Owed);
     assert_eq!(gate.since.as_deref(), Some(ts(4).as_str()));
-    let only_comment = gate_for(json!([review(4, "qam-sle-review", "COMMENT", "abc")])).await;
+    let only_comment = gate_for(json!([review(4, "qam-sle-review", "COMMENT", SHA1_A)])).await;
     let PullReviewGate::Known(gate) = &only_comment else {
         panic!("{only_comment:?}");
     };
@@ -1237,9 +1286,9 @@ async fn a_verdict_on_a_closed_pull_request_is_not_closed() {
     mount_comments(&server, json!([])).await;
     mount_pull(
         &server,
-        "abc",
+        SHA1_A,
         "closed",
-        json!([review(4, "qam-sle-review", "APPROVED", "abc")]),
+        json!([review(4, "qam-sle-review", "APPROVED", SHA1_A)]),
     )
     .await;
     let gate = gitea_for(&server).pull_state().await.unwrap().gate;
@@ -1258,7 +1307,7 @@ async fn a_team_review_request_does_not_hide_the_group_verdict() {
     team["team"] = json!({"id": 5, "name": "maintainers"});
     let gate = gate_for(json!([
         team,
-        review(3, "qam-sle-review", "APPROVED", "abc"),
+        review(3, "qam-sle-review", "APPROVED", SHA1_A),
     ]))
     .await;
     assert!(
@@ -1273,7 +1322,7 @@ async fn pull_state_covers_changes_requested_closed_and_no_review() {
         4,
         "qam-sle-review",
         "REQUEST_CHANGES",
-        "abc"
+        SHA1_A
     )]))
     .await;
     assert!(
@@ -1285,7 +1334,7 @@ async fn pull_state_covers_changes_requested_closed_and_no_review() {
     mount_comments(&closed, json!([])).await;
     mount_pull(
         &closed,
-        "abc",
+        SHA1_A,
         "closed",
         json!([review(4, "qam-sle-review", "REQUEST_REVIEW", "")]),
     )
@@ -1299,8 +1348,8 @@ async fn pull_state_covers_changes_requested_closed_and_no_review() {
 #[tokio::test]
 async fn an_unknown_review_state_is_unknown_not_a_verdict() {
     let gate = gate_for(json!([
-        review(3, "qam-sle-review", "APPROVED", "abc"),
-        review(4, "qam-sle-review", "SOMETHING_NEW", "abc"),
+        review(3, "qam-sle-review", "APPROVED", SHA1_A),
+        review(4, "qam-sle-review", "SOMETHING_NEW", SHA1_A),
     ]))
     .await;
     assert!(
@@ -1311,14 +1360,14 @@ async fn an_unknown_review_state_is_unknown_not_a_verdict() {
 
 #[tokio::test]
 async fn an_absent_dismissed_or_stale_field_is_unknown() {
-    let mut no_dismissed = review(5, "qam-sle-review", "APPROVED", "abc");
+    let mut no_dismissed = review(5, "qam-sle-review", "APPROVED", SHA1_A);
     no_dismissed.as_object_mut().unwrap().remove("dismissed");
     let gate = gate_for(json!([no_dismissed])).await;
     assert!(
         unknown_because(&gate, "review 5 has no `dismissed` field"),
         "{gate:?}"
     );
-    let mut no_stale = review(5, "qam-sle-review", "APPROVED", "abc");
+    let mut no_stale = review(5, "qam-sle-review", "APPROVED", SHA1_A);
     no_stale.as_object_mut().unwrap().remove("stale");
     let gate = gate_for(json!([no_stale])).await;
     assert!(
@@ -1331,7 +1380,7 @@ async fn an_absent_dismissed_or_stale_field_is_unknown() {
 /// is unknown, never "no review".
 #[tokio::test]
 async fn a_review_without_a_readable_reviewer_is_unknown() {
-    let mut anonymous = review(4, "x", "APPROVED", "abc");
+    let mut anonymous = review(4, "x", "APPROVED", SHA1_A);
     anonymous["user"] = json!(null);
     anonymous["team"] = json!(null);
     let gate = gate_for(json!([anonymous])).await;
@@ -1340,7 +1389,7 @@ async fn a_review_without_a_readable_reviewer_is_unknown() {
         "{gate:?}"
     );
     // A user without a login is not a team request: it may be the group's.
-    let mut renamed = review(4, "x", "APPROVED", "abc");
+    let mut renamed = review(4, "x", "APPROVED", SHA1_A);
     renamed["user"] = json!({"name": "qam-sle-review"});
     let gate = gate_for(json!([renamed])).await;
     assert!(
@@ -1355,7 +1404,7 @@ async fn an_owed_review_on_a_pr_without_state_is_unknown() {
     mount_comments(&server, json!([])).await;
     mount_pull_json(
         &server,
-        json!({"head": {"sha": "abc"}}),
+        json!({"head": {"sha": SHA1_A}}),
         json!([review(4, "qam-sle-review", "REQUEST_REVIEW", "")]),
     )
     .await;
@@ -1375,7 +1424,7 @@ async fn an_owed_review_on_a_pr_in_an_unknown_state_is_unknown() {
     mount_comments(&server, json!([])).await;
     mount_pull(
         &server,
-        "abc",
+        SHA1_A,
         "merged",
         json!([review(4, "qam-sle-review", "REQUEST_REVIEW", "")]),
     )
@@ -1393,14 +1442,14 @@ async fn reviews_past_the_page_bound_are_a_failure() {
     mount_comments(&server, json!([])).await;
     Mock::given(method("GET"))
         .and(path(PR_PATH))
-        .respond_with(ResponseTemplate::new(200).set_body_json(pr_json("abc", "open")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pr_json(SHA1_A, "open")))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
         .and(path(REVIEWS_PATH))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_json(json!([review(1, "someone", "COMMENT", "abc")])),
+                .set_body_json(json!([review(1, "someone", "COMMENT", SHA1_A)])),
         )
         .mount(&server)
         .await;
@@ -1425,7 +1474,7 @@ async fn pull_state_fails_when_a_read_fails() {
     mount_comments(&server, json!([])).await;
     Mock::given(method("GET"))
         .and(path(PR_PATH))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"head": {"sha": "abc"}})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"head": {"sha": SHA1_A}})))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
