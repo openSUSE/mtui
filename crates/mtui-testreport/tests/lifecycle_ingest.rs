@@ -86,6 +86,9 @@ fn slfo_gitea_document(id: &str, gitea_api: &str, commit: &str) -> String {
     )
 }
 
+const FRESH_SHA: &str = "89abcdef0123456789abcdef0123456789abcdef";
+const STALE_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
 /// Mounts a Gitea PR GET returning `{ "head": { "sha": <sha> } }` — what
 /// `Gitea::get_hash` reads. Mirrors `tests/lifecycle.rs`'s helper of the
 /// same name.
@@ -451,7 +454,7 @@ async fn make_testreport_ingest_503_then_404_retries_before_failing() {
 #[tokio::test]
 async fn make_testreport_ingest_gitea_mismatch_regenerates_and_reloads_via_document() {
     let gitea = MockServer::start().await;
-    mount_pr_head_sha(&gitea, "freshsha").await;
+    mount_pr_head_sha(&gitea, FRESH_SHA).await;
     let gitea_api = format!("{}/pulls/1", gitea.uri());
 
     let teregen = MockServer::start().await;
@@ -462,7 +465,7 @@ async fn make_testreport_ingest_gitea_mismatch_regenerates_and_reloads_via_docum
         .and(path(format!("/reports/{SLFO_RRID}")))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_string(slfo_gitea_document(SLFO_RRID, &gitea_api, "stalesha")),
+                .set_body_string(slfo_gitea_document(SLFO_RRID, &gitea_api, STALE_SHA)),
         )
         .up_to_n_times(1)
         .mount(&teregen)
@@ -471,7 +474,7 @@ async fn make_testreport_ingest_gitea_mismatch_regenerates_and_reloads_via_docum
         .and(path(format!("/reports/{SLFO_RRID}")))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_string(slfo_gitea_document(SLFO_RRID, &gitea_api, "freshsha")),
+                .set_body_string(slfo_gitea_document(SLFO_RRID, &gitea_api, FRESH_SHA)),
         )
         .mount(&teregen)
         .await;
@@ -495,7 +498,7 @@ async fn make_testreport_ingest_gitea_mismatch_regenerates_and_reloads_via_docum
         "a successful regenerate + document reload should load the fresh report: {:?}",
         report.base().load_error
     );
-    assert_eq!(report.base().giteacohash.as_deref(), Some("freshsha"));
+    assert_eq!(report.base().giteacohash.as_deref(), Some(FRESH_SHA));
 }
 
 /// A stale Gitea hash reached non-interactively (no prompter) never offers to
@@ -505,7 +508,7 @@ async fn make_testreport_ingest_gitea_mismatch_regenerates_and_reloads_via_docum
 #[tokio::test]
 async fn make_testreport_ingest_gitea_mismatch_noninteractive_declines_and_yields_null() {
     let gitea = MockServer::start().await;
-    mount_pr_head_sha(&gitea, "freshsha").await;
+    mount_pr_head_sha(&gitea, FRESH_SHA).await;
     let gitea_api = format!("{}/pulls/1", gitea.uri());
 
     let server = MockServer::start().await;
@@ -513,7 +516,7 @@ async fn make_testreport_ingest_gitea_mismatch_noninteractive_declines_and_yield
         .and(path(format!("/reports/{SLFO_RRID}")))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_string(slfo_gitea_document(SLFO_RRID, &gitea_api, "stalesha")),
+                .set_body_string(slfo_gitea_document(SLFO_RRID, &gitea_api, STALE_SHA)),
         )
         .mount(&server)
         .await;
@@ -793,7 +796,7 @@ async fn make_testreport_slfo_obs_document_is_refused() {
 async fn make_testreport_slfo_hash_match_loads_document() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut config, _gitea, _teregen, update) =
-        slfo_session(tmp.path().to_path_buf(), "deadbeef", "deadbeef").await;
+        slfo_session(tmp.path().to_path_buf(), STALE_SHA, STALE_SHA).await;
     let dashboard = MockServer::start().await;
     mount_dashboard_with_install(&dashboard, "7819").await;
     point_dashboard(&mut config, &dashboard);
@@ -812,6 +815,45 @@ async fn make_testreport_slfo_hash_match_loads_document() {
     assert_eq!(report.id(), SLFO_RRID);
     assert_eq!(report.workflow(), Workflow::Auto);
     assert!(!report.base().autoconnect_pending);
+}
+
+/// A malformed PR head fails the load as a Gitea call, naming a next step,
+/// rather than reading as a stale hash: nothing is prompted and no
+/// regeneration is requested. Mutation caught: `get_hash` passing the raw
+/// head, which reads as a mismatch and offers to regenerate.
+#[tokio::test]
+async fn make_testreport_slfo_malformed_head_fails_without_offering_to_regenerate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (config, _gitea, teregen, update) =
+        slfo_session(tmp.path().to_path_buf(), "fresh\u{1b}[2J", STALE_SHA).await;
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = asked.clone();
+    let prompter = mtui_hosts::Prompter::new(std::sync::Arc::new(move |_text: String| {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok(String::new()) })
+            as std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<String>> + Send>>
+    }));
+
+    let report = make_testreport_with(&update, config, UpdateKind::Kernel, false, repl(&prompter))
+        .await
+        .expect("not cancelled");
+
+    assert!(!report.is_loaded());
+    let reason = report.base().load_error.as_deref().expect("a load_error");
+    assert!(
+        reason.contains("malformed head.sha") && reason.ends_with("then load again"),
+        "{reason}"
+    );
+    assert!(!reason.contains("fresh"), "{reason}");
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let posts = teregen
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == wiremock::http::Method::POST)
+        .count();
+    assert_eq!(posts, 0, "no regeneration was requested");
 }
 
 /// A missing Gitea token abandons the load: the client refuses to build without
@@ -853,7 +895,7 @@ async fn make_testreport_slfo_missing_token_yields_null_document() {
 async fn make_testreport_slfo_hash_mismatch_yields_null_document() {
     let tmp = tempfile::tempdir().unwrap();
     let (config, _gitea, _teregen, update) =
-        slfo_session(tmp.path().to_path_buf(), "freshsha", "stalesha").await;
+        slfo_session(tmp.path().to_path_buf(), FRESH_SHA, STALE_SHA).await;
 
     let report = make_testreport_with(
         &update,
@@ -884,7 +926,7 @@ async fn make_testreport_slfo_hash_mismatch_yields_null_document() {
 async fn make_testreport_slfo_mismatch_force_continue_keeps_stale_document() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut config, _gitea, _teregen, update) =
-        slfo_session(tmp.path().to_path_buf(), "freshsha", "stalesha").await;
+        slfo_session(tmp.path().to_path_buf(), FRESH_SHA, STALE_SHA).await;
     let dashboard = MockServer::start().await;
     mount_dashboard_no_results(&dashboard, "7819").await;
     point_dashboard(&mut config, &dashboard);
@@ -913,7 +955,7 @@ async fn make_testreport_slfo_mismatch_force_continue_keeps_stale_document() {
 async fn make_testreport_slfo_noninteractive_force_continue_keeps_stale_document() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut config, _gitea, _teregen, update) =
-        slfo_session(tmp.path().to_path_buf(), "freshsha", "stalesha").await;
+        slfo_session(tmp.path().to_path_buf(), FRESH_SHA, STALE_SHA).await;
     let dashboard = MockServer::start().await;
     mount_dashboard_no_results(&dashboard, "7819").await;
     point_dashboard(&mut config, &dashboard);
@@ -953,7 +995,7 @@ async fn make_testreport_slfo_interactive_force_continue_arg_ignored_when_prompt
  {
     let tmp = tempfile::tempdir().unwrap();
     let (config, _gitea, _teregen, update) =
-        slfo_session(tmp.path().to_path_buf(), "freshsha", "stalesha").await;
+        slfo_session(tmp.path().to_path_buf(), FRESH_SHA, STALE_SHA).await;
     let prompter = scripted_prompter(&[("Regenerate", "n"), ("Force continue", "n")]);
 
     let report = make_testreport_with(
@@ -983,7 +1025,7 @@ async fn make_testreport_slfo_interactive_force_continue_arg_ignored_when_prompt
 async fn make_testreport_slfo_mismatch_decline_keeps_scratch_dir_document() {
     let tmp = tempfile::tempdir().unwrap();
     let (config, _gitea, _teregen, update) =
-        slfo_session(tmp.path().to_path_buf(), "freshsha", "stalesha").await;
+        slfo_session(tmp.path().to_path_buf(), FRESH_SHA, STALE_SHA).await;
     let rrid_dir = tmp.path().join(SLFO_RRID);
     let logs = rrid_dir.join("install_logs");
     std::fs::create_dir_all(&logs).unwrap();
@@ -1005,7 +1047,7 @@ async fn make_testreport_slfo_mismatch_decline_keeps_scratch_dir_document() {
 async fn make_testreport_slfo_regenerate_refused_falls_back_to_manual_document() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut config, _gitea, _teregen, update) =
-        slfo_session(tmp.path().to_path_buf(), "freshsha", "stalesha").await;
+        slfo_session(tmp.path().to_path_buf(), FRESH_SHA, STALE_SHA).await;
     let refusing = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path(format!("/reports/{SLFO_RRID}/regenerate")))
@@ -1035,7 +1077,7 @@ async fn make_testreport_slfo_regenerate_refused_falls_back_to_manual_document()
 async fn make_testreport_slfo_regenerate_job_unfinished_keeps_scratch_dir_document() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut config, _gitea, _teregen, update) =
-        slfo_session(tmp.path().to_path_buf(), "freshsha", "stalesha").await;
+        slfo_session(tmp.path().to_path_buf(), FRESH_SHA, STALE_SHA).await;
     let failing = MockServer::start().await;
     mount_v1_regenerate(&failing, SLFO_RRID, "failed").await;
     config.teregen_api = failing.uri();
@@ -1059,7 +1101,7 @@ async fn make_testreport_slfo_regenerate_job_unfinished_keeps_scratch_dir_docume
 async fn make_testreport_slfo_regenerate_cancelled_ends_the_load_as_cancelled() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut config, _gitea, _teregen, update) =
-        slfo_session(tmp.path().to_path_buf(), "freshsha", "stalesha").await;
+        slfo_session(tmp.path().to_path_buf(), FRESH_SHA, STALE_SHA).await;
     let running = MockServer::start().await;
     mount_v1_regenerate(&running, SLFO_RRID, "active").await;
     config.teregen_api = running.uri();
@@ -1087,7 +1129,7 @@ async fn make_testreport_slfo_regenerate_cancelled_ends_the_load_as_cancelled() 
 async fn make_testreport_slfo_regenerate_request_failure_abandons_the_load() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut config, _gitea, _teregen, update) =
-        slfo_session(tmp.path().to_path_buf(), "freshsha", "stalesha").await;
+        slfo_session(tmp.path().to_path_buf(), FRESH_SHA, STALE_SHA).await;
     let failing = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path(format!("/reports/{SLFO_RRID}/regenerate")))
@@ -1128,7 +1170,7 @@ async fn make_testreport_slfo_regenerate_request_failure_abandons_the_load() {
 async fn make_testreport_slfo_regenerate_finished_but_reload_fails_document() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut config, gitea, _teregen, update) =
-        slfo_session(tmp.path().to_path_buf(), "freshsha", "stalesha").await;
+        slfo_session(tmp.path().to_path_buf(), FRESH_SHA, STALE_SHA).await;
     // The initial load sees the stale document once; the reload then 404s.
     let teregen = MockServer::start().await;
     Mock::given(method("GET"))
@@ -1137,7 +1179,7 @@ async fn make_testreport_slfo_regenerate_finished_but_reload_fails_document() {
             ResponseTemplate::new(200).set_body_string(slfo_gitea_document(
                 SLFO_RRID,
                 &format!("{}/pulls/1", gitea.uri()),
-                "stalesha",
+                STALE_SHA,
             )),
         )
         .up_to_n_times(1)
@@ -1189,7 +1231,7 @@ fn assert_sanitized(events: &str, expected: &str) {
 async fn regenerate_events(v1: &MockServer) -> String {
     let tmp = tempfile::tempdir().unwrap();
     let (mut config, _gitea, _teregen, update) =
-        slfo_session(tmp.path().to_path_buf(), "freshsha", "stalesha").await;
+        slfo_session(tmp.path().to_path_buf(), FRESH_SHA, STALE_SHA).await;
     config.teregen_api = v1.uri();
     let prompter = scripted_prompter(&[("Regenerate", "y"), ("Force continue", "n")]);
     capture_events_async(async {
@@ -1263,7 +1305,7 @@ async fn regeneration_minion_error_is_sanitized_in_the_log() {
 async fn reload_after_regeneration_failure_is_sanitized_in_the_log() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut config, gitea, _teregen, update) =
-        slfo_session(tmp.path().to_path_buf(), "freshsha", "stalesha").await;
+        slfo_session(tmp.path().to_path_buf(), FRESH_SHA, STALE_SHA).await;
     let teregen = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path(format!("/reports/{SLFO_RRID}")))
@@ -1271,7 +1313,7 @@ async fn reload_after_regeneration_failure_is_sanitized_in_the_log() {
             ResponseTemplate::new(200).set_body_string(slfo_gitea_document(
                 SLFO_RRID,
                 &format!("{}/pulls/1", gitea.uri()),
-                "stalesha",
+                STALE_SHA,
             )),
         )
         .up_to_n_times(1)

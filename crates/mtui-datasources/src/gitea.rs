@@ -777,19 +777,43 @@ impl Gitea {
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    /// Return the PR's HEAD commit SHA.
+    /// Return the PR's HEAD commit SHA: 40 (SHA-1) or 64 (SHA-256) lowercase
+    /// hex characters, the one spelling git prints.
     ///
     /// # Errors
     ///
-    /// [`GiteaError::FailedCall`] if the API call fails or the shape is missing
-    /// the `head.sha` field.
+    /// [`GiteaError::FailedCall`] if the API call fails, or the `head.sha`
+    /// field is missing or not such a SHA; the error never quotes the field.
     pub async fn get_hash(&self) -> Result<String, GiteaError> {
         let data = self.request(Method::GET, &self.pr, None).await?;
-        data.get("head")
-            .and_then(|h| h.get("sha"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .ok_or_else(|| GiteaError::FailedCall(format!("{} - missing head.sha", self.pr)))
+        head_sha(&data, &self.pr)
+    }
+}
+
+/// The `head.sha` of the pull request `pr` read from `pr_url`: 40 (SHA-1) or
+/// 64 (SHA-256) lowercase hex characters, the one spelling git prints.
+///
+/// # Errors
+///
+/// [`GiteaError::FailedCall`] naming the sanitised `pr_url` when the field is
+/// missing or not such a SHA; the error never quotes the field.
+fn head_sha(pr: &serde_json::Value, pr_url: &str) -> Result<String, GiteaError> {
+    let sha = pr
+        .get("head")
+        .and_then(|h| h.get("sha"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            GiteaError::FailedCall(format!("{} - missing head.sha", sanitize_url(pr_url)))
+        })?;
+    // Uppercase is refused: the head is compared as a string, so a second
+    // spelling of one commit would never match the first.
+    if matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Ok(sha.to_owned())
+    } else {
+        Err(GiteaError::FailedCall(format!(
+            "{} - malformed head.sha",
+            sanitize_url(pr_url)
+        )))
     }
 }
 
@@ -826,6 +850,26 @@ pub async fn token_login(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A credential-bearing PR URL never reaches either refusal: the request
+    /// path refuses it before any read, so this is the only place to pin it.
+    /// Mutation caught: naming the raw `pr_url` in either error.
+    #[test]
+    fn head_sha_refusals_mask_userinfo_in_the_pr_url() {
+        let url = "https://user:hunter2@gitea.example.com/api/v1/repos/o/r/pulls/1";
+        for (pr, why) in [
+            (serde_json::json!({"head": {}}), "missing"),
+            (serde_json::json!({"head": {"sha": "abc"}}), "malformed"),
+        ] {
+            let err = head_sha(&pr, url).unwrap_err();
+            let GiteaError::FailedCall(m) = &err else {
+                panic!("{err:?}");
+            };
+            assert!(!m.contains("hunter2"), "{m}");
+            assert!(m.contains("gitea.example.com"), "{m}");
+            assert!(m.ends_with(&format!("{why} head.sha")), "{m}");
+        }
+    }
 
     fn dummy() -> Gitea {
         let http = HttpClient::new(VerifyPolicy::Default(true)).unwrap();

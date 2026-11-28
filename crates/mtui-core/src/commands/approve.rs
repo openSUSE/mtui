@@ -377,6 +377,10 @@ mod tests {
     use super::*;
     use crate::commands::testkit::{empty_session, matches, session_with_hosts};
 
+    const NEW: &str = "89abcdef0123456789abcdef0123456789abcdef";
+    const MOVED: &str = "fedcba9876543210fedcba9876543210fedcba98";
+    const PINNED: &str = "0123456789abcdef0123456789abcdef01234567";
+
     #[test]
     fn name_and_fanout_scope() {
         assert_eq!(Approve.name(), "approve");
@@ -1085,7 +1089,7 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "requested_reviewers": [], "state": "open", "head": {"sha": "new"}
+                "requested_reviewers": [], "state": "open", "head": {"sha": NEW}
             })))
             .mount(&server)
             .await;
@@ -1097,7 +1101,7 @@ mod tests {
         let (mut session, buf) = fixed_hash_session(
             HashCheck::Mismatch {
                 expected: "old".to_owned(),
-                actual: "new".to_owned(),
+                actual: NEW.to_owned(),
             },
             &server.uri(),
         );
@@ -1194,7 +1198,7 @@ mod tests {
         fn mismatch() -> HashCheck {
             HashCheck::Mismatch {
                 expected: "old".to_owned(),
-                actual: "new".to_owned(),
+                actual: NEW.to_owned(),
             }
         }
 
@@ -1271,12 +1275,12 @@ mod tests {
 
         #[tokio::test]
         async fn accept_head_naming_the_current_head_approves_headless() {
-            let gitea = gitea_approving("new").await;
+            let gitea = gitea_approving(NEW).await;
             let teregen = teregen_expecting(0).await;
             let (mut session, _tmp) = gitea_session(mismatch(), &gitea.uri(), &teregen);
             assert!(!session.is_repl, "premise: no prompter to answer for us");
 
-            let args = matches(&Approve, &["--accept-head", "new"]);
+            let args = matches(&Approve, &["--accept-head", NEW]);
             Approve.call(&mut session, &args).await.unwrap();
 
             assert_eq!(approvals(&gitea).await, 1);
@@ -1284,7 +1288,7 @@ mod tests {
 
         #[tokio::test]
         async fn accept_head_naming_another_head_refuses_and_names_the_current_one() {
-            let gitea = gitea_approving("new").await;
+            let gitea = gitea_approving(NEW).await;
             let teregen = teregen_expecting(0).await;
             let (mut session, _tmp) = gitea_session(mismatch(), &gitea.uri(), &teregen);
 
@@ -1293,7 +1297,7 @@ mod tests {
 
             assert!(
                 matches!(&err, CommandError::Other(m)
-                    if m.contains("PR head is new, not older")),
+                    if m.contains(&format!("PR head is {NEW}, not older"))),
                 "{err:?}"
             );
             assert_eq!(approvals(&gitea).await, 0);
@@ -1411,7 +1415,7 @@ mod tests {
                 ("Please review SUSE:SLFO:1.2:50", false),
                 ("Please review SUSE:SLFO:1.2:5", true),
             ] {
-                let gitea = gitea_approving("new").await;
+                let gitea = gitea_approving(NEW).await;
                 let teregen = teregen_expecting(u64::from(approves)).await;
                 let slack = MockServer::start().await;
                 let dir = tempfile::tempdir().unwrap();
@@ -1453,7 +1457,7 @@ mod tests {
                 (bot_is(" "), ["UBOT"], false),
                 (bot_is("UBOT"), ["U1"], true),
             ] {
-                let gitea = gitea_approving("new").await;
+                let gitea = gitea_approving(NEW).await;
                 let teregen = teregen_expecting(u64::from(approves)).await;
                 let slack = MockServer::start().await;
                 let dir = tempfile::tempdir().unwrap();
@@ -1513,16 +1517,36 @@ mod tests {
         /// unposted. Mutation caught: calling the unpinned `approve`.
         #[tokio::test]
         async fn a_head_that_moves_before_the_lgtm_is_not_approved() {
-            let gitea = gitea_approving("moved").await;
+            let gitea = gitea_approving(MOVED).await;
             let teregen = teregen_expecting(0).await;
             let (mut session, _tmp) = gitea_session(mismatch(), &gitea.uri(), &teregen);
 
-            let args = matches(&Approve, &["--accept-head", "new"]);
+            let args = matches(&Approve, &["--accept-head", NEW]);
             let err = Approve.call(&mut session, &args).await.unwrap_err();
 
             assert!(
                 matches!(&err, CommandError::Other(m)
-                    if m.contains("PR head moved from new to moved") && m.contains("re-run")),
+                    if m.contains(&format!("PR head moved from {NEW} to {MOVED}")) && m.contains("re-run")),
+                "{err:?}"
+            );
+            assert_eq!(approvals(&gitea).await, 0);
+        }
+
+        /// A malformed PR head is refused at the LGTM and never quoted.
+        /// Mutation caught: `get_hash` passing the raw head, which reads as a
+        /// moved head and prints it.
+        #[tokio::test]
+        async fn a_malformed_head_is_refused_without_quoting_it() {
+            let gitea = gitea_approving("new\u{1b}[2J").await;
+            let teregen = teregen_expecting(0).await;
+            let (mut session, _tmp) = gitea_session(mismatch(), &gitea.uri(), &teregen);
+
+            let args = matches(&Approve, &["--accept-head", NEW]);
+            let err = Approve.call(&mut session, &args).await.unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::Other(m)
+                    if m.contains("malformed head.sha") && !m.contains('\u{1b}')),
                 "{err:?}"
             );
             assert_eq!(approvals(&gitea).await, 0);
@@ -1531,20 +1555,20 @@ mod tests {
         /// `--accept-head` pins the head even when the report is not stale.
         #[tokio::test]
         async fn accept_head_pins_the_head_of_a_matching_report_too() {
-            let gitea = gitea_approving("abc123").await;
+            let gitea = gitea_approving(PINNED).await;
             let teregen = teregen_expecting(0).await;
             let (mut session, _tmp) = gitea_session(HashCheck::Ok, &gitea.uri(), &teregen);
-            session.metadata_mut().base_mut().giteacohash = Some("abc123".to_owned());
+            session.metadata_mut().base_mut().giteacohash = Some(PINNED.to_owned());
 
             let other = matches(&Approve, &["--accept-head", "zzz"]);
             let err = Approve.call(&mut session, &other).await.unwrap_err();
             assert!(
-                matches!(&err, CommandError::Other(m) if m.contains("PR head is abc123, not zzz")),
+                matches!(&err, CommandError::Other(m) if m.contains(&format!("PR head is {PINNED}, not zzz"))),
                 "{err:?}"
             );
             assert_eq!(approvals(&gitea).await, 0);
 
-            let same = matches(&Approve, &["--accept-head", "abc123"]);
+            let same = matches(&Approve, &["--accept-head", PINNED]);
             Approve.call(&mut session, &same).await.unwrap();
             assert_eq!(approvals(&gitea).await, 1);
         }
@@ -1591,7 +1615,7 @@ mod tests {
                 &teregen,
             );
 
-            let err = hash_gate(&mut session, Some("new")).await.unwrap_err();
+            let err = hash_gate(&mut session, Some(NEW)).await.unwrap_err();
 
             assert!(err.to_string().contains("boom"), "{err}");
         }
@@ -1599,14 +1623,14 @@ mod tests {
         #[tokio::test]
         #[serial_test::serial(osc_config_env)]
         async fn accept_head_lets_a_stale_loaded_report_be_recorded_then_approved() {
-            let gitea = gitea_approving("new").await;
+            let gitea = gitea_approving(NEW).await;
             let teregen = teregen_expecting(1).await;
             let dir = tempfile::tempdir().unwrap();
             let (mut session, _tmp) = gitea_session(mismatch(), &gitea.uri(), &teregen);
             session.metadata_mut().base_mut().stale_hash_warning =
                 Some("template hash mismatch (stale checkout)".to_owned());
 
-            let args = matches(&Approve, &["-r", "alice", "--accept-head", "new"]);
+            let args = matches(&Approve, &["-r", "alice", "--accept-head", NEW]);
             let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
             Approve.call(&mut session, &args).await.unwrap();
 
@@ -1844,7 +1868,7 @@ mod tests {
                 .await;
             Mock::given(method("GET"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "requested_reviewers": [], "state": "open", "head": {"sha": "new"}
+                    "requested_reviewers": [], "state": "open", "head": {"sha": NEW}
                 })))
                 .with_priority(10)
                 .mount(&server)
@@ -1857,7 +1881,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let (mut session, _tmp) = gitea_session(mismatch(), &server.uri(), &server);
 
-            let args = matches(&Approve, &["-r", "alice", "--accept-head", "new"]);
+            let args = matches(&Approve, &["-r", "alice", "--accept-head", NEW]);
             let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &server));
             Approve.call(&mut session, &args).await.unwrap();
 
@@ -1906,17 +1930,17 @@ mod tests {
         #[tokio::test]
         #[serial_test::serial(osc_config_env)]
         async fn approve_r_still_refuses_a_head_that_moved() {
-            let gitea = gitea_approving("moved").await;
+            let gitea = gitea_approving(MOVED).await;
             let teregen = teregen_expecting(1).await;
             let dir = tempfile::tempdir().unwrap();
             let (mut session, _tmp) = gitea_session(mismatch(), &gitea.uri(), &teregen);
 
-            let args = matches(&Approve, &["-r", "alice", "--accept-head", "new"]);
+            let args = matches(&Approve, &["-r", "alice", "--accept-head", NEW]);
             let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
             let err = Approve.call(&mut session, &args).await.unwrap_err();
 
             assert!(
-                matches!(&err, CommandError::Other(m) if m.contains("PR head moved from new to moved")),
+                matches!(&err, CommandError::Other(m) if m.contains(&format!("PR head moved from {NEW} to {MOVED}"))),
                 "{err:?}"
             );
             teregen.verify().await;
