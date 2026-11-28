@@ -168,6 +168,9 @@ pub struct CheckResult {
     pub status: Status,
     /// One line saying why.
     pub detail: String,
+    /// The check never ran because of a cancel; its `unknown` is the
+    /// cancel's, not the host's.
+    pub stopped_by_cancel: bool,
 }
 
 /// Why a host ran no probe at all.
@@ -346,7 +349,9 @@ impl HostsGroup {
                 if plan.not_applicable(check).is_some() {
                     continue;
                 }
-                let (status, detail) = match probes.remove(&health.host) {
+                let probe = probes.remove(&health.host);
+                let stopped_by_cancel = probe.is_none() && cancelled;
+                let (status, detail) = match probe {
                     Some(Probe::Ran(log)) if log.exitcode == NO_EXIT_CODE => {
                         stopped.insert(health.host.clone());
                         (Status::Unknown, not_run_detail(&log))
@@ -373,6 +378,7 @@ impl HostsGroup {
                     name: check,
                     status,
                     detail,
+                    stopped_by_cancel,
                 });
             }
         }
@@ -463,7 +469,7 @@ fn command(check: CheckName, plan: ProbePlan, options: &HealthOptions<'_>) -> St
         }
         CheckName::TestRepositories => format!(
             "LC_ALL=C sh -c 'd={REPOS_DIR}; if [ ! -d \"$d\" ]; then echo \"{NO_REPO_DIR}\"; \
-             exit 0; fi; set -- \"$d\"/*.repo; if [ ! -e \"$1\" ]; then echo \"{NO_REPO_FILE}\"; \
+             exit 0; fi; set -- \"$d\"/*.repo; if [ ! -e \"$1\" ] && [ ! -L \"$1\" ]; then echo \"{NO_REPO_FILE}\"; \
              exit 0; fi; exec grep -h -e \"^\\[\" -- \"$@\"'"
         ),
     }
@@ -661,9 +667,9 @@ fn judge_failed_units(log: &CommandLog) -> (Status, String) {
 }
 
 /// `test_repositories`: the `[alias]` section headers of libzypp's `.repo`
-/// files, read without zypper. A `.repo` file with no header, an unreadable
-/// one or a missing directory is unknown; no `.repo` file at all is "no
-/// repositories".
+/// files, read without zypper. No header in any `.repo` file, an unreadable
+/// or dangling one, or a missing directory is unknown; no `.repo` file at all
+/// is "no repositories".
 fn judge_test_repositories(log: &CommandLog, loaded: Option<&RequestReviewID>) -> (Status, String) {
     if log.exitcode != 0 {
         return unknown_exit(&format!("reading {REPOS_DIR}"), log);
@@ -1115,6 +1121,33 @@ mod tests {
         );
     }
 
+    /// A dangling `.repo` link makes the script run `grep`, whose exit 2 on
+    /// it is unknown, never "no repositories". The script itself is not run
+    /// by a test; its text is pinned in the driver tests.
+    #[test]
+    fn a_dangling_repo_file_reads_unknown() {
+        assert!(
+            command(CheckName::TestRepositories, SLES, &opts(&[]))
+                .contains(r#"[ ! -e "$1" ] && [ ! -L "$1" ]"#)
+        );
+        assert_eq!(
+            judge_test_repositories(
+                &log(
+                    "[issue-SLES:15-SP5:p=1:2]\n",
+                    "grep: /etc/zypp/repos.d/a.repo: No such file or directory\n",
+                    2
+                ),
+                None
+            ),
+            (
+                Status::Unknown,
+                "reading /etc/zypp/repos.d exited 2: grep: /etc/zypp/repos.d/a.repo: No such \
+                 file or directory"
+                    .to_owned()
+            )
+        );
+    }
+
     /// The loaded update's own repositories are not left over from an
     /// earlier session.
     #[test]
@@ -1157,7 +1190,8 @@ mod tests {
     const SYSTEMCTL: &str = "LC_ALL=C systemctl --failed --no-legend --plain --no-pager";
     const REPOS: &str = "LC_ALL=C sh -c 'd=/etc/zypp/repos.d; if [ ! -d \"$d\" ]; then echo \
                          \"mtui: no repository directory\"; exit 0; fi; set -- \"$d\"/*.repo; if [ \
-                         ! -e \"$1\" ]; then echo \"mtui: no repository file\"; exit 0; fi; exec grep \
+                         ! -e \"$1\" ] && [ ! -L \"$1\" ]; then echo \"mtui: no repository file\"; \
+                         exit 0; fi; exec grep \
                          -h -e \"^\\[\" -- \"$@\"'";
     const KERNELS: &str = "kernel-64kb kernel-azure kernel-default kernel-default-base \
                            kernel-kvmsmall kernel-preempt kernel-rt kernel-zfcpdump kernel-pae kernel-ppc64 \
@@ -1483,11 +1517,12 @@ mod tests {
             ]
         );
         assert!(
-            h.checks[2..]
-                .iter()
-                .all(|c| c.status == Status::Unknown && c.detail == "not run: cancelled"),
+            h.checks[2..].iter().all(|c| c.status == Status::Unknown
+                && c.detail == "not run: cancelled"
+                && c.stopped_by_cancel),
             "{h:?}"
         );
+        assert!(h.checks[..2].iter().all(|c| !c.stopped_by_cancel), "{h:?}");
         assert_eq!(handle.commands(), vec![sles_rpm(), DF.to_owned()]);
         assert_eq!(h.verdict(), Status::Unknown);
     }
@@ -1515,6 +1550,7 @@ mod tests {
                 name: CheckName::Packages,
                 status,
                 detail: String::new(),
+                stopped_by_cancel: false,
             });
             assert_eq!(h.verdict(), want);
         }
