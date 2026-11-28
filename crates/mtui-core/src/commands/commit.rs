@@ -5,9 +5,11 @@ use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 use mtui_datasources::teregen::{ArtifactStored, TeregenV2};
 use mtui_testreport::{collect_artifacts, upload_current};
+use mtui_types::report_document::check::Tally;
 use mtui_types::report_document::{ReportDocument, Req};
 
 use super::apicall::teregen_v2_writer;
+use super::report_check::{ReportCheckError, local_findings};
 use super::support::{complete_with_templates, one_line, require_document, stale_hash_gate};
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
@@ -74,7 +76,15 @@ impl Command for Commit {
 /// `commit` is the recovery path: every upload is replace-by-name, so it is
 /// idempotent.
 async fn commit_document(session: &mut Session, client: &TeregenV2) -> CommandResult {
+    let doc = session
+        .metadata()
+        .base()
+        .document
+        .as_ref()
+        .ok_or(CommandError::NoDocument)?;
+    let line = check_line(local_findings(session, doc).map(|f| Tally::of(&f)));
     let summary = upload_and_report(session, client).await?;
+    session.display.println(&line);
     session
         .display
         .println("note: the legacy log view may lag behind the uploaded document");
@@ -86,6 +96,17 @@ async fn commit_document(session: &mut Session, client: &TeregenV2) -> CommandRe
         )));
     }
     Ok(())
+}
+
+/// `report_check: <n> errors, <m> warnings` for the committed document, the
+/// nouns plural whatever the count so the line matches one pattern, or why the
+/// check could not run. Never refuses: committing an unfinished report is
+/// normal.
+fn check_line(tally: Result<Tally, ReportCheckError>) -> String {
+    match tally {
+        Ok(t) => format!("report_check: {} errors, {} warnings", t.errors, t.warnings),
+        Err(e) => format!("report_check: could not run ({e})"),
+    }
 }
 
 /// How many artifacts an [`upload_and_report`] sent and how many of those failed.
@@ -396,6 +417,71 @@ mod tests {
         );
         assert!(out.contains("artifact h1.log: new"), "{out}");
         assert!(out.contains("legacy log view may lag"), "{out}");
+        // The verdict and the manual workflow's two sections.
+        assert!(
+            out.lines()
+                .any(|l| l == "report_check: 3 errors, 0 warnings"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn the_check_line_is_plural_whatever_the_count_or_says_it_could_not_run() {
+        assert_eq!(
+            check_line(Ok(Tally {
+                errors: 1,
+                warnings: 1
+            })),
+            "report_check: 1 errors, 1 warnings"
+        );
+        assert_eq!(
+            check_line(Err(ReportCheckError::NoWorkingDirectory)),
+            "report_check: could not run (cannot look for install logs: the report has no \
+             working directory)"
+        );
+    }
+
+    /// A file where the install logs directory should be holds no log, for the
+    /// check as for the upload: the commit succeeds, and its line counts the
+    /// warning. Mutations caught: refusing on findings, a singular noun at a
+    /// count of one, a check that reads the directory differently from the
+    /// upload.
+    #[tokio::test]
+    async fn commit_succeeds_on_findings_and_counts_them_in_plural() {
+        let server = MockServer::start().await;
+        let (_dir, store_file) = store_path();
+        mount_auth_success(&server).await;
+        let doc_id = "SUSE:Maintenance:99999:999999";
+        let doc: ReportDocument = mtui_types::fixtures::MAXIMAL.parse().unwrap();
+        Mock::given(method("PUT"))
+            .and(wpath(format!("/reports/{doc_id}")))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .set_body_string(serde_json::to_string(&doc).unwrap())
+                    .insert_header("etag", "\"fresh\""),
+            )
+            .mount(&server)
+            .await;
+
+        let (mut session, buf) = session_with_hosts(doc_id, &["h1"], "ok");
+        let tmp = set_bare_report_wd(&mut session);
+        session.config.install_logs = "install_logs".into();
+        std::fs::write(tmp.path().join("install_logs"), b"not a directory").unwrap();
+        session.metadata_mut().base_mut().document = Some(doc);
+        session.metadata_mut().base_mut().document_etag = Some("\"stale\"".to_owned());
+
+        session.metadata_mut().base_mut().workflow = mtui_types::Workflow::Manual;
+        let client = teregen_v2_client(&server, store_file);
+        commit_document(&mut session, &client).await.unwrap();
+
+        let out = buf.contents();
+        assert!(out.contains("document stored in teregen"), "{out}");
+        // The contradiction; the failed row and the missing install log.
+        assert!(
+            out.lines()
+                .any(|l| l == "report_check: 1 errors, 2 warnings"),
+            "{out}"
+        );
     }
 
     #[tokio::test]
