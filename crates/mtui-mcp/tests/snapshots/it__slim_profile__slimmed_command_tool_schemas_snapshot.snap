@@ -155,7 +155,7 @@ expression: pretty
         },
         "json": {
           "default": false,
-          "description": "print one JSON document instead of the text blocks",
+          "description": "print one JSON document instead of the text blocks; it covers one template (-T, else the active one) and refuses --all-templates",
           "type": "boolean"
         },
         "template": {

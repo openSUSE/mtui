@@ -484,7 +484,10 @@ and nothing is written there.
   the first line is the overall verdict, so it survives truncation; `--json`
   is one document (`summary`, the `checks` it ran, the ones it leaves
   `unchecked`: `dependencies`, `patches`), and a truncated JSON reply is not
-  valid JSON — raise `mcp_max_output_bytes` or narrow with `hosts`. A check
+  valid JSON — raise `mcp_max_output_bytes` or narrow with `hosts`. With
+  `json` the tool never fans out: it covers the `template` named, else the
+  active one, and refuses `all_templates`, so several loaded templates still
+  give one document. A check
   that does not apply to a host (`failed_units` and `reboot` on SLE 11,
   `reboot` on a read-only root) is listed in that host's `not_checked` with a
   reason and does not make it `unknown`; a YUM-family, disabled or

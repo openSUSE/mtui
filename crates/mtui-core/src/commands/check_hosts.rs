@@ -45,12 +45,30 @@ impl Command for CheckHosts {
         Scope::Fanout
     }
 
+    fn invocation_scope(&self, args: &ArgMatches) -> Result<Scope, CommandError> {
+        if !json_flag(args) {
+            return Ok(self.scope());
+        }
+        if args.try_get_one::<bool>("all_templates").ok().flatten() == Some(&true) {
+            return Err(CommandError::Other(
+                "check_hosts --json reports one template; name it with -T instead of \
+                 --all-templates"
+                    .to_owned(),
+            ));
+        }
+        // One JSON document per call: never fan out, the active template unless -T names one.
+        Ok(Scope::Single)
+    }
+
     fn configure(&self, cmd: clap::Command) -> clap::Command {
         add_hosts_arg(cmd).arg(
             Arg::new("json")
                 .long("json")
                 .action(ArgAction::SetTrue)
-                .help("print one JSON document instead of the text blocks"),
+                .help(
+                    "print one JSON document instead of the text blocks; it covers one \
+                     template (-T, else the active one) and refuses --all-templates",
+                ),
         )
     }
 
@@ -62,7 +80,7 @@ impl Command for CheckHosts {
     }
 
     async fn call(&self, session: &mut Session, args: &ArgMatches) -> CommandResult {
-        let as_json = args.get_flag("json");
+        let as_json = json_flag(args);
         let required = session.config.target_required_packages.clone();
         let options = HealthOptions {
             required_packages: &required,
@@ -108,6 +126,15 @@ impl Command for CheckHosts {
             )))
         }
     }
+}
+
+/// Whether `--json` was given; tolerates a parser that never declared it.
+fn json_flag(args: &ArgMatches) -> bool {
+    args.try_get_one::<bool>("json")
+        .ok()
+        .flatten()
+        .copied()
+        .unwrap_or(false)
 }
 
 /// `host (verdict)` for every host whose verdict fails the command.
@@ -628,6 +655,87 @@ mod tests {
             row,
             "  packages          unknown rpm exited 1 without an answer for rpm, zypper, glibc, \
              systemd, bash and 8 more: error: rpmdb broken badly"
+        );
+    }
+
+    const RRID_B: &str = "SUSE:Maintenance:2:2";
+
+    /// Two loaded templates, `h1` under the active one and `h2` under the other.
+    fn two_templates() -> (crate::session::Session, crate::commands::testkit::Buffer) {
+        let (h1, _) = host("h1", &[], "");
+        let (h2, _) = host("h2", &[], "");
+        let (mut session, buf) = session_with_targets(RRID, vec![h1]);
+        let mut base = mtui_testreport::TestReportBase::new(mtui_config::Config::default());
+        base.targets = HostsGroup::new(vec![h2], false);
+        base.rrid = RRID_B.parse().ok();
+        session
+            .templates
+            .add(crate::commands::testkit::fake_report_from_base(base));
+        (session, buf)
+    }
+
+    fn parse(argv: &[&str]) -> ArgMatches {
+        crate::command_parser(&CheckHosts)
+            .try_get_matches_from(argv)
+            .expect("argv parses")
+    }
+
+    #[tokio::test]
+    async fn json_with_two_templates_is_one_document_for_one_template() {
+        let (mut session, buf) = two_templates();
+
+        CheckHosts
+            .run(&mut session, &parse(&["--json"]))
+            .await
+            .expect("the active template's host is healthy");
+
+        let doc: Value = serde_json::from_str(&buf.contents()).expect("exactly one JSON document");
+        assert_eq!(doc["template"], RRID);
+        assert_eq!(doc["hosts"].as_array().map(Vec::len), Some(1));
+        assert_eq!(doc["hosts"][0]["host"], "h1");
+
+        let (mut session, buf) = two_templates();
+        CheckHosts
+            .run(&mut session, &parse(&["--json", "-T", RRID_B]))
+            .await
+            .expect("h2 is healthy");
+        let doc: Value = serde_json::from_str(&buf.contents()).expect("exactly one JSON document");
+        assert_eq!(doc["hosts"][0]["host"], "h2");
+    }
+
+    #[tokio::test]
+    async fn json_with_all_templates_is_refused() {
+        let (mut session, buf) = two_templates();
+
+        let err = CheckHosts
+            .run(&mut session, &parse(&["--json", "--all-templates"]))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "check_hosts --json reports one template; name it with -T instead of \
+             --all-templates"
+        );
+        assert_eq!(buf.contents(), "");
+    }
+
+    #[tokio::test]
+    async fn text_with_two_templates_still_fans_out() {
+        let (mut session, buf) = two_templates();
+
+        CheckHosts
+            .run(&mut session, &parse(&[]))
+            .await
+            .expect("both templates' hosts are healthy");
+
+        let out = buf.contents();
+        assert_eq!(out.matches("check_hosts: ok").count(), 2, "{out}");
+        assert!(out.contains(&format!("=== {RRID} ===")), "{out}");
+        assert!(out.contains(&format!("=== {RRID_B} ===")), "{out}");
+        assert!(
+            out.contains("\nh1: ok\n") && out.contains("\nh2: ok\n"),
+            "{out}"
         );
     }
 
