@@ -29,7 +29,10 @@ use super::heuristics::{
     TESTSUITE_SUMMARY_KEYWORDS, TESTSUITE_SUMMARY_PATTERNS, TESTSUITE_VISUAL_SEPARATORS,
     TESTSUITE_WORDS_BLOCKLIST, oqa_query_string,
 };
-use super::results::{BuildCheckResult, GroupResult, JobResult, VersionResult};
+use super::results::{
+    BuildCheckResult, BuildOutcome, GroupResult, JobResult, Scenario, ScenarioHistory,
+    VersionResult,
+};
 
 // --- JSON fetch helpers over the shared HttpClient ---
 
@@ -71,6 +74,32 @@ pub async fn get_incident_info(
     url_dashboard_qam: &str,
     key: &IncidentKey,
 ) -> Result<(String, Option<Vec<String>>), OqaSearchError> {
+    let info = incident_info(http, url_dashboard_qam, key).await?;
+    Ok((info.build, info.versions))
+}
+
+/// What the Dashboard knows of an incident's openQA builds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncidentInfo {
+    /// The build name of the first settings entry, the one listed.
+    pub build: String,
+    /// Every build name the incident's settings entries carry, `build`
+    /// included.
+    pub builds: BTreeSet<String>,
+    /// The affected SLE versions, `None` when no openQA builds exist yet.
+    pub versions: Option<Vec<String>>,
+}
+
+/// [`get_incident_info`] with every build name of the incident.
+///
+/// # Errors
+///
+/// Returns [`OqaSearchError::Http`] if the Dashboard cannot be reached.
+pub async fn incident_info(
+    http: &HttpClient,
+    url_dashboard_qam: &str,
+    key: &IncidentKey,
+) -> Result<IncidentInfo, OqaSearchError> {
     let url = format!(
         "{url_dashboard_qam}/api/incident_settings/{}?{}",
         key.number,
@@ -80,7 +109,9 @@ pub async fn get_incident_info(
 
     let settings = incident_settings.as_array();
     let Some(settings) = settings.filter(|s| !s.is_empty()) else {
-        return Ok((fallback_build(http, url_dashboard_qam, key).await?, None));
+        return Ok(IncidentInfo::without_settings(
+            fallback_build(http, url_dashboard_qam, key).await?,
+        ));
     };
 
     let build = settings
@@ -89,9 +120,16 @@ pub async fn get_incident_info(
         .and_then(|s| s.get("BUILD"))
         .and_then(|b| b.as_str());
     let Some(build) = build else {
-        return Ok((fallback_build(http, url_dashboard_qam, key).await?, None));
+        return Ok(IncidentInfo::without_settings(
+            fallback_build(http, url_dashboard_qam, key).await?,
+        ));
     };
     let build = build.to_string();
+    let builds: BTreeSet<String> = settings
+        .iter()
+        .filter_map(|s| s.get("settings")?.get("BUILD")?.as_str())
+        .map(str::to_owned)
+        .collect();
 
     let mut raw_versions: BTreeSet<String> = BTreeSet::new();
     for entry in settings {
@@ -113,14 +151,26 @@ pub async fn get_incident_info(
     }
 
     let versions: Vec<String> = raw_versions.into_iter().collect();
-    Ok((
+    Ok(IncidentInfo {
         build,
-        if versions.is_empty() {
+        builds,
+        versions: if versions.is_empty() {
             None
         } else {
             Some(versions)
         },
-    ))
+    })
+}
+
+impl IncidentInfo {
+    /// An incident whose single build name was synthesised for want of settings.
+    fn without_settings(build: String) -> Self {
+        Self {
+            builds: BTreeSet::from([build.clone()]),
+            build,
+            versions: None,
+        }
+    }
 }
 
 /// Synthesise a build name from `/api/incidents/<id>` when no builds exist yet.
@@ -153,6 +203,9 @@ pub const JOBS_PAGE_SIZE: usize = 200;
 /// build cannot make it page forever. Past it the newest jobs are kept and the
 /// result is marked incomplete.
 pub const MAX_INCIDENT_JOBS: usize = 10_000;
+
+/// Upper bound on the jobs [`scenario_history`] reads for one scenario.
+pub const MAX_HISTORY_JOBS: usize = MAX_INCIDENT_JOBS;
 
 /// The jobs [`incident_jobs`] found for a build.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,9 +255,10 @@ pub async fn incident_jobs(
             complete: true,
         });
     }
-    let encoded = urlencoding::encode(build);
+    let query = format!("build={}", urlencoding::encode(build));
     let openqa_trimmed = oqa.base_url().as_str().trim_end_matches('/').to_owned();
-    let (fetched, complete) = fetch_all_jobs(oqa, &encoded, &openqa_trimmed).await?;
+    let (fetched, complete) =
+        fetch_all_jobs(oqa, &query, &openqa_trimmed, MAX_INCIDENT_JOBS, |_| false).await?;
 
     // Newest first, so the first non-obsoleted job seen of each scenario is
     // its latest.
@@ -236,13 +290,11 @@ pub async fn incident_jobs(
     })
 }
 
-/// The scenario key of a job: `DISTRI`, `VERSION`, `FLAVOR`, `ARCH`, `TEST`,
-/// `MACHINE`.
-type Scenario = (String, String, String, String, String, String);
-
-/// One job of a build, converted as soon as its page arrives.
+/// One job of a listing, converted as soon as its page arrives.
 struct FetchedJob {
     scenario: Scenario,
+    /// The `BUILD` setting (may be empty).
+    build: String,
     row: JobResult,
 }
 
@@ -280,35 +332,30 @@ fn fetched_job(job: &serde_json::Value, openqa_trimmed: &str) -> FetchedJob {
             .unwrap_or("")
             .to_string()
     };
-    let (flavor, version, machine) = (setting("FLAVOR"), setting("VERSION"), setting("MACHINE"));
-    FetchedJob {
-        scenario: (
-            setting("DISTRI"),
-            version.clone(),
-            flavor.clone(),
-            arch.clone(),
-            test.clone(),
-            machine.clone(),
-        ),
-        row: JobResult {
-            job_id: id,
-            test,
-            arch,
-            result: text("result"),
-            state: text("state"),
-            group: text("group"),
-            flavor,
-            version,
-            machine,
-            url: format!("{openqa_trimmed}/t{id}"),
-            failed_modules: failed_modules(job),
-            // No captured listing here shows `reason`, so an absent key stays unknown.
-            reason: match job.get("reason") {
-                Some(serde_json::Value::String(r)) => Some(r.clone()),
-                Some(serde_json::Value::Null) => Some(String::new()),
-                _ => None,
-            },
+    let row = JobResult {
+        job_id: id,
+        test,
+        arch,
+        result: text("result"),
+        state: text("state"),
+        group: text("group"),
+        flavor: setting("FLAVOR"),
+        version: setting("VERSION"),
+        machine: setting("MACHINE"),
+        url: format!("{openqa_trimmed}/t{id}"),
+        distri: setting("DISTRI"),
+        failed_modules: failed_modules(job),
+        // No captured listing here shows `reason`, so an absent key stays unknown.
+        reason: match job.get("reason") {
+            Some(serde_json::Value::String(r)) => Some(r.clone()),
+            Some(serde_json::Value::Null) => Some(String::new()),
+            _ => None,
         },
+    };
+    FetchedJob {
+        scenario: row.scenario(),
+        build: setting("BUILD"),
+        row,
     }
 }
 
@@ -330,7 +377,7 @@ fn failed_modules(job: &serde_json::Value) -> Option<Vec<String>> {
     )
 }
 
-/// Read the jobs of the URL-encoded `build`, newest (highest id) first, and
+/// Read the jobs `/api/v1/jobs?<query>` lists, newest (highest id) first, and
 /// whether every job was read.
 ///
 /// Pages with `limit` plus `before=<lowest id so far>` rather than `offset`,
@@ -339,18 +386,21 @@ fn failed_modules(job: &serde_json::Value) -> Option<Vec<String>> {
 /// Paging ends only at an empty page, so a server that returns fewer jobs than
 /// `limit` per page is still read to the end. It stops incomplete when a page
 /// has no job ids or `before` does not move to older jobs (the next page could
-/// not be asked for), or past [`MAX_INCIDENT_JOBS`]; then the newest
-/// [`MAX_INCIDENT_JOBS`] jobs read are kept.
+/// not be asked for), or past `cap` jobs; then the newest `cap` jobs read
+/// are kept. It stops complete as soon as
+/// `enough` says the jobs read so far answer the caller.
 async fn fetch_all_jobs(
     oqa: &ruoqa::Client,
-    encoded_build: &str,
+    query: &str,
     openqa_trimmed: &str,
+    cap: usize,
+    mut enough: impl FnMut(&[FetchedJob]) -> bool,
 ) -> Result<(Vec<FetchedJob>, bool), OqaSearchError> {
     let mut jobs: Vec<FetchedJob> = Vec::new();
     let mut seen_ids = BTreeSet::new();
     let mut before: Option<i64> = None;
     let complete = loop {
-        let mut path = format!("/api/v1/jobs?build={encoded_build}&limit={JOBS_PAGE_SIZE}");
+        let mut path = format!("/api/v1/jobs?{query}&limit={JOBS_PAGE_SIZE}");
         if let Some(id) = before {
             path.push_str(&format!("&before={id}"));
         }
@@ -377,7 +427,10 @@ async fn fetch_all_jobs(
                 jobs.push(fetched_job(job, openqa_trimmed));
             }
         }
-        if jobs.len() > MAX_INCIDENT_JOBS {
+        if enough(&jobs) {
+            break true;
+        }
+        if jobs.len() > cap {
             break false;
         }
         match lowest {
@@ -388,8 +441,88 @@ async fn fetch_all_jobs(
     // Sort before truncating, so the jobs kept are the newest whatever order
     // the pages listed them in.
     jobs.sort_by_key(|j| std::cmp::Reverse(j.row.job_id));
-    jobs.truncate(MAX_INCIDENT_JOBS);
+    jobs.truncate(cap);
     Ok((jobs, complete))
+}
+
+/// Most other builds [`scenario_history`] reports per scenario.
+pub const MAX_HISTORY_BUILDS: usize = 50;
+
+/// How `scenario` did on up to `max_builds` builds other than the update's
+/// `own_builds`, newest first.
+///
+/// Reads `/api/v1/jobs` filtered by the scenario's settings, paged and capped
+/// as [`incident_jobs`] pages a build, and stops once `max_builds` other
+/// builds are found. Each build counts once, by its newest finished job that
+/// is not obsoleted; a job without a `BUILD` setting is counted apart. Jobs of
+/// any other scenario are dropped here too, so a server that ignored a filter
+/// costs reads, not a wrong count.
+///
+/// # Errors
+///
+/// Returns [`OqaSearchError::Http`] if openQA cannot be reached.
+pub async fn scenario_history(
+    oqa: &ruoqa::Client,
+    scenario: &Scenario,
+    own_builds: &BTreeSet<String>,
+    max_builds: usize,
+) -> Result<ScenarioHistory, OqaSearchError> {
+    let query = scenario
+        .pairs()
+        .iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(k, v)| format!("{k}={}", urlencoding::encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let openqa_trimmed = oqa.base_url().as_str().trim_end_matches('/').to_owned();
+    let (fetched, complete) =
+        fetch_all_jobs(oqa, &query, &openqa_trimmed, MAX_HISTORY_JOBS, |jobs| {
+            other_builds(jobs, scenario, own_builds, max_builds).len() >= max_builds
+        })
+        .await?;
+    let builds = other_builds(&fetched, scenario, own_builds, max_builds);
+    let jobs_without_build = fetched
+        .iter()
+        .filter(|j| j.scenario == *scenario && j.build.is_empty())
+        .count();
+    Ok(ScenarioHistory {
+        complete: complete || builds.len() >= max_builds,
+        builds,
+        jobs_read: fetched.len(),
+        jobs_without_build,
+    })
+}
+
+/// The newest `max` builds not in `own_builds` that ran `scenario`, each by
+/// its newest finished, non-obsoleted job.
+fn other_builds(
+    jobs: &[FetchedJob],
+    scenario: &Scenario,
+    own_builds: &BTreeSet<String>,
+    max: usize,
+) -> Vec<BuildOutcome> {
+    let mut candidates: Vec<&FetchedJob> = jobs
+        .iter()
+        .filter(|j| {
+            j.scenario == *scenario
+                && !j.build.is_empty()
+                && !own_builds.contains(&j.build)
+                && j.row.is_finished()
+                && j.row.result != "obsoleted"
+        })
+        .collect();
+    candidates.sort_by_key(|j| std::cmp::Reverse(j.row.job_id));
+    let mut seen = BTreeSet::new();
+    candidates
+        .into_iter()
+        .filter(|j| seen.insert(j.build.as_str()))
+        .take(max)
+        .map(|j| BuildOutcome {
+            build: j.build.clone(),
+            result: j.row.result.clone(),
+            url: j.row.url.clone(),
+        })
+        .collect()
 }
 
 // --- openQA job-group enumeration ---

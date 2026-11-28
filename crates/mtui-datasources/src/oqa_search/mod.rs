@@ -29,9 +29,13 @@ pub mod results;
 pub mod search;
 
 pub use render::{OVERVIEW_BEGIN_MARKER, OVERVIEW_END_MARKER, render_overview};
-pub use results::{BuildCheckResult, GroupResult, JobResult, OpenQAOverviewResult, VersionResult};
+pub use results::{
+    BuildCheckResult, BuildOutcome, GroupResult, JobResult, OpenQAOverviewResult, Scenario,
+    ScenarioHistory, VersionResult,
+};
 pub use search::{
-    IncidentJobs, JOBS_PAGE_SIZE, JobGroups, MAX_INCIDENT_JOBS, aggregated_updates, build_checks,
-    extract_test_results, fetch_job_groups, get_incident_info, incident_jobs, single_incidents,
+    IncidentInfo, IncidentJobs, JOBS_PAGE_SIZE, JobGroups, MAX_HISTORY_BUILDS, MAX_HISTORY_JOBS,
+    MAX_INCIDENT_JOBS, aggregated_updates, build_checks, extract_test_results, fetch_job_groups,
+    get_incident_info, incident_info, incident_jobs, scenario_history, single_incidents,
     summarize_test_results,
 };

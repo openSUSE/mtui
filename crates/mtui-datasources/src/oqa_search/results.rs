@@ -83,6 +83,8 @@ pub struct JobResult {
     pub machine: String,
     /// The browser-facing job URL (`.../t<id>`).
     pub url: String,
+    /// The `DISTRI` job setting (may be empty).
+    pub distri: String,
     /// The names of the job's modules whose result is `failed`, in listing
     /// order; `None` when the listing carried no module list for the job, so
     /// which modules failed is unknown.
@@ -90,6 +92,102 @@ pub struct JobResult {
     /// openQA's `reason` for the job's result: empty when the listing gives
     /// it as empty or `null`, `None` when the listing has no `reason` key.
     pub reason: Option<String>,
+}
+
+impl JobResult {
+    /// Whether the job has finished: `done` and `cancelled` are openQA's
+    /// terminal states; in any other the `result` is not yet meaningful.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        matches!(self.state.as_str(), "done" | "cancelled")
+    }
+
+    /// The job's [`Scenario`].
+    #[must_use]
+    pub fn scenario(&self) -> Scenario {
+        Scenario {
+            distri: self.distri.clone(),
+            version: self.version.clone(),
+            flavor: self.flavor.clone(),
+            arch: self.arch.clone(),
+            test: self.test.clone(),
+            machine: self.machine.clone(),
+        }
+    }
+}
+
+/// What openQA runs again on every build: `DISTRI`, `VERSION`, `FLAVOR`,
+/// `ARCH`, `TEST` and `MACHINE`, the key of openQA's `latest_jobs`. The job
+/// group is not part of it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Scenario {
+    /// The `DISTRI` setting.
+    pub distri: String,
+    /// The `VERSION` setting.
+    pub version: String,
+    /// The `FLAVOR` setting.
+    pub flavor: String,
+    /// The job architecture.
+    pub arch: String,
+    /// The test name.
+    pub test: String,
+    /// The `MACHINE` setting.
+    pub machine: String,
+}
+
+impl Scenario {
+    /// The settings as `(query key, value)` pairs, in openQA's key order.
+    #[must_use]
+    pub fn pairs(&self) -> [(&'static str, &str); 6] {
+        [
+            ("distri", &self.distri),
+            ("version", &self.version),
+            ("flavor", &self.flavor),
+            ("arch", &self.arch),
+            ("test", &self.test),
+            ("machine", &self.machine),
+        ]
+    }
+}
+
+impl std::fmt::Display for Scenario {
+    /// `distri=sle version=15-SP6 ...`, the filter a history read sends: an
+    /// empty setting is left out.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = self
+            .pairs()
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        f.write_str(&text)
+    }
+}
+
+/// One other build of a [`Scenario`]: its newest finished, non-obsoleted job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildOutcome {
+    /// The job's `BUILD` setting.
+    pub build: String,
+    /// The job's result.
+    pub result: String,
+    /// The browser-facing job URL (`.../t<id>`).
+    pub url: String,
+}
+
+/// How a [`Scenario`] did on builds other than the update's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScenarioHistory {
+    /// One outcome per other build, newest first.
+    pub builds: Vec<BuildOutcome>,
+    /// How many jobs the read returned, of any scenario or build.
+    pub jobs_read: usize,
+    /// Jobs of the scenario without a `BUILD` setting, which no build counts.
+    pub jobs_without_build: usize,
+    /// `false` when paging stopped before every job could be read and fewer
+    /// builds than asked for were found.
+    pub complete: bool,
 }
 
 /// The structured payload produced by the `openqa_overview` command.

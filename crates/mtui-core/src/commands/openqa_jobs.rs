@@ -1,10 +1,13 @@
 //! The `openqa_jobs` command — list the individual openQA jobs for an update.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
+use futures::stream::{self, StreamExt};
 use mtui_datasources::oqa_search as oqa;
+use tokio_util::sync::CancellationToken;
 
 use super::row_budget::{add_window_args, crush, window};
 use crate::command::{Command, Scope};
@@ -20,14 +23,10 @@ use crate::session::Session;
 const PASSING: &[&str] = &["passed", "softfailed"];
 /// openQA results that are neutral (neither pass nor fail).
 const NEUTRAL: &[&str] = &["obsoleted", "skipped"];
-/// The finished job states; in any other (`scheduled`, `running`, ...) the
-/// `result` is not yet meaningful.
-const TERMINAL_STATES: &[&str] = &["done", "cancelled"];
-
 /// Whether a job has not finished. `--failed` must not count these as failures;
 /// they are surfaced separately as "N still pending".
 fn is_pending(job: &oqa::JobResult) -> bool {
-    !TERMINAL_STATES.contains(&job.state.as_str())
+    !job.is_finished()
 }
 
 /// Whether a job finished red: the rows `--failed` keeps.
@@ -43,6 +42,12 @@ const SHOWN_MODULES: usize = 5;
 const MODULE_NAME_LIMIT: usize = 80;
 /// Characters of openQA's reason kept on a row.
 const REASON_LIMIT: usize = 200;
+/// Scenario histories read at once.
+const HISTORY_CONCURRENCY: usize = 4;
+/// Wall-clock budget for every history read of one call.
+const HISTORY_BUDGET: Duration = Duration::from_secs(120);
+/// Characters of a build name kept on a history line.
+const BUILD_NAME_LIMIT: usize = 120;
 
 /// Narrowing flags named in the truncation notice.
 const JOBS_HINT: &str = "--failed/--arch/--test/--flavor/--version/--limit/--offset";
@@ -106,7 +111,10 @@ fn fetch_notes(superseded: usize, complete: bool) -> Vec<String> {
 /// reported as "N still pending"), and `--arch`, `--test` (glob), `--flavor`
 /// and `--version` narrow by job settings. The listing is paged with
 /// `--offset`/`--limit` and capped by the shared row budget, keeping failed,
-/// then pending jobs ahead of passing ones. Requires a loaded update.
+/// then pending jobs ahead of passing ones. Each red row ends with its failed
+/// modules from the same listing; `--history N` adds a line under each printed
+/// red row telling how its scenario did on the newest `N` other builds.
+/// Requires a loaded update.
 pub struct OpenQAJobs;
 
 #[async_trait]
@@ -116,7 +124,11 @@ impl Command for OpenQAJobs {
     }
 
     fn about(&self) -> Option<&'static str> {
-        Some("Lists the individual openQA jobs for the loaded update's incident build.")
+        Some(
+            "Lists the individual openQA jobs for the loaded update's incident build; red \
+             jobs name their failed modules, and --history N shows how each red job's \
+             scenario did on other builds.",
+        )
     }
 
     fn scope(&self) -> Scope {
@@ -155,6 +167,20 @@ impl Command for OpenQAJobs {
                     .long("version")
                     .value_name("VERSION")
                     .help("only jobs with this VERSION setting, e.g. 15-SP6"),
+            )
+            .arg(
+                Arg::new("history")
+                    .long("history")
+                    .value_name("N")
+                    .value_parser(
+                        clap::builder::RangedU64ValueParser::<usize>::new()
+                            .range(0..=oqa::MAX_HISTORY_BUILDS as u64),
+                    )
+                    .default_value("0")
+                    .help(
+                        "under each listed red job, how its scenario did on the newest N \
+                         other builds (0-50, default 0: off)",
+                    ),
             );
         add_window_args(cmd)
             .arg(
@@ -179,6 +205,7 @@ impl Command for OpenQAJobs {
             "--test",
             "--flavor",
             "--version",
+            "--history",
             "--limit",
             "--offset",
             "--url-openqa",
@@ -207,6 +234,7 @@ impl Command for OpenQAJobs {
             .transpose()?;
         let flavor_filter = args.get_one::<String>("flavor").cloned();
         let version_filter = args.get_one::<String>("version").cloned();
+        let history = args.get_one::<usize>("history").copied().unwrap_or(0);
 
         let url_openqa = args
             .get_one::<String>("url_openqa")
@@ -251,8 +279,7 @@ impl Command for OpenQAJobs {
             pr_url.as_deref(),
         )
         .await?;
-        let (build, _versions) = match oqa::get_incident_info(&http, &url_dashboard_qam, &key).await
-        {
+        let info = match oqa::incident_info(&http, &url_dashboard_qam, &key).await {
             Ok(v) => v,
             Err(e) => {
                 return Err(CommandError::Other(format!(
@@ -260,6 +287,7 @@ impl Command for OpenQAJobs {
                 )));
             }
         };
+        let build = info.build.clone();
 
         let fetched = match oqa::incident_jobs(&oqa_client, &build, every_attempt).await {
             Ok(j) => j,
@@ -318,10 +346,60 @@ impl Command for OpenQAJobs {
             .map(|(k, v)| format!("{}={v}", sanitize_line(k)))
             .collect::<Vec<_>>()
             .join(", ");
+        let total = jobs.len();
+
+        // Header counts cover the full filtered set; only the listing is
+        // windowed (--offset/--limit) and then crushed to the row budget, as
+        // in `list_refhosts`.
+        let windowed = window(args, jobs);
+        let crushed = crush(windowed, |j| j.url.clone(), anomaly_severity);
+        let reads = if history == 0 {
+            HistoryReads::default()
+        } else {
+            let (client, own_builds) = (&oqa_client, &info.builds);
+            read_histories(
+                red_scenarios(&crushed.kept),
+                |scenario| async move {
+                    let read = oqa::scenario_history(client, &scenario, own_builds, history)
+                        .await
+                        .map_err(HistoryError::Lookup);
+                    (scenario, read)
+                },
+                &session.cancel_token(),
+                HISTORY_BUDGET,
+            )
+            .await
+        };
+        let scenarios = reads.reads.len();
+        let unread = reads
+            .reads
+            .values()
+            .filter(|r| {
+                matches!(
+                    r,
+                    Err(HistoryError::Lookup(_) | HistoryError::TimeBudget(_))
+                )
+            })
+            .count();
+        let not_reached = reads
+            .reads
+            .values()
+            .filter(|r| matches!(r, Err(HistoryError::Cancelled)))
+            .count();
+        let unread_msg = format!("history of {unread} of {scenarios} scenarios could not be read");
+        let cancel_msg =
+            format!("history reads cancelled; {not_reached} of {scenarios} scenarios not read");
+        if unread > 0 {
+            let warning = session.display.red(&format!("warning: {unread_msg}"));
+            session.display.println(&warning);
+        }
+        if reads.cancelled {
+            let warning = session.display.yellow(&format!("warning: {cancel_msg}"));
+            session.display.println(&warning);
+        }
         session.display.println(&format!(
-            "openQA jobs for build {} ({}): {summary}",
-            sanitize_line(&build),
-            jobs.len()
+            "openQA jobs for build {} ({total}): {summary}",
+            sanitize_line(&build)
         ));
         if pending_count > 0 {
             let pending = session
@@ -334,11 +412,6 @@ impl Command for OpenQAJobs {
         }
         session.display.println("");
 
-        // Header counts above cover the full filtered set; only the listing
-        // is windowed (--offset/--limit) and then crushed to the row budget,
-        // as in `list_refhosts`.
-        let windowed = window(args, jobs);
-        let crushed = crush(windowed, |j| j.url.clone(), anomaly_severity);
         for j in &crushed.kept {
             // Padded after cleaning; the width counts characters, not display columns.
             let shown = format!("{:<15}", sanitize_line(&j.result));
@@ -365,9 +438,21 @@ impl Command for OpenQAJobs {
                     j.url
                 ));
             }
+            if let Some(line) = history_line(j, &reads.reads) {
+                session.display.println(&line);
+            }
         }
         if let Some(notice) = crushed.notice(JOBS_HINT) {
             session.display.println(&notice);
+        }
+        // A lookup that failed outranks a cancel that came after it.
+        if unread > 0 {
+            return Err(CommandError::Other(unread_msg));
+        }
+        if reads.cancelled {
+            return Err(CommandError::Cancelled(format!(
+                "openqa_jobs: {cancel_msg}"
+            )));
         }
         Ok(())
     }
@@ -410,6 +495,161 @@ fn failed_modules_cell(job: &oqa::JobResult) -> String {
             }
         }
     }
+}
+
+/// The distinct scenarios of the red rows among `rows`, each read once.
+fn red_scenarios(rows: &[oqa::JobResult]) -> Vec<oqa::Scenario> {
+    let mut scenarios: Vec<oqa::Scenario> = rows
+        .iter()
+        .filter(|j| is_failed(j))
+        .map(oqa::JobResult::scenario)
+        .collect();
+    scenarios.sort();
+    scenarios.dedup();
+    scenarios
+}
+
+/// Why a scenario's history is missing.
+#[derive(Debug, thiserror::Error)]
+enum HistoryError {
+    /// openQA could not be read.
+    #[error("lookup failed: {0}")]
+    Lookup(#[from] mtui_datasources::OqaSearchError),
+    /// The call's time budget ran out first.
+    #[error("lookup failed: time budget of {0:?} exceeded")]
+    TimeBudget(Duration),
+    /// The session was cancelled first.
+    #[error("not read: cancelled")]
+    Cancelled,
+}
+
+/// A scenario's history, or why it is missing.
+type HistoryRead = Result<oqa::ScenarioHistory, HistoryError>;
+
+/// The outcome of [`read_histories`].
+#[derive(Debug, Default)]
+struct HistoryReads {
+    /// One entry per scenario asked for.
+    reads: BTreeMap<oqa::Scenario, HistoryRead>,
+    /// Whether the session's cancel stopped the reads.
+    cancelled: bool,
+}
+
+/// Reads the history of each scenario with `read`, at most
+/// [`HISTORY_CONCURRENCY`] at a time and within `budget`. A scenario still
+/// unread when the budget runs out is a failed lookup; one still unread at a
+/// cancel is marked cancelled, and what was read is kept.
+async fn read_histories<F, Fut>(
+    scenarios: Vec<oqa::Scenario>,
+    read: F,
+    cancel: &CancellationToken,
+    budget: Duration,
+) -> HistoryReads
+where
+    F: FnMut(oqa::Scenario) -> Fut,
+    Fut: std::future::Future<Output = (oqa::Scenario, HistoryRead)>,
+{
+    if scenarios.is_empty() {
+        return HistoryReads::default();
+    }
+    let mut reads = stream::iter(scenarios.clone())
+        .map(read)
+        .buffer_unordered(HISTORY_CONCURRENCY);
+    let deadline = tokio::time::sleep(budget);
+    tokio::pin!(deadline);
+    let mut done = BTreeMap::new();
+    let mut cancelled = false;
+    loop {
+        tokio::select! {
+            // Cancel first, so a cancelled token sends no request.
+            biased;
+            () = cancel.cancelled() => {
+                cancelled = true;
+                break;
+            }
+            () = &mut deadline => break,
+            next = reads.next() => match next {
+                Some((scenario, history)) => {
+                    done.insert(scenario, history);
+                }
+                None => break,
+            },
+        }
+    }
+    for scenario in scenarios {
+        done.entry(scenario).or_insert_with(|| {
+            Err(if cancelled {
+                HistoryError::Cancelled
+            } else {
+                HistoryError::TimeBudget(budget)
+            })
+        });
+    }
+    HistoryReads {
+        reads: done,
+        cancelled,
+    }
+}
+
+/// The indented line under a red row telling how its scenario did on other
+/// builds, `None` for any other row or without `--history`.
+fn history_line(
+    job: &oqa::JobResult,
+    histories: &BTreeMap<oqa::Scenario, HistoryRead>,
+) -> Option<String> {
+    if !is_failed(job) {
+        return None;
+    }
+    let scenario = job.scenario();
+    let history = match histories.get(&scenario)? {
+        Ok(history) => history,
+        Err(e) => {
+            return Some(format!(
+                "      history: {}",
+                one_line(&e.to_string(), Some(REASON_LIMIT))
+            ));
+        }
+    };
+    let without_build = match history.jobs_without_build {
+        0 => String::new(),
+        n => format!("; {n} jobs without a build"),
+    };
+    let Some(newest) = history.builds.first() else {
+        let unread = if history.complete {
+            ""
+        } else {
+            "; not every job could be read"
+        };
+        return Some(format!(
+            "      other builds: none ({}; {} jobs read{without_build}{unread})",
+            one_line(&scenario.to_string(), Some(REASON_LIMIT)),
+            history.jobs_read
+        ));
+    };
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for b in &history.builds {
+        *counts.entry(one_line(&b.result, None)).or_default() += 1;
+    }
+    // Passing results first, then the failures, as openQA's overview does.
+    let mut counts: Vec<(String, usize)> = counts.into_iter().collect();
+    counts.sort_by_key(|(r, _)| PASSING.iter().position(|p| p == r).unwrap_or(PASSING.len()));
+    let counts = counts
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let unread = if history.complete {
+        ""
+    } else {
+        " (not every job could be read)"
+    };
+    Some(format!(
+        "      other builds {}{unread}: {counts}; newest: {} {} {}{without_build}",
+        history.builds.len(),
+        one_line(&newest.build, Some(BUILD_NAME_LIMIT)),
+        one_line(&newest.result, None),
+        mtui_datasources::sanitize_url(&newest.url),
+    ))
 }
 
 #[cfg(test)]
@@ -1408,5 +1648,677 @@ mod tests {
             row_tail(&out, 2),
             format!("  no failed module: {}{mark}", "x".repeat(REASON_LIMIT))
         );
+    }
+
+    /// Mounts a scenario-history listing for test `test` on `server`: its first
+    /// page is `jobs`; the follow-up page (with `before`) is the empty one
+    /// `server_with_jobs` mounts.
+    async fn mount_history(server: &MockServer, test: &str, jobs: Vec<serde_json::Value>) {
+        Mock::given(method("GET"))
+            .and(path("/api/v1/jobs"))
+            .and(query_param_is_missing("build"))
+            .and(query_param_is_missing("before"))
+            .and(query_param("test", test))
+            .and(query_param("flavor", DVD[0]))
+            .and(query_param("version", DVD[1]))
+            .and(query_param("machine", DVD[2]))
+            .and(query_param("arch", "x86_64"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "jobs": jobs })),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// A job of `test` in `build` as a history page lists it.
+    fn other(id: i64, test: &str, build: &str, result: &str) -> serde_json::Value {
+        let mut j = job(id, test, result, "done", DVD);
+        j["settings"]["BUILD"] = build.into();
+        j
+    }
+
+    /// History requests made by a run (no `build`, no `before`), by test.
+    async fn history_requests(server: &MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                r.url.path() == "/api/v1/jobs"
+                    && !r
+                        .url
+                        .query_pairs()
+                        .any(|(k, _)| k == "build" || k == "before")
+            })
+            .filter_map(|r| {
+                r.url
+                    .query_pairs()
+                    .find(|(k, _)| k == "test")
+                    .map(|(_, v)| v.into_owned())
+            })
+            .collect()
+    }
+
+    /// Runs `openqa_jobs` with `extra` against `server`; returns the result
+    /// and stdout.
+    async fn run_on(server: &MockServer, extra: &[&str]) -> (CommandResult, String) {
+        let uri = server.uri();
+        let mut argv: Vec<&str> = extra.to_vec();
+        argv.extend(["--url-dashboard-qam", &uri, "--url-openqa", &uri]);
+        let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        let args = matches(&OpenQAJobs, &argv);
+        let result = OpenQAJobs.call(&mut session, &args).await;
+        (result, buf.contents())
+    }
+
+    /// `--history N` adds one line under each red row: the update's own build
+    /// left out, a retried build counted once, at most `N` builds, and a
+    /// scenario shared by two rows read once.
+    #[tokio::test]
+    async fn history_line_counts_other_builds_of_each_red_scenario() {
+        let server = server_with_jobs(serde_json::json!({ "jobs": [
+            job_with(20, "boot", "failed", "done", failed(&["grub"])),
+            job_with(10, "boot", "failed", "done", failed(&["grub"])),
+            job_with(30, "install", "failed", "done", failed(&["zypper"])),
+            job_with(40, "green", "passed", "done", serde_json::json!({"modules": []})),
+        ]}))
+        .await;
+        mount_history(
+            &server,
+            "boot",
+            vec![
+                other(90, "boot", "BUILD-42", "failed"),
+                other(80, "boot", "C", "failed"),
+                other(70, "boot", "B", "passed"),
+                other(60, "boot", "B", "failed"),
+                other(50, "boot", "A", "incomplete"),
+                other(45, "boot", "Z", "passed"),
+            ],
+        )
+        .await;
+        mount_history(
+            &server,
+            "install",
+            vec![other(85, "install", "C", "passed")],
+        )
+        .await;
+
+        let (result, out) = run_on(&server, &["--all", "--history", "3"]).await;
+        result.unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        let below = |id: i64| {
+            let row = row_of(&out, id);
+            let at = lines.iter().position(|l| *l == row).unwrap();
+            lines.get(at + 1).copied().unwrap_or_default().to_owned()
+        };
+        let uri = server.uri();
+        let boot = format!(
+            "      other builds 3: passed=1, failed=1, incomplete=1; newest: C failed {uri}/t80"
+        );
+        assert_eq!(below(20), boot);
+        assert_eq!(below(10), boot);
+        assert_eq!(
+            below(30),
+            format!("      other builds 1: passed=1; newest: C passed {uri}/t85")
+        );
+        assert!(!below(40).starts_with("      "), "{out}");
+        let mut asked = history_requests(&server).await;
+        asked.sort();
+        assert_eq!(asked, vec!["boot", "install"]);
+    }
+
+    /// Without `--history` no scenario is read and no line is added.
+    #[tokio::test]
+    async fn history_is_off_by_default() {
+        let server = server_with_jobs(serde_json::json!({ "jobs": [
+            job_with(20, "boot", "failed", "done", failed(&["grub"])),
+        ]}))
+        .await;
+        mount_history(&server, "boot", vec![other(80, "boot", "C", "failed")]).await;
+        let (result, out) = run_on(&server, &[]).await;
+        result.unwrap();
+        assert!(history_requests(&server).await.is_empty());
+        assert!(!out.contains("other builds"), "{out}");
+    }
+
+    /// `--history 1` reads the red row's scenario once: the route the
+    /// default leaves alone is the one it uses.
+    #[tokio::test]
+    async fn history_one_reads_the_scenario_once() {
+        let server = server_with_jobs(serde_json::json!({ "jobs": [
+            job_with(20, "boot", "failed", "done", failed(&["grub"])),
+        ]}))
+        .await;
+        mount_history(&server, "boot", vec![other(80, "boot", "C", "failed")]).await;
+        let (result, out) = run_on(&server, &["--history", "1"]).await;
+        result.unwrap();
+        assert_eq!(history_requests(&server).await, vec!["boot"]);
+        assert!(out.contains("other builds 1: failed=1"), "{out}");
+    }
+
+    /// A scenario no other build ran prints `none` with its filter and the
+    /// jobs read, never an empty count.
+    #[tokio::test]
+    async fn scenario_without_other_builds_prints_none_and_jobs_read() {
+        let server = server_with_jobs(serde_json::json!({ "jobs": [
+            job_with(20, "boot", "failed", "done", failed(&["grub"])),
+        ]}))
+        .await;
+        mount_history(
+            &server,
+            "boot",
+            vec![other(90, "boot", "BUILD-42", "failed")],
+        )
+        .await;
+        let (result, out) = run_on(&server, &["--history", "5"]).await;
+        result.unwrap();
+        let below: Vec<&str> = out.lines().skip_while(|l| !l.contains("/t20")).collect();
+        assert_eq!(
+            below[1],
+            "      other builds: none (version=15-SP6 flavor=Server-DVD-Incidents \
+             arch=x86_64 test=boot machine=64bit; 1 jobs read)"
+        );
+        assert!(!out.contains("other builds 0"), "{out}");
+    }
+
+    /// A failed history lookup says so on the row, warns before the listing,
+    /// and fails the command after it, naming the scenarios not read.
+    #[tokio::test]
+    async fn failed_history_lookup_fails_the_command_after_the_listing() {
+        let server = server_with_jobs(serde_json::json!({ "jobs": [
+            job_with(20, "boot", "failed", "done", failed(&["grub"])),
+            job_with(30, "install", "failed", "done", failed(&["zypper"])),
+        ]}))
+        .await;
+        mount_history(
+            &server,
+            "install",
+            vec![other(85, "install", "C", "passed")],
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/jobs"))
+            .and(query_param("test", "boot"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let (result, out) = run_on(&server, &["--history", "5"]).await;
+        let err = result.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("history of 1 of 2 scenarios could not be read"),
+            "{err}"
+        );
+        let lines: Vec<&str> = out.lines().collect();
+        let row = row_of(&out, 20);
+        let at = lines.iter().position(|l| *l == row).unwrap();
+        assert!(
+            lines[at + 1].starts_with("      history: lookup failed: "),
+            "{out}"
+        );
+        let warning = lines
+            .iter()
+            .position(|l| l.contains("history of 1 of 2 scenarios could not be read"))
+            .expect("warning printed");
+        let summary = lines
+            .iter()
+            .position(|l| l.starts_with("openQA jobs for build"))
+            .expect("summary printed");
+        assert!(warning < summary, "warning comes first: {out}");
+        // The other row still gets its line.
+        assert!(out.contains("other builds 1: passed=1"), "{out}");
+    }
+
+    /// Paging that stops before `N` builds gives the builds found and says
+    /// not every job could be read.
+    #[tokio::test]
+    async fn incomplete_history_says_not_every_job_was_read() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/incident_settings/1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"settings": {"BUILD": "BUILD-42"}}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/jobs"))
+            .and(query_param("build", "BUILD-42"))
+            .and(query_param_is_missing("before"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "jobs": [
+                    job_with(20, "boot", "failed", "done", failed(&["grub"])),
+                ]})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/jobs"))
+            .and(query_param("build", "BUILD-42"))
+            .and(query_param("before", "20"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "jobs": [] })),
+            )
+            .mount(&server)
+            .await;
+        // Ignores `before`, so paging cannot move past the first page.
+        Mock::given(method("GET"))
+            .and(path("/api/v1/jobs"))
+            .and(query_param("test", "boot"))
+            .and(query_param_is_missing("build"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "jobs": [
+                    other(80, "boot", "C", "failed"),
+                ]})),
+            )
+            .mount(&server)
+            .await;
+
+        let (result, out) = run_on(&server, &["--history", "5"]).await;
+        result.unwrap();
+        let uri = server.uri();
+        assert!(
+            out.contains(&format!(
+                "      other builds 1 (not every job could be read): failed=1; newest: C failed {uri}/t80"
+            )),
+            "{out}"
+        );
+    }
+
+    /// A cancel during the history reads stops the command as cancelled.
+    #[tokio::test]
+    async fn cancel_stops_the_history_reads() {
+        let server = server_with_jobs(serde_json::json!({ "jobs": [
+            job_with(20, "boot", "failed", "done", failed(&["grub"])),
+        ]}))
+        .await;
+        let uri = server.uri();
+        let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        let token = tokio_util::sync::CancellationToken::new();
+        token.cancel();
+        session.set_cancel_token(token);
+        let args = matches(
+            &OpenQAJobs,
+            &[
+                "--history",
+                "5",
+                "--url-dashboard-qam",
+                &uri,
+                "--url-openqa",
+                &uri,
+            ],
+        );
+        let err = OpenQAJobs.call(&mut session, &args).await.unwrap_err();
+        assert!(matches!(err, CommandError::Cancelled(_)), "{err:?}");
+        assert!(history_requests(&server).await.is_empty());
+        // What was read is still printed.
+        let out = buf.contents();
+        assert_eq!(row_tail(&out, 20), "  failed modules: grub");
+        assert!(out.contains("      history: not read: cancelled"), "{out}");
+    }
+
+    /// Cancels the session token when openQA is asked for a history, and
+    /// never answers in time.
+    struct CancelOnHistory(CancellationToken);
+
+    impl wiremock::Respond for CancelOnHistory {
+        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+            self.0.cancel();
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "jobs": [] }))
+                .set_delay(Duration::from_secs(3600))
+        }
+    }
+
+    /// A cancel during a history read keeps the listing: every row prints,
+    /// the unread history says so, and the command ends cancelled.
+    #[tokio::test]
+    async fn cancel_mid_history_prints_the_rows_then_cancels() {
+        let server = server_with_jobs(serde_json::json!({ "jobs": [
+            job_with(20, "boot", "failed", "done", failed(&["grub"])),
+            job_with(30, "green", "passed", "done", serde_json::json!({"modules": []})),
+        ]}))
+        .await;
+        let token = CancellationToken::new();
+        Mock::given(method("GET"))
+            .and(path("/api/v1/jobs"))
+            .and(query_param("test", "boot"))
+            .respond_with(CancelOnHistory(token.clone()))
+            .mount(&server)
+            .await;
+        let uri = server.uri();
+        let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        session.set_cancel_token(token);
+        let args = matches(
+            &OpenQAJobs,
+            &[
+                "--history",
+                "5",
+                "--url-dashboard-qam",
+                &uri,
+                "--url-openqa",
+                &uri,
+            ],
+        );
+        let err = OpenQAJobs.call(&mut session, &args).await.unwrap_err();
+        assert!(matches!(err, CommandError::Cancelled(_)), "{err:?}");
+        let out = buf.contents();
+        assert_eq!(row_tail(&out, 20), "  failed modules: grub");
+        row_of(&out, 30);
+        let lines: Vec<&str> = out.lines().collect();
+        let at = lines.iter().position(|l| *l == row_of(&out, 20)).unwrap();
+        assert_eq!(lines[at + 1], "      history: not read: cancelled");
+        assert!(
+            out.lines()
+                .next()
+                .unwrap()
+                .contains("history reads cancelled; 1 of 1"),
+            "{out}"
+        );
+    }
+
+    /// Scenarios still unread when the time budget runs out count as failed
+    /// lookups, not as missing history; finished ones keep their result.
+    #[tokio::test(start_paused = true)]
+    async fn history_past_the_time_budget_is_a_failed_lookup() {
+        let quick = oqa::Scenario {
+            test: "quick".into(),
+            ..Default::default()
+        };
+        let stuck = oqa::Scenario {
+            test: "stuck".into(),
+            ..Default::default()
+        };
+        let read = read_histories(
+            vec![quick.clone(), stuck.clone()],
+            |scenario| async move {
+                if scenario.test == "stuck" {
+                    std::future::pending::<()>().await;
+                }
+                (scenario, Ok(history_of(3)))
+            },
+            &CancellationToken::new(),
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(!read.cancelled);
+        assert_eq!(read.reads[&quick].as_ref().unwrap().jobs_read, 3);
+        let reason = read.reads[&stuck].as_ref().unwrap_err();
+        assert_eq!(
+            reason.to_string(),
+            "lookup failed: time budget of 50ms exceeded"
+        );
+    }
+
+    /// An empty, complete history of `jobs_read` jobs.
+    fn history_of(jobs_read: usize) -> oqa::ScenarioHistory {
+        oqa::ScenarioHistory {
+            builds: Vec::new(),
+            jobs_read,
+            jobs_without_build: 0,
+            complete: true,
+        }
+    }
+
+    /// No more than `HISTORY_CONCURRENCY` scenarios are read at once.
+    #[tokio::test(start_paused = true)]
+    async fn history_reads_run_at_most_the_concurrency_limit_at_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let running = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let scenarios: Vec<oqa::Scenario> = (0..10)
+            .map(|i| oqa::Scenario {
+                test: format!("t{i}"),
+                ..Default::default()
+            })
+            .collect();
+        let read = read_histories(
+            scenarios,
+            |scenario| {
+                let (running, peak) = (&running, &peak);
+                async move {
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    (scenario, Ok(history_of(0)))
+                }
+            },
+            &CancellationToken::new(),
+            Duration::from_secs(3600),
+        )
+        .await;
+        assert_eq!(read.reads.len(), 10);
+        assert_eq!(peak.load(Ordering::SeqCst), HISTORY_CONCURRENCY);
+    }
+
+    /// `--history` takes 0 to 50.
+    #[test]
+    fn history_accepts_up_to_fifty() {
+        let cmd = OpenQAJobs.configure(clap::Command::new("openqa_jobs"));
+        let parse = |n: &str| {
+            cmd.clone()
+                .try_get_matches_from(["openqa_jobs", "--history", n])
+        };
+        assert_eq!(parse("50").unwrap().get_one::<usize>("history"), Some(&50));
+        assert!(parse("51").is_err());
+    }
+
+    /// A cancel while a read is in flight stops the reads as cancelled.
+    #[tokio::test]
+    async fn cancel_during_a_history_read_is_cancelled() {
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        let read = read_histories(
+            vec![oqa::Scenario::default()],
+            |scenario| {
+                trigger.cancel();
+                async move {
+                    std::future::pending::<()>().await;
+                    (scenario, Ok(history_of(0)))
+                }
+            },
+            &cancel,
+            Duration::from_secs(3600),
+        )
+        .await;
+        assert!(read.cancelled);
+        assert!(matches!(
+            read.reads[&oqa::Scenario::default()],
+            Err(HistoryError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn completion_offers_history() {
+        let (session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        assert_eq!(OpenQAJobs.complete(&session, "--h", ""), vec!["--history"]);
+    }
+
+    /// Build names come from openQA: controls are dropped from the history
+    /// line too; jobs without a build are counted, not silently dropped.
+    #[tokio::test]
+    async fn history_line_sanitises_build_names_and_counts_jobs_without_a_build() {
+        let server = server_with_jobs(serde_json::json!({ "jobs": [
+            job_with(20, "boot", "failed", "done", failed(&["grub"])),
+        ]}))
+        .await;
+        let mut nameless = other(70, "boot", "", "failed");
+        nameless["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("BUILD");
+        mount_history(
+            &server,
+            "boot",
+            vec![
+                other(80, "boot", "a\u{1b}[31mb\u{9b}2Jc\u{202e}d", "failed"),
+                nameless,
+            ],
+        )
+        .await;
+        let (result, out) = run_on(&server, &["--history", "5"]).await;
+        result.unwrap();
+        let uri = server.uri();
+        let lines: Vec<&str> = out.lines().collect();
+        let at = lines.iter().position(|l| *l == row_of(&out, 20)).unwrap();
+        assert_eq!(
+            lines[at + 1],
+            format!(
+                "      other builds 1: failed=1; newest: abcd failed {uri}/t80; 1 jobs without a build"
+            )
+        );
+    }
+
+    /// Every build of the update is its own, not only the one listed: a job
+    /// of a second build of this incident is not another build.
+    #[tokio::test]
+    async fn every_build_of_the_update_is_left_out_of_the_history() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/incident_settings/1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"settings": {"BUILD": "BUILD-42"}},
+                {"settings": {"BUILD": "BUILD-43"}}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/jobs"))
+            .and(query_param("build", "BUILD-42"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "jobs": [
+                    job_with(20, "boot", "failed", "done", failed(&["grub"])),
+                ]})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/jobs"))
+            .and(query_param("test", "boot"))
+            .and(query_param_is_missing("build"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "jobs": [
+                    other(90, "boot", "BUILD-43", "failed"),
+                    other(80, "boot", "C", "passed"),
+                ]})),
+            )
+            .mount(&server)
+            .await;
+        let (result, out) = run_on(&server, &["--history", "1"]).await;
+        result.unwrap();
+        assert!(
+            out.contains("other builds 1: passed=1; newest: C passed"),
+            "{out}"
+        );
+    }
+
+    /// Many red jobs with long module names and reasons, and a failed history
+    /// read: the warning and the summary come first, so a head-keeping output
+    /// cap (MCP's `max_output_bytes`) cannot drop them, and every line stays
+    /// bounded.
+    #[tokio::test]
+    async fn many_red_jobs_keep_the_warning_and_summary_ahead_of_bounded_rows() {
+        let long = "m".repeat(5000);
+        let names = [long.as_str(); 7];
+        let jobs: Vec<_> = (0..60)
+            .map(|i| {
+                job_with(
+                    100 + i,
+                    &format!("red-{i:02}"),
+                    "failed",
+                    "done",
+                    failed(&names),
+                )
+            })
+            .chain((0..60).map(|i| {
+                job_with(
+                    300 + i,
+                    &format!("why-{i:02}"),
+                    "incomplete",
+                    "done",
+                    serde_json::json!({"modules": [], "reason": long}),
+                )
+            }))
+            .collect();
+        let server = server_with_jobs(serde_json::json!({ "jobs": jobs })).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/jobs"))
+            .and(query_param_is_missing("build"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let (result, out) = run_on(&server, &["--history", "1"]).await;
+        assert!(result.is_err());
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines[0].starts_with("warning: history of "), "{}", lines[0]);
+        assert!(
+            lines[1].starts_with("openQA jobs for build BUILD-42 (120)"),
+            "{}",
+            lines[1]
+        );
+        let longest = lines.iter().map(|l| l.chars().count()).max().unwrap();
+        assert!(longest < 600, "a line of {longest} characters");
+    }
+
+    /// With nothing red there is no history to read, so a cancel has
+    /// nothing to stop: the listing succeeds without a cancel warning.
+    #[tokio::test]
+    async fn history_with_no_red_row_ignores_a_cancel() {
+        let server = server_with_jobs(serde_json::json!({ "jobs": [
+            job_with(30, "green", "passed", "done", serde_json::json!({"modules": []})),
+        ]}))
+        .await;
+        let uri = server.uri();
+        let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        let token = CancellationToken::new();
+        token.cancel();
+        session.set_cancel_token(token);
+        let args = matches(
+            &OpenQAJobs,
+            &[
+                "--history",
+                "5",
+                "--url-dashboard-qam",
+                &uri,
+                "--url-openqa",
+                &uri,
+            ],
+        );
+        OpenQAJobs.call(&mut session, &args).await.unwrap();
+        assert!(!buf.contents().contains("cancelled"), "{}", buf.contents());
+    }
+
+    /// The filter printed on a `none` line comes from openQA too, so it is
+    /// cut like the other fields.
+    #[tokio::test]
+    async fn none_line_bounds_the_scenario_filter() {
+        let flavor = "f".repeat(1000);
+        let mut red = job_with(20, "boot", "failed", "done", failed(&["grub"]));
+        red["settings"]["FLAVOR"] = flavor.as_str().into();
+        let server = server_with_jobs(serde_json::json!({ "jobs": [red] })).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/jobs"))
+            .and(query_param("test", "boot"))
+            .and(query_param_is_missing("build"))
+            .and(query_param_is_missing("before"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "jobs": [] })),
+            )
+            .mount(&server)
+            .await;
+        let (result, out) = run_on(&server, &["--history", "5"]).await;
+        result.unwrap();
+        let line = out
+            .lines()
+            .find(|l| l.starts_with("      other builds: none ("))
+            .expect("none line");
+        assert!(
+            line.contains(mtui_types::sanitize::TRUNCATION_MARK),
+            "{line}"
+        );
+        assert!(line.chars().count() < 300, "{line}");
     }
 }

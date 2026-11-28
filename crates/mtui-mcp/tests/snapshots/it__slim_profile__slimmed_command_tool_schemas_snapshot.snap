@@ -897,6 +897,11 @@ expression: pretty
           "description": "only jobs with this FLAVOR setting",
           "type": "string"
         },
+        "history": {
+          "default": 0,
+          "description": "under each listed red job, how its scenario did on the newest N other builds (0-50, default 0: off)",
+          "type": "integer"
+        },
         "limit": {
           "default": 0,
           "description": "cap the number of rows after --offset (0 = all)",
