@@ -828,9 +828,26 @@ pub(crate) async fn page_output(session: &mut Session, output: &[String]) {
     }
 }
 
+/// An RRID naming an update that need not be loaded, refused unless it parses
+/// and its canonical form stands in a URL path as one segment. The refusal is
+/// the reason alone; the caller names the argument.
+///
+/// # Errors
+///
+/// The parse error, or why the id is not path-safe.
+pub fn unloaded_rrid(raw: &str) -> Result<mtui_types::RequestReviewID, String> {
+    let rrid = mtui_types::RequestReviewID::parse(raw).map_err(|e| e.to_string())?;
+    if !rrid.is_path_safe() {
+        return Err(
+            "only letters, digits, `.`, `_` and `-` may stand between its colons".to_owned(),
+        );
+    }
+    Ok(rrid)
+}
+
 /// External text as one printable line, bounded to `limit` characters: a
 /// newline or tab in it would forge a second line.
-pub(crate) fn one_line(text: &str, limit: Option<usize>) -> String {
+pub fn one_line(text: &str, limit: Option<usize>) -> String {
     crate::display::sanitize_external(text, limit).replace(['\n', '\t'], " ")
 }
 

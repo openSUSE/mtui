@@ -27,6 +27,8 @@ pub mod profiles;
 #[cfg(feature = "mcp")]
 pub mod provider;
 #[cfg(feature = "mcp")]
+pub(crate) mod published_tools;
+#[cfg(feature = "mcp")]
 pub(crate) mod report_files;
 #[cfg(feature = "mcp")]
 pub(crate) mod schema;
@@ -53,7 +55,9 @@ pub(crate) mod util;
 
 pub use args::{McpArgs, Transport};
 #[cfg(feature = "mcp")]
-pub use document_tools::{dispatch_document_tool, document_tool_descriptors};
+pub use document_tools::{
+    dispatch_document_tool, dispatch_document_tool_cancellable, document_tool_descriptors,
+};
 #[cfg(feature = "mcp")]
 pub use profiles::{CORE, resolve_keep_set};
 #[cfg(feature = "mcp")]

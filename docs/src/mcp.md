@@ -650,7 +650,12 @@ and nothing is written there.
   Found: SMELT does not know update …`. A 404 is TeReGen's "nothing to give";
   a 502 or 504 means SMELT failed or timed out, so the results are unknown.
   TeReGen's text is stripped of terminal control sequences and cut to 500
-  characters.
+  characters. `rrid="<RRID>"` reads the checker runs of an update that is not
+  loaded: it runs once whatever is loaded, loads nothing and touches no host,
+  takes no template lock (it does not wait behind a call on a loaded
+  template), is audited under the RRID it reads, and refuses
+  `template`/`all_templates` alongside it. The id must parse as an
+  RRID whose maintenance component is letters, digits, `.`, `_` and `-` only.
 - `show_update_repos` with `check: true` fetches the repository of each of
   the report's install targets (`repodata/repomd.xml`, then its primary
   metadata, gzip or zstd) from the server mtui runs on — no refhost is needed
@@ -909,6 +914,79 @@ Reads one of those files as text.
 A result larger than `[mcp] max_output_bytes` comes back as `{ "truncated":
 true, "size", "content" }`, where `content` is the capped JSON text, rather than
 as clipped (invalid) JSON.
+
+## Published report tools
+
+Three hand-written read-only tools read TeReGen's published copy of a report
+by **`rrid`**, with nothing loaded: a status table over several updates, a
+second tester reviewing a colleague's report, a look before picking an update
+up. They never touch the loaded templates, the active template or a host, and
+send only anonymous `GET` requests to `[url] teregen_api_v2`. An `rrid` is
+refused before any request unless it parses and its maintenance component is
+letters, digits, `.`, `_` and `-` only; a short spelling (`S:M:…`) reads the
+canonical id, which every result carries as `rrid`.
+
+Every result also carries `"source": "published"`. When this session has the
+same update loaded with edits not yet uploaded by `commit`, it adds a `note`
+saying the published copy does not include them (or, when the loaded report is
+busy, that this is unknown). A client cancel stops the call at its next
+request. Short server strings (`id`, `kind`, `workflow`, `generated_at`, a
+file's `name` and `dir`) come back as one printable line, as error text does;
+section `data` and file `content` are returned as stored and may contain
+control characters, exactly as `report_section_read` and `report_file_read`
+return the loaded copy's.
+
+### `published_report` (read-only)
+
+- Parameters: `rrid` (required), `section` (optional, one of the section names
+  above).
+- Without `section`, returns `{ "rrid", "published": true, "id", "kind",
+  "workflow", "generated_at", "sections": [{"name","size","has_unanswered"}],
+  "complete", "unfilled": [...] }`, the fields as `report_sections` gives them
+  (there is no `dirty`). With it, `{ "rrid", "published": true, "id", "section",
+  "data" }`; a section the report lacks is refused.
+- TeReGen's 404 on the document is an answer, not an error: `{ "rrid",
+  "published": false, "message": "No report is published for <RRID>" }`. Every
+  other outcome is an error naming its cause: still generating, committing an
+  earlier upload, stale, the id rejected, a transport failure or other status,
+  a body that is not a report document (or a schema version this mtui does not
+  read), or a document filed under another id.
+
+### `published_files` (read-only)
+
+- Parameters: `rrid` (required).
+- Returns `{ "rrid", "source", "count", "files": [{"name","dir","path","origin","size","at"}] }`
+  in the server's order. `path` is what `published_file_read` reads the file
+  from, by the table under `report_file_read`; it is null when a same-named
+  copy in a preferred directory answers every such path, the `dir` is missing
+  or not one of `build_checks`, `install_logs` and `uploads`, or the name is not
+  a plain, printable file name. A failed listing is an error, never an empty list; whether
+  a 404 here means no report is published is not established, so it is an
+  error naming the 404.
+
+### `published_file_read` (read-only)
+
+- Parameters (required): `rrid`, `path` (`checkers.log`, or one plain file
+  name directly under `build_checks/`, the `install_logs` directory or
+  `results/`). Optional: `offset`, `limit`, as for `report_file_read`.
+- Returns `{ "rrid", "source", "path", "dir", "total_lines", "content" }`, plus
+  `offset` and `returned_lines` for a window. The path rules, the server
+  directories, the byte caps and the decoding are `report_file_read`'s: the
+  fetch asks for one byte past `[mcp] max_input_bytes` and ends a cut read with
+  the same notice, and `content` is cut so the whole result fits
+  `[mcp] max_output_bytes` with every other field kept.
+- Only a name the server's listing holds is fetched; any other path is refused
+  after the listing and before any file request. A path with `.`, `..`, an
+  empty or absolute component, or outside the readable set is refused before
+  any request. A file listed without a `dir` is refused with a message saying
+  so.
+- An empty file has `"total_lines": 0`, `"empty": true` and a `message` saying
+  it is empty. Bytes are decoded as lossy UTF-8, as `report_file_read` decodes
+  them.
+
+Like the report document tools, a `published_report` or `published_files`
+result larger than `[mcp] max_output_bytes` comes back as `{ "truncated": true,
+"size", "content" }`.
 
 ## Background jobs
 

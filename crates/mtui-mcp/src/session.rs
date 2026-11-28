@@ -56,7 +56,7 @@ use mtui_config::Config;
 use mtui_core::{
     ColorMode, CommandError, CommandPromptDisplay, EngineError, HOST_CLOSE_TIMEOUT, Registry,
     ResolvedTemplates, Session, addresses_template, canonical_template_name, dispatch_argv,
-    dispatch_command, resolve_command_rrids, resolve_command_templates,
+    dispatch_command, resolve_command_templates,
 };
 use mtui_hosts::{ContendedSurface, LockOutcome, LockOwner, contended_lock_reason};
 use tokio::sync::Mutex;
@@ -263,6 +263,9 @@ pub(crate) enum CallScope {
     /// Nothing loaded and no template named: the call acts on the null report,
     /// whose hosts are the ones attached while nothing is loaded.
     NothingLoaded,
+    /// An update the call reads without loading it (`checkers --rrid`): it
+    /// is recorded, but no template, lock or host belongs to the call.
+    Unloaded(String),
 }
 
 impl CallScope {
@@ -270,6 +273,7 @@ impl CallScope {
     pub(crate) fn rrids(&self) -> &[String] {
         match self {
             Self::Templates(rrids) => rrids,
+            Self::Unloaded(rrid) => std::slice::from_ref(rrid),
             Self::None | Self::NothingLoaded => &[],
         }
     }
@@ -583,6 +587,7 @@ fn call_scope(registry: &Registry, session: &Session, name: &str, argv: &[String
             match resolve_command_templates(command.as_ref(), session, argv) {
                 ResolvedTemplates::Loaded(rrids) => CallScope::Templates(rrids),
                 ResolvedTemplates::NullReport => CallScope::NothingLoaded,
+                ResolvedTemplates::Unloaded(rrid) => CallScope::Unloaded(rrid),
                 ResolvedTemplates::Unresolved => CallScope::None,
             }
         }
@@ -842,14 +847,14 @@ impl McpSession {
     /// dispatch holds the session, so a record write never waits on a running
     /// job. The record always carries `rrids`, which need no lock.
     pub(crate) async fn audit_hosts(&self, scope: &CallScope) -> Vec<String> {
-        if *scope == CallScope::None {
+        if matches!(scope, CallScope::None | CallScope::Unloaded(_)) {
             return Vec::new();
         }
         let Ok(session) = self.session.try_lock() else {
             return Vec::new();
         };
         match scope {
-            CallScope::None => Vec::new(),
+            CallScope::None | CallScope::Unloaded(_) => Vec::new(),
             CallScope::NothingLoaded => {
                 let mut hosts = session.null_targets().names();
                 hosts.sort();
@@ -986,9 +991,10 @@ impl McpSession {
 
     /// Acquires the right lock(s) for a `name`/`argv` invocation, resolving
     /// exactly as [`resolve_call_scope`](Self::resolve_call_scope) does (via
-    /// [`resolve_command_rrids`] gated on [`addresses_template`]):
+    /// [`resolve_command_templates`] gated on [`addresses_template`]):
     ///
-    /// * a command addressing no template → the gate *shared* with **no**
+    /// * a command addressing no template, or an invocation reading an update
+    ///   it does not load (`checkers --rrid`) → the gate *shared* with **no**
     ///   per-RRID lock, so session-level calls never serialise against the
     ///   commands that actually act on the active template;
     /// * **exactly one** loaded template → the gate *shared* **plus** that
@@ -1017,7 +1023,15 @@ impl McpSession {
                     return CommandLock::Shared(self.gate_shared().await);
                 }
                 let session = self.session.lock().await;
-                resolve_command_rrids(command.as_ref(), &session, argv)
+                match resolve_command_templates(command.as_ref(), &session, argv) {
+                    // Reads an update it does not load: no template to serialise on.
+                    ResolvedTemplates::Unloaded(_) => {
+                        drop(session);
+                        return CommandLock::Shared(self.gate_shared().await);
+                    }
+                    ResolvedTemplates::Loaded(rrids) => Some(rrids),
+                    ResolvedTemplates::NullReport | ResolvedTemplates::Unresolved => None,
+                }
             }
             // Unknown command: no meaningful scope, so serialise conservatively.
             None => None,
@@ -1971,6 +1985,8 @@ impl McpSession {
                 CallScope::NothingLoaded => {
                     (Vec::new(), session.null_group_has_hosts(), session_user)
                 }
+                // The call claimed no template and touched no host.
+                CallScope::Unloaded(_) => (Vec::new(), false, session_user),
                 // The registry alone is not the set of connected hosts: a host
                 // attached with nothing loaded lives on the null sentinel, whose
                 // RRID is empty and so is never returned by `rrids()`.
@@ -3091,6 +3107,106 @@ mod tests {
         report.base_mut().rrid = Some(RequestReviewID::parse(rrid).unwrap());
         guard.templates.add(Box::new(report));
         guard.templates.set_active(rrid);
+    }
+
+    const UNLOADED: &str = "SUSE:SLFO:1.2:5";
+
+    /// A wiremock TeReGen answering `UNLOADED`'s checker lookup with no runs.
+    async fn checkers_server() -> wiremock::MockServer {
+        use wiremock::matchers::{method, path};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path(format!("/reports/{UNLOADED}/checkers")))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"checkers": []})),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn rrid_argv(rrid: &str) -> Vec<String> {
+        vec!["--rrid".to_owned(), rrid.to_owned()]
+    }
+
+    /// `checkers --rrid` reads an update it does not load: with one or two
+    /// templates loaded it takes no template lock (a fan-out resolution would
+    /// take the per-RRID lock, or the gate exclusive), and its scope is the
+    /// canonical RRID it reads.
+    #[tokio::test]
+    async fn checkers_rrid_takes_no_template_lock_and_is_scoped_to_its_rrid() {
+        let sess = session(Config::default());
+        seed_one_template(&sess, RRID_A).await;
+        let registry = register_all();
+        let _held = sess.lock_for(RRID_A).lock_owned().await;
+
+        let lock = tokio::time::timeout(
+            Duration::from_secs(2),
+            sess.command_lock(&registry, "checkers", &rrid_argv("S:S:1.2:5")),
+        )
+        .await
+        .expect("must not wait on the loaded template's lock");
+        assert!(matches!(lock, CommandLock::Shared(_)));
+        drop(lock);
+        assert_eq!(
+            sess.resolve_call_scope(&registry, "checkers", &rrid_argv("S:S:1.2:5"))
+                .await,
+            CallScope::Unloaded(UNLOADED.to_owned())
+        );
+
+        seed_one_template(&sess, RRID_B).await;
+        let lock = sess
+            .command_lock(&registry, "checkers", &rrid_argv(UNLOADED))
+            .await;
+        assert!(
+            matches!(lock, CommandLock::Shared(_)),
+            "not exclusive with two loaded"
+        );
+    }
+
+    /// End to end over the MCP dispatch: nothing loaded, and a loaded template
+    /// whose lock another call holds — the read neither loads nor waits.
+    #[tokio::test]
+    async fn checkers_rrid_runs_over_mcp_with_nothing_or_a_busy_template_loaded() {
+        let server = checkers_server().await;
+        let mut config = Config::default();
+        config.teregen_api = server.uri();
+        let registry = register_all();
+
+        let sess = session(config.clone());
+        let out = sess
+            .run_command(&registry, "checkers", &rrid_argv(UNLOADED))
+            .await
+            .expect("nothing loaded");
+        assert!(
+            out.contains(&format!("No checker results for {UNLOADED}")),
+            "{out}"
+        );
+        assert!(sess.session().lock().await.templates.rrids().is_empty());
+
+        let sess = session(config);
+        seed_one_template(&sess, RRID_A).await;
+        let _held = sess.lock_for(RRID_A).lock_owned().await;
+        let out = tokio::time::timeout(
+            Duration::from_secs(10),
+            sess.run_command(&registry, "checkers", &rrid_argv(UNLOADED)),
+        )
+        .await
+        .expect("must not wait on the busy template")
+        .expect("busy template loaded");
+        assert!(
+            out.contains(&format!("No checker results for {UNLOADED}")),
+            "{out}"
+        );
+        assert!(!out.contains("==="), "no fan-out banner: {out}");
+        assert_eq!(sess.session().lock().await.templates.rrids(), [RRID_A]);
+    }
+
+    /// The audit record names the RRID read.
+    #[test]
+    fn an_unloaded_scope_records_its_rrid() {
+        assert_eq!(CallScope::Unloaded(UNLOADED.to_owned()).rrids(), [UNLOADED]);
     }
 
     /// A canonical-session command takes the gate *exclusive* even when one

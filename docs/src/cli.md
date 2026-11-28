@@ -718,12 +718,15 @@ Options:
 
 ## `checkers`
 
-Lists TeReGen's checker result runs for the loaded update; TeReGen serves them for SLFO ids only.
+Lists TeReGen's checker result runs for the loaded update, or for --rrid's update without loading it; TeReGen serves them for SLFO ids only.
 
 ```text
 Usage: checkers [OPTIONS]
 
 Options:
+      --rrid <RRID>
+          read the checker results of this update instead of a loaded one; it need not be loaded, and nothing is loaded
+
       --full-output
           print every line of a non-passing check's output, untruncated, instead of a bounded first-line summary (some checks emit long diffs)
 

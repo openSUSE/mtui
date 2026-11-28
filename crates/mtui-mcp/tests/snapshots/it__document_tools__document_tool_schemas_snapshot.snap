@@ -303,5 +303,90 @@ expression: pretty
     },
     "name": "report_file_read",
     "read_only": true
+  },
+  {
+    "description": "Without `section`, list the published report document's sections (`name`, byte `size`, `has_unanswered`) and its completeness (`complete`, `unfilled`); with it, return that section as JSON (`data`), as stored: its strings may hold control characters. `published` is false, with a `message`, when TeReGen holds no report for the RRID; any other failure (still generating, stale, unreadable, a schema this mtui does not read) is an error. Reads TeReGen's published copy by `rrid`; needs nothing loaded and changes nothing, locally or on the server. Every result carries `rrid` and `\"source\": \"published\"`, and a `note` when this session holds uncommitted local changes to the same update that the published copy does not include.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "rrid": {
+          "description": "RRID of the update, such as `SUSE:Maintenance:1234:567890` or `SUSE:SLFO:1.2:123`.",
+          "type": "string"
+        },
+        "section": {
+          "description": "Section to read; omit for the section list.",
+          "enum": [
+            "verdict",
+            "comment",
+            "people",
+            "update",
+            "install",
+            "issues",
+            "new_issues",
+            "testing",
+            "review"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "rrid"
+      ],
+      "type": "object"
+    },
+    "name": "published_report",
+    "read_only": true
+  },
+  {
+    "description": "List the files TeReGen holds for the report (`name`, `dir`, `origin`, `size`, `at`), each with the `path` published_file_read reads it from: null when a same-named copy in a preferred directory answers every such path, the `dir` is missing or not one of `build_checks`, `install_logs` and `uploads`, or the name is not a plain, printable file name. A failed listing, a 404 included, is an error. Reads TeReGen's published copy by `rrid`; needs nothing loaded and changes nothing, locally or on the server. Every result carries `rrid` and `\"source\": \"published\"`, and a `note` when this session holds uncommitted local changes to the same update that the published copy does not include.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "rrid": {
+          "description": "RRID of the update, such as `SUSE:Maintenance:1234:567890` or `SUSE:SLFO:1.2:123`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "rrid"
+      ],
+      "type": "object"
+    },
+    "name": "published_files",
+    "read_only": true
+  },
+  {
+    "description": "Read one of the report's server files as text: `content` and `total_lines`. `path` is a `path` published_files lists (`checkers.log`, or a file directly in `build_checks/`, the install-log directory or `results/`); a name the listing does not hold is refused. `offset`/`limit` page a 1-indexed line window, and the read is capped and decoded like report_file_read's. `content` is returned as stored: it may hold control characters. An empty file has `empty: true`. Reads TeReGen's published copy by `rrid`; needs nothing loaded and changes nothing, locally or on the server. Every result carries `rrid` and `\"source\": \"published\"`, and a `note` when this session holds uncommitted local changes to the same update that the published copy does not include.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "description": "Max lines to return (default: to end of file).",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "offset": {
+          "default": 1,
+          "description": "1-based first line to return.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "path": {
+          "description": "A `path` from published_files, e.g. `install_logs/<host>.log`.",
+          "type": "string"
+        },
+        "rrid": {
+          "description": "RRID of the update, such as `SUSE:Maintenance:1234:567890` or `SUSE:SLFO:1.2:123`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "rrid",
+        "path"
+      ],
+      "type": "object"
+    },
+    "name": "published_file_read",
+    "read_only": true
   }
 ]
