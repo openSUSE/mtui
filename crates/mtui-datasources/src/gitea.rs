@@ -855,9 +855,10 @@ const MAX_REVIEW_PAGES: u32 = 20;
 ///
 /// The latest review that carries a verdict decides: a later `COMMENT` or a
 /// `PENDING` draft does not. A `COMMENT` with no verdict anywhere leaves the
-/// verdict owed, since Gitea clears the request when any review is submitted. A review whose reviewer, state, `dismissed` or
-/// `stale` the verdict depends on cannot be read makes the gate unknown
-/// rather than a guess.
+/// verdict owed, since Gitea clears the request when any review is
+/// submitted. A review whose reviewer, state, `dismissed` or `stale` the
+/// verdict depends on cannot be read makes the gate unknown rather than a
+/// guess.
 fn pull_gate(
     reviews: &[RawReview],
     login: &str,

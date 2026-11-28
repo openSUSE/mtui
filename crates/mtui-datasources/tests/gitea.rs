@@ -1339,6 +1339,14 @@ async fn a_review_without_a_readable_reviewer_is_unknown() {
         unknown_because(&gate, "review 4 carries no readable reviewer"),
         "{gate:?}"
     );
+    // A user without a login is not a team request: it may be the group's.
+    let mut renamed = review(4, "x", "APPROVED", "abc");
+    renamed["user"] = json!({"name": "qam-sle-review"});
+    let gate = gate_for(json!([renamed])).await;
+    assert!(
+        unknown_because(&gate, "review 4 carries no readable reviewer"),
+        "{gate:?}"
+    );
 }
 
 #[tokio::test]
