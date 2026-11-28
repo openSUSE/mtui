@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 use super::log_capture::capture_logs;
 use mtui_datasources::oqa_search::search::{
     aggregated_updates, build_checks, extract_test_results, fetch_job_groups, get_incident_info,
-    incident_jobs, single_incidents, summarize_test_results,
+    incident_info, incident_jobs, scenario_history, single_incidents, summarize_test_results,
 };
+use mtui_datasources::oqa_search::{BuildOutcome, Scenario};
 use mtui_datasources::{GroupResult, HttpClient, IncidentKey, VerifyPolicy, VersionResult};
 use mtui_types::UpdateSource;
 use wiremock::matchers::{method, path, query_param, query_param_is_missing};
@@ -1697,7 +1698,7 @@ async fn aggregated_query_failure_logs_the_version_on_one_line() {
     assert!(!line.contains(['\u{1b}', '\u{9b}', '\u{202e}']), "{line:?}");
 }
 
-// --- failed modules ---
+// --- failed modules and scenario history ---
 
 /// Each listed job names its `failed` modules and carries openQA's `reason`;
 /// a job the listing gives no module list for has unknown failed modules,
@@ -1752,4 +1753,259 @@ async fn incident_jobs_name_failed_modules_and_keep_the_reason() {
     assert_eq!(by_test("no_list").reason, None);
     assert_eq!(by_test("empty_reason").reason.as_deref(), Some(""));
     assert_eq!(by_test("null_reason").reason.as_deref(), Some(""));
+    assert_eq!(by_test("no_list").distri, "sle");
+}
+
+/// The update's own build names.
+fn own(builds: &[&str]) -> std::collections::BTreeSet<String> {
+    builds.iter().map(|b| (*b).to_owned()).collect()
+}
+
+/// The scenario of [`oqa_job`] on `64bit`.
+fn history_scenario() -> Scenario {
+    Scenario {
+        distri: "sle".into(),
+        version: "15-SP6".into(),
+        flavor: "Server-DVD-Incidents".into(),
+        arch: "x86_64".into(),
+        test: "install".into(),
+        machine: "64bit".into(),
+    }
+}
+
+/// An [`oqa_job`] of `install` on `machine` in `build`, in `state`.
+fn build_job(id: i64, build: &str, machine: &str, result: &str, state: &str) -> serde_json::Value {
+    let mut job = oqa_job(id, "install", machine, result);
+    job["state"] = state.into();
+    if !build.is_empty() {
+        job["settings"]["BUILD"] = build.into();
+    }
+    job
+}
+
+/// The update's own build is left out, a build counts once by its newest
+/// finished non-obsoleted job, another scenario's job is dropped even when the
+/// server sends it, and builds come newest first.
+#[tokio::test]
+async fn scenario_history_counts_each_other_build_once() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/jobs"))
+        .and(query_param("distri", "sle"))
+        .and(query_param("version", "15-SP6"))
+        .and(query_param("flavor", "Server-DVD-Incidents"))
+        .and(query_param("arch", "x86_64"))
+        .and(query_param("test", "install"))
+        .and(query_param("machine", "64bit"))
+        .and(query_param_is_missing("build"))
+        .and(query_param_is_missing("before"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jobs": [
+                build_job(90, ":own", "64bit", "failed", "done"),
+                build_job(85, ":own2", "64bit", "failed", "done"),
+                build_job(80, "", "64bit", "failed", "done"),
+                build_job(75, "D", "uefi", "failed", "done"),
+                build_job(70, "C", "64bit", "none", "running"),
+                build_job(60, "B", "64bit", "obsoleted", "cancelled"),
+                build_job(50, "B", "64bit", "passed", "done"),
+                build_job(40, "B", "64bit", "failed", "done"),
+                build_job(30, "C", "64bit", "failed", "done"),
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/jobs"))
+        .and(query_param("before", "30"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "jobs": [] })))
+        .mount(&server)
+        .await;
+
+    let history = scenario_history(
+        &oqa_client(&server.uri()),
+        &history_scenario(),
+        &own(&[":own", ":own2"]),
+        10,
+    )
+    .await
+    .expect("ok");
+    let uri = server.uri();
+    assert_eq!(
+        history.builds,
+        vec![
+            BuildOutcome {
+                build: "B".into(),
+                result: "passed".into(),
+                url: format!("{uri}/t50")
+            },
+            BuildOutcome {
+                build: "C".into(),
+                result: "failed".into(),
+                url: format!("{uri}/t30")
+            },
+        ]
+    );
+    assert_eq!(history.jobs_read, 9);
+    assert_eq!(history.jobs_without_build, 1);
+    assert!(history.complete);
+}
+
+/// Reading stops at `max_builds` builds: the page that found them is the last
+/// one asked for.
+#[tokio::test]
+async fn scenario_history_stops_at_max_builds() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/jobs"))
+        .and(query_param_is_missing("before"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jobs": [
+                build_job(30, "C", "64bit", "passed", "done"),
+                build_job(20, "B", "64bit", "failed", "done"),
+                build_job(10, "A", "64bit", "passed", "done"),
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/jobs"))
+        .and(query_param("before", "10"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "jobs": [] })))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let history = scenario_history(
+        &oqa_client(&server.uri()),
+        &history_scenario(),
+        &own(&[":own"]),
+        2,
+    )
+    .await
+    .expect("ok");
+    let builds: Vec<&str> = history.builds.iter().map(|b| b.build.as_str()).collect();
+    assert_eq!(builds, vec!["C", "B"]);
+    assert!(history.complete);
+}
+
+/// Paging that cannot continue (a server ignoring `before`) ends incomplete
+/// with the builds found so far; a failing server is an error, not an empty
+/// history.
+#[tokio::test]
+async fn scenario_history_says_when_not_every_job_was_read() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/jobs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jobs": [build_job(10, "A", "64bit", "passed", "done")]
+        })))
+        .mount(&server)
+        .await;
+    let history = scenario_history(
+        &oqa_client(&server.uri()),
+        &history_scenario(),
+        &own(&[":own"]),
+        5,
+    )
+    .await
+    .expect("ok");
+    assert_eq!(history.builds.len(), 1);
+    assert_eq!(history.jobs_read, 1);
+    assert!(!history.complete);
+
+    let broken = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/jobs"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&broken)
+        .await;
+    assert!(
+        scenario_history(
+            &oqa_client(&broken.uri()),
+            &history_scenario(),
+            &own(&[":own"]),
+            5
+        )
+        .await
+        .is_err()
+    );
+}
+
+/// An empty setting is not sent as a filter, whose meaning to openQA no
+/// capture shows; jobs are still matched on it here.
+#[tokio::test]
+async fn scenario_history_omits_empty_settings_from_the_query() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/jobs"))
+        .and(query_param_is_missing("machine"))
+        .and(query_param("test", "install"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jobs": [
+                build_job(20, "B", "64bit", "failed", "done"),
+                build_job(10, "A", "", "passed", "done"),
+            ]
+        })))
+        .mount(&server)
+        .await;
+    let scenario = Scenario {
+        machine: String::new(),
+        ..history_scenario()
+    };
+    let history = scenario_history(&oqa_client(&server.uri()), &scenario, &own(&[":own"]), 5)
+        .await
+        .expect("ok");
+    let builds: Vec<&str> = history.builds.iter().map(|b| b.build.as_str()).collect();
+    assert_eq!(builds, vec!["A"]);
+}
+
+/// Scenario settings are URL-encoded: `+`, a space, `&` and `#` reach openQA
+/// as the values themselves.
+#[tokio::test]
+async fn scenario_history_encodes_the_settings() {
+    let server = MockServer::start().await;
+    let scenario = Scenario {
+        version: "15 SP6+".into(),
+        flavor: "A&B#c".into(),
+        test: "t+1 2".into(),
+        ..history_scenario()
+    };
+    let mut job = build_job(10, "A", "64bit", "passed", "done");
+    job["test"] = "t+1 2".into();
+    job["settings"]["VERSION"] = "15 SP6+".into();
+    job["settings"]["FLAVOR"] = "A&B#c".into();
+    Mock::given(method("GET"))
+        .and(path("/api/v1/jobs"))
+        .and(query_param("version", "15 SP6+"))
+        .and(query_param("flavor", "A&B#c"))
+        .and(query_param("test", "t+1 2"))
+        .and(query_param("machine", "64bit"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "jobs": [job] })),
+        )
+        .mount(&server)
+        .await;
+    let history = scenario_history(&oqa_client(&server.uri()), &scenario, &own(&[":own"]), 1)
+        .await
+        .expect("the encoded request matched");
+    assert_eq!(history.builds.len(), 1);
+}
+
+/// Every build name the incident's settings carry is the update's own.
+#[tokio::test]
+async fn incident_info_names_every_build_of_the_incident() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/incident_settings/12358"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"settings": {"BUILD": ":12358:bash", "DISTRI": "sle"}, "version": "15-SP5", "flavor": "Server-DVD-Incidents"},
+            {"settings": {"BUILD": ":12358:bash-2", "DISTRI": "sle"}, "version": "15-SP4", "flavor": "Server-DVD-Incidents"}
+        ])))
+        .mount(&server)
+        .await;
+    let info = incident_info(&client(), &server.uri(), &smelt_key("12358"))
+        .await
+        .expect("ok");
+    assert_eq!(info.build, ":12358:bash");
+    assert_eq!(info.builds, own(&[":12358:bash", ":12358:bash-2"]));
 }

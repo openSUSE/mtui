@@ -458,6 +458,14 @@ and nothing is written there.
   `--no-fetch`, #410): a headless client uses the operator's configured
   endpoints, and a sent one is refused as an unknown argument.
   The REPL keeps every flag.
+- `openqa_jobs` ends each red row with its failed modules from the listing it
+  already reads. Its `history` (0-50, default 0) costs one or more openQA
+  requests per distinct red scenario among the rows it prints (at most 100
+  scenarios, up to 51 pages each, four at a time, two minutes in all): a
+  failed or timed-out lookup is named on its row and in a `warning:` line
+  ahead of the summary, and fails the call after the listing, so a missing
+  history never reads as "fails nowhere else". A `job_cancel` keeps the
+  listing printed and marks the unread scenarios `not read: cancelled`.
 - `install`, `uninstall`, `prepare` and `downgrade` resolve each checked
   host's transaction with a dry run first and fail by name a host where it
   would remove a protected package the call did not name, or where the dry run

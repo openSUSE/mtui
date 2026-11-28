@@ -866,7 +866,7 @@ Options:
 
 ## `openqa_jobs`
 
-Lists the individual openQA jobs for the loaded update's incident build.
+Lists the individual openQA jobs for the loaded update's incident build; red jobs name their failed modules, and --history N shows how each red job's scenario did on other builds.
 
 ```text
 Usage: openqa_jobs [OPTIONS]
@@ -889,6 +889,11 @@ Options:
 
       --version <VERSION>
           only jobs with this VERSION setting, e.g. 15-SP6
+
+      --history <N>
+          under each listed red job, how its scenario did on the newest N other builds (0-50, default 0: off)
+          
+          [default: 0]
 
       --limit <N>
           cap the number of rows after --offset (0 = all)

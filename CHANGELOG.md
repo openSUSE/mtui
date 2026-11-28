@@ -10,6 +10,25 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `openqa_jobs --history N` (0-50, default 0: off) adds one indented line
+  under each listed red row: how the job's scenario (`DISTRI`, `VERSION`,
+  `FLAVOR`, `ARCH`, `TEST`, `MACHINE`) did on the newest `N` builds other than
+  the update's own (every `BUILD` of the incident's Dashboard settings), as
+  result counts, passing first, followed by the newest build with its result
+  and job URL. Each build counts once, by its newest finished job that is not
+  obsoleted, and a scenario shared by several rows is read once; jobs without
+  a `BUILD` setting are counted as `N jobs without a build`. A scenario no
+  other build ran says `other builds: none` with the filter and the number of
+  jobs read; a read that stopped before every job was read says so. A lookup
+  that fails, or is still unread after two minutes, prints `history: lookup
+  failed: <reason>` on its row and a `warning:` line before the summary, and
+  fails the command after the listing. A cancel keeps the listing: rows still
+  print, unread scenarios say `history: not read: cancelled`, and the command
+  ends cancelled. Cost: one or more requests per distinct red scenario among
+  the printed rows (at most 100, the row budget), up to 51 pages each, four
+  scenarios at a time, and two minutes in all (#904). **MCP schema note:**
+  the `openqa_jobs` tool gains an optional integer `history`, and its
+  description mentions the failed modules and `history`.
 - New `check_hosts` command and MCP tool: a read-only health check of the
   connected hosts (or those named with `-t`), with or without a loaded report.
   Per host it reports `packages` (the core set, `[target] required_packages`
