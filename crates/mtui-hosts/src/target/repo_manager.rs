@@ -492,9 +492,21 @@ fn issue_alias(product: &SystemProduct, rrid: &RequestReviewID) -> String {
     )
 }
 
-/// Whether `alias` has the shape [`issue_alias`] builds.
+/// Whether `alias` has the shape [`issue_alias`] builds: `issue-…` ending in
+/// `:p=<maintenance_id>:<review_id>`. The review ID is digits; the
+/// maintenance ID is digits, or dotted digits for SLFO (`1.1`).
 pub(crate) fn is_issue_alias(alias: &str) -> bool {
-    alias.starts_with("issue-") && alias.contains(":p=")
+    let Some(rest) = alias.strip_prefix("issue-") else {
+        return false;
+    };
+    let Some((_, tail)) = rest.rsplit_once(":p=") else {
+        return false;
+    };
+    let Some((maintenance, review)) = tail.split_once(':') else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    digits(review) && maintenance.split('.').all(digits)
 }
 
 /// Formats the last exit code for a log line: the numeric code, or `?` when the
@@ -614,11 +626,22 @@ mod tests {
             &product("SL-Micro", "6.1"),
             &rrid()
         )));
+        let slfo: RequestReviewID = "SUSE:SLFO:1.1:418286".parse().unwrap();
+        assert!(is_issue_alias(&issue_alias(
+            &product("SLES", "16.0"),
+            &slfo
+        )));
         for other in [
             "repo-oss",
             "issue-tracker",
             "my-issue-SLES:15-SP5:p=1:2",
             "",
+            "issue-SLES:15-SP5:p=",
+            "issue-SLES:15-SP5:p=1:",
+            "issue-SLES:15-SP5:p=1:2x",
+            "issue-SLES:15-SP5:p=x:2",
+            "issue-SLES:15-SP5:p=1..1:2",
+            "issue-x:p=1:2:extra",
         ] {
             assert!(!is_issue_alias(other), "{other}");
         }
