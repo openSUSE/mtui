@@ -652,8 +652,10 @@ and nothing is written there.
   TeReGen's text is stripped of terminal control sequences and cut to 500
   characters. `rrid="<RRID>"` reads the checker runs of an update that is not
   loaded: it runs once whatever is loaded, loads nothing and touches no host,
-  takes no template lock (it does not wait behind a call on a loaded
-  template), is audited under the RRID it reads, and refuses
+  takes no template lock (it does not wait behind a call scoped to one
+  loaded template, but a call that holds the session exclusively — a fan-out
+  `update` over several loaded templates, `load_template`, `add_host` — still
+  delays it), is audited under the RRID it reads, and refuses
   `template`/`all_templates` alongside it. The id must parse as an
   RRID whose maintenance component is letters, digits, `.`, `_` and `-` only.
 - `show_update_repos` with `check: true` fetches the repository of each of
@@ -927,11 +929,14 @@ letters, digits, `.`, `_` and `-` only; a short spelling (`S:M:…`) reads the
 canonical id, which every result carries as `rrid`.
 
 Every result also carries `"source": "published"`. When this session has the
-same update loaded with edits not yet uploaded by `commit`, it adds a `note`
-saying the published copy does not include them (or, when the loaded report is
-busy, that this is unknown). A client cancel stops the call at its next
-request. Short server strings (`id`, `kind`, `workflow`, `generated_at`, a
-file's `name` and `dir`) come back as one printable line, as error text does;
+same update loaded with report-document edits not yet uploaded by `commit`, it
+adds a `note` saying the published copy does not include them (or, when the
+loaded report is busy, that this is unknown); local files not yet uploaded are
+not tracked. A client cancel stops the call at its next request. Each call
+briefly locks the session to read its config and that flag, so a call that
+holds the session exclusively (a fan-out `update`, `load_template`,
+`add_host`) delays it until it ends. Short server strings (`id`, `kind`,
+`workflow`, `generated_at`, a file's `name` and `dir`) come back as one printable line, as error text does;
 section `data` and file `content` are returned as stored and may contain
 control characters, exactly as `report_section_read` and `report_file_read`
 return the loaded copy's.

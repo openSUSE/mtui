@@ -305,7 +305,7 @@ expression: pretty
     "read_only": true
   },
   {
-    "description": "Without `section`, list the published report document's sections (`name`, byte `size`, `has_unanswered`) and its completeness (`complete`, `unfilled`); with it, return that section as JSON (`data`), as stored: its strings may hold control characters. `published` is false, with a `message`, when TeReGen holds no report for the RRID; any other failure (still generating, stale, unreadable, a schema this mtui does not read) is an error. Reads TeReGen's published copy by `rrid`; needs nothing loaded and changes nothing, locally or on the server. Every result carries `rrid` and `\"source\": \"published\"`, and a `note` when this session holds uncommitted local changes to the same update that the published copy does not include.",
+    "description": "Without `section`, list the published report document's sections (`name`, byte `size`, `has_unanswered`) and its completeness (`complete`, `unfilled`); with it, return that section as JSON (`data`), as stored: its strings may hold control characters. `published` is false, with a `message`, when TeReGen holds no report for the RRID; any other failure (still generating, stale, unreadable, a schema this mtui does not read) is an error. Reads TeReGen's published copy by `rrid`; needs nothing loaded and changes nothing, locally or on the server. Every result carries `rrid` and `\"source\": \"published\"`, and a `note` when this session holds unsaved report-document edits to the same update that the published copy does not include.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -338,7 +338,7 @@ expression: pretty
     "read_only": true
   },
   {
-    "description": "List the files TeReGen holds for the report (`name`, `dir`, `origin`, `size`, `at`), each with the `path` published_file_read reads it from: null when a same-named copy in a preferred directory answers every such path, the `dir` is missing or not one of `build_checks`, `install_logs` and `uploads`, or the name is not a plain, printable file name. A failed listing, a 404 included, is an error. Reads TeReGen's published copy by `rrid`; needs nothing loaded and changes nothing, locally or on the server. Every result carries `rrid` and `\"source\": \"published\"`, and a `note` when this session holds uncommitted local changes to the same update that the published copy does not include.",
+    "description": "List the files TeReGen holds for the report (`name`, `dir`, `origin`, `size`, `at`), each with the `path` published_file_read reads it from: null when a same-named copy in a preferred directory answers every such path, the `dir` is missing or not one of `build_checks`, `install_logs` and `uploads`, or the name is not a plain, printable file name. A failed listing, a 404 included, is an error. Reads TeReGen's published copy by `rrid`; needs nothing loaded and changes nothing, locally or on the server. Every result carries `rrid` and `\"source\": \"published\"`, and a `note` when this session holds unsaved report-document edits to the same update that the published copy does not include.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -356,7 +356,7 @@ expression: pretty
     "read_only": true
   },
   {
-    "description": "Read one of the report's server files as text: `content` and `total_lines`. `path` is a `path` published_files lists (`checkers.log`, or a file directly in `build_checks/`, the install-log directory or `results/`); a name the listing does not hold is refused. `offset`/`limit` page a 1-indexed line window, and the read is capped and decoded like report_file_read's. `content` is returned as stored: it may hold control characters. An empty file has `empty: true`. Reads TeReGen's published copy by `rrid`; needs nothing loaded and changes nothing, locally or on the server. Every result carries `rrid` and `\"source\": \"published\"`, and a `note` when this session holds uncommitted local changes to the same update that the published copy does not include.",
+    "description": "Read one of the report's server files as text: `content` and `total_lines`. `path` is a `path` published_files lists (`checkers.log`, or a file directly in `build_checks/`, the install-log directory or `results/`); a name the listing does not hold is refused. `offset`/`limit` page a 1-indexed line window, and the read is capped and decoded like report_file_read's. `content` is returned as stored: it may hold control characters. An empty file has `empty: true`. Reads TeReGen's published copy by `rrid`; needs nothing loaded and changes nothing, locally or on the server. Every result carries `rrid` and `\"source\": \"published\"`, and a `note` when this session holds unsaved report-document edits to the same update that the published copy does not include.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {

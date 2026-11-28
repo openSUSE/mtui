@@ -30,7 +30,7 @@ const FIELD_LIMIT: usize = 200;
 
 const RRID_NOTE: &str = "Reads TeReGen's published copy by `rrid`; needs nothing loaded and \
      changes nothing, locally or on the server. Every result carries `rrid` and `\"source\": \
-     \"published\"`, and a `note` when this session holds uncommitted local changes to the same \
+     \"published\"`, and a `note` when this session holds unsaved report-document edits to the same \
      update that the published copy does not include.";
 
 /// The `published_*` tool names.
@@ -188,13 +188,13 @@ pub(crate) async fn dispatch_published_tool(
 fn local_note(rrid: &str, dirty: Result<bool, mtui_core::ReportAccess>) -> Option<String> {
     match dirty {
         Ok(true) => Some(format!(
-            "this session holds uncommitted local changes to {rrid}; this published copy does \
-             not include them"
+            "this session holds unsaved report-document edits to {rrid}; this published copy \
+             does not include them"
         )),
         Ok(false) | Err(mtui_core::ReportAccess::NotLoaded) => None,
         Err(mtui_core::ReportAccess::Busy) => Some(format!(
-            "{rrid} is loaded in this session and busy, so whether it holds uncommitted local \
-             changes this published copy lacks is unknown"
+            "{rrid} is loaded in this session and busy, so whether it holds unsaved \
+             report-document edits this published copy lacks is unknown"
         )),
     }
 }
