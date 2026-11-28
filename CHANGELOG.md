@@ -10,6 +10,20 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `report_check` lists what the report document still owes before it can be
+  approved: owed fields left `null` or blank (`unanswered`), a
+  `testing.install`/`testing.regression` the workflow needs
+  (`missing-section`), a `PASSED` report over a `FAILED` part
+  (`contradiction`) and a `FAILED` one without a comment (`reject-reason`),
+  plus warnings for install rows that show no update, a kernel regression
+  comment of only the export's block, `openqa_overview` rows still running
+  and install checks without an install log. `--source server` checks
+  TeReGen's stored copy, the one `approve` reads; a failed read fails the
+  command. The workflow is the loaded template's (`set_workflow`), and each
+  `missing-section` names it. `--json` prints one object with the counts
+  first and at most 50 findings, every error before any warning, with how
+  many of each were left out. **MCP schema note:** new read-only tool
+  `report_check` with `source`, `json`, `template` and `all_templates`.
 - `openqa_jobs --history N` (0-50, default 0: off) adds one indented line
   under each listed red row: how the job's scenario (`DISTRI`, `VERSION`,
   `FLAVOR`, `ARCH`, `TEST`, `MACHINE`) did on the newest `N` builds other than

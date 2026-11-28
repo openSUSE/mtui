@@ -147,6 +147,7 @@ pub fn register_all() -> Registry {
     // Wave 3 — testreport lifecycle, metadata & host-info commands.
     registry.register(Arc::new(commands::Checkout));
     registry.register(Arc::new(commands::Commit));
+    registry.register(Arc::new(commands::ReportCheck));
     registry.register(Arc::new(commands::ShowDiff));
     registry.register(Arc::new(commands::AnalyzeDiff));
     registry.register(Arc::new(commands::Coverage));
@@ -330,9 +331,9 @@ mod tests {
     fn register_all_command_count() {
         // 9 Wave 1 + 14 Wave 2 + 18 Wave 3 + 12 Wave 4 + 4 follow-ups
         // (export, list_refhosts, load_template, list_locks) + reload_openqa +
-        // set_workflow + openqa_summary + review_state + check_hosts + 3 REPL-only
-        // (help, edit, teregen_login) = 65.
-        assert_eq!(register_all().names().count(), 65);
+        // set_workflow + openqa_summary + review_state + check_hosts + report_check +
+        // 3 REPL-only (help, edit, teregen_login) = 66.
+        assert_eq!(register_all().names().count(), 66);
     }
 
     #[test]

@@ -454,6 +454,27 @@ Options:
           Print help
 ```
 
+## `report_check`
+
+Lists what the report document still owes before it can be approved.
+
+```text
+Usage: report_check [OPTIONS]
+
+Options:
+      --source <SOURCE>
+          local: the loaded document, uncommitted edits included; server: the copy TeReGen stores, which approve reads (an unauthenticated read; a failed read fails the command)
+          
+          [default: local]
+          [possible values: local, server]
+
+      --json
+          print one JSON object {ok, errors, warnings, id, source, workflow, verdict, etag, dirty, listed, omitted: {errors, warnings}, findings: [{code, severity, pointer, message}]} for one template, at most 50 findings listed, errors first: with --json the command never fans out, so --all-templates is refused and, with several templates loaded, -T picks one
+
+  -h, --help
+          Print help
+```
+
 ## `show_diff`
 
 Shows the update's source diff, with invisible and control characters written as <U+XXXX>: the OBS source diff, or on a Gitea-workflow update the product pull request's diff, then fails because no package source was reviewed.

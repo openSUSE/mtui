@@ -123,6 +123,10 @@ pub enum CommandError {
     #[error("no report document loaded — run load_template or regenerate")]
     NoDocument,
 
+    /// `report_check` could not run.
+    #[error(transparent)]
+    ReportCheck(#[from] crate::commands::ReportCheckError),
+
     /// A command-specific failure whose message the command supplies directly.
     #[error("{0}")]
     Other(String),

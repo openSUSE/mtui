@@ -1,0 +1,940 @@
+//! The `report_check` command: what the report document still owes.
+
+use std::fmt::Display;
+use std::path::Path;
+
+use async_trait::async_trait;
+use clap::{Arg, ArgAction, ArgMatches};
+use mtui_datasources::teregen::{
+    ArtifactEntry, ArtifactOrigin, DocumentFetch, TeregenV2, TeregenV2Error,
+};
+use mtui_testreport::{CollectError, has_install_log, is_install_log_name};
+use mtui_types::Workflow;
+use mtui_types::report_document::check::{Finding, Tally, check, install_log_finding};
+use mtui_types::report_document::{ReportDocument, Verdict};
+use serde::Serialize;
+use thiserror::Error;
+use tokio_util::sync::CancellationToken;
+
+use super::support::{
+    complete_with_templates, one_line, require_update, session_http, single_json_scope,
+};
+use crate::command::{Command, Scope};
+use crate::error::{CommandError, CommandResult};
+use crate::session::Session;
+
+/// The most findings listed; the counts always cover all of them.
+const MAX_LISTED: usize = 50;
+/// The longest message printed, in characters.
+const MESSAGE_LIMIT: usize = 300;
+
+/// Lists what the report document still owes: unanswered fields, missing
+/// sections, contradicting verdicts (errors) and rows only the tester can
+/// explain (warnings). Reads the loaded document, or with `--source server`
+/// TeReGen's stored copy, the one `approve` reads.
+pub struct ReportCheck;
+
+/// Which copy of the document is checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Source {
+    Local,
+    Server,
+}
+
+impl Source {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Server => "server",
+        }
+    }
+}
+
+/// Why `report_check` could not run. Each `Display` is one printable line.
+#[derive(Debug, Error)]
+pub enum ReportCheckError {
+    /// TeReGen's copy of the document could not be read.
+    #[error("cannot read the report document from TeReGen: {}", clean(.0))]
+    Document(#[source] TeregenV2Error),
+    /// TeReGen answered `304` to a request that named no `ETag`.
+    #[error(
+        "cannot read the report document from TeReGen: the server answered 304 to an \
+         unconditional request"
+    )]
+    NotModified,
+    /// TeReGen's artifact listing could not be read.
+    #[error("cannot list the report's artifacts on TeReGen: {}", clean(.0))]
+    Artifacts(#[source] TeregenV2Error),
+    /// The local install logs directory could not be read.
+    #[error("cannot look for install logs: {}", clean(.0))]
+    InstallLogs(#[source] CollectError),
+    /// The loaded report has no working directory to look in.
+    #[error("cannot look for install logs: the report has no working directory")]
+    NoWorkingDirectory,
+}
+
+fn clean(e: &dyn Display) -> String {
+    one_line(&e.to_string(), None)
+}
+
+/// The `--json` document, summary first.
+#[derive(Debug, Serialize)]
+struct Outcome {
+    ok: bool,
+    #[serde(flatten)]
+    tally: Tally,
+    id: String,
+    source: Source,
+    workflow: &'static str,
+    verdict: Option<Verdict>,
+    etag: Option<String>,
+    dirty: bool,
+    listed: usize,
+    omitted: Tally,
+    findings: Vec<Finding>,
+}
+
+#[async_trait]
+impl Command for ReportCheck {
+    fn name(&self) -> &'static str {
+        "report_check"
+    }
+
+    fn about(&self) -> Option<&'static str> {
+        Some("Lists what the report document still owes before it can be approved.")
+    }
+
+    fn scope(&self) -> Scope {
+        Scope::Fanout
+    }
+
+    fn invocation_scope(&self, args: &ArgMatches) -> Result<Scope, CommandError> {
+        single_json_scope(args, self.scope())
+    }
+
+    fn configure(&self, cmd: clap::Command) -> clap::Command {
+        cmd.arg(
+            Arg::new("source")
+                .long("source")
+                .value_name("SOURCE")
+                .value_parser(["local", "server"])
+                .default_value("local")
+                .help(
+                    "local: the loaded document, uncommitted edits included; server: the copy \
+                     TeReGen stores, which approve reads (an unauthenticated read; a failed \
+                     read fails the command)",
+                ),
+        )
+        .arg(
+            Arg::new("json")
+                .long("json")
+                .action(ArgAction::SetTrue)
+                .help(
+                    "print one JSON object {ok, errors, warnings, id, source, workflow, \
+                     verdict, etag, dirty, listed, omitted: {errors, warnings}, findings: \
+                     [{code, severity, pointer, message}]} for one template, at most 50 \
+                     findings listed, errors first: with --json the command never fans out, \
+                     so --all-templates is refused and, with several templates loaded, -T \
+                     picks one",
+                ),
+        )
+    }
+
+    fn complete(&self, session: &Session, text: &str, line: &str) -> Vec<String> {
+        complete_with_templates(
+            session,
+            &[&["--source"], &["--json"]],
+            vec!["local".to_owned(), "server".to_owned()],
+            line,
+            text,
+        )
+    }
+
+    async fn call(&self, session: &mut Session, args: &ArgMatches) -> CommandResult {
+        let rrid = require_update(session)?;
+        let source = match args.get_one::<String>("source").map(String::as_str) {
+            Some("server") => Source::Server,
+            _ => Source::Local,
+        };
+        let workflow = session.metadata().workflow();
+        let base = session.metadata().base();
+        let local = base.document.as_ref().ok_or(CommandError::NoDocument)?;
+        let dirty = base.document_dirty;
+        let outcome = match source {
+            Source::Local => {
+                let findings = local_findings(session, local)?;
+                // A dirty copy is no longer the content that ETag names.
+                let etag = base.document_etag.clone().filter(|_| !dirty);
+                outcome(local, source, workflow, etag, dirty, findings)
+            }
+            Source::Server => {
+                let v2 =
+                    TeregenV2::with_client(session_http(session)?, &session.config.teregen_api_v2);
+                let (doc, etag, findings) =
+                    server_findings(&session.cancel_token(), &v2, &rrid.to_string(), workflow)
+                        .await?;
+                outcome(&doc, source, workflow, etag, dirty, findings)
+            }
+        };
+        if args.get_flag("json") {
+            let json = serde_json::to_string(&outcome).expect("the outcome serialises");
+            session.display.println(&json);
+        } else {
+            for line in text_lines(&outcome) {
+                session.display.println(&line);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether the no-install-log warning needs a look for logs.
+fn needs_install_log(doc: &ReportDocument) -> bool {
+    doc.testing
+        .install
+        .as_ref()
+        .is_some_and(|i| !i.checks.is_empty())
+}
+
+/// Reads TeReGen's copy and, when it records install checks, its artifact
+/// list. A cancel is observed before each request, never during one, so a
+/// failure read before it outranks it.
+async fn server_findings(
+    cancel: &CancellationToken,
+    v2: &TeregenV2,
+    rrid: &str,
+    workflow: Workflow,
+) -> Result<(ReportDocument, Option<String>, Vec<Finding>), CommandError> {
+    if cancel.is_cancelled() {
+        return Err(CommandError::Cancelled(
+            "report_check stopped before the document was read".to_owned(),
+        ));
+    }
+    let (doc, etag) = match v2
+        .fetch_document(rrid, None)
+        .await
+        .map_err(ReportCheckError::Document)?
+    {
+        DocumentFetch::Fresh { document, etag, .. } => (*document, etag),
+        DocumentFetch::NotModified => return Err(ReportCheckError::NotModified.into()),
+    };
+    let mut findings = check(&doc, workflow);
+    if needs_install_log(&doc) {
+        if cancel.is_cancelled() {
+            return Err(CommandError::Cancelled(
+                "report_check stopped before the artifacts were listed; nothing was reported"
+                    .to_owned(),
+            ));
+        }
+        let listed = v2
+            .list_artifacts(rrid)
+            .await
+            .map_err(ReportCheckError::Artifacts)?;
+        findings.extend(install_log_finding(&doc, server_has_install_log(&listed)));
+    }
+    Ok((doc, etag, findings))
+}
+
+/// Whether TeReGen's listing holds an install log: an install-log name in
+/// `install_logs/` (the pipeline's) or in `uploads/` (where `commit` sends
+/// `install_logs/<host>.log`, flattened beside the `results/` files, so a
+/// `.log` among those counts too). From a server that names no directory,
+/// an uploaded install-log name.
+fn server_has_install_log(listed: &[ArtifactEntry]) -> bool {
+    listed.iter().any(|a| {
+        let in_place = match a.dir.as_deref() {
+            Some(dir) => dir == "install_logs" || dir == "uploads",
+            None => a.origin == ArtifactOrigin::Uploaded,
+        };
+        in_place && is_install_log_name(&a.name)
+    })
+}
+
+/// Every finding about `doc`, the loaded document, its install log looked for
+/// in the report's install logs directory as `commit` collects it.
+///
+/// # Errors
+///
+/// [`ReportCheckError`] when it records install checks and the directory
+/// cannot be read the way `commit` reads it.
+pub(crate) fn local_findings(
+    session: &Session,
+    doc: &ReportDocument,
+) -> Result<Vec<Finding>, ReportCheckError> {
+    let mut findings = check(doc, session.metadata().workflow());
+    if needs_install_log(doc) {
+        let report_path = session.metadata().base().path.as_deref();
+        let wd = report_path
+            .and_then(Path::parent)
+            .ok_or(ReportCheckError::NoWorkingDirectory)?;
+        let present = has_install_log(wd, &session.config.install_logs)
+            .map_err(ReportCheckError::InstallLogs)?;
+        findings.extend(install_log_finding(doc, present));
+    }
+    Ok(findings)
+}
+
+/// The outcome to print: every error is listed before any warning is left
+/// out, at most [`MAX_LISTED`] in all.
+fn outcome(
+    doc: &ReportDocument,
+    source: Source,
+    workflow: Workflow,
+    etag: Option<String>,
+    dirty: bool,
+    mut findings: Vec<Finding>,
+) -> Outcome {
+    findings.sort_by_key(Finding::severity);
+    let tally = Tally::of(&findings);
+    let findings: Vec<Finding> = findings
+        .into_iter()
+        .take(MAX_LISTED)
+        .map(|f| Finding {
+            pointer: one_line(&f.pointer, Some(MESSAGE_LIMIT)),
+            message: one_line(&f.message, Some(MESSAGE_LIMIT)),
+            ..f
+        })
+        .collect();
+    let shown = Tally::of(&findings);
+    Outcome {
+        ok: tally.errors == 0,
+        tally,
+        id: one_line(&doc.id, Some(MESSAGE_LIMIT)),
+        source,
+        workflow: workflow.as_str(),
+        verdict: doc.verdict.0,
+        etag: etag.map(|e| one_line(&e, Some(MESSAGE_LIMIT))),
+        dirty,
+        listed: findings.len(),
+        omitted: Tally {
+            errors: tally.errors - shown.errors,
+            warnings: tally.warnings - shown.warnings,
+        },
+        findings,
+    }
+}
+
+/// The summary, then one line per listed finding, then what was left out.
+fn text_lines(o: &Outcome) -> Vec<String> {
+    let verdict = if o.ok { "ok" } else { "not ok" };
+    let mut lines = vec![format!(
+        "report_check ({} copy, {} workflow): {} — {verdict}",
+        o.source.as_str(),
+        o.workflow,
+        o.tally
+    )];
+    if o.source == Source::Server && o.dirty {
+        lines.push(
+            "note: the loaded document has edits not yet committed; the server copy checked \
+             here lacks them"
+                .to_owned(),
+        );
+    }
+    for f in &o.findings {
+        lines.push(format!(
+            "{} {} {}: {}",
+            f.severity(),
+            f.code,
+            f.pointer,
+            f.message
+        ));
+    }
+    if o.omitted != Tally::default() {
+        lines.push(format!("… not listed: {}", o.omitted));
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use mtui_types::fixtures::{MAINTENANCE_OBS, MAXIMAL};
+    use serde_json::{Value, json};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::commands::testkit::{Buffer, matches, session_with_hosts};
+
+    const RRID: &str = "SUSE:Maintenance:99999:999999";
+
+    fn parse(raw: &str) -> ReportDocument {
+        raw.parse().unwrap()
+    }
+
+    /// The maximal fixture with its failed row dropped and its regression
+    /// passed: a finished manual report.
+    fn finished_manual() -> Value {
+        let mut v: Value = serde_json::from_str(MAXIMAL).unwrap();
+        v["testing"]["install"]["checks"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        v["testing"]["regression"]["verdict"] = json!("PASSED");
+        v
+    }
+
+    /// The maintenance fixture with every owed answer filled.
+    fn answered() -> Value {
+        let mut v: Value = serde_json::from_str(MAINTENANCE_OBS).unwrap();
+        v["verdict"] = json!("PASSED");
+        let issue = &mut v["issues"]["bnc#1276308"];
+        issue["reproducer"] = json!(false);
+        issue["status"] = json!("NOT_REPRODUCIBLE");
+        issue["comment"] = json!("checked the changelog");
+        v["review"]["source"]["untracked_changes"] = json!(false);
+        v["review"]["source"]["comment"] = json!("diff reviewed");
+        v["review"]["build_log"]["test_suite_sufficient"] = json!(false);
+        v["review"]["build_log"]["comment"] = json!("build logs reviewed");
+        v
+    }
+
+    fn finished_auto() -> Value {
+        answered()
+    }
+
+    fn finished_kernel() -> Value {
+        use mtui_types::report_document::testing::{KERNEL_BLOCK_BEGIN, KERNEL_BLOCK_END};
+        let mut v = answered();
+        v["testing"]["regression"] = json!({
+            "verdict": "PASSED",
+            "comment": format!("no regression\n\n{KERNEL_BLOCK_BEGIN}\nltp: passed\n{KERNEL_BLOCK_END}"),
+        });
+        v
+    }
+
+    fn session(doc: Option<ReportDocument>, workflow: Workflow) -> (Session, Buffer) {
+        let (mut s, b) = session_with_hosts(RRID, &[], "ok");
+        let base = s.metadata_mut().base_mut();
+        base.document = doc;
+        base.workflow = workflow;
+        (s, b)
+    }
+
+    async fn run(session: &mut Session, argv: &[&str]) -> CommandResult {
+        ReportCheck
+            .call(session, &matches(&ReportCheck, argv))
+            .await
+    }
+
+    fn json_out(buf: &Buffer) -> Value {
+        serde_json::from_str(buf.contents().trim()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_generated_report_lists_its_open_answers_summary_first() {
+        let (mut s, buf) = session(Some(parse(MAINTENANCE_OBS)), Workflow::Auto);
+        run(&mut s, &[]).await.unwrap();
+        let out = buf.contents();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines[0],
+            "report_check (local copy, auto workflow): 8 errors, 0 warnings — not ok"
+        );
+        assert_eq!(lines[1], "error unanswered /verdict: not answered");
+        assert_eq!(lines.len(), 9, "{out}");
+    }
+
+    #[tokio::test]
+    async fn json_is_one_document_with_the_counts_first() {
+        let doc = parse(&finished_manual().to_string());
+        let (mut s, buf) = session(Some(doc), Workflow::Manual);
+        let wd = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(wd.path().join("install_logs")).unwrap();
+        std::fs::write(wd.path().join("install_logs/h1.log"), "log").unwrap();
+        s.config.install_logs = "install_logs".into();
+        s.metadata_mut().base_mut().path = Some(wd.path().join("log"));
+        s.metadata_mut().base_mut().document_etag = Some("\"e1\"".to_owned());
+        run(&mut s, &["--json"]).await.unwrap();
+        let raw = buf.contents();
+        assert!(
+            raw.trim()
+                .starts_with(r#"{"ok":true,"errors":0,"warnings":0,"#),
+            "{raw}"
+        );
+        let out = json_out(&buf);
+        assert_eq!(out["source"], "local");
+        assert_eq!(out["workflow"], "manual");
+        assert_eq!(out["verdict"], "PASSED");
+        assert_eq!(out["etag"], "\"e1\"");
+        assert_eq!(out["findings"], json!([]));
+    }
+
+    /// A finished report of each workflow is `ok` through the command too.
+    #[tokio::test]
+    async fn a_finished_report_of_each_workflow_is_ok() {
+        for (name, v, workflow) in [
+            ("manual", finished_manual(), Workflow::Manual),
+            ("kernel", finished_kernel(), Workflow::Kernel),
+            ("auto", finished_auto(), Workflow::Auto),
+        ] {
+            let (mut s, buf) = session(Some(parse(&v.to_string())), workflow);
+            let wd = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(wd.path().join("install_logs")).unwrap();
+            std::fs::write(wd.path().join("install_logs/h1.log"), "log").unwrap();
+            s.config.install_logs = "install_logs".into();
+            s.metadata_mut().base_mut().path = Some(wd.path().join("log"));
+            run(&mut s, &["--json"]).await.unwrap();
+            let out = json_out(&buf);
+            assert_eq!(out["ok"], true, "{name}: {out}");
+            assert_eq!(out["findings"], json!([]), "{name}");
+        }
+    }
+
+    /// A dirty local copy is no longer the content its stored `ETag` names.
+    #[tokio::test]
+    async fn a_dirty_local_copy_reports_no_etag() {
+        let (mut s, buf) = session(Some(parse(MAINTENANCE_OBS)), Workflow::Auto);
+        s.metadata_mut().base_mut().document_etag = Some("\"e1\"".to_owned());
+        s.metadata_mut().base_mut().document_dirty = true;
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = json_out(&buf);
+        assert_eq!(out["etag"], Value::Null);
+        assert_eq!(out["dirty"], true);
+    }
+
+    /// A file where the install logs directory should be holds no log, as
+    /// `commit` reads it: a warning, not a failed check.
+    #[tokio::test]
+    async fn a_non_directory_install_logs_path_holds_no_log() {
+        let doc = parse(&finished_manual().to_string());
+        let (mut s, buf) = session(Some(doc), Workflow::Manual);
+        let wd = tempfile::tempdir().unwrap();
+        std::fs::write(wd.path().join("install_logs"), "not a directory").unwrap();
+        s.config.install_logs = "install_logs".into();
+        s.metadata_mut().base_mut().path = Some(wd.path().join("log"));
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = json_out(&buf);
+        assert_eq!(out["findings"][0]["code"], "no-install-log", "{out}");
+    }
+
+    /// An install logs directory `commit` could not collect fails the check
+    /// with the typed cause.
+    #[tokio::test]
+    async fn an_uncollectable_install_logs_directory_is_a_typed_error() {
+        let doc = parse(&finished_manual().to_string());
+        let (mut s, buf) = session(Some(doc), Workflow::Manual);
+        let wd = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(wd.path().join("install_logs")).unwrap();
+        std::fs::write(wd.path().join("install_logs/bad name!.log"), "x").unwrap();
+        s.config.install_logs = "install_logs".into();
+        s.metadata_mut().base_mut().path = Some(wd.path().join("log"));
+        let err = run(&mut s, &[]).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CommandError::ReportCheck(ReportCheckError::InstallLogs(
+                    CollectError::InvalidName { .. }
+                ))
+            ),
+            "{err:?}"
+        );
+        assert_eq!(buf.contents(), "");
+    }
+
+    #[tokio::test]
+    async fn a_local_check_without_an_install_log_warns() {
+        let doc = parse(&finished_manual().to_string());
+        let (mut s, buf) = session(Some(doc), Workflow::Manual);
+        let wd = tempfile::tempdir().unwrap();
+        s.metadata_mut().base_mut().path = Some(wd.path().join("log"));
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = json_out(&buf);
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["warnings"], 1);
+        assert_eq!(out["findings"][0]["code"], "no-install-log");
+        assert_eq!(out["findings"][0]["severity"], "warning");
+    }
+
+    #[tokio::test]
+    async fn a_report_without_a_working_directory_is_a_typed_error() {
+        let doc = parse(&finished_manual().to_string());
+        let (mut s, _buf) = session(Some(doc), Workflow::Manual);
+        s.metadata_mut().base_mut().path = None;
+        let err = run(&mut s, &[]).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CommandError::ReportCheck(ReportCheckError::NoWorkingDirectory)
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn findings_past_the_cap_are_counted_not_listed() {
+        let mut v: Value = serde_json::from_str(MAINTENANCE_OBS).unwrap();
+        let issue = v["issues"]["bnc#1276308"].clone();
+        for n in 0..30 {
+            v["issues"][format!("bsc#{n}")] = issue.clone();
+        }
+        let (mut s, buf) = session(Some(parse(&v.to_string())), Workflow::Auto);
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = json_out(&buf);
+        let total = 8 + 30 * 3;
+        assert_eq!(out["errors"], total);
+        assert_eq!(out["listed"], MAX_LISTED);
+        assert_eq!(out["findings"].as_array().unwrap().len(), MAX_LISTED);
+        assert_eq!(
+            out["omitted"],
+            json!({"errors": total - MAX_LISTED, "warnings": 0})
+        );
+
+        let (mut s, buf) = session(Some(parse(&v.to_string())), Workflow::Auto);
+        run(&mut s, &[]).await.unwrap();
+        let text = buf.contents();
+        assert_eq!(
+            text.lines().last(),
+            Some(format!("… not listed: {} errors, 0 warnings", total - MAX_LISTED).as_str())
+        );
+    }
+
+    /// Warnings are what falls off the cap, never an error: with 49 errors
+    /// and two warnings, all 49 errors and one warning are listed.
+    #[test]
+    fn the_cap_drops_warnings_before_any_error() {
+        let doc = parse(MAINTENANCE_OBS);
+        let all = check(&doc, Workflow::Auto);
+        let error = all[0].clone();
+        let warning = install_log_finding(&parse(&finished_manual().to_string()), false).unwrap();
+        let mut findings = vec![warning.clone(), warning];
+        findings.extend(std::iter::repeat_n(error, MAX_LISTED - 1));
+        let o = outcome(&doc, Source::Local, Workflow::Auto, None, false, findings);
+        assert_eq!(o.listed, MAX_LISTED);
+        assert_eq!(
+            Tally::of(&o.findings),
+            Tally {
+                errors: MAX_LISTED - 1,
+                warnings: 1
+            }
+        );
+        assert_eq!(
+            o.omitted,
+            Tally {
+                errors: 0,
+                warnings: 1
+            }
+        );
+        assert_eq!(
+            text_lines(&o).last().map(String::as_str),
+            Some("… not listed: 0 errors, 1 warning")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_quoting_the_document_is_one_sanitised_line() {
+        let mut v = finished_manual();
+        v["testing"]["install"]["checks"][0]["refhost"] = json!("evil\n\u{1b}[31mhost");
+        v["testing"]["install"]["checks"][0]["verdict"] = Value::Null;
+        let (mut s, buf) = session(Some(parse(&v.to_string())), Workflow::Manual);
+        let wd = tempfile::tempdir().unwrap();
+        s.metadata_mut().base_mut().path = Some(wd.path().join("log"));
+        run(&mut s, &[]).await.unwrap();
+        let out = buf.contents();
+        let row = out
+            .lines()
+            .find(|l| l.starts_with("warning install-row"))
+            .expect(&out);
+        assert!(!row.contains('\u{1b}'), "{row}");
+        assert!(row.ends_with("row verdict not answered"), "{row}");
+        assert_eq!(out.lines().count(), 3, "{out}");
+    }
+
+    #[test]
+    fn json_refuses_all_templates() {
+        let parsed = |argv: &[&str]| {
+            crate::engine::command_parser(&ReportCheck)
+                .try_get_matches_from(argv)
+                .unwrap()
+        };
+        let args = parsed(&["--json", "--all-templates"]);
+        assert!(ReportCheck.invocation_scope(&args).is_err());
+        let args = parsed(&["--json"]);
+        assert_eq!(
+            ReportCheck.invocation_scope(&args).unwrap(),
+            Scope::Explicit
+        );
+        let args = parsed(&[]);
+        assert_eq!(ReportCheck.invocation_scope(&args).unwrap(), Scope::Fanout);
+    }
+
+    async fn server_session(server_uri: &str) -> (Session, Buffer) {
+        let (mut s, buf) = session(Some(parse(MAINTENANCE_OBS)), Workflow::Manual);
+        s.config.teregen_api_v2 = server_uri.to_owned();
+        (s, buf)
+    }
+
+    async fn serve(server: &MockServer, response: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path(format!("/reports/{RRID}")))
+            .respond_with(response)
+            .mount(server)
+            .await;
+    }
+
+    fn artifacts(list: Value) -> Mock {
+        Mock::given(method("GET"))
+            .and(path(format!("/reports/{RRID}/artifacts")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "artifacts": list })))
+    }
+
+    #[tokio::test]
+    async fn the_server_copy_is_checked_not_the_local_one() {
+        let server = MockServer::start().await;
+        let stored = finished_manual().to_string();
+        serve(
+            &server,
+            ResponseTemplate::new(200)
+                .set_body_string(stored)
+                .insert_header("etag", "\"s1\""),
+        )
+        .await;
+        artifacts(json!([
+                {"name": "checkers.log", "size": 1, "at": 1, "origin": "uploaded"},
+                {"name": "h1.log", "size": 1, "at": 1, "origin": "uploaded"},
+        ]))
+        .expect(1)
+        .mount(&server)
+        .await;
+        let (mut s, buf) = server_session(&server.uri()).await;
+        run(&mut s, &["--source", "server", "--json"])
+            .await
+            .unwrap();
+        let out = json_out(&buf);
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["source"], "server");
+        assert_eq!(out["etag"], "\"s1\"");
+        assert_eq!(out["findings"], json!([]));
+    }
+
+    /// The listing's directory decides where an install log may be; a server
+    /// naming none falls back to the origin. Mutations caught: counting
+    /// `checkers.log`, a non-`.log` name, a `build_checks/` log, or a
+    /// directory-less pipeline file.
+    #[test]
+    fn an_install_log_on_the_server_is_a_log_name_where_install_logs_land() {
+        let entry = |name: &str, origin: &str, dir: Option<&str>| -> ArtifactEntry {
+            serde_json::from_value(
+                json!({"name": name, "size": 1, "at": 1, "origin": origin, "dir": dir}),
+            )
+            .unwrap()
+        };
+        for (want, e) in [
+            (true, entry("h1.log", "uploaded", Some("uploads"))),
+            (true, entry("h1.log", "pipeline", Some("install_logs"))),
+            (true, entry("h1.log", "uploaded", None)),
+            (false, entry("checkers.log", "uploaded", Some("uploads"))),
+            (false, entry("notes.txt", "uploaded", Some("uploads"))),
+            (false, entry("h1.log", "pipeline", Some("build_checks"))),
+            (false, entry("h1.log", "pipeline", None)),
+        ] {
+            assert_eq!(
+                server_has_install_log(std::slice::from_ref(&e)),
+                want,
+                "{e:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_uploaded_log_other_than_checkers_log_is_an_install_log() {
+        for (name, list) in [
+            (
+                "checkers only",
+                json!([{"name": "checkers.log", "size": 1, "at": 1, "origin": "uploaded"}]),
+            ),
+            (
+                "pipeline log",
+                json!([{"name": "h1.log", "size": 1, "at": 1, "origin": "pipeline"}]),
+            ),
+            (
+                "not a log",
+                json!([{"name": "notes.txt", "size": 1, "at": 1, "origin": "uploaded"}]),
+            ),
+        ] {
+            let server = MockServer::start().await;
+            serve(
+                &server,
+                ResponseTemplate::new(200).set_body_string(finished_manual().to_string()),
+            )
+            .await;
+            artifacts(list).mount(&server).await;
+            let (mut s, buf) = server_session(&server.uri()).await;
+            run(&mut s, &["--source", "server", "--json"])
+                .await
+                .unwrap();
+            let out = json_out(&buf);
+            assert_eq!(
+                out["findings"][0]["code"], "no-install-log",
+                "{name}: {out}"
+            );
+        }
+    }
+
+    /// Each failed read is its own typed cause, matched by variant.
+    #[tokio::test]
+    async fn a_failed_server_read_is_an_error_naming_the_cause() {
+        type Is = fn(&TeregenV2Error) -> bool;
+        let cases: Vec<(&str, Option<ResponseTemplate>, Is)> = vec![
+            ("404", Some(ResponseTemplate::new(404)), |e| {
+                matches!(e, TeregenV2Error::NotFound)
+            }),
+            ("500", Some(ResponseTemplate::new(500)), |e| {
+                matches!(e, TeregenV2Error::Transport(_))
+            }),
+            (
+                "unparseable",
+                Some(ResponseTemplate::new(200).set_body_string("{\"id\": 1}")),
+                |e| matches!(e, TeregenV2Error::Invalid(_)),
+            ),
+            ("transport", None, |e| {
+                matches!(e, TeregenV2Error::Transport(_))
+            }),
+        ];
+        for (name, response, is) in cases {
+            let server = MockServer::start().await;
+            let uri = match response {
+                Some(r) => {
+                    serve(&server, r).await;
+                    server.uri()
+                }
+                None => "http://127.0.0.1:1".to_owned(),
+            };
+            let (mut s, buf) = server_session(&uri).await;
+            let err = run(&mut s, &["--source", "server", "--json"])
+                .await
+                .unwrap_err();
+            let CommandError::ReportCheck(ReportCheckError::Document(cause)) = &err else {
+                panic!("{name}: {err:?}");
+            };
+            assert!(is(cause), "{name}: {cause:?}");
+            assert!(
+                err.to_string()
+                    .starts_with("cannot read the report document from TeReGen: "),
+                "{name}: {err}"
+            );
+            assert_eq!(buf.contents(), "", "{name}: nothing may read as a result");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_artifact_listing_is_an_error_not_a_clean_check() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            ResponseTemplate::new(200).set_body_string(finished_manual().to_string()),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/reports/{RRID}/artifacts")))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let (mut s, buf) = server_session(&server.uri()).await;
+        let err = run(&mut s, &["--source", "server"]).await.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                CommandError::ReportCheck(ReportCheckError::Artifacts(TeregenV2Error::Transport(
+                    _
+                )))
+            ),
+            "{err:?}"
+        );
+        assert_eq!(buf.contents(), "");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_before_the_read_sends_nothing() {
+        let server = MockServer::start().await;
+        let (mut s, buf) = server_session(&server.uri()).await;
+        s.cancel_token().cancel();
+        let err = run(&mut s, &["--source", "server"]).await.unwrap_err();
+        assert!(matches!(err, CommandError::Cancelled(_)), "{err:?}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert_eq!(buf.contents(), "");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_after_the_document_read_does_not_list_artifacts() {
+        use crate::commands::testkit::teregen::CancelWhileReading;
+        let server = MockServer::start().await;
+        let (mut s, buf) = server_session(&server.uri()).await;
+        serve(
+            &server,
+            ResponseTemplate::new(200).set_body_string(finished_manual().to_string()),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/reports/{RRID}")))
+            .respond_with(CancelWhileReading(
+                s.cancel_token(),
+                ResponseTemplate::new(200).set_body_string(finished_manual().to_string()),
+            ))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let err = run(&mut s, &["--source", "server"]).await.unwrap_err();
+        assert!(matches!(err, CommandError::Cancelled(_)), "{err:?}");
+        let paths: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_owned())
+            .collect();
+        assert_eq!(paths, [format!("/reports/{RRID}")]);
+        assert_eq!(buf.contents(), "");
+    }
+
+    #[tokio::test]
+    async fn a_server_failure_read_before_a_cancel_outranks_it() {
+        use crate::commands::testkit::teregen::CancelWhileReading;
+        let server = MockServer::start().await;
+        let (mut s, _buf) = server_session(&server.uri()).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/reports/{RRID}")))
+            .respond_with(CancelWhileReading(
+                s.cancel_token(),
+                ResponseTemplate::new(404),
+            ))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let err = run(&mut s, &["--source", "server"]).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CommandError::ReportCheck(ReportCheckError::Document(TeregenV2Error::NotFound))
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_check_with_local_edits_says_the_server_copy_lacks_them() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            ResponseTemplate::new(200).set_body_string(MAINTENANCE_OBS),
+        )
+        .await;
+        let (mut s, buf) = server_session(&server.uri()).await;
+        s.metadata_mut().base_mut().document_dirty = true;
+        run(&mut s, &["--source", "server"]).await.unwrap();
+        let out = buf.contents();
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(
+            lines[0].starts_with("report_check (server copy, manual workflow): "),
+            "{out}"
+        );
+        assert!(lines[1].starts_with("note: the loaded document has edits not yet committed"));
+    }
+
+    #[tokio::test]
+    async fn without_a_loaded_template_it_refuses() {
+        let (mut s, _buf) = crate::commands::testkit::empty_session();
+        let err = run(&mut s, &[]).await.unwrap_err();
+        assert!(matches!(err, CommandError::Other(m) if m.contains("load_template")));
+    }
+}

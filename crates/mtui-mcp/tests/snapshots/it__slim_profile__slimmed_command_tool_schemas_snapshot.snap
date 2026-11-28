@@ -1269,6 +1269,38 @@ expression: pretty
       "additionalProperties": false,
       "properties": {
         "all_templates": {
+          "description": "Act on every loaded template (the default for this command); =false narrows to the active or sole one",
+          "type": "boolean"
+        },
+        "json": {
+          "default": false,
+          "description": "print one JSON object {ok, errors, warnings, id, source, workflow, verdict, etag, dirty, listed, omitted: {errors, warnings}, findings: [{code, severity, pointer, message}]} for one template, at most 50 findings listed, errors first: with --json the command never fans out, so --all-templates is refused and, with several templates loaded, -T picks one",
+          "type": "boolean"
+        },
+        "source": {
+          "default": "local",
+          "description": "local: the loaded document, uncommitted edits included; server: the copy TeReGen stores, which approve reads (an unauthenticated read; a failed read fails the command)",
+          "enum": [
+            "local",
+            "server"
+          ],
+          "type": "string"
+        },
+        "template": {
+          "description": "RRID of a single loaded template to act on",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "report_check",
+    "read_only": true
+  },
+  {
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "all_templates": {
           "description": "Act on every loaded template; omitted, this command never implicitly fans out; refused headlessly with several",
           "type": "boolean"
         },

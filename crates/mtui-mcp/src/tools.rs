@@ -87,6 +87,7 @@ const READ_ONLY_EXACT: &[&str] = &[
     "review_state",
     "coverage",
     "checkers",
+    "report_check",
 ];
 
 /// A synthesised MCP tool as plain data; [`crate::server`] converts it into an

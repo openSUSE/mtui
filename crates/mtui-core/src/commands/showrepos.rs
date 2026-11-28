@@ -12,7 +12,7 @@ use mtui_types::SystemProduct;
 use mtui_types::report_document::ReportDocument;
 use tokio_util::sync::CancellationToken;
 
-use super::support::{one_line, session_http, unless_cancelled};
+use super::support::{one_line, session_http, single_json_scope, unless_cancelled};
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
@@ -80,16 +80,7 @@ impl Command for ShowUpdateRepos {
     }
 
     fn invocation_scope(&self, args: &ArgMatches) -> Result<Scope, CommandError> {
-        if !args.get_flag("json") {
-            return Ok(self.scope());
-        }
-        if args.try_get_one::<bool>("all_templates").ok().flatten() == Some(&true) {
-            return Err(CommandError::Other(
-                "--json reports one template; drop --all-templates and pick one with -T".to_owned(),
-            ));
-        }
-        // One JSON document per call: never fan out implicitly.
-        Ok(Scope::Explicit)
+        single_json_scope(args, self.scope())
     }
 
     fn configure(&self, cmd: clap::Command) -> clap::Command {

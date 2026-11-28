@@ -21,6 +21,28 @@ use thiserror::Error;
 
 use crate::testreport::TestReportBase;
 
+/// The checkers' log: uploaded beside the install logs, but not one of them.
+pub const CHECKERS_LOG: &str = "checkers.log";
+
+/// Whether an artifact named `name` is an install log: a `.log` file other
+/// than [`CHECKERS_LOG`], as `export` names them (`<host>.log`).
+#[must_use]
+pub fn is_install_log_name(name: &str) -> bool {
+    name.ends_with(".log") && name != CHECKERS_LOG
+}
+
+/// Whether `<report_wd>/<install_logs>/` holds an install log, read as
+/// [`collect_artifacts`] reads it: absent or not a directory holds none.
+///
+/// # Errors
+///
+/// The [`CollectError`] [`collect_artifacts`] would stop on in that directory.
+pub fn has_install_log(report_wd: &Path, install_logs: &Path) -> Result<bool, CollectError> {
+    let mut by_name = BTreeMap::new();
+    collect_dir(&report_wd.join(install_logs), &mut by_name, &mut Vec::new())?;
+    Ok(by_name.keys().any(|name| is_install_log_name(name)))
+}
+
 /// The artifacts [`collect_artifacts`] found: `files` in upload order (sorted
 /// by name for determinism), `skipped` the non-regular-file entries seen in
 /// an artifact source directory (subdirectories, symlinks — never followed).
@@ -151,16 +173,15 @@ pub fn collect_artifacts(report_wd: &Path, install_logs: &Path) -> Result<Collec
     collect_dir(&report_wd.join(install_logs), &mut by_name, &mut skipped)?;
     collect_dir(&report_wd.join("results"), &mut by_name, &mut skipped)?;
 
-    let checkers_log = report_wd.join("checkers.log");
+    let checkers_log = report_wd.join(CHECKERS_LOG);
     match std::fs::symlink_metadata(&checkers_log) {
         Ok(meta) if meta.is_file() => {
             if too_large(meta.len()) {
                 return Err(CollectError::TooLarge { path: checkers_log });
             }
-            if let Some(existing) = by_name.insert("checkers.log".to_owned(), checkers_log.clone())
-            {
+            if let Some(existing) = by_name.insert(CHECKERS_LOG.to_owned(), checkers_log.clone()) {
                 return Err(CollectError::Collision {
-                    name: "checkers.log".to_owned(),
+                    name: CHECKERS_LOG.to_owned(),
                     a: existing,
                     b: checkers_log,
                 });
@@ -274,6 +295,23 @@ mod tests {
         }
         std::fs::write(&path, content).unwrap();
         path
+    }
+
+    #[test]
+    fn only_a_log_file_in_the_install_logs_directory_is_an_install_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wd = tmp.path();
+        let logs = Path::new("install_logs");
+        assert!(!has_install_log(wd, logs).unwrap(), "absent");
+        write(wd, "install_logs", b"not a directory");
+        assert!(!has_install_log(wd, logs).unwrap(), "not a directory");
+        std::fs::remove_file(wd.join("install_logs")).unwrap();
+        write(wd, "install_logs/checkers.log", b"c");
+        write(wd, "install_logs/notes.txt", b"n");
+        write(wd, "results/h2.log", b"r");
+        assert!(!has_install_log(wd, logs).unwrap(), "no install log name");
+        write(wd, "install_logs/h1.log", b"a");
+        assert!(has_install_log(wd, logs).unwrap());
     }
 
     #[test]
