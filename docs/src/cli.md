@@ -538,7 +538,7 @@ Options:
           Host to act on. Can be used multiple times. If omitted all hosts are used
 
       --json
-          print one JSON document instead of the text blocks; it covers one template (-T, else the active one) and refuses --all-templates
+          print one JSON document instead of the text blocks; it covers one template: the one -T names, else the only one loaded (in the REPL, the active one); refuses --all-templates
 
   -h, --help
           Print help
