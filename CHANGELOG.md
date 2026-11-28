@@ -201,6 +201,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- `commit` prints `report_check: <n> errors, <m> warnings` (plural nouns at
+  any count) after the document is stored, from the same check as
+  `report_check` on the committed document; it never refuses on them. When
+  the check cannot run the line says `report_check: could not run (…)`
+  instead. MCP clients see the extra line in the `commit` result.
 - `openqa_jobs` ends each red row (the rows `--failed` keeps) with the names of
   the job's failed modules, at most five and `+N` for the rest, read from the
   job listing it already fetches, so it makes no extra request. A red job with
