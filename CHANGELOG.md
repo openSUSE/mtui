@@ -10,6 +10,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- New `[target] required_packages` (a list of package names, read like
+  `protected_packages`) and `[target] min_root_free` (MiB, default `1024`)
+  config keys, used by `check_hosts`. `config show` prints them as
+  `target_required_packages` and `target_min_root_free`; neither can be `set`
+  (#900).
 - New read-only MCP tools `published_report`, `published_files` and
   `published_file_read` read TeReGen's published copy of a report by `rrid`,
   with nothing loaded: the section list and completeness or one section, the
