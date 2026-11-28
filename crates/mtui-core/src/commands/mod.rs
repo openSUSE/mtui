@@ -1667,11 +1667,11 @@ mod mcp_nonempty_success_guard {
                         .parse()
                         .expect("fixture parses"),
                 );
-                let dir = tempfile::tempdir().expect("tempdir");
                 s.config.refhosts_resolvers = "path".to_owned();
-                s.config.refhosts_path = dir.path().join("absent-refhosts.yml");
-                // Leak the guard: the read is synchronous within dispatch.
-                std::mem::forget(dir);
+                s.config.refhosts_path = tempfile::tempdir()
+                    .expect("tempdir")
+                    .path()
+                    .join("absent-refhosts.yml");
                 (s, b, argv(&[]))
             }
             "list_packages" => {

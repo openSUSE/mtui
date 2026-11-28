@@ -19,10 +19,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   from the document), then the recorded checks that count for no slot and why.
   Hosts are matched with the testplatform query `add_host` builds, and a check
   counts for one slot at most. A report declaring no test platforms is an
-  error; an unreadable inventory is named first and leaves no slot `checked`
-  or `no-refhost`. In the auto workflow openQA install jobs are not counted.
-  **MCP schema note:** new tool `coverage` with no arguments beyond the shared
-  template ones.
+  error; an inventory that cannot be read or holds no hosts is named first and
+  leaves no slot `checked` or `no-refhost`. In the auto workflow openQA
+  install jobs are not counted. **MCP schema note:** new tool `coverage` with
+  no arguments beyond the shared template ones.
 - New read-only `review_state <RRID|PR-URL>...` command and MCP tool: for each
   update, without loading it, who holds its QA review, the state of the
   group's review and when it got there, when the update was created, the pull
