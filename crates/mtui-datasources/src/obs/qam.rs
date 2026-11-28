@@ -16,7 +16,7 @@
 //! `Config`; the facade binds them from a resolved `Config`, and the TLS
 //! posture travels with the injected client.
 
-use mtui_types::{RequestKind, RequestReviewID};
+use mtui_types::{RequestKind, RequestReviewID, Workflow};
 
 use futures::stream::{self, StreamExt};
 
@@ -528,7 +528,8 @@ pub async fn approve_preflight(
 ///
 /// Returns [`ObsError::Op`] if groups are given (group-approve refused) or the
 /// user is not assigned; [`ObsError::Verdict`] if the report document's verdict
-/// is not `PASSED` (non-PI); or a transport/API error.
+/// is not `PASSED` or, with `content_check`, it has a `report_check` error
+/// (non-PI); or a transport/API error.
 pub async fn approve(
     client: &ObsClient,
     v2: &TeregenV2,
@@ -536,10 +537,11 @@ pub async fn approve(
     rrid: &RequestReviewID,
     user: &str,
     groups: &[String],
+    content_check: Option<Workflow>,
 ) -> Result<(), ObsError> {
     approve_preflight(client, rrid, user, groups).await?;
     if gates_on_report_document(rrid) {
-        verdict_gate(v2, rrid, Decision::Approve).await?;
+        verdict_gate(v2, rrid, Decision::Approve, content_check).await?;
     }
     let comment = format!(
         "{PREFIX}Approving {rrid} for {user}. Testreport: {}",
@@ -660,7 +662,7 @@ pub async fn reject(
     }
     let request = get_request(client, rrid).await?;
     if gates_on_report_document(rrid) {
-        verdict_gate(v2, rrid, Decision::Reject).await?;
+        verdict_gate(v2, rrid, Decision::Reject, None).await?;
         write_reject_reason(client, &request, rrid, reason).await?;
     }
     // Parity: the reviewer's -M message is not recorded in the decline comment.

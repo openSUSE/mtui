@@ -53,6 +53,9 @@ api_url = "https://slack.a.example.com/api"
 poll_interval = 16
 watch_timeout = 17
 
+[report]
+approve_check = true
+
 [lock]
 reap_stale = false
 stale_age = 18

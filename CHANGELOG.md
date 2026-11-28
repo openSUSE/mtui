@@ -222,6 +222,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- `approve` can refuse a report that still owes something: with the new
+  config key `[report] approve_check = true` (off by default; `config set
+  report_approve_check true`) it refuses while TeReGen's copy of the report
+  document has a `report_check` error, naming up to five findings and the
+  workflow they were judged under, and posts nothing. It checks the document
+  the verdict gate already reads, on OBS and Gitea, so no extra request is
+  made; warnings never refuse, `reject` is unchanged, and a Product
+  Increment is not checked. With the key off `approve` behaves as before.
 - `commit` prints `report_check: <n> errors, <m> warnings` (plural nouns at
   any count) after the document is stored, from the same check as
   `report_check` on the committed document; it never refuses on them. When

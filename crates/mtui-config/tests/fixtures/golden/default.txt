@@ -34,6 +34,7 @@ Config {
     target_protected_packages: [],
     target_required_packages: [],
     target_min_root_free: 1024,
+    report_approve_check: false,
     lock_reap_stale: true,
     lock_stale_age: 86400,
     pool_reap_stale: true,
