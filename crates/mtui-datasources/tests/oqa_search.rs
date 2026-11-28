@@ -1804,6 +1804,7 @@ async fn scenario_history_counts_each_other_build_once() {
                 build_job(90, ":own", "64bit", "failed", "done"),
                 build_job(85, ":own2", "64bit", "failed", "done"),
                 build_job(80, "", "64bit", "failed", "done"),
+                build_job(77, "", "uefi", "failed", "done"),
                 build_job(75, "D", "uefi", "failed", "done"),
                 build_job(70, "C", "64bit", "none", "running"),
                 build_job(60, "B", "64bit", "obsoleted", "cancelled"),
@@ -1845,7 +1846,8 @@ async fn scenario_history_counts_each_other_build_once() {
             },
         ]
     );
-    assert_eq!(history.jobs_read, 9);
+    assert_eq!(history.jobs_read, 10);
+    // The build-less job of another scenario is not this scenario's.
     assert_eq!(history.jobs_without_build, 1);
     assert!(history.complete);
 }

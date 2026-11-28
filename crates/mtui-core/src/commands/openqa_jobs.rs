@@ -370,32 +370,17 @@ impl Command for OpenQAJobs {
             )
             .await
         };
-        let scenarios = reads.reads.len();
-        let unread = reads
-            .reads
-            .values()
-            .filter(|r| {
-                matches!(
-                    r,
-                    Err(HistoryError::Lookup(_) | HistoryError::TimeBudget(_))
-                )
-            })
-            .count();
-        let not_reached = reads
-            .reads
-            .values()
-            .filter(|r| matches!(r, Err(HistoryError::Cancelled)))
-            .count();
-        let unread_msg = format!("history of {unread} of {scenarios} scenarios could not be read");
-        let cancel_msg =
-            format!("history reads cancelled; {not_reached} of {scenarios} scenarios not read");
-        if unread > 0 {
-            let warning = session.display.red(&format!("warning: {unread_msg}"));
-            session.display.println(&warning);
-        }
-        if reads.cancelled {
-            let warning = session.display.yellow(&format!("warning: {cancel_msg}"));
-            session.display.println(&warning);
+        let verdict = history_verdict(&reads);
+        match &verdict {
+            Err(CommandError::Other(msg)) => {
+                let warning = session.display.red(&format!("warning: {msg}"));
+                session.display.println(&warning);
+            }
+            Err(CommandError::Cancelled(msg)) => {
+                let warning = session.display.yellow(&format!("warning: {msg}"));
+                session.display.println(&warning);
+            }
+            _ => {}
         }
         session.display.println(&format!(
             "openQA jobs for build {} ({total}): {summary}",
@@ -445,16 +430,7 @@ impl Command for OpenQAJobs {
         if let Some(notice) = crushed.notice(JOBS_HINT) {
             session.display.println(&notice);
         }
-        // A lookup that failed outranks a cancel that came after it.
-        if unread > 0 {
-            return Err(CommandError::Other(unread_msg));
-        }
-        if reads.cancelled {
-            return Err(CommandError::Cancelled(format!(
-                "openqa_jobs: {cancel_msg}"
-            )));
-        }
-        Ok(())
+        verdict
     }
 }
 
@@ -589,6 +565,33 @@ where
         reads: done,
         cancelled,
     }
+}
+
+/// How the history reads end the command: a lookup that failed or ran out of
+/// time fails it, and outranks a cancel that came after it; a cancel alone
+/// ends it cancelled.
+fn history_verdict(reads: &HistoryReads) -> CommandResult {
+    let scenarios = reads.reads.len();
+    let count = |unread: fn(&HistoryError) -> bool| {
+        reads
+            .reads
+            .values()
+            .filter(|r| r.as_ref().err().is_some_and(unread))
+            .count()
+    };
+    let failed = count(|e| matches!(e, HistoryError::Lookup(_) | HistoryError::TimeBudget(_)));
+    if failed > 0 {
+        return Err(CommandError::Other(format!(
+            "history of {failed} of {scenarios} scenarios could not be read"
+        )));
+    }
+    if reads.cancelled {
+        let not_read = count(|e| matches!(e, HistoryError::Cancelled));
+        return Err(CommandError::Cancelled(format!(
+            "history reads cancelled; {not_read} of {scenarios} scenarios not read"
+        )));
+    }
+    Ok(())
 }
 
 /// The indented line under a red row telling how its scenario did on other
@@ -2418,5 +2421,159 @@ mod tests {
         assert!(result.is_err());
         let line = line_below(&out, 20);
         assert!(line.contains("503 Service Unavailable"), "{line}");
+    }
+
+    /// A lookup that failed before the cancel came outranks it: the cancel is
+    /// fired by the second read itself, after the first has failed.
+    #[tokio::test]
+    async fn failure_before_a_cancel_fails_the_command() {
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        let boot = oqa::Scenario {
+            test: "boot".into(),
+            ..Default::default()
+        };
+        let install = oqa::Scenario {
+            test: "install".into(),
+            ..Default::default()
+        };
+        let reads = read_histories(
+            vec![boot, install],
+            |scenario| {
+                let trigger = trigger.clone();
+                async move {
+                    if scenario.test == "boot" {
+                        let e = mtui_datasources::OqaSearchError::Http("500".into());
+                        return (scenario, Err(HistoryError::Lookup(e)));
+                    }
+                    trigger.cancel();
+                    std::future::pending::<()>().await;
+                    (scenario, Ok(history_of(0)))
+                }
+            },
+            &cancel,
+            Duration::from_secs(3600),
+        )
+        .await;
+        assert!(reads.cancelled);
+        let err = history_verdict(&reads).unwrap_err();
+        assert!(
+            matches!(&err, CommandError::Other(m) if m == "history of 1 of 2 scenarios could not be read"),
+            "{err:?}"
+        );
+    }
+
+    /// A read still unread when the budget ran out fails the command; a
+    /// cancel alone ends it cancelled; all read is a success.
+    #[test]
+    fn verdict_counts_a_timed_out_read_as_unread() {
+        let scenario = |t: &str| oqa::Scenario {
+            test: t.into(),
+            ..Default::default()
+        };
+        let timed_out = HistoryReads {
+            reads: BTreeMap::from([
+                (scenario("a"), Ok(history_of(1))),
+                (scenario("b"), Err(HistoryError::TimeBudget(HISTORY_BUDGET))),
+            ]),
+            cancelled: false,
+        };
+        assert!(matches!(
+            history_verdict(&timed_out),
+            Err(CommandError::Other(m)) if m == "history of 1 of 2 scenarios could not be read"
+        ));
+        let cancelled = HistoryReads {
+            reads: BTreeMap::from([(scenario("a"), Err(HistoryError::Cancelled))]),
+            cancelled: true,
+        };
+        assert!(matches!(
+            history_verdict(&cancelled),
+            Err(CommandError::Cancelled(m)) if m == "history reads cancelled; 1 of 1 scenarios not read"
+        ));
+        let read = HistoryReads {
+            reads: BTreeMap::from([(scenario("a"), Ok(history_of(1)))]),
+            cancelled: false,
+        };
+        assert!(history_verdict(&read).is_ok());
+    }
+
+    /// Only the printed rows' scenarios are read: `--limit 1` over two red
+    /// scenarios makes one history request.
+    #[tokio::test]
+    async fn only_printed_rows_have_their_history_read() {
+        let server = server_with_jobs(serde_json::json!({ "jobs": [
+            job_with(20, "boot", "failed", "done", failed(&["grub"])),
+            job_with(30, "install", "failed", "done", failed(&["zypper"])),
+        ]}))
+        .await;
+        mount_history(&server, "boot", vec![other(80, "boot", "C", "failed")]).await;
+        mount_history(
+            &server,
+            "install",
+            vec![other(85, "install", "C", "failed")],
+        )
+        .await;
+        let (result, _out) = run_on(&server, &["--history", "1", "--limit", "1"]).await;
+        result.unwrap();
+        assert_eq!(history_requests(&server).await.len(), 1);
+    }
+
+    /// Results and error text come from openQA: controls are dropped from
+    /// the counts, the newest result and a failed lookup's reason.
+    #[tokio::test]
+    async fn history_results_and_errors_are_printed_without_controls() {
+        let server = server_with_jobs(serde_json::json!({ "jobs": [
+            job_with(20, "boot", "failed", "done", failed(&["grub"])),
+        ]}))
+        .await;
+        mount_history(
+            &server,
+            "boot",
+            vec![other(80, "boot", "C", "fa\u{1b}[31mil\u{9b}2J\u{202e}ed")],
+        )
+        .await;
+        let (result, out) = run_on(&server, &["--history", "1"]).await;
+        result.unwrap();
+        let uri = server.uri();
+        assert_eq!(
+            line_below(&out, 20),
+            format!("      other builds 1: failed=1; newest: C failed {uri}/t80")
+        );
+
+        let mut red = oqa::JobResult::default();
+        red.result = "failed".into();
+        red.state = "done".into();
+        let hostile =
+            mtui_datasources::OqaSearchError::Http("a\u{1b}[31mb\u{9b}2Jc\u{202e}d".into());
+        let histories = BTreeMap::from([(red.scenario(), Err(HistoryError::Lookup(hostile)))]);
+        assert_eq!(
+            history_line(&red, &histories).unwrap(),
+            "      history: lookup failed: openQA/Dashboard request failed: abcd"
+        );
+    }
+
+    /// A `none` line whose read stopped early says not every job was read.
+    #[tokio::test]
+    async fn incomplete_none_line_says_not_every_job_was_read() {
+        let server =
+            server_with_red(job_with(20, "boot", "failed", "done", failed(&["grub"]))).await;
+        // Ignores `before`, so paging cannot move past the first page.
+        Mock::given(method("GET"))
+            .and(path("/api/v1/jobs"))
+            .and(query_param("test", "boot"))
+            .and(query_param_is_missing("build"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "jobs": [
+                    other(90, "boot", "BUILD-42", "failed"),
+                ]})),
+            )
+            .mount(&server)
+            .await;
+        let (result, out) = run_on(&server, &["--history", "5"]).await;
+        result.unwrap();
+        assert!(
+            line_below(&out, 20).ends_with("; 1 jobs read; not every job could be read)"),
+            "{out}"
+        );
     }
 }
