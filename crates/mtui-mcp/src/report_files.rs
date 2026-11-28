@@ -4,6 +4,8 @@
 use std::io::{BufRead, BufReader, Cursor};
 use std::path::{Path, PathBuf};
 
+use mtui_datasources::teregen::ArtifactEntry;
+
 use crate::session::McpCommandError;
 use crate::tool_args::refuse;
 
@@ -313,13 +315,7 @@ pub(crate) fn server_read_path(
     listed: &[(&str, Option<&str>)],
     install_logs: &Path,
 ) -> Option<String> {
-    let mut parts = Path::new(name).components();
-    let one_file = !name.contains('/')
-        && matches!(
-            (parts.next(), parts.next()),
-            (Some(std::path::Component::Normal(_)), None)
-        );
-    let dir = dir.filter(|_| one_file)?;
+    let dir = dir.filter(|_| plain_file_name(name))?;
     let candidates = [
         CHECKERS_LOG.to_owned(),
         format!("{BUILD_CHECKS}/{name}"),
@@ -335,6 +331,64 @@ pub(crate) fn server_read_path(
                 .find(|d| listed.contains(&(name, Some(**d))))
                 .is_some_and(|d| *d == dir)
         })
+}
+
+/// Whether `name` is exactly one normal path component: no `/`, `.`, `..`,
+/// empty or absolute form.
+pub(crate) fn plain_file_name(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    !name.contains('/')
+        && matches!(
+            (parts.next(), parts.next()),
+            (Some(std::path::Component::Normal(p)), None) if p == name
+        )
+}
+
+/// Where a server listing holds the report file `rel`.
+pub(crate) enum ListedDir {
+    /// The first server directory for `rel` that lists its name.
+    Dir(&'static str),
+    /// No entry for `rel` in any of its server directories.
+    Missing,
+    /// Listed by name only, by a server that names no directory.
+    NoDir,
+}
+
+/// Finds the report file `rel` in `entries`, preferred server directory first.
+pub(crate) fn listed_dir(rel: &str, entries: &[ArtifactEntry], install_logs: &Path) -> ListedDir {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    let named: Vec<&ArtifactEntry> = entries.iter().filter(|e| e.name == name).collect();
+    if named.is_empty() {
+        return ListedDir::Missing;
+    }
+    if named.iter().all(|e| e.dir.is_none()) {
+        return ListedDir::NoDir;
+    }
+    server_dirs(rel, install_logs)
+        .iter()
+        .find(|dir| named.iter().any(|e| e.dir.as_deref() == Some(**dir)))
+        .map_or(ListedDir::Missing, |dir| ListedDir::Dir(dir))
+}
+
+/// `rel` as a report path the file tools read, checked without a report
+/// directory: `checkers.log`, or one plain file name directly under a directory
+/// root. No `.`, `..`, empty or absolute component is accepted.
+pub(crate) fn readable_report_path(
+    rel: &str,
+    install_logs: &Path,
+) -> Result<String, McpCommandError> {
+    let allowed = match rel.split('/').collect::<Vec<_>>().as_slice() {
+        [file] => *file == CHECKERS_LOG,
+        [root, name] => dir_roots(install_logs).iter().any(|r| r == root) && plain_file_name(name),
+        _ => false,
+    };
+    if !allowed {
+        return Err(refuse(format!(
+            "{rel:?} is not a report file; readable: {}, {CHECKERS_LOG}",
+            dir_roots(install_logs).map(|r| format!("{r}/")).join(", ")
+        )));
+    }
+    Ok(rel.to_owned())
 }
 
 /// What [`resolve_local`] found at an allowed path.

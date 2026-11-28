@@ -6,7 +6,8 @@
 //! check that no key is silently dropped) and changes local state only;
 //! `commit` uploads it.
 //!
-//! With no document loaded every tool refuses.
+//! With no document loaded every `report_*` tool refuses; the `published_*`
+//! tools read TeReGen's copy by RRID instead.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -17,9 +18,11 @@ use mtui_datasources::teregen::{ArtifactEntry, TeregenV2, TeregenV2Error};
 use mtui_testreport::TestReportBase;
 use mtui_types::report_document::{Section, SectionWriteError};
 use serde_json::{Map, Value, json};
+use tokio_util::sync::CancellationToken;
 
 use crate::report_files::{
-    LocalLookup, list_local, read_bytes, resolve_local, server_dirs, server_read_path, stream_read,
+    ListedDir, LocalLookup, list_local, listed_dir, read_bytes, resolve_local, server_dirs,
+    server_read_path, stream_read,
 };
 use crate::session::{
     CallScope, DEFAULT_PROGRESS_INTERVAL, McpCommandError, McpSession, ProgressSink, ScopeSlot,
@@ -360,6 +363,9 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
         files,
         file_read,
     ]
+    .into_iter()
+    .chain(crate::published_tools::published_tool_descriptors())
+    .collect()
 }
 
 /// Dispatch a document tool by name, heartbeat-wrapped when a sink is given.
@@ -373,19 +379,36 @@ pub async fn dispatch_document_tool(
     kwargs: &Map<String, Value>,
     sink: Option<&dyn ProgressSink>,
 ) -> Result<Value, McpCommandError> {
-    dispatch_document_tool_scoped(session, name, kwargs, sink, None).await
+    dispatch_document_tool_scoped(session, name, kwargs, sink, None, None).await
+}
+
+/// [`dispatch_document_tool`] whose network reads stop once `cancel` fires.
+///
+/// # Errors
+/// As [`dispatch_document_tool`], plus a refusal naming the read a cancel
+/// stopped.
+pub async fn dispatch_document_tool_cancellable(
+    session: &McpSession,
+    name: &str,
+    kwargs: &Map<String, Value>,
+    sink: Option<&dyn ProgressSink>,
+    cancel: &CancellationToken,
+) -> Result<Value, McpCommandError> {
+    dispatch_document_tool_scoped(session, name, kwargs, sink, None, Some(cancel)).await
 }
 
 /// [`dispatch_document_tool`], filling `ran_under`, when given, with the
-/// template the tool resolved under its lock.
+/// template the tool resolved under its lock, and racing the `published_*`
+/// reads against `cancel`.
 pub(crate) async fn dispatch_document_tool_scoped(
     session: &McpSession,
     name: &str,
     kwargs: &Map<String, Value>,
     sink: Option<&dyn ProgressSink>,
     ran_under: Option<&ScopeSlot>,
+    cancel: Option<&CancellationToken>,
 ) -> Result<Value, McpCommandError> {
-    let body = dispatch_document_tool_inner(session, name, kwargs, ran_under);
+    let body = dispatch_document_tool_inner(session, name, kwargs, ran_under, cancel);
     run_with_heartbeat(body, sink, name, DEFAULT_PROGRESS_INTERVAL).await
 }
 
@@ -394,8 +417,15 @@ async fn dispatch_document_tool_inner(
     name: &str,
     kwargs: &Map<String, Value>,
     ran_under: Option<&ScopeSlot>,
+    cancel: Option<&CancellationToken>,
 ) -> Result<Value, McpCommandError> {
     reject_unknown_for(kwargs, document_tool_descriptors(), name)?;
+    if let Some(out) =
+        crate::published_tools::dispatch_published_tool(session, name, kwargs, cancel, ran_under)
+            .await
+    {
+        return Ok(capped(session, out?));
+    }
 
     let template = opt_str(kwargs, "template")?;
     let out = match name {
@@ -467,7 +497,10 @@ async fn dispatch_document_tool_inner(
 }
 
 /// A non-negative integer argument; absent or `null` is `None`.
-fn uint_arg(kwargs: &Map<String, Value>, key: &str) -> Result<Option<usize>, McpCommandError> {
+pub(crate) fn uint_arg(
+    kwargs: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<usize>, McpCommandError> {
     match kwargs.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Number(n)) => match n.as_i64() {
@@ -479,7 +512,7 @@ fn uint_arg(kwargs: &Map<String, Value>, key: &str) -> Result<Option<usize>, Mcp
     }
 }
 
-fn section_arg(kwargs: &Map<String, Value>) -> Result<Section, McpCommandError> {
+pub(crate) fn section_arg(kwargs: &Map<String, Value>) -> Result<Section, McpCommandError> {
     opt_str(kwargs, "section")?
         .ok_or_else(|| refuse("`section` is required"))?
         .parse()
@@ -618,20 +651,14 @@ async fn read_from_server(
     let entries = server_listing(config, id)
         .await
         .map_err(|e| refuse(format!("{} (server listing failed: {e})", missing())))?;
-    let named: Vec<&ArtifactEntry> = entries.iter().filter(|e| e.name == name).collect();
-    if named.is_empty() {
-        return Err(missing());
-    }
-    if named.iter().all(|e| e.dir.is_none()) {
-        return Err(refuse(format!(
-            "{name} exists only on the server; TeReGen has no endpoint for a single server-only file"
-        )));
-    }
-    let Some(dir) = server_dirs(rel, install_logs)
-        .iter()
-        .find(|dir| named.iter().any(|e| e.dir.as_deref() == Some(**dir)))
-    else {
-        return Err(missing());
+    let dir = match listed_dir(rel, &entries, install_logs) {
+        ListedDir::Dir(dir) => dir,
+        ListedDir::Missing => return Err(missing()),
+        ListedDir::NoDir => {
+            return Err(refuse(format!(
+                "{name} exists only on the server; TeReGen has no endpoint for a single server-only file"
+            )));
+        }
     };
 
     let client =
@@ -649,7 +676,7 @@ async fn read_from_server(
         })
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, McpCommandError> {
     tokio::task::spawn_blocking(f)

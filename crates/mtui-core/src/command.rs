@@ -160,6 +160,14 @@ pub trait Command: Send + Sync {
         false
     }
 
+    /// The update this *invocation* reads without it being loaded
+    /// (`checkers --rrid`), as given: [`run`](Self::run) then calls the body
+    /// once, claiming no template and holding no entry guard, and the MCP gate
+    /// takes no template lock. `None` by default.
+    fn unloaded_target(&self, _args: &ArgMatches) -> Option<String> {
+        None
+    }
+
     /// Contributes this command's arguments to its `clap` subcommand.
     ///
     /// The identity by default. The shared base parser is
@@ -207,6 +215,12 @@ pub trait Command: Send + Sync {
     /// with the stop in that aggregate's `stop` note.
     async fn run(&self, session: &mut Session, args: &ArgMatches) -> CommandResult {
         session.check_cancelled()?;
+        if self.unloaded_target(args).is_some() {
+            session.release_active_guard();
+            let out = self.call(session, args).await;
+            session.refresh_active_guard();
+            return out;
+        }
         let resolved = resolve_templates(self.name(), self.invocation_scope(args)?, session, args)?;
 
         if resolved.len() <= 1 {
@@ -481,7 +495,9 @@ pub fn resolve_command_rrids(
 ) -> Option<Vec<String>> {
     match resolve_command_templates(command, session, argv) {
         ResolvedTemplates::Loaded(rrids) => Some(rrids),
-        ResolvedTemplates::NullReport | ResolvedTemplates::Unresolved => None,
+        ResolvedTemplates::NullReport
+        | ResolvedTemplates::Unloaded(_)
+        | ResolvedTemplates::Unresolved => None,
     }
 }
 
@@ -493,6 +509,9 @@ pub enum ResolvedTemplates {
     Loaded(Vec<String>),
     /// Nothing loaded and no template named: the null report.
     NullReport,
+    /// An update read without being loaded ([`Command::unloaded_target`]),
+    /// canonical when it parses as an RRID, else as given.
+    Unloaded(String),
     /// The argv does not parse here, names a template that is not loaded, or
     /// is ambiguous; the real error surfaces at dispatch.
     Unresolved,
@@ -510,6 +529,10 @@ pub fn resolve_command_templates(
     let Ok(matches) = parser.try_get_matches_from(argv) else {
         return ResolvedTemplates::Unresolved;
     };
+    if let Some(raw) = command.unloaded_target(&matches) {
+        let rrid = mtui_types::RequestReviewID::parse(&raw).map_or(raw, |r| r.to_string());
+        return ResolvedTemplates::Unloaded(rrid);
+    }
     let Ok(scope) = command.invocation_scope(&matches) else {
         return ResolvedTemplates::Unresolved;
     };

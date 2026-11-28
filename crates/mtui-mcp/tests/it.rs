@@ -24,6 +24,8 @@ mod log_level;
 mod mcp_jobs;
 #[path = "nonempty_success.rs"]
 mod nonempty_success;
+#[path = "published_tools.rs"]
+mod published_tools;
 #[path = "session_close.rs"]
 mod session_close;
 #[path = "session_concurrency.rs"]

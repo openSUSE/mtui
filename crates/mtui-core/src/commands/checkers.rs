@@ -7,7 +7,9 @@ use mtui_types::RequestKind;
 
 use crate::command::{Command, Scope};
 use crate::commands::apicall::{teregen_client, teregen_failure};
-use crate::commands::support::{require_update, template_completion, unless_cancelled};
+use crate::commands::support::{
+    one_line, require_update, template_completion, unless_cancelled, unloaded_rrid,
+};
 use crate::display::{CommandPromptDisplay, sanitize_external};
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
@@ -151,12 +153,23 @@ fn print_run(display: &mut CommandPromptDisplay, rrid: &str, run: &CheckerRun, f
     }
 }
 
+/// Whether the invocation also selected loaded templates, which `--rrid`'s run
+/// would ignore. Tolerates a parser that never declared the flags.
+fn names_templates(args: &ArgMatches) -> bool {
+    args.try_get_one::<String>("template")
+        .is_ok_and(|v| v.is_some())
+        || args
+            .try_get_one::<bool>("all_templates")
+            .is_ok_and(|v| v.is_some())
+}
+
 /// Lists TeReGen's checker result runs for the loaded update.
 ///
 /// Fetches the live checker results from the TeReGen report API
 /// (`GET /reports/{id}/checkers`) and prints, per run, a header with the run's
 /// non-zero counts followed by one colored `<status> <check_type>` row per
-/// result. Requires a loaded update.
+/// result. Requires a loaded update, unless `--rrid` names one: that reads the
+/// named update's results once, whatever is loaded, and loads nothing.
 ///
 /// TeReGen serves checker results for SLFO ids only, so any other id is answered
 /// without asking it. For an SLFO id an empty list prints `No checker results
@@ -178,8 +191,8 @@ impl Command for Checkers {
 
     fn about(&self) -> Option<&'static str> {
         Some(
-            "Lists TeReGen's checker result runs for the loaded update; TeReGen serves them for \
-             SLFO ids only.",
+            "Lists TeReGen's checker result runs for the loaded update, or for --rrid's update \
+             without loading it; TeReGen serves them for SLFO ids only.",
         )
     }
 
@@ -187,8 +200,16 @@ impl Command for Checkers {
         Scope::Fanout
     }
 
+    fn unloaded_target(&self, args: &ArgMatches) -> Option<String> {
+        args.get_one::<String>("rrid").cloned()
+    }
+
     fn configure(&self, cmd: clap::Command) -> clap::Command {
-        cmd.arg(
+        cmd.arg(Arg::new("rrid").long("rrid").value_name("RRID").help(
+            "read the checker results of this update instead of a loaded one; it need \
+                     not be loaded, and nothing is loaded",
+        ))
+        .arg(
             Arg::new("full_output")
                 .long("full-output")
                 .action(ArgAction::SetTrue)
@@ -204,7 +225,24 @@ impl Command for Checkers {
     }
 
     async fn call(&self, session: &mut Session, args: &ArgMatches) -> CommandResult {
-        let rrid = require_update(session)?;
+        let rrid = match args.get_one::<String>("rrid") {
+            Some(raw) => {
+                if names_templates(args) {
+                    return Err(CommandError::Other(
+                        "--rrid names its own update; it takes no -T/--template or \
+                         --all-templates"
+                            .to_owned(),
+                    ));
+                }
+                unloaded_rrid(raw).map_err(|why| {
+                    CommandError::Other(format!(
+                        "invalid --rrid {:?}: {why}",
+                        one_line(raw, Some(80))
+                    ))
+                })?
+            }
+            None => require_update(session)?,
+        };
         // TeReGen's answer for any other id is fixed, whatever the update's state.
         if rrid.kind != RequestKind::Slfo {
             session.display.println(&format!(
@@ -907,5 +945,227 @@ mod tests {
         assert!(msg.contains("error sending request"), "{msg}");
         assert!(!msg.contains(" for url ("), "{msg}");
         assert!(!msg.contains("hunter2"), "{msg}");
+    }
+
+    // ---- `--rrid`: an update that is not loaded ---------------------------- //
+
+    /// A TeReGen serving `body` as `RRID`'s checker results, and a config
+    /// pointing at it.
+    async fn teregen_serving(body: serde_json::Value) -> (MockServer, Config) {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/reports/{RRID}/checkers")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        let mut config = Config::default();
+        config.teregen_api = server.uri();
+        (server, config)
+    }
+
+    async fn dispatch(session: &mut Session, argv: &[&str]) -> Result<(), crate::EngineError> {
+        let argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
+        crate::dispatch_command(&Checkers, session, &argv).await
+    }
+
+    /// Every request the server saw was a `GET` carrying no credentials.
+    async fn only_anonymous_gets(server: &MockServer) -> usize {
+        let requests = server.received_requests().await.unwrap();
+        for r in &requests {
+            assert_eq!(r.method.as_str(), "GET", "{}", r.url);
+            assert!(!r.headers.contains_key("authorization"), "{}", r.url);
+        }
+        requests.len()
+    }
+
+    /// With two other updates loaded, `--rrid` reads the named one exactly once
+    /// (a fan-out would print it per loaded template, under banners) and leaves
+    /// the registry, the active template and every host as they were.
+    #[tokio::test]
+    async fn rrid_reads_an_unloaded_update_once_and_touches_nothing_loaded() {
+        let (server, config) = teregen_serving(nested_body()).await;
+        let conn = mtui_hosts::MockConnection::new("h1");
+        let probe = conn.clone();
+        let target = mtui_hosts::Target::with_connection(
+            "h1",
+            mtui_types::enums::TargetState::Enabled,
+            Box::new(conn),
+        );
+        let (mut session, buf) =
+            crate::commands::testkit::session_with_targets("SUSE:Maintenance:1:1", vec![target]);
+        session.templates.add(crate::commands::testkit::fake_report(
+            "SUSE:Maintenance:2:2",
+            &["h2"],
+            "ok",
+        ));
+        session.config = config;
+        let loaded = session.templates.rrids();
+        let active = session.templates.active_rrid().map(str::to_owned);
+
+        dispatch(&mut session, &["--rrid", RRID]).await.unwrap();
+
+        let out = buf.contents();
+        assert_eq!(
+            out.matches(&format!("Checker results for {RRID}")).count(),
+            1,
+            "{out}"
+        );
+        assert!(!out.contains("==="), "no fan-out banner: {out}");
+        assert_eq!(session.templates.rrids(), loaded);
+        assert_eq!(session.templates.active_rrid().map(str::to_owned), active);
+        assert!(probe.commands().is_empty(), "{:?}", probe.commands());
+        assert!(probe.sftp_ops().is_empty(), "{:?}", probe.sftp_ops());
+        assert_eq!(only_anonymous_gets(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn rrid_needs_nothing_loaded_and_loads_nothing() {
+        let (server, config) = teregen_serving(nested_body()).await;
+        let (mut session, buf) = empty_session();
+        session.config = config;
+
+        dispatch(&mut session, &["--rrid", RRID]).await.unwrap();
+
+        assert!(
+            buf.contents()
+                .starts_with(&format!("Checker results for {RRID} — checker-alpha run")),
+            "{}",
+            buf.contents()
+        );
+        assert!(session.templates.rrids().is_empty());
+        assert_eq!(session.templates.active_rrid(), None);
+        assert_eq!(only_anonymous_gets(&server).await, 1);
+    }
+
+    /// The short spelling names the same update, so the request uses the
+    /// canonical id.
+    #[tokio::test]
+    async fn rrid_takes_the_short_spelling() {
+        let (server, config) = teregen_serving(serde_json::json!({"checkers": []})).await;
+        let (mut session, buf) = empty_session();
+        session.config = config;
+
+        dispatch(&mut session, &["--rrid", "S:S:1.2:5"])
+            .await
+            .unwrap();
+
+        assert_eq!(buf.contents(), format!("No checker results for {RRID}\n"));
+        assert_eq!(only_anonymous_gets(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn rrid_of_a_classic_or_pi_update_is_answered_without_a_request() {
+        for rrid in ["SUSE:Maintenance:46455:423390", "SUSE:PI:16.0:1"] {
+            let (server, config) = teregen_serving(nested_body()).await;
+            let (mut session, buf) = empty_session();
+            session.config = config;
+
+            dispatch(&mut session, &["--rrid", rrid]).await.unwrap();
+
+            assert_eq!(
+                buf.contents(),
+                format!(
+                    "No checker results for {rrid} (TeReGen serves checker results for SLFO ids only)\n"
+                )
+            );
+            assert_eq!(only_anonymous_gets(&server).await, 0, "{rrid}");
+        }
+    }
+
+    /// A malformed id, or one whose maintenance component would add a URL path
+    /// segment or a query, is refused before any request.
+    #[tokio::test]
+    async fn an_invalid_rrid_is_refused_before_any_request() {
+        for bad in [
+            "nonsense",
+            "SUSE:SLFO:1.2/../../x:5",
+            "SUSE:SLFO:1.2?a=b:5",
+            "SUSE:SLFO:1\u{1b}[31m:5",
+        ] {
+            let (server, config) = teregen_serving(nested_body()).await;
+            let (mut session, buf) = empty_session();
+            session.config = config;
+
+            let err = dispatch(&mut session, &["--rrid", bad]).await.unwrap_err();
+
+            let msg = err.to_string();
+            assert!(msg.contains("invalid --rrid"), "{bad}: {msg}");
+            assert!(!msg.contains('\u{1b}'), "{bad}: {msg}");
+            assert!(buf.contents().is_empty(), "{}", buf.contents());
+            assert_eq!(only_anonymous_gets(&server).await, 0, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rrid_with_a_template_selector_is_refused() {
+        for extra in [
+            &["-T", "SUSE:Maintenance:1:1"][..],
+            &["--all-templates"][..],
+            &["--all-templates=false"][..],
+        ] {
+            let (server, config) = teregen_serving(nested_body()).await;
+            let (mut session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+            session.config = config;
+            let mut argv = vec!["--rrid", RRID];
+            argv.extend_from_slice(extra);
+
+            let err = dispatch(&mut session, &argv).await.unwrap_err();
+
+            assert!(err.to_string().contains("takes no -T"), "{extra:?}: {err}");
+            assert_eq!(only_anonymous_gets(&server).await, 0, "{extra:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_session_reads_nothing_for_rrid() {
+        let (server, config) = teregen_serving(nested_body()).await;
+        let (mut session, _buf) = empty_session();
+        session.config = config;
+        session.cancel_token().cancel();
+
+        let err = dispatch(&mut session, &["--rrid", RRID]).await.unwrap_err();
+
+        assert!(
+            matches!(err, crate::EngineError::Command(CommandError::Cancelled(_))),
+            "{err:?}"
+        );
+        assert_eq!(only_anonymous_gets(&server).await, 0);
+    }
+
+    /// Same contract as the loaded path: an unobserved cancel waits out the
+    /// delay and the outer timeout fails the test.
+    #[tokio::test]
+    async fn a_cancel_while_waiting_stops_the_rrid_lookup() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/reports/{RRID}/checkers")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"checkers": []}))
+                    .set_delay(std::time::Duration::from_secs(5)),
+            )
+            .mount(&server)
+            .await;
+        let (mut session, buf) = empty_session();
+        session.config.teregen_api = server.uri();
+        let cancel = session.cancel_token();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            cancel.cancel();
+        });
+
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            dispatch(&mut session, &["--rrid", RRID]),
+        )
+        .await
+        .expect("the wait must observe the cancel")
+        .unwrap_err();
+
+        assert!(
+            matches!(err, crate::EngineError::Command(CommandError::Cancelled(_))),
+            "{err:?}"
+        );
+        assert!(buf.contents().is_empty(), "{}", buf.contents());
     }
 }

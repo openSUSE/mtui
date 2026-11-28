@@ -93,6 +93,16 @@ impl RequestReviewID {
             review_id,
         })
     }
+
+    /// Whether the canonical form matches the report document's id pattern
+    /// `^[A-Za-z0-9:._-]+$`, so it stands in a URL path as one segment:
+    /// [`parse`](Self::parse) takes any maintenance id token.
+    #[must_use]
+    pub fn is_path_safe(&self) -> bool {
+        self.maintenance_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    }
 }
 
 /// The token at `idx`, or `None` when absent.
@@ -193,6 +203,28 @@ mod tests {
         let rrid = RequestReviewID::parse("S:M:1:2").unwrap();
         assert_eq!(rrid.project, "SUSE");
         assert_eq!(rrid.kind, RequestKind::Maintenance);
+    }
+
+    #[test]
+    fn only_a_plain_maintenance_id_is_path_safe() {
+        for ok in [
+            "SUSE:Maintenance:1:2",
+            "SUSE:SLFO:1.2:7819",
+            "SUSE:PI:16.0:1",
+        ] {
+            assert!(RequestReviewID::parse(ok).unwrap().is_path_safe(), "{ok}");
+        }
+        for bad in [
+            "SUSE:M:1/..:2",
+            "SUSE:M:1?x=1:2",
+            "SUSE:M:1#f:2",
+            "SUSE:M:1%2F:2",
+        ] {
+            assert!(
+                !RequestReviewID::parse(bad).unwrap().is_path_safe(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

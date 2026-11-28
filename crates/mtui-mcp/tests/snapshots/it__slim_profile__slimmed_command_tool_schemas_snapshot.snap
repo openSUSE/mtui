@@ -145,6 +145,10 @@ expression: pretty
           "description": "print every line of a non-passing check's output, untruncated, instead of a bounded first-line summary (some checks emit long diffs)",
           "type": "boolean"
         },
+        "rrid": {
+          "description": "read the checker results of this update instead of a loaded one; it need not be loaded, and nothing is loaded",
+          "type": "string"
+        },
         "template": {
           "description": "RRID of a single loaded template to act on",
           "type": "string"

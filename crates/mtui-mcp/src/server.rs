@@ -515,6 +515,7 @@ impl McpServer {
                             kwargs,
                             sink,
                             ran_under.as_ref(),
+                            Some(client_ct),
                         )
                         .await
                     } else {

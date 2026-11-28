@@ -10,6 +10,20 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- New read-only MCP tools `published_report`, `published_files` and
+  `published_file_read` read TeReGen's published copy of a report by `rrid`,
+  with nothing loaded: the section list and completeness or one section, the
+  server's file listing with the path each file is read from, and one server
+  file under `report_file_read`'s path rules, byte caps and decoding.
+  TeReGen's 404 on the document answers `"published": false` with "No report
+  is published for <RRID>"; every other failure is an error naming its cause.
+  An empty file says so (`"empty": true`). Every result carries `"source":
+  "published"`, and a `note` when the session holds uncommitted local changes
+  to the same update. Nothing loaded and no host is touched, and only
+  anonymous GET requests are sent. `checkers` gains `--rrid <RRID>`, reading
+  the checker runs of an update that is not loaded, once, whatever is loaded,
+  without waiting on a loaded template's lock. **MCP schema note:** three new tools, and the `checkers` tool gains
+  an optional string `rrid`.
 - New read-only `coverage` command (MCP tool `coverage`): one row per declared
   test-platform slot of the loaded report (each `install.test_platforms[]`
   entry and arch) as `checked` (an install check's `refhost` is a host the
