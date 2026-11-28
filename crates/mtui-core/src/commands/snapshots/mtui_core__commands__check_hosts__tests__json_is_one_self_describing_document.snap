@@ -8,7 +8,6 @@ expression: "serde_json::to_string_pretty(&doc).unwrap()"
     "packages",
     "root_space",
     "failed_units",
-    "reboot",
     "test_repositories"
   ],
   "command": "check_hosts",
@@ -31,12 +30,7 @@ expression: "serde_json::to_string_pretty(&doc).unwrap()"
           "status": "ok"
         },
         {
-          "detail": "no reboot pending",
-          "name": "reboot",
-          "status": "ok"
-        },
-        {
-          "detail": "no test repository (1 listed)",
+          "detail": "no test repository of an earlier session (1 listed)",
           "name": "test_repositories",
           "status": "ok"
         }
@@ -64,12 +58,7 @@ expression: "serde_json::to_string_pretty(&doc).unwrap()"
           "status": "ok"
         },
         {
-          "detail": "no reboot pending",
-          "name": "reboot",
-          "status": "ok"
-        },
-        {
-          "detail": "no test repository (1 listed)",
+          "detail": "no test repository of an earlier session (1 listed)",
           "name": "test_repositories",
           "status": "ok"
         }
@@ -99,7 +88,7 @@ expression: "serde_json::to_string_pretty(&doc).unwrap()"
           "status": "ok"
         },
         {
-          "detail": "no test repository (1 listed)",
+          "detail": "no test repository of an earlier session (1 listed)",
           "name": "test_repositories",
           "status": "ok"
         }
@@ -109,10 +98,6 @@ expression: "serde_json::to_string_pretty(&doc).unwrap()"
         {
           "name": "failed_units",
           "reason": "SLE 11 has no systemd"
-        },
-        {
-          "name": "reboot",
-          "reason": "SLE 11's zypper is not known to offer needs-rebooting"
         }
       ],
       "reason": null,
@@ -130,7 +115,8 @@ expression: "serde_json::to_string_pretty(&doc).unwrap()"
   "template": "SUSE:Maintenance:1:1",
   "unchecked": [
     "dependencies",
-    "patches"
+    "patches",
+    "reboot"
   ],
   "verdict": "fail"
 }

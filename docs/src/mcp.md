@@ -472,28 +472,31 @@ and nothing is written there.
   and `YUM` hosts are not checked, and each comes back once as `<host>: no dry
   run exists for this host, …`. `allow_removal: true` skips the check. `run`
   and the rollback of a failed `update` are not checked.
-- `check_hosts` runs five root commands per host (`rpm -q`, `df -Pk /`,
-  `systemctl --failed`, `zypper -n needs-rebooting`, `zypper -n lr`), so it is
-  **not** advertised `readOnlyHint` and writes an audit `intent` record. It
-  takes neither the operation lock nor a pool claim, writes no history row,
-  keeps its probes out of the host log (`show_log` and `export` never see
-  them) and changes no package or repository; `zypper lr` and `zypper
-  needs-rebooting` hold zypper's own lock while they run, so a concurrent
-  transaction may see it busy for that moment. It fails when any host's
-  verdict is `fail` or `unknown`, after printing every host. In text output
-  the first line is the overall verdict, so it survives truncation; `--json`
-  is one document (`summary`, the `checks` it ran, the ones it leaves
-  `unchecked`: `dependencies`, `patches`), and a truncated JSON reply is not
-  valid JSON — raise `mcp_max_output_bytes` or narrow with `hosts`. With
-  `json` the tool never fans out: it covers the `template` named, else the
-  active one, and refuses `all_templates`, so several loaded templates still
-  give one document. A check
-  that does not apply to a host (`failed_units` and `reboot` on SLE 11,
-  `reboot` on a read-only root) is listed in that host's `not_checked` with a
-  reason and does not make it `unknown`; a YUM-family, disabled or
-  unconnected host is `unknown` with a `reason`. Each probe is bounded to
-  60 s per host. The `ok` readings of `failed_units` (exit 0, nothing printed)
-  and `reboot` (exit 0) are not yet verified against a real host.
+- `check_hosts` runs up to four root commands per host (`rpm -q`, `df -Pk /`,
+  `systemctl --failed`, and a `grep` of the section headers of
+  `/etc/zypp/repos.d/*.repo`), so it is **not** advertised `readOnlyHint` and
+  writes an audit `intent` record. It takes neither the operation lock nor a
+  pool claim, writes no history row, keeps its probes out of the host log
+  (`show_log` and `export` never see them), changes no package or repository,
+  and runs no zypper: zypper takes the ZYpp lock while it runs, and mtui's
+  update script does not wait for that lock, so a zypper probe overlapping
+  another tester's `update` or `prepare` would make their zypper exit `7` and
+  fail their run. The probes run in parallel across hosts and one after
+  another on each host, each bounded to 60 s. It fails when any host's verdict
+  is `fail` or `unknown`, after printing every host; a host that failed a
+  check before a cancel is reported as that failure, not as a cancel. In text
+  output the first line is the overall verdict, so it survives truncation;
+  `--json` is one document (`summary`, the `checks` it ran, the ones it leaves
+  `unchecked`: `dependencies`, `patches`, `reboot`), and a truncated JSON
+  reply is not valid JSON — raise `mcp_max_output_bytes` or narrow with
+  `hosts`. With `json` the tool never fans out: it covers the `template`
+  named, else the active one, and refuses `all_templates`, so several loaded
+  templates still give one document. `failed_units` does not apply to SLE 11
+  and is listed in that host's `not_checked` with a reason, without making it
+  `unknown`; a YUM-family, disabled or unconnected host is `unknown` with a
+  `reason`. With a report loaded, its own test repositories are not reported
+  as left over. The `ok` reading of `failed_units` (exit 0, nothing printed)
+  is not yet verified against a real host.
 - The `prepare` tool fails — instead of reporting success — when the loaded
   report's metadata names no package versions, and when no prepare command
   could be built for a connected host (#396), so automation keying on

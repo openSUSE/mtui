@@ -15,15 +15,16 @@ const DETAIL_LIMIT: usize = 200;
 
 /// What the check leaves out, said wherever a verdict is printed so `ok` is
 /// never read as covering it.
-const NOT_CHECKED: &str = "dependencies and pending patches are not checked";
+const NOT_CHECKED: &str = "dependencies, pending patches and a pending reboot are not checked";
 
 /// Checks the selected hosts read-only and gives each a verdict.
 ///
 /// Every host is reported, a disabled or unreachable one too. The command
 /// takes neither the operation lock nor a pool claim, writes no history row,
-/// records nothing in the host log and changes no package or repository; it
-/// fails when any host's verdict is `fail` or `unknown`, after printing every
-/// host. A check that does not apply to a host is listed, not failed.
+/// records nothing in the host log, changes no package or repository and runs
+/// no zypper; it fails when any host's verdict is `fail` or `unknown`, after
+/// printing every host. A check that does not apply to a host is listed, not
+/// failed.
 pub struct CheckHosts;
 
 #[async_trait]
@@ -34,10 +35,10 @@ impl Command for CheckHosts {
 
     fn about(&self) -> Option<&'static str> {
         Some(
-            "Checks the connected hosts read-only (packages, root space, failed units, pending \
-             reboot, leftover test repositories) and gives each a verdict: ok, warn, fail or \
-             unknown. Fails when any host is fail or unknown. Takes no operation lock or pool \
-             claim and changes no package; its zypper probes hold zypper's own lock briefly.",
+            "Checks the connected hosts read-only (packages, root space, failed units, leftover \
+             test repositories) and gives each a verdict: ok, warn, fail or unknown. Fails when \
+             any host is fail or unknown. Takes no operation lock or pool claim, runs no \
+             zypper and changes nothing on the hosts.",
         )
     }
 
@@ -82,9 +83,11 @@ impl Command for CheckHosts {
     async fn call(&self, session: &mut Session, args: &ArgMatches) -> CommandResult {
         let as_json = json_flag(args);
         let required = session.config.target_required_packages.clone();
+        let loaded = session.metadata().base().rrid.clone();
         let options = HealthOptions {
             required_packages: &required,
             min_root_free_mib: session.config.target_min_root_free,
+            loaded: loaded.as_ref(),
         };
         let cancel = session.cancel_token();
         let template = session.templates.active_rrid().map(str::to_owned);
@@ -108,6 +111,20 @@ impl Command for CheckHosts {
             }
         }
 
+        // A host that failed a check before the cancel outranks the cancel.
+        let failed: Vec<String> = report
+            .hosts
+            .iter()
+            .filter(|h| h.verdict() == Status::Fail)
+            .map(|h| one_line(&h.host, None))
+            .collect();
+        if report.cancelled && !failed.is_empty() {
+            return Err(CommandError::Other(format!(
+                "check_hosts: failed on {}; stopped between checks, so the other checks did \
+                 not run",
+                failed.join(", ")
+            )));
+        }
         if report.cancelled {
             return Err(CommandError::Cancelled(
                 "check_hosts stopped between checks; the checks it did not run are unknown"
@@ -274,7 +291,7 @@ fn render_json(report: &HealthReport, template: Option<&str>) -> Value {
         "cancelled": report.cancelled,
         "template": template,
         "checks": CheckName::ALL.map(CheckName::as_str),
-        "unchecked": ["dependencies", "patches"],
+        "unchecked": ["dependencies", "patches", "reboot"],
         "hosts": hosts,
     })
 }
@@ -299,17 +316,19 @@ mod tests {
     const RPM_PREFIX: &str =
         "LC_ALL=C rpm -q --queryformat \"%{Name} %{Version}-%{Release}\n\" -- ";
     const KERNELS: &str = "kernel-64kb kernel-azure kernel-default kernel-default-base \
-                           kernel-kvmsmall kernel-preempt kernel-rt kernel-zfcpdump";
+                           kernel-kvmsmall kernel-preempt kernel-rt kernel-zfcpdump kernel-pae kernel-ppc64 \
+                           kernel-xen kernel-bigsmp kernel-trace kernel-ec2";
     const DF: &str = "LC_ALL=C df -Pk /";
     const SYSTEMCTL: &str = "LC_ALL=C systemctl --failed --no-legend --plain --no-pager";
-    const NEEDS_REBOOTING: &str = "LC_ALL=C ZYPP_LOCK_TIMEOUT=0 zypper -n needs-rebooting";
-    const LR: &str = "LC_ALL=C ZYPP_LOCK_TIMEOUT=0 zypper -n lr";
+    const REPOS: &str = "LC_ALL=C sh -c 'd=/etc/zypp/repos.d; if [ ! -d \"$d\" ]; then echo \
+                         \"mtui: no repository directory\"; exit 0; fi; set -- \"$d\"/*.repo; if [ \
+                         ! -e \"$1\" ]; then echo \"mtui: no repository file\"; exit 0; fi; exec grep \
+                         -h -e \"^\\[\" -- \"$@\"'";
 
     const RRID: &str = "SUSE:Maintenance:1:1";
     const DF_OK: &str = "Filesystem     1024-blocks    Used Available Capacity Mounted on\n\
                          /dev/vda3         41922560 9452292  31929116      23% /\n";
-    const LR_OK: &str = "# | Alias | Name | Enabled | GPG Check | Refresh\n\
-                         1 | repo-oss | Main | Yes | (r ) Yes | Yes\n";
+    const REPOS_OK: &str = "[repo-oss]\n";
 
     fn rpm(core: &str) -> String {
         format!("{RPM_PREFIX}{core} {KERNELS}")
@@ -361,8 +380,7 @@ mod tests {
             .with_response(rpm.clone(), log(&rpm_answer(&rpm, rpm_absent), "", 1))
             .with_response(DF, log(DF_OK, "", 0))
             .with_response(SYSTEMCTL, log(units, "", 0))
-            .with_response(NEEDS_REBOOTING, log("", "", 0))
-            .with_response(LR, log(LR_OK, "", 0))
+            .with_response(REPOS, log(REPOS_OK, "", 0))
     }
 
     fn target(name: &str, conn: MockConnection, sys: System, root: Transactional) -> Target {
@@ -386,8 +404,7 @@ mod tests {
             sles_rpm(),
             DF.to_owned(),
             SYSTEMCTL.to_owned(),
-            NEEDS_REBOOTING.to_owned(),
-            LR.to_owned(),
+            REPOS.to_owned(),
         ]
     }
 
@@ -397,7 +414,7 @@ mod tests {
         let conn = mock(name)
             .with_response(old_rpm.clone(), log(&rpm_answer(&old_rpm, &[]), "", 1))
             .with_response(DF, log(DF_OK, "", 0))
-            .with_response(LR, log(LR_OK, "", 0));
+            .with_response(REPOS, log(REPOS_OK, "", 0));
         target(name, conn, system("SLES", "11-SP3"), Transactional::No)
     }
 
@@ -434,14 +451,15 @@ mod tests {
         insta::assert_snapshot!(buf.contents());
     }
 
-    /// SL Micro and SLE 11 are not failed for checks that do not apply.
+    /// SL Micro is probed like any host; SLE 11 is not failed for the
+    /// systemd check it cannot run.
     #[tokio::test]
-    async fn healthy_read_only_root_and_sle11_hosts_pass_with_their_skips_named() {
+    async fn healthy_read_only_root_and_sle11_hosts_pass() {
         let micro_conn = mock("micro")
             .with_response(sles_rpm(), log(&rpm_answer(&sles_rpm(), &[]), "", 1))
             .with_response(DF, log(DF_OK, "", 0))
             .with_response(SYSTEMCTL, log("", "", 0))
-            .with_response(LR, log(LR_OK, "", 0));
+            .with_response(REPOS, log(REPOS_OK, "", 0));
         let (mut session, buf) = session_with_targets(
             RRID,
             vec![
@@ -622,7 +640,7 @@ mod tests {
             ),
             "{out}"
         );
-        assert_eq!(out.matches("not run: cancelled").count(), 5, "{out}");
+        assert_eq!(out.matches("not run: cancelled").count(), 4, "{out}");
         assert!(handle.commands().is_empty());
     }
 
@@ -654,7 +672,127 @@ mod tests {
         assert_eq!(
             row,
             "  packages          unknown rpm exited 1 without an answer for rpm, zypper, glibc, \
-             systemd, bash and 8 more: error: rpmdb broken badly"
+             systemd, bash and 14 more: error: rpmdb broken badly"
+        );
+    }
+
+    /// A failure collected before the cancel is the verdict, not the cancel.
+    #[tokio::test]
+    async fn a_cancel_does_not_hide_a_host_that_already_failed() {
+        let token = tokio_util::sync::CancellationToken::new();
+        let conn = sles_mock("h1", &["glibc"], "").with_cancel_on_command(DF, token.clone());
+        let t = target("h1", conn, system("SLES", "15-SP5"), Transactional::No);
+        let (mut session, buf) = session_with_targets(RRID, vec![t]);
+        session.set_cancel_token(token);
+
+        let err = CheckHosts
+            .call(&mut session, &matches(&CheckHosts, &[]))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, CommandError::Other(_)), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "check_hosts: failed on h1; stopped between checks, so the other checks did not run"
+        );
+        assert!(
+            buf.contents()
+                .contains("packages          fail    missing glibc")
+        );
+    }
+
+    #[tokio::test]
+    async fn min_root_free_from_the_config_reaches_the_check() {
+        let (h1, _) = host("h1", &[], "");
+        let (mut session, buf) = session_with_targets(RRID, vec![h1]);
+        session.config.target_min_root_free = 40_000;
+
+        let _ = CheckHosts
+            .call(&mut session, &matches(&CheckHosts, &[]))
+            .await
+            .unwrap_err();
+
+        assert!(
+            buf.contents().contains(
+                "root_space        fail    31180 MiB free on /, below min_root_free 40000 MiB"
+            ),
+            "{}",
+            buf.contents()
+        );
+    }
+
+    #[tokio::test]
+    async fn required_packages_from_the_config_reach_the_check() {
+        let required = "ca-certificates-site";
+        let rpm = rpm(&format!("rpm zypper glibc systemd bash {required}"));
+        let conn = mock("h1")
+            .with_response(rpm.clone(), log(&rpm_answer(&rpm, &[required]), "", 1))
+            .with_response(DF, log(DF_OK, "", 0))
+            .with_response(SYSTEMCTL, log("", "", 0))
+            .with_response(REPOS, log(REPOS_OK, "", 0));
+        let t = target("h1", conn, system("SLES", "15-SP5"), Transactional::No);
+        let (mut session, buf) = session_with_targets(RRID, vec![t]);
+        session.config.target_required_packages = vec![required.to_owned()];
+
+        let _ = CheckHosts
+            .call(&mut session, &matches(&CheckHosts, &[]))
+            .await
+            .unwrap_err();
+
+        assert!(
+            buf.contents()
+                .contains("packages          fail    missing ca-certificates-site"),
+            "{}",
+            buf.contents()
+        );
+    }
+
+    /// The loaded report's RRID reaches the check, so its own test repository
+    /// is not reported as left over.
+    #[tokio::test]
+    async fn the_loaded_updates_own_repository_does_not_warn() {
+        let conn = sles_mock("h1", &[], "")
+            .with_response(REPOS, log("[repo-oss]\n[issue-SLES:15-SP5:p=1:1]\n", "", 0));
+        let t = target("h1", conn, system("SLES", "15-SP5"), Transactional::No);
+        let (mut session, buf) = session_with_targets(RRID, vec![t]);
+
+        CheckHosts
+            .call(&mut session, &matches(&CheckHosts, &[]))
+            .await
+            .expect("the loaded update's repository is not left over");
+
+        assert!(
+            buf.contents().contains(
+                "test_repositories ok      no test repository of an earlier session (2 listed, 1 \
+                 of them the loaded update's)"
+            ),
+            "{}",
+            buf.contents()
+        );
+    }
+
+    /// serde_json escapes only C0 controls, so the detail must be cleaned of
+    /// C1 controls and bidi overrides before it reaches the JSON.
+    #[tokio::test]
+    async fn json_details_carry_no_c1_control_or_bidi_override() {
+        let conn = mock("h1").with_response(
+            sles_rpm(),
+            log("", "error: \u{9b}31mrpmdb\u{202e} broken\n", 1),
+        );
+        let t = target("h1", conn, system("SLES", "15-SP5"), Transactional::No);
+        let (mut session, buf) = session_with_targets(RRID, vec![t]);
+
+        let _ = CheckHosts
+            .call(&mut session, &matches(&CheckHosts, &["--json"]))
+            .await
+            .unwrap_err();
+
+        let doc: Value = serde_json::from_str(&buf.contents()).expect("one JSON document");
+        let detail = doc["hosts"][0]["checks"][0]["detail"].as_str().unwrap();
+        assert_eq!(
+            detail,
+            "rpm exited 1 without an answer for rpm, zypper, glibc, systemd, bash and 14 more: \
+             error: rpmdb broken"
         );
     }
 

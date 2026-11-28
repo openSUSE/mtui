@@ -2,23 +2,21 @@
 //!
 //! Every probe is a query: the check takes neither the operation lock nor a
 //! pool claim, writes no history row, records nothing in the host log, and
-//! changes no package or repository. `zypper lr` and `zypper needs-rebooting`
-//! hold zypper's own lock while they run, so a concurrent transaction may see
-//! it busy for that moment; they carry `ZYPP_LOCK_TIMEOUT=0`, so a lock held
-//! by someone else makes the probe fail at once, and read unknown, instead of
-//! waiting.
+//! changes no package or repository. It runs no zypper at all: zypper takes
+//! the ZYpp lock while it runs, and mtui's own update script does not wait
+//! for that lock, so a probe overlapping another tester's `update` or
+//! `prepare` on the same host would make their zypper exit `7` and fail
+//! their run.
 //!
-//! A check that does not apply to a host (no systemd on SLE 11, a pending
-//! snapshot on a read-only root) is not sent and is listed as not checked; it
-//! does not make the host unknown.
+//! A check that does not apply to a host (no systemd on SLE 11) is not sent
+//! and is listed as not checked; it does not make the host unknown.
 //!
 //! A probe is read only where the repository holds evidence for its result: a
-//! parser or named exit code already relied on elsewhere, or a format pinned
-//! by a standard. Anything else, and any probe that failed, timed out or gave
-//! output that is not one of the shapes below, is [`Status::Unknown`], never
-//! [`Status::Ok`]. `zypper verify` and `zypper list-patches` are not probed:
-//! no capture shows how to read them (see
-//! `tests/fixtures/check_hosts/PROVENANCE.md`).
+//! parser already relied on elsewhere, or a documented format. Anything else,
+//! and any probe that failed, timed out or gave output that is not one of the
+//! shapes below, is [`Status::Unknown`], never [`Status::Ok`]. Dependencies,
+//! needed patches and a pending reboot are not checked: no capture shows how
+//! to read them without zypper (see `tests/fixtures/check_hosts/PROVENANCE.md`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -26,6 +24,7 @@ use std::time::Duration;
 
 use mtui_types::enums::TargetState;
 use mtui_types::hostlog::CommandLog;
+use mtui_types::rrid::RequestReviewID;
 use mtui_types::shellquote::quote_args;
 use tokio_util::sync::CancellationToken;
 
@@ -37,8 +36,8 @@ use super::{Target, removal};
 use crate::connection::NO_EXIT_CODE;
 
 /// Wall-clock bound on one probe on one host. A host that hits it is sent no
-/// further probe, so the worst case per host is five probes each just under
-/// the bound (about five minutes). A probe cut off at the bound may still be
+/// further probe, so the worst case per host is four probes each just under
+/// the bound (about four minutes). A probe cut off at the bound may still be
 /// running on the host.
 pub const PROBE_LIMIT: Duration = Duration::from_secs(60);
 
@@ -46,13 +45,24 @@ pub const PROBE_LIMIT: Duration = Duration::from_secs(60);
 /// removal guard.
 const CORE_PACKAGES: &[&str] = &["rpm", "zypper", "glibc", "systemd", "bash"];
 
-/// `zypper(8)` `ZYPPER_EXIT_INF_REBOOT_NEEDED`; `mtui-testreport` names the
-/// same value, but this crate cannot depend on it.
-const ZYPPER_EXIT_INF_REBOOT_NEEDED: i16 = 102;
+/// SLE 11's kernel flavours, which the removal guard's list lacks; the
+/// health check accepts them as well.
+const SLE11_KERNEL_FLAVOURS: &[&str] = &[
+    "kernel-pae",
+    "kernel-ppc64",
+    "kernel-xen",
+    "kernel-bigsmp",
+    "kernel-trace",
+    "kernel-ec2",
+];
 
-/// `zypper -n lr` with no repository defined, as the update script's
-/// test-repository cleanup reads it.
-const ZYPPER_EXIT_NO_REPOS: i16 = 6;
+/// The directory libzypp keeps its `.repo` files in.
+const REPOS_DIR: &str = "/etc/zypp/repos.d";
+
+/// The marker lines the `test_repositories` probe prints instead of a
+/// listing; a section header starts with `[`, so neither can be forged by one.
+const NO_REPO_DIR: &str = "mtui: no repository directory";
+const NO_REPO_FILE: &str = "mtui: no repository file";
 
 /// The unit types systemd names a unit with.
 const UNIT_TYPES: &[&str] = &[
@@ -117,19 +127,16 @@ pub enum CheckName {
     RootSpace,
     /// No systemd unit failed.
     FailedUnits,
-    /// No reboot is pending.
-    Reboot,
     /// No test repository is left configured.
     TestRepositories,
 }
 
 impl CheckName {
     /// Every check, in run order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 4] = [
         Self::Packages,
         Self::RootSpace,
         Self::FailedUnits,
-        Self::Reboot,
         Self::TestRepositories,
     ];
 
@@ -140,7 +147,6 @@ impl CheckName {
             Self::Packages => "packages",
             Self::RootSpace => "root_space",
             Self::FailedUnits => "failed_units",
-            Self::Reboot => "reboot",
             Self::TestRepositories => "test_repositories",
         }
     }
@@ -246,6 +252,8 @@ pub struct HealthOptions<'a> {
     pub required_packages: &'a [String],
     /// Free MiB on `/` below which `root_space` fails.
     pub min_root_free_mib: u64,
+    /// The loaded update, whose own test repositories are not left over.
+    pub loaded: Option<&'a RequestReviewID>,
 }
 
 /// What decides a host's probes and how their results read.
@@ -253,8 +261,6 @@ pub struct HealthOptions<'a> {
 struct ProbePlan {
     /// SLE 11, which has no systemd.
     sle11: bool,
-    /// A read-only or undecided root.
-    transactional: bool,
 }
 
 impl ProbePlan {
@@ -262,13 +268,6 @@ impl ProbePlan {
     fn not_applicable(self, check: CheckName) -> Option<&'static str> {
         match check {
             CheckName::FailedUnits if self.sle11 => Some("SLE 11 has no systemd"),
-            CheckName::Reboot if self.sle11 => {
-                Some("SLE 11's zypper is not known to offer needs-rebooting")
-            }
-            CheckName::Reboot if self.transactional => Some(
-                "on a read-only root a pending snapshot is not checked, and zypper's reboot \
-                 flag is not shown to cover one",
-            ),
             _ => None,
         }
     }
@@ -424,8 +423,12 @@ fn classify(target: &Target) -> Result<ProbePlan, NotChecked> {
     }
     Ok(ProbePlan {
         sle11: release == "11",
-        transactional: target.transactional_state().is_transactional(),
     })
+}
+
+/// The kernel flavours of which a bootable host has at least one.
+fn kernel_flavours() -> impl Iterator<Item = &'static str> {
+    removal::kernel_flavours().chain(SLE11_KERNEL_FLAVOURS.iter().copied())
 }
 
 /// The core packages for a host; SLE 11 boots without systemd.
@@ -442,7 +445,7 @@ fn queried_packages(plan: ProbePlan, options: &HealthOptions<'_>) -> Vec<String>
     core_packages(plan)
         .map(str::to_owned)
         .chain(options.required_packages.iter().cloned())
-        .chain(removal::kernel_flavours().map(str::to_owned))
+        .chain(kernel_flavours().map(str::to_owned))
         .filter(|name| seen.insert(name.clone()))
         .collect()
 }
@@ -458,8 +461,11 @@ fn command(check: CheckName, plan: ProbePlan, options: &HealthOptions<'_>) -> St
         CheckName::FailedUnits => {
             "LC_ALL=C systemctl --failed --no-legend --plain --no-pager".to_owned()
         }
-        CheckName::Reboot => "LC_ALL=C ZYPP_LOCK_TIMEOUT=0 zypper -n needs-rebooting".to_owned(),
-        CheckName::TestRepositories => "LC_ALL=C ZYPP_LOCK_TIMEOUT=0 zypper -n lr".to_owned(),
+        CheckName::TestRepositories => format!(
+            "LC_ALL=C sh -c 'd={REPOS_DIR}; if [ ! -d \"$d\" ]; then echo \"{NO_REPO_DIR}\"; \
+             exit 0; fi; set -- \"$d\"/*.repo; if [ ! -e \"$1\" ]; then echo \"{NO_REPO_FILE}\"; \
+             exit 0; fi; exec grep -h -e \"^\\[\" -- \"$@\"'"
+        ),
     }
 }
 
@@ -474,8 +480,7 @@ fn judge(
         CheckName::Packages => judge_packages(log, plan, options),
         CheckName::RootSpace => judge_root_space(log, options.min_root_free_mib),
         CheckName::FailedUnits => judge_failed_units(log),
-        CheckName::Reboot => judge_reboot(log),
-        CheckName::TestRepositories => judge_test_repositories(log),
+        CheckName::TestRepositories => judge_test_repositories(log, options.loaded),
     }
 }
 
@@ -543,7 +548,7 @@ fn judge_packages(
             .filter(|n| missing.contains(n)),
     );
     let needed: Vec<&str> = needed.into_iter().collect();
-    let kernels: Vec<&str> = removal::kernel_flavours()
+    let kernels: Vec<&str> = kernel_flavours()
         .filter(|k| installed.contains(k))
         .collect();
     let mut problems = Vec::new();
@@ -655,57 +660,66 @@ fn judge_failed_units(log: &CommandLog) -> (Status, String) {
     }
 }
 
-/// `reboot`: `zypper needs-rebooting` answers by exit code alone. Unverified
-/// on a host: that `0` means no reboot is pending.
-fn judge_reboot(log: &CommandLog) -> (Status, String) {
-    match log.exitcode {
-        ZYPPER_EXIT_INF_REBOOT_NEEDED => (
-            Status::Warn,
-            "reboot pending (zypper needs-rebooting exited 102)".to_owned(),
-        ),
-        0 => (Status::Ok, "no reboot pending".to_owned()),
-        _ => unknown_exit("zypper needs-rebooting", log),
+/// `test_repositories`: the `[alias]` section headers of libzypp's `.repo`
+/// files, read without zypper. A `.repo` file with no header, an unreadable
+/// one or a missing directory is unknown; no `.repo` file at all is "no
+/// repositories".
+fn judge_test_repositories(log: &CommandLog, loaded: Option<&RequestReviewID>) -> (Status, String) {
+    if log.exitcode != 0 {
+        return unknown_exit(&format!("reading {REPOS_DIR}"), log);
     }
-}
-
-/// `test_repositories`: the `|`-separated `zypper -n lr` table, alias in the
-/// second column, as the update script's cleanup loop reads it; a row starts
-/// with its number.
-fn judge_test_repositories(log: &CommandLog) -> (Status, String) {
-    match log.exitcode {
-        ZYPPER_EXIT_NO_REPOS => return (Status::Ok, "no repositories defined".to_owned()),
-        0 => {}
-        _ => return unknown_exit("zypper -n lr", log),
+    match log.stdout.trim() {
+        NO_REPO_FILE => return (Status::Ok, format!("no .repo file in {REPOS_DIR}")),
+        NO_REPO_DIR => return (Status::Unknown, format!("{REPOS_DIR} does not exist")),
+        _ => {}
     }
-    let mut rows = 0usize;
-    let mut left: Vec<&str> = Vec::new();
-    for line in log.stdout.lines() {
-        let mut fields = line.split('|').map(str::trim);
-        let (Some(number), Some(alias)) = (fields.next(), fields.next()) else {
-            continue;
+    let own = loaded.map(|r| format!(":p={}:{}", r.maintenance_id, r.review_id));
+    let mut aliases: Vec<&str> = Vec::new();
+    for line in log.stdout.lines().filter(|l| !l.trim().is_empty()) {
+        let alias = line
+            .trim_end()
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .filter(|alias| !alias.is_empty());
+        let Some(alias) = alias else {
+            return (
+                Status::Unknown,
+                format!("unrecognised repository section: {}", quote(line)),
+            );
         };
-        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        rows += 1;
-        if is_issue_alias(alias) {
-            left.push(alias);
-        }
+        aliases.push(alias);
     }
-    if rows == 0 {
+    if aliases.is_empty() {
         return (
             Status::Unknown,
-            "zypper -n lr exited 0 but listed no repository".to_owned(),
+            format!("no repository section read from {REPOS_DIR}"),
         );
     }
-    if left.is_empty() {
-        (Status::Ok, format!("no test repository ({rows} listed)"))
-    } else {
-        (
+    let (mine, earlier): (Vec<&str>, Vec<&str>) = aliases
+        .iter()
+        .copied()
+        .filter(|a| is_issue_alias(a))
+        .partition(|a| own.as_deref().is_some_and(|tail| a.ends_with(tail)));
+    if !earlier.is_empty() {
+        return (
             Status::Warn,
-            format!("test repositories still configured: {}", names(&left)),
-        )
+            format!(
+                "test repositories of an earlier session still configured: {}",
+                names(&earlier)
+            ),
+        );
     }
+    let mine = match mine.len() {
+        0 => String::new(),
+        n => format!(", {n} of them the loaded update's"),
+    };
+    (
+        Status::Ok,
+        format!(
+            "no test repository of an earlier session ({} listed{mine})",
+            aliases.len()
+        ),
+    )
 }
 
 /// The detail for a probe that ended on mtui's [`NO_EXIT_CODE`] sentinel.
@@ -766,15 +780,14 @@ mod tests {
     // Every output below is hand-written to the shape PROVENANCE.md names for
     // its probe; none is a capture.
 
-    const SLES: ProbePlan = ProbePlan {
-        sle11: false,
-        transactional: false,
-    };
+    const SLES: ProbePlan = ProbePlan { sle11: false };
+    const SLE11: ProbePlan = ProbePlan { sle11: true };
 
     fn opts(required: &[String]) -> HealthOptions<'_> {
         HealthOptions {
             required_packages: required,
             min_root_free_mib: 1024,
+            loaded: None,
         }
     }
 
@@ -802,7 +815,7 @@ mod tests {
 
     /// Every kernel flavour but `kernel-default`.
     fn other_kernels() -> Vec<&'static str> {
-        removal::kernel_flavours()
+        kernel_flavours()
             .filter(|k| *k != "kernel-default")
             .collect()
     }
@@ -852,12 +865,29 @@ mod tests {
 
     #[test]
     fn no_kernel_flavour_at_all_fails() {
-        let kernels: Vec<&str> = removal::kernel_flavours().collect();
+        let kernels: Vec<&str> = kernel_flavours().collect();
         let out = rpm_out(SLES, &[], &kernels);
         assert_eq!(
             judge_packages(&log(&out, "", 8), SLES, &opts(&[])),
             (Status::Fail, "no kernel flavour installed".to_owned())
         );
+    }
+
+    /// SLE 11's flavours are accepted although the removal guard does not
+    /// protect them.
+    #[test]
+    fn an_sle11_host_with_only_kernel_ppc64_passes() {
+        let absent: Vec<&str> = kernel_flavours().filter(|k| *k != "kernel-ppc64").collect();
+        let out = rpm_out(SLE11, &[], &absent);
+        assert_eq!(
+            judge_packages(&log(&out, "", 13), SLE11, &opts(&[])),
+            (
+                Status::Ok,
+                "5 packages installed, kernel kernel-ppc64".to_owned()
+            )
+        );
+        assert!(!removal::is_protected("kernel-ppc64"));
+        assert!(removal::kernel_flavours().all(|k| kernel_flavours().any(|h| h == k)));
     }
 
     #[test]
@@ -932,6 +962,21 @@ mod tests {
         assert_eq!(judge_root_space(&df(row), 31180).0, Status::Ok);
     }
 
+    /// A valid table is not read when df did not exit 0.
+    #[test]
+    fn root_space_with_a_valid_table_but_a_failed_exit_is_unknown() {
+        let mut bad = df("/dev/vda3 41922560 9452292 31929116 23% /");
+        bad.exitcode = 1;
+        assert_eq!(
+            judge_root_space(&bad, 0),
+            (
+                Status::Unknown,
+                "df exited 1: Filesystem     1024-blocks    Used Available Capacity Mounted on"
+                    .to_owned()
+            )
+        );
+    }
+
     #[test]
     fn root_space_unreadable_output_is_unknown() {
         for bad in [
@@ -995,36 +1040,8 @@ mod tests {
         }
     }
 
-    // --- reboot ---------------------------------------------------------------
-
-    #[test]
-    fn reboot_reads_only_0_and_102_and_any_other_exit_is_unknown() {
-        assert_eq!(
-            judge_reboot(&log("", "", 0)),
-            (Status::Ok, "no reboot pending".to_owned())
-        );
-        assert_eq!(judge_reboot(&log("", "", 102)).0, Status::Warn);
-        for exit in OTHER_EXITS {
-            assert_eq!(
-                judge_reboot(&log("", "some reason\n", *exit)),
-                (
-                    Status::Unknown,
-                    format!("zypper needs-rebooting exited {exit}: some reason")
-                ),
-            );
-        }
-    }
-
     #[test]
     fn checks_that_do_not_apply_are_named_per_host() {
-        let micro = ProbePlan {
-            sle11: false,
-            transactional: true,
-        };
-        let sle11 = ProbePlan {
-            sle11: true,
-            transactional: false,
-        };
         let applicable = |plan: ProbePlan| -> Vec<CheckName> {
             CheckName::ALL
                 .into_iter()
@@ -1032,43 +1049,97 @@ mod tests {
                 .collect()
         };
         assert_eq!(applicable(SLES), vec![]);
-        assert_eq!(applicable(micro), vec![CheckName::Reboot]);
-        assert_eq!(
-            applicable(sle11),
-            vec![CheckName::FailedUnits, CheckName::Reboot]
-        );
+        assert_eq!(applicable(SLE11), vec![CheckName::FailedUnits]);
     }
 
     // --- test_repositories ----------------------------------------------------
 
-    const LR_TABLE: &str = "# | Alias | Name | Enabled | GPG Check | Refresh\n\
-                            --+-------+------+---------+-----------+--------\n\
-                            1 | repo-oss | Main | Yes | (r ) Yes | Yes\n";
+    const REPO_HEADERS: &str = "[repo-oss]\n[repo-update]\n";
 
     #[test]
     fn test_repositories_ok_warn_and_unknown() {
         assert_eq!(
-            judge_test_repositories(&log(LR_TABLE, "", 0)),
-            (Status::Ok, "no test repository (1 listed)".to_owned())
-        );
-        let left = format!("{LR_TABLE}2 | issue-SLES:15-SP5:p=1:2 | x | Yes | Yes | No\n");
-        assert_eq!(
-            judge_test_repositories(&log(&left, "", 0)),
+            judge_test_repositories(&log(REPO_HEADERS, "", 0), None),
             (
-                Status::Warn,
-                "test repositories still configured: issue-SLES:15-SP5:p=1:2".to_owned()
+                Status::Ok,
+                "no test repository of an earlier session (2 listed)".to_owned()
             )
         );
-        assert_eq!(judge_test_repositories(&log("", "", 6)).0, Status::Ok);
+        let left = format!("{REPO_HEADERS}[issue-SLES:15-SP5:p=1:2]\n");
+        assert_eq!(
+            judge_test_repositories(&log(&left, "", 0), None),
+            (
+                Status::Warn,
+                "test repositories of an earlier session still configured: \
+                 issue-SLES:15-SP5:p=1:2"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            judge_test_repositories(&log("mtui: no repository file\n", "", 0), None),
+            (Status::Ok, "no .repo file in /etc/zypp/repos.d".to_owned())
+        );
+        assert_eq!(
+            judge_test_repositories(&log("mtui: no repository directory\n", "", 0), None),
+            (
+                Status::Unknown,
+                "/etc/zypp/repos.d does not exist".to_owned()
+            )
+        );
+        assert_eq!(
+            judge_test_repositories(&log("[repo-oss]\nbaseurl=x\n", "", 0), None).0,
+            Status::Unknown
+        );
+        assert_eq!(
+            judge_test_repositories(&log("[]\n", "", 0), None).0,
+            Status::Unknown
+        );
         for exit in OTHER_EXITS {
             assert_eq!(
-                judge_test_repositories(&log(LR_TABLE, "", *exit)).0,
-                Status::Unknown,
-                "{exit}"
+                judge_test_repositories(
+                    &log(REPO_HEADERS, "grep: x.repo: Permission denied\n", *exit),
+                    None
+                ),
+                (
+                    Status::Unknown,
+                    format!(
+                        "reading /etc/zypp/repos.d exited {exit}: grep: x.repo: Permission denied"
+                    )
+                ),
             );
         }
-        // The trap: no row read is not "no test repository".
-        assert_eq!(judge_test_repositories(&log("", "", 0)).0, Status::Unknown);
+        // The trap: nothing read is not "no test repository".
+        assert_eq!(
+            judge_test_repositories(&log("", "", 0), None).0,
+            Status::Unknown
+        );
+    }
+
+    /// The loaded update's own repositories are not left over from an
+    /// earlier session.
+    #[test]
+    fn the_loaded_updates_own_test_repositories_do_not_warn() {
+        let loaded: RequestReviewID = "SUSE:Maintenance:1:2".parse().unwrap();
+        let own = format!("{REPO_HEADERS}[issue-SLES:15-SP5:p=1:2]\n");
+        assert_eq!(
+            judge_test_repositories(&log(&own, "", 0), Some(&loaded)),
+            (
+                Status::Ok,
+                "no test repository of an earlier session (3 listed, 1 of them the loaded \
+                 update's)"
+                    .to_owned()
+            )
+        );
+        let both = format!("{own}[issue-SLES:15-SP5:p=1:22]\n");
+        assert_eq!(
+            judge_test_repositories(&log(&both, "", 0), Some(&loaded)),
+            (
+                Status::Warn,
+                "test repositories of an earlier session still configured: \
+                 issue-SLES:15-SP5:p=1:22"
+                    .to_owned()
+            )
+        );
     }
 
     #[test]
@@ -1084,10 +1155,13 @@ mod tests {
 
     const DF: &str = "LC_ALL=C df -Pk /";
     const SYSTEMCTL: &str = "LC_ALL=C systemctl --failed --no-legend --plain --no-pager";
-    const NEEDS_REBOOTING: &str = "LC_ALL=C ZYPP_LOCK_TIMEOUT=0 zypper -n needs-rebooting";
-    const LR: &str = "LC_ALL=C ZYPP_LOCK_TIMEOUT=0 zypper -n lr";
+    const REPOS: &str = "LC_ALL=C sh -c 'd=/etc/zypp/repos.d; if [ ! -d \"$d\" ]; then echo \
+                         \"mtui: no repository directory\"; exit 0; fi; set -- \"$d\"/*.repo; if [ \
+                         ! -e \"$1\" ]; then echo \"mtui: no repository file\"; exit 0; fi; exec grep \
+                         -h -e \"^\\[\" -- \"$@\"'";
     const KERNELS: &str = "kernel-64kb kernel-azure kernel-default kernel-default-base \
-                           kernel-kvmsmall kernel-preempt kernel-rt kernel-zfcpdump";
+                           kernel-kvmsmall kernel-preempt kernel-rt kernel-zfcpdump kernel-pae kernel-ppc64 \
+                           kernel-xen kernel-bigsmp kernel-trace kernel-ec2";
 
     fn rpm_command(core: &str) -> String {
         format!(
@@ -1119,8 +1193,7 @@ mod tests {
             )
             .with_response(DF, healthy_df())
             .with_response(SYSTEMCTL, log("", "", 0))
-            .with_response(NEEDS_REBOOTING, log("", "", 0))
-            .with_response(LR, log(LR_TABLE, "", 0))
+            .with_response(REPOS, log(REPO_HEADERS, "", 0))
     }
 
     fn target(name: &str, conn: MockConnection, product: &str, version: &str) -> Target {
@@ -1184,8 +1257,7 @@ mod tests {
                 sles_rpm(),
                 DF.to_owned(),
                 SYSTEMCTL.to_owned(),
-                NEEDS_REBOOTING.to_owned(),
-                LR.to_owned()
+                REPOS.to_owned()
             ]
         );
         assert_eq!(handle.sftp_ops(), Vec::<MockSftpOp>::new());
@@ -1216,15 +1288,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_healthy_read_only_root_host_is_ok_with_reboot_not_checked() {
-        let conn = mock("m1")
-            .with_response(
-                sles_rpm(),
-                log(&rpm_out(SLES, &[], &other_kernels()), "", 7),
-            )
-            .with_response(DF, healthy_df())
-            .with_response(SYSTEMCTL, log("", "", 0))
-            .with_response(LR, log(LR_TABLE, "", 0));
+    async fn a_healthy_read_only_root_host_is_probed_like_any_other() {
+        let conn = healthy("m1");
         let handle = conn.clone();
         let mut micro = target("m1", conn, "SL-Micro", "6.1");
         micro.set_system(micro.system().clone(), Transactional::Yes);
@@ -1234,25 +1299,20 @@ mod tests {
 
         let h = &report.hosts[0];
         assert_eq!(h.verdict(), Status::Ok, "{h:?}");
-        assert_eq!(not_checked(h), vec![CheckName::Reboot]);
-        assert!(!handle.commands().contains(&NEEDS_REBOOTING.to_owned()));
+        assert!(h.not_checked.is_empty());
         assert_eq!(handle.commands().len(), 4);
     }
 
     #[tokio::test]
-    async fn a_healthy_sle11_host_is_ok_without_systemd_and_reboot() {
-        let plan = ProbePlan {
-            sle11: true,
-            transactional: false,
-        };
+    async fn a_healthy_sle11_host_is_ok_without_systemd() {
         let rpm = rpm_command("rpm zypper glibc bash");
         let conn = mock("old")
             .with_response(
                 rpm.clone(),
-                log(&rpm_out(plan, &[], &other_kernels()), "", 7),
+                log(&rpm_out(SLE11, &[], &other_kernels()), "", 7),
             )
             .with_response(DF, healthy_df())
-            .with_response(LR, log(LR_TABLE, "", 0));
+            .with_response(REPOS, log(REPO_HEADERS, "", 0));
         let handle = conn.clone();
         let mut group = HostsGroup::new(vec![target("old", conn, "SLES", "11-SP3")], false);
 
@@ -1260,11 +1320,11 @@ mod tests {
 
         let h = &report.hosts[0];
         assert_eq!(h.verdict(), Status::Ok, "{h:?}");
+        assert_eq!(not_checked(h), vec![CheckName::FailedUnits]);
         assert_eq!(
-            not_checked(h),
-            vec![CheckName::FailedUnits, CheckName::Reboot]
+            handle.commands(),
+            vec![rpm, DF.to_owned(), REPOS.to_owned()]
         );
-        assert_eq!(handle.commands(), vec![rpm, DF.to_owned(), LR.to_owned()]);
     }
 
     #[tokio::test]
@@ -1357,7 +1417,7 @@ mod tests {
                     Some(NotChecked::UnknownSystem("unknown".to_owned())),
                     0
                 ),
-                ("h1", Status::Ok, None, 5),
+                ("h1", Status::Ok, None, 4),
                 ("ghost", Status::Unknown, Some(NotChecked::NotConnected), 0),
             ]
         );
@@ -1439,7 +1499,7 @@ mod tests {
             skipped: None,
             checks: Vec::new(),
             not_checked: vec![NotApplicable {
-                name: CheckName::Reboot,
+                name: CheckName::FailedUnits,
                 reason: "n/a",
             }],
         };
