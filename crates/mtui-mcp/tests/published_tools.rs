@@ -1042,7 +1042,10 @@ async fn a_dirty_local_copy_of_the_same_update_is_noted() {
         let note = out["note"]
             .as_str()
             .unwrap_or_else(|| panic!("{tool}: {out}"));
-        assert!(note.contains("uncommitted local changes"), "{tool}: {note}");
+        assert!(
+            note.contains("unsaved report-document edits"),
+            "{tool}: {note}"
+        );
     }
 
     for (rrid, dirty) in [(CLASSIC, false), (LOADED, true)] {
@@ -1056,4 +1059,52 @@ async fn a_dirty_local_copy_of_the_same_update_is_noted() {
             );
         }
     }
+}
+
+/// `offset` 0 is refused, not read: the window maths would underflow.
+#[tokio::test]
+async fn an_offset_of_zero_is_refused() {
+    let server = MockServer::start().await;
+    serve_listing(
+        &server,
+        CLASSIC,
+        vec![artifact("checkers.log", "uploaded", Some("uploads"))],
+    )
+    .await;
+    serve(
+        &server,
+        &format!("/reports/{CLASSIC}/artifacts/uploads/checkers.log"),
+        ResponseTemplate::new(200).set_body_string("a\nb\n"),
+    )
+    .await;
+
+    let msg = refusal(
+        &for_server(&server),
+        "published_file_read",
+        json!({"rrid": CLASSIC, "path": "checkers.log", "offset": 0}),
+    )
+    .await;
+    assert_eq!(msg, "offset must be >= 1 (got 0)");
+}
+
+/// With the same update loaded but its entry held by another call, whether it
+/// has unsaved edits cannot be read, and the note says so.
+#[tokio::test]
+async fn a_busy_local_copy_of_the_same_update_is_noted_as_unknown() {
+    let server = MockServer::start().await;
+    serve_document(&server, MAINTENANCE_OBS).await;
+    let session = for_server(&server);
+    load(&session, CLASSIC, false).await;
+    let handle = session
+        .session()
+        .lock()
+        .await
+        .templates
+        .handle(CLASSIC)
+        .expect("loaded");
+    let _held = handle.try_lock_owned().expect("entry free");
+
+    let out = call(&session, "published_report", json!({"rrid": CLASSIC})).await;
+    let note = out["note"].as_str().unwrap_or_else(|| panic!("{out}"));
+    assert!(note.contains("busy") && note.contains("unknown"), "{note}");
 }

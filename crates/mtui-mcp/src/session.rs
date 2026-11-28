@@ -3706,6 +3706,51 @@ mod tests {
         guard.templates.set_active(rrid);
     }
 
+    /// The post-abort release for a `checkers --rrid` call, which claimed no
+    /// template and touched no host, leaves a loaded template's held lock alone;
+    /// the unscoped fallback would release it, which arms the assertion.
+    #[tokio::test]
+    async fn an_unloaded_scope_releases_nothing_after_an_abort() {
+        use mtui_hosts::{HostsGroup, Target};
+        use mtui_testreport::{ObsReport, TestReport};
+        use mtui_types::RequestReviewID;
+        use mtui_types::enums::TargetState;
+
+        let mock = MockConnection::new("h1");
+        let mut target =
+            Target::with_connection("h1", TargetState::Enabled, Box::new(mock.clone()));
+        target.lock("").await.expect("operation lock taken");
+        let sess = McpSession::new(Config::default());
+        {
+            let mut guard = sess.session().lock().await;
+            let mut report = ObsReport::new(guard.config.clone());
+            report.base_mut().rrid = Some(RequestReviewID::parse(LOCK_RRID_A).unwrap());
+            report.base_mut().targets = HostsGroup::new(vec![target], false);
+            guard.templates.add(Box::new(report));
+            guard.templates.set_active(LOCK_RRID_A);
+        }
+        assert!(still_locked(&mock), "fixture: the lock is held");
+
+        let summary = sess
+            .unlock_after_abort(
+                &CallScope::Unloaded("SUSE:SLFO:1.2:5".to_owned()),
+                Duration::from_secs(5),
+            )
+            .await;
+        assert!(summary.unlocked.is_empty(), "{:?}", summary.unlocked);
+        assert!(still_locked(&mock) && !saw_unlock(&mock));
+
+        let summary = sess
+            .unlock_after_abort(&CallScope::None, Duration::from_secs(5))
+            .await;
+        assert_eq!(
+            summary.unlocked,
+            ["h1"],
+            "anti-vacuity: the fallback releases it"
+        );
+        assert!(!still_locked(&mock));
+    }
+
     /// Blocks until `mock` records the exclusive lockfile create. Anti-vacuity
     /// guard: without it a cancel could land before the dispatch ever locked, and
     /// "the lock was released" would pass against a never-locked host.
