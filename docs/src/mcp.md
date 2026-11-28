@@ -490,8 +490,9 @@ and nothing is written there.
   `unchecked`: `dependencies`, `patches`, `reboot`), and a truncated JSON
   reply is not valid JSON — raise `mcp_max_output_bytes` or narrow with
   `hosts`. With `json` the tool never fans out: it covers the `template`
-  named, else the active one, and refuses `all_templates`, so several loaded
-  templates still give one document. `failed_units` does not apply to SLE 11
+  named, or the only template loaded; with several loaded and no `template`
+  it is refused as ambiguous rather than reporting on one the client cannot
+  see, and `all_templates` is refused, so a reply is always one document. `failed_units` does not apply to SLE 11
   and is listed in that host's `not_checked` with a reason, without making it
   `unknown`; a YUM-family, disabled or unconnected host is `unknown` with a
   `reason`. With a report loaded, its own test repositories are not reported

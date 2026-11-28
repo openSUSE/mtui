@@ -57,8 +57,8 @@ impl Command for CheckHosts {
                     .to_owned(),
             ));
         }
-        // One JSON document per call: never fan out, the active template unless -T names one.
-        Ok(Scope::Single)
+        // One JSON document per call: never fan out implicitly.
+        Ok(Scope::Explicit)
     }
 
     fn configure(&self, cmd: clap::Command) -> clap::Command {
@@ -68,7 +68,8 @@ impl Command for CheckHosts {
                 .action(ArgAction::SetTrue)
                 .help(
                     "print one JSON document instead of the text blocks; it covers one \
-                     template (-T, else the active one) and refuses --all-templates",
+                     template: the one -T names, else the only one loaded (in the REPL, the \
+                     active one); refuses --all-templates",
                 ),
         )
     }
@@ -111,18 +112,23 @@ impl Command for CheckHosts {
             }
         }
 
-        // A host that failed a check before the cancel outranks the cancel.
-        let failed: Vec<String> = report
+        // A real result collected before the cancel outranks the cancel.
+        let real: Vec<String> = report
             .hosts
             .iter()
-            .filter(|h| h.verdict() == Status::Fail)
-            .map(|h| one_line(&h.host, None))
+            .filter(|h| {
+                h.skipped.is_some()
+                    || h.checks.iter().any(|c| {
+                        !c.stopped_by_cancel && matches!(c.status, Status::Fail | Status::Unknown)
+                    })
+            })
+            .map(|h| format!("{} ({})", one_line(&h.host, None), h.verdict()))
             .collect();
-        if report.cancelled && !failed.is_empty() {
+        if report.cancelled && !real.is_empty() {
             return Err(CommandError::Other(format!(
-                "check_hosts: failed on {}; stopped between checks, so the other checks did \
+                "check_hosts: not healthy: {}; stopped between checks, so the other checks did \
                  not run",
-                failed.join(", ")
+                real.join(", ")
             )));
         }
         if report.cancelled {
@@ -322,7 +328,8 @@ mod tests {
     const SYSTEMCTL: &str = "LC_ALL=C systemctl --failed --no-legend --plain --no-pager";
     const REPOS: &str = "LC_ALL=C sh -c 'd=/etc/zypp/repos.d; if [ ! -d \"$d\" ]; then echo \
                          \"mtui: no repository directory\"; exit 0; fi; set -- \"$d\"/*.repo; if [ \
-                         ! -e \"$1\" ]; then echo \"mtui: no repository file\"; exit 0; fi; exec grep \
+                         ! -e \"$1\" ] && [ ! -L \"$1\" ]; then echo \"mtui: no repository file\"; \
+                         exit 0; fi; exec grep \
                          -h -e \"^\\[\" -- \"$@\"'";
 
     const RRID: &str = "SUSE:Maintenance:1:1";
@@ -408,7 +415,7 @@ mod tests {
         ]
     }
 
-    /// A healthy SLE 11 host: no `systemctl`, no `needs-rebooting`.
+    /// A healthy SLE 11 host: no `systemctl`.
     fn sle11(name: &str) -> Target {
         let old_rpm = rpm("rpm zypper glibc bash");
         let conn = mock(name)
@@ -693,11 +700,57 @@ mod tests {
         assert!(matches!(err, CommandError::Other(_)), "{err:?}");
         assert_eq!(
             err.to_string(),
-            "check_hosts: failed on h1; stopped between checks, so the other checks did not run"
+            "check_hosts: not healthy: h1 (fail); stopped between checks, so the other checks \
+             did not run"
         );
         assert!(
             buf.contents()
                 .contains("packages          fail    missing glibc")
+        );
+    }
+
+    /// An `unknown` from a check that ran is a real result, not the cancel's.
+    #[tokio::test]
+    async fn a_cancel_does_not_hide_a_real_unknown() {
+        let token = tokio_util::sync::CancellationToken::new();
+        let conn = sles_mock("h1", &[], "")
+            .with_response(sles_rpm(), log("", "error: rpmdb broken\n", 1))
+            .with_cancel_on_command(DF, token.clone());
+        let t = target("h1", conn, system("SLES", "15-SP5"), Transactional::No);
+        let (mut session, _buf) = session_with_targets(RRID, vec![t]);
+        session.set_cancel_token(token);
+
+        let err = CheckHosts
+            .call(&mut session, &matches(&CheckHosts, &[]))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "check_hosts: not healthy: h1 (unknown); stopped between checks, so the other \
+             checks did not run"
+        );
+    }
+
+    /// A host that could not be checked at all is no cancel either.
+    #[tokio::test]
+    async fn a_cancel_does_not_hide_an_unchecked_host() {
+        let token = tokio_util::sync::CancellationToken::new();
+        let conn = sles_mock("h1", &[], "").with_cancel_on_command(DF, token.clone());
+        let t = target("h1", conn, system("SLES", "15-SP5"), Transactional::No);
+        let rh = target("rh", mock("rh"), system("rhel", "9"), Transactional::No);
+        let (mut session, _buf) = session_with_targets(RRID, vec![t, rh]);
+        session.set_cancel_token(token);
+
+        let err = CheckHosts
+            .call(&mut session, &matches(&CheckHosts, &[]))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "check_hosts: not healthy: rh (unknown); stopped between checks, so the other \
+             checks did not run"
         );
     }
 
@@ -800,8 +853,15 @@ mod tests {
 
     /// Two loaded templates, `h1` under the active one and `h2` under the other.
     fn two_templates() -> (crate::session::Session, crate::commands::testkit::Buffer) {
+        two_templates_with(&[])
+    }
+
+    /// As [`two_templates`], with `h2` missing `h2_absent`.
+    fn two_templates_with(
+        h2_absent: &[&str],
+    ) -> (crate::session::Session, crate::commands::testkit::Buffer) {
         let (h1, _) = host("h1", &[], "");
-        let (h2, _) = host("h2", &[], "");
+        let (h2, _) = host("h2", h2_absent, "");
         let (mut session, buf) = session_with_targets(RRID, vec![h1]);
         let mut base = mtui_testreport::TestReportBase::new(mtui_config::Config::default());
         base.targets = HostsGroup::new(vec![h2], false);
@@ -818,9 +878,47 @@ mod tests {
             .expect("argv parses")
     }
 
+    /// Headless, `--json` never picks the active template on its own: a
+    /// client cannot see or switch it, and the other template's host may be
+    /// failing.
     #[tokio::test]
-    async fn json_with_two_templates_is_one_document_for_one_template() {
-        let (mut session, buf) = two_templates();
+    async fn json_with_two_templates_headless_needs_a_template() {
+        let (mut session, buf) = two_templates_with(&["glibc"]);
+        assert!(!session.is_repl);
+
+        let err = CheckHosts
+            .run(&mut session, &parse(&["--json"]))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, CommandError::AmbiguousTemplate { .. }),
+            "{err:?}"
+        );
+        assert_eq!(buf.contents(), "");
+    }
+
+    #[tokio::test]
+    async fn json_with_two_templates_reports_the_one_named() {
+        let (mut session, buf) = two_templates_with(&["glibc"]);
+
+        let _ = CheckHosts
+            .run(&mut session, &parse(&["--json", "-T", RRID_B]))
+            .await
+            .unwrap_err();
+
+        let doc: Value = serde_json::from_str(&buf.contents()).expect("exactly one JSON document");
+        assert_eq!(doc["template"], RRID_B);
+        assert_eq!(doc["verdict"], "fail");
+        assert_eq!(doc["hosts"].as_array().map(Vec::len), Some(1));
+        assert_eq!(doc["hosts"][0]["host"], "h2");
+    }
+
+    /// In the REPL the active template is the one the tester sees.
+    #[tokio::test]
+    async fn json_with_two_templates_in_the_repl_reports_the_active_one() {
+        let (mut session, buf) = two_templates_with(&["glibc"]);
+        session.is_repl = true;
 
         CheckHosts
             .run(&mut session, &parse(&["--json"]))
@@ -831,38 +929,33 @@ mod tests {
         assert_eq!(doc["template"], RRID);
         assert_eq!(doc["hosts"].as_array().map(Vec::len), Some(1));
         assert_eq!(doc["hosts"][0]["host"], "h1");
-
-        let (mut session, buf) = two_templates();
-        CheckHosts
-            .run(&mut session, &parse(&["--json", "-T", RRID_B]))
-            .await
-            .expect("h2 is healthy");
-        let doc: Value = serde_json::from_str(&buf.contents()).expect("exactly one JSON document");
-        assert_eq!(doc["hosts"][0]["host"], "h2");
     }
 
-    /// The MCP lock gate resolves the same single template the driver runs.
+    /// The MCP lock gate resolves templates through the per-call scope, the
+    /// same as the driver.
     #[test]
     fn mcp_template_resolution_follows_the_json_rule() {
+        use crate::command::{ResolvedTemplates, resolve_command_templates};
         let (session, _buf) = two_templates();
         let argv = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         assert_eq!(
-            crate::command::resolve_command_rrids(&CheckHosts, &session, &argv(&["--json"])),
-            Some(vec![RRID.to_owned()])
+            resolve_command_templates(&CheckHosts, &session, &argv(&["--json"])),
+            ResolvedTemplates::Unresolved
         );
         assert_eq!(
-            crate::command::resolve_command_rrids(
-                &CheckHosts,
-                &session,
-                &argv(&["--json", "--all-templates"])
-            ),
-            None
+            resolve_command_templates(&CheckHosts, &session, &argv(&["--json", "-T", RRID_B])),
+            ResolvedTemplates::Loaded(vec![RRID_B.to_owned()])
         );
         assert_eq!(
-            crate::command::resolve_command_rrids(&CheckHosts, &session, &argv(&[]))
-                .map(|r| r.len()),
-            Some(2)
+            resolve_command_templates(&CheckHosts, &session, &argv(&["--json", "--all-templates"])),
+            ResolvedTemplates::Unresolved
         );
+        let ResolvedTemplates::Loaded(all) =
+            resolve_command_templates(&CheckHosts, &session, &argv(&[]))
+        else {
+            panic!("text output resolves every template");
+        };
+        assert_eq!(all.len(), 2);
     }
 
     #[tokio::test]
