@@ -480,27 +480,6 @@ fn resolve_templates(
     Ok(active())
 }
 
-/// Resolves the ordered *real* RRIDs a `command`/`argv` invocation would act on,
-/// for callers that must know the targets *before* dispatch (the MCP
-/// per-template lock gate).
-///
-/// `None` means the argv does not parse here, or resolves only to the null
-/// report; the caller then serialises conservatively. Never errors: the real
-/// error surfaces at dispatch.
-#[must_use]
-pub fn resolve_command_rrids(
-    command: &dyn Command,
-    session: &Session,
-    argv: &[String],
-) -> Option<Vec<String>> {
-    match resolve_command_templates(command, session, argv) {
-        ResolvedTemplates::Loaded(rrids) => Some(rrids),
-        ResolvedTemplates::NullReport
-        | ResolvedTemplates::Unloaded(_)
-        | ResolvedTemplates::Unresolved => None,
-    }
-}
-
 /// What a `command`/`argv` invocation resolves to, from
 /// [`resolve_command_templates`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -517,8 +496,10 @@ pub enum ResolvedTemplates {
     Unresolved,
 }
 
-/// [`resolve_command_rrids`] keeping the null report apart from a failed
-/// resolution.
+/// What a `command`/`argv` invocation would act on, for callers that must know
+/// the targets *before* dispatch (the MCP per-template lock gate). Never
+/// errors: an argv that does not parse, or a resolution that would fail, is
+/// [`ResolvedTemplates::Unresolved`] and the real error surfaces at dispatch.
 #[must_use]
 pub fn resolve_command_templates(
     command: &dyn Command,
@@ -1103,7 +1084,7 @@ mod tests {
         );
     }
 
-    /// A `Scope::Explicit` probe, for `resolve_command_rrids`'s own contract.
+    /// A `Scope::Explicit` probe, for `resolve_command_templates`' own contract.
     struct ExplicitProbe;
 
     #[async_trait]
@@ -1143,13 +1124,13 @@ mod tests {
         );
     }
 
-    /// `resolve_command_rrids` swallows [`CommandError::AmbiguousTemplate`]
-    /// via `.ok()?` exactly like any other resolution error: an ambiguous
-    /// headless call yields `None`, so the MCP per-template lock gate falls
-    /// back to serialising exclusively and the real refusal surfaces at
-    /// dispatch instead of here.
+    /// `resolve_command_templates` swallows [`CommandError::AmbiguousTemplate`]
+    /// exactly like any other resolution error: an ambiguous headless call is
+    /// `Unresolved`, so the MCP per-template lock gate falls back to
+    /// serialising exclusively and the real refusal surfaces at dispatch
+    /// instead of here.
     #[test]
-    fn resolve_command_rrids_swallows_an_ambiguous_resolution() {
+    fn resolve_command_templates_swallows_an_ambiguous_resolution() {
         const OTHER: &str = "SUSE:Maintenance:2:2";
         let (mut session, _buf) = session_with_hosts(RRID, &["h1"], "ok");
         session
@@ -1157,12 +1138,6 @@ mod tests {
             .add(crate::commands::testkit::fake_report(OTHER, &["h2"], "ok"));
         session.is_repl = false;
 
-        let rrids = resolve_command_rrids(&ExplicitProbe, &session, &[]);
-        assert_eq!(
-            rrids, None,
-            "an ambiguous resolution must fall back to the exclusive gate, not panic or leak \
-             the error"
-        );
         assert_eq!(
             resolve_command_templates(&ExplicitProbe, &session, &[]),
             ResolvedTemplates::Unresolved

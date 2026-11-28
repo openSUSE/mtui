@@ -2960,7 +2960,7 @@ mod tests {
         let sess = session(Config::default());
         let registry = register_all();
         // A template-addressing command with nothing loaded resolves to the
-        // empty null RRID only, which `resolve_command_rrids` drops → exclusive.
+        // null report, which `command_lock` maps to exclusive.
         // (Session-level commands like `whoami` take the shared hold instead;
         // see below.)
         let lock = sess.command_lock(&registry, "list_hosts", &[]).await;
@@ -3210,7 +3210,7 @@ mod tests {
     }
 
     /// A canonical-session command takes the gate *exclusive* even when one
-    /// template is loaded and `resolve_command_rrids` would give one RRID,
+    /// template is loaded and `resolve_command_templates` would give one RRID,
     /// because its mutation must not land on a discarded fork. A content command
     /// on that template still takes the scoped path.
     #[tokio::test]

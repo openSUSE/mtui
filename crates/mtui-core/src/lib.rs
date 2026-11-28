@@ -32,8 +32,7 @@ pub mod template_scope;
 
 pub use args::{Args, ColorArg, LONG_VERSION, Sut, Update};
 pub use command::{
-    Command, ResolvedTemplates, Scope, addresses_template, resolve_command_rrids,
-    resolve_command_templates,
+    Command, ResolvedTemplates, Scope, addresses_template, resolve_command_templates,
 };
 pub use display::{ColorMode, CommandPromptDisplay};
 pub use engine::{EngineError, command_parser, dispatch_argv, dispatch_command, dispatch_line};
