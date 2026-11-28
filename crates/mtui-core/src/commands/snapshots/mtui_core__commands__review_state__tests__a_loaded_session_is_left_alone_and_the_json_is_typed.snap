@@ -17,7 +17,7 @@ expression: buf.contents()
       },
       "head": {
         "status": "known",
-        "value": "0123456789abcdef0123"
+        "value": "0123456789abcdef0123456789abcdef01234567"
       },
       "reviews": {
         "status": "known",

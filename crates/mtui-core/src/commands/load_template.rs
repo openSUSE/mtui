@@ -598,11 +598,12 @@ mod tests {
     /// the fix, not just that the load succeeds.
     #[tokio::test]
     async fn force_continue_flag_loads_stale_edited_template() {
+        const FRESH: &str = "89abcdef0123456789abcdef0123456789abcdef";
         let gitea = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .respond_with(
                 wiremock::ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({ "head": { "sha": "freshsha" } })),
+                    .set_body_json(serde_json::json!({ "head": { "sha": FRESH } })),
             )
             .mount(&gitea)
             .await;
@@ -611,7 +612,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let rrid = "SUSE:SLFO:1.2:4413";
         // The document carries a commit that differs from the mocked PR head
-        // ("freshsha") — the hash mismatch this whole path exists to
+        // (`FRESH`) — the hash mismatch this whole path exists to
         // force-continue past.
         let teregen = MockServer::start().await;
         let doc = document_json(rrid, "slfo").replace(

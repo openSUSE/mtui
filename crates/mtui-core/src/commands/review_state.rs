@@ -423,7 +423,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const SLFO: &str = "SUSE:SLFO:1.2:7";
-    const HEAD: &str = "0123456789abcdef0123";
+    const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
     const PR: &str = "/api/v1/repos/products/SLFO/pulls/7";
     /// Nothing listens on the discard port.
     const DEAD: &str = "http://127.0.0.1:9";

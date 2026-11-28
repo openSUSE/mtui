@@ -98,6 +98,9 @@ fn update_repos_parser_uses_gitrepoparse_when_git_at_1_2() {
     assert_eq!(out.values().next().unwrap(), "https://example.com/standard");
 }
 
+const SHA_A: &str = "0123456789abcdef0123456789abcdef01234567";
+const SHA_B: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
 /// Mount a GET on the PR endpoint returning `{ "head": { "sha": <sha> } }`,
 /// which `Gitea::get_hash` reads.
 async fn mount_pr_head_sha(server: &MockServer, sha: &str) {
@@ -122,12 +125,12 @@ fn config_with_gitea(server: &MockServer) -> Config {
 #[tokio::test]
 async fn check_hash_gitea_compare_match() {
     let server = MockServer::start().await;
-    mount_pr_head_sha(&server, "abc").await;
+    mount_pr_head_sha(&server, SHA_A).await;
 
     let mut r = SlReport::new(config_with_gitea(&server));
     r.base_mut().rrid = Some(rrid_with_maint("2.0"));
     r.base_mut().update_source = UpdateSource::Git;
-    r.base_mut().giteacohash = Some("abc".to_string());
+    r.base_mut().giteacohash = Some(SHA_A.to_string());
     r.base_mut().giteaprapi = Some(format!("{}/api/v1/repos/owner/repo/pulls/1", server.uri()));
 
     assert_eq!(r.check_hash().await, HashCheck::Ok);
@@ -136,21 +139,38 @@ async fn check_hash_gitea_compare_match() {
 #[tokio::test]
 async fn check_hash_gitea_compare_mismatch() {
     let server = MockServer::start().await;
-    mount_pr_head_sha(&server, "xyz").await;
+    mount_pr_head_sha(&server, SHA_B).await;
 
     let mut r = SlReport::new(config_with_gitea(&server));
     r.base_mut().rrid = Some(rrid_with_maint("2.0"));
     r.base_mut().update_source = UpdateSource::Git;
-    r.base_mut().giteacohash = Some("abc".to_string());
+    r.base_mut().giteacohash = Some(SHA_A.to_string());
     r.base_mut().giteaprapi = Some(format!("{}/api/v1/repos/owner/repo/pulls/1", server.uri()));
 
     assert_eq!(
         r.check_hash().await,
         HashCheck::Mismatch {
-            expected: "abc".to_string(),
-            actual: "xyz".to_string(),
+            expected: SHA_A.to_string(),
+            actual: SHA_B.to_string(),
         }
     );
+}
+
+/// A malformed PR head is a failed check, not a mismatch, and the failure
+/// does not quote it. Mutation caught: `get_hash` passing the raw head.
+#[tokio::test]
+async fn check_hash_fails_on_a_malformed_head() {
+    let server = MockServer::start().await;
+    mount_pr_head_sha(&server, "xyz\u{1b}[2J").await;
+
+    let mut r = SlReport::new(config_with_gitea(&server));
+    r.base_mut().rrid = Some(rrid_with_maint("2.0"));
+    r.base_mut().update_source = UpdateSource::Git;
+    r.base_mut().giteacohash = Some(SHA_A.to_string());
+    r.base_mut().giteaprapi = Some(format!("{}/api/v1/repos/owner/repo/pulls/1", server.uri()));
+
+    assert!(matches!(r.check_hash().await, HashCheck::Failed(m)
+            if m.ends_with("- malformed head.sha") && !m.contains("xyz")),);
 }
 
 /// The `#398` gate restored: a git-served update at the classic `1.1`
@@ -160,19 +180,19 @@ async fn check_hash_gitea_compare_mismatch() {
 #[tokio::test]
 async fn check_hash_git_at_1_1_runs_gitea_compare_and_catches_mismatch() {
     let server = MockServer::start().await;
-    mount_pr_head_sha(&server, "freshsha").await;
+    mount_pr_head_sha(&server, SHA_B).await;
 
     let mut r = SlReport::new(config_with_gitea(&server));
     r.base_mut().rrid = Some(rrid("SUSE:SLFO:1.1:7"));
     r.base_mut().update_source = UpdateSource::Git;
-    r.base_mut().giteacohash = Some("stalesha".to_string());
+    r.base_mut().giteacohash = Some(SHA_A.to_string());
     r.base_mut().giteaprapi = Some(format!("{}/api/v1/repos/owner/repo/pulls/1", server.uri()));
 
     assert_eq!(
         r.check_hash().await,
         HashCheck::Mismatch {
-            expected: "stalesha".to_string(),
-            actual: "freshsha".to_string(),
+            expected: SHA_A.to_string(),
+            actual: SHA_B.to_string(),
         }
     );
 }
