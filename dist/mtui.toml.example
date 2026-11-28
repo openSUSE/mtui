@@ -68,6 +68,10 @@
 # protected_packages = []
 # Remote scratch directory on target hosts.
 # tempdir = "/tmp"
+# Packages check_hosts requires on every host on top of its core set.
+# required_packages = []
+# Free MiB on / below which check_hosts fails a host (0 never fails).
+# min_root_free = 1024
 
 [qem_dashboard]
 # QEM Dashboard API base URL.
