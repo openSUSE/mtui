@@ -2321,4 +2321,102 @@ mod tests {
         );
         assert!(line.chars().count() < 300, "{line}");
     }
+
+    /// The line printed under the row of job `id`.
+    fn line_below(out: &str, id: i64) -> String {
+        let lines: Vec<&str> = out.lines().collect();
+        let at = lines.iter().position(|l| *l == row_of(out, id)).unwrap();
+        lines.get(at + 1).copied().unwrap_or_default().to_owned()
+    }
+
+    /// A dashboard naming BUILD-42 and a one-page listing of `red`.
+    async fn server_with_red(red: serde_json::Value) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/incident_settings/1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"settings": {"BUILD": "BUILD-42"}}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/jobs"))
+            .and(query_param("build", "BUILD-42"))
+            .and(query_param_is_missing("before"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "jobs": [red] })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/jobs"))
+            .and(query_param("build", "BUILD-42"))
+            .and(query_param("before", "20"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "jobs": [] })),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// A red `qam-incidentinstall` job of a real SLE scenario.
+    fn sle_red_job() -> serde_json::Value {
+        let mut red = job_with(
+            20,
+            "qam-incidentinstall",
+            "failed",
+            "done",
+            failed(&["zypper"]),
+        );
+        red["settings"]["DISTRI"] = "sle".into();
+        red
+    }
+
+    /// A failed history read names openQA's status on the row, for the first
+    /// page and for a `before=` page alike; the long request URL is left out,
+    /// since the row already names the scenario.
+    #[tokio::test]
+    async fn failed_history_lookup_shows_the_status_on_the_row() {
+        let server = server_with_red(sle_red_job()).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/jobs"))
+            .and(query_param("test", "qam-incidentinstall"))
+            .and(query_param_is_missing("build"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let (result, out) = run_on(&server, &["--history", "5"]).await;
+        assert!(result.is_err());
+        assert_eq!(
+            line_below(&out, 20),
+            "      history: lookup failed: openQA/Dashboard request failed: \
+             openQA answered 503 Service Unavailable"
+        );
+
+        let paged = server_with_red(sle_red_job()).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/jobs"))
+            .and(query_param("test", "qam-incidentinstall"))
+            .and(query_param_is_missing("build"))
+            .and(query_param_is_missing("before"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "jobs": [
+                    other(80, "qam-incidentinstall", "C", "failed"),
+                ]})),
+            )
+            .mount(&paged)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/jobs"))
+            .and(query_param("test", "qam-incidentinstall"))
+            .and(query_param("before", "80"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&paged)
+            .await;
+        let (result, out) = run_on(&paged, &["--history", "5"]).await;
+        assert!(result.is_err());
+        let line = line_below(&out, 20);
+        assert!(line.contains("503 Service Unavailable"), "{line}");
+    }
 }
