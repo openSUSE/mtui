@@ -841,6 +841,30 @@ mod tests {
         assert_eq!(doc["hosts"][0]["host"], "h2");
     }
 
+    /// The MCP lock gate resolves the same single template the driver runs.
+    #[test]
+    fn mcp_template_resolution_follows_the_json_rule() {
+        let (session, _buf) = two_templates();
+        let argv = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            crate::command::resolve_command_rrids(&CheckHosts, &session, &argv(&["--json"])),
+            Some(vec![RRID.to_owned()])
+        );
+        assert_eq!(
+            crate::command::resolve_command_rrids(
+                &CheckHosts,
+                &session,
+                &argv(&["--json", "--all-templates"])
+            ),
+            None
+        );
+        assert_eq!(
+            crate::command::resolve_command_rrids(&CheckHosts, &session, &argv(&[]))
+                .map(|r| r.len()),
+            Some(2)
+        );
+    }
+
     #[tokio::test]
     async fn json_with_all_templates_is_refused() {
         let (mut session, buf) = two_templates();
