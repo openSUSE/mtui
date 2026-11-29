@@ -314,6 +314,12 @@ prompt at the REPL never blocks waiting for input:
 - **`comment`** and **`commit`** take their text/message as a required argument
   (no editor/stdin prompt), and **`regenerate`** gates overwrite on the `--force`
   flag rather than a prompt.
+- On a Gitea pull request, **`comment`** refuses text that reads as a review
+  decision for the group (`@<group>-review:` then `LGTM`, `approve` or
+  `decline`, anywhere in the text, any letter case) before sending it: a
+  decision goes through `approve` / `reject` and their checks. The rule is
+  mtui's own, wider than the decisions mtui reads back; it is not taken from
+  the review bot's rules.
 
 SSH authentication is public-key only in every surface. A failed key auth reports
 the host as unreachable; `mtui-mcp` never falls back to a password prompt.

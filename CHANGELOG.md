@@ -285,6 +285,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   compares nothing offers the hash it records as the head, `approve` refuses
   one that is not a commit id without showing it; elsewhere the recorded
   hash is shown cleaned to one line, as before.
+- On a Gitea pull request, `comment` (REPL and MCP tool) now refuses, before
+  sending anything, text that the review bot could read as a decision for the
+  review group (`@<group>-review:` followed by `LGTM`, `approve` or `decline`,
+  on any line, in any letter case, with or without spaces around the colon),
+  and points to `approve` / `reject`. Posting such text recorded an approval or
+  a decline without any of the checks those commands make. A comment that only
+  mentions the group, or names another group, still posts; OBS comments are
+  unchanged, since there a comment never changes a review.
 - `commit` cleans the pointers TeReGen names when it refuses a document as
   invalid: escape sequences, control characters and bidirectional overrides
   are dropped and a newline shows as a space, so each pointer stays on one

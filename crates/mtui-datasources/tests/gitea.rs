@@ -1488,3 +1488,80 @@ async fn pull_state_fails_when_a_read_fails() {
         "{err:?}"
     );
 }
+
+/// Post `body` as a free-text comment against a server that answers nothing,
+/// and assert it is refused as a decision with no request sent.
+async fn assert_comment_refused(body: &str) {
+    let server = MockServer::start().await;
+    let err = gitea_for(&server).comment(body).await.unwrap_err();
+    assert!(
+        matches!(&err, GiteaError::DecisionText { group } if group == GROUP),
+        "{body:?}: got {err:?}"
+    );
+    let reqs = server.received_requests().await.unwrap();
+    assert!(reqs.is_empty(), "{body:?}: sent {} request(s)", reqs.len());
+}
+
+#[tokio::test]
+async fn comment_refuses_each_decision_keyword_before_any_request() {
+    for body in [
+        "@qam-sle-review: LGTM",
+        "@qam-sle-review: approve",
+        "@qam-sle-review: approved",
+        "@qam-sle-review: decline",
+        "@qam-sle-review: declined",
+    ] {
+        assert_comment_refused(body).await;
+    }
+}
+
+#[tokio::test]
+async fn comment_refuses_decision_variants_anywhere_in_the_text() {
+    for body in [
+        "@qam-sle-review: lgtm",
+        "@QAM-SLE-Review: Approve",
+        "   @qam-sle-review: LGTM",
+        "\t@qam-sle-review: decline",
+        "@qam-sle-review : LGTM",
+        "@qam-sle-review:LGTM",
+        "@qam-sle-review:   decline",
+        "tested fine\n@qam-sle-review: LGTM",
+        "tested fine\r\n\r\n  @qam-sle-review: LGTM\r\nthanks",
+        "> @qam-sle-review: LGTM",
+        "```\n@qam-sle-review: LGTM\n```",
+        "ping @qam-sle-review: LGTM",
+    ] {
+        assert_comment_refused(body).await;
+    }
+}
+
+/// Refused on purpose: the keyword is a prefix match, as in the reader.
+#[tokio::test]
+async fn comment_refuses_a_keyword_prefix_that_was_no_decision() {
+    assert_comment_refused("@qam-sle-review: approver list is wrong").await;
+}
+
+#[tokio::test]
+async fn comment_still_posts_text_that_is_no_decision_for_the_group() {
+    for body in [
+        "tested on all refhosts, no regressions",
+        "@qam-sle-review please look",
+        "@qam-sle-review: please look at the second build",
+        "@qam-openqa-review: LGTM",
+        "@qam-sle-openqa-review: LGTM",
+        "qam-sle-review: LGTM",
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(COMMENTS_PATH))
+            .and(wiremock::matchers::body_json(json!({ "body": body })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": 1 })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        gitea_for(&server)
+            .comment(body)
+            .await
+            .unwrap_or_else(|e| panic!("{body:?}: {e}"));
+    }
+}
