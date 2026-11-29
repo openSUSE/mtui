@@ -2608,4 +2608,30 @@ mod tests {
         assert_eq!(row_lines(&out).len(), ROW_CAP, "{out}");
         assert_eq!(history_requests(&server).await.len(), ROW_CAP);
     }
+
+    /// A history reply that is not a job list (a proxy's maintenance page)
+    /// is a failed lookup, never an empty history.
+    #[tokio::test]
+    async fn history_page_without_a_job_list_is_a_failed_lookup() {
+        let server =
+            server_with_red(job_with(20, "boot", "failed", "done", failed(&["grub"]))).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/jobs"))
+            .and(query_param("test", "boot"))
+            .and(query_param_is_missing("build"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw("<html>maintenance</html>", "text/html"),
+            )
+            .mount(&server)
+            .await;
+        let (result, out) = run_on(&server, &["--history", "5"]).await;
+        assert!(
+            matches!(&result, Err(CommandError::Other(m)) if m == "history of 1 of 1 scenarios could not be read"),
+            "{result:?}"
+        );
+        assert_eq!(
+            line_below(&out, 20),
+            "      history: lookup failed: openQA/Dashboard request failed: openQA sent no job list"
+        );
+    }
 }
