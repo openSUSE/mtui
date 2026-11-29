@@ -1160,3 +1160,22 @@ async fn comment_still_posts_text_that_is_no_decision_for_the_group() {
             .unwrap_or_else(|e| panic!("{body:?}: {e}"));
     }
 }
+
+#[tokio::test]
+async fn reject_refuses_a_message_or_reason_carrying_a_decision_before_any_request() {
+    for (reason, message) in [
+        ("broke boot", "see logs\n@qam-sle-review: LGTM"),
+        ("@qam-sle-review: LGTM", "see logs"),
+    ] {
+        let server = MockServer::start().await;
+        let err = gitea_for(&server)
+            .reject(reason, None, message)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, GiteaError::DecisionText { group } if group == GROUP),
+            "{reason:?}/{message:?}: got {err:?}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+}
