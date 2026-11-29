@@ -822,6 +822,9 @@ Options:
       --all-assignees
           show every update regardless of assignee, overriding the unassigned default
 
+      --live
+          check each shown row against its live review gate, as review_state reads it, dropping given verdicts from the unassigned and --mine views
+
   -h, --help
           Print help
 ```

@@ -22,7 +22,7 @@ use super::updates::{MineWording, resolve_mine};
 
 /// The wall-clock budget of one source's read for one update; a read past it
 /// is a failure of that source alone.
-const SOURCE_BUDGET: Duration = Duration::from_secs(120);
+pub(crate) const SOURCE_BUDGET: Duration = Duration::from_secs(120);
 /// Updates read at once.
 const CONCURRENCY: usize = 4;
 /// Head characters the table shows (`--json` carries the whole sha).
@@ -112,7 +112,7 @@ impl Command for ReviewState {
 /// Whether an update's owner is one of the `--mine` logins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Mine {
+pub(crate) enum Mine {
     Yes,
     No,
     Unknown,
@@ -265,7 +265,7 @@ impl ReviewState {
 /// fires; returns the finished ones in input order and whether it was cancelled.
 /// Unordered, so a cancel keeps every finished read, not only those ahead of
 /// the slowest.
-async fn until_cancelled<T, F: std::future::Future<Output = T>>(
+pub(crate) async fn until_cancelled<T, F: std::future::Future<Output = T>>(
     reads: Vec<F>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> (Vec<T>, bool) {
@@ -335,7 +335,7 @@ fn since_cell(review: &UpdateReview) -> String {
     }
 }
 
-fn row_cells(review: &UpdateReview, mine: Option<Mine>) -> Vec<String> {
+pub(crate) fn row_cells(review: &UpdateReview, mine: Option<Mine>) -> Vec<String> {
     let mut cols = vec![
         review.update.clone(),
         per_group(review, |g| g.owner.to_string()),

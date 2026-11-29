@@ -400,7 +400,51 @@ updates --status all          # every status and assignee
 updates -F Rating -F 'Assigned Roles' -F 'Unassigned Roles'  # osc-qam field names
 updates --json                # the raw TeReGen rows, for scripting
 updates --embargoed yes       # only updates the QEM Dashboard marks embargoed
+updates --live --limit 10     # the shown rows checked against Gitea and OBS
 ```
+
+TeReGen's record lags the review gate: an update whose verdict was already
+given can still be listed in testing, and an assignment can be missing or name
+someone else. `--live` reads each shown row (after `--limit`/`--offset`) the
+way `review_state` does — the Gitea or OBS gate plus the template status per
+row, four rows at a time — and adds its `owner`, `gate`, `since`, `created` and
+`template`:
+
+- A row is judged on the `-G` groups, else on the qam groups TeReGen lists it
+  for; automation groups (`qam-auto`, `qam-openqa`) never count. A pull
+  request is read for each of those groups (for `qam-sle` when the row names
+  none). The row is concluded only when every one of them was read: a group
+  the read does not return fails the row.
+- A row's verdict is no longer owed when every judged group gave it
+  (approved, changes requested or accepted, a verdict outranking a closed
+  pull request), or when the OBS request left review. In the default
+  unassigned view and with `--mine` such rows are dropped, and a `dropped N
+  rows …` line counts them by reason and says how to list them. With
+  `--assignee`, `--all-assignees` or another `--status` every row stays, with
+  its gate.
+- A group with no review (a team request alone included) is not a verdict,
+  and groups that disagree are not one either: such a row is listed under
+  `Not concluded`, never dropped and never free.
+- In the unassigned view a row whose live read names any holder (an unnamed
+  or disputed one included) is listed apart under `Held, though TeReGen lists
+  them unassigned`: a row is unassigned only when TeReGen and the live read
+  both say so. With `--mine` a row the live read does not give to one of your
+  logins is listed apart the same way.
+- A row whose live read fails (any source, the template status included) is
+  listed apart under `Live read failed` with `?` and the reason; the list
+  prints, then the command fails naming those rows. With `-F`, a row whose
+  OBS fields cannot be read shows them `unavailable` and fails the command
+  after the listing too. A cancel prints the rows already read and starts no
+  `-F` read.
+- Pull requests TeReGen has not ingested yet are not listed: mtui cannot list
+  Gitea pull requests, and `--live` says that the untracked list was not read.
+
+`--live --json` prints one document, `{"summary", "rows", "held",
+"unsettled", "live_failed", "dropped", "untracked", "notes",
+"truncation"?}`. Each row carries a `live` object: its `standing` (`owed`,
+`held`, `given` or `unsettled` with a reason, `failed`), the five cells as
+the row shows them (unknown is `null`, nothing is `"none"`), the typed read
+under `review`, and its `failures`.
 
 `--mine` asks for the logins your review actions are recorded under: the
 `user` of the oscrc section for `[obs] api_url` (read even when the section

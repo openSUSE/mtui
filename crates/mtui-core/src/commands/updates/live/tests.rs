@@ -1,0 +1,1014 @@
+use super::super::Updates;
+use super::*;
+use crate::command::Command;
+use crate::commands::testkit::teregen::{document_json, write_oscrc};
+use crate::commands::testkit::{Buffer, NoOscrc, empty_session, matches};
+use serde_json::json;
+use wiremock::matchers::{method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const HEAD: &str = "0123456789abcdef0123";
+
+fn ts(day: u32) -> String {
+    format!("2026-01-{day:02}T00:00:00+00:00")
+}
+
+fn slfo(n: u64) -> String {
+    format!("SUSE:SLFO:1.2:{n}")
+}
+
+fn slfo_row(n: u64) -> Value {
+    json!({"priority": 100 - n, "status": "testing", "kind": "SLFO",
+           "id": slfo(n), "review_groups": ["qam-sle", "qam-openqa"]})
+}
+
+/// An SLFO row TeReGen lists for `groups`.
+fn slfo_row_for(n: u64, groups: &[&str]) -> Value {
+    let mut row = slfo_row(n);
+    row["review_groups"] = json!(groups);
+    row
+}
+
+fn session_at(server: &MockServer) -> (Session, Buffer) {
+    let (mut session, buf) = empty_session();
+    session.config.teregen_api = server.uri();
+    session.config.teregen_api_v2 = format!("{}/v2", server.uri());
+    session.config.gitea_url = server.uri();
+    session.config.gitea_token = "tok".to_owned();
+    session.config.obs_api_url = server.uri();
+    (session, buf)
+}
+
+async fn get(server: &MockServer, at: &str, response: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path(at))
+        .respond_with(response)
+        .mount(server)
+        .await;
+}
+
+fn ok(body: Value) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(body)
+}
+
+async fn mount_queue(server: &MockServer, rows: Value) {
+    get(server, "/updates", ok(json!({ "updates": rows }))).await;
+}
+
+async fn mount_status(server: &MockServer, rrid: &str) {
+    get(
+        server,
+        &format!("/reports/{rrid}/status"),
+        ok(json!({"template": true, "minion_state": "finished"})),
+    )
+    .await;
+}
+
+/// Everything an SLFO row's live read asks for: the template status, the
+/// document naming pull request `n`, the pull request in `state`, its one
+/// page of `reviews` (null: every page answers 503) and its `comments`.
+async fn mount_slfo(server: &MockServer, n: u64, state: &str, reviews: Value, comments: Value) {
+    let rrid = slfo(n);
+    mount_status(server, &rrid).await;
+    let origin = format!(
+        r#""origin": {{"api": "{}/api/v1/repos/products/SLFO/pulls/{n}", "commit": "{HEAD}"}}"#,
+        server.uri()
+    );
+    let doc = document_json(&rrid, "slfo").replace(r#""origin": {}"#, &origin);
+    get(
+        server,
+        &format!("/v2/reports/{rrid}"),
+        ResponseTemplate::new(200).set_body_string(doc),
+    )
+    .await;
+    let pr = format!("/api/v1/repos/products/SLFO/pulls/{n}");
+    get(
+        server,
+        &pr,
+        ok(
+            json!({"state": state, "created_at": ts(1), "head": {"sha": HEAD},
+                  "base": {"ref": "main"}}),
+        ),
+    )
+    .await;
+    if reviews.is_null() {
+        get(server, &format!("{pr}/reviews"), ResponseTemplate::new(503)).await;
+    }
+    for (page, body) in [("1", reviews), ("2", json!([]))] {
+        Mock::given(method("GET"))
+            .and(path(format!("{pr}/reviews")))
+            .and(query_param("page", page))
+            .respond_with(ok(body))
+            .mount(server)
+            .await;
+    }
+    get(
+        server,
+        &format!("/api/v1/repos/products/SLFO/issues/{n}/comments"),
+        ok(comments),
+    )
+    .await;
+}
+
+/// One review by `group`'s review login.
+fn review_by(id: i64, group: &str, state: &str) -> Value {
+    json!({"id": id, "state": state, "dismissed": false, "stale": false,
+           "commit_id": HEAD, "submitted_at": ts(3),
+           "user": {"login": format!("{group}-review")}})
+}
+
+fn review(state: &str) -> Value {
+    json!([review_by(3, "qam-sle", state)])
+}
+
+fn assigned_to(user: &str) -> Value {
+    json!([{"body": mtui_datasources::assign_marker(user, "qam-sle"), "updated_at": ts(2)}])
+}
+
+async fn run(session: &mut Session, argv: &[&str]) -> CommandResult {
+    Updates.call(session, &matches(&Updates, argv)).await
+}
+
+async fn paths(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.url.path().to_owned())
+        .collect()
+}
+
+fn line_with<'a>(out: &'a str, needle: &str) -> &'a str {
+    out.lines()
+        .find(|l| l.contains(needle))
+        .unwrap_or_else(|| panic!("no line with {needle}: {out}"))
+}
+
+/// The indented lines right after `header`.
+fn section(out: &str, header: &str) -> String {
+    let (_, rest) = out
+        .split_once(header)
+        .unwrap_or_else(|| panic!("no section {header}: {out}"));
+    rest.lines()
+        .take_while(|l| l.starts_with("  "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Without `--live` nothing beyond the one queue query is sent and the
+/// listing is the plain one, though every live source is mounted.
+#[tokio::test]
+async fn without_live_the_output_and_the_requests_are_unchanged() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(7)])).await;
+    mount_slfo(&server, 7, "open", review("APPROVED"), json!([])).await;
+    for argv in [&[][..], &["-F", "Rating"], &["--json"]] {
+        let (mut session, buf) = session_at(&server);
+        run(&mut session, argv).await.unwrap();
+        let want = match argv.first() {
+            None => "Update queue (1):\n  prio=93    testing    SLFO         -           \
+                     SUSE:SLFO:1.2:7 assignee=unassigned\n"
+                .to_owned(),
+            Some(&"-F") => "Update queue (1):\n  Rating: -\n".to_owned(),
+            Some(_) => format!(
+                "{}\n",
+                serde_json::to_string_pretty(&json!([slfo_row(7)])).unwrap()
+            ),
+        };
+        assert_eq!(buf.contents(), want, "{argv:?}");
+    }
+    assert_eq!(paths(&server).await, ["/updates", "/updates", "/updates"]);
+}
+
+/// The default view drops the approved and the closed pull request, says
+/// why and how to see them, and keeps the owed one with its live cells.
+#[tokio::test]
+async fn given_verdicts_are_dropped_and_counted() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(7), slfo_row(8), slfo_row(9)])).await;
+    mount_slfo(&server, 7, "open", review("REQUEST_REVIEW"), json!([])).await;
+    mount_slfo(&server, 8, "open", review("APPROVED"), json!([])).await;
+    mount_slfo(&server, 9, "closed", review("REQUEST_REVIEW"), json!([])).await;
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live"]).await.unwrap();
+    let out = buf.contents();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines[0],
+        "live: read 3 of 3 shown rows: 1 owed, 0 held, 2 given, 0 not concluded, 0 failed"
+    );
+    assert_eq!(
+        lines[1],
+        "dropped 2 rows whose verdict is no longer owed: 1 approved, 1 pull request closed; \
+         list them with --all-assignees --live"
+    );
+    assert!(
+        lines[2].starts_with("the untracked list was not read: "),
+        "{out}"
+    );
+    assert_eq!(lines[3], "Update queue (1):");
+    assert!(lines[4].contains("SUSE:SLFO:1.2:7"), "{out}");
+    assert!(
+        lines[4].ends_with(&format!(
+            "owner=- gate=owed since={} created={} template=current",
+            ts(3),
+            ts(1)
+        )),
+        "{out}"
+    );
+    assert_eq!(lines.len(), 5, "{out}");
+}
+
+/// A comment-only review leaves the verdict owed: the row stays.
+#[tokio::test]
+async fn a_comment_only_review_is_owed_and_kept() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(7)])).await;
+    mount_slfo(&server, 7, "open", review("COMMENT"), json!([])).await;
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live"]).await.unwrap();
+    let out = buf.contents();
+    let queue = section(&out, "Update queue (1):\n");
+    assert!(
+        line_with(&queue, "SUSE:SLFO:1.2:7").contains("gate=owed"),
+        "{out}"
+    );
+}
+
+/// No review of the group (only a team request) is not a verdict: the row
+/// is neither dropped nor free, but listed as not concluded.
+#[tokio::test]
+async fn no_review_of_the_group_is_kept_not_dropped() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(7)])).await;
+    let team = json!([{"id": 4, "state": "REQUEST_REVIEW", "dismissed": false,
+                       "stale": false, "team": {"name": "qam"}}]);
+    mount_slfo(&server, 7, "open", team, json!([])).await;
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live"]).await.unwrap();
+    let out = buf.contents();
+    assert!(
+        out.contains("\ndropped 0 rows whose verdict is no longer owed\n"),
+        "{out}"
+    );
+    assert!(out.contains("\nUpdate queue (0):\n"), "{out}");
+    let unsettled = section(&out, "Not concluded, see each gate (1):\n");
+    assert!(
+        line_with(&unsettled, "SUSE:SLFO:1.2:7").contains("gate=-"),
+        "{out}"
+    );
+}
+
+/// `--all-assignees` and `--assignee` keep the given row and show its gate;
+/// nothing is dropped and no dropped line is printed.
+#[tokio::test]
+async fn every_assignee_view_keeps_given_rows() {
+    let server = MockServer::start().await;
+    let mut row = slfo_row(8);
+    row["assignee"] = json!("alice");
+    mount_queue(&server, json!([row])).await;
+    mount_slfo(&server, 8, "open", review("APPROVED"), assigned_to("alice")).await;
+    for flag in ["--all-assignees", "--assignee=alice"] {
+        let (mut session, buf) = session_at(&server);
+        run(&mut session, &["--live", flag]).await.unwrap();
+        let out = buf.contents();
+        assert!(!out.contains("dropped"), "{flag}: {out}");
+        assert!(
+            line_with(&out, "SUSE:SLFO:1.2:8").contains("owner=alice gate=approved"),
+            "{flag}: {out}"
+        );
+    }
+}
+
+/// `--mine` drops a verdict already given, keeps the owed one held by the
+/// login it asked for, and lists apart the one the live read gives to bob.
+#[tokio::test]
+#[serial_test::serial(osc_config_env)]
+async fn mine_drops_given_verdicts_and_lists_others_apart() {
+    let _guard = NoOscrc::set();
+    let server = MockServer::start().await;
+    get(&server, "/api/v1/user", ok(json!({"login": "alice"}))).await;
+    mount_queue(&server, json!([slfo_row(7), slfo_row(8), slfo_row(9)])).await;
+    for (n, state, holder) in [
+        (7, "REQUEST_REVIEW", "alice"),
+        (8, "REQUEST_CHANGES", "alice"),
+        (9, "REQUEST_REVIEW", "bob"),
+    ] {
+        mount_slfo(&server, n, "open", review(state), assigned_to(holder)).await;
+    }
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live", "--mine"]).await.unwrap();
+    let out = buf.contents();
+    assert!(
+        out.contains(
+            "\ndropped 1 row whose verdict is no longer owed: 1 changes requested; list them \
+             with --assignee <login> --live\n"
+        ),
+        "{out}"
+    );
+    let queue = section(&out, "Update queue (1):\n");
+    assert!(
+        line_with(&queue, "SUSE:SLFO:1.2:7").contains("owner=alice"),
+        "{out}"
+    );
+    let apart = section(&out, "Not held by you by the live read (1):\n");
+    assert!(
+        line_with(&apart, "SUSE:SLFO:1.2:9").contains("owner=bob"),
+        "{out}"
+    );
+    assert!(!out.contains("SUSE:SLFO:1.2:8"), "{out}");
+}
+
+/// TeReGen lists both unassigned; the live read names a holder for one and
+/// an unnamed holder for the other, so neither is in the pickup queue.
+#[tokio::test]
+async fn a_holder_teregen_does_not_record_is_held_never_free() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(7), slfo_row(8)])).await;
+    mount_slfo(
+        &server,
+        7,
+        "open",
+        review("REQUEST_REVIEW"),
+        assigned_to("bob"),
+    )
+    .await;
+    mount_slfo(
+        &server,
+        8,
+        "open",
+        review("REQUEST_REVIEW"),
+        assigned_to(""),
+    )
+    .await;
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live"]).await.unwrap();
+    let out = buf.contents();
+    assert!(
+        out.starts_with(
+            "live: read 2 of 2 shown rows: 0 owed, 2 held, 0 given, 0 not concluded, 0 failed\n"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("\nUpdate queue (0):\n"), "{out}");
+    let held = section(&out, "Held, though TeReGen lists them unassigned (2):\n");
+    assert!(
+        line_with(&held, "SUSE:SLFO:1.2:7").contains("owner=bob"),
+        "{out}"
+    );
+    assert!(
+        line_with(&held, "SUSE:SLFO:1.2:8").contains("owner=?"),
+        "{out}"
+    );
+}
+
+async fn failing_server() -> MockServer {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(7), slfo_row(10)])).await;
+    mount_slfo(&server, 7, "open", review("REQUEST_REVIEW"), json!([])).await;
+    mount_slfo(&server, 10, "open", Value::Null, json!([])).await;
+    server
+}
+
+/// A failed read keeps the row apart with `?`, is neither dropped nor free,
+/// and fails the command after the listing.
+#[tokio::test]
+async fn a_failed_read_is_listed_with_unknowns_and_fails() {
+    let server = failing_server().await;
+    let (mut session, buf) = session_at(&server);
+    let err = run(&mut session, &["--live"]).await.unwrap_err();
+    let out = buf.contents();
+    assert!(
+        out.starts_with(
+            "live: read 2 of 2 shown rows: 1 owed, 0 held, 0 given, 0 not concluded, 1 failed\n"
+        ),
+        "{out}"
+    );
+    let queue = section(&out, "Update queue (1):\n");
+    assert!(!queue.contains("SUSE:SLFO:1.2:10"), "{out}");
+    let failed = section(&out, "Live read failed (1):\n");
+    assert!(
+        line_with(&failed, "SUSE:SLFO:1.2:10").contains("owner=? gate=?"),
+        "{out}"
+    );
+    assert!(
+        out.contains("could not read:\n  SUSE:SLFO:1.2:10: gitea: "),
+        "{out}"
+    );
+    assert!(
+        matches!(&err, CommandError::Other(m) if m == "the live read failed for 1 shown row: \
+            SUSE:SLFO:1.2:10; listed with ?, neither dropped nor counted as free"),
+        "{err:?}"
+    );
+}
+
+/// `--json` is one document, summary first, the row's cells as it shows
+/// them (unknown as null), the failed row under `live_failed`, and the call
+/// still fails.
+#[tokio::test]
+async fn json_is_one_document_and_carries_live_failed() {
+    let server = failing_server().await;
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live", "--json"]).await.unwrap_err();
+    let raw = buf.contents();
+    assert!(raw.starts_with("{\n  \"summary\": {"), "{raw}");
+    let doc: Value = serde_json::from_str(&raw).expect("one JSON document");
+    assert_eq!(doc["summary"]["failed"], 1);
+    assert_eq!(doc["summary"]["owed"], 1);
+    assert_eq!(doc["rows"].as_array().unwrap().len(), 1);
+    let live = &doc["rows"][0]["live"];
+    assert_eq!(doc["rows"][0]["id"], slfo(7));
+    assert_eq!(live["standing"], json!({"status": "owed"}));
+    assert_eq!(live["owner"], "none");
+    assert_eq!(live["gate"], "owed");
+    assert_eq!(live["since"], ts(3));
+    assert_eq!(live["created"], ts(1));
+    assert_eq!(live["template"], "current");
+    assert_eq!(live["review"]["template"], json!({"status": "current"}));
+    let failed = &doc["live_failed"][0];
+    assert_eq!(failed["id"], slfo(10));
+    assert_eq!(failed["live"]["standing"], json!({"status": "failed"}));
+    assert_eq!(failed["live"]["owner"], Value::Null);
+    assert_eq!(failed["live"]["gate"], Value::Null);
+    assert_eq!(failed["live"]["failures"][0]["source"], "gitea");
+    assert_eq!(doc["untracked"], "not_read");
+}
+
+/// A dropped row in `--json` is named with its reason and counted.
+#[tokio::test]
+async fn json_names_the_dropped_rows() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(8)])).await;
+    mount_slfo(&server, 8, "open", review("APPROVED"), json!([])).await;
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live", "--json"]).await.unwrap();
+    let doc: Value = serde_json::from_str(&buf.contents()).unwrap();
+    assert_eq!(
+        doc["dropped"],
+        json!([{"id": slfo(8), "reason": "approved"}])
+    );
+    assert_eq!(doc["summary"]["dropped_by_reason"], json!({"approved": 1}));
+    assert_eq!(doc["rows"], json!([]));
+}
+
+/// `-F` cannot ride `--json`, live or not, so `--live --json` reads no OBS
+/// `-F` field.
+#[test]
+fn json_refuses_fields_with_live() {
+    let cmd = Updates.configure(clap::Command::new("updates").no_binary_name(true));
+    assert!(
+        cmd.try_get_matches_from(["--live", "--json", "-F", "Comments"])
+            .is_err()
+    );
+}
+
+/// `-G` with a group of its own: the pull request is read for that group,
+/// so its owed review keeps the row; the default group is not asked.
+#[tokio::test]
+async fn a_g_group_is_read_for_that_group() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row_for(8, &["qam-cloud"])])).await;
+    let reviews = json!([
+        review_by(3, "qam-sle", "APPROVED"),
+        review_by(4, "qam-cloud", "REQUEST_REVIEW")
+    ]);
+    let comments = json!([{"body": mtui_datasources::assign_marker("carol", "qam-sle"),
+                           "updated_at": ts(2)}]);
+    mount_slfo(&server, 8, "open", reviews, comments).await;
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live", "-G", "qam-cloud-review"])
+        .await
+        .unwrap();
+    let out = buf.contents();
+    let queue = section(&out, "Update queue (1):\n");
+    assert!(
+        line_with(&queue, "SUSE:SLFO:1.2:8").contains("owner=- gate=owed"),
+        "{out}"
+    );
+}
+
+/// A row listed for two tester groups is read for both: one owes, one gave
+/// its verdict, so it is not concluded rather than judged on qam-sle alone.
+#[tokio::test]
+async fn every_wanted_group_decides_a_gitea_row() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row_for(8, &["qam-sle", "qam-cloud"])])).await;
+    let reviews = json!([
+        review_by(3, "qam-sle", "APPROVED"),
+        review_by(4, "qam-cloud", "REQUEST_REVIEW")
+    ]);
+    mount_slfo(&server, 8, "open", reviews, json!([])).await;
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live", "--json"]).await.unwrap();
+    let doc: Value = serde_json::from_str(&buf.contents()).unwrap();
+    assert_eq!(doc["dropped"], json!([]));
+    assert_eq!(doc["rows"], json!([]));
+    assert_eq!(
+        doc["unsettled"][0]["live"]["standing"],
+        json!({"status": "unsettled", "reason": "groups_disagree"})
+    );
+    let groups: Vec<&Value> = doc["unsettled"][0]["live"]["review"]["reviews"]["value"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| &g["group"])
+        .collect();
+    assert_eq!(groups, [&json!("qam-sle"), &json!("qam-cloud")]);
+}
+
+/// Two groups' verdicts given, one approved and one owed on a closed pull
+/// request: the verdict outranks the closure in the reason.
+#[tokio::test]
+async fn a_given_verdict_outranks_a_closed_pull_request() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row_for(8, &["qam-cloud", "qam-sle"])])).await;
+    let reviews = json!([
+        review_by(3, "qam-sle", "APPROVED"),
+        review_by(4, "qam-cloud", "REQUEST_REVIEW")
+    ]);
+    mount_slfo(&server, 8, "closed", reviews, json!([])).await;
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live", "--json"]).await.unwrap();
+    let doc: Value = serde_json::from_str(&buf.contents()).unwrap();
+    assert_eq!(
+        doc["dropped"],
+        json!([{"id": slfo(8), "reason": "approved"}])
+    );
+}
+
+/// Only the row `--limit`/`--offset` shows is read.
+#[tokio::test]
+async fn only_the_shown_rows_are_read() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(7), slfo_row(8), slfo_row(9)])).await;
+    for n in [7, 8, 9] {
+        mount_slfo(&server, n, "open", review("REQUEST_REVIEW"), json!([])).await;
+    }
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live", "--limit", "1", "--offset", "1"])
+        .await
+        .unwrap();
+    assert!(
+        buf.contents().contains("live: read 1 of 1 shown row: "),
+        "{}",
+        buf.contents()
+    );
+    let seen = paths(&server).await;
+    assert!(seen.iter().any(|p| p.ends_with("/pulls/8")), "{seen:?}");
+    assert!(
+        seen.iter().all(|p| !p.contains("SLFO:1.2:7")
+            && !p.contains("SLFO:1.2:9")
+            && !p.ends_with("/pulls/7")
+            && !p.ends_with("/pulls/9")),
+        "{seen:?}"
+    );
+}
+
+fn obs_row(n: u64, groups: &[&str]) -> Value {
+    json!({"priority": 1, "status": "testing", "kind": "Maintenance",
+           "id": format!("SUSE:Maintenance:1:{n}"), "review_groups": groups})
+}
+
+/// OBS request `n` in `state` with `reviews`, its comments answering
+/// `comments`, and its template status.
+async fn mount_obs(server: &MockServer, n: u64, state: &str, reviews: &str, comments: u16) {
+    let body = format!(
+        "<request id='{n}'><action type='maintenance_release'>\
+         <source project='SUSE:Maintenance:1' package='p'/></action>\
+         <state name='{state}' when='2026-09-02T07:25:47' created='2026-09-01T00:33:57'/>\
+         {reviews}</request>"
+    );
+    get(
+        server,
+        &format!("/request/{n}"),
+        ResponseTemplate::new(200).set_body_string(body),
+    )
+    .await;
+    get(
+        server,
+        &format!("/comments/request/{n}"),
+        ResponseTemplate::new(comments).set_body_string("<comments/>"),
+    )
+    .await;
+    mount_status(server, &format!("SUSE:Maintenance:1:{n}")).await;
+}
+
+const OPEN: &str = "<review state='new' by_group='qam-sle'/>";
+/// qam-sle accepted by alice, no user review open; qam-manager still new.
+const SLE_ACCEPTED_MANAGER_NEW: &str = "<review state='accepted' by_group='qam-sle'>\
+    <history who='alice' when='2026-09-01T00:33:57'>\
+    <description>Review got accepted</description></history></review>\
+    <review state='new' by_group='qam-manager'/>";
+
+/// With an oscrc for `server`, runs `argv` and returns the output, the
+/// result and the paths `server` saw.
+async fn run_obs(server: &MockServer, argv: &[&str]) -> (String, CommandResult, Vec<String>) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let _guard = NoOscrc::set_to(&write_oscrc(dir.path(), server));
+    let (mut session, buf) = session_at(server);
+    let result = run(&mut session, argv).await;
+    (buf.contents(), result, paths(server).await)
+}
+
+/// An OBS row listed for qam-sle and qam-manager, accepted by one and new
+/// for the other: not concluded by default, given for `-G qam-sle`, owed for
+/// `-G qam-manager`.
+#[tokio::test]
+#[serial_test::serial(osc_config_env)]
+async fn an_obs_row_is_judged_on_its_wanted_groups() {
+    let server = MockServer::start().await;
+    mount_queue(
+        &server,
+        json!([obs_row(11, &["qam-sle", "qam-openqa", "qam-manager"])]),
+    )
+    .await;
+    mount_obs(&server, 11, "review", SLE_ACCEPTED_MANAGER_NEW, 200).await;
+    let (out, result, _) = run_obs(&server, &["--live"]).await;
+    result.unwrap();
+    assert!(out.contains("\nUpdate queue (0):\n"), "{out}");
+    let unsettled = section(&out, "Not concluded, see each gate (1):\n");
+    assert!(unsettled.contains("SUSE:Maintenance:1:11"), "{out}");
+
+    let (out, result, _) = run_obs(&server, &["--live", "-G", "qam-sle"]).await;
+    result.unwrap();
+    assert!(
+        out.contains("dropped 1 row whose verdict is no longer owed: 1 accepted;"),
+        "{out}"
+    );
+
+    let (out, result, _) = run_obs(&server, &["--live", "-G", "qam-manager"]).await;
+    result.unwrap();
+    let queue = section(&out, "Update queue (1):\n");
+    assert!(queue.contains("SUSE:Maintenance:1:11"), "{out}");
+}
+
+/// `-F` with `--live`: the dropped row costs no OBS `-F` read, the kept one
+/// carries its OBS field and its live lines.
+#[tokio::test]
+#[serial_test::serial(osc_config_env)]
+async fn field_reads_skip_dropped_rows() {
+    let server = MockServer::start().await;
+    mount_queue(
+        &server,
+        json!([obs_row(11, &["qam-sle"]), obs_row(12, &["qam-sle"])]),
+    )
+    .await;
+    mount_obs(&server, 11, "review", OPEN, 200).await;
+    mount_obs(&server, 12, "accepted", OPEN, 200).await;
+    let (out, result, seen) = run_obs(&server, &["--live", "-F", "Package-Streams"]).await;
+    result.unwrap();
+    assert!(
+        out.contains("Update queue (1):\n  Package-Streams: p\n  Owner: -\n  Gate: new\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("dropped 1 row whose verdict is no longer owed: 1 request left review;"),
+        "{out}"
+    );
+    assert!(
+        seen.contains(&"/comments/request/11".to_owned()),
+        "{seen:?}"
+    );
+    assert!(
+        !seen.contains(&"/comments/request/12".to_owned()),
+        "{seen:?}"
+    );
+}
+
+/// A refused `-F` read still prints the live listing, marks the field
+/// unavailable and fails the call after it, naming the row.
+#[tokio::test]
+#[serial_test::serial(osc_config_env)]
+async fn a_refused_field_read_prints_the_listing_then_fails() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([obs_row(11, &["qam-sle"])])).await;
+    mount_obs(&server, 11, "review", OPEN, 500).await;
+    let (out, result, _) = run_obs(&server, &["--live", "-F", "Comments"]).await;
+    assert!(
+        out.contains("Update queue (1):\n  Comments: unavailable\n  Owner: -\n"),
+        "{out}"
+    );
+    let err = result.unwrap_err();
+    assert!(
+        matches!(&err, CommandError::Other(m) if m == "the -F fields read from OBS are \
+            unavailable for 1 shown row: SUSE:Maintenance:1:11"),
+        "{err:?}"
+    );
+}
+
+/// OBS refuses the `-F` read of every row (the bare request document) while
+/// the live read (`withfullhistory`) answers: the listing still prints, the
+/// fields read `unavailable`, and the call fails after it.
+#[tokio::test]
+#[serial_test::serial(osc_config_env)]
+async fn a_refusal_of_every_field_read_still_prints_the_listing() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([obs_row(11, &["qam-sle"])])).await;
+    let body = "<request id='11'><action type='maintenance_release'>\
+        <source project='SUSE:Maintenance:1' package='p'/></action>\
+        <state name='review' when='2026-09-02T07:25:47' created='2026-09-01T00:33:57'/>\
+        <review state='new' by_group='qam-sle'/></request>";
+    Mock::given(method("GET"))
+        .and(path("/request/11"))
+        .and(query_param("withfullhistory", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+    get(&server, "/request/11", ResponseTemplate::new(500)).await;
+    mount_status(&server, "SUSE:Maintenance:1:11").await;
+    let (out, result, _) = run_obs(&server, &["--live", "-F", "Issues"]).await;
+    assert!(
+        out.contains("Update queue (1):\n  Issues: unavailable\n  Owner: -\n  Gate: new\n"),
+        "{out}"
+    );
+    let err = result.unwrap_err();
+    assert!(
+        matches!(&err, CommandError::Other(m) if m == "the -F fields read from OBS are \
+            unavailable for 1 shown row: SUSE:Maintenance:1:11"),
+        "{err:?}"
+    );
+}
+
+/// Cancels `token` as the request arrives and never answers in time: a cancel
+/// caused by the read, not by a timer. The delay is never waited for.
+struct CancelOnRequest {
+    token: tokio_util::sync::CancellationToken,
+}
+
+impl wiremock::Respond for CancelOnRequest {
+    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+        self.token.cancel();
+        ok(json!({"template": true})).set_delay(std::time::Duration::from_secs(30))
+    }
+}
+
+/// Row 7's template status read cancels the session as it arrives.
+async fn mount_cancel(server: &MockServer, session: &mut Session) {
+    let token = tokio_util::sync::CancellationToken::new();
+    session.set_cancel_token(token.clone());
+    Mock::given(method("GET"))
+        .and(path(format!("/reports/{}/status", slfo(7))))
+        .respond_with(CancelOnRequest { token })
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn a_cancel_alone_is_cancelled() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(7)])).await;
+    let (mut session, buf) = session_at(&server);
+    mount_cancel(&server, &mut session).await;
+    let err = run(&mut session, &["--live"]).await.unwrap_err();
+    assert!(
+        matches!(&err, CommandError::Cancelled(m)
+            if m == "live read cancelled after reading 0 of 1 shown row"),
+        "{err:?}"
+    );
+    assert!(
+        buf.contents()
+            .starts_with("live: cancelled after reading 0 of 1 shown row; "),
+        "{}",
+        buf.contents()
+    );
+}
+
+/// A row naming no RRID fails at once; that failure outranks the later cancel.
+#[tokio::test]
+async fn a_failure_before_a_cancel_outranks_it() {
+    let server = MockServer::start().await;
+    let idless = json!({"priority": 1, "status": "testing", "kind": "SLFO"});
+    mount_queue(&server, json!([slfo_row(7), idless])).await;
+    let (mut session, buf) = session_at(&server);
+    mount_cancel(&server, &mut session).await;
+    let err = run(&mut session, &["--live"]).await.unwrap_err();
+    assert!(
+        matches!(&err, CommandError::Other(m) if m == "the live read failed for 1 shown row: \
+            ?; listed with ?, neither dropped nor counted as free; cancelled after reading \
+            1 of 2 shown rows"),
+        "{err:?}"
+    );
+    assert!(
+        buf.contents()
+            .contains("  ?: teregen: the queue row names no RRID to read"),
+        "{}",
+        buf.contents()
+    );
+}
+
+/// Reads run four at a time, so row 7 (fifth) starts only once OBS row 11
+/// has finished; rows 1..3 never answer. Row 7's arrival cancels: row 11 was
+/// read and is printed, and its `-F` field is not read after the cancel.
+#[tokio::test]
+#[serial_test::serial(osc_config_env)]
+async fn a_row_read_before_a_cancel_is_printed_and_no_field_read_follows() {
+    let server = MockServer::start().await;
+    mount_queue(
+        &server,
+        json!([
+            obs_row(11, &["qam-sle"]),
+            slfo_row(1),
+            slfo_row(2),
+            slfo_row(3),
+            slfo_row(7)
+        ]),
+    )
+    .await;
+    mount_obs(&server, 11, "review", OPEN, 200).await;
+    for n in [1, 2, 3] {
+        get(
+            &server,
+            &format!("/reports/{}/status", slfo(n)),
+            ok(json!({"template": true})).set_delay(std::time::Duration::from_secs(30)),
+        )
+        .await;
+    }
+    let dir = tempfile::TempDir::new().unwrap();
+    let _guard = NoOscrc::set_to(&write_oscrc(dir.path(), &server));
+    let (mut session, buf) = session_at(&server);
+    mount_cancel(&server, &mut session).await;
+    let err = run(&mut session, &["--live", "-F", "Comments"])
+        .await
+        .unwrap_err();
+    let out = buf.contents();
+    assert!(
+        matches!(&err, CommandError::Cancelled(m)
+            if m == "live read cancelled after reading 1 of 5 shown rows"),
+        "{err:?}"
+    );
+    assert!(
+        out.contains("Update queue (1):\n  Comments: unavailable\n  Owner: -\n  Gate: new\n"),
+        "{out}"
+    );
+    assert!(
+        !paths(&server)
+            .await
+            .contains(&"/comments/request/11".to_owned()),
+        "{out}"
+    );
+}
+
+/// An empty queue still says the untracked list was not read.
+#[tokio::test]
+async fn an_empty_queue_says_the_untracked_list_was_not_read() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([])).await;
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live"]).await.unwrap();
+    assert_eq!(
+        buf.contents(),
+        format!("No updates in the queue\nthe untracked list was not read: {UNTRACKED_NOT_READ}\n")
+    );
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live", "--json"]).await.unwrap();
+    let doc: Value = serde_json::from_str(&buf.contents()).unwrap();
+    assert_eq!(doc["untracked"], "not_read");
+    assert_eq!(doc["summary"]["shown"], 0);
+}
+
+fn group(name: &str, owner: Owner, gate: Gate) -> GroupReview {
+    GroupReview {
+        group: name.to_owned(),
+        automated: false,
+        owner,
+        gate,
+        since: Field::None,
+    }
+}
+
+fn known(state: GateState) -> Gate {
+    Gate::Known {
+        state,
+        stale: false,
+        closed: false,
+    }
+}
+
+fn standing(groups: &[GroupReview], wanted: Option<&[String]>) -> Result<Standing, String> {
+    judge(groups, wanted, true).map(|j| j.standing)
+}
+
+#[test]
+fn judge_reads_each_gate_and_owner() {
+    let alice = || Owner::Known {
+        login: "alice".to_owned(),
+    };
+    let disputed = Owner::Disputed {
+        hold: None,
+        history: vec!["bob".to_owned()],
+    };
+    let cases = [
+        (
+            group("qam-sle", Owner::None, known(GateState::New)),
+            Standing::Owed,
+        ),
+        (
+            group("qam-sle", alice(), known(GateState::Assigned)),
+            Standing::Held,
+        ),
+        (
+            group("qam-sle", disputed, known(GateState::Owed)),
+            Standing::Held,
+        ),
+        (
+            group("qam-sle", Owner::None, known(GateState::Accepted)),
+            Standing::Given(Given::Accepted),
+        ),
+        (
+            group("qam-sle", Owner::None, Gate::None),
+            Standing::Unsettled(Unsettled::NoReview),
+        ),
+        (
+            group("qam-sle", alice(), known(GateState::ChangesRequested)),
+            Standing::Given(Given::ChangesRequested),
+        ),
+    ];
+    for (g, want) in cases {
+        assert_eq!(standing(std::slice::from_ref(&g), None), Ok(want), "{g:?}");
+    }
+    let mut auto = group("qam-openqa", Owner::None, known(GateState::New));
+    auto.automated = true;
+    assert!(standing(&[auto], None).is_err());
+    let unknown = group("qam-sle", Owner::None, Gate::Unknown);
+    assert!(standing(&[unknown], None).is_err());
+}
+
+#[test]
+fn judge_needs_every_wanted_group_and_their_agreement() {
+    let sle_given = group("qam-sle", Owner::None, known(GateState::Accepted));
+    let manager_new = group("qam-manager", Owner::None, known(GateState::New));
+    let both = [sle_given.clone(), manager_new.clone()];
+    let names = |n: &[&str]| n.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        standing(&both, None),
+        Ok(Standing::Unsettled(Unsettled::GroupsDisagree))
+    );
+    assert_eq!(
+        standing(&both, Some(&names(&["qam-sle"]))),
+        Ok(Standing::Given(Given::Accepted))
+    );
+    assert_eq!(
+        standing(&both, Some(&names(&["qam-manager"]))),
+        Ok(Standing::Owed)
+    );
+    assert_eq!(
+        standing(&[sle_given], Some(&names(&["qam-sle", "qam-manager"]))),
+        Err("the live read has no review of qam-manager".to_owned())
+    );
+    let closed = Gate::Known {
+        state: GateState::Owed,
+        stale: false,
+        closed: true,
+    };
+    let approved = group("qam-sle", Owner::None, known(GateState::Approved));
+    let closed_owed = group("qam-cloud", Owner::None, closed);
+    assert_eq!(
+        standing(&[closed_owed, approved], None),
+        Ok(Standing::Given(Given::Approved))
+    );
+    assert_eq!(
+        judge(&both, None, false).map(|j| j.standing),
+        Ok(Standing::Given(Given::Accepted))
+    );
+    assert_eq!(
+        judge(&[manager_new], None, false).map(|j| j.standing),
+        Ok(Standing::Given(Given::RequestClosed))
+    );
+}
+
+#[test]
+fn wanted_groups_prefer_g_then_the_rows_qam_groups() {
+    let row = json!({"review_groups": ["qam-sle-review", "qam-openqa", "other-team"]});
+    assert_eq!(wanted_groups(&row, &[]), Some(vec!["qam-sle".to_owned()]));
+    assert_eq!(
+        wanted_groups(&row, &["qam-cloud".to_owned(), "qam-auto".to_owned()]),
+        Some(vec!["qam-cloud".to_owned()])
+    );
+    assert_eq!(wanted_groups(&json!({"review_groups": []}), &[]), None);
+    assert_eq!(wanted_groups(&json!({}), &[]), None);
+}
+
+#[test]
+fn mine_keeps_only_rows_its_logins_hold() {
+    let mine = View::Mine(vec!["alice".to_owned()]);
+    let held = |login: &str| Judged {
+        standing: Standing::Held,
+        owners: vec![Owner::Known {
+            login: login.to_owned(),
+        }],
+    };
+    assert_eq!(place(&mine, &held("alice")), Section::Queue);
+    assert_eq!(place(&mine, &held("bob")), Section::Apart);
+    assert_eq!(
+        place(
+            &mine,
+            &Judged {
+                standing: Standing::Owed,
+                owners: vec![Owner::None]
+            }
+        ),
+        Section::Apart
+    );
+    assert_eq!(place(&View::Every, &held("bob")), Section::Queue);
+}

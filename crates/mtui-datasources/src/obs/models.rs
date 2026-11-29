@@ -34,13 +34,13 @@ pub(crate) const REJECT_REASON_NAME: &str = "RejectReason";
 
 /// IBS QAM-group test: starts with `qam`, minus the automation groups.
 #[must_use]
-pub(crate) fn is_qam_group(name: &str) -> bool {
+pub fn is_qam_group(name: &str) -> bool {
     name.starts_with("qam") && !IGNORED_QAM_GROUPS.contains(&name)
 }
 
 /// An automation group under the `qam` prefix: a bot, not a tester, reviews for it.
 #[must_use]
-pub(crate) fn is_qam_automation_group(name: &str) -> bool {
+pub fn is_qam_automation_group(name: &str) -> bool {
     IGNORED_QAM_GROUPS.contains(&name)
 }
 
