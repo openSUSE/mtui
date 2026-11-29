@@ -139,7 +139,11 @@ fn parse_error(path: &Path, contents: &str, err: &toml::de::Error, reason: Strin
 /// recognised here is not shown at all.
 fn reason_without_value(message: &str) -> String {
     const NOT_SHOWN: &str = "reason not shown";
-    // serde appends its expectation last, so the last match is its own.
+    // These end without an expectation, so a name quoted before them could fake one.
+    if message.ends_with(", there are no variants") || message.ends_with(", there are no fields") {
+        return NOT_SHOWN.to_owned();
+    }
+    // Otherwise serde appends its expectation last, so the last match is its own.
     let Some((head, expected)) = message.rsplit_once(", expected ") else {
         let fixed = [
             "integer number overflowed",
@@ -940,6 +944,18 @@ mod tests {
                 "unknown field, expected `url`",
             ),
             (Error::unknown_field("SENTINEL", &[]), "reason not shown"),
+            (
+                Error::unknown_variant("x, expected SENTINEL", &[]),
+                "reason not shown",
+            ),
+            (
+                Error::unknown_field("x, expected SENTINEL", &[]),
+                "reason not shown",
+            ),
+            (
+                Error::custom("invalid length SENTINEL, expected x"),
+                "reason not shown",
+            ),
             (Error::missing_field("token"), "missing field `token`"),
             (Error::duplicate_field("token"), "duplicate field `token`"),
             (
