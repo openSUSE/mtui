@@ -188,7 +188,7 @@ fn default_fancy_reports_url() -> String {
     "https://qam.suse.de/reports".to_owned()
 }
 fn default_qem_dashboard_api() -> String {
-    "http://dashboard.qam.suse.de/api".to_owned()
+    "https://dashboard.qam.suse.de/api".to_owned()
 }
 fn default_teregen_api() -> String {
     "https://qam.suse.de/api/v1".to_owned()
@@ -1145,7 +1145,7 @@ pub(crate) mod tests {
         assert!(c.lock_pi_autolock);
         assert_eq!(c.lock_wait, 0);
         assert_eq!(c.lock_wait_poll, 15);
-        assert_eq!(c.qem_dashboard_api, "http://dashboard.qam.suse.de/api");
+        assert_eq!(c.qem_dashboard_api, "https://dashboard.qam.suse.de/api");
         assert_eq!(c.teregen_api, "https://qam.suse.de/api/v1");
         assert_eq!(c.teregen_api_v2, "https://qam.suse.de/api/v2");
         assert_eq!(c.openqa_instance, "https://openqa.suse.de");
@@ -1191,6 +1191,19 @@ pub(crate) mod tests {
         let d = Config::default();
         assert_eq!(c.obs_api_url, d.obs_api_url);
         assert_eq!(c.obs_request_timeout, d.obs_request_timeout);
+    }
+
+    #[test]
+    fn explicit_http_dashboard_api_is_kept() {
+        let raw: RawConfig = toml::from_str(
+            r#"
+            [qem_dashboard]
+            api = "http://dashboard.qam.suse.de/api"
+            "#,
+        )
+        .unwrap();
+        let c = Config::from_raw(raw);
+        assert_eq!(c.qem_dashboard_api, "http://dashboard.qam.suse.de/api");
     }
 
     #[test]
