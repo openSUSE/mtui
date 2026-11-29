@@ -9,13 +9,14 @@ use mtui_config::Config;
 use mtui_datasources::gitea::token_login;
 use mtui_datasources::obs::models::ObsComment;
 use mtui_datasources::obs::{Osc, oscrc, qam};
-use mtui_datasources::{GiteaError, HttpClient, UpdatesQuery, sanitize_url};
-use mtui_types::{RequestKind, RequestReviewID};
+use mtui_datasources::qem_dashboard::{Embargo, EmbargoUnknown, IncidentList};
+use mtui_datasources::{GiteaError, HttpClient, QemDashboardClient, UpdatesQuery, sanitize_url};
+use mtui_types::{RequestKind, RequestReviewID, UpdateSource};
 use serde_json::Value;
 
 use crate::command::{Command, Scope};
 use crate::commands::apicall::{teregen_client, teregen_failure};
-use crate::commands::support::unless_cancelled;
+use crate::commands::support::{session_http, unless_cancelled};
 #[cfg(test)]
 use crate::display::TRUNCATION_MARK;
 use crate::display::sanitize_external;
@@ -118,7 +119,9 @@ impl Command for Updates {
                      --limit/--offset), so narrow large queues with --limit; \
                      non-OBS (SLFO) rows render n/a, a row OBS refuses renders \
                      unavailable (an unreadable comments document marks \
-                     Comments alone), comments are sanitised and capped per row",
+                     Comments alone), comments are sanitised and capped per row; \
+                     Embargoed is read from the QEM Dashboard's incident list, one \
+                     read for the whole table",
                     ),
             )
             .arg(
@@ -143,6 +146,22 @@ impl Command for Updates {
                         "filter by status (default: testing); use 'all' for every status; \
                      the unassigned default and --assignee/--mine/--all-assignees \
                      apply to testing only",
+                    ),
+            )
+            .arg(
+                Arg::new("embargoed")
+                    .long("embargoed")
+                    .value_name("STATE")
+                    .value_parser(clap::value_parser!(EmbargoFilter))
+                    .help(
+                        "filter by the QEM Dashboard's embargo flag, read once for the \
+                     whole queue before --limit/--offset: yes, no, unknown, or all to \
+                     keep every row; no matches only a row read as not embargoed, \
+                     unknown every row whose state could not be read; shows the state \
+                     on each row (with -F, as an added Embargoed field) and, with \
+                     --json, adds qem_embargoed and \
+                     qem_embargoed_reason to each row; fails after the listing when \
+                     the dashboard could not be read",
                     ),
             );
         add_window_args(cmd)
@@ -209,6 +228,7 @@ impl Command for Updates {
                 &["--mine"],
                 &["--all-assignees"],
                 &["--json"],
+                &["--embargoed"],
             ],
             ["-G", "--review-group", "-F", "--field"]
                 .map(str::to_owned)
@@ -226,12 +246,19 @@ impl Command for Updates {
                 .unwrap_or_default()
         };
         // Resolved up front so a typo errors before any query.
-        let specs = args
+        let mut specs = args
             .get_many::<String>("field")
             .map(|v| v.map(|f| resolve_field(f)).collect::<Result<Vec<_>, _>>())
             .transpose()?
             .unwrap_or_default();
         let needs_obs = specs.iter().any(|s| s.needs_obs);
+        let embargo_filter = args.get_one::<EmbargoFilter>("embargoed").copied();
+        // A filtered `-F` listing shows the state too, as the default layout does.
+        if embargo_filter.is_some() && !specs.is_empty() && !specs.iter().any(|s| s.needs_dashboard)
+        {
+            specs.push(resolve_field("Embargoed")?);
+        }
+        let wants_embargo = embargo_filter.is_some() || specs.iter().any(|s| s.needs_dashboard);
         let as_json = args.get_flag("json");
         let status_arg = args
             .get_one::<String>("status")
@@ -371,6 +398,63 @@ impl Command for Updates {
             return Ok(());
         }
 
+        let mut embargo_failure = None;
+        if wants_embargo {
+            let list = match session_http(session) {
+                Ok(http) => {
+                    let client = QemDashboardClient::with_client(
+                        http,
+                        session.config.qem_dashboard_api.clone(),
+                    );
+                    let Some(read) = unless_cancelled(&cancel, client.incident_list()).await else {
+                        return Err(CommandError::Cancelled(
+                            "updates cancelled while waiting for the QEM Dashboard".to_owned(),
+                        ));
+                    };
+                    read.map_err(|e| EmbargoUnknown::cause_of(&e))
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            embargo_failure = list.as_ref().err().cloned();
+            let filter = embargo_filter.unwrap_or(EmbargoFilter::All);
+            rows.retain_mut(|row| {
+                let embargo = row_embargo(row, list.as_ref());
+                let keep = filter.matches(&embargo);
+                if keep {
+                    inject_embargo(row, &embargo);
+                }
+                keep
+            });
+            if let Some(failure) = &embargo_failure
+                && !as_json
+            {
+                session.display.println(&format!(
+                    "warning: every embargo state below is unknown: the QEM Dashboard \
+                     could not be read ({failure})"
+                ));
+            }
+        }
+        // Asked for and unread: fail after the listing, so a filtered or blank
+        // result never reads as an answer.
+        let embargo_result = || match &embargo_failure {
+            Some(failure) => Err(CommandError::Other(format!(
+                "embargo state unknown: the QEM Dashboard could not be read ({failure})"
+            ))),
+            None => Ok(()),
+        };
+        if rows.is_empty() {
+            let empty = if as_json {
+                "[]".to_owned()
+            } else {
+                format!(
+                    "No updates in the queue match --embargoed {}",
+                    embargo_filter.unwrap_or(EmbargoFilter::All).name()
+                )
+            };
+            session.display.println(&empty);
+            return embargo_result();
+        }
+
         // Paging via --offset (pre-crush) makes any middle slice recoverable.
         let windowed = window(args, rows);
         // The row budget backstops `--limit 0=all`; it is not a byte cap.
@@ -392,7 +476,7 @@ impl Command for Updates {
                         .expect("serialising a serde_json::Value is infallible"),
                 );
             }
-            return Ok(());
+            return embargo_result();
         }
 
         if crushed.truncated > 0 {
@@ -408,7 +492,12 @@ impl Command for Updates {
         }
         if specs.is_empty() {
             for u in &shown {
-                session.display.println(&render_row(u, is_testing));
+                let mut line = render_row(u, is_testing);
+                if wants_embargo {
+                    line.push_str(" embargoed=");
+                    line.push_str(&embargo_text(u));
+                }
+                session.display.println(&line);
             }
         } else {
             if needs_obs {
@@ -438,8 +527,119 @@ impl Command for Updates {
         if let Some(notice) = notice {
             session.display.println(&notice);
         }
-        Ok(())
+        embargo_result()
     }
+}
+
+/// Which embargo states `--embargoed` keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmbargoFilter {
+    Yes,
+    No,
+    Unknown,
+    All,
+}
+
+impl clap::ValueEnum for EmbargoFilter {
+    fn value_variants<'a>() -> &'a [Self] {
+        &[Self::Yes, Self::No, Self::Unknown, Self::All]
+    }
+
+    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
+        Some(clap::builder::PossibleValue::new(self.name()))
+    }
+}
+
+impl EmbargoFilter {
+    /// The value as typed, spelled as the state it keeps.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Yes => Embargo::YES,
+            Self::No => Embargo::NO,
+            Self::Unknown => Embargo::UNKNOWN,
+            Self::All => "all",
+        }
+    }
+
+    fn matches(self, embargo: &Embargo) -> bool {
+        matches!(
+            (self, embargo),
+            (Self::All, _)
+                | (Self::Yes, Embargo::Yes)
+                | (Self::No, Embargo::No)
+                | (Self::Unknown, Embargo::Unknown(_))
+        )
+    }
+}
+
+/// The embargo state of one queue row. A queue row names no workflow, so the
+/// RRID kind stands in, as for the OBS-backed fields: a Maintenance id is an
+/// OBS incident, an SLFO review id a Gitea pull request. The row names no
+/// pull request either, so an SLFO pairing must share a package with the
+/// row's `srcrpms`.
+fn row_embargo(row: &Value, list: Result<&IncidentList, &String>) -> Embargo {
+    let list = match list {
+        Ok(list) => list,
+        Err(failure) => return Embargo::Unknown(EmbargoUnknown::Unreadable(failure.clone())),
+    };
+    let Some(rrid) = row
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|id| RequestReviewID::parse(id).ok())
+    else {
+        return Embargo::Unknown(EmbargoUnknown::Unpairable);
+    };
+    let source = match rrid.kind {
+        RequestKind::Maintenance => UpdateSource::Obs,
+        RequestKind::Slfo => UpdateSource::Git,
+        RequestKind::Pi => return Embargo::Unknown(EmbargoUnknown::Unpairable),
+    };
+    let srcrpms: Vec<String> = row
+        .get("srcrpms")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    list.embargo(&rrid, source, None, &srcrpms)
+}
+
+/// Stores `embargo` on a row under namespaced keys, so a TeReGen key of the
+/// same name can neither satisfy nor be overwritten by it. A failed read is
+/// named once for the whole table, not on every row.
+fn inject_embargo(row: &mut Value, embargo: &Embargo) {
+    let Some(obj) = row.as_object_mut() else {
+        return;
+    };
+    let reason = embargo.reason().map(|r| match r {
+        EmbargoUnknown::Unreadable(_) => "the QEM Dashboard could not be read".to_owned(),
+        other => other.to_string(),
+    });
+    obj.insert("qem_embargoed".to_owned(), Value::from(embargo.as_str()));
+    obj.insert(
+        "qem_embargoed_reason".to_owned(),
+        reason.map_or(Value::Null, Value::from),
+    );
+}
+
+/// `Embargoed`: `yes`, `no`, or `unknown (<reason>)`; `-` on a row the
+/// dashboard read never reached.
+fn extract_embargoed(obj: &serde_json::Map<String, Value>) -> String {
+    match (
+        obj.get("qem_embargoed").and_then(Value::as_str),
+        obj.get("qem_embargoed_reason").and_then(Value::as_str),
+    ) {
+        (Some(state), Some(reason)) => format!("{state} ({reason})"),
+        (Some(state), None) => state.to_owned(),
+        (None, _) => "-".to_owned(),
+    }
+}
+
+/// [`extract_embargoed`] for a row in the fixed-width layout.
+fn embargo_text(row: &Value) -> String {
+    row.as_object()
+        .map_or_else(|| "-".to_owned(), extract_embargoed)
 }
 
 /// The logins `--mine` asks about, and a note naming the login source that
@@ -561,6 +761,9 @@ struct FieldSpec {
     /// after `--limit`/`--offset`, building the OBS client only when a shown
     /// row can be looked up.
     needs_obs: bool,
+    /// Whether the value is read from the QEM Dashboard's incident list, one
+    /// read for the whole table.
+    needs_dashboard: bool,
     extract: fn(&serde_json::Map<String, Value>) -> String,
 }
 
@@ -574,6 +777,7 @@ static FIELDS: &[FieldSpec] = &[
         aliases: &["id"],
         needs_assignment: false,
         needs_obs: false,
+        needs_dashboard: false,
         extract: |o| scalar_field(o, "id"),
     },
     FieldSpec {
@@ -581,6 +785,7 @@ static FIELDS: &[FieldSpec] = &[
         aliases: &["priority", "prio"],
         needs_assignment: false,
         needs_obs: false,
+        needs_dashboard: false,
         extract: |o| scalar_field(o, "priority"),
     },
     FieldSpec {
@@ -588,6 +793,7 @@ static FIELDS: &[FieldSpec] = &[
         aliases: &[],
         needs_assignment: false,
         needs_obs: false,
+        needs_dashboard: false,
         extract: |o| scalar_field(o, "rating"),
     },
     FieldSpec {
@@ -595,6 +801,7 @@ static FIELDS: &[FieldSpec] = &[
         aliases: &[],
         needs_assignment: false,
         needs_obs: false,
+        needs_dashboard: false,
         extract: |o| scalar_field(o, "category"),
     },
     FieldSpec {
@@ -602,6 +809,7 @@ static FIELDS: &[FieldSpec] = &[
         aliases: &[],
         needs_assignment: false,
         needs_obs: false,
+        needs_dashboard: false,
         extract: |o| scalar_field(o, "status"),
     },
     FieldSpec {
@@ -609,6 +817,7 @@ static FIELDS: &[FieldSpec] = &[
         aliases: &[],
         needs_assignment: false,
         needs_obs: false,
+        needs_dashboard: false,
         extract: |o| scalar_field(o, "kind"),
     },
     FieldSpec {
@@ -616,6 +825,7 @@ static FIELDS: &[FieldSpec] = &[
         aliases: &[],
         needs_assignment: false,
         needs_obs: false,
+        needs_dashboard: false,
         extract: |o| scalar_field(o, "deadline"),
     },
     FieldSpec {
@@ -623,6 +833,7 @@ static FIELDS: &[FieldSpec] = &[
         aliases: &[],
         needs_assignment: true,
         needs_obs: false,
+        needs_dashboard: false,
         extract: |o| {
             o.get("assignee")
                 .and_then(Value::as_str)
@@ -636,6 +847,7 @@ static FIELDS: &[FieldSpec] = &[
         aliases: &[],
         needs_assignment: true,
         needs_obs: false,
+        needs_dashboard: false,
         extract: extract_assigned_roles,
     },
     FieldSpec {
@@ -643,6 +855,7 @@ static FIELDS: &[FieldSpec] = &[
         aliases: &[],
         needs_assignment: false,
         needs_obs: false,
+        needs_dashboard: false,
         extract: extract_unassigned_roles,
     },
     FieldSpec {
@@ -650,6 +863,7 @@ static FIELDS: &[FieldSpec] = &[
         aliases: &[],
         needs_assignment: false,
         needs_obs: false,
+        needs_dashboard: false,
         extract: |o| scalar_field(o, "title"),
     },
     FieldSpec {
@@ -657,6 +871,7 @@ static FIELDS: &[FieldSpec] = &[
         aliases: &[],
         needs_assignment: false,
         needs_obs: false,
+        needs_dashboard: false,
         extract: |o| scalar_field(o, "url"),
     },
     FieldSpec {
@@ -664,6 +879,7 @@ static FIELDS: &[FieldSpec] = &[
         aliases: &[],
         needs_assignment: false,
         needs_obs: false,
+        needs_dashboard: false,
         extract: |o| string_list_field(o, "products"),
     },
     FieldSpec {
@@ -671,6 +887,7 @@ static FIELDS: &[FieldSpec] = &[
         aliases: &[],
         needs_assignment: false,
         needs_obs: false,
+        needs_dashboard: false,
         extract: |o| string_list_field(o, "srcrpms"),
     },
     FieldSpec {
@@ -678,6 +895,7 @@ static FIELDS: &[FieldSpec] = &[
         aliases: &[],
         needs_assignment: false,
         needs_obs: false,
+        needs_dashboard: false,
         extract: |o| string_list_field(o, "bugs"),
     },
     FieldSpec {
@@ -685,6 +903,7 @@ static FIELDS: &[FieldSpec] = &[
         aliases: &[],
         needs_assignment: false,
         needs_obs: false,
+        needs_dashboard: false,
         extract: |o| scalar_field(o, "creator"),
     },
     FieldSpec {
@@ -697,6 +916,7 @@ static FIELDS: &[FieldSpec] = &[
         aliases: &[],
         needs_assignment: false,
         needs_obs: true,
+        needs_dashboard: false,
         extract: |o| obs_string_list_field(o, "obs_package_streams"),
     },
     FieldSpec {
@@ -704,6 +924,7 @@ static FIELDS: &[FieldSpec] = &[
         aliases: &[],
         needs_assignment: false,
         needs_obs: true,
+        needs_dashboard: false,
         extract: |o| obs_string_list_field(o, "obs_issues"),
     },
     FieldSpec {
@@ -711,7 +932,16 @@ static FIELDS: &[FieldSpec] = &[
         aliases: &[],
         needs_assignment: false,
         needs_obs: true,
+        needs_dashboard: false,
         extract: extract_obs_comments,
+    },
+    FieldSpec {
+        canonical: "Embargoed",
+        aliases: &[],
+        needs_assignment: false,
+        needs_obs: false,
+        needs_dashboard: true,
+        extract: extract_embargoed,
     },
 ];
 
@@ -3697,5 +3927,456 @@ mod tests {
         let out = buf.contents();
         let parsed: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
         assert_eq!(parsed[0]["id"], "row-[truncated]-fake", "{out}");
+    }
+}
+
+#[cfg(test)]
+mod embargo_tests {
+    use super::*;
+    use crate::commands::testkit::qem::{dashboard, incident};
+    use crate::commands::testkit::teregen::CancelWhileReading;
+    use crate::commands::testkit::{Buffer, empty_session, matches};
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const YES: &str = "SUSE:Maintenance:4100:900001";
+    const NO: &str = "SUSE:Maintenance:4200:900002";
+    const ABSENT: &str = "SUSE:Maintenance:4300:900003";
+    const GIT_NO: &str = "SUSE:SLFO:1.2:41";
+    const NO_FLAG: &str = "SUSE:Maintenance:4400:900004";
+    const TEXT_FLAG: &str = "SUSE:Maintenance:4500:900005";
+
+    const NO_INCIDENT: &str = "unknown (the QEM Dashboard lists no incident for it)";
+    const NO_BOOL: &str = "unknown (its QEM Dashboard incident has no boolean embargoed flag)";
+    const UNCONFIRMED: &str = "unknown (a QEM Dashboard incident has its number, but no shared \
+                               package confirms it is this update)";
+    const UNREAD: &str = "unknown (the QEM Dashboard could not be read)";
+    const UNPAIRABLE: &str = "unknown (no QEM Dashboard incident can be paired with it)";
+
+    /// A queue row whose source package matches the fixtures' `demo`.
+    fn queue_row(id: &str) -> Value {
+        json!({"id": id, "priority": 100, "status": "testing", "kind": "Maintenance",
+               "srcrpms": ["demo"]})
+    }
+
+    fn incidents() -> Value {
+        json!([
+            incident(4100, "SUSE:Maintenance:4100", "smelt", Some(json!(true))),
+            incident(4200, "SUSE:Maintenance:4200", "smelt", Some(json!(false))),
+            incident(41, "products/SLFO", "git", Some(json!(false))),
+            incident(4400, "SUSE:Maintenance:4400", "smelt", None),
+            incident(4500, "SUSE:Maintenance:4500", "smelt", Some(json!("true"))),
+        ])
+    }
+
+    fn served(body: Value) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(body)
+    }
+
+    /// A TeReGen serving `rows` as the queue, and a session pointed at it and
+    /// at `dashboard`.
+    async fn session_with_rows(rows: Vec<Value>, dashboard: &str) -> (MockServer, Session, Buffer) {
+        let teregen = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/updates"))
+            .respond_with(served(json!({"updates": rows})))
+            .mount(&teregen)
+            .await;
+        let (mut session, buf) = empty_session();
+        let mut config = Config::default();
+        config.teregen_api = teregen.uri();
+        config.qem_dashboard_api = format!("{dashboard}/api");
+        session.config = config;
+        (teregen, session, buf)
+    }
+
+    async fn session_for(ids: &[&str], dashboard: &str) -> (MockServer, Session, Buffer) {
+        session_with_rows(ids.iter().map(|id| queue_row(id)).collect(), dashboard).await
+    }
+
+    async fn run(session: &mut Session, argv: &[&str]) -> CommandResult {
+        let args = matches(&Updates, argv);
+        Updates.call(session, &args).await
+    }
+
+    /// The `-F` block value of `Embargoed` for each `ReviewRequestID`.
+    fn field_states(out: &str) -> Vec<(String, String)> {
+        let mut states = Vec::new();
+        let mut id = None;
+        for line in out.lines() {
+            if let Some(v) = line.strip_prefix("  ReviewRequestID: ") {
+                id = Some(v.to_owned());
+            } else if let Some(v) = line.strip_prefix("  Embargoed: ") {
+                states.push((id.take().unwrap(), v.to_owned()));
+            }
+        }
+        states
+    }
+
+    /// `<id> <state>` for each row of the default layout.
+    fn row_states(out: &str) -> Vec<String> {
+        out.lines()
+            .filter_map(|l| {
+                let (head, embargo) = l.split_once(" embargoed=")?;
+                let id = head.split_whitespace().find(|t| t.starts_with("SUSE:"))?;
+                Some(format!("{id} {embargo}"))
+            })
+            .collect()
+    }
+
+    fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+            .collect()
+    }
+
+    fn assert_unread_failure(err: CommandError) {
+        let CommandError::Other(msg) = err else {
+            panic!("{err:?}");
+        };
+        assert!(
+            msg.starts_with("embargo state unknown: the QEM Dashboard could not be read ("),
+            "{msg}"
+        );
+        assert!(!msg.contains("fetch failed"), "{msg}");
+    }
+
+    /// Kills reading the dashboard without the field asked for.
+    #[tokio::test]
+    async fn without_the_field_no_dashboard_request_is_sent() {
+        let dash = dashboard(served(incidents()), 0).await;
+        let (_teregen, mut session, buf) = session_for(&[YES, NO], &dash.uri()).await;
+        for argv in [&[][..], &["--json"], &["-F", "Title"]] {
+            run(&mut session, argv).await.unwrap();
+        }
+        assert!(dash.received_requests().await.unwrap().is_empty());
+        let out = buf.contents();
+        assert!(!out.contains("embargo"), "{out}");
+    }
+
+    /// One incident-list read covers every row; kills one request per row.
+    /// Each row pins one pairing outcome: a true flag, a false one (smelt and
+    /// git), no entry, no flag, and a flag that is not a boolean.
+    #[tokio::test]
+    async fn the_field_reads_the_list_once_for_the_whole_table() {
+        let dash = dashboard(served(incidents()), 1).await;
+        let ids = [YES, NO, ABSENT, GIT_NO, NO_FLAG, TEXT_FLAG];
+        let (_teregen, mut session, buf) = session_for(&ids, &dash.uri()).await;
+        run(&mut session, &["-F", "ReviewRequestID", "-F", "Embargoed"])
+            .await
+            .unwrap();
+        assert_eq!(dash.received_requests().await.unwrap().len(), 1);
+        let out = buf.contents();
+        assert_eq!(
+            field_states(&out),
+            pairs(&[
+                (YES, "yes"),
+                (NO, "no"),
+                (ABSENT, NO_INCIDENT),
+                (GIT_NO, "no"),
+                (NO_FLAG, NO_BOOL),
+                (TEXT_FLAG, NO_BOOL),
+            ]),
+            "{out}"
+        );
+    }
+
+    /// An SLFO row names no repository, so a same-numbered pull request of
+    /// another repository must not answer for it: kills a project-less
+    /// pairing that is not confirmed by a shared package.
+    #[tokio::test]
+    async fn an_slfo_row_does_not_borrow_an_entry_of_another_repository() {
+        let mut other = incident(41, "other/repo", "git", Some(json!(false)));
+        other["packages"] = json!(["kernel-source"]);
+        let dash = dashboard(served(json!([other])), 1).await;
+        let (_teregen, mut session, buf) = session_for(&[GIT_NO], &dash.uri()).await;
+        run(&mut session, &["-F", "ReviewRequestID", "-F", "Embargoed"])
+            .await
+            .unwrap();
+        let out = buf.contents();
+        assert_eq!(field_states(&out), pairs(&[(GIT_NO, UNCONFIRMED)]), "{out}");
+    }
+
+    /// An SLFO row without source packages cannot confirm any pairing.
+    #[tokio::test]
+    async fn an_slfo_row_without_packages_is_unconfirmed() {
+        let dash = dashboard(served(incidents()), 1).await;
+        let row = json!({"id": GIT_NO, "priority": 1, "status": "testing", "kind": "SLFO"});
+        let (_teregen, mut session, buf) = session_with_rows(vec![row], &dash.uri()).await;
+        run(&mut session, &["-F", "ReviewRequestID", "-F", "Embargoed"])
+            .await
+            .unwrap();
+        let out = buf.contents();
+        assert_eq!(field_states(&out), pairs(&[(GIT_NO, UNCONFIRMED)]), "{out}");
+    }
+
+    /// The ids `--embargoed <state>` keeps, in the default layout, with the
+    /// state each row shows.
+    async fn filtered(state: &str) -> Vec<String> {
+        let dash = dashboard(served(incidents()), 1).await;
+        let ids = [YES, NO, ABSENT, GIT_NO, NO_FLAG];
+        let (_teregen, mut session, buf) = session_for(&ids, &dash.uri()).await;
+        run(&mut session, &["--embargoed", state]).await.unwrap();
+        row_states(&buf.contents())
+    }
+
+    /// Kills a `no` filter matching an unknown state, and `yes`/`unknown`
+    /// matching anything but their own state.
+    #[tokio::test]
+    async fn the_filter_keeps_only_the_named_state() {
+        assert_eq!(
+            filtered("no").await,
+            [format!("{NO} no"), format!("{GIT_NO} no")]
+        );
+        assert_eq!(filtered("yes").await, [format!("{YES} yes")]);
+        assert_eq!(
+            filtered("unknown").await,
+            [
+                format!("{ABSENT} {NO_INCIDENT}"),
+                format!("{NO_FLAG} {NO_BOOL}")
+            ]
+        );
+        assert_eq!(
+            filtered("all").await,
+            [
+                format!("{YES} yes"),
+                format!("{NO} no"),
+                format!("{ABSENT} {NO_INCIDENT}"),
+                format!("{GIT_NO} no"),
+                format!("{NO_FLAG} {NO_BOOL}"),
+            ]
+        );
+    }
+
+    /// `--embargoed` with `-F` shows the state even when `Embargoed` is not
+    /// among the fields: the reason is what an `unknown` filter is for.
+    #[tokio::test]
+    async fn the_filter_shows_the_state_with_other_fields() {
+        let dash = dashboard(served(incidents()), 1).await;
+        let ids = [YES, NO, ABSENT, NO_FLAG];
+        let (_teregen, mut session, buf) = session_for(&ids, &dash.uri()).await;
+        run(
+            &mut session,
+            &["--embargoed", "unknown", "-F", "ReviewRequestID"],
+        )
+        .await
+        .unwrap();
+        let out = buf.contents();
+        assert_eq!(
+            field_states(&out),
+            pairs(&[(ABSENT, NO_INCIDENT), (NO_FLAG, NO_BOOL)]),
+            "{out}"
+        );
+    }
+
+    /// A row without an id, or with one that does not parse, cannot be paired:
+    /// `no` must drop it and `unknown` must keep it with that reason.
+    #[tokio::test]
+    async fn a_row_without_a_parseable_id_is_unknown() {
+        let rows = || {
+            vec![
+                json!({"priority": 3, "status": "testing", "kind": "Maintenance", "srcrpms": ["demo"]}),
+                json!({"id": "not-an-rrid", "priority": 2, "status": "testing",
+                       "kind": "Maintenance", "srcrpms": ["demo"]}),
+                queue_row(NO),
+            ]
+        };
+        let dash = dashboard(served(incidents()), 1).await;
+        let (_teregen, mut session, buf) = session_with_rows(rows(), &dash.uri()).await;
+        run(&mut session, &["--embargoed", "no"]).await.unwrap();
+        let out = buf.contents();
+        let shown: Vec<&str> = out.lines().filter(|l| l.contains(" embargoed=")).collect();
+        assert_eq!(shown.len(), 1, "{out}");
+        assert_eq!(row_states(&out), [format!("{NO} no")], "{out}");
+
+        let dash = dashboard(served(incidents()), 1).await;
+        let (_teregen, mut session, buf) = session_with_rows(rows(), &dash.uri()).await;
+        run(
+            &mut session,
+            &["--embargoed", "unknown", "-F", "ReviewRequestID"],
+        )
+        .await
+        .unwrap();
+        let out = buf.contents();
+        assert_eq!(
+            field_states(&out),
+            pairs(&[("-", UNPAIRABLE), ("not-an-rrid", UNPAIRABLE)]),
+            "{out}"
+        );
+    }
+
+    /// The filter runs on the whole queue, then `--offset`/`--limit` page the
+    /// result: kills filtering only the requested page.
+    #[tokio::test]
+    async fn the_filter_runs_before_the_window() {
+        let dash = dashboard(served(incidents()), 1).await;
+        let (_teregen, mut session, buf) = session_for(&[NO, ABSENT, YES], &dash.uri()).await;
+        run(&mut session, &["--embargoed", "yes", "--limit", "1"])
+            .await
+            .unwrap();
+        assert_eq!(row_states(&buf.contents()), [format!("{YES} yes")]);
+
+        let dash = dashboard(served(incidents()), 1).await;
+        let (_teregen, mut session, buf) =
+            session_for(&[NO, YES, ABSENT, GIT_NO], &dash.uri()).await;
+        run(
+            &mut session,
+            &["--embargoed", "no", "--offset", "1", "--limit", "1"],
+        )
+        .await
+        .unwrap();
+        assert_eq!(row_states(&buf.contents()), [format!("{GIT_NO} no")]);
+    }
+
+    /// Kills treating a failed read as `no`, and succeeding after one: every
+    /// row is unknown, the reason leads the output once, and the command fails.
+    #[tokio::test]
+    async fn a_failed_read_is_unknown_and_fails_after_the_listing() {
+        let dash = dashboard(ResponseTemplate::new(500), 1).await;
+        let (_teregen, mut session, buf) = session_for(&[YES, NO], &dash.uri()).await;
+        let err = run(&mut session, &["-F", "ReviewRequestID", "-F", "Embargoed"])
+            .await
+            .unwrap_err();
+        let out = buf.contents();
+        assert_eq!(
+            field_states(&out),
+            pairs(&[(YES, UNREAD), (NO, UNREAD)]),
+            "{out}"
+        );
+        let first = out.lines().next().unwrap();
+        assert!(
+            first.starts_with(
+                "warning: every embargo state below is unknown: the QEM Dashboard could not be read ("
+            ) && first.contains("500")
+                && !first.contains("fetch failed"),
+            "{out}"
+        );
+        assert!(!out.contains(&dash.uri()), "{out}");
+        assert_unread_failure(err);
+    }
+
+    /// A `no` filter over a failed read keeps nothing and still fails.
+    #[tokio::test]
+    async fn a_no_filter_over_a_failed_read_matches_nothing() {
+        let dash = dashboard(ResponseTemplate::new(500), 1).await;
+        let (_teregen, mut session, buf) = session_for(&[YES, NO], &dash.uri()).await;
+        let err = run(&mut session, &["--embargoed", "no"]).await.unwrap_err();
+        let out = buf.contents();
+        assert!(
+            out.contains("No updates in the queue match --embargoed no"),
+            "{out}"
+        );
+        assert!(row_states(&out).is_empty(), "{out}");
+        assert_unread_failure(err);
+    }
+
+    /// `--json` rows carry the state when the dashboard is read; a known state
+    /// has a null reason, so absent, unknown and known never look alike.
+    #[tokio::test]
+    async fn json_rows_carry_the_state_when_asked_for() {
+        let dash = dashboard(served(incidents()), 1).await;
+        let (_teregen, mut session, buf) = session_for(&[YES, NO, ABSENT], &dash.uri()).await;
+        run(&mut session, &["--json", "--embargoed", "all"])
+            .await
+            .unwrap();
+        let rows: Value = serde_json::from_str(buf.contents().trim()).unwrap();
+        let got: Vec<(&str, &str, &Value)> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["id"].as_str().unwrap(),
+                    r["qem_embargoed"].as_str().unwrap(),
+                    &r["qem_embargoed_reason"],
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (YES, "yes", &Value::Null),
+                (NO, "no", &Value::Null),
+                (
+                    ABSENT,
+                    "unknown",
+                    &json!("the QEM Dashboard lists no incident for it")
+                ),
+            ]
+        );
+    }
+
+    /// A transport failure keeps stdout valid JSON with every row unknown,
+    /// then fails naming the dashboard.
+    #[tokio::test]
+    async fn json_over_a_transport_failure_is_unknown_and_fails() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let (_teregen, mut session, buf) =
+            session_for(&[YES, NO], &format!("http://127.0.0.1:{port}")).await;
+        let err = run(&mut session, &["--json", "--embargoed", "all"])
+            .await
+            .unwrap_err();
+        let rows: Value = serde_json::from_str(buf.contents().trim()).unwrap();
+        let states: Vec<&Value> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| &r["qem_embargoed"])
+            .collect();
+        assert_eq!(states, [&json!("unknown"), &json!("unknown")]);
+        assert_unread_failure(err);
+    }
+
+    /// A cancel during the read stops the command before any row is shown.
+    #[tokio::test]
+    async fn a_cancel_during_the_read_is_cancelled() {
+        let (_teregen, mut session, buf) = session_for(&[YES, NO], "http://unused").await;
+        let dash = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/incidents"))
+            .respond_with(CancelWhileReading(
+                session.cancel_token(),
+                served(incidents()).set_delay(std::time::Duration::from_secs(30)),
+            ))
+            .expect(1)
+            .mount(&dash)
+            .await;
+        session.config.qem_dashboard_api = format!("{}/api", dash.uri());
+        let err = run(&mut session, &["--embargoed", "no"]).await.unwrap_err();
+        assert!(matches!(err, CommandError::Cancelled(_)), "{err:?}");
+        assert!(!buf.contents().contains("embargoed="), "{}", buf.contents());
+    }
+
+    #[test]
+    fn the_field_and_the_flag_resolve_and_complete() {
+        assert_eq!(resolve_field("embargoed").unwrap().canonical, "Embargoed");
+        assert!(resolve_field("Embargoed").unwrap().needs_dashboard);
+        let (session, _buf) = empty_session();
+        assert_eq!(
+            Updates.complete(&session, "--emb", "updates --emb"),
+            ["--embargoed"]
+        );
+        assert_eq!(
+            Updates.complete(&session, "Emb", "updates -F Emb"),
+            ["Embargoed"]
+        );
+    }
+
+    /// Every `--embargoed` value parses to its own filter, spelled as the
+    /// state it keeps.
+    #[test]
+    fn every_filter_value_parses_to_itself() {
+        for value in ["yes", "no", "unknown", "all"] {
+            let args = matches(&Updates, &["--embargoed", value]);
+            assert_eq!(
+                args.get_one::<EmbargoFilter>("embargoed").unwrap().name(),
+                value
+            );
+        }
     }
 }

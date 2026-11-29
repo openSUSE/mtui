@@ -462,6 +462,38 @@ and nothing is written there.
   error, never "nothing owed"; when the inventory cannot be read or holds no
   hosts, the first line says so and no slot is `checked` or `no-refhost`. In
   the auto workflow openQA install jobs are not counted against the slots.
+
+- `updates` can show the QEM Dashboard's embargo flag,
+  read from its incident list (`/api/incidents`): `yes`, `no`, or `unknown`
+  with a reason. `no` comes only from an incident that was read, paired with
+  the update and carries `embargoed: false`; no paired incident, a missing or
+  non-boolean flag, a failed read and a cancel are all `unknown`, never
+  `no`. An incident is paired as `openqa_jobs` and `openqa_overview` find
+  theirs: by its dashboard number (the review id for SLFO, the maintenance id
+  otherwise), its type, and its project when that can be derived (always for
+  a classic update, from the pull request URL for a git one); without a
+  project the number and type must match exactly one incident, and since
+  pull request numbers repeat across repositories that incident must also
+  share a source package with the update, or the state is `unknown`. A
+  Product Increment has no incident and is always `unknown`.
+  - `updates` reads the dashboard only when asked, with `field:
+    ["Embargoed"]` or `embargoed`, and then once for the whole queue, never
+    per row. `embargoed` (`yes`, `no`, `unknown`, `all`) filters before
+    `limit`/`offset`; `no` never matches an unknown row, `unknown` matches
+    every row whose state could not be read, `all` keeps every row and only
+    adds the state. Every row shows the state: the default layout appends
+    `embargoed=<state>`, and a `field` list without `Embargoed` gets it added
+    last. With `json`, rows gain `qem_embargoed` and
+    `qem_embargoed_reason` whenever the dashboard is read, which with `json`
+    means `embargoed` was passed (`field` cannot be combined with `json`); a
+    row without them means the dashboard was not asked. A queue row names no
+    workflow and no pull request, so its RRID kind stands in: a Maintenance
+    id is paired as a classic incident, an SLFO review id as a git pull
+    request number that must be unique and share a package with the row's
+    `srcrpms`. When the dashboard cannot be read (or no HTTP client can be
+    built for it) every state is `unknown`, the text listing opens with a
+    `warning:` line, and the call fails after the listing.
+
 - The `openqa_overview` and `openqa_jobs` tools hide their operator override
   flags (`--url-openqa`, `--url-dashboard-qam`, `--url-qam`, `--test-pattern`,
   `--no-fetch`, #410): a headless client uses the operator's configured

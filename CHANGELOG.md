@@ -29,6 +29,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   scenarios at a time, and two minutes in all (#904). **MCP schema note:**
   the `openqa_jobs` tool gains an optional integer `history`, and its
   description mentions the failed modules and `history`.
+- `updates -F Embargoed` and `updates --embargoed yes|no|unknown|all` show
+  and filter on the QEM Dashboard's embargo flag, read from its incident list
+  once for the whole queue and only when asked for; the filter applies before
+  `--limit`/`--offset`, `no` never matches an unknown row, every row shows
+  the state (a `-F` list without `Embargoed` gets it added), and `--json` rows
+  gain `qem_embargoed` and `qem_embargoed_reason` under `--embargoed`. An
+  SLFO row is paired by its review id only when the incident also shares a
+  source package with the row, since pull request numbers repeat across
+  repositories. When the dashboard cannot be read every row is `unknown`, a
+  warning leads the listing, and the command fails after it. **MCP schema note:** `updates`
+  gains an optional `embargoed` enum and its `field` description names
+  `Embargoed`.
 - New `check_hosts` command and MCP tool: a read-only health check of the
   connected hosts (or those named with `-t`), with or without a loaded report.
   Per host it reports `packages` (the core set, `[target] required_packages`

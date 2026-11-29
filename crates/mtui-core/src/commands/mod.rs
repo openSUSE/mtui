@@ -312,6 +312,52 @@ pub(crate) mod testkit {
         }
     }
 
+    /// QEM Dashboard incident-list fixtures, in the dashboard's entry shape
+    /// with invented values.
+    pub(crate) mod qem {
+        use serde_json::{Value, json};
+        use wiremock::matchers::{any, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        /// One incident-list entry; `embargoed: None` leaves the key out.
+        pub(crate) fn incident(
+            number: i64,
+            project: &str,
+            kind: &str,
+            embargoed: Option<Value>,
+        ) -> Value {
+            let mut e = json!({
+                "approved": false, "channels": [], "emu": false, "inReview": true,
+                "inReviewQAM": true, "isActive": true, "number": number,
+                "packages": ["demo"], "priority": 100, "project": project,
+                "rejection_reason": "", "rr_number": null, "scminfo": "",
+                "type": kind, "url": "",
+            });
+            if let Some(flag) = embargoed {
+                e["embargoed"] = flag;
+            }
+            e
+        }
+
+        /// A dashboard answering the incident list `reads` times with
+        /// `answer` and refusing anything else.
+        pub(crate) async fn dashboard(answer: ResponseTemplate, reads: u64) -> MockServer {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/api/incidents"))
+                .respond_with(answer)
+                .expect(reads)
+                .mount(&server)
+                .await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(418))
+                .expect(0)
+                .mount(&server)
+                .await;
+            server
+        }
+    }
+
     /// A mocked teregen v2 write API and report-document builders, shared by the
     /// document-path tests of `commit`, `approve` and `request_review`.
     pub(crate) mod teregen {
