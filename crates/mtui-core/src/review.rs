@@ -279,7 +279,7 @@ pub struct UpdateReview {
 }
 
 impl UpdateReview {
-    fn new(update: String) -> Self {
+    pub(crate) fn new(update: String) -> Self {
         Self {
             update,
             workflow: Field::Unknown,
@@ -295,7 +295,7 @@ impl UpdateReview {
         }
     }
 
-    fn fail(&mut self, source: Source, reason: &str) {
+    pub(crate) fn fail(&mut self, source: Source, reason: &str) {
         self.failures.push(Failure {
             update: self.update.clone(),
             source,
@@ -422,7 +422,7 @@ async fn read_status(ctx: &ReadContext, rrid: &str) -> Result<TemplateStatus, St
     bounded(ctx.budget, teregen.template_status(rrid)).await
 }
 
-async fn read_pull(ctx: &ReadContext, api: &str) -> Result<PullState, String> {
+async fn read_pull(ctx: &ReadContext, api: &str, group: Option<&str>) -> Result<PullState, String> {
     if ctx.config.gitea_token.is_empty() {
         return Err(GiteaError::MissingToken.to_string());
     }
@@ -432,10 +432,23 @@ async fn read_pull(ctx: &ReadContext, api: &str) -> Result<PullState, String> {
         ctx.config.session_user.clone(),
         api,
         &ctx.config.gitea_url,
-        None,
+        group,
     )
     .map_err(|e| e.to_string())?;
     bounded(ctx.budget, gitea.pull_state()).await
+}
+
+/// The pull request read once per group in `groups`, or once for the client's
+/// default group when `groups` is empty.
+async fn read_pulls(
+    ctx: &ReadContext,
+    api: &str,
+    groups: &[String],
+) -> Vec<Result<PullState, String>> {
+    if groups.is_empty() {
+        return vec![read_pull(ctx, api, None).await];
+    }
+    futures::future::join_all(groups.iter().map(|g| read_pull(ctx, api, Some(g)))).await
 }
 
 async fn read_obs(ctx: &ReadContext, rrid: &RequestReviewID) -> Result<RequestGate, String> {
@@ -458,13 +471,20 @@ enum Commit {
     Unknown,
 }
 
-/// Read where one update's review stands. `update` is how it is shown.
-pub async fn read_update(ctx: &ReadContext, update: String, target: Target) -> UpdateReview {
+/// Read where one update's review stands. `update` is how it is shown; a
+/// pull request is read for each of `groups`, or for the default group when
+/// it is empty.
+pub async fn read_update(
+    ctx: &ReadContext,
+    update: String,
+    target: Target,
+    groups: &[String],
+) -> UpdateReview {
     let mut out = UpdateReview::new(update);
     match target {
         Target::Pull { api } => {
             out.workflow = Field::Known(Workflow::Gitea);
-            fill_pull(&mut out, read_pull(ctx, &api).await);
+            fill_pull(&mut out, read_pulls(ctx, &api, groups).await);
             out.template = Template::NotApplicable;
         }
         Target::Rrid(rrid) => {
@@ -476,9 +496,11 @@ pub async fn read_update(ctx: &ReadContext, update: String, target: Target) -> U
                         out.workflow = Field::Known(Workflow::Gitea);
                         match pull_of(&doc, &rrid) {
                             Ok(api) => {
-                                let pull = read_pull(ctx, &api).await;
-                                let head = pull.as_ref().ok().map(|p| p.head.clone());
-                                fill_pull(&mut out, pull);
+                                let pulls = read_pulls(ctx, &api, groups).await;
+                                let head = pulls
+                                    .iter()
+                                    .find_map(|p| p.as_ref().ok().map(|p| p.head.clone()));
+                                fill_pull(&mut out, pulls);
                                 Commit::Compare {
                                     commit: doc.update.origin.commit.clone(),
                                     head,
@@ -548,16 +570,31 @@ fn text(value: &str) -> String {
     one_line(value, Some(TEXT_LIMIT))
 }
 
-fn fill_pull(out: &mut UpdateReview, pull: Result<PullState, String>) {
+fn fill_pull(out: &mut UpdateReview, pulls: Vec<Result<PullState, String>>) {
     out.state = Field::NotApplicable;
     out.state_since = Field::NotApplicable;
-    let pull = match pull {
-        Ok(pull) => pull,
-        Err(reason) => {
-            out.fail(Source::Gitea, &reason);
-            return;
+    let mut reviews = Vec::new();
+    for pull in pulls {
+        match pull {
+            Ok(pull) => {
+                if reviews.is_empty() {
+                    out.created = Field::known_or_unknown(pull.created.as_deref().map(text));
+                    out.base = Field::known_or_unknown(pull.base.as_deref().map(text));
+                    out.head = Field::Known(text(&pull.head));
+                }
+                reviews.push(pull_review(out, pull));
+            }
+            Err(reason) => out.fail(Source::Gitea, &reason),
         }
-    };
+    }
+    if !reviews.is_empty() {
+        out.reviews = Field::Known(reviews);
+    }
+}
+
+/// One group's review from its pull request read; an unreadable gate is a
+/// failure as well as `?`.
+fn pull_review(out: &mut UpdateReview, pull: PullState) -> GroupReview {
     let (gate, since) = match pull.gate {
         PullReviewGate::None => (Gate::None, Field::None),
         PullReviewGate::Known(g) => (
@@ -577,7 +614,7 @@ fn fill_pull(out: &mut UpdateReview, pull: Result<PullState, String>) {
             (Gate::Unknown, Field::Unknown)
         }
     };
-    out.reviews = Field::Known(vec![GroupReview {
+    GroupReview {
         group: text(&pull.group),
         automated: false,
         owner: match pull.owner.as_deref() {
@@ -587,10 +624,7 @@ fn fill_pull(out: &mut UpdateReview, pull: Result<PullState, String>) {
         },
         gate,
         since,
-    }]);
-    out.created = Field::known_or_unknown(pull.created.as_deref().map(text));
-    out.base = Field::known_or_unknown(pull.base.as_deref().map(text));
-    out.head = Field::Known(text(&pull.head));
+    }
 }
 
 fn fill_obs(out: &mut UpdateReview, rrid: &RequestReviewID, gate: Result<RequestGate, String>) {
@@ -903,14 +937,14 @@ mod tests {
         let mut out = UpdateReview::new("U".to_owned());
         fill_pull(
             &mut out,
-            Ok(PullState {
+            vec![Ok(PullState {
                 group: "qam-sle".to_owned(),
                 owner: Some(String::new()),
                 gate: PullReviewGate::None,
                 created: None,
                 base: None,
                 head: "abc".to_owned(),
-            }),
+            })],
         );
         let Field::Known(reviews) = &out.reviews else {
             panic!("{:?}", out.reviews);
