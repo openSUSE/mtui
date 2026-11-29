@@ -91,6 +91,9 @@
 # baremetal = "http://openqa.qam.suse.cz"
 
 [gitea]
+# Repository on [gitea] url whose open pull requests `updates --live` lists to
+# find the ones TeReGen has not ingested (owner/repo). Empty: not listed.
+# pulls_repo = "products/SLFO"
 # API token for the Gitea PR review workflow (secret: masked as <set> by
 # `config show`/`config set`, never logged). Empty by default; the Gitea
 # connector refuses to build without it.
