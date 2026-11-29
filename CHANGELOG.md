@@ -291,16 +291,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   written into the assignment comment, so a value with spaces or line breaks
   could carry a review decision phrase past `approve` / `reject`.
 - On a Gitea pull request, `reject -m` (REPL and MCP tool) refuses a message
-  that carries a review decision phrase for the group, the rule `comment`
-  applies, before the reviewer upload or any request: the decline comment
-  would otherwise carry a second, contradicting decision line.
+  that contains `@<group>-review:`, the rule `comment` applies, before the
+  reviewer upload or any request: the decline comment would otherwise carry a
+  second, contradicting decision line.
 - On a Gitea pull request, `comment` (REPL and MCP tool) now refuses, before
-  sending anything, text that the review bot could read as a decision for the
-  review group (`@<group>-review:` followed by `LGTM`, `approve` or `decline`,
-  on any line, in any letter case, with or without spaces around the colon),
-  and points to `approve` / `reject`. Posting such text recorded an approval or
-  a decline without any of the checks those commands make. A comment that only
-  mentions the group, or names another group, still posts; OBS comments are
+  sending anything, text containing `@<group>-review:` for the review group
+  (anywhere in the text, in any letter case, with or without spaces before the
+  colon), and points to `approve` / `reject`. The review bot
+  ([`group-review`](https://src.opensuse.org/git-workflow/autogits/src/branch/main/group-review/main.go#L33-L79))
+  reads such a line as an approval when `LGTM` or `approve` follows the colon
+  and as a decline otherwise, so posting it recorded a decision without any of
+  the checks those commands make. A comment that only mentions the group
+  without the colon, or names another group, still posts; OBS comments are
   unchanged, since there a comment never changes a review.
 - `commit` cleans the pointers TeReGen names when it refuses a document as
   invalid: escape sequences, control characters and bidirectional overrides
