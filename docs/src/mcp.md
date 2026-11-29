@@ -746,7 +746,9 @@ and nothing is written there.
   and `test_suite_passed` only while `test_suite_present` is true; `verdict`
   and `comment` of `testing.install` and `testing.regression` where present),
   `missing-section` (`testing.install` and `testing.regression` on the manual
-  workflow, `testing.regression` on the kernel workflow, nothing on auto),
+  workflow, `testing.regression` on the kernel workflow, nothing on auto; and,
+  under any workflow, `review` on a maintenance or SLFO report, which the
+  schema requires and only a PI report lacks),
   `contradiction` (a `PASSED` report over a `FAILED` install or regression
   verdict) and `reject-reason` (a `FAILED` report with no comment). Warnings:
   `install-row` (a row whose verdict is not `PASSED`, that lists no package,

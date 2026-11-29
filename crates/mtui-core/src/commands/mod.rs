@@ -342,9 +342,22 @@ pub(crate) mod testkit {
         }
 
         /// A minimal schema-valid document of `kind` (`maintenance`, `slfo` or
-        /// `pi`), as the JSON text a teregen server would send.
+        /// `pi`), as the JSON text a teregen server would send. A maintenance or
+        /// SLFO document carries the `review` the schema requires, its yes/no
+        /// answers pre-filled as the pipeline does and its comments `null`.
         pub(crate) fn document_json(id: &str, kind: &str) -> String {
             let workflow = if kind == "slfo" { "gitea" } else { "obs" };
+            let review = if kind == "pi" {
+                ""
+            } else {
+                r#", "review": {
+                    "source": {"new_version_or_package": false,
+                               "all_tracked_issues_documented": true,
+                               "untracked_changes": false, "comment": null},
+                    "build_log": {"test_suite_present": false, "test_suite_sufficient": false,
+                                  "test_suite_passed": null, "comment": null}
+                }"#
+            };
             format!(
                 r#"{{
                     "schema_version": "1.0", "id": "{id}", "kind": "{kind}",
@@ -358,12 +371,13 @@ pub(crate) mod testkit {
                         "product": "n", "version": "v", "arch": "x86_64",
                         "repository": "http://x/r", "binaries": {{"a": "1-1.x86_64"}}
                     }}], "test_platforms": []}},
-                    "issues": {{}}, "testing": {{}}
+                    "issues": {{}}, "testing": {{}}{review}
                 }}"#
             )
         }
 
-        /// [`document_json`] with its top `verdict` and `comment` set.
+        /// [`document_json`] with its top `verdict` and `comment` set, and any
+        /// review comments written.
         pub(crate) fn decided_document_json(
             id: &str,
             kind: &str,
@@ -415,6 +429,11 @@ pub(crate) mod testkit {
                 serde_json::from_str(&document_json(id, kind)).expect("fixture is JSON");
             doc["verdict"] = verdict;
             doc["comment"] = comment;
+            // A decided report has its review comments written too.
+            if let Some(review) = doc.get_mut("review") {
+                review["source"]["comment"] = "diff reviewed".into();
+                review["build_log"]["comment"] = "no test suite".into();
+            }
             doc.to_string()
         }
 

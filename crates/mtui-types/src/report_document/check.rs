@@ -14,7 +14,7 @@ use super::testing::{
     KERNEL_BLOCK_BEGIN, KERNEL_BLOCK_END, OPENQA_AGGREGATED_UPDATES, OPENQA_ROW_RUNNING,
     OPENQA_SINGLE_INCIDENTS,
 };
-use super::{InstallCheck, ReportDocument, Req, Verdict};
+use super::{DocumentKind, InstallCheck, ReportDocument, Req, Verdict};
 use crate::enums::Workflow;
 
 /// How much a [`Finding`] weighs.
@@ -270,6 +270,13 @@ pub fn check(doc: &ReportDocument, workflow: Workflow) -> Vec<Finding> {
             );
         }
         owe_text(&mut out, "/review/build_log/comment", &log.comment);
+    } else if doc.kind != DocumentKind::Pi {
+        // The parse tolerates its absence; the schema does not.
+        out.push(Finding::new(
+            FindingCode::MissingSection,
+            "/review",
+            "absent: a maintenance or SLFO report carries the source and build-log review",
+        ));
     }
     let testing = &doc.testing;
     match &testing.install {
@@ -766,6 +773,34 @@ mod tests {
                 "/issues/bsc#1234567/status".to_owned()
             )]
         );
+    }
+
+    /// A maintenance or SLFO copy without `review` is missing it under any
+    /// workflow; a PI report has none to miss. Mutation caught: checking the
+    /// review answers only when the section is there.
+    #[test]
+    fn a_maintenance_or_slfo_report_without_review_is_missing_it() {
+        for (name, raw) in [("obs", MAINTENANCE_OPENQA_L3), ("gitea", SLFO_GITEA)] {
+            let mut v = finished_auto(raw);
+            v.as_object_mut().unwrap().remove("review");
+            for workflow in [Workflow::Auto, Workflow::Manual, Workflow::Kernel] {
+                let got: Vec<_> = findings(&v, workflow)
+                    .into_iter()
+                    .filter(|(_, p)| p == "/review")
+                    .collect();
+                assert_eq!(
+                    got,
+                    [(FindingCode::MissingSection, "/review".to_owned())],
+                    "{name} {workflow}"
+                );
+            }
+            assert_eq!(
+                findings(&v, Workflow::Auto),
+                [(FindingCode::MissingSection, "/review".to_owned())],
+                "{name}: the only finding"
+            );
+        }
+        assert_eq!(findings(&finished_auto(PI), Workflow::Auto), []);
     }
 
     #[test]

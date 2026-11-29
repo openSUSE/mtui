@@ -12,8 +12,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - `report_check` lists what the report document still owes before it can be
   approved: owed fields left `null` or blank (`unanswered`), a
-  `testing.install`/`testing.regression` the workflow needs
-  (`missing-section`), a `PASSED` report over a `FAILED` part
+  `testing.install`/`testing.regression` the workflow needs or a `review` a
+  maintenance or SLFO copy lacks (`missing-section`), a `PASSED` report over a `FAILED` part
   (`contradiction`) and a `FAILED` one without a comment (`reject-reason`),
   plus warnings for install rows that show no update, a kernel regression
   comment of only the export's block, `openqa_overview` rows still running
