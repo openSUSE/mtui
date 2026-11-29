@@ -5,13 +5,14 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use mtui_datasources::obs::models::{is_qam_automation_group, is_qam_group};
+use mtui_datasources::qem_dashboard::{Embargo, EmbargoUnknown};
 use mtui_types::RequestReviewID;
 use serde::Serialize;
 use serde_json::Value;
 
 use super::{
-    FieldSpec, embargo_text, enrich_shown_with_obs, mark_obs_unavailable, obs_unavailable,
-    partition_obs_rows, render_fields, render_row,
+    FieldSpec, embargo_text, enrich_shown_with_obs, inject_embargo, mark_obs_unavailable,
+    obs_unavailable, partition_obs_rows, render_fields, render_row,
 };
 use crate::commands::review_state::{SOURCE_BUDGET, row_cells, until_cancelled};
 use crate::commands::support::one_line;
@@ -25,10 +26,7 @@ use crate::session::Session;
 /// Row names an error lists before counting the rest.
 const NAMED_ROWS: usize = 10;
 
-/// Said instead of an untracked list: the response shape of Gitea's pull
-/// request listing is not evidenced in this repository, so it is not read.
-const UNTRACKED_NOT_READ: &str = "mtui cannot list Gitea pull requests, so pull requests TeReGen \
-                                  has not ingested are not shown";
+mod untracked;
 
 /// The assignment view the rows were listed for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +107,8 @@ enum Section {
     Unsettled,
     Failed,
     Dropped,
+    /// An open pull request TeReGen has no row for.
+    Untracked,
 }
 
 /// `group` without the `-review` login suffix, as `-G` accepts either form.
@@ -388,6 +388,22 @@ pub(super) struct Listing<'a> {
     pub(super) wants_embargo: bool,
     /// The dashboard read failed: the call fails with this after the listing.
     pub(super) embargo_failure: Option<String>,
+    /// What to print for an empty TeReGen answer instead of the queue header.
+    pub(super) empty_message: Option<String>,
+    /// What `--embargoed` makes of the untracked pull requests.
+    pub(super) untracked_embargo: UntrackedEmbargo,
+}
+
+/// An untracked pull request has no queue row to pair with a dashboard
+/// incident, so its embargo state is unknown, and the filter decides on that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum UntrackedEmbargo {
+    /// No embargo state was asked for.
+    NotAsked,
+    /// The filter keeps an unknown state: the rows show it.
+    Unknown,
+    /// The filter (named) drops an unknown state: the list is not read.
+    Excluded(String),
 }
 
 struct Entry {
@@ -403,12 +419,14 @@ struct Dropped {
     reason: Given,
 }
 
-/// The untracked pull request list; only "not read" exists until mtui can
-/// list Gitea pull requests.
+/// The untracked list in `--json`: what was read, its rows, and the ones
+/// dropped because their verdict was given.
 #[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Untracked {
-    NotRead,
+struct UntrackedJson {
+    #[serde(flatten)]
+    summary: untracked::Untracked,
+    rows: Vec<Value>,
+    dropped: Vec<Dropped>,
 }
 
 #[derive(Serialize, Default)]
@@ -433,7 +451,7 @@ struct Doc {
     unsettled: Vec<Value>,
     live_failed: Vec<Value>,
     dropped: Vec<Dropped>,
-    untracked: Untracked,
+    untracked: UntrackedJson,
     notes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     truncation: Option<Value>,
@@ -501,34 +519,6 @@ fn print_json(session: &mut Session, doc: &Doc) {
     );
 }
 
-fn untracked_line() -> String {
-    format!("the untracked list was not read: {UNTRACKED_NOT_READ}")
-}
-
-/// `--live` on an empty queue: nothing to read, but the untracked list is
-/// still reported as not read.
-pub(super) fn print_empty(session: &mut Session, as_json: bool, message: &str) {
-    if as_json {
-        print_json(
-            session,
-            &Doc {
-                summary: Summary::default(),
-                rows: Vec::new(),
-                held: Vec::new(),
-                unsettled: Vec::new(),
-                live_failed: Vec::new(),
-                dropped: Vec::new(),
-                untracked: Untracked::NotRead,
-                notes: Vec::new(),
-                truncation: None,
-            },
-        );
-    } else {
-        session.display.println(message);
-        session.display.println(&untracked_line());
-    }
-}
-
 fn noun(n: usize) -> &'static str {
     if n == 1 { "row" } else { "rows" }
 }
@@ -550,19 +540,30 @@ fn name_rows(names: &[String]) -> String {
 fn render_entry(entry: &Entry, listing: &TextListing) -> String {
     let (is_testing, specs) = (listing.is_testing, listing.specs);
     let cells = live_cells(&entry.review);
+    let live = || {
+        let line = LIVE_KEYS
+            .iter()
+            .zip(&cells)
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        one_line(&line, Some(TEXT_LIMIT))
+    };
+    if entry.section == Section::Untracked {
+        let mut name = format!("  {}", entry.review.update);
+        if listing.wants_embargo {
+            name.push_str(" embargoed=");
+            name.push_str(&embargo_text(&entry.row));
+        }
+        return format!("{name} {}", live());
+    }
     if specs.is_empty() {
         let mut row = render_row(&entry.row, is_testing);
         if listing.wants_embargo {
             row.push_str(" embargoed=");
             row.push_str(&embargo_text(&entry.row));
         }
-        let live = LIVE_KEYS
-            .iter()
-            .zip(&cells)
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        format!("{row} {}", one_line(&live, Some(TEXT_LIMIT)))
+        format!("{row} {}", live())
     } else {
         let mut block = render_fields(&entry.row, specs);
         for (k, v) in LIVE_KEYS.iter().zip(&cells) {
@@ -579,6 +580,8 @@ struct Classified {
     entries: Vec<Entry>,
     dropped: Vec<Dropped>,
     summary: Summary,
+    untracked: untracked::Untracked,
+    untracked_dropped: Vec<Dropped>,
 }
 
 fn classify_rows(
@@ -638,7 +641,53 @@ fn classify_rows(
         entries,
         dropped,
         summary,
+        untracked: untracked::Untracked::cancelled(),
+        untracked_dropped: Vec::new(),
     }
+}
+
+/// Judge the untracked candidates on `groups` and add them: a given verdict
+/// is dropped in the views that drop, everything else is listed apart.
+fn classify_untracked(
+    classified: &mut Classified,
+    found: untracked::Found,
+    view: &View,
+    embargo: &UntrackedEmbargo,
+) {
+    let groups = found.summary.groups.clone();
+    for untracked::Candidate {
+        number,
+        url,
+        mut review,
+    } in found.reads
+    {
+        let judged = match classify(&review, Some(&groups)) {
+            Ok(judged) => judged,
+            Err(reason) => {
+                review.fail(Source::Gitea, &reason);
+                Judged::of(Standing::Failed)
+            }
+        };
+        if let Standing::Given(reason) = judged.standing
+            && view.drops()
+        {
+            classified
+                .untracked_dropped
+                .push(Dropped { id: url, reason });
+            continue;
+        }
+        let mut row = serde_json::json!({"number": number, "url": url});
+        if *embargo == UntrackedEmbargo::Unknown {
+            inject_embargo(&mut row, &Embargo::Unknown(EmbargoUnknown::Unpairable));
+        }
+        classified.entries.push(Entry {
+            row,
+            judged,
+            section: Section::Untracked,
+            review,
+        });
+    }
+    classified.untracked = found.summary;
 }
 
 /// The rows whose OBS `-F` read failed, and why when OBS refused them all.
@@ -657,6 +706,10 @@ async fn enrich_fields(
     cancelled: bool,
 ) -> Result<FieldFailures, CommandError> {
     let mut reason = None;
+    let mut entries: Vec<&mut Entry> = entries
+        .iter_mut()
+        .filter(|e| e.section != Section::Untracked)
+        .collect();
     let mut rows: Vec<Value> = entries
         .iter_mut()
         .map(|e| std::mem::take(&mut e.row))
@@ -747,7 +800,14 @@ fn print_text(
         }
         session.display.println(&line);
     }
-    session.display.println(&untracked_line());
+    let mut line = classified.untracked.line();
+    if !classified.untracked_dropped.is_empty() {
+        line.push_str(&format!(
+            "; {} dropped whose verdict is no longer owed",
+            classified.untracked_dropped.len()
+        ));
+    }
+    session.display.println(&line);
     let section = |which: Section| -> Vec<&Entry> {
         classified
             .entries
@@ -756,15 +816,28 @@ fn print_text(
             .collect()
     };
     let queue = section(Section::Queue);
-    let header = if listing.truncated > 0 {
+    let header = if let Some(message) = listing.empty_message {
+        message.to_owned()
+    } else if listing.truncated > 0 {
         format!("Update queue ({} of {}):", queue.len(), listing.total)
     } else {
         format!("Update queue ({}):", queue.len())
     };
     print_section(session, &header, &queue, listing);
+    let untracked_title = format!(
+        "Untracked{}: open pull requests requesting the review of {} that are not in TeReGen's \
+         testing list",
+        if classified.untracked.status == untracked::Status::Partial {
+            " (partial list)"
+        } else {
+            ""
+        },
+        classified.untracked.groups.join(", ")
+    );
     for (which, title) in [
         (Section::Apart, listing.apart_title),
         (Section::Unsettled, "Not concluded, see each gate"),
+        (Section::Untracked, untracked_title.as_str()),
         (Section::Failed, "Live read failed"),
     ] {
         let rows = section(which);
@@ -803,6 +876,8 @@ struct TextListing<'a> {
     apart_title: &'static str,
     see_dropped: Option<&'static str>,
     wants_embargo: bool,
+    /// Printed instead of the queue header when TeReGen listed nothing.
+    empty_message: Option<&'a str>,
 }
 
 fn print_section(session: &mut Session, header: &str, entries: &[&Entry], listing: &TextListing) {
@@ -827,7 +902,7 @@ fn outcome(
     let failed: Vec<String> = classified
         .entries
         .iter()
-        .filter(|e| e.section == Section::Failed)
+        .filter(|e| e.judged.standing == Standing::Failed)
         .map(|e| e.review.update.clone())
         .collect();
     let mut problems: Vec<String> = embargo_failure.into_iter().collect();
@@ -852,7 +927,13 @@ fn outcome(
         }
         problems.push(problem);
     }
-    if s.cancelled {
+    if classified.untracked.status == untracked::Status::Failed {
+        problems.push(format!(
+            "the untracked list could not be read: {}",
+            classified.untracked.reason.as_deref().unwrap_or("?")
+        ));
+    }
+    if s.cancelled || classified.untracked.status == untracked::Status::Cancelled {
         let read = format!("{} of {} shown {}", s.read, s.shown, noun(s.shown));
         if problems.is_empty() {
             return Err(CommandError::Cancelled(format!(
@@ -884,11 +965,28 @@ pub(super) async fn finish(session: &mut Session, listing: Listing<'_>) -> Comma
         truncated,
         wants_embargo,
         embargo_failure,
+        empty_message,
+        untracked_embargo,
     } = listing;
     let wanted: Vec<Option<Vec<String>>> =
         shown.iter().map(|row| wanted_groups(row, groups)).collect();
     let (reviews, cancelled) = read_rows(session, &shown, &wanted).await?;
+    let tracked_rows = shown.clone();
     let mut classified = classify_rows(shown, reviews, &wanted, &view, cancelled);
+    if cancelled {
+        classified.untracked = untracked::Untracked::cancelled();
+    } else if let UntrackedEmbargo::Excluded(filter) = &untracked_embargo
+        && !session.config.gitea_pulls_repo.is_empty()
+    {
+        classified.untracked = untracked::Untracked::not_read(&format!(
+            "--embargoed {filter} keeps no untracked pull request: with no queue row its \
+             embargo state is unknown"
+        ));
+    } else {
+        let found = untracked::find(session, groups, &tracked_rows, untracked::LIMITS).await;
+        classified.summary.cancelled |= found.cancelled;
+        classify_untracked(&mut classified, found, &view, &untracked_embargo);
+    }
     // `--json` refuses `-F`, so only the text listing reads OBS fields.
     let field_failed = if !as_json && !specs.is_empty() && needs_obs {
         enrich_fields(session, &mut classified.entries, cancelled).await?
@@ -911,6 +1009,8 @@ pub(super) async fn finish(session: &mut Session, listing: Listing<'_>) -> Comma
             entries,
             dropped,
             summary,
+            untracked,
+            untracked_dropped,
         } = classified;
         let mut doc = Doc {
             summary,
@@ -919,7 +1019,11 @@ pub(super) async fn finish(session: &mut Session, listing: Listing<'_>) -> Comma
             unsettled: Vec::new(),
             live_failed: Vec::new(),
             dropped,
-            untracked: Untracked::NotRead,
+            untracked: UntrackedJson {
+                summary: untracked,
+                rows: Vec::new(),
+                dropped: untracked_dropped,
+            },
             notes,
             truncation: meta,
         };
@@ -927,6 +1031,7 @@ pub(super) async fn finish(session: &mut Session, listing: Listing<'_>) -> Comma
             let section = entry.section;
             let value = with_live(entry);
             match section {
+                Section::Untracked => doc.untracked.rows.push(value),
                 Section::Failed => doc.live_failed.push(value),
                 Section::Apart => doc.held.push(value),
                 Section::Unsettled => doc.unsettled.push(value),
@@ -955,6 +1060,7 @@ pub(super) async fn finish(session: &mut Session, listing: Listing<'_>) -> Comma
             apart_title,
             see_dropped,
             wants_embargo,
+            empty_message: empty_message.as_deref(),
         };
         print_text(session, &text, &classified, &failures, &notes);
     }

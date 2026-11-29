@@ -37,14 +37,21 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   apart with `?` and the reason, and the command then fails naming it; a
   cancel prints the rows read. `--live --json` prints one document with a
   `summary`, the rows with their cells and typed read under `live`, `held`,
-  `unsettled`, `live_failed` and `dropped`. Pull requests TeReGen has not
-  ingested are not listed, and `--live` says so. With `--embargoed` or `-F
-  Embargoed` the embargo filter runs first, so a row it drops costs no live
-  read; the default layout shows `embargoed=<state>`, a filter that leaves no
-  row prints the empty live listing, and a dashboard that cannot be read fails
-  the call after the listing. Without `--live` the output and the requests are
-  unchanged (#890). **MCP schema note:** the `updates` tool gains an optional
-  boolean `live`.
+  `unsettled`, `live_failed` and `dropped`. With the new `[gitea] pulls_repo`
+  setting it also lists the open pull requests of that repository that request
+  a judged group's review and that TeReGen's testing list has no row for, each
+  read like a row (at most 30 listing pages, and reading stops at 20
+  candidates still owed or 60 read; drafts are not part of the list; a list
+  cut short says `PARTIAL`, a failed listing fails the command; under
+  `--embargoed yes` or `no` it is not read, since an untracked pull request's
+  embargo state is unknown); without the setting `--live` says the untracked
+  list was not read. With `--embargoed` or `-F Embargoed` the embargo filter
+  runs first, so a row it drops costs no live read; the default layout shows
+  `embargoed=<state>`, a filter that leaves no row prints the empty live
+  listing and still reads the untracked list, and a dashboard that cannot be
+  read fails the call after the listing. Without `--live` the output and the
+  requests are unchanged (#890). **MCP schema note:** the `updates` tool gains
+  an optional boolean `live`.
 - `report_check` lists what the report document still owes before it can be
   approved: owed fields left `null` or blank (`unanswered`), a
   `testing.install`/`testing.regression` the workflow needs or a `review` a

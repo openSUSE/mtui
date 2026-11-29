@@ -581,14 +581,16 @@ and nothing is written there.
   refused, before any request, when `review_group` names one. The output
   starts with the summary (`live: read N of M shown rows: …`), the `dropped N
   rows whose verdict is no longer owed: …` line in the unassigned and `mine`
-  views, and the line saying the untracked list was not read, so a capped
-  reply keeps them; each row's live cells are one bounded line. Rows held by
-  someone the view does not admit, rows not concluded (no review of a group,
-  or groups that disagree) and rows whose read failed are listed apart; a
-  failed read makes the call a tool error carrying the listing and naming
+  views, and the untracked list's line (not read without `[gitea] pulls_repo`,
+  `PARTIAL` with the reason when cut short, unknown when it failed), so a
+  capped reply keeps them; each row's live cells are one bounded line. Rows
+  held by someone the view does not admit, rows not concluded (no review of a
+  group, or groups that disagree) and rows whose read failed are listed apart;
+  a failed read makes the call a tool error carrying the listing and naming
   those rows. With `json: true` it is one document, `{"summary", "rows",
   "held", "unsettled", "live_failed", "dropped", "untracked", "notes",
-  "truncation"?}`; each row's `live` object carries `standing`, `owner`,
+  "truncation"?}` (`untracked` is an object with its `status`, counts, `rows`
+  and `dropped`); each row's `live` object carries `standing`, `owner`,
   `gate`, `since`, `created` and `template` as the row shows them (unknown is
   `null`) and the typed read under `review`. It fails the same way. Without
   `live` the tool's output and cost are unchanged. The tool is still
@@ -596,10 +598,13 @@ and nothing is written there.
   - Together with `embargoed` (or `field: ["Embargoed"]`) the embargo filter
     runs first, before `limit`/`offset` and the row budget, so a row it drops
     costs no live read. The default layout shows `embargoed=<state>` before
-    the live cells; a filter that leaves no row gives the empty live document
-    (with `json`) or its message and the untracked line; a dashboard that
-    cannot be read fails the call after the listing, named ahead of any live
-    failure and outranking a cancel.
+    the live cells; a filter that leaves no row gives its message (or a
+    document with no rows, with `json`) and still reads the untracked list; a
+    dashboard that cannot be read fails the call after the listing, named
+    ahead of any live failure and outranking a cancel. An untracked pull
+    request has no queue row to pair with a dashboard incident, so its state
+    is `unknown`: `embargoed` `yes` or `no` leaves the untracked list unread
+    and says why, `unknown` and `all` read it and show that state.
 
 - The `openqa_overview` and `openqa_jobs` tools hide their operator override
   flags (`--url-openqa`, `--url-dashboard-qam`, `--url-qam`, `--test-pattern`,
