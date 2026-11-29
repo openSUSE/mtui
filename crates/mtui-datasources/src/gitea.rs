@@ -147,6 +147,18 @@ fn parse_trusted_origin(gitea_url: &str) -> Result<Origin, GiteaError> {
     }
 }
 
+/// The keyword [`Gitea::approve`] posts after [`decision_prefix`].
+const APPROVE_KEYWORD: &str = "LGTM";
+/// The keyword [`Gitea::reject`] posts after [`decision_prefix`].
+const DECLINE_KEYWORD: &str = "decline";
+/// Every keyword that, after [`decision_prefix`], makes a comment a decision.
+const DECISION_KEYWORDS: [&str; 3] = [APPROVE_KEYWORD, "approve", DECLINE_KEYWORD];
+
+/// How a decision comment for `group` opens: `@<group>-review: `.
+fn decision_prefix(group: &str) -> String {
+    format!("@{group}-review: ")
+}
+
 /// Whether any comment records a decision for `group`
 /// (`@<group>-review: LGTM|approve[d]|decline[d]`).
 ///
@@ -154,17 +166,24 @@ fn parse_trusted_origin(gitea_url: &str) -> Result<Origin, GiteaError> {
 /// [`Gitea::has_review`]'s question.
 #[must_use]
 fn decision_present(comments: &[Comment], group: &str) -> bool {
+    let prefix = decision_prefix(group);
     comments.iter().any(|c| {
         c.body
-            .strip_prefix('@')
-            .and_then(|r| r.strip_prefix(group))
-            .and_then(|r| r.strip_prefix("-review: "))
-            .is_some_and(|rest| {
-                rest.starts_with("LGTM")
-                    || rest.starts_with("approve")
-                    || rest.starts_with("decline")
-            })
+            .strip_prefix(&prefix)
+            .is_some_and(|rest| DECISION_KEYWORDS.iter().any(|k| rest.starts_with(k)))
     })
+}
+
+/// Whether free text could be read as a decision for `group`: wider than
+/// [`decision_present`], as the bot's matching is not known, so the phrase
+/// anywhere, in any case, with any whitespace around the colon.
+#[must_use]
+fn reads_as_decision(text: &str, group: &str) -> bool {
+    let keywords = DECISION_KEYWORDS.map(regex::escape).join("|");
+    let pattern = format!(r"(?i)@{}-review\s*:\s*(?:{keywords})", regex::escape(group));
+    Regex::new(&pattern)
+        .expect("escaped decision pattern is valid")
+        .is_match(text)
 }
 
 /// A Gitea comment, sortable by its `updated_at` timestamp.
@@ -618,7 +637,7 @@ impl Gitea {
             }
         }
         tracing::info!("Approving PR as {a_user} for group {}", self.group);
-        let msg = format!("@{}-review: LGTM", self.group);
+        let msg = format!("{}{APPROVE_KEYWORD}", decision_prefix(&self.group));
         self.request(Method::POST, &self.prissues, Some(json!({ "body": msg })))
             .await?;
         Ok(())
@@ -640,7 +659,7 @@ impl Gitea {
     ) -> Result<(), GiteaError> {
         let a_user = self.require_open(other).await?;
         tracing::info!("Rejecting PR as {a_user} for group {}", self.group);
-        let mut msg = format!("@{}-review: decline", self.group);
+        let mut msg = format!("{}{DECLINE_KEYWORD}", decision_prefix(&self.group));
         if !reason.is_empty() {
             msg.push_str(&format!("\nReason: {reason}"));
         }
@@ -715,12 +734,29 @@ impl Gitea {
         Ok(())
     }
 
+    /// Refuse `text` that could be read as a decision for the group, so free
+    /// text cannot record one past the checks `approve` / `reject` make.
+    ///
+    /// # Errors
+    ///
+    /// [`GiteaError::DecisionText`] if it reads as a decision.
+    pub fn refuse_decision_text(&self, text: &str) -> Result<(), GiteaError> {
+        if reads_as_decision(text, &self.group) {
+            return Err(GiteaError::DecisionText {
+                group: self.group.clone(),
+            });
+        }
+        Ok(())
+    }
+
     /// Post a generic comment to the pull request.
     ///
     /// # Errors
     ///
-    /// [`GiteaError::FailedCall`] if the API call fails.
+    /// [`GiteaError::DecisionText`] if `body` reads as a decision for the group
+    /// (nothing is sent); [`GiteaError::FailedCall`] if the API call fails.
     pub async fn comment(&self, body: &str) -> Result<(), GiteaError> {
+        self.refuse_decision_text(body)?;
         tracing::info!("Posting a comment to Gitea PR");
         self.request(Method::POST, &self.prissues, Some(json!({ "body": body })))
             .await?;
@@ -1246,6 +1282,26 @@ mod tests {
         )];
         assert!(!decision_present(&comments, "qam-sle"));
         assert!(decision_present(&comments, "qam-openqa"));
+    }
+
+    /// What `approve` / `reject` post is what `decision_present` reads and
+    /// what the free-text refusal catches, so the three cannot drift apart.
+    #[test]
+    fn the_posted_decisions_are_read_and_refused() {
+        for keyword in [APPROVE_KEYWORD, DECLINE_KEYWORD] {
+            let body = format!("{}{keyword}", decision_prefix("qam-sle"));
+            let comments = [comment(&body, "2024-01-01T00:00:00+00:00")];
+            assert!(decision_present(&comments, "qam-sle"), "{body}");
+            assert!(reads_as_decision(&body, "qam-sle"), "{body}");
+            assert!(!reads_as_decision(&body, "qam-openqa"), "{body}");
+        }
+    }
+
+    /// The group is matched literally, not as a pattern.
+    #[test]
+    fn a_group_with_a_regex_metacharacter_is_matched_literally() {
+        assert!(reads_as_decision("@qam.sle-review: LGTM", "qam.sle"));
+        assert!(!reads_as_decision("@qamxsle-review: LGTM", "qam.sle"));
     }
 
     #[test]

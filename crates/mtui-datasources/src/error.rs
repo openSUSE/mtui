@@ -217,6 +217,18 @@ pub enum GiteaError {
         actual: String,
     },
 
+    /// Free text that the review bot would read as a decision for `group`, so
+    /// it was not posted: a decision goes through `approve` / `reject`.
+    #[error(
+        "refusing to post text that reads as a review decision for @{group}-review \
+         (`@{group}-review:` followed by LGTM, approve or decline): record a decision \
+         with `approve` or `reject`, or reword the text so that phrase does not appear"
+    )]
+    DecisionText {
+        /// The review group the text addresses.
+        group: String,
+    },
+
     /// The metadata-supplied Gitea URL is not the configured trusted origin (or
     /// is not `https`, or carries userinfo), so the token was **not** sent. The
     /// payload is the sanitised URL — never the token or any credential. Set
