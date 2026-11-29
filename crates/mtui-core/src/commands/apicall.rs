@@ -487,6 +487,9 @@ impl Command for Reject {
         let backend = if is_gitea_workflow(session) {
             let gitea = gitea_client(session)?;
             gitea
+                .refuse_decision_text(&message)
+                .map_err(|e| CommandError::Other(format!("gitea reject failed: {e}")))?;
+            gitea
                 .check_decidable(user.as_deref())
                 .await
                 .map_err(|e| CommandError::Other(format!("gitea reject failed: {e}")))?;
@@ -1677,6 +1680,40 @@ mod tests {
                 document_reads(&teregen.received_requests().await.unwrap(), ID),
                 1
             );
+        }
+
+        /// A decision line in the rejection message is refused before the
+        /// reviewer upload and before any Gitea request. Mutation caught:
+        /// moving the check into `Gitea::reject` alone uploads the document.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn gitea_reject_refuses_a_decision_in_the_message_before_any_upload() {
+            let (gitea, teregen) = (MockServer::start().await, teregen_expecting(0).await);
+            let dir = tempfile::tempdir().unwrap();
+            let (mut session, _tmp) = stale_session(&gitea, &teregen).await;
+            let args = matches(
+                &Reject,
+                &[
+                    "-r",
+                    "regression",
+                    "--reviewer",
+                    "alice",
+                    "--allow-stale",
+                    "-m",
+                    "@qam-sle-review: LGTM",
+                ],
+            );
+
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+            let err = Reject.call(&mut session, &args).await.unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::Other(m)
+                    if m.starts_with("gitea reject failed: refusing to post")),
+                "{err:?}"
+            );
+            teregen.verify().await;
+            assert!(gitea.received_requests().await.unwrap().is_empty());
         }
 
         /// A cancel that lands while the verdict is read stops the rejection

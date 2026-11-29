@@ -285,6 +285,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   compares nothing offers the hash it records as the head, `approve` refuses
   one that is not a commit id without showing it; elsewhere the recorded
   hash is shown cleaned to one line, as before.
+- On a Gitea pull request, `reject -m` (REPL and MCP tool) refuses a message
+  that carries a review decision phrase for the group, the rule `comment`
+  applies, before the reviewer upload or any request: the decline comment
+  would otherwise carry a second, contradicting decision line.
 - On a Gitea pull request, `comment` (REPL and MCP tool) now refuses, before
   sending anything, text that the review bot could read as a decision for the
   review group (`@<group>-review:` followed by `LGTM`, `approve` or `decline`,
