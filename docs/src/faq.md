@@ -410,11 +410,14 @@ way `review_state` does — the Gitea or OBS gate plus the template status per
 row, four rows at a time — and adds its `owner`, `gate`, `since`, `created` and
 `template`:
 
-- A row is judged on the `-G` groups, else on the qam groups TeReGen lists it
-  for; automation groups (`qam-auto`, `qam-openqa`) never count. A pull
-  request is read for each of those groups (for `qam-sle` when the row names
-  none). The row is concluded only when every one of them was read: a group
-  the read does not return fails the row.
+- `-G` lists a row in any of its groups, so with `-G` a row is judged on the
+  `-G` groups its own review groups also name (all `-G` groups when the row
+  names none); without `-G`, on the qam groups TeReGen lists it for.
+  Automation groups (`qam-auto`, `qam-openqa`) never count, and `--live`
+  refuses a `-G` that names only automation groups. A pull request is read
+  for each judged group (for `qam-sle` when the row names none). The row is
+  concluded only when every one of them was read: a group the read does not
+  return fails the row.
 - A row's verdict is no longer owed when every judged group gave it
   (approved, changes requested or accepted, a verdict outranking a closed
   pull request), or when the OBS request left review. In the default

@@ -724,8 +724,10 @@ async fn a_refusal_of_every_field_read_still_prints_the_listing() {
     );
     let err = result.unwrap_err();
     assert!(
-        matches!(&err, CommandError::Other(m) if m == "the -F fields read from OBS are \
-            unavailable for 1 shown row: SUSE:Maintenance:1:11"),
+        matches!(&err, CommandError::Other(m) if m.starts_with("the -F fields read from OBS \
+            are unavailable for 1 shown row: SUSE:Maintenance:1:11 (OBS details unavailable \
+            for all 1 shown rows (") && m.contains("returned 500")
+            && m.ends_with("check [obs] api_url and the oscrc credentials)")),
         "{err:?}"
     );
 }
@@ -978,15 +980,25 @@ fn judge_needs_every_wanted_group_and_their_agreement() {
 }
 
 #[test]
-fn wanted_groups_prefer_g_then_the_rows_qam_groups() {
+fn wanted_groups_take_the_g_groups_the_row_names() {
     let row = json!({"review_groups": ["qam-sle-review", "qam-openqa", "other-team"]});
-    assert_eq!(wanted_groups(&row, &[]), Some(vec!["qam-sle".to_owned()]));
+    let g = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+    assert_eq!(wanted_groups(&row, &[]), Some(g(&["qam-sle"])));
     assert_eq!(
-        wanted_groups(&row, &["qam-cloud".to_owned(), "qam-auto".to_owned()]),
-        Some(vec!["qam-cloud".to_owned()])
+        wanted_groups(&row, &g(&["qam-sle", "qam-cloud", "qam-auto"])),
+        Some(g(&["qam-sle"]))
+    );
+    assert_eq!(wanted_groups(&row, &g(&["qam-cloud"])), Some(g(&[])));
+    assert_eq!(
+        wanted_groups(&json!({}), &g(&["qam-sle-review", "qam-cloud"])),
+        Some(g(&["qam-sle", "qam-cloud"]))
     );
     assert_eq!(wanted_groups(&json!({"review_groups": []}), &[]), None);
     assert_eq!(wanted_groups(&json!({}), &[]), None);
+    assert_eq!(
+        judged_filter(&g(&["qam-openqa-review", "qam-auto"])),
+        g(&[])
+    );
 }
 
 #[test]
@@ -1011,4 +1023,162 @@ fn mine_keeps_only_rows_its_logins_hold() {
         Section::Apart
     );
     assert_eq!(place(&View::Every, &held("bob")), Section::Queue);
+}
+
+// ----------------------------------------------- several -G groups, guards
+
+/// `-G` is a union: with two groups, an OBS row listed for one of them is
+/// judged on that one, so its owed review keeps it in the queue.
+#[tokio::test]
+#[serial_test::serial(osc_config_env)]
+async fn two_g_groups_judge_an_obs_row_on_the_group_it_lists() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([obs_row(11, &["qam-sle"])])).await;
+    mount_obs(&server, 11, "review", OPEN, 200).await;
+    let (out, result, _) = run_obs(&server, &["--live", "-G", "qam-sle", "-G", "qam-cloud"]).await;
+    result.unwrap();
+    let queue = section(&out, "Update queue (1):\n");
+    assert!(
+        line_with(&queue, "SUSE:Maintenance:1:11").contains("gate=new"),
+        "{out}"
+    );
+}
+
+/// With two `-G` groups an approved Gitea row listed for one of them is
+/// read for that group alone and dropped as approved.
+#[tokio::test]
+async fn two_g_groups_drop_an_approved_gitea_row_listed_for_one() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row_for(8, &["qam-sle"])])).await;
+    mount_slfo(&server, 8, "open", review("APPROVED"), json!([])).await;
+    let (mut session, buf) = session_at(&server);
+    run(
+        &mut session,
+        &["--live", "-G", "qam-sle", "-G", "qam-cloud"],
+    )
+    .await
+    .unwrap();
+    let out = buf.contents();
+    assert!(
+        out.contains("\ndropped 1 row whose verdict is no longer owed: 1 approved;"),
+        "{out}"
+    );
+}
+
+/// `-G` naming only automation groups judges no row: `--live` refuses before
+/// any request.
+#[tokio::test]
+async fn live_refuses_g_with_only_automation_groups() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(7)])).await;
+    let (mut session, buf) = session_at(&server);
+    let err = run(
+        &mut session,
+        &["--live", "-G", "qam-openqa-review", "-G", "qam-auto"],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&err, CommandError::Other(m) if m.contains("-G names only automation groups")),
+        "{err:?}"
+    );
+    assert!(buf.contents().is_empty(), "{}", buf.contents());
+    assert!(paths(&server).await.is_empty());
+}
+
+/// A failed template status on an approved row is a failed read: the row is
+/// listed with the failures, never dropped, and the call fails.
+#[tokio::test]
+async fn a_failed_template_status_keeps_an_approved_row_and_fails() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(8)])).await;
+    get(
+        &server,
+        &format!("/reports/{}/status", slfo(8)),
+        ResponseTemplate::new(500),
+    )
+    .await;
+    mount_slfo(&server, 8, "open", review("APPROVED"), json!([])).await;
+    let (mut session, buf) = session_at(&server);
+    let err = run(&mut session, &["--live"]).await.unwrap_err();
+    let out = buf.contents();
+    assert!(
+        out.contains("\ndropped 0 rows whose verdict is no longer owed\n"),
+        "{out}"
+    );
+    let failed = section(&out, "Live read failed (1):\n");
+    assert!(failed.contains("SUSE:SLFO:1.2:8"), "{out}");
+    assert!(out.contains("  SUSE:SLFO:1.2:8: teregen: "), "{out}");
+    assert!(
+        matches!(&err, CommandError::Other(m) if m.starts_with("the live read failed for 1 \
+            shown row: SUSE:SLFO:1.2:8;")),
+        "{err:?}"
+    );
+}
+
+/// A held row in `--json` is under `held`, not among the rows.
+#[tokio::test]
+async fn json_lists_a_held_row_under_held() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(7)])).await;
+    mount_slfo(
+        &server,
+        7,
+        "open",
+        review("REQUEST_REVIEW"),
+        assigned_to("bob"),
+    )
+    .await;
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live", "--json"]).await.unwrap();
+    let doc: Value = serde_json::from_str(&buf.contents()).unwrap();
+    assert_eq!(doc["rows"], json!([]));
+    assert_eq!(doc["held"][0]["id"], slfo(7));
+    assert_eq!(doc["held"][0]["live"]["owner"], "bob");
+    assert_eq!(
+        doc["held"][0]["live"]["standing"],
+        json!({"status": "held"})
+    );
+}
+
+/// A login carrying an escape sequence and a bidi override in the assignment
+/// marker reaches neither the text nor the JSON.
+#[tokio::test]
+async fn control_characters_in_an_owner_reach_neither_text_nor_json() {
+    let login = "bob\u{1b}[31m\u{202e}x";
+    for argv in [&["--live"][..], &["--live", "--json"]] {
+        let server = MockServer::start().await;
+        mount_queue(&server, json!([slfo_row(7)])).await;
+        mount_slfo(
+            &server,
+            7,
+            "open",
+            review("REQUEST_REVIEW"),
+            assigned_to(login),
+        )
+        .await;
+        let (mut session, buf) = session_at(&server);
+        run(&mut session, argv).await.unwrap();
+        let out = buf.contents();
+        for bad in ['\u{1b}', '\u{202e}'] {
+            assert!(!out.contains(bad), "{argv:?}: {out:?}");
+        }
+        if argv.len() == 2 {
+            let doc: Value = serde_json::from_str(&out).unwrap();
+            let owner = doc["held"][0]["live"]["owner"].as_str().unwrap();
+            assert!(
+                !owner.contains('\u{1b}') && !owner.contains('\u{202e}'),
+                "{owner:?}"
+            );
+            let login = doc["held"][0]["live"]["review"]["reviews"]["value"][0]["owner"]["login"]
+                .as_str()
+                .unwrap();
+            assert!(
+                !login.contains('\u{1b}') && !login.contains('\u{202e}'),
+                "{login:?}"
+            );
+        } else {
+            assert!(out.contains("owner=bob"), "{out}");
+        }
+    }
 }
