@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 use mtui_datasources::teregen::Decision;
-use mtui_datasources::{Gitea, GiteaError, Osc, Slack, is_ack_reaction};
+use mtui_datasources::{Gitea, GiteaError, Osc, Slack, is_ack_reaction, is_commit_id};
 use mtui_testreport::HashCheck;
 use mtui_types::sanitize::sanitize_log;
 
@@ -308,6 +308,12 @@ async fn hash_gate(
                 .giteacohash
                 .clone()
                 .filter(|h| !h.is_empty());
+            // A report that compared nothing passes `Ok` with TeReGen's value.
+            if head.as_deref().is_some_and(|h| !is_commit_id(h)) {
+                return Err(CommandError::Other(
+                    "the report's recorded PR hash is malformed; not approving".to_owned(),
+                ));
+            }
             match (accept_head, head.as_deref()) {
                 (Some(given), Some(head)) if given != head => Err(CommandError::Other(format!(
                     "PR head is {head}, not {given}; not approving"
@@ -1603,6 +1609,33 @@ mod tests {
             let err = hash_gate(&mut session, Some("abcdef")).await.unwrap_err();
 
             assert!(err.to_string().contains("not abcdef;"), "{err}");
+        }
+
+        /// A report whose `check_hash` compares nothing (an OBS-shaped report
+        /// whose document says Gitea) never offers its recorded hash as the PR
+        /// head unless it is a commit id. Mutation caught: taking
+        /// `giteacohash` as the head unchecked.
+        #[tokio::test]
+        async fn a_malformed_recorded_hash_is_refused_unquoted_on_both_paths() {
+            const ID: &str = "SUSE:Maintenance:1:2";
+            for accept_head in [Some("zzz"), None] {
+                let (mut session, _buf) = empty_session();
+                let mut report = mtui_testreport::ObsReport::new(session.config.clone());
+                let base = report.base_mut();
+                base.rrid = ID.parse().ok();
+                base.update_source = mtui_types::UpdateSource::Git;
+                base.giteacohash = Some("abc\u{1b}[2J\nFORGED".to_owned());
+                session.templates.add(Box::new(report));
+                assert!(session.activate(ID).is_active());
+
+                let err = hash_gate(&mut session, accept_head).await.unwrap_err();
+
+                assert_eq!(
+                    err.to_string(),
+                    "the report's recorded PR hash is malformed; not approving",
+                    "{accept_head:?}"
+                );
+            }
         }
 
         #[tokio::test]
