@@ -29,6 +29,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   scenarios at a time, and two minutes in all (#904). **MCP schema note:**
   the `openqa_jobs` tool gains an optional integer `history`, and its
   description mentions the failed modules and `history`.
+- `list_metadata` opens with the QEM Dashboard's embargo flag for the loaded
+  update: `Embargoed: yes`, `no`, or `unknown (<reason>)` — no paired
+  incident, no boolean flag, a dashboard that could not be read (the command
+  still succeeds) or a cancel; it is never `no` unless the dashboard said so.
+  New `list_metadata --json` prints `{"rrid", "embargoed",
+  "embargoed_reason", "metadata": [{"label", "value"}]}` for one template.
+  Each call now reads the dashboard's incident list once per template.
+  **MCP schema note:** `list_metadata` gains an optional boolean `json`, and
+  its result gains the `Embargoed` line.
 - `updates -F Embargoed` and `updates --embargoed yes|no|unknown|all` show
   and filter on the QEM Dashboard's embargo flag, read from its incident list
   once for the whole queue and only when asked for; the filter applies before
