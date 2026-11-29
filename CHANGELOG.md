@@ -32,8 +32,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `failed_units` is not yet verified on a real host. `--json` prints one
   document for one template: the one `-T` names, else the only one loaded
   (in the REPL, the active one); with several loaded and no `-T` it is
-  refused as ambiguous over MCP, and `--all-templates` is refused. **MCP schema note:** new tool `check_hosts` (`hosts`, `json`,
-  `template`, `all_templates`, `background`), not advertised read-only (#900).
+  refused as ambiguous over MCP, and `--all-templates` is refused. **MCP
+  schema note:** new tool `check_hosts` (`hosts`, `json`, `template`,
+  `all_templates`, `background`), not advertised read-only (#900).
 - New `[target] required_packages` (a list of package names, read like
   `protected_packages`) and `[target] min_root_free` (MiB, default `1024`)
   config keys, used by `check_hosts`. `config show` prints them as
