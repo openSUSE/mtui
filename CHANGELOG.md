@@ -198,7 +198,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   whole list to 2048 bytes, and the rest, with any entry that is not text,
   are counted as `(+N more)`. A refusal that names no location says so.
   `regenerate`'s refusal and failure lines likewise keep TeReGen's text on
-  one line.
+  one line. Library: `mtui_datasources::TeregenV2WriteError::Invalid`, which
+  26.4.1 shipped, has a new public field, `omitted`, so code destructuring
+  the variant must name it or use `..`, and its `pointers` are now the
+  cleaned and bounded list, no longer the server's text verbatim.
 - A config file that fails to parse is now reported by file, line, column and
   reason only, without quoting the offending source line, so a mistake on
   `[gitea] token` or `[slack] token` no longer prints the token to the terminal
