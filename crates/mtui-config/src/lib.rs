@@ -20,7 +20,7 @@ pub mod paths;
 use std::path::Path;
 use std::path::PathBuf;
 
-pub(crate) use error::ConfigError;
+pub(crate) use error::{ConfigError, Position};
 pub use notice::{ConfigNotice, ConfigSource};
 pub use options::{Config, SslVerify};
 pub use paths::data_dir;
@@ -104,21 +104,127 @@ fn read_file(path: &Path) -> Result<Option<(RawConfig, Vec<ConfigNotice>)>, Conf
             });
         }
     };
-    let toml_err = |source| ConfigError::Toml {
-        path: path.to_path_buf(),
-        source,
+    // The grammar's reasons are fixed text; serde's quote the value.
+    let syntax_err = |err: toml::de::Error| {
+        let reason = err.message().to_owned();
+        parse_error(path, &contents, &err, reason)
+    };
+    let type_err = |err: toml::de::Error| {
+        parse_error(path, &contents, &err, reason_without_value(err.message()))
     };
     let mut unknown: Vec<Vec<String>> = Vec::new();
     let raw: RawConfig = serde_ignored::deserialize(
-        toml::Deserializer::parse(&contents).map_err(toml_err)?,
+        toml::Deserializer::parse(&contents).map_err(syntax_err)?,
         |ignored| {
             let mut segments = Vec::new();
             path_segments(&ignored, &mut segments);
             unknown.push(segments);
         },
     )
-    .map_err(toml_err)?;
+    .map_err(type_err)?;
     Ok(Some((raw, unknown_notices(path, &unknown, &contents))))
+}
+
+/// A parse error by position and reason only: `toml::de::Error`'s `Display`
+/// quotes the source line.
+fn parse_error(path: &Path, contents: &str, err: &toml::de::Error, reason: String) -> ConfigError {
+    ConfigError::Toml {
+        path: path.to_path_buf(),
+        position: err.span().and_then(|span| position(contents, span.start)),
+        reason,
+    }
+}
+
+/// serde's reason without the value it quotes from the file; a shape not
+/// recognised here is not shown at all.
+fn reason_without_value(message: &str) -> String {
+    const NOT_SHOWN: &str = "reason not shown";
+    // serde appends its expectation last, so the last match is its own.
+    let Some((head, expected)) = message.rsplit_once(", expected ") else {
+        let fixed = [
+            "integer number overflowed",
+            "floating-point number overflowed",
+        ];
+        let names_own_field = |prefix: &str| {
+            message
+                .strip_prefix(prefix)
+                .and_then(|field| field.strip_prefix('`')?.strip_suffix('`'))
+                .is_some_and(|field| {
+                    !field.is_empty()
+                        && field
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                })
+        };
+        return if fixed.contains(&message)
+            || names_own_field("missing field ")
+            || names_own_field("duplicate field ")
+        {
+            message.to_owned()
+        } else {
+            NOT_SHOWN.to_owned()
+        };
+    };
+    let head = if let Some(unexpected) = head.strip_prefix("invalid type: ") {
+        unexpected_kind(unexpected).map(|kind| format!("invalid type: {kind}"))
+    } else if let Some(unexpected) = head.strip_prefix("invalid value: ") {
+        unexpected_kind(unexpected).map(|kind| format!("invalid value: {kind}"))
+    } else if head
+        .strip_prefix("invalid length ")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    {
+        Some(head.to_owned())
+    } else if head.starts_with("unknown variant ") {
+        Some("unknown variant".to_owned())
+    } else if head.starts_with("unknown field ") {
+        Some("unknown field".to_owned())
+    } else {
+        None
+    };
+    head.map_or_else(
+        || NOT_SHOWN.to_owned(),
+        |head| format!("{head}, expected {expected}"),
+    )
+}
+
+/// The kind of serde's `Unexpected`, without the value its `Display` quotes.
+fn unexpected_kind(unexpected: &str) -> Option<&'static str> {
+    const QUOTING: &[(&str, &str)] = &[
+        ("boolean `", "boolean"),
+        ("integer `", "integer"),
+        ("floating point `", "floating point"),
+        ("character `", "character"),
+        ("string \"", "string"),
+    ];
+    const BARE: &[&str] = &[
+        "byte array",
+        "unit value",
+        "Option value",
+        "newtype struct",
+        "sequence",
+        "map",
+        "enum",
+        "unit variant",
+        "newtype variant",
+        "tuple variant",
+        "struct variant",
+    ];
+    QUOTING
+        .iter()
+        .find(|(prefix, _)| unexpected.starts_with(prefix))
+        .map(|(_, kind)| *kind)
+        .or_else(|| BARE.iter().find(|kind| **kind == unexpected).copied())
+}
+
+/// The position of byte `offset`, skipping a leading byte order mark.
+fn position(contents: &str, offset: usize) -> Option<Position> {
+    let before = contents.get(..offset)?;
+    let before = before.strip_prefix('\u{feff}').unwrap_or(before);
+    let line_start = before.rfind('\n').map_or(0, |nl| nl + 1);
+    Some(Position {
+        line: before.matches('\n').count() + 1,
+        column: before[line_start..].chars().count() + 1,
+    })
 }
 
 /// The keys leading to an ignored value; the value itself is never kept.
@@ -613,5 +719,270 @@ mod tests {
             },
             Config::default()
         );
+    }
+
+    /// The rendered parse error and the fields logged for it, for one file
+    /// holding `body`.
+    fn parse_failure(body: &str) -> (String, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mtui.toml");
+        std::fs::write(&path, body).unwrap();
+        let rendered = match read_file(&path) {
+            Err(err) => err.to_string(),
+            Ok(_) => panic!("{body:?} parsed"),
+        };
+        let (_, logs) = notices_of(&chain(std::slice::from_ref(&path), None, None));
+        (path.display().to_string(), rendered, logs)
+    }
+
+    /// Asserts `body` fails at `position` for `reason`, naming the file there
+    /// and in an ERROR log, without any of `fragments`.
+    fn assert_parse_failure(body: &str, position: &str, reason: &str, fragments: &[&str]) {
+        let (file, rendered, logs) = parse_failure(body);
+        let expected = format!("failed to parse config file {file} at {position}: {reason}");
+        assert_eq!(rendered, expected, "{body:?}");
+        assert!(
+            logs.contains("level=ERROR") && logs.contains(&expected),
+            "{body:?}: {logs}"
+        );
+        for fragment in fragments {
+            assert!(!rendered.contains(fragment), "{body:?} leaked: {rendered}");
+            assert!(!logs.contains(fragment), "{body:?} leaked: {logs}");
+        }
+    }
+
+    const TOKEN_FRAGMENTS: &[&str] = &["SENTINEL", "4711"];
+
+    #[test]
+    fn a_parse_error_on_a_token_names_its_position_but_never_its_value() {
+        let unquoted = "string values must be quoted, expected literal string";
+        let unterminated = "invalid basic string, expected `\"`";
+        for table in ["gitea", "slack"] {
+            for (body, position, reason) in [
+                (
+                    "token = SENTINEL-TOKEN-4711\n",
+                    "line 2, column 9",
+                    unquoted,
+                ),
+                (
+                    "token = \"SENTINEL-TOKEN-4711\n",
+                    "line 2, column 29",
+                    unterminated,
+                ),
+                (
+                    "token = [\"SENTINEL-TOKEN-4711\"]\n",
+                    "line 2, column 9",
+                    "invalid type: sequence, expected a string",
+                ),
+                (
+                    "token = 4711471147\n",
+                    "line 2, column 9",
+                    "invalid type: integer, expected a string",
+                ),
+                (
+                    "token = { value = \"SENTINEL-TOKEN-4711\" }\n",
+                    "line 2, column 9",
+                    "invalid type: map, expected a string",
+                ),
+            ] {
+                assert_parse_failure(
+                    &format!("[{table}]\n{body}"),
+                    position,
+                    reason,
+                    TOKEN_FRAGMENTS,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_unterminated_multi_line_token_is_never_quoted() {
+        assert_parse_failure(
+            "[gitea]\ntoken = \"\"\"\nSENTINEL-TOKEN-4711\n",
+            "line 4, column 1",
+            "invalid multi-line basic string, expected `\"`",
+            TOKEN_FRAGMENTS,
+        );
+    }
+
+    #[test]
+    fn a_token_in_the_wrong_place_is_never_quoted() {
+        for (body, position, reason) in [
+            (
+                "gitea = \"SENTINEL-TOKEN-4711\"\n",
+                "line 1, column 9",
+                "invalid type: string, expected struct GiteaSection",
+            ),
+            (
+                "slack = \"SENTINEL-TOKEN-4711\"\n",
+                "line 1, column 9",
+                "invalid type: string, expected struct SlackSection",
+            ),
+            (
+                "[slack]\nenabled = \"SENTINEL-TOKEN-4711\"\n",
+                "line 2, column 11",
+                "invalid type: string, expected a boolean",
+            ),
+            (
+                "[slack]\npoll_interval = \"SENTINEL-TOKEN-4711\"\n",
+                "line 2, column 17",
+                "invalid type: string, expected u64",
+            ),
+            (
+                "[slack]\npoll_interval = -4711\n",
+                "line 2, column 17",
+                "invalid value: integer, expected u64",
+            ),
+            (
+                "[slack]\nenabled = 47.11\n",
+                "line 2, column 11",
+                "invalid type: floating point, expected a boolean",
+            ),
+            (
+                "[slack]\nchannel = true\n",
+                "line 2, column 11",
+                "invalid type: boolean, expected a string",
+            ),
+        ] {
+            assert_parse_failure(body, position, reason, TOKEN_FRAGMENTS);
+        }
+    }
+
+    #[test]
+    fn a_token_in_an_inline_table_is_never_quoted() {
+        assert_parse_failure(
+            "gitea = { url = \"https://src.example\", token = SENTINEL-TOKEN-4711 }\n",
+            "line 1, column 48",
+            "string values must be quoted, expected literal string",
+            TOKEN_FRAGMENTS,
+        );
+        assert_parse_failure(
+            "gitea = { token = \"SENTINEL-TOKEN-4711\", url = 42 }\n",
+            "line 1, column 48",
+            "invalid type: integer, expected a string",
+            TOKEN_FRAGMENTS,
+        );
+    }
+
+    #[test]
+    fn a_mistake_after_a_multi_line_token_names_its_own_line() {
+        assert_parse_failure(
+            "[slack]\ntoken = \"\"\"\nSENTINEL-TOKEN-4711\n\"\"\"\nenabled = \"yes\"\n",
+            "line 5, column 11",
+            "invalid type: string, expected a boolean",
+            TOKEN_FRAGMENTS,
+        );
+    }
+
+    #[test]
+    fn a_mistake_on_an_ordinary_line_names_its_line_and_column() {
+        assert_parse_failure(
+            "[connection]\nconnection_timeout = \"abc\"\n",
+            "line 2, column 22",
+            "invalid type: string, expected u64",
+            &["abc"],
+        );
+        assert_parse_failure(
+            "[mtui]\nuser = = 1\n",
+            "line 2, column 8",
+            "extra `=`, expected nothing",
+            &["user ="],
+        );
+    }
+
+    #[test]
+    fn a_column_counts_characters_and_skips_a_byte_order_mark() {
+        assert_parse_failure(
+            "[mtui]\nuser = \"\u{e4}\u{f6}\u{fc}\" = 1\n",
+            "line 2, column 14",
+            "unexpected key or value, expected newline, `#`",
+            &[],
+        );
+        assert_parse_failure(
+            "\u{feff}user = = 1\n",
+            "line 1, column 8",
+            "extra `=`, expected nothing",
+            &[],
+        );
+    }
+
+    #[test]
+    fn every_serde_reason_shape_drops_the_value_it_quotes() {
+        use serde::de::{Error as _, Unexpected, value::Error};
+        for (err, reason) in [
+            (
+                Error::invalid_type(Unexpected::Str("SENTINEL, expected x"), &"u64"),
+                "invalid type: string, expected u64",
+            ),
+            (
+                Error::invalid_type(Unexpected::Char('S'), &"a string"),
+                "invalid type: character, expected a string",
+            ),
+            (
+                Error::invalid_type(Unexpected::Other("SENTINEL"), &"a string"),
+                "reason not shown",
+            ),
+            (
+                Error::invalid_value(Unexpected::Unsigned(4711), &"a port"),
+                "invalid value: integer, expected a port",
+            ),
+            (
+                Error::invalid_length(3, &"two names"),
+                "invalid length 3, expected two names",
+            ),
+            (
+                Error::unknown_variant("SENTINEL", &["full", "core"]),
+                "unknown variant, expected `full` or `core`",
+            ),
+            (Error::unknown_variant("SENTINEL", &[]), "reason not shown"),
+            (
+                Error::unknown_field("SENTINEL", &["url"]),
+                "unknown field, expected `url`",
+            ),
+            (Error::unknown_field("SENTINEL", &[]), "reason not shown"),
+            (Error::missing_field("token"), "missing field `token`"),
+            (Error::duplicate_field("token"), "duplicate field `token`"),
+            (
+                Error::custom("duplicate field `SENTINEL-4711`"),
+                "reason not shown",
+            ),
+            (Error::custom("SENTINEL"), "reason not shown"),
+            (
+                Error::custom("integer number overflowed"),
+                "integer number overflowed",
+            ),
+        ] {
+            assert_eq!(reason_without_value(&err.to_string()), reason, "{err}");
+        }
+    }
+
+    /// The grammar's reasons are fixed text in this toml release; one that
+    /// starts quoting the input must fail here.
+    #[test]
+    fn a_syntax_error_reason_never_quotes_the_input() {
+        for body in [
+            "user = SENTINEL\n",
+            "user = \"SENTINEL\\q\"\n",
+            "user = 12SENTINEL\n",
+            "user = 0xSENTINEL\n",
+            "SENTINEL = 1\nSENTINEL = 2\n",
+            "[SENTINEL x]\n",
+            "[mtui]\nSENTINEL = 1\nSENTINEL.x = 2\n",
+            "SENTINEL = { a = 1 }\nSENTINEL.b = 2\n",
+        ] {
+            let (file, rendered, logs) = parse_failure(body);
+            assert!(
+                rendered.starts_with(&format!("failed to parse config file {file} at line ")),
+                "{body:?}: {rendered}"
+            );
+            assert!(
+                !rendered.contains("SENTINEL"),
+                "{body:?} leaked: {rendered}"
+            );
+            assert!(
+                logs.contains(&rendered) && !logs.contains("SENTINEL"),
+                "{body:?}: {logs}"
+            );
+        }
     }
 }
