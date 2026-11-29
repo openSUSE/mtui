@@ -798,6 +798,7 @@ mod tests {
         assert!(
             matches!(&err, CommandError::Other(m)
                 if m.starts_with("gitea comment failed: refusing to post")
+                    && m.contains("whatever follows the colon")
                     && m.contains("`approve` or `reject`, or reword the text")
                     && !m.contains("all good")),
             "{err:?}"
