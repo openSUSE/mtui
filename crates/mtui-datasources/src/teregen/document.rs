@@ -198,8 +198,9 @@ pub enum TeregenV2WriteError {
     )]
     Invalid {
         /// RFC 6901 pointers naming the offending locations, in server order,
-        /// each sanitised to one line of at most 200 characters; at most 20
-        /// are kept, and only as many as fit 2048 bytes once quoted.
+        /// each sanitised to one line of at most 200 characters, then
+        /// `TRUNCATION_MARK` where cut; at most 20 are kept, and only as many
+        /// as fit 2048 bytes once quoted.
         pointers: Vec<String>,
         /// How many further entries the server sent: those past the bounds
         /// and those that are not strings.
@@ -1006,6 +1007,21 @@ mod tests {
             rendered.ends_with(&format!(" (+{omitted} more)")),
             "{rendered}"
         );
+    }
+
+    /// Quoting doubles every `"`, so the budget must count the quoted length.
+    /// Mutation caught: costing a pointer by its raw length plus the quotes.
+    #[test]
+    fn invalid_pointers_that_grow_when_quoted_stay_within_the_cap() {
+        let pointers = vec!["\"".repeat(1000); 25];
+        let (kept, omitted) = invalid_pointers(
+            serde_json::json!({ "pointers": pointers })
+                .to_string()
+                .as_bytes(),
+        );
+        let rendered = render_pointers(&kept, omitted);
+        assert!(rendered.len() <= MAX_DETAIL_LEN, "{}", rendered.len());
+        assert!(omitted > 0, "{omitted}");
     }
 
     #[test]
