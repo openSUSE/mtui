@@ -130,6 +130,13 @@ impl LoadError {
     }
 }
 
+/// Whether a failed hash check is the pull request sending no usable `head.sha`
+/// ([`GiteaError::BadHead`](mtui_datasources::GiteaError::BadHead)), the one
+/// failure that checking the pull request can fix.
+fn is_bad_head(failure: &str) -> bool {
+    failure.ends_with(" - missing head.sha") || failure.ends_with(" - malformed head.sha")
+}
+
 /// A [`NullReport`] carrying the reason its load failed, so
 /// `Session::load_update` can surface *why* rather than "could not load".
 fn null_with_error(config: Config, reason: String) -> NullReport {
@@ -244,12 +251,12 @@ pub async fn make_testreport_with(
         HashCheck::Failed(e) => {
             error!("Gitea API call failed");
             info!(error = %sanitize_log(&e, REASON_LIMIT), "TestReport isn't loaded");
-            return Ok(Box::new(null_with_error(
-                checkout_config,
-                format!(
-                    "Gitea API call failed: {e}; check the pull request in Gitea, then load again"
-                ),
-            )));
+            let reason = if is_bad_head(&e) {
+                format!("{e}; check the pull request in Gitea, then load again")
+            } else {
+                format!("Gitea API call failed: {e}")
+            };
+            return Ok(Box::new(null_with_error(checkout_config, reason)));
         }
         HashCheck::Mismatch { .. } => {
             let prev_etag = report.base().document_etag.clone();
