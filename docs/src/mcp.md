@@ -65,7 +65,7 @@ in [Configuration](configuration.md) for these and the resource caps
 (`max_output_bytes`, `max_active_jobs`, session budget, …).
 
 Agent clients should prefer **`core`**: the full surface (78 tools) is sent on
-every request, while `core` (44 tools) covers the everyday flow — load →
+every request, while `core` (45 tools) covers the everyday flow — load →
 inspect → run/install → fill the report → approve/reject — without the host
 bookkeeping and server-tuning tail. If a workflow never lists the queue or
 polls openQA, deny those on top:
@@ -757,10 +757,12 @@ and nothing is written there.
   but no install log). The top `comment`, the reviewer and `new_issues` are
   not owed, and nothing judges whether an answer is right.
 
-  The workflow is the loaded template's (`set_workflow`, manual unless set),
-  not something the document stores, so the same copy can owe sections under
-  one workflow and none under another; each `missing-section` message names
-  the workflow it was judged under. An install log is a `*.log` file other
+  The workflow is the loaded template's, set at load: auto for `load_template
+  -a`, switched to manual when the QEM Dashboard has no install results (or
+  cannot be read); kernel for `-k`; `set_workflow` changes it (it is in the
+  `core` profile). The document does not store it, so the same copy can owe
+  sections under one workflow and none under another; each `missing-section`
+  message names the workflow it was judged under. An install log is a `*.log` file other
   than `checkers.log`: locally in the install logs directory, read as
   `commit` collects it (absent or not a directory holds none); on the server
   in `install_logs/` or `uploads/`, or, from a server that names no

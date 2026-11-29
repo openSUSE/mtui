@@ -51,6 +51,8 @@ pub const CORE: &[&str] = &[
     "export",
     "commit",
     "report_check",
+    // the approve refusal under `[report] approve_check` names it as the fix
+    "set_workflow",
     "comment",
     "approve",
     "reject",
