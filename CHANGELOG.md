@@ -190,6 +190,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- A config file that fails to parse is now reported by file, line, column and
+  reason only, without quoting the offending source line, so a mistake on
+  `[gitea] token` or `[slack] token` no longer prints the token to the terminal
+  or the log. A type mistake keeps its kind and expectation but no longer
+  quotes the value (`invalid type: string, expected a boolean`), wherever the
+  value was put.
 - openQA's, the QEM Dashboard's and the build-check logs' text is sanitised
   before mtui shows it: escape sequences, control characters and bidirectional
   overrides no longer reach the output of `openqa_jobs`, `openqa_overview` or
