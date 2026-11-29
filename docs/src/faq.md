@@ -399,6 +399,7 @@ updates --mine                # assigned to your oscrc or Gitea login
 updates --status all          # every status and assignee
 updates -F Rating -F 'Assigned Roles' -F 'Unassigned Roles'  # osc-qam field names
 updates --json                # the raw TeReGen rows, for scripting
+updates --embargoed yes       # only updates the QEM Dashboard marks embargoed
 ```
 
 `--mine` asks for the logins your review actions are recorded under: the
@@ -416,10 +417,21 @@ names the logins it asked for.
 spaces, hyphens and underscores treated as equivalent: `ReviewRequestID`,
 `Incident Priority`, `Rating`, `Category`, `Status`, `Kind`, `Deadline`,
 `Assignee`, `Assigned Roles`, `Unassigned Roles`, `Title`, `URL`, `Products`,
-`SRCRPMs`, `Bugs`, `Creator`, `Package-Streams`, `Issues`, `Comments`. The
-last three are not in the TeReGen queue listing: they are read live from OBS
-per shown row (after `--limit`/`--offset`), so narrow large queues with
-`--limit`. SLFO rows render `n/a` there (their review ids are Gitea PR
+`SRCRPMs`, `Bugs`, `Creator`, `Package-Streams`, `Issues`, `Comments`,
+`Embargoed`. `Embargoed` is the QEM Dashboard's embargo flag, read from its
+incident list once for the whole table and only when asked for (`-F
+Embargoed` or `--embargoed`): `yes`, `no`, or `unknown (<reason>)` — no
+paired incident, no boolean flag, or a dashboard that could not be read, in
+which case the listing opens with a warning and the command fails after it.
+`--embargoed yes|no|unknown|all` filters on it before `--limit`/`--offset`
+(`no` never matches an unknown row) and, with `--json`, adds
+`qem_embargoed`/`qem_embargoed_reason` to each row. A Maintenance row is
+paired by its maintenance id, an SLFO row by its review id as a git pull
+request number that must be unique on the dashboard and share a package with
+the row's `SRCRPMs` (pull request numbers repeat across repositories), and a
+Product Increment is always `unknown`. `Package-Streams`, `Issues` and `Comments` are not in the TeReGen
+queue listing: they are read live from OBS per shown row (after
+`--limit`/`--offset`), so narrow large queues with `--limit`. SLFO rows render `n/a` there (their review ids are Gitea PR
 numbers, not OBS requests); a row OBS refuses renders `unavailable` in all
 three, and an unreadable comments document renders `unavailable` for
 `Comments` while the row's packages and issues still print; comments are terminal-sanitised and capped to

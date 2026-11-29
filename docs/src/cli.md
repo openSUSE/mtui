@@ -764,7 +764,7 @@ Options:
           filter by review group, e.g. qam-sle or the '<group>-review' login form; repeatable — updates in any of the groups are listed (one server query)
 
   -F, --field <FIELD>
-          select output fields by osc-qam name (e.g. -F Rating -F 'Assigned Roles'); repeatable, rendered as one block per update; names match case-insensitively, ignoring spaces/hyphens/underscores; Package-Streams/Issues/Comments are read live from OBS per shown row (after --limit/--offset), so narrow large queues with --limit; non-OBS (SLFO) rows render n/a, a row OBS refuses renders unavailable (an unreadable comments document marks Comments alone), comments are sanitised and capped per row
+          select output fields by osc-qam name (e.g. -F Rating -F 'Assigned Roles'); repeatable, rendered as one block per update; names match case-insensitively, ignoring spaces/hyphens/underscores; Package-Streams/Issues/Comments are read live from OBS per shown row (after --limit/--offset), so narrow large queues with --limit; non-OBS (SLFO) rows render n/a, a row OBS refuses renders unavailable (an unreadable comments document marks Comments alone), comments are sanitised and capped per row; Embargoed is read from the QEM Dashboard's incident list, one read for the whole table
 
       --json
           print the raw TeReGen rows as a JSON array (each row emitted whole, unlike -F; honours --limit/--offset; not combinable with -F); an empty queue prints []; over-cap stdout is a JSON envelope {"rows": [...], "truncation": {...}} so stdout stays valid JSON
@@ -773,6 +773,11 @@ Options:
           filter by status (default: testing); use 'all' for every status; the unassigned default and --assignee/--mine/--all-assignees apply to testing only
           
           [default: testing]
+
+      --embargoed <STATE>
+          filter by the QEM Dashboard's embargo flag, read once for the whole queue before --limit/--offset: yes, no, unknown, or all to keep every row; no matches only a row read as not embargoed, unknown every row whose state could not be read; shows the state on each row (with -F, as an added Embargoed field) and, with --json, adds qem_embargoed and qem_embargoed_reason to each row; fails after the listing when the dashboard could not be read
+          
+          [possible values: yes, no, unknown, all]
 
       --limit <N>
           cap the number of rows after --offset (0 = all)
