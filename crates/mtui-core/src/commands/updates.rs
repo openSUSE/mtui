@@ -196,7 +196,9 @@ impl Command for Updates {
                 .action(ArgAction::SetTrue)
                 .help(
                     "check each shown row against its live review gate, as review_state \
-                     reads it, dropping given verdicts from the unassigned and --mine views",
+                     reads it, dropping given verdicts from the unassigned and --mine views, \
+                     and list the open pull requests of [gitea] pulls_repo that are not in \
+                     TeReGen's testing list",
                 ),
         )
         .group(
@@ -275,6 +277,7 @@ impl Command for Updates {
             specs.push(resolve_field("Embargoed")?);
         }
         let wants_embargo = embargo_filter.is_some() || specs.iter().any(|s| s.needs_dashboard);
+        let untracked_embargo = || untracked_embargo_of(wants_embargo, embargo_filter);
         let as_json = args.get_flag("json");
         let live = args.get_flag("live");
         if live && live::names_automation(&review_groups) {
@@ -420,10 +423,29 @@ impl Command for Updates {
                 )
             };
             if live {
-                live::print_empty(session, as_json, &empty);
-            } else {
-                session.display.println(&empty);
+                return live::finish(
+                    session,
+                    live::Listing {
+                        shown: Vec::new(),
+                        view: live_view(unassigned, args, &assignees),
+                        groups: &review_groups,
+                        is_testing,
+                        specs: &specs,
+                        needs_obs,
+                        as_json,
+                        notice: None,
+                        meta: None,
+                        total: 0,
+                        truncated: 0,
+                        wants_embargo,
+                        embargo_failure: None,
+                        empty_message: Some(empty),
+                        untracked_embargo: untracked_embargo(),
+                    },
+                )
+                .await;
             }
+            session.display.println(&empty);
             return Ok(());
         }
 
@@ -475,8 +497,27 @@ impl Command for Updates {
                 embargo_filter.unwrap_or(EmbargoFilter::All).name()
             );
             if live {
-                live::print_empty(session, as_json, &message);
-                return embargo_result();
+                return live::finish(
+                    session,
+                    live::Listing {
+                        shown: Vec::new(),
+                        view: live_view(unassigned, args, &assignees),
+                        groups: &review_groups,
+                        is_testing,
+                        specs: &specs,
+                        needs_obs,
+                        as_json,
+                        notice: None,
+                        meta: None,
+                        total: 0,
+                        truncated: 0,
+                        wants_embargo,
+                        embargo_failure: embargo_failure.as_deref().map(embargo_unread),
+                        empty_message: Some(message),
+                        untracked_embargo: untracked_embargo(),
+                    },
+                )
+                .await;
             }
             if as_json {
                 session.display.println("[]");
@@ -495,18 +536,11 @@ impl Command for Updates {
         let mut shown = crushed.kept;
 
         if live {
-            let view = if unassigned {
-                live::View::Unassigned
-            } else if args.get_flag("mine") {
-                live::View::Mine(assignees.clone())
-            } else {
-                live::View::Every
-            };
             return live::finish(
                 session,
                 live::Listing {
                     shown,
-                    view,
+                    view: live_view(unassigned, args, &assignees),
                     groups: &review_groups,
                     is_testing,
                     specs: &specs,
@@ -518,6 +552,8 @@ impl Command for Updates {
                     truncated: crushed.truncated,
                     wants_embargo,
                     embargo_failure: embargo_failure.as_deref().map(embargo_unread),
+                    empty_message: None,
+                    untracked_embargo: untracked_embargo(),
                 },
             )
             .await;
@@ -710,6 +746,34 @@ fn extract_embargoed(obj: &serde_json::Map<String, Value>) -> String {
 fn embargo_text(row: &Value) -> String {
     row.as_object()
         .map_or_else(|| "-".to_owned(), extract_embargoed)
+}
+
+/// What `--embargoed` makes of an untracked pull request, whose embargo state
+/// is unknown: no queue row names its packages to pair an incident with.
+fn untracked_embargo_of(
+    wants_embargo: bool,
+    filter: Option<EmbargoFilter>,
+) -> live::UntrackedEmbargo {
+    if !wants_embargo {
+        return live::UntrackedEmbargo::NotAsked;
+    }
+    let filter = filter.unwrap_or(EmbargoFilter::All);
+    if filter.matches(&Embargo::Unknown(EmbargoUnknown::Unpairable)) {
+        live::UntrackedEmbargo::Unknown
+    } else {
+        live::UntrackedEmbargo::Excluded(filter.name().to_owned())
+    }
+}
+
+/// The assignment view `--live` judges the rows for.
+fn live_view(unassigned: bool, args: &ArgMatches, assignees: &[String]) -> live::View {
+    if unassigned {
+        live::View::Unassigned
+    } else if args.get_flag("mine") {
+        live::View::Mine(assignees.to_vec())
+    } else {
+        live::View::Every
+    }
 }
 
 /// The logins `--mine` asks about, and a note naming the login source that

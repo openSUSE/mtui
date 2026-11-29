@@ -1879,7 +1879,7 @@ expression: pretty
         },
         "live": {
           "default": false,
-          "description": "check each shown row against its live review gate, as review_state reads it, dropping given verdicts from the unassigned and --mine views",
+          "description": "check each shown row against its live review gate, as review_state reads it, dropping given verdicts from the unassigned and --mine views, and list the open pull requests of [gitea] pulls_repo that are not in TeReGen's testing list",
           "type": "boolean"
         },
         "mine": {

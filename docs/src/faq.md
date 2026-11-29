@@ -439,19 +439,47 @@ row, four rows at a time — and adds its `owner`, `gate`, `since`, `created` an
   OBS fields cannot be read shows them `unavailable` and fails the command
   after the listing too. A cancel prints the rows already read and starts no
   `-F` read.
-- Pull requests TeReGen has not ingested yet are not listed: mtui cannot list
-  Gitea pull requests, and `--live` says that the untracked list was not read.
+- With `[gitea] pulls_repo` set, `--live` also lists the open pull requests
+  of that repository that request the review of a judged group (the `-G`
+  groups, else `qam-sle`; logins compare ignoring case) and that TeReGen's
+  testing list, all assignees and all groups, has no row for. A pull request
+  is paired with an SLFO row by its number, the row's review id, which
+  assumes every SLFO update is a pull request of that one repository (every
+  SLFO document mtui has seen is). A pull request TeReGen tracks under
+  another status is therefore listed too: the heading says "not in TeReGen's
+  testing list", not "untracked by TeReGen".
+- Each candidate is read like a shown row, newest first; one whose verdict
+  was already given is dropped and counted, the rest are listed under
+  `Untracked`. Drafts are not part of the list; how many were skipped is
+  said. Reading stops once 20 candidates still owe a verdict or 60 were read
+  (a given verdict does not use up the room of an owed one), and the line
+  counts the candidates not read.
+- The listing asks Gitea for the oldest pull requests first, so one opened
+  while the pages are read is appended instead of shifting them, and reads at
+  most 30 pages of 50 within one source's time budget. A list cut short by
+  the page cap, a missing `Link` header, a pull request listed twice or a
+  count short of Gitea's `X-Total-Count` says `PARTIAL` and why. A listing or
+  a TeReGen testing list that cannot be read is "unknown, not empty" and
+  fails the command after the output; a cancel between pages leaves it
+  unread. Without the setting `--live` says the untracked list was not read
+  and why.
 - With `--embargoed` (or `-F Embargoed`) the embargo filter runs first, as in
   the plain listing: before `--limit`/`--offset` and the row budget, so a row
   it drops costs no live read. The default layout then shows
-  `embargoed=<state>` before the live cells, a filter that leaves no row
-  prints its message and the untracked line (the empty live document with
-  `--json`), and a dashboard that cannot be read fails the call after the
-  listing, ahead of any live failure and of a cancel.
+  `embargoed=<state>` before the live cells; a filter that leaves no row
+  prints its message where the queue would be and still reads the untracked
+  list; and a dashboard that cannot be read fails the call after the
+  listing, ahead of any live failure and of a cancel. An untracked pull
+  request has no queue row to pair with a dashboard incident, so its state is
+  `unknown`: `--embargoed yes` or `no` leaves the untracked list unread and
+  says why, while `unknown` and `all` read it and show that state.
 
 `--live --json` prints one document, `{"summary", "rows", "held",
 "unsettled", "live_failed", "dropped", "untracked", "notes",
-"truncation"?}`. Each row carries a `live` object: its `standing` (`owed`,
+"truncation"?}`; `untracked` holds its `status` (`not_read`, `complete`,
+`partial`, `failed`, `cancelled`), the `reason`, the counts (`open_read`,
+`open_total`, `candidates`, `drafts`, `read`, `not_read`), its `rows` and its
+`dropped`. Each row carries a `live` object: its `standing` (`owed`,
 `held`, `given` or `unsettled` with a reason, `failed`), the five cells as
 the row shows them (unknown is `null`, nothing is `"none"`), the typed read
 under `review`, and its `failures`.

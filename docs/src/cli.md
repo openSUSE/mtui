@@ -823,7 +823,7 @@ Options:
           show every update regardless of assignee, overriding the unassigned default
 
       --live
-          check each shown row against its live review gate, as review_state reads it, dropping given verdicts from the unassigned and --mine views
+          check each shown row against its live review gate, as review_state reads it, dropping given verdicts from the unassigned and --mine views, and list the open pull requests of [gitea] pulls_repo that are not in TeReGen's testing list
 
   -h, --help
           Print help
