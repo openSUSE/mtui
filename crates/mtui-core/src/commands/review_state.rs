@@ -207,7 +207,7 @@ impl ReviewState {
             .zip(targets)
             .map(|(shown, target)| {
                 let ctx = ctx.clone();
-                async move { read_update(&ctx, shown, target).await }
+                async move { read_update(&ctx, shown, target, &[]).await }
             })
             .collect();
         let (done, cancelled) = until_cancelled(reads, &session.cancel_token()).await;
