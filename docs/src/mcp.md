@@ -64,7 +64,7 @@ Fine-tune with `[mcp] tools_allow` (add specific tools on top of the profile) an
 in [Configuration](configuration.md) for these and the resource caps
 (`max_output_bytes`, `max_active_jobs`, session budget, …).
 
-Agent clients should prefer **`core`**: the full surface (76 tools) is sent on
+Agent clients should prefer **`core`**: the full surface (77 tools) is sent on
 every request, while `core` (43 tools) covers the everyday flow — load →
 inspect → run/install → fill the report → approve/reject — without the host
 bookkeeping and server-tuning tail. If a workflow never lists the queue or
@@ -483,8 +483,10 @@ and nothing is written there.
   another tester's `update` or `prepare` would make their zypper exit `7` and
   fail their run. The probes run in parallel across hosts and one after
   another on each host, each bounded to 60 s. It fails when any host's verdict
-  is `fail` or `unknown`, after printing every host; a host that failed a
-  check before a cancel is reported as that failure, not as a cancel. In text
+  is `fail` or `unknown`, after printing every host. After a cancel it still
+  fails, naming the hosts, rather than reporting a cancel, when any host could
+  not be checked (disabled, unconnected, YUM) or any check that ran ended
+  `fail` or `unknown`; only the checks the cancel stopped are left out. In text
   output the first line is the overall verdict, so it survives truncation;
   `--json` is one document (`summary`, the `checks` it ran, the ones it leaves
   `unchecked`: `dependencies`, `patches`, `reboot`), and a truncated JSON

@@ -783,8 +783,8 @@ mod tests {
     use crate::connection::{MockConnection, MockSftpOp};
     use crate::target::{POOL_LOCK_PATH, TARGET_LOCK_PATH, Transactional};
 
-    // Every output below is hand-written to the shape PROVENANCE.md names for
-    // its probe; none is a capture.
+    // Outputs up to the "captures from reference hosts" section are
+    // hand-written to the shape PROVENANCE.md names for their probe.
 
     const SLES: ProbePlan = ProbePlan { sle11: false };
     const SLE11: ProbePlan = ProbePlan { sle11: true };

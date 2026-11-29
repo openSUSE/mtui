@@ -26,8 +26,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   pool claim, writes no history row, keeps its probes out of `show_log` and
   `export`, changes no package or repository, and runs no zypper, so it
   cannot make another tester's update on the same host fail on a held ZYpp
-  lock. It fails when any host is `fail` or `unknown`; a host that failed
-  before a cancel is reported as that failure. Dependencies, needed patches
+  lock. It fails when any host is `fail` or `unknown`. After a cancel it still
+  fails, naming the hosts, when any host could not be checked or any check
+  that ran ended `fail` or `unknown`; only the checks the cancel stopped are
+  left out. Dependencies, needed patches
   and a pending reboot are not checked. The probe outputs are verified on
   SLES 15-SP6, 12-SP5 and 16.0 x86_64 hosts; SLE 11, transactional hosts and
   other architectures are not yet. `--json` prints one
