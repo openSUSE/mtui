@@ -274,13 +274,12 @@ prompt at the REPL never blocks waiting for input:
 - **`comment`** and **`commit`** take their text/message as a required argument
   (no editor/stdin prompt), and **`regenerate`** gates overwrite on the `--force`
   flag rather than a prompt.
-- On a Gitea pull request, **`comment`** refuses text that reads as a review
-  decision for the group (`@<group>-review:` then `LGTM`, `approve` or
-  `decline`, anywhere in the text, any letter case) before sending it: a
-  decision goes through `approve` / `reject` and their checks. The rule is
-  mtui's own, wider than the decisions mtui reads back; it is not taken from
-  the review bot's rules. **`reject`** refuses the same phrase in its `message`,
-  before the reviewer upload.
+- On a Gitea pull request, **`comment`** refuses text containing
+  `@<group>-review:` (anywhere in the text, any letter case) before sending
+  it: the review bot ([`group-review`](https://src.opensuse.org/git-workflow/autogits/src/branch/main/group-review/main.go#L33-L79))
+  reads such a line as an approval or, whatever else follows the colon, a
+  decline, and a decision goes through `approve` / `reject` and their checks.
+  **`reject`** refuses the same in its `message`, before the reviewer upload.
 - On a Gitea pull request, **`assign`** / **`unassign`** accept a `user` override
   only if it is a Gitea login (letters, digits, `-`, `_`, `.`), since it is
   written into the assignment comment.

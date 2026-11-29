@@ -1130,10 +1130,20 @@ async fn comment_refuses_decision_variants_anywhere_in_the_text() {
     }
 }
 
-/// Refused on purpose: the keyword is a prefix match, as in the reader.
+/// The bot reads any `@<group>-review:` line that is not an approval as a
+/// decline, so whatever follows the colon is refused.
 #[tokio::test]
-async fn comment_refuses_a_keyword_prefix_that_was_no_decision() {
-    assert_comment_refused("@qam-sle-review: approver list is wrong").await;
+async fn comment_refuses_the_group_and_colon_whatever_follows() {
+    for body in [
+        "@qam-sle-review: approver list is wrong",
+        "@qam-sle-review: please look at the second build",
+        "@qam-sle-review: reject",
+        "@qam-sle-review: nack, breaks boot",
+        "@qam-sle-review:",
+        "@qam-sle-review:\u{200B}LGTM",
+    ] {
+        assert_comment_refused(body).await;
+    }
 }
 
 #[tokio::test]
@@ -1141,7 +1151,6 @@ async fn comment_still_posts_text_that_is_no_decision_for_the_group() {
     for body in [
         "tested on all refhosts, no regressions",
         "@qam-sle-review please look",
-        "@qam-sle-review: please look at the second build",
         "@qam-openqa-review: LGTM",
         "@qam-sle-openqa-review: LGTM",
         "qam-sle-review: LGTM",
