@@ -632,9 +632,9 @@ fn judge_root_space(log: &CommandLog, min_free_mib: u64) -> (Status, String) {
     }
 }
 
-/// `failed_units`: one unit per line, its name first. No capture pins this
-/// layout, so a line whose first word is not a unit name is unknown, and the
-/// "no failed unit" reading of an empty answer is unverified on a host.
+/// `failed_units`: one unit per line, its name first, as captured on SLES
+/// 15-SP6, 12-SP5 and 16.0 (nothing failed: exit 0 and no output). A line
+/// whose first word is not a unit name is unknown.
 fn judge_failed_units(log: &CommandLog) -> (Status, String) {
     if log.exitcode != 0 || !log.stderr.trim().is_empty() {
         return unknown_exit("systemctl", log);
@@ -1173,6 +1173,134 @@ mod tests {
                     .to_owned()
             )
         );
+    }
+
+    // --- captures from reference hosts ----------------------------------------
+    // Probe stdout captured on a SLES 15-SP6, 12-SP5 and 16.0 x86_64
+    // reference host (see PROVENANCE.md).
+
+    /// Captured with the query `zypper rpm no-such-package-xyz` (exit 1).
+    const RPM_CAPTURES: [&str; 3] = [
+        include_str!("../../tests/fixtures/check_hosts/sles15sp6_rpm.txt"),
+        include_str!("../../tests/fixtures/check_hosts/sles12sp5_rpm.txt"),
+        include_str!("../../tests/fixtures/check_hosts/sles160_rpm.txt"),
+    ];
+
+    #[test]
+    fn captured_rpm_lines_read_as_installed_and_not_installed() {
+        let required = vec!["no-such-package-xyz".to_owned()];
+        for captured in RPM_CAPTURES {
+            // The capture answers three names; the rest of the query is
+            // answered in the captured not-installed form.
+            let rest: String = queried_packages(SLES, &opts(&required))
+                .iter()
+                .filter(|n| !["zypper", "rpm", "no-such-package-xyz"].contains(&n.as_str()))
+                .map(|n| format!("package {n} is not installed\n"))
+                .collect();
+            let out = format!("{captured}{rest}");
+            assert_eq!(
+                judge_packages(&log(&out, "", 1), SLES, &opts(&required)),
+                (
+                    Status::Fail,
+                    "missing bash, glibc, no-such-package-xyz, systemd; no kernel flavour \
+                     installed"
+                        .to_owned()
+                ),
+                "{captured}"
+            );
+        }
+    }
+
+    #[test]
+    fn captured_df_tables_are_read() {
+        for (captured, free) in [
+            (
+                include_str!("../../tests/fixtures/check_hosts/sles15sp6_df.txt"),
+                23863,
+            ),
+            (
+                include_str!("../../tests/fixtures/check_hosts/sles12sp5_df.txt"),
+                95345,
+            ),
+            (
+                include_str!("../../tests/fixtures/check_hosts/sles160_df.txt"),
+                53253,
+            ),
+        ] {
+            assert_eq!(
+                judge_root_space(&log(captured, "", 0), 1024),
+                (Status::Ok, format!("{free} MiB free on /")),
+                "{captured}"
+            );
+        }
+    }
+
+    #[test]
+    fn captured_systemctl_answers_are_read() {
+        for captured in [
+            include_str!("../../tests/fixtures/check_hosts/sles15sp6_systemctl.txt"),
+            include_str!("../../tests/fixtures/check_hosts/sles12sp5_systemctl.txt"),
+        ] {
+            assert_eq!(captured, "");
+            assert_eq!(
+                judge_failed_units(&log(captured, "", 0)),
+                (Status::Ok, "no failed units".to_owned())
+            );
+        }
+        assert_eq!(
+            judge_failed_units(&log(
+                include_str!("../../tests/fixtures/check_hosts/sles160_systemctl.txt"),
+                "",
+                0
+            )),
+            (Status::Warn, "failed: cc-banner.service".to_owned())
+        );
+    }
+
+    /// The permanent aliases (`…::pool`, `…::update`, a third-party
+    /// `zabbix-official`) are counted as listed and never reported; only an
+    /// `issue-…:p=…:…` alias is.
+    #[test]
+    fn captured_repository_headers_list_no_test_repository() {
+        for (captured, count) in [
+            (
+                include_str!("../../tests/fixtures/check_hosts/sles15sp6_repos.txt"),
+                23,
+            ),
+            (
+                include_str!("../../tests/fixtures/check_hosts/sles12sp5_repos.txt"),
+                8,
+            ),
+            (
+                include_str!("../../tests/fixtures/check_hosts/sles160_repos.txt"),
+                2,
+            ),
+        ] {
+            assert_eq!(
+                judge_test_repositories(&log(captured, "", 0), None),
+                (
+                    Status::Ok,
+                    format!("no test repository of an earlier session ({count} listed)")
+                ),
+                "{captured}"
+            );
+            let left = format!("{captured}[issue-SLES:15-SP6:p=1:2]\n");
+            assert_eq!(
+                judge_test_repositories(&log(&left, "", 0), None),
+                (
+                    Status::Warn,
+                    "test repositories of an earlier session still configured: \
+                     issue-SLES:15-SP6:p=1:2"
+                        .to_owned()
+                )
+            );
+        }
+        assert!(
+            include_str!("../../tests/fixtures/check_hosts/sles12sp5_repos.txt")
+                .contains("[zabbix-official]\n")
+        );
+        assert!(!is_issue_alias("zabbix-official"));
+        assert!(!is_issue_alias("SLES:15-SP6::update"));
     }
 
     #[test]

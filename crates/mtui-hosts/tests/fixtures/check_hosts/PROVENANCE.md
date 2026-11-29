@@ -1,16 +1,39 @@
 # `check_hosts` probes — provenance
 
-No host output has been captured for `check_hosts`. Every test input in
-`crates/mtui-hosts/src/target/health.rs` and
-`crates/mtui-core/src/commands/check_hosts.rs` is **hand-written**; the table
-below says what each reading rests on and what is unverified.
+## Captures
+
+On 2026-11-29 the four probe commands were run read-only (over plain ssh: no
+mtui, no lock, no zypper) on three x86_64 reference hosts: a SLES 15-SP6, a
+SLES 12-SP5 and a SLES 16.0 host. Their stdout is kept byte for byte:
+
+| file | host | command | exit |
+|---|---|---|---|
+| `sles15sp6_rpm.txt`, `sles12sp5_rpm.txt`, `sles160_rpm.txt` | each | `LC_ALL=C rpm -q --queryformat "%{Name} %{Version}-%{Release}\n" -- zypper rpm no-such-package-xyz` | 1 |
+| `sles15sp6_df.txt`, `sles12sp5_df.txt`, `sles160_df.txt` | each | `LC_ALL=C df -Pk /` | 0 |
+| `sles15sp6_systemctl.txt`, `sles12sp5_systemctl.txt` (empty: nothing failed) | 15-SP6, 12-SP5 | `LC_ALL=C systemctl --failed --no-legend --plain --no-pager` | 0 |
+| `sles160_systemctl.txt` (one failed unit) | 16.0 | the same | 0 |
+| `sles15sp6_repos.txt`, `sles12sp5_repos.txt`, `sles160_repos.txt` | each | the `test_repositories` script | 0 |
+
+The repository captures hold 23, 8 and 2 section headers, one per `.repo`
+file, every one at column 0 with nothing after the `]`. They include
+permanent aliases such as `SLES:15-SP6::update`,
+`sle-module-basesystem:15-SP6::pool`, `qa:16.0::pool` and the third-party
+`zabbix-official`; none is an `issue-…:p=…:…` alias, and the check counts them
+as listed without reporting any.
+
+## What each reading rests on
 
 | check | command sent | status | what the reading rests on |
 |---|---|---|---|
-| `packages` | `LC_ALL=C rpm -q --queryformat "%{Name} %{Version}-%{Release}\n" -- <names>` | supported | the query (shared constant `RPM_QUERY`) and the `package X is not installed` line `PackageQuerier` already parses (`package_querier.rs`); every queried name must be answered |
-| `root_space` | `LC_ALL=C df -Pk /` | supported by a standard | the POSIX `df -P` output format (XCU `df`, STDOUT): a header naming `1024-blocks` and one row ending in `/` |
-| `failed_units` | `LC_ALL=C systemctl --failed --no-legend --plain --no-pager` | **unverified** | `ok` = exit `0`, empty stdout and empty stderr — not checked against a real host. A listed unit is read only when its first word is a systemd unit name |
-| `test_repositories` | `LC_ALL=C sh -c '…'`: prints a marker for a missing `/etc/zypp/repos.d` or for no `*.repo` file, else `grep -h -e "^\[" -- /etc/zypp/repos.d/*.repo` | documented format, **layout unverified** | libzypp's `.repo` files are INI files whose `[section]` names are the repository aliases (zypper(8), FILES `/etc/zypp/repos.d`). Unverified on a host: that no `.repo` file carries a header indented or followed by a comment, and that every repository zypper lists has its own `.repo` section there |
+| `packages` | `LC_ALL=C rpm -q --queryformat "%{Name} %{Version}-%{Release}\n" -- <names>` | **verified** on the three hosts | the installed `name version-release` line and the `package X is not installed` line `PackageQuerier` already parses (shared constant `RPM_QUERY`); every queried name must be answered |
+| `root_space` | `LC_ALL=C df -Pk /` | **verified** on the three hosts | the POSIX `df -P` format: a header naming `1024-blocks`, one row ending in `/` |
+| `failed_units` | `LC_ALL=C systemctl --failed --no-legend --plain --no-pager` | **verified** on the three hosts | nothing failed: exit `0`, empty stdout (15-SP6, 12-SP5, the latter with systemd 228); one failed unit: one line, unit name first, no bullet, no legend, exit `0` (16.0) |
+| `test_repositories` | `LC_ALL=C sh -c '…'`: a marker for a missing `/etc/zypp/repos.d` or for no `*.repo` file, else `grep -h -e "^\[" -- /etc/zypp/repos.d/*.repo` | **verified** on the three hosts | libzypp's `.repo` INI files, whose `[section]` names are the repository aliases (zypper(8), FILES `/etc/zypp/repos.d`); one header per file at column 0 on all three |
+
+Still unverified: SLE 11, transactional hosts (SL Micro, SLES 16 with a
+read-only root), architectures other than x86_64, and two or more failed
+units in one answer. The captures did not compare the section names with
+`zypper -n lr`, since no zypper was run.
 
 Any other exit code, a probe that could not run or timed out, output marked
 truncated, and output that is not one of these shapes is `unknown`. For
@@ -30,15 +53,17 @@ exit `7` and fail another tester's `update` or `prepare` on the same host.
 
 ## Hand-written fixtures
 
+Besides the captures above, these test inputs are hand-written:
+
 | fixture | written from | unverified |
 |---|---|---|
-| `rpm -q` lines `<name> 1.0-1` and `package <name> is not installed` | the query format above and `PackageQuerier`'s parser | the version strings are placeholders |
+| `rpm -q` lines `<name> 1.0-1` and `package <name> is not installed` | the captured line shapes | the version strings are placeholders |
 | `error: cannot open Packages database in /var/lib/rpm` (exit 1) | memory of rpm's wording | the wording and the exit code; the test only needs "no answer for the queried names" |
-| the `df -P` header and rows | the POSIX format | the column spacing on SUSE's coreutils |
-| `kdump.service loaded failed failed …`, `● snapper-boot.timer …` | `systemctl(1)`'s UNIT LOAD ACTIVE SUB DESCRIPTION columns, from memory | the whole layout under `--no-legend --plain`, including whether a bullet appears |
+| other `df -P` rows (thresholds, malformed rows) | the captured header and rows | — |
+| `kdump.service loaded failed failed …`, `● snapper-boot.timer …` | the captured one-unit line; the bullet is from memory | two units in one answer, and whether a bullet ever appears under `--plain` |
 | `0 loaded units listed.` | memory of systemd's legend | that `--no-legend` suppresses it |
 | `Failed to list units: Access denied` on stderr with exit 0 | invented to pin "stderr makes it unknown" | that systemctl ever does this |
-| `[repo-oss]`, `[issue-SLES:15-SP5:p=1:2]` section lines | the `.repo` INI layout and `issue_alias`'s alias scheme | the aliases on real refhosts |
+| `[repo-oss]`, `[issue-SLES:15-SP5:p=1:2]` section lines | the captured header layout and `issue_alias`'s alias scheme | an `issue-…` alias on a real host (none was configured on the three) |
 | `grep: x.repo: Permission denied` | memory of GNU grep's wording | the text; the tests treat every non-zero exit alike |
 | any probe with an exit other than the ones read | — | no single exit code is presented as fact: the tests check "any other exit is unknown" over many values |
 
@@ -79,14 +104,16 @@ SLES 15 SP6, SLES 16 (read-write and read-only) and SL Micro 6.x:
   patches — only useful if they can be run where no other owner's
   transaction can start, which `check_hosts` cannot promise.
 
-## Captures needed for the unverified readings
+## Captures still needed
 
-- `systemctl --failed --no-legend --plain --no-pager` with no failed unit and
-  with two failed units, on SLES 12 SP5 (systemd 228), SLES 15 SP6 and
-  SLES 16;
-- `grep -h -e "^\[" -- /etc/zypp/repos.d/*.repo` next to `zypper -n lr` on
-  the same host, on SLES 15 and SLES 16, to confirm the section names are the
-  aliases zypper lists.
+- the four probes on an SLE 11 host, an SL Micro 6.x host, a SLES 16 host
+  with a read-only root, and an aarch64, ppc64le or s390x host;
+- `systemctl --failed --no-legend --plain --no-pager` with two failed units;
+- `grep -h -e "^\[" -- /etc/zypp/repos.d/*.repo` next to `zypper -n lr` on a
+  host where no other owner can be running zypper, to confirm the section
+  names are the aliases zypper lists;
+- the rpm database error and the `systemctl`/`grep` stderr cases the tests
+  pin are still invented.
 
 ## Not read: snapper snapshot count
 
