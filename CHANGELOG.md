@@ -68,8 +68,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   description mentions the failed modules and `history`.
 - `list_metadata` opens with the QEM Dashboard's embargo flag for the loaded
   update: `Embargoed: yes`, `no`, or `unknown (<reason>)` — no paired
-  incident, no boolean flag, a dashboard that could not be read (the command
-  still succeeds) or a cancel; it is never `no` unless the dashboard said so.
+  incident, a pull request URL that names another pull request, no boolean
+  flag, a dashboard that could not be read (the command still succeeds) or a
+  cancel; it is never `no` unless the dashboard said so.
   New `list_metadata --json` prints `{"rrid", "embargoed",
   "embargoed_reason", "metadata": [{"label", "value"}]}` for one template.
   Each call now reads the dashboard's incident list once per template.
@@ -81,10 +82,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `--limit`/`--offset`, `no` never matches an unknown row, every row shows
   the state (a `-F` list without `Embargoed` gets it added), and `--json` rows
   gain `qem_embargoed` and `qem_embargoed_reason` under `--embargoed`. An
-  SLFO row is paired by its review id only when the incident also shares a
-  source package with the row, since pull request numbers repeat across
-  repositories. When the dashboard cannot be read every row is `unknown`, a
-  warning leads the listing, and the command fails after it. **MCP schema note:** `updates`
+  SLFO row is paired by its review id within the repository its `URL`
+  names when that is a pull request URL of the row's own review id on the
+  configured Gitea origin (`[gitea] url`); without such a URL the incident
+  must share a source package with the row, since pull request numbers
+  repeat across repositories, and it is never paired by number alone. When
+  the dashboard cannot be read every row is `unknown`, a warning leads the
+  listing, and the command fails after it. **MCP schema note:** `updates`
   gains an optional `embargoed` enum and its `field` description names
   `Embargoed`.
 - New `check_hosts` command and MCP tool: a read-only health check of the

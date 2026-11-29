@@ -468,22 +468,26 @@ and nothing is written there.
   with a reason. `no` comes only from an incident that was read, paired with
   the update and carries `embargoed: false`; no paired incident, a missing or
   non-boolean flag, a failed read and a cancel are all `unknown`, never
-  `no`. An incident is paired as `openqa_jobs` and `openqa_overview` find
-  theirs: by its dashboard number (the review id for SLFO, the maintenance id
-  otherwise), its type, and its project when that can be derived (always for
-  a classic update, from the pull request URL for a git one); without a
+  `no`. An incident is paired by its dashboard number (the review id for
+  SLFO, the maintenance id otherwise), its type, and its project when that
+  can be derived: always for a classic update, and for a git one from a pull
+  request URL that names the update's own pull number (`openqa_jobs` and
+  `openqa_overview` take the project from any pull request URL). Without a
   project the number and type must match exactly one incident, and since
   pull request numbers repeat across repositories that incident must also
-  share a source package with the update, or the state is `unknown`. A
-  Product Increment has no incident and is always `unknown`.
+  share a source package with the update, or the state is `unknown`; when
+  the URL names another pull number the reason says so (`its pull request
+  URL names another pull request, …`). A Product Increment has no incident
+  and is always `unknown`.
   - `list_metadata` puts `Embargoed` first and reads the dashboard once per
     template; a failed read shows `unknown (<reason>)` and the call still
     succeeds. `list_metadata --json` prints `{"rrid", "embargoed",
     "embargoed_reason", "metadata": [{"label", "value"}]}` for one template
     (it never fans out: pass `template` with several loaded);
     `embargoed_reason` is `null` unless the state is `unknown`. A git
-    update without a pull request URL is `unknown`: with no repository to
-    check, the incident cannot be confirmed as its own.
+    update without a pull request URL of its own pull number is `unknown`:
+    with no repository to check, the incident cannot be confirmed as its
+    own.
   - `updates` reads the dashboard only when asked, with `field:
     ["Embargoed"]` or `embargoed`, and then once for the whole queue, never
     per row. `embargoed` (`yes`, `no`, `unknown`, `all`) filters before
@@ -495,12 +499,17 @@ and nothing is written there.
     `qem_embargoed_reason` whenever the dashboard is read, which with `json`
     means `embargoed` was passed (`field` cannot be combined with `json`); a
     row without them means the dashboard was not asked. A queue row names no
-    workflow and no pull request, so its RRID kind stands in: a Maintenance
-    id is paired as a classic incident, an SLFO review id as a git pull
-    request number that must be unique and share a package with the row's
-    `srcrpms`. When the dashboard cannot be read (or no HTTP client can be
-    built for it) every state is `unknown`, the text listing opens with a
-    `warning:` line, and the call fails after the listing.
+    workflow, so its RRID kind stands in: a Maintenance id is paired as a
+    classic incident, an SLFO review id as a git pull request number. An
+    SLFO row whose `url` is a pull request URL of that number on the
+    configured Gitea origin (`[gitea] url`) is paired within the repository
+    the URL names, as a loaded git update is; a missing `url`, one that is
+    not such a URL, one on another origin, or one naming another pull number
+    leaves the row unpaired by repository, and then the number must be
+    unique and share a package with the row's `srcrpms`. When the dashboard
+    cannot be read (or no HTTP client can be built for it) every state is
+    `unknown`, the text listing opens with a `warning:` line, and the call
+    fails after the listing.
 
 - `updates` with `live: true` reads each shown row's review gate, owner and
   template as `review_state` does, after `limit`/`offset`. `review_group`

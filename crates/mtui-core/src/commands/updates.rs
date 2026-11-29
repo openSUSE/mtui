@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgGroup, ArgMatches};
 use futures::stream::{self, StreamExt};
 use mtui_config::Config;
-use mtui_datasources::gitea::token_login;
+use mtui_datasources::gitea::{on_trusted_origin, token_login};
 use mtui_datasources::obs::models::ObsComment;
 use mtui_datasources::obs::{Osc, oscrc, qam};
 use mtui_datasources::qem_dashboard::{Embargo, EmbargoUnknown, IncidentList};
@@ -447,7 +447,7 @@ impl Command for Updates {
             embargo_failure = list.as_ref().err().cloned();
             let filter = embargo_filter.unwrap_or(EmbargoFilter::All);
             rows.retain_mut(|row| {
-                let embargo = row_embargo(row, list.as_ref());
+                let embargo = row_embargo(row, list.as_ref(), &session.config.gitea_url);
                 let keep = filter.matches(&embargo);
                 if keep {
                     inject_embargo(row, &embargo);
@@ -639,10 +639,11 @@ impl EmbargoFilter {
 
 /// The embargo state of one queue row. A queue row names no workflow, so the
 /// RRID kind stands in, as for the OBS-backed fields: a Maintenance id is an
-/// OBS incident, an SLFO review id a Gitea pull request. The row names no
-/// pull request either, so an SLFO pairing must share a package with the
-/// row's `srcrpms`.
-fn row_embargo(row: &Value, list: Result<&IncidentList, &String>) -> Embargo {
+/// OBS incident, an SLFO review id a Gitea pull request. An SLFO row's `url`
+/// names its repository when it is on the trusted Gitea origin `gitea_url`
+/// and is the pull request of the row's review id; otherwise the pairing must
+/// share a package with the row's `srcrpms`.
+fn row_embargo(row: &Value, list: Result<&IncidentList, &String>, gitea_url: &str) -> Embargo {
     let list = match list {
         Ok(list) => list,
         Err(failure) => return Embargo::Unknown(EmbargoUnknown::Unreadable(failure.clone())),
@@ -667,7 +668,11 @@ fn row_embargo(row: &Value, list: Result<&IncidentList, &String>) -> Embargo {
         .filter_map(Value::as_str)
         .map(str::to_owned)
         .collect();
-    list.embargo(&rrid, source, None, &srcrpms)
+    let pr_url = row
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|url| on_trusted_origin(url, gitea_url));
+    list.embargo(&rrid, source, pr_url, &srcrpms)
 }
 
 /// Stores `embargo` on a row under namespaced keys, so a TeReGen key of the
@@ -4018,6 +4023,8 @@ mod embargo_tests {
     const UNCONFIRMED: &str = "unknown (a QEM Dashboard incident has its number, but no shared \
                                package confirms it is this update)";
     const UNREAD: &str = "unknown (the QEM Dashboard could not be read)";
+    const OTHER_PULL: &str = "unknown (its pull request URL names another pull request, and no \
+                              shared package confirms the QEM Dashboard incident of its number)";
     const UNPAIRABLE: &str = "unknown (no QEM Dashboard incident can be paired with it)";
 
     /// A queue row whose source package matches the fixtures' `demo`.
@@ -4053,6 +4060,7 @@ mod embargo_tests {
         let mut config = Config::default();
         config.teregen_api = teregen.uri();
         config.qem_dashboard_api = format!("{dashboard}/api");
+        config.gitea_url = "https://src.example.com".to_owned();
         session.config = config;
         (teregen, session, buf)
     }
@@ -4163,6 +4171,144 @@ mod embargo_tests {
             .unwrap();
         let out = buf.contents();
         assert_eq!(field_states(&out), pairs(&[(GIT_NO, UNCONFIRMED)]), "{out}");
+    }
+
+    /// An SLFO queue row with `url`, and a source package the stock fixture
+    /// entries do not list, so only the URL can pair it with them.
+    fn slfo_row(url: &str) -> Value {
+        json!({"id": GIT_NO, "priority": 1, "status": "testing", "kind": "SLFO",
+               "url": url, "srcrpms": ["unrelated"]})
+    }
+
+    /// The `-F` output for `rows` against a dashboard listing `incidents`,
+    /// asserting that one read served the whole queue.
+    async fn states_for(rows: Vec<Value>, incidents: Value) -> String {
+        let dash = dashboard(served(incidents), 1).await;
+        let (_teregen, mut session, buf) = session_with_rows(rows, &dash.uri()).await;
+        run(&mut session, &["-F", "ReviewRequestID", "-F", "Embargoed"])
+            .await
+            .unwrap();
+        assert_eq!(dash.received_requests().await.unwrap().len(), 1);
+        buf.contents()
+    }
+
+    /// An SLFO row's pull request URL names its repository: it pairs with that
+    /// repository's entry, without a shared package, past another
+    /// repository's entry of the same number. One read still covers the whole
+    /// queue. Kills ignoring the row's `url`, and still demanding a shared
+    /// package when the project is known.
+    #[tokio::test]
+    async fn an_slfo_row_pairs_by_its_pull_request_url() {
+        let rows = vec![
+            slfo_row("https://src.example.com/products/SLFO/pulls/41"),
+            queue_row(YES),
+        ];
+        let out = states_for(
+            rows,
+            json!([
+                incident(41, "other/repo", "git", Some(json!(true))),
+                incident(41, "products/SLFO", "git", Some(json!(false))),
+                incident(4100, "SUSE:Maintenance:4100", "smelt", Some(json!(true))),
+            ]),
+        )
+        .await;
+        assert_eq!(
+            field_states(&out),
+            pairs(&[(GIT_NO, "no"), (YES, "yes")]),
+            "{out}"
+        );
+    }
+
+    /// Guard on the fallback: a `url` on the trusted origin that is not a pull
+    /// request URL names no repository, so the row still needs a shared
+    /// package. Kills skipping that check whenever the row has a `url`
+    /// (`project.is_none() && pr_url.is_none()` in `IncidentList::embargo`).
+    #[tokio::test]
+    async fn an_slfo_row_with_an_unparseable_url_is_not_paired_by_number() {
+        for url in [
+            "https://src.example.com/products/SLFO/issues/41",
+            "https://src.example.com/products/SLFO/pulls/",
+            "https://src.example.com/SLFO/pulls/41",
+        ] {
+            let out = states_for(
+                vec![slfo_row(url)],
+                json!([incident(41, "products/SLFO", "git", Some(json!(false)))]),
+            )
+            .await;
+            assert_eq!(
+                field_states(&out),
+                pairs(&[(GIT_NO, UNCONFIRMED)]),
+                "{url}: {out}"
+            );
+        }
+    }
+
+    /// A pull request URL off the trusted Gitea origin is no evidence: the row
+    /// is not paired by the repository it names. Kills dropping the origin
+    /// check.
+    #[tokio::test]
+    async fn an_slfo_row_whose_url_is_on_another_origin_is_not_paired_by_it() {
+        for url in [
+            "https://elsewhere.example.com/products/SLFO/pulls/41",
+            "http://src.example.com/products/SLFO/pulls/41",
+            "file:///products/SLFO/pulls/41",
+        ] {
+            let out = states_for(
+                vec![slfo_row(url)],
+                json!([incident(41, "products/SLFO", "git", Some(json!(false)))]),
+            )
+            .await;
+            assert_eq!(
+                field_states(&out),
+                pairs(&[(GIT_NO, UNCONFIRMED)]),
+                "{url}: {out}"
+            );
+        }
+    }
+
+    /// A pull request URL of another number is not this row's: its repository
+    /// must not pair the row with a same-numbered entry there. Kills taking
+    /// the project from a URL without checking its pull number.
+    #[tokio::test]
+    async fn an_slfo_row_whose_url_names_another_pull_request_is_not_no() {
+        let out = states_for(
+            vec![slfo_row("https://src.example.com/other/repo/pulls/42")],
+            json!([incident(41, "other/repo", "git", Some(json!(false)))]),
+        )
+        .await;
+        assert_eq!(field_states(&out), pairs(&[(GIT_NO, OTHER_PULL)]), "{out}");
+    }
+
+    /// Once the URL names the repository, an entry of the same number in
+    /// another repository does not answer, even when it shares a package with
+    /// the row. Kills falling back to the package rule when the project finds
+    /// nothing.
+    #[tokio::test]
+    async fn an_slfo_row_does_not_fall_back_to_packages_past_its_repository() {
+        let mut other = incident(41, "other/repo", "git", Some(json!(false)));
+        other["packages"] = json!(["unrelated"]);
+        let out = states_for(
+            vec![slfo_row("https://src.example.com/products/SLFO/pulls/41")],
+            json!([other]),
+        )
+        .await;
+        assert_eq!(field_states(&out), pairs(&[(GIT_NO, NO_INCIDENT)]), "{out}");
+    }
+
+    /// A failed read stays unknown for a row whose URL could pair it, and the
+    /// command fails after the listing. Kills answering such a row without
+    /// the list.
+    #[tokio::test]
+    async fn a_failed_read_leaves_a_url_bearing_slfo_row_unknown() {
+        let dash = dashboard(ResponseTemplate::new(500), 1).await;
+        let rows = vec![slfo_row("https://src.example.com/products/SLFO/pulls/41")];
+        let (_teregen, mut session, buf) = session_with_rows(rows, &dash.uri()).await;
+        let err = run(&mut session, &["-F", "ReviewRequestID", "-F", "Embargoed"])
+            .await
+            .unwrap_err();
+        let out = buf.contents();
+        assert_eq!(field_states(&out), pairs(&[(GIT_NO, UNREAD)]), "{out}");
+        assert_unread_failure(err);
     }
 
     /// An SLFO row without source packages cannot confirm any pairing.

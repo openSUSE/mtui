@@ -31,14 +31,40 @@ impl IncidentKey {
     #[must_use]
     pub fn derive(number: &str, source: UpdateSource, pr_url: Option<&str>) -> Option<Self> {
         let project = match source {
-            UpdateSource::Obs => format!("SUSE:Maintenance:{number}"),
-            UpdateSource::Git => repo_of_pull_request(pr_url?)?,
+            UpdateSource::Obs => smelt_project(number),
+            UpdateSource::Git => PullRequest::parse(pr_url?)?.repo,
         };
-        Some(Self {
+        Some(Self::new(number, project, source))
+    }
+
+    /// [`derive`](Self::derive), but a git update's `pr_url` must also name
+    /// pull request `number`: a URL of another pull request is not this
+    /// update's, so it gives no key.
+    #[must_use]
+    pub fn derive_matching(
+        number: &str,
+        source: UpdateSource,
+        pr_url: Option<&str>,
+    ) -> Option<Self> {
+        let project = match source {
+            UpdateSource::Obs => smelt_project(number),
+            UpdateSource::Git => {
+                let pr = PullRequest::parse(pr_url?)?;
+                if pr.number.is_none() || pr.number != number.parse().ok() {
+                    return None;
+                }
+                pr.repo
+            }
+        };
+        Some(Self::new(number, project, source))
+    }
+
+    fn new(number: &str, project: String, source: UpdateSource) -> Self {
+        Self {
             number: number.to_owned(),
             project,
             source,
-        })
+        }
     }
 
     /// The query string the per-incident endpoints require.
@@ -52,17 +78,41 @@ impl IncidentKey {
     }
 }
 
-fn repo_of_pull_request(pr_url: &str) -> Option<String> {
-    let url = Url::parse(pr_url).ok()?;
-    let segments: Vec<&str> = url.path_segments()?.collect();
-    let pulls = segments.iter().rposition(|s| *s == "pulls")?;
-    let [owner, repo] = segments.get(pulls.checked_sub(2)?..pulls)? else {
-        return None;
-    };
-    if owner.is_empty() || repo.is_empty() {
-        return None;
+/// Whether `pr_url` is a pull request URL whose pull number is not `number`.
+#[must_use]
+pub fn names_another_pull(pr_url: &str, number: &str) -> bool {
+    PullRequest::parse(pr_url)
+        .and_then(|pr| pr.number)
+        .is_some_and(|n| Some(n) != number.parse().ok())
+}
+
+fn smelt_project(number: &str) -> String {
+    format!("SUSE:Maintenance:{number}")
+}
+
+/// A pull request URL: the `owner/repo` before its last `pulls` segment, and
+/// the number after it when that is one.
+struct PullRequest {
+    repo: String,
+    number: Option<u64>,
+}
+
+impl PullRequest {
+    fn parse(pr_url: &str) -> Option<Self> {
+        let url = Url::parse(pr_url).ok()?;
+        let segments: Vec<&str> = url.path_segments()?.collect();
+        let pulls = segments.iter().rposition(|s| *s == "pulls")?;
+        let [owner, repo] = segments.get(pulls.checked_sub(2)?..pulls)? else {
+            return None;
+        };
+        if owner.is_empty() || repo.is_empty() {
+            return None;
+        }
+        Some(Self {
+            repo: format!("{owner}/{repo}"),
+            number: segments.get(pulls + 1).and_then(|n| n.parse().ok()),
+        })
     }
-    Some(format!("{owner}/{repo}"))
 }
 
 #[cfg(test)]
@@ -129,6 +179,49 @@ mod tests {
                 "{pr_url:?}"
             );
         }
+    }
+
+    /// A git key is derived only from a URL of the same pull number.
+    #[test]
+    fn derive_matching_needs_the_pull_number() {
+        for pr_url in [
+            "https://src.example.com/products/SLFO/pulls/41",
+            "https://src.example.com/api/v1/repos/products/SLFO/pulls/41",
+            "https://src.example.com/products/SLFO/pulls/41/files",
+        ] {
+            let key = IncidentKey::derive_matching("41", UpdateSource::Git, Some(pr_url));
+            assert_eq!(key.unwrap().project, "products/SLFO", "{pr_url}");
+        }
+        for pr_url in [
+            "https://src.example.com/products/SLFO/pulls/42",
+            "https://src.example.com/products/SLFO/pulls/",
+            "https://src.example.com/products/SLFO/pulls",
+            "https://src.example.com/products/SLFO/pulls/x41",
+            "https://src.example.com/SLFO/pulls/41",
+        ] {
+            assert_eq!(
+                IncidentKey::derive_matching("41", UpdateSource::Git, Some(pr_url)),
+                None,
+                "{pr_url}"
+            );
+        }
+        assert_eq!(
+            IncidentKey::derive_matching("41", UpdateSource::Git, None),
+            None
+        );
+        assert!(names_another_pull(
+            "https://src.example.com/products/SLFO/pulls/42",
+            "41"
+        ));
+        for same_or_none in [
+            "https://src.example.com/products/SLFO/pulls/41",
+            "https://src.example.com/products/SLFO/pulls/",
+            "https://src.example.com/products/SLFO/issues/42",
+        ] {
+            assert!(!names_another_pull(same_or_none, "41"), "{same_or_none}");
+        }
+        let smelt = IncidentKey::derive_matching("30071", UpdateSource::Obs, None).unwrap();
+        assert_eq!(smelt.project, "SUSE:Maintenance:30071");
     }
 
     #[test]
