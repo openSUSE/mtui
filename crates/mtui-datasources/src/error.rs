@@ -241,6 +241,13 @@ pub enum GiteaError {
         group: String,
     },
 
+    /// A user override that is not a Gitea login, so no marker was posted for it.
+    #[error(
+        "the user override must be a Gitea login: letters, digits, '-', '_' and '.', \
+         starting with a letter or digit"
+    )]
+    InvalidLogin,
+
     /// The metadata-supplied Gitea URL is not the configured trusted origin (or
     /// is not `https`, or carries userinfo), so the token was **not** sent. The
     /// payload is the sanitised URL — never the token or any credential. Set

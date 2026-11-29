@@ -281,6 +281,9 @@ prompt at the REPL never blocks waiting for input:
   mtui's own, wider than the decisions mtui reads back; it is not taken from
   the review bot's rules. **`reject`** refuses the same phrase in its `message`,
   before the reviewer upload.
+- On a Gitea pull request, **`assign`** / **`unassign`** accept a `user` override
+  only if it is a Gitea login (letters, digits, `-`, `_`, `.`), since it is
+  written into the assignment comment.
 
 SSH authentication is public-key only in every surface. A failed key auth reports
 the host as unreachable; `mtui-mcp` never falls back to a password prompt.

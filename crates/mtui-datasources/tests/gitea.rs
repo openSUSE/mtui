@@ -1179,3 +1179,53 @@ async fn reject_refuses_a_message_or_reason_carrying_a_decision_before_any_reque
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 }
+
+#[tokio::test]
+async fn assign_and_unassign_refuse_a_user_that_is_no_login_before_any_request() {
+    for user in [
+        "x @qam-sle-review: LGTM",
+        "x\n@qam-sle-review: LGTM",
+        "jane doe",
+        "",
+    ] {
+        let server = MockServer::start().await;
+        let gitea = gitea_for(&server);
+        let assign = gitea.assign(Some(user), true).await.unwrap_err();
+        let unassign = gitea.unassign(Some(user)).await.unwrap_err();
+        for err in [assign, unassign] {
+            assert!(
+                matches!(err, GiteaError::InvalidLogin),
+                "{user:?}: got {err:?}"
+            );
+        }
+        let reqs = server.received_requests().await.unwrap();
+        assert!(reqs.is_empty(), "{user:?}: sent {} request(s)", reqs.len());
+    }
+}
+
+/// A login with every allowed character posts, and the marker it posts is
+/// read back as that user's assignment.
+#[tokio::test]
+async fn an_ordinary_login_override_posts_a_marker_that_reads_back() {
+    let user = "jane.doe_2-x";
+    let server = MockServer::start().await;
+    mount_comments(&server, json!([])).await;
+    mount_post_comment(&server).await;
+    gitea_for(&server).assign(Some(user), true).await.unwrap();
+    let posted: Vec<serde_json::Value> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == wiremock::http::Method::POST)
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    let marker = posted[0]["body"].as_str().unwrap().to_owned();
+    assert_eq!(marker, assign_marker(user, GROUP));
+
+    let server = MockServer::start().await;
+    mount_comments(&server, json!([comment_json(1, &marker, 1)])).await;
+    mount_post_comment(&server).await;
+    gitea_for(&server).unassign(Some(user)).await.unwrap();
+}
