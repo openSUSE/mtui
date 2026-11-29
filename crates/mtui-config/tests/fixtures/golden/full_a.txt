@@ -26,6 +26,7 @@ Config {
     openqa_instance_baremetal: "http://bm.a.example.com",
     gitea_token: "tok-a",
     gitea_url: "https://gitea.a.example.com",
+    gitea_pulls_repo: "org-a/repo-a",
     slack_enabled: true,
     slack_token: "xoxb-a",
     slack_channel: "#a",

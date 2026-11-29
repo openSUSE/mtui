@@ -99,6 +99,20 @@ impl<'de> Deserialize<'de> for SslVerify {
 // fields already reject non-numeric and negative literals at TOML deserialise
 // time, so the positive-int guard reduces to rejecting `0`.
 
+/// Whether `v` is an `owner/repo` path: two non-empty segments of ASCII
+/// letters, digits, `-`, `_` and `.`, neither of them `.` or `..`.
+#[must_use]
+pub fn is_repo_path(v: &str) -> bool {
+    let segment = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    matches!(v.split_once('/'), Some((owner, repo)) if segment(owner) && segment(repo))
+}
+
 /// Validate an `http(s)` endpoint URL: an `http`/`https` scheme, a non-empty
 /// host, and a numeric port if one is present.
 ///
@@ -321,6 +335,7 @@ pub(crate) struct TargetSection {
 pub(crate) struct GiteaSection {
     pub token: Option<String>,
     pub url: Option<String>,
+    pub pulls_repo: Option<String>,
 }
 
 /// `[slack]` table — the Slack review-request integration.
@@ -460,6 +475,7 @@ impl RawConfig {
         take!(target, min_root_free);
         take!(gitea, token);
         take!(gitea, url);
+        take!(gitea, pulls_repo);
         take!(slack, enabled);
         take!(slack, token);
         take!(slack, channel);
@@ -579,6 +595,10 @@ pub struct Config {
     /// Gitea (`https://src.suse.de`) serving SLFO; point it elsewhere (e.g.
     /// `https://src.opensuse.org`) for other instances.
     pub gitea_url: String,
+    /// The `owner/repo` on [`gitea_url`](Self::gitea_url) whose open pull
+    /// requests `updates --live` lists to find the ones TeReGen has not
+    /// ingested. Empty by default: the list is not read.
+    pub gitea_pulls_repo: String,
 
     // [slack]
     /// Whether the Slack review-request integration is available at all. Opt-in,
@@ -760,6 +780,7 @@ impl Default for Config {
             openqa_instance_baremetal: "http://openqa.qam.suse.cz".to_owned(),
             gitea_token: String::new(),
             gitea_url: "https://src.suse.de".to_owned(),
+            gitea_pulls_repo: String::new(),
             slack_enabled: false,
             slack_token: String::new(),
             slack_channel: String::new(),
@@ -931,6 +952,18 @@ impl Config {
             ),
             gitea_token: raw.gitea.token.unwrap_or(d.gitea_token),
             gitea_url: validated_url!(raw.gitea.url, "gitea_url", d.gitea_url),
+            gitea_pulls_repo: match raw.gitea.pulls_repo {
+                Some(v) if v.is_empty() || is_repo_path(&v) => v,
+                Some(v) => {
+                    tracing::error!(
+                        option = "gitea_pulls_repo",
+                        value = %v.escape_debug(),
+                        "expected owner/repo; using default"
+                    );
+                    d.gitea_pulls_repo
+                }
+                None => d.gitea_pulls_repo,
+            },
 
             slack_enabled: raw.slack.enabled.unwrap_or(d.slack_enabled),
             slack_token: raw.slack.token.unwrap_or(d.slack_token),
@@ -1240,6 +1273,18 @@ pub(crate) mod tests {
             "nothing captured: {logs}"
         );
         assert!(!logs.contains("s3cret") && !logs.contains("bot:"), "{logs}");
+    }
+
+    #[test]
+    fn gitea_pulls_repo_defaults_empty_and_refuses_a_non_repo() {
+        assert_eq!(Config::default().gitea_pulls_repo, "");
+        let raw: RawConfig = toml::from_str("[gitea]\npulls_repo = \"products/SLFO\"\n").unwrap();
+        assert_eq!(Config::from_raw(raw).gitea_pulls_repo, "products/SLFO");
+        for bad in ["SLFO", "a/b/c", "../x", "a/", "o/r?x=1", "o/r s"] {
+            let raw: RawConfig =
+                toml::from_str(&format!("[gitea]\npulls_repo = \"{bad}\"\n")).unwrap();
+            assert_eq!(Config::from_raw(raw).gitea_pulls_repo, "", "{bad}");
+        }
     }
 
     #[test]

@@ -51,6 +51,7 @@ fn attr_value(config: &Config, attr: &str) -> Option<String> {
             }
         }
         "gitea_url" => config.gitea_url.clone(),
+        "gitea_pulls_repo" => config.gitea_pulls_repo.clone(),
         // Also a secret.
         "slack_token" => {
             if config.slack_token.is_empty() {
@@ -204,7 +205,7 @@ fn print_notices(session: &mut Session) {
 
 /// The attribute names `show` lists when given none, in a stable order.
 /// Part of the `attr_value`/`MCP_HIDDEN_ATTRS`/`MCP_URL_ATTRS` single-change unit.
-const ATTRS: [&str; 42] = [
+const ATTRS: [&str; 43] = [
     "template_dir",
     "session_user",
     "install_logs",
@@ -229,6 +230,7 @@ const ATTRS: [&str; 42] = [
     "openqa_instance_baremetal",
     "gitea_token",
     "gitea_url",
+    "gitea_pulls_repo",
     "slack_enabled",
     "slack_token",
     "slack_channel",
@@ -330,6 +332,12 @@ fn set_attr(config: &mut Config, attr: &str, raw: &str) -> Result<(), String> {
         "openqa_instance_baremetal" => config.openqa_instance_baremetal = raw.to_owned(),
         "gitea_token" => config.gitea_token = raw.to_owned(),
         "gitea_url" => config.gitea_url = raw.to_owned(),
+        "gitea_pulls_repo" => {
+            if !raw.is_empty() && !mtui_config::is_repo_path(raw) {
+                return Err(format!("invalid owner/repo: {raw}"));
+            }
+            config.gitea_pulls_repo = raw.to_owned();
+        }
         "slack_token" => config.slack_token = raw.to_owned(),
         "slack_channel" => config.slack_channel = raw.to_owned(),
         "slack_api_url" => config.slack_api_url = raw.to_owned(),
@@ -491,6 +499,18 @@ mod tests {
     use super::*;
     use crate::commands::testkit::{empty_session, matches};
     use mtui_config::ConfigNotice;
+
+    #[test]
+    fn set_refuses_a_pulls_repo_that_is_not_owner_repo() {
+        let mut config = Config::default();
+        set_attr(&mut config, "gitea_pulls_repo", "products/SLFO").unwrap();
+        assert_eq!(config.gitea_pulls_repo, "products/SLFO");
+        let err = set_attr(&mut config, "gitea_pulls_repo", "../SLFO").unwrap_err();
+        assert_eq!(err, "invalid owner/repo: ../SLFO");
+        assert_eq!(config.gitea_pulls_repo, "products/SLFO");
+        set_attr(&mut config, "gitea_pulls_repo", "").unwrap();
+        assert_eq!(config.gitea_pulls_repo, "");
+    }
 
     #[test]
     fn name_and_single_scope() {

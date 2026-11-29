@@ -22,7 +22,7 @@ use std::path::PathBuf;
 
 pub(crate) use error::{ConfigError, Position};
 pub use notice::{ConfigNotice, ConfigSource};
-pub use options::{Config, SslVerify};
+pub use options::{Config, SslVerify, is_repo_path};
 pub use paths::data_dir;
 pub(crate) use paths::{Chain, config_chain};
 
