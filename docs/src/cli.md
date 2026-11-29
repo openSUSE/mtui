@@ -456,7 +456,7 @@ Options:
 
 ## `show_diff`
 
-Shows the update's source diff, with invisible characters written as <U+XXXX>: the OBS source diff, or on a Gitea-workflow update the product pull request's diff, then fails because no package source was reviewed.
+Shows the update's source diff, with invisible and control characters written as <U+XXXX>: the OBS source diff, or on a Gitea-workflow update the product pull request's diff, then fails because no package source was reviewed.
 
 ```text
 Usage: show_diff

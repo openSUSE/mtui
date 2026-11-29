@@ -4,11 +4,21 @@ expression: out
 ---
 Source diff analysis:
 
-  Invisible characters, shown as <U+XXXX>:
-    spec files: 11 (lines 3, 4, 5, 6, 7 and 2 more lines)
-    changes files: 2 (lines 12, 14)
+  Hidden characters, shown as <U+XXXX>:
+    old: 1 (diff line 3)
+    spec files: 13 (diff lines 6, 7, 8, 9, 10 and 4 more lines)
+    changes files: 2 (diff lines 17, 19)
+
+  Source archives:
+    - foo-1.0<U+200B>.tar.gz
 
   Patches added in spec file:
     0 - fix<U+202E>.patch  (not in changelog)
 
+  Patches removed from spec file:
+    0 - old<U+2066>.patch
+
   Patch application: %autosetup/%autopatch (apply check skipped)
+
+  Version / macro changes:
+    +Version:  1.1<U+200E>

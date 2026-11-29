@@ -9,8 +9,8 @@
 //! carries no package source: `show_diff` shows it under a warning and fails,
 //! `analyze_diff` refuses without fetching it.
 //!
-//! Both write each [invisible format character](is_invisible_format) as
-//! `<U+XXXX>` and say where they found one: in a diff under review it is
+//! Both write each [hidden character](is_hidden) (an invisible format
+//! character or a control character) as `<U+XXXX>` and say where they found one: in a diff under review it is
 //! evidence, not noise to pass on or drop. The parsers read the diff as it is;
 //! only what is printed is revealed.
 
@@ -193,14 +193,22 @@ fn holds_literal_escape(text: &str) -> bool {
     text.contains("<U+")
 }
 
-/// `text` with each invisible format character written as `<U+XXXX>`.
+/// Whether `c`, at byte `i` of `text`, is hidden from a reader: an invisible
+/// format character, or a control character other than a tab and a line-final
+/// carriage return. A terminal or the REPL pager would act on a control
+/// character, swallowing the text after it.
+fn is_hidden(text: &str, i: usize, c: char) -> bool {
+    is_invisible_format(c) || (c.is_control() && c != '\t' && !(c == '\r' && i + 1 == text.len()))
+}
+
+/// `text` with each [hidden](is_hidden) character written as `<U+XXXX>`.
 ///
 /// A `<` that starts a literal `<U+` is written the same way, as `<U+003C>`,
 /// so every `<U+XXXX>` in the result stands for one character of `text`.
 fn reveal(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for (i, c) in text.char_indices() {
-        if is_invisible_format(c) || (c == '<' && text[i + 1..].starts_with("U+")) {
+        if is_hidden(text, i, c) || (c == '<' && text[i + 1..].starts_with("U+")) {
             out.push_str(&format!("<U+{:04X}>", u32::from(c)));
         } else {
             out.push(c);
@@ -209,8 +217,8 @@ fn reveal(text: &str) -> String {
     out
 }
 
-/// Where invisible characters were found: their count and the 1-based numbers
-/// of the lines holding them.
+/// Where hidden characters were found: their count and the 1-based numbers of
+/// the lines holding them.
 struct Hits {
     count: usize,
     lines: Vec<usize>,
@@ -228,10 +236,10 @@ impl Hits {
         };
         for (i, line) in lines.iter().enumerate() {
             hits.escapes |= holds_literal_escape(line.as_ref());
+            let line = line.as_ref();
             let found = line
-                .as_ref()
-                .chars()
-                .filter(|&c| is_invisible_format(c))
+                .char_indices()
+                .filter(|&(i, c)| is_hidden(line, i, c))
                 .count();
             if found > 0 {
                 hits.count += found;
@@ -247,7 +255,7 @@ impl Hits {
         let mut out = if self.count > 0 {
             format!("warning: {} shown as <U+XXXX>{place}", self.counted())
         } else if self.escapes {
-            "note: no invisible characters".to_owned()
+            "note: no hidden characters".to_owned()
         } else {
             return None;
         };
@@ -258,16 +266,13 @@ impl Hits {
         Some(out)
     }
 
-    /// `10 invisible characters`.
+    /// `10 hidden characters`.
     fn counted(&self) -> String {
-        format!(
-            "{} {}",
-            self.count,
-            plural(self.count, "invisible character")
-        )
+        format!("{} {}", self.count, plural(self.count, "hidden character"))
     }
 
-    /// `line 3`, or `lines 3, 4, 5, 6, 7 and 2 more lines`.
+    /// `diff line 3`, or `diff lines 3, 4, 5, 6, 7 and 2 more lines`: numbered
+    /// in the diff, not in the output, which has lines of its own before it.
     fn locations(&self) -> String {
         let shown: Vec<String> = self
             .lines
@@ -275,7 +280,11 @@ impl Hits {
             .take(FIRST_LINES)
             .map(ToString::to_string)
             .collect();
-        let mut out = format!("{} {}", plural(self.lines.len(), "line"), shown.join(", "));
+        let mut out = format!(
+            "diff {} {}",
+            plural(self.lines.len(), "line"),
+            shown.join(", ")
+        );
         let rest = self.lines.len().saturating_sub(FIRST_LINES);
         if rest > 0 {
             out.push_str(&format!(" and {rest} more {}", plural(rest, "line")));
@@ -430,7 +439,7 @@ impl ProductPr {
     }
 }
 
-/// Shows the update's source diff, invisible characters revealed: the OBS
+/// Shows the update's source diff, hidden characters revealed: the OBS
 /// source diff, or on a Gitea-workflow update the product pull request's diff,
 /// then fails because no package source was reviewed.
 pub struct ShowDiff;
@@ -443,7 +452,7 @@ impl Command for ShowDiff {
 
     fn about(&self) -> Option<&'static str> {
         Some(
-            "Shows the update's source diff, with invisible characters written as <U+XXXX>: the OBS source diff, or on a Gitea-workflow update the product pull request's diff, then fails because no package source was reviewed.",
+            "Shows the update's source diff, with invisible and control characters written as <U+XXXX>: the OBS source diff, or on a Gitea-workflow update the product pull request's diff, then fails because no package source was reviewed.",
         )
     }
 
@@ -508,7 +517,7 @@ impl Command for AnalyzeDiff {
         let spec_lines = flatten(&sections, "spec files");
         if spec_lines.is_empty() {
             session.display.println("No spec mentioned in source.diff");
-            print_invisible(&mut session.display, &sections, false);
+            print_hidden(&mut session.display, &sections, false);
             return Ok(());
         }
 
@@ -554,14 +563,10 @@ impl Command for AnalyzeDiff {
     }
 }
 
-/// The invisible-character finding, one row per section holding any, and the
+/// The hidden-character finding, one row per section holding any, and the
 /// key to a literal `<U+` when `escaped` says quoted text holds one; nothing
 /// for a clean diff.
-fn print_invisible(
-    d: &mut crate::display::CommandPromptDisplay,
-    sections: &[Section],
-    escaped: bool,
-) {
+fn print_hidden(d: &mut crate::display::CommandPromptDisplay, sections: &[Section], escaped: bool) {
     let mut header_printed = false;
     for section in sections {
         let hits = Hits::scan(section.first_line, &section.body);
@@ -569,7 +574,7 @@ fn print_invisible(
             continue;
         }
         if !header_printed {
-            d.println("  Invisible characters, shown as <U+XXXX>:");
+            d.println("  Hidden characters, shown as <U+XXXX>:");
             header_printed = true;
         }
         let name = if section.header.is_empty() {
@@ -626,7 +631,7 @@ impl AnalyzeDiff {
         let d = &mut session.display;
         d.println("Source diff analysis:");
         d.println("");
-        print_invisible(d, sections, escaped);
+        print_hidden(d, sections, escaped);
 
         if !old_archives.is_empty() || !new_archives.is_empty() {
             d.println("  Source archives:");
@@ -855,7 +860,7 @@ mod tests {
         assert!(!out.contains("fourth"), "should have quit early: {out}");
     }
 
-    /// One invisible character of each class, on lines 3–8: a bidi override,
+    /// One invisible character of each class, on diff lines 3–8: a bidi override,
     /// an isolate, two directional marks, three zero-width characters, a BOM
     /// and two tag characters.
     const INVISIBLE_DIFF: &str = "spec files:\n-----\n+a\u{202e}b\n+c\u{2066}d\n+e\u{200e}f\u{61c}\n+g\u{200b}h\u{200d}i\u{2060}\n+\u{feff}j\n+k\u{e0041}\u{e0042}\n";
@@ -924,12 +929,12 @@ mod tests {
         );
         assert_eq!(
             body[0],
-            "warning: 1 invisible character shown as <U+XXXX>; see the end for the lines; \
+            "warning: 1 hidden character shown as <U+XXXX>; see the end for the lines; \
 a literal <U+ is shown as <U+003C>U+"
         );
         assert_eq!(
             body[4],
-            "warning: 1 invisible character shown as <U+XXXX>, on line 2; \
+            "warning: 1 hidden character shown as <U+XXXX>, on diff line 2; \
 a literal <U+ is shown as <U+003C>U+"
         );
     }
@@ -946,11 +951,38 @@ a literal <U+ is shown as <U+003C>U+"
     #[tokio::test]
     async fn show_diff_keys_an_escaped_literal_without_invisible_characters() {
         let out = show_diff_output("+write <U+202E> as text\n").await;
-        let key = "note: no invisible characters; a literal <U+ is shown as <U+003C>U+";
+        let key = "note: no hidden characters; a literal <U+ is shown as <U+003C>U+";
         assert_eq!(
             out,
             format!("{key}\n+write <U+003C>U+202E> as text\n\n{key}\n")
         );
+    }
+
+    /// The key comes with every kind of quoted text, not only patch names.
+    #[tokio::test]
+    async fn analyze_diff_keys_an_escaped_literal_in_any_quoted_text() {
+        let spec = "spec files:\n-----\n";
+        for (diff, shown) in [
+            (
+                format!("old:\n-----\n  a<U+1>.tar.gz\n{spec}+x\n"),
+                "    - a<U+003C>U+1>.tar.gz\n",
+            ),
+            (
+                format!("{spec}-Patch2:  b<U+1>.patch\n"),
+                "    0 - b<U+003C>U+1>.patch\n",
+            ),
+            (
+                format!("{spec}+Version:  <U+1>\n"),
+                "    +Version:  <U+003C>U+1>\n",
+            ),
+        ] {
+            let out = analyze_diff_output(&diff).await;
+            assert!(out.contains(shown), "{out}");
+            assert!(
+                out.contains("\n  Note: a literal <U+ is shown as <U+003C>U+\n"),
+                "{out}"
+            );
+        }
     }
 
     /// `analyze_diff` names the same key when text it quotes was rewritten.
@@ -962,7 +994,7 @@ a literal <U+ is shown as <U+003C>U+"
             "{out}"
         );
         assert!(out.contains("    0 - fix<U+003C>U+202E>.patch"), "{out}");
-        assert!(!out.contains("Invisible characters"), "{out}");
+        assert!(!out.contains("Hidden characters"), "{out}");
     }
 
     #[tokio::test]
@@ -971,7 +1003,7 @@ a literal <U+ is shown as <U+003C>U+"
         let out = show_diff_output(&diff).await;
         assert!(
             out.ends_with(
-                "warning: 7 invisible characters shown as <U+XXXX>, on lines 1, 2, 3, 4, 5 and 2 more lines\n"
+                "warning: 7 hidden characters shown as <U+XXXX>, on diff lines 1, 2, 3, 4, 5 and 2 more lines\n"
             ),
             "{out}"
         );
@@ -1009,7 +1041,7 @@ a literal <U+ is shown as <U+003C>U+"
         let out = buf.contents();
         assert_eq!(
             out,
-            "warning: 10 invisible characters shown as <U+XXXX>; see the end for the lines\n\
+            "warning: 10 hidden characters shown as <U+XXXX>; see the end for the lines\n\
              spec files:\n-----\n"
         );
 
@@ -1030,15 +1062,64 @@ a literal <U+ is shown as <U+003C>U+"
         let out = buf.contents();
         assert!(out.contains("\n+g<U+200B>h<U+200D>i<U+2060>\n"), "{out}");
         assert!(
-            out.contains("\nwarning: 10 invisible characters shown as <U+XXXX>, on lines"),
+            out.contains("\nwarning: 10 hidden characters shown as <U+XXXX>, on diff lines"),
             "{out}"
         );
+    }
+
+    /// `show_diff` in the REPL pager, on a screen tall enough for `diff`.
+    async fn repl_show_diff_output(diff: &str) -> String {
+        // SAFETY: `ACCTEST_*` is process-global; callers are `#[serial(env)]`.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::env::set_var("ACCTEST_COLS", "200");
+            std::env::set_var("ACCTEST_ROWS", "100");
+        }
+        let (mut session, buf, _dir) = session_with_diff(diff);
+        session.is_repl = true;
+        let res = ShowDiff.call(&mut session, &matches(&ShowDiff, &[])).await;
+        // SAFETY: as above.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::env::remove_var("ACCTEST_COLS");
+            std::env::remove_var("ACCTEST_ROWS");
+        }
+        res.unwrap();
+        buf.contents()
+    }
+
+    /// A control character is revealed too, so the pager's own cleaning finds
+    /// nothing to act on: neither the marker after it nor the code after that
+    /// can disappear.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn show_diff_reveals_control_characters_in_the_repl_pager() {
+        for (diff, shown) in [
+            (
+                "+safe\u{9d}\u{202e}evil();\n",
+                "\n+safe<U+009D><U+202E>evil();\n",
+            ),
+            ("+a\x1b[\u{202e}b\n", "\n+a<U+001B>[<U+202E>b\n"),
+            ("+safe\u{9d}evil();\n", "\n+safe<U+009D>evil();\n"),
+        ] {
+            let out = repl_show_diff_output(diff).await;
+            assert!(out.contains(shown), "{out:?}");
+            assert!(out.ends_with(" on diff line 1\n"), "{out:?}");
+        }
+    }
+
+    /// A tab and a line-final carriage return are layout, not hidden text.
+    #[tokio::test]
+    async fn show_diff_leaves_tabs_and_line_final_carriage_returns_alone() {
+        let out = show_diff_output("+a\tb\r\n").await;
+        assert!(out.starts_with("+a\tb"), "{out:?}");
+        assert!(!out.contains("<U+") && !out.contains("hidden"), "{out:?}");
     }
 
     #[tokio::test]
     async fn analyze_diff_reports_invisible_characters_per_section() {
         let diff = format!(
-            "{INVISIBLE_DIFF}+Patch1:  fix\u{202e}.patch\nchanges files:\n-----\n+- fix\u{200b}\n+- ok\n+- also\u{202e}\n"
+            "old:\n-----\n  foo-1.0\u{200b}.tar.gz\n{INVISIBLE_DIFF}+Patch1:  fix\u{202e}.patch\n-Patch2:  old\u{2066}.patch\n+Version:  1.1\u{200e}\nchanges files:\n-----\n+- fix\u{200b}\n+- ok\n+- also\u{202e}\n"
         );
         let out = analyze_diff_output(&diff).await;
         assert!(
@@ -1058,13 +1139,16 @@ a literal <U+ is shown as <U+003C>U+"
     async fn analyze_diff_reports_invisible_characters_without_a_spec() {
         let out = analyze_diff_output("changes files:\n-----\n+- a\u{e0041}\n").await;
         assert!(out.contains("No spec mentioned in source.diff"), "{out}");
-        assert!(out.contains("    changes files: 1 (line 3)\n"), "{out}");
+        assert!(
+            out.contains("    changes files: 1 (diff line 3)\n"),
+            "{out}"
+        );
 
         let gitea = "diff --git a/x.c b/x.c\n--- a/x.c\n+++ b/x.c\n@@ -1 +1 @@\n-a\n+a\u{200b}\n";
         let out = analyze_diff_output(gitea).await;
         assert_eq!(
             out,
-            "No spec mentioned in source.diff\n  Invisible characters, shown as <U+XXXX>:\n    (before the first section): 1 (line 6)\n\n"
+            "No spec mentioned in source.diff\n  Hidden characters, shown as <U+XXXX>:\n    (before the first section): 1 (diff line 6)\n\n"
         );
     }
 
@@ -1135,7 +1219,8 @@ changes files:
         assert!(out.contains("References in changelog:"), "{out}");
         assert!(out.contains("CVE-2024-1234"), "{out}");
         assert!(out.contains("bsc#1200000"), "{out}");
-        assert!(!out.contains("Invisible characters"), "{out}");
+        assert!(!out.contains("Hidden characters"), "{out}");
+        assert!(!out.contains("Note:"), "{out}");
     }
 
     /// A `Version:`-only bump, with no `%define`/`%global`, must still produce
@@ -1560,10 +1645,10 @@ https://src.suse.de/api/v1/repos/products/SLFO/pulls/7819 was read, not the pack
                 lines(&out),
                 [
                     WARNING,
-                    "warning: 1 invisible character shown as <U+XXXX>; see the end for the lines",
+                    "warning: 1 hidden character shown as <U+XXXX>; see the end for the lines",
                     "+new<U+202E>line",
                     "+plain",
-                    "warning: 1 invisible character shown as <U+XXXX>, on line 1",
+                    "warning: 1 hidden character shown as <U+XXXX>, on diff line 1",
                 ],
                 "{out}"
             );
