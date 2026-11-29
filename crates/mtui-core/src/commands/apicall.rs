@@ -777,6 +777,32 @@ mod tests {
         assert!(matches!(err, CommandError::Other(m) if m.contains("gitea comment failed")));
     }
 
+    /// A decision phrase in `-m` is refused before anything is sent. Mutation
+    /// caught: dropping the guard in `Gitea::comment` posts it.
+    #[tokio::test]
+    async fn comment_gitea_refuses_a_decision_before_any_request() {
+        use wiremock::MockServer;
+
+        let server = MockServer::start().await;
+        let (mut session, _buf) = session_with_hosts("SUSE:SLFO:1.2:5", &["h1"], "ok");
+        session.metadata_mut().base_mut().giteaprapi = Some(server.uri());
+        session.metadata_mut().base_mut().update_source = UpdateSource::Git;
+        session.config.gitea_url = server.uri();
+        session.config.gitea_token = "tok".to_owned();
+
+        let args = matches(&Comment, &["-m", "all", "good", "@qam-sle-review:", "LGTM"]);
+        let err = Comment.call(&mut session, &args).await.unwrap_err();
+
+        assert!(
+            matches!(&err, CommandError::Other(m)
+                if m.starts_with("gitea comment failed: refusing to post")
+                    && m.contains("`approve` or `reject`, or reword the text")
+                    && !m.contains("all good")),
+            "{err:?}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn assign_surfaces_teregen_priority_deadline() {
         use wiremock::matchers::{method, path_regex};
