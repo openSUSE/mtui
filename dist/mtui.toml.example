@@ -71,7 +71,7 @@
 
 [qem_dashboard]
 # QEM Dashboard API base URL.
-# api = "http://dashboard.qam.suse.de/api"
+# api = "https://dashboard.qam.suse.de/api"
 
 [teregen]
 # TeReGen report/queue API base URL.
