@@ -144,7 +144,7 @@ Defaults below are the built-in values.
 
 | Key | Type | Default | Meaning |
 |-----|------|---------|---------|
-| `api` | URL | `http://dashboard.qam.suse.de/api` | QEM Dashboard API base URL. |
+| `api` | URL | `https://dashboard.qam.suse.de/api` | QEM Dashboard API base URL. |
 
 ### `[teregen]`
 
