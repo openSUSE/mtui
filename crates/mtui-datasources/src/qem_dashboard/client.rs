@@ -14,6 +14,7 @@ use serde_json::Value;
 use crate::error::{HttpError, QemDashboardError};
 use crate::http::{HttpClient, VerifyPolicy, join_url};
 
+use super::embargo::IncidentList;
 use super::key::IncidentKey;
 
 /// openQA job result statuses reported individually in the exported log.
@@ -138,12 +139,8 @@ impl QemDashboardClient {
             return Some(key);
         }
         let wanted: i64 = number.parse().ok()?;
-        let mut rows = self.get_list("incidents").await.into_iter().filter(|row| {
-            row.get("number").and_then(Value::as_i64) == Some(wanted)
-                && UpdateSource::from_qem_type(
-                    row.get("type").and_then(Value::as_str).unwrap_or(""),
-                ) == source
-        });
+        let list = self.get_list("incidents").await;
+        let mut rows = matching_rows(&list, wanted, source, None);
         let row = rows.next()?;
         if rows.next().is_some() {
             return None;
@@ -154,6 +151,31 @@ impl QemDashboardClient {
             project: project.to_owned(),
             source,
         })
+    }
+
+    /// Fetch the whole incident list in one read, for pairing many updates
+    /// with their incidents.
+    ///
+    /// # Errors
+    ///
+    /// [`QemDashboardError::Fetch`] on a transport error, a non-2xx status, a
+    /// malformed or non-array body, or no answer within the 60s fan-out cap.
+    pub async fn incident_list(&self) -> Result<IncidentList, QemDashboardError> {
+        self.incident_list_within(FUTURE_TIMEOUT).await
+    }
+
+    async fn incident_list_within(&self, cap: Duration) -> Result<IncidentList, QemDashboardError> {
+        match tokio::time::timeout(cap, self.try_get("incidents")).await {
+            Err(_) => Err(QemDashboardError::Fetch(format!(
+                "no answer within {}s",
+                cap.as_secs_f32()
+            ))),
+            Ok(Ok(Some(Value::Array(rows)))) => Ok(IncidentList::new(rows)),
+            Ok(Ok(_)) => Err(QemDashboardError::Fetch(
+                "the incident list is not a JSON array".to_owned(),
+            )),
+            Ok(Err(e)) => Err(e),
+        }
     }
 
     /// Fetch the incident record for `key`.
@@ -205,6 +227,23 @@ impl QemDashboardClient {
         self.try_get_list(&format!("update_settings/{}?{}", key.number, key.query()))
             .await
     }
+}
+
+/// The incident-list rows of one incident: `number` and `type` must match,
+/// and so must `project` when the caller knows it. Callers accept a row only
+/// when it is the sole match.
+pub(crate) fn matching_rows<'a>(
+    rows: &'a [Value],
+    number: i64,
+    source: UpdateSource,
+    project: Option<&'a str>,
+) -> impl Iterator<Item = &'a Value> {
+    rows.iter().filter(move |row| {
+        row.get("number").and_then(Value::as_i64) == Some(number)
+            && UpdateSource::from_qem_type(row.get("type").and_then(Value::as_str).unwrap_or(""))
+                == source
+            && project.is_none_or(|p| row.get("project").and_then(Value::as_str) == Some(p))
+    })
 }
 
 #[cfg(test)]
@@ -425,6 +464,29 @@ mod tests {
     }
 
     const PR_URL: &str = "https://src.suse.de/products/SLFO/pulls/8938";
+
+    /// The read is capped even when the server holds the answer back.
+    #[tokio::test]
+    async fn incident_list_is_capped() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/incidents"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([]))
+                    .set_delay(Duration::from_secs(30)),
+            )
+            .mount(&server)
+            .await;
+        let err = client_for(&server)
+            .incident_list_within(Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "QEM Dashboard fetch failed: no answer within 0.05s"
+        );
+    }
 
     async fn mount_list(server: &MockServer, body: serde_json::Value) {
         Mock::given(method("GET"))

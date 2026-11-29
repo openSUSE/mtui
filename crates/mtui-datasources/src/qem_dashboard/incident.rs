@@ -131,7 +131,7 @@ impl QemIncident {
     /// [`RequestReviewID`]: mtui_types::RequestReviewID
     /// [`UpdateSource`]: mtui_types::UpdateSource
     #[must_use]
-    fn incident_number(rrid: &RequestReviewID) -> String {
+    pub(crate) fn incident_number(rrid: &RequestReviewID) -> String {
         if rrid.kind == RequestKind::Slfo {
             rrid.review_id.to_string()
         } else {
