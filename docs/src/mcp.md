@@ -502,6 +502,24 @@ and nothing is written there.
     built for it) every state is `unknown`, the text listing opens with a
     `warning:` line, and the call fails after the listing.
 
+- `updates` with `live: true` reads each shown row's review gate, owner and
+  template as `review_state` does, after `limit`/`offset`, and judges it on
+  the `review_group` groups, else on the qam groups TeReGen lists it for. The
+  output starts with the summary (`live: read N of M shown rows: …`), the
+  `dropped N rows whose verdict is no longer owed: …` line in the unassigned
+  and `mine` views, and the line saying the untracked list was not read, so a
+  capped reply keeps them; each row's live cells are one bounded line. Rows
+  held by someone the view does not admit, rows not concluded (no review of
+  a group, or groups that disagree) and rows whose read failed are listed
+  apart; a failed read makes the call a tool error carrying the listing and
+  naming those rows. With `json: true` it is one document, `{"summary",
+  "rows", "held", "unsettled", "live_failed", "dropped", "untracked",
+  "notes", "truncation"?}`; each row's `live` object carries `standing`,
+  `owner`, `gate`, `since`, `created` and `template` as the row shows them
+  (unknown is `null`) and the typed read under `review`. It fails the same
+  way. Without `live` the tool's output and cost are unchanged. The tool is
+  still advertised `read_only: false`; `live` adds only reads.
+
 - The `openqa_overview` and `openqa_jobs` tools hide their operator override
   flags (`--url-openqa`, `--url-dashboard-qam`, `--url-qam`, `--test-pattern`,
   `--no-fetch`, #410): a headless client uses the operator's configured

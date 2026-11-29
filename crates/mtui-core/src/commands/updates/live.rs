@@ -1,0 +1,919 @@
+//! `updates --live`: each shown row checked against the live review gate with
+//! the read `review_state` makes.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use mtui_datasources::obs::models::{is_qam_automation_group, is_qam_group};
+use mtui_types::RequestReviewID;
+use serde::Serialize;
+use serde_json::Value;
+
+use super::{
+    FieldSpec, enrich_shown_with_obs, mark_obs_unavailable, obs_unavailable, partition_obs_rows,
+    render_fields, render_row,
+};
+use crate::commands::review_state::{SOURCE_BUDGET, row_cells, until_cancelled};
+use crate::commands::support::one_line;
+use crate::error::{CommandError, CommandResult};
+use crate::review::{
+    Failure, Field, Gate, GateState, GroupReview, Owner, ReadContext, Source, TEXT_LIMIT, Target,
+    UpdateReview, Workflow, read_update,
+};
+use crate::session::Session;
+
+/// Row names an error lists before counting the rest.
+const NAMED_ROWS: usize = 10;
+
+/// Said instead of an untracked list: the response shape of Gitea's pull
+/// request listing is not evidenced in this repository, so it is not read.
+const UNTRACKED_NOT_READ: &str = "mtui cannot list Gitea pull requests, so pull requests TeReGen \
+                                  has not ingested are not shown";
+
+/// The assignment view the rows were listed for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum View {
+    /// The unassigned pickup queue.
+    Unassigned,
+    /// `--mine`, with the logins it asked for.
+    Mine(Vec<String>),
+    /// `--assignee`, `--all-assignees` or a status other than testing.
+    Every,
+}
+
+impl View {
+    fn drops(&self) -> bool {
+        !matches!(self, Self::Every)
+    }
+}
+
+/// Why a row's verdict is no longer owed, in precedence order: a verdict
+/// given outranks a closed request or pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Given {
+    Approved,
+    ChangesRequested,
+    /// OBS: the group review is accepted and no user review is open.
+    Accepted,
+    /// The pull request was closed with the verdict owed.
+    PullClosed,
+    /// The OBS request left review.
+    RequestClosed,
+}
+
+impl fmt::Display for Given {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Approved => "approved",
+            Self::ChangesRequested => "changes requested",
+            Self::Accepted => "accepted",
+            Self::PullClosed => "pull request closed",
+            Self::RequestClosed => "request left review",
+        })
+    }
+}
+
+/// Why a row that was read is neither owed nor given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Unsettled {
+    /// A wanted group has no review: absence is not a verdict.
+    NoReview,
+    /// Some wanted groups owe a verdict and others gave one.
+    GroupsDisagree,
+}
+
+/// Where one shown row stands after its live read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", content = "reason", rename_all = "snake_case")]
+enum Standing {
+    /// Every wanted group owes the verdict and nobody holds it.
+    Owed,
+    /// Every wanted group owes the verdict and someone holds one.
+    Held,
+    /// Every wanted group gave its verdict, or the request left review.
+    Given(Given),
+    /// Read, but not concluded.
+    Unsettled(Unsettled),
+    /// The read failed; nothing is concluded.
+    Failed,
+}
+
+/// Where a row is printed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Queue,
+    /// Held by someone the view does not admit.
+    Apart,
+    Unsettled,
+    Failed,
+    Dropped,
+}
+
+/// `group` without the `-review` login suffix, as `-G` accepts either form.
+fn bare(group: &str) -> &str {
+    group.strip_suffix("-review").unwrap_or(group)
+}
+
+/// The groups a row is judged on: the `-G` groups, else the row's own qam
+/// groups; automation groups never count. `None`: the row names none, so
+/// every tester group the read returns counts.
+fn wanted_groups(row: &Value, filter: &[String]) -> Option<Vec<String>> {
+    let own: Vec<String>;
+    let names: Vec<&str> = if filter.is_empty() {
+        own = row
+            .get("review_groups")?
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|g| bare(g).to_owned())
+            .filter(|g| is_qam_group(g))
+            .collect();
+        if own.is_empty() {
+            return None;
+        }
+        own.iter().map(String::as_str).collect()
+    } else {
+        filter.iter().map(|g| bare(g)).collect()
+    };
+    let mut wanted: Vec<String> = Vec::new();
+    for g in names {
+        if !is_qam_automation_group(g) && !wanted.iter().any(|w| w == g) {
+            wanted.push(g.to_owned());
+        }
+    }
+    Some(wanted)
+}
+
+/// One group's gate as a verdict: `Ok(None)` when the group has no review.
+fn group_verdict(gate: &Gate) -> Result<Option<Result<(), Given>>, ()> {
+    match gate {
+        Gate::None => Ok(None),
+        Gate::Unknown => Err(()),
+        Gate::Known { closed: true, .. } => Ok(Some(Err(Given::PullClosed))),
+        Gate::Known { state, .. } => Ok(Some(match state {
+            GateState::Owed | GateState::New | GateState::Assigned => Ok(()),
+            GateState::Approved => Err(Given::Approved),
+            GateState::ChangesRequested => Err(Given::ChangesRequested),
+            GateState::Accepted => Err(Given::Accepted),
+        })),
+    }
+}
+
+/// A row judged, with the owners of the groups that still owe a verdict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Judged {
+    standing: Standing,
+    owners: Vec<Owner>,
+}
+
+impl Judged {
+    fn of(standing: Standing) -> Self {
+        Self {
+            standing,
+            owners: Vec::new(),
+        }
+    }
+}
+
+/// Judge one row's read groups. `Err` names what could not be read, so the
+/// caller records it as a failure. A row is concluded only when every wanted
+/// group was read; a closed request is concluded on its own state.
+fn judge(
+    groups: &[GroupReview],
+    wanted: Option<&[String]>,
+    in_review: bool,
+) -> Result<Judged, String> {
+    let tester = |g: &&GroupReview| !g.automated;
+    if !in_review {
+        let given = groups
+            .iter()
+            .filter(tester)
+            .filter(|g| wanted.is_none_or(|w| w.contains(&g.group)))
+            .filter_map(|g| match group_verdict(&g.gate) {
+                Ok(Some(Err(given))) if given != Given::PullClosed => Some(given),
+                _ => None,
+            })
+            .min();
+        return Ok(Judged::of(Standing::Given(
+            given.unwrap_or(Given::RequestClosed),
+        )));
+    }
+    let selected: Vec<&GroupReview> = match wanted {
+        Some(names) => {
+            if names.is_empty() {
+                return Err("no tester review group to judge it on".to_owned());
+            }
+            let mut picked = Vec::new();
+            for name in names {
+                let Some(g) = groups.iter().filter(tester).find(|g| &g.group == name) else {
+                    return Err(format!("the live read has no review of {name}"));
+                };
+                picked.push(g);
+            }
+            picked
+        }
+        None => groups.iter().filter(tester).collect(),
+    };
+    if selected.is_empty() {
+        return Err("the live read names no tester review group".to_owned());
+    }
+    let mut owing = Vec::new();
+    let mut given = Vec::new();
+    let mut absent = false;
+    for g in &selected {
+        match group_verdict(&g.gate) {
+            Err(()) => return Err(format!("the gate of {} could not be read", g.group)),
+            Ok(None) => absent = true,
+            Ok(Some(Ok(()))) => owing.push(*g),
+            Ok(Some(Err(reason))) => given.push(reason),
+        }
+    }
+    let standing = if absent {
+        Standing::Unsettled(Unsettled::NoReview)
+    } else if owing.is_empty() {
+        Standing::Given(given.into_iter().min().unwrap_or(Given::RequestClosed))
+    } else if !given.is_empty() {
+        Standing::Unsettled(Unsettled::GroupsDisagree)
+    } else if owing.iter().any(|g| g.owner != Owner::None) {
+        Standing::Held
+    } else {
+        Standing::Owed
+    };
+    Ok(Judged {
+        standing,
+        owners: owing.iter().map(|g| g.owner.clone()).collect(),
+    })
+}
+
+/// Judge a read row; a failed read is never concluded on.
+fn classify(review: &UpdateReview, wanted: Option<&[String]>) -> Result<Judged, String> {
+    if !review.failures.is_empty() {
+        return Ok(Judged::of(Standing::Failed));
+    }
+    match &review.reviews {
+        Field::Known(groups) => judge(groups, wanted, review.in_review()),
+        _ if !review.in_review() => Ok(Judged::of(Standing::Given(Given::RequestClosed))),
+        _ => Err("its review groups could not be read".to_owned()),
+    }
+}
+
+fn place(view: &View, judged: &Judged) -> Section {
+    match judged.standing {
+        Standing::Failed => Section::Failed,
+        Standing::Given(_) if view.drops() => Section::Dropped,
+        Standing::Unsettled(_) if view.drops() => Section::Unsettled,
+        Standing::Given(_) | Standing::Unsettled(_) => Section::Queue,
+        Standing::Owed | Standing::Held => match view {
+            View::Unassigned if judged.standing == Standing::Held => Section::Apart,
+            View::Mine(logins)
+                if !judged
+                    .owners
+                    .iter()
+                    .any(|o| matches!(o, Owner::Known { login } if logins.contains(login))) =>
+            {
+                Section::Apart
+            }
+            _ => Section::Queue,
+        },
+    }
+}
+
+type Planned = (
+    Vec<Option<UpdateReview>>,
+    Vec<(usize, String, RequestReviewID, Vec<String>)>,
+);
+
+/// The rows to read, and a failed review for each row naming no RRID.
+fn plan_reads(shown: &[Value], wanted: &[Option<Vec<String>>]) -> Planned {
+    let mut out: Vec<Option<UpdateReview>> = vec![None; shown.len()];
+    let mut targets = Vec::new();
+    for (i, row) in shown.iter().enumerate() {
+        let id = row.get("id").and_then(Value::as_str);
+        let name = one_line(id.unwrap_or("?"), Some(TEXT_LIMIT));
+        match id.and_then(|id| RequestReviewID::parse(id).ok()) {
+            Some(rrid) => targets.push((i, name, rrid, wanted[i].clone().unwrap_or_default())),
+            None => {
+                let mut review = UpdateReview::new(name);
+                review.fail(Source::Teregen, "the queue row names no RRID to read");
+                out[i] = Some(review);
+            }
+        }
+    }
+    (out, targets)
+}
+
+/// Read each shown row; `None` where a cancel left it unread.
+async fn read_rows(
+    session: &mut Session,
+    shown: &[Value],
+    wanted: &[Option<Vec<String>>],
+) -> Result<(Vec<Option<UpdateReview>>, bool), CommandError> {
+    let (out, targets) = plan_reads(shown, wanted);
+    if targets.is_empty() {
+        return Ok((out, false));
+    }
+    let http = session
+        .http_client()
+        .map_err(|e| CommandError::Other(format!("could not build an HTTP client: {e}")))?;
+    let ctx = ReadContext {
+        config: session.config.clone(),
+        http,
+        budget: SOURCE_BUDGET,
+    };
+    Ok(run_reads(ctx, out, targets, session.cancel_token()).await)
+}
+
+/// Owned inputs only: `Session` is `!Sync`, so it cannot be held across the reads.
+async fn run_reads(
+    ctx: ReadContext,
+    mut out: Vec<Option<UpdateReview>>,
+    targets: Vec<(usize, String, RequestReviewID, Vec<String>)>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> (Vec<Option<UpdateReview>>, bool) {
+    let reads: Vec<_> = targets
+        .into_iter()
+        .map(|(i, name, rrid, groups)| {
+            let ctx = ctx.clone();
+            async move {
+                (
+                    i,
+                    read_update(&ctx, name, Target::Rrid(rrid), &groups).await,
+                )
+            }
+        })
+        .collect();
+    let (done, cancelled) = until_cancelled(reads, &cancel).await;
+    for (i, review) in done {
+        out[i] = Some(review);
+    }
+    (out, cancelled)
+}
+
+/// What [`finish`] needs from the listing.
+pub(super) struct Listing<'a> {
+    pub(super) shown: Vec<Value>,
+    pub(super) view: View,
+    pub(super) groups: &'a [String],
+    pub(super) is_testing: bool,
+    pub(super) specs: &'a [&'static FieldSpec],
+    pub(super) needs_obs: bool,
+    pub(super) as_json: bool,
+    pub(super) notice: Option<String>,
+    pub(super) meta: Option<Value>,
+    pub(super) total: usize,
+    pub(super) truncated: usize,
+}
+
+struct Entry {
+    row: Value,
+    judged: Judged,
+    section: Section,
+    review: UpdateReview,
+}
+
+#[derive(Serialize)]
+struct Dropped {
+    id: String,
+    reason: Given,
+}
+
+/// The untracked pull request list; only "not read" exists until mtui can
+/// list Gitea pull requests.
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Untracked {
+    NotRead,
+}
+
+#[derive(Serialize, Default)]
+struct Summary {
+    shown: usize,
+    read: usize,
+    cancelled: bool,
+    owed: usize,
+    held: usize,
+    given: usize,
+    unsettled: usize,
+    failed: usize,
+    dropped: usize,
+    dropped_by_reason: BTreeMap<Given, usize>,
+}
+
+#[derive(Serialize)]
+struct Doc {
+    summary: Summary,
+    rows: Vec<Value>,
+    held: Vec<Value>,
+    unsettled: Vec<Value>,
+    live_failed: Vec<Value>,
+    dropped: Vec<Dropped>,
+    untracked: Untracked,
+    notes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    truncation: Option<Value>,
+}
+
+/// The live cells as the row shows them, in `LIVE_KEYS` order.
+const LIVE_KEYS: [&str; 5] = ["owner", "gate", "since", "created", "template"];
+
+fn live_cells(review: &UpdateReview) -> [String; 5] {
+    // `row_cells` without `mine`: update, owner, gate, since, created, head, base, template.
+    let mut cells = row_cells(review, None);
+    [
+        std::mem::take(&mut cells[1]),
+        std::mem::take(&mut cells[2]),
+        std::mem::take(&mut cells[3]),
+        std::mem::take(&mut cells[4]),
+        std::mem::take(&mut cells[7]),
+    ]
+}
+
+/// A cell for `--json`: unknown is null and nothing is `none`, never `?`/`-`.
+fn json_cell(cell: &str) -> Value {
+    match cell {
+        "?" => Value::Null,
+        "-" => Value::String("none".to_owned()),
+        other => Value::String(other.to_owned()),
+    }
+}
+
+#[derive(Serialize)]
+struct LiveJson<'a> {
+    standing: Standing,
+    #[serde(flatten)]
+    cells: serde_json::Map<String, Value>,
+    review: &'a UpdateReview,
+    failures: &'a [Failure],
+}
+
+fn with_live(entry: Entry) -> Value {
+    let cells = LIVE_KEYS
+        .iter()
+        .zip(live_cells(&entry.review))
+        .map(|(k, v)| ((*k).to_owned(), json_cell(&v)))
+        .collect();
+    let live = serde_json::to_value(LiveJson {
+        standing: entry.judged.standing,
+        cells,
+        review: &entry.review,
+        failures: &entry.review.failures,
+    })
+    .expect("serialising a live read is infallible");
+    let mut row = entry.row;
+    match row.as_object_mut() {
+        Some(obj) => {
+            obj.insert("live".to_owned(), live);
+            row
+        }
+        None => serde_json::json!({"row": row, "live": live}),
+    }
+}
+
+fn print_json(session: &mut Session, doc: &Doc) {
+    session.display.println(
+        &serde_json::to_string_pretty(doc).expect("serialising the live listing is infallible"),
+    );
+}
+
+fn untracked_line() -> String {
+    format!("the untracked list was not read: {UNTRACKED_NOT_READ}")
+}
+
+/// `--live` on an empty queue: nothing to read, but the untracked list is
+/// still reported as not read.
+pub(super) fn print_empty(session: &mut Session, as_json: bool, message: &str) {
+    if as_json {
+        print_json(
+            session,
+            &Doc {
+                summary: Summary::default(),
+                rows: Vec::new(),
+                held: Vec::new(),
+                unsettled: Vec::new(),
+                live_failed: Vec::new(),
+                dropped: Vec::new(),
+                untracked: Untracked::NotRead,
+                notes: Vec::new(),
+                truncation: None,
+            },
+        );
+    } else {
+        session.display.println(message);
+        session.display.println(&untracked_line());
+    }
+}
+
+fn noun(n: usize) -> &'static str {
+    if n == 1 { "row" } else { "rows" }
+}
+
+/// `names` comma-joined, the first [`NAMED_ROWS`] of them.
+fn name_rows(names: &[String]) -> String {
+    let mut out = names
+        .iter()
+        .take(NAMED_ROWS)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > NAMED_ROWS {
+        out.push_str(&format!(" and {} more", names.len() - NAMED_ROWS));
+    }
+    out
+}
+
+fn render_entry(entry: &Entry, is_testing: bool, specs: &[&'static FieldSpec]) -> String {
+    let cells = live_cells(&entry.review);
+    if specs.is_empty() {
+        let live = LIVE_KEYS
+            .iter()
+            .zip(&cells)
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            "{} {}",
+            render_row(&entry.row, is_testing),
+            one_line(&live, Some(TEXT_LIMIT))
+        )
+    } else {
+        let mut block = render_fields(&entry.row, specs);
+        for (k, v) in LIVE_KEYS.iter().zip(&cells) {
+            let mut name = (*k).to_owned();
+            name[..1].make_ascii_uppercase();
+            block.push_str(&format!("\n  {name}: {}", one_line(v, Some(TEXT_LIMIT))));
+        }
+        block
+    }
+}
+
+/// The rows judged and placed; dropped rows leave only their id and reason.
+struct Classified {
+    entries: Vec<Entry>,
+    dropped: Vec<Dropped>,
+    summary: Summary,
+}
+
+fn classify_rows(
+    shown: Vec<Value>,
+    reviews: Vec<Option<UpdateReview>>,
+    wanted: &[Option<Vec<String>>],
+    view: &View,
+    cancelled: bool,
+) -> Classified {
+    let mut summary = Summary {
+        shown: shown.len(),
+        cancelled,
+        ..Summary::default()
+    };
+    let mut entries = Vec::new();
+    let mut dropped = Vec::new();
+    for ((row, review), wanted) in shown.into_iter().zip(reviews).zip(wanted) {
+        let Some(mut review) = review else { continue };
+        summary.read += 1;
+        let judged = match classify(&review, wanted.as_deref()) {
+            Ok(judged) => judged,
+            Err(reason) => {
+                let source = if review.workflow == Field::Known(Workflow::Gitea) {
+                    Source::Gitea
+                } else {
+                    Source::Obs
+                };
+                review.fail(source, &reason);
+                Judged::of(Standing::Failed)
+            }
+        };
+        match judged.standing {
+            Standing::Owed => summary.owed += 1,
+            Standing::Held => summary.held += 1,
+            Standing::Given(_) => summary.given += 1,
+            Standing::Unsettled(_) => summary.unsettled += 1,
+            Standing::Failed => summary.failed += 1,
+        }
+        let section = place(view, &judged);
+        if let (Section::Dropped, Standing::Given(reason)) = (section, judged.standing) {
+            *summary.dropped_by_reason.entry(reason).or_default() += 1;
+            dropped.push(Dropped {
+                id: review.update,
+                reason,
+            });
+            continue;
+        }
+        entries.push(Entry {
+            row,
+            judged,
+            section,
+            review,
+        });
+    }
+    summary.dropped = dropped.len();
+    Classified {
+        entries,
+        dropped,
+        summary,
+    }
+}
+
+/// Fill the OBS-backed `-F` fields of the listed rows; returns the rows whose
+/// `-F` read failed. After a cancel nothing is read and the fields read
+/// `unavailable`.
+async fn enrich_fields(
+    session: &mut Session,
+    entries: &mut [Entry],
+    cancelled: bool,
+) -> Result<Vec<String>, CommandError> {
+    let mut rows: Vec<Value> = entries
+        .iter_mut()
+        .map(|e| std::mem::take(&mut e.row))
+        .collect();
+    let (targets, _non_obs) = partition_obs_rows(&mut rows);
+    let indices: Vec<usize> = targets.iter().map(|(i, _)| *i).collect();
+    if cancelled {
+        for &i in &indices {
+            mark_obs_unavailable(&mut rows[i]);
+        }
+    } else if !targets.is_empty() {
+        let http = session
+            .http_client()
+            .map_err(|e| CommandError::Other(format!("could not build OBS client: {e}")))?;
+        // Every refused row is already marked; the listing still prints.
+        if enrich_shown_with_obs(session.config.clone(), http, &mut rows, targets)
+            .await
+            .is_err()
+        {
+            for &i in &indices {
+                if rows[i].get("obs_issues").is_none() {
+                    mark_obs_unavailable(&mut rows[i]);
+                }
+            }
+        }
+    }
+    for (entry, row) in entries.iter_mut().zip(rows) {
+        entry.row = row;
+    }
+    if cancelled {
+        return Ok(Vec::new());
+    }
+    Ok(indices
+        .into_iter()
+        .filter(|&i| {
+            let row = entries[i].row.as_object();
+            ["obs_package_streams", "obs_issues", "obs_comments"]
+                .iter()
+                .any(|k| row.is_some_and(|o| obs_unavailable(o, k)))
+        })
+        .map(|i| entries[i].review.update.clone())
+        .collect())
+}
+
+/// The text listing: the summary lines first, so a capped reply keeps them.
+fn print_text(
+    session: &mut Session,
+    listing: &TextListing<'_>,
+    classified: &Classified,
+    failures: &[Failure],
+    notes: &[String],
+) {
+    let s = &classified.summary;
+    let read = if s.cancelled {
+        format!(
+            "live: cancelled after reading {} of {} shown {}; the unread rows are not listed",
+            s.read,
+            s.shown,
+            noun(s.shown)
+        )
+    } else {
+        format!(
+            "live: read {} of {} shown {}",
+            s.read,
+            s.shown,
+            noun(s.shown)
+        )
+    };
+    session.display.println(&format!(
+        "{read}: {} owed, {} held, {} given, {} not concluded, {} failed",
+        s.owed, s.held, s.given, s.unsettled, s.failed
+    ));
+    if let Some(see) = listing.see_dropped {
+        let mut line = format!(
+            "dropped {} {} whose verdict is no longer owed",
+            s.dropped,
+            noun(s.dropped)
+        );
+        if !s.dropped_by_reason.is_empty() {
+            let why = s
+                .dropped_by_reason
+                .iter()
+                .map(|(reason, n)| format!("{n} {reason}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            line.push_str(&format!(": {why}; list them with {see}"));
+        }
+        session.display.println(&line);
+    }
+    session.display.println(&untracked_line());
+    let section = |which: Section| -> Vec<&Entry> {
+        classified
+            .entries
+            .iter()
+            .filter(|e| e.section == which)
+            .collect()
+    };
+    let queue = section(Section::Queue);
+    let header = if listing.truncated > 0 {
+        format!("Update queue ({} of {}):", queue.len(), listing.total)
+    } else {
+        format!("Update queue ({}):", queue.len())
+    };
+    print_section(session, &header, &queue, listing);
+    for (which, title) in [
+        (Section::Apart, listing.apart_title),
+        (Section::Unsettled, "Not concluded, see each gate"),
+        (Section::Failed, "Live read failed"),
+    ] {
+        let rows = section(which);
+        if !rows.is_empty() {
+            print_section(
+                session,
+                &format!("{title} ({}):", rows.len()),
+                &rows,
+                listing,
+            );
+        }
+    }
+    if !failures.is_empty() {
+        session.display.println("could not read:");
+        for f in failures {
+            session
+                .display
+                .println(&format!("  {}: {}: {}", f.update, f.source, f.reason));
+        }
+    }
+    for note in notes {
+        session.display.println(&format!("note: {note}"));
+    }
+    if let Some(notice) = listing.notice {
+        session.display.println(notice);
+    }
+}
+
+/// What the text listing needs besides the rows.
+struct TextListing<'a> {
+    is_testing: bool,
+    specs: &'a [&'static FieldSpec],
+    notice: Option<&'a str>,
+    total: usize,
+    truncated: usize,
+    apart_title: &'static str,
+    see_dropped: Option<&'static str>,
+}
+
+fn print_section(session: &mut Session, header: &str, entries: &[&Entry], listing: &TextListing) {
+    session.display.println(header);
+    for (i, entry) in entries.iter().enumerate() {
+        if i > 0 && !listing.specs.is_empty() {
+            session.display.println("");
+        }
+        session
+            .display
+            .println(&render_entry(entry, listing.is_testing, listing.specs));
+    }
+}
+
+/// The call's result: a failed live read or `-F` read fails it after the
+/// listing, and outranks a cancel.
+fn outcome(classified: &Classified, field_failed: &[String]) -> CommandResult {
+    let s = &classified.summary;
+    let failed: Vec<String> = classified
+        .entries
+        .iter()
+        .filter(|e| e.section == Section::Failed)
+        .map(|e| e.review.update.clone())
+        .collect();
+    let mut problems = Vec::new();
+    if !failed.is_empty() {
+        problems.push(format!(
+            "the live read failed for {} shown {}: {}; listed with ?, neither dropped nor \
+             counted as free",
+            failed.len(),
+            noun(failed.len()),
+            name_rows(&failed)
+        ));
+    }
+    if !field_failed.is_empty() {
+        problems.push(format!(
+            "the -F fields read from OBS are unavailable for {} shown {}: {}",
+            field_failed.len(),
+            noun(field_failed.len()),
+            name_rows(field_failed)
+        ));
+    }
+    if s.cancelled {
+        let read = format!("{} of {} shown {}", s.read, s.shown, noun(s.shown));
+        if problems.is_empty() {
+            return Err(CommandError::Cancelled(format!(
+                "live read cancelled after reading {read}"
+            )));
+        }
+        problems.push(format!("cancelled after reading {read}"));
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(CommandError::Other(problems.join("; ")))
+    }
+}
+
+/// Read, judge, print and fail as `--live` requires.
+pub(super) async fn finish(session: &mut Session, listing: Listing<'_>) -> CommandResult {
+    let Listing {
+        shown,
+        view,
+        groups,
+        is_testing,
+        specs,
+        needs_obs,
+        as_json,
+        notice,
+        meta,
+        total,
+        truncated,
+    } = listing;
+    let wanted: Vec<Option<Vec<String>>> =
+        shown.iter().map(|row| wanted_groups(row, groups)).collect();
+    let (reviews, cancelled) = read_rows(session, &shown, &wanted).await?;
+    let mut classified = classify_rows(shown, reviews, &wanted, &view, cancelled);
+    // `--json` refuses `-F`, so only the text listing reads OBS fields.
+    let field_failed = if !as_json && !specs.is_empty() && needs_obs {
+        enrich_fields(session, &mut classified.entries, cancelled).await?
+    } else {
+        Vec::new()
+    };
+    let failures: Vec<Failure> = classified
+        .entries
+        .iter()
+        .flat_map(|e| e.review.failures.iter().cloned())
+        .collect();
+    let notes: Vec<String> = classified
+        .entries
+        .iter()
+        .flat_map(|e| e.review.notes.iter().cloned())
+        .collect();
+    let result = outcome(&classified, &field_failed);
+    if as_json {
+        let Classified {
+            entries,
+            dropped,
+            summary,
+        } = classified;
+        let mut doc = Doc {
+            summary,
+            rows: Vec::new(),
+            held: Vec::new(),
+            unsettled: Vec::new(),
+            live_failed: Vec::new(),
+            dropped,
+            untracked: Untracked::NotRead,
+            notes,
+            truncation: meta,
+        };
+        for entry in entries {
+            let section = entry.section;
+            let value = with_live(entry);
+            match section {
+                Section::Failed => doc.live_failed.push(value),
+                Section::Apart => doc.held.push(value),
+                Section::Unsettled => doc.unsettled.push(value),
+                Section::Queue | Section::Dropped => doc.rows.push(value),
+            }
+        }
+        print_json(session, &doc);
+    } else {
+        let (apart_title, see_dropped) = match &view {
+            View::Unassigned => (
+                "Held, though TeReGen lists them unassigned",
+                Some("--all-assignees --live"),
+            ),
+            View::Mine(_) => (
+                "Not held by you by the live read",
+                Some("--assignee <login> --live"),
+            ),
+            View::Every => ("Held", None),
+        };
+        let text = TextListing {
+            is_testing,
+            specs,
+            notice: notice.as_deref(),
+            total,
+            truncated,
+            apart_title,
+            see_dropped,
+        };
+        print_text(session, &text, &classified, &failures, &notes);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests;

@@ -1877,6 +1877,11 @@ expression: pretty
           "description": "cap the number of rows after --offset (0 = all)",
           "type": "integer"
         },
+        "live": {
+          "default": false,
+          "description": "check each shown row against its live review gate, as review_state reads it, dropping given verdicts from the unassigned and --mine views",
+          "type": "boolean"
+        },
         "mine": {
           "default": false,
           "description": "filter to updates assigned to your oscrc login for [obs] api_url and, with a [gitea] token, its Gitea login",

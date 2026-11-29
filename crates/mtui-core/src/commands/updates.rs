@@ -25,6 +25,8 @@ use crate::session::Session;
 
 use super::row_budget::{add_window_args, crush, json_envelope, window};
 
+mod live;
+
 /// Narrowing flags named in the row-budget notice.
 const UPDATES_HINT: &str = "--limit/--offset/--field/-G";
 
@@ -188,6 +190,15 @@ impl Command for Updates {
                     "show every update regardless of assignee, overriding the unassigned default",
                 ),
         )
+        .arg(
+            Arg::new("live")
+                .long("live")
+                .action(ArgAction::SetTrue)
+                .help(
+                    "check each shown row against its live review gate, as review_state \
+                     reads it, dropping given verdicts from the unassigned and --mine views",
+                ),
+        )
         .group(
             ArgGroup::new("assignment")
                 .args(["assignee", "mine", "all_assignees"])
@@ -229,6 +240,7 @@ impl Command for Updates {
                 &["--all-assignees"],
                 &["--json"],
                 &["--embargoed"],
+                &["--live"],
             ],
             ["-G", "--review-group", "-F", "--field"]
                 .map(str::to_owned)
@@ -260,6 +272,7 @@ impl Command for Updates {
         }
         let wants_embargo = embargo_filter.is_some() || specs.iter().any(|s| s.needs_dashboard);
         let as_json = args.get_flag("json");
+        let live = args.get_flag("live");
         let status_arg = args
             .get_one::<String>("status")
             .cloned()
@@ -394,7 +407,11 @@ impl Command for Updates {
                     assignees.join(" or ")
                 )
             };
-            session.display.println(&empty);
+            if live {
+                live::print_empty(session, as_json, &empty);
+            } else {
+                session.display.println(&empty);
+            }
             return Ok(());
         }
 
@@ -462,6 +479,33 @@ impl Command for Updates {
         let notice = crushed.notice(UPDATES_HINT);
         let meta = crushed.meta(UPDATES_HINT);
         let mut shown = crushed.kept;
+
+        if live {
+            let view = if unassigned {
+                live::View::Unassigned
+            } else if args.get_flag("mine") {
+                live::View::Mine(assignees.clone())
+            } else {
+                live::View::Every
+            };
+            return live::finish(
+                session,
+                live::Listing {
+                    shown,
+                    view,
+                    groups: &review_groups,
+                    is_testing,
+                    specs: &specs,
+                    needs_obs,
+                    as_json,
+                    notice,
+                    meta,
+                    total: crushed.total,
+                    truncated: crushed.truncated,
+                },
+            )
+            .await;
+        }
 
         if as_json {
             // An over-cap envelope keeps stdout valid JSON.
