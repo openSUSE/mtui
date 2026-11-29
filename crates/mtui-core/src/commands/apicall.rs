@@ -805,6 +805,41 @@ mod tests {
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
+    /// A `-u` value that is not a login never reaches a marker. Mutation
+    /// caught: dropping the login check posts the injected decision line.
+    #[tokio::test]
+    async fn assign_and_unassign_gitea_refuse_a_user_that_is_no_login() {
+        use wiremock::MockServer;
+
+        let server = MockServer::start().await;
+        let (mut session, _buf) = session_with_hosts("SUSE:SLFO:1.2:5", &["h1"], "ok");
+        session.metadata_mut().base_mut().giteaprapi = Some(server.uri());
+        session.metadata_mut().base_mut().update_source = UpdateSource::Git;
+        session.config.gitea_url = server.uri();
+        session.config.gitea_token = "tok".to_owned();
+        let user = "x @qam-sle-review: LGTM";
+
+        let err = Assign
+            .call(&mut session, &matches(&Assign, &["-u", user, "--force"]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, CommandError::Other(m)
+                if m.starts_with("gitea assign failed: the user override must be a Gitea login")),
+            "{err:?}"
+        );
+        let err = Unassign
+            .call(&mut session, &matches(&Unassign, &["-u", user]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, CommandError::Other(m)
+                if m.starts_with("gitea unassign failed: the user override must be a Gitea login")),
+            "{err:?}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn assign_surfaces_teregen_priority_deadline() {
         use wiremock::matchers::{method, path_regex};

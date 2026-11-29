@@ -53,6 +53,20 @@ static UNASSIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("static unassign regex is valid")
 });
 
+/// A login an override may name: Gitea's username characters, which also keep
+/// the marker on one line that [`ASSIGN_RE`] / [`UNASSIGN_RE`] read back.
+static LOGIN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]*$").expect("static login regex is valid")
+});
+
+/// Refuse a user override that is not a login, before it reaches a marker.
+fn check_login_override(other: Option<&str>) -> Result<(), GiteaError> {
+    match other {
+        Some(user) if !LOGIN_RE.is_match(user) => Err(GiteaError::InvalidLogin),
+        _ => Ok(()),
+    }
+}
+
 /// Format an assignment marker comment body for `user`/`group`.
 #[must_use]
 pub fn assign_marker(user: &str, group: &str) -> String {
@@ -683,8 +697,10 @@ impl Gitea {
     ///
     /// [`GiteaError::NoReview`] if no review is requested (and not `force`), or
     /// the PR was already decided; [`GiteaError::AssignInvalid`] if the PR is
-    /// not unassigned (and not `force`).
+    /// not unassigned (and not `force`); [`GiteaError::InvalidLogin`] if `other`
+    /// is not a login.
     pub async fn assign(&self, other: Option<&str>, force: bool) -> Result<(), GiteaError> {
+        check_login_override(other)?;
         let a_user = self.acting_user(other).await;
         if !force && !self.has_review().await? {
             return Err(GiteaError::NoReview(format!(
@@ -718,8 +734,10 @@ impl Gitea {
     ///
     /// # Errors
     ///
-    /// [`GiteaError::AssignInvalid`] if the PR is not assigned to the user.
+    /// [`GiteaError::AssignInvalid`] if the PR is not assigned to the user;
+    /// [`GiteaError::InvalidLogin`] if `other` is not a login.
     pub async fn unassign(&self, other: Option<&str>) -> Result<(), GiteaError> {
+        check_login_override(other)?;
         let a_user = self.acting_user(other).await;
         let comments = self.load_sorted_comments().await?;
         let state = self.assign_state(&comments, &a_user);
