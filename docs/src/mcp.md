@@ -652,11 +652,12 @@ and nothing is written there.
   TeReGen's text is stripped of terminal control sequences and cut to 500
   characters. `rrid="<RRID>"` reads the checker runs of an update that is not
   loaded: it runs once whatever is loaded, loads nothing and touches no host,
-  takes no template lock (it does not wait behind a call scoped to one
-  loaded template, but a call that holds the session exclusively — a fan-out
-  `update` over several loaded templates, `load_template`, `add_host` — still
-  delays it), is audited under the RRID it reads, and refuses
-  `template`/`all_templates` alongside it. The id must parse as an
+  takes no template lock: like a session-level command it takes the registry
+  gate shared, so a call scoped to one loaded template does not hold it up,
+  but a call that holds the session exclusively, or is queued to — a fan-out
+  `update` over several loaded templates, `load_template`, `add_host` with
+  nothing loaded — delays it. It is audited under the RRID it reads, and
+  refuses `template`/`all_templates` alongside it. The id must parse as an
   RRID whose maintenance component is letters, digits, `.`, `_` and `-` only.
 - `show_update_repos` with `check: true` fetches the repository of each of
   the report's install targets (`repodata/repomd.xml`, then its primary
@@ -935,7 +936,8 @@ loaded report is busy, that this is unknown); local files not yet uploaded are
 not tracked. A client cancel stops the call at its next request. Each call
 briefly locks the session to read its config and that flag, so a call that
 holds the session exclusively (a fan-out `update`, `load_template`,
-`add_host`) delays it until it ends. Short server strings (`id`, `kind`,
+`add_host` with nothing loaded) delays it until it ends. These tools take no
+registry gate. Short server strings (`id`, `kind`,
 `workflow`, `generated_at`, a file's `name` and `dir`) come back as one printable line, as error text does;
 section `data` and file `content` are returned as stored and may contain
 control characters, exactly as `report_section_read` and `report_file_read`

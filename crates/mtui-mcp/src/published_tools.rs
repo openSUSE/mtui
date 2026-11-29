@@ -452,3 +452,35 @@ fn fit_content(out: &Value, content: String, max_output: usize, with_note: bool)
         cap = cap.saturating_sub((escaped - budget).max(1));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document_tools::dispatch_document_tool_scoped;
+
+    /// Each tool records the canonical RRID it read as its audit scope, before
+    /// any request, so an unreachable TeReGen still leaves it recorded.
+    #[tokio::test]
+    async fn each_tool_records_the_canonical_rrid_as_its_scope() {
+        let mut config = Config::default();
+        config.teregen_api_v2 = "http://127.0.0.1:1".to_owned();
+        let session = McpSession::new(config);
+        for name in NAMES {
+            let mut kwargs = Map::new();
+            kwargs.insert("rrid".to_owned(), json!("S:M:46455:423390"));
+            if name == "published_file_read" {
+                kwargs.insert("path".to_owned(), json!("checkers.log"));
+            }
+            let slot = ScopeSlot::new();
+            let _ = dispatch_document_tool_scoped(&session, name, &kwargs, None, Some(&slot), None)
+                .await;
+            assert_eq!(
+                slot.get(),
+                Some(&CallScope::Unloaded(
+                    "SUSE:Maintenance:46455:423390".to_owned()
+                )),
+                "{name}"
+            );
+        }
+    }
+}
