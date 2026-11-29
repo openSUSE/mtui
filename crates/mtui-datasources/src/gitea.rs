@@ -149,6 +149,13 @@ fn is_trusted(url: &str, trusted: &Origin) -> bool {
     parse_origin(url).is_some_and(|o| scheme_ok(&o) && &o == trusted)
 }
 
+/// Whether `url` is on the trusted Gitea origin `gitea_url`, by the rule that
+/// guards the token. `false` when `gitea_url` gives no trusted origin.
+#[must_use]
+pub fn on_trusted_origin(url: &str, gitea_url: &str) -> bool {
+    parse_trusted_origin(gitea_url).is_ok_and(|o| is_trusted(url, &o))
+}
+
 /// Parse the operator-configured trusted Gitea origin (`config.gitea_url`),
 /// requiring a usable origin the token may be sent to (`https`, or plaintext
 /// `http` only for a loopback test server).

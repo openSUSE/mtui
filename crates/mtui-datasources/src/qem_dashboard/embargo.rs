@@ -2,11 +2,14 @@
 //!
 //! The flag is read from one fetch of the dashboard's incident list
 //! ([`QemDashboardClient::incident_list`]), so a whole queue costs one request.
-//! An update is paired with its incident by the same rule
-//! [`QemDashboardClient::resolve_key`] uses: the dashboard number
+//! An update is paired with its incident by the dashboard number
 //! ([`QemIncident`]'s), the `type`, and the project when it can be derived
-//! locally. Without a project, a number can belong to another repository's
-//! pull request, so such a pairing must also share a package with the update.
+//! locally: for a git update, from a pull request URL that names the
+//! update's own pull number ([`IncidentKey::derive_matching`]), where
+//! [`QemDashboardClient::resolve_key`], as used by `openqa_jobs` and
+//! `openqa_overview`, accepts any such URL. Without a project, a number can
+//! belong to another repository's pull request, so such a pairing must also
+//! share a package with the update.
 //! Only an entry that was read, paired, and carries a boolean `embargoed`
 //! answers yes or no; everything else is [`Embargo::Unknown`].
 
@@ -20,7 +23,7 @@ use crate::error::QemDashboardError;
 
 use super::client::{QemDashboardClient, matching_rows};
 use super::incident::QemIncident;
-use super::key::IncidentKey;
+use super::key::{IncidentKey, names_another_pull};
 
 /// The dashboard's embargo state for one update.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +87,9 @@ pub enum EmbargoUnknown {
     /// An incident has the update's number and type, but with no project to
     /// check, no package in common confirms it is this update's.
     Unconfirmed,
+    /// The update's pull request URL names another pull number, so it gives
+    /// no repository, and no package in common confirms the incident.
+    OtherPullRequest,
     /// The paired incident carries no boolean `embargoed` value.
     NoFlag,
 }
@@ -98,6 +104,10 @@ impl fmt::Display for EmbargoUnknown {
             Self::Ambiguous => f.write_str("the QEM Dashboard lists more than one incident for it"),
             Self::Unconfirmed => f.write_str(
                 "a QEM Dashboard incident has its number, but no shared package confirms it is this update",
+            ),
+            Self::OtherPullRequest => f.write_str(
+                "its pull request URL names another pull request, and no shared package confirms \
+                 the QEM Dashboard incident of its number",
             ),
             Self::NoFlag => f.write_str("its QEM Dashboard incident has no boolean embargoed flag"),
         }
@@ -143,9 +153,10 @@ impl IncidentList {
     }
 
     /// The embargo state of the update `rrid`, whose workflow is `source` and,
-    /// for a git update, whose pull request is `pr_url`. When no project can
-    /// be derived, the paired incident's `packages` must include one of
-    /// `packages`, the update's source package names.
+    /// for a git update, whose pull request is `pr_url` (ignored unless it
+    /// names `rrid`'s pull number). When no project can be derived, the
+    /// paired incident's `packages` must include one of `packages`, the
+    /// update's source package names.
     #[must_use]
     pub fn embargo(
         &self,
@@ -157,7 +168,8 @@ impl IncidentList {
         let Some(number) = pairable_number(rrid) else {
             return Embargo::Unknown(EmbargoUnknown::Unpairable);
         };
-        let key = IncidentKey::derive(&number.to_string(), source, pr_url);
+        let number_text = number.to_string();
+        let key = IncidentKey::derive_matching(&number_text, source, pr_url);
         let project = key.as_ref().map(|k| k.project.as_str());
         let mut rows = matching_rows(&self.rows, number, source, project);
         let Some(row) = rows.next() else {
@@ -167,7 +179,13 @@ impl IncidentList {
             return Embargo::Unknown(EmbargoUnknown::Ambiguous);
         }
         if project.is_none() && !shares_a_package(row, packages) {
-            return Embargo::Unknown(EmbargoUnknown::Unconfirmed);
+            return Embargo::Unknown(
+                if pr_url.is_some_and(|u| names_another_pull(u, &number_text)) {
+                    EmbargoUnknown::OtherPullRequest
+                } else {
+                    EmbargoUnknown::Unconfirmed
+                },
+            );
         }
         match row.get("embargoed") {
             Some(Value::Bool(true)) => Embargo::Yes,
@@ -418,6 +436,24 @@ mod tests {
             .embargo(&rrid(SLFO), UpdateSource::Git, Some(PR_URL), &[])
             .await;
         assert_eq!(got, Embargo::No);
+    }
+
+    /// A pull request URL of another number is not the update's: it is not
+    /// paired in the URL's repository, and the reason names the URL. Kills
+    /// `derive` in place of `derive_matching`, and reporting the package
+    /// reason for it.
+    #[test]
+    fn a_pull_request_url_of_another_number_does_not_pair() {
+        let list = IncidentList::new(vec![entry(41, "products/SLFO", "git", Some(json!(false)))]);
+        let other = "https://src.example.com/products/SLFO/pulls/42";
+        assert_eq!(
+            list.embargo(&rrid(SLFO), UpdateSource::Git, Some(other), &[]),
+            Embargo::Unknown(EmbargoUnknown::OtherPullRequest)
+        );
+        assert_eq!(
+            list.embargo(&rrid(SLFO), UpdateSource::Git, Some(PR_URL), &[]),
+            Embargo::No
+        );
     }
 
     /// Without a pull request URL a git update pairs by number and type, must
