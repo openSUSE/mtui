@@ -2060,3 +2060,28 @@ async fn scenario_history_names_an_unreadable_page() {
     .to_string();
     assert!(err.contains("failed to parse response body"), "{err}");
 }
+
+/// A history reply without a `jobs` list is an error: the update's own job
+/// is of the scenario, so a working server lists at least one job.
+#[tokio::test]
+async fn scenario_history_refuses_a_reply_without_a_job_list() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/jobs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .mount(&server)
+        .await;
+    let err = scenario_history(
+        &oqa_client(&server.uri()),
+        &history_scenario(),
+        &own(&[":own"]),
+        5,
+    )
+    .await
+    .expect_err("no job list")
+    .to_string();
+    assert_eq!(
+        err,
+        "openQA/Dashboard request failed: openQA sent no job list"
+    );
+}

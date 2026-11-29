@@ -263,6 +263,7 @@ pub async fn incident_jobs(
         &openqa_trimmed,
         MAX_INCIDENT_JOBS,
         OqaSearchError::from,
+        false,
         |_| false,
     )
     .await?;
@@ -394,8 +395,9 @@ fn failed_modules(job: &serde_json::Value) -> Option<Vec<String>> {
 /// `limit` per page is still read to the end. It stops incomplete when a page
 /// has no job ids or `before` does not move to older jobs (the next page could
 /// not be asked for), or past `cap` jobs; then the newest `cap` jobs read
-/// are kept. A failed request is turned into an error by `describe`. It
-/// stops complete as soon as
+/// are kept. A failed request is turned into an error by `describe`, and with
+/// `require_list` a reply without a `jobs` list is an error too. It stops
+/// complete as soon as
 /// `enough` says the jobs read so far answer the caller.
 async fn fetch_all_jobs(
     oqa: &ruoqa::Client,
@@ -403,6 +405,7 @@ async fn fetch_all_jobs(
     openqa_trimmed: &str,
     cap: usize,
     describe: fn(ruoqa::Error) -> OqaSearchError,
+    require_list: bool,
     mut enough: impl FnMut(&[FetchedJob]) -> bool,
 ) -> Result<(Vec<FetchedJob>, bool), OqaSearchError> {
     let mut jobs: Vec<FetchedJob> = Vec::new();
@@ -420,6 +423,9 @@ async fn fetch_all_jobs(
         // A response without a `jobs` list ends paging: complete when it is
         // the first page (no jobs), incomplete once jobs were read.
         let Some(page) = data.get("jobs").and_then(|j| j.as_array()) else {
+            if require_list {
+                return Err(OqaSearchError::Http("openQA sent no job list".to_owned()));
+            }
             break jobs.is_empty();
         };
         if page.is_empty() {
@@ -493,6 +499,8 @@ pub async fn scenario_history(
         &openqa_trimmed,
         MAX_HISTORY_JOBS,
         cause_only,
+        // The update's own job is of the scenario, so no list is no answer.
+        true,
         |jobs| other_builds(jobs, scenario, own_builds, max_builds).len() >= max_builds,
     )
     .await?;
