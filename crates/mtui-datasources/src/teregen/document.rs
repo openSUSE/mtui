@@ -208,11 +208,12 @@ pub enum TeregenV2WriteError {
     #[error("the document failed schema validation: {}", render_pointers(pointers))]
     Invalid {
         /// RFC 6901 pointers naming the offending locations, in server order,
-        /// each sanitised to one line of at most 200 characters; at most 20
-        /// are kept, and only as many as fit 2048 bytes once quoted. When the
-        /// server sent more entries (past the bounds, or not strings), the
-        /// last element is `"\0(+N more)"`: the NUL it starts with is
-        /// stripped from every server pointer, so one cannot forge it.
+        /// each sanitised to one line of at most 200 characters, then
+        /// `TRUNCATION_MARK` where cut; at most 20 are kept, and only as many
+        /// as fit 2048 bytes once quoted. When the server sent more entries
+        /// (past the bounds, or not strings), the last element is
+        /// `"\0(+N more)"`: the NUL it starts with is stripped from every
+        /// server pointer, so one cannot forge it.
         pointers: Vec<String>,
     },
 
@@ -1091,6 +1092,21 @@ mod tests {
             rendered.ends_with(&format!(" (+{omitted} more)")),
             "{rendered}"
         );
+    }
+
+    /// Quoting doubles every `"`, so the budget must count the quoted length.
+    /// Mutation caught: costing a pointer by its raw length plus the quotes.
+    #[test]
+    fn invalid_pointers_that_grow_when_quoted_stay_within_the_cap() {
+        let pointers = vec!["\"".repeat(1000); 25];
+        let kept = invalid_pointers(
+            serde_json::json!({ "pointers": pointers })
+                .to_string()
+                .as_bytes(),
+        );
+        let rendered = render_pointers(&kept);
+        assert!(rendered.len() <= MAX_DETAIL_LEN, "{}", rendered.len());
+        assert!(rendered.contains(" more)"), "{rendered}");
     }
 
     #[test]
