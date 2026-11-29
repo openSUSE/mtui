@@ -64,6 +64,8 @@
 # fancy_reports = "https://qam.suse.de/reports"
 
 [target]
+# Package names the removal guard protects on top of its built-in list, matched exactly.
+# protected_packages = []
 # Remote scratch directory on target hosts.
 # tempdir = "/tmp"
 
