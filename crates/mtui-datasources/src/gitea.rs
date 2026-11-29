@@ -663,7 +663,9 @@ impl Gitea {
     /// # Errors
     ///
     /// [`GiteaError::AssignInvalid`] if the PR is not assigned to the acting
-    /// user; [`GiteaError::NoReview`] if it was already approved/rejected.
+    /// user; [`GiteaError::NoReview`] if it was already approved/rejected;
+    /// [`GiteaError::DecisionText`] if `reason` or `message` reads as a decision
+    /// (nothing is sent).
     pub async fn reject(
         &self,
         reason: &str,
