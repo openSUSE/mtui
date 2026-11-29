@@ -592,6 +592,86 @@ mod tests {
         v
     }
 
+    /// Every owed field, unanswered one at a time on a finished report of
+    /// each workflow, is exactly one `unanswered` finding at its pointer; an
+    /// owed string is also unanswered when blank. Mutation caught: deleting
+    /// any one owed-field check.
+    #[test]
+    fn each_owed_field_left_unanswered_is_exactly_one_finding() {
+        const STRINGS: &[&str] = &[
+            "/review/source/comment",
+            "/review/build_log/comment",
+            "/testing/install/comment",
+            "/testing/regression/comment",
+        ];
+        const VALUES: &[&str] = &[
+            "/verdict",
+            "/review/source/new_version_or_package",
+            "/review/source/all_tracked_issues_documented",
+            "/review/source/untracked_changes",
+            "/review/build_log/test_suite_present",
+            "/review/build_log/test_suite_sufficient",
+            "/review/build_log/test_suite_passed",
+            "/testing/install/verdict",
+            "/testing/regression/verdict",
+        ];
+        let docs = [
+            ("manual", finished_manual(), Workflow::Manual),
+            ("kernel", finished_kernel(), Workflow::Kernel),
+            ("auto", finished_auto(MAINTENANCE_OPENQA_L3), Workflow::Auto),
+            ("auto pi", finished_auto(PI), Workflow::Auto),
+        ];
+        let mut covered = std::collections::BTreeSet::new();
+        for (name, finished, workflow) in docs {
+            let mut owed: Vec<(String, Value)> = VALUES
+                .iter()
+                .map(|p| ((*p).to_owned(), Value::Null))
+                .chain(STRINGS.iter().map(|p| ((*p).to_owned(), Value::Null)))
+                .chain(STRINGS.iter().map(|p| ((*p).to_owned(), json!(" "))))
+                .collect();
+            for (key, issue) in finished["issues"].as_object().unwrap() {
+                if issue.get("new") != Some(&json!(true)) {
+                    for field in ["reproducer", "status", "comment"] {
+                        owed.push((format!("/issues/{key}/{field}"), Value::Null));
+                    }
+                    owed.push((format!("/issues/{key}/comment"), json!(" ")));
+                }
+            }
+            for (pointer, blank) in owed {
+                let present = finished.pointer(&pointer).is_some_and(|v| !v.is_null());
+                let owed_here = pointer != "/review/build_log/test_suite_passed"
+                    || finished.pointer("/review/build_log/test_suite_present")
+                        == Some(&json!(true));
+                if !present || !owed_here {
+                    continue;
+                }
+                let mut v = finished.clone();
+                *v.pointer_mut(&pointer).unwrap() = blank.clone();
+                assert_eq!(
+                    findings(&v, workflow),
+                    [(FindingCode::Unanswered, pointer.clone())],
+                    "{name}: {pointer} = {blank}"
+                );
+                covered.insert(
+                    pointer
+                        .split('/')
+                        .filter(|t| !t.contains('#'))
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                );
+            }
+        }
+        for pointer in VALUES.iter().chain(STRINGS) {
+            assert!(covered.contains(*pointer), "never exercised: {pointer}");
+        }
+        for field in ["reproducer", "status", "comment"] {
+            assert!(
+                covered.contains(&format!("/issues/{field}")),
+                "never exercised: issue {field}"
+            );
+        }
+    }
+
     #[test]
     fn a_finished_report_of_each_workflow_has_no_finding() {
         for (name, v, workflow) in [

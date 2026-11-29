@@ -222,6 +222,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- The MCP `core` profile includes `set_workflow`: `approve`'s refusal under
+  `[report] approve_check` names it as the way to judge a report under
+  another workflow.
 - `approve` can refuse a report that still owes something: with the new
   config key `[report] approve_check = true` (off by default; `config set
   report_approve_check true`) it refuses while TeReGen's copy of the report

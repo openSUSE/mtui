@@ -678,6 +678,42 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "artifacts": list })))
     }
 
+    /// The server copy is judged under the loaded template's workflow, as the
+    /// approve gate judges it. Mutation caught: checking it under a fixed
+    /// workflow.
+    #[tokio::test]
+    async fn the_server_copy_is_judged_under_the_loaded_workflow() {
+        for (workflow, want) in [
+            (
+                Workflow::Manual,
+                json!(["/testing/install", "/testing/regression"]),
+            ),
+            (Workflow::Auto, json!([])),
+        ] {
+            let server = MockServer::start().await;
+            serve(
+                &server,
+                ResponseTemplate::new(200).set_body_string(finished_auto().to_string()),
+            )
+            .await;
+            let (mut s, buf) = server_session(&server.uri()).await;
+            s.metadata_mut().base_mut().workflow = workflow;
+            run(&mut s, &["--source", "server", "--json"])
+                .await
+                .unwrap();
+            let out = json_out(&buf);
+            let missing: Vec<&Value> = out["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|f| f["code"] == "missing-section")
+                .map(|f| &f["pointer"])
+                .collect();
+            assert_eq!(json!(missing), want, "{workflow}: {out}");
+            assert_eq!(out["workflow"], workflow.as_str());
+        }
+    }
+
     #[tokio::test]
     async fn the_server_copy_is_checked_not_the_local_one() {
         let server = MockServer::start().await;
