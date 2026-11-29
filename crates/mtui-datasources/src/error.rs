@@ -232,9 +232,9 @@ pub enum GiteaError {
     /// Free text that the review bot would read as a decision for `group`, so
     /// it was not posted: a decision goes through `approve` / `reject`.
     #[error(
-        "refusing to post text that reads as a review decision for @{group}-review \
-         (`@{group}-review:` followed by LGTM, approve or decline): record a decision \
-         with `approve` or `reject`, or reword the text so that phrase does not appear"
+        "refusing to post text containing `@{group}-review:`, which the review bot reads \
+         as a decision whatever follows the colon: record a decision with `approve` or \
+         `reject`, or reword the text so `@{group}-review:` does not appear"
     )]
     DecisionText {
         /// The review group the text addresses.

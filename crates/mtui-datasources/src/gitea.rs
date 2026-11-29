@@ -186,7 +186,7 @@ fn parse_trusted_origin(gitea_url: &str) -> Result<Origin, GiteaError> {
 const APPROVE_KEYWORD: &str = "LGTM";
 /// The keyword [`Gitea::reject`] posts after [`decision_prefix`].
 const DECLINE_KEYWORD: &str = "decline";
-/// Every keyword that, after [`decision_prefix`], makes a comment a decision.
+/// Every keyword that, after [`decision_prefix`], mtui reads as a decision.
 const DECISION_KEYWORDS: [&str; 3] = [APPROVE_KEYWORD, "approve", DECLINE_KEYWORD];
 
 /// How a decision comment for `group` opens: `@<group>-review: `.
@@ -209,13 +209,12 @@ fn decision_present(comments: &[Comment], group: &str) -> bool {
     })
 }
 
-/// Whether free text could be read as a decision for `group`: wider than
-/// [`decision_present`], as the bot's matching is not known, so the phrase
-/// anywhere, in any case, with any whitespace around the colon.
+/// Whether free text could be read as a decision for `group`. The review bot
+/// reads any `@<group>-review:` line that is not an approval as a decline
+/// (autogits `group-review`), so the colon alone decides, anywhere, in any case.
 #[must_use]
 fn reads_as_decision(text: &str, group: &str) -> bool {
-    let keywords = DECISION_KEYWORDS.map(regex::escape).join("|");
-    let pattern = format!(r"(?i)@{}-review\s*:\s*(?:{keywords})", regex::escape(group));
+    let pattern = format!(r"(?i)@{}-review\s*:", regex::escape(group));
     Regex::new(&pattern)
         .expect("escaped decision pattern is valid")
         .is_match(text)
