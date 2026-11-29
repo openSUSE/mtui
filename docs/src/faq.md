@@ -429,7 +429,8 @@ which case the listing opens with a warning and the command fails after it.
 paired by its maintenance id, an SLFO row by its review id as a git pull
 request number that must be unique on the dashboard and share a package with
 the row's `SRCRPMs` (pull request numbers repeat across repositories), and a
-Product Increment is always `unknown`. `Package-Streams`, `Issues` and `Comments` are not in the TeReGen
+Product Increment is always `unknown`. `list_metadata` shows the same flag
+first for a loaded update. `Package-Streams`, `Issues` and `Comments` are not in the TeReGen
 queue listing: they are read live from OBS per shown row (after
 `--limit`/`--offset`), so narrow large queues with `--limit`. SLFO rows render `n/a` there (their review ids are Gitea PR
 numbers, not OBS requests); a row OBS refuses renders `unavailable` in all

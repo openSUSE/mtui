@@ -463,7 +463,7 @@ and nothing is written there.
   hosts, the first line says so and no slot is `checked` or `no-refhost`. In
   the auto workflow openQA install jobs are not counted against the slots.
 
-- `updates` can show the QEM Dashboard's embargo flag,
+- `list_metadata` and `updates` show the QEM Dashboard's embargo flag,
   read from its incident list (`/api/incidents`): `yes`, `no`, or `unknown`
   with a reason. `no` comes only from an incident that was read, paired with
   the update and carries `embargoed: false`; no paired incident, a missing or
@@ -476,6 +476,14 @@ and nothing is written there.
   pull request numbers repeat across repositories that incident must also
   share a source package with the update, or the state is `unknown`. A
   Product Increment has no incident and is always `unknown`.
+  - `list_metadata` puts `Embargoed` first and reads the dashboard once per
+    template; a failed read shows `unknown (<reason>)` and the call still
+    succeeds. `list_metadata --json` prints `{"rrid", "embargoed",
+    "embargoed_reason", "metadata": [{"label", "value"}]}` for one template
+    (it never fans out: pass `template` with several loaded);
+    `embargoed_reason` is `null` unless the state is `unknown`. A git
+    update without a pull request URL is `unknown`: with no repository to
+    check, the incident cannot be confirmed as its own.
   - `updates` reads the dashboard only when asked, with `field:
     ["Embargoed"]` or `embargoed`, and then once for the whole queue, never
     per row. `embargoed` (`yes`, `no`, `unknown`, `all`) filters before

@@ -1,15 +1,20 @@
 //! The `list_metadata` command.
 
 use async_trait::async_trait;
-use clap::ArgMatches;
+use clap::{Arg, ArgAction, ArgMatches};
+use mtui_datasources::QemDashboardClient;
+use mtui_datasources::qem_dashboard::{Embargo, EmbargoUnknown};
+use mtui_types::RequestReviewID;
 
 use crate::command::{Command, Scope};
-use crate::error::CommandResult;
+use crate::commands::support::{session_http, unless_cancelled};
+use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
 
-/// Lists the patchinfo metadata for the loaded test report: each non-empty
-/// `(label, value)` row from
-/// [`show_yourself_data`](mtui_testreport::TestReport), as `{label:15}: {value}`.
+/// Lists the patchinfo metadata for the loaded test report: the QEM
+/// Dashboard's embargo state first, then each non-empty `(label, value)` row
+/// from [`show_yourself_data`](mtui_testreport::TestReport), as
+/// `{label:15}: {value}`.
 pub struct ListMetadata;
 
 #[async_trait]
@@ -26,24 +31,137 @@ impl Command for ListMetadata {
         Scope::Fanout
     }
 
-    async fn call(&self, session: &mut Session, _args: &ArgMatches) -> CommandResult {
+    fn invocation_scope(&self, args: &ArgMatches) -> Result<Scope, CommandError> {
+        if !args.get_flag("json") {
+            return Ok(self.scope());
+        }
+        if args.try_get_one::<bool>("all_templates").ok().flatten() == Some(&true) {
+            return Err(CommandError::Other(
+                "--json reports one template; drop --all-templates and pick one with -T".to_owned(),
+            ));
+        }
+        // One JSON document per call: never fan out implicitly.
+        Ok(Scope::Explicit)
+    }
+
+    fn configure(&self, cmd: clap::Command) -> clap::Command {
+        cmd.arg(
+            Arg::new("json")
+                .long("json")
+                .action(ArgAction::SetTrue)
+                .help(
+                    "print one JSON object {rrid, embargoed, embargoed_reason, metadata: \
+                     [{label, value}]} for one template: with --json the command never fans \
+                     out, so --all-templates is refused and, with several templates loaded, \
+                     -T picks one",
+                ),
+        )
+    }
+
+    fn complete(&self, _session: &Session, text: &str, line: &str) -> Vec<String> {
+        super::support::complete_choices(&[&["--json"]], Vec::new(), line, text)
+    }
+
+    async fn call(&self, session: &mut Session, args: &ArgMatches) -> CommandResult {
+        let rrid = session.metadata().rrid().cloned();
+        let embargo = match &rrid {
+            None => None,
+            Some(rrid) => Some(read_embargo(session, rrid).await),
+        };
+        let reason = match &embargo {
+            None => Some("no update is loaded".to_owned()),
+            Some(e) => e.reason().map(ToString::to_string),
+        };
+        let state = embargo.as_ref().map_or("unknown", Embargo::as_str);
         let rows = session.metadata().show_yourself_data();
-        for (label, value) in rows {
-            session.display.println(&format!("{label:15}: {value}"));
+        if args.get_flag("json") {
+            let metadata: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|(label, value)| serde_json::json!({"label": label, "value": value}))
+                .collect();
+            let doc = serde_json::json!({
+                "rrid": rrid.as_ref().map(ToString::to_string),
+                "embargoed": state,
+                "embargoed_reason": reason,
+                "metadata": metadata,
+            });
+            session.display.println(
+                &serde_json::to_string_pretty(&doc)
+                    .expect("serialising a serde_json::Value is infallible"),
+            );
+        } else {
+            let value = match &reason {
+                Some(reason) => format!("{state} ({reason})"),
+                None => state.to_owned(),
+            };
+            session
+                .display
+                .println(&format!("{:15}: {value}", "Embargoed"));
+            for (label, value) in rows {
+                session.display.println(&format!("{label:15}: {value}"));
+            }
+        }
+        if embargo == Some(Embargo::Unknown(EmbargoUnknown::Cancelled)) {
+            return Err(CommandError::Cancelled(
+                "list_metadata cancelled while waiting for the QEM Dashboard".to_owned(),
+            ));
         }
         Ok(())
+    }
+}
+
+/// The dashboard's embargo state for the loaded update. Never fails: every
+/// failure, a cancel included, is an unknown state with its reason. Takes what
+/// it needs up front: `Session` is `!Sync`, so no borrow of it may cross the
+/// await.
+fn read_embargo(
+    session: &Session,
+    rrid: &RequestReviewID,
+) -> impl std::future::Future<Output = Embargo> + Send + use<> {
+    let client = session_http(session).map(|http| {
+        QemDashboardClient::with_client(http, session.config.qem_dashboard_api.clone())
+    });
+    let source = session.metadata().update_source();
+    let pr_url = session.metadata().base().giteapr.clone();
+    let cancel = session.cancel_token();
+    let rrid = rrid.clone();
+    async move {
+        let client = match client {
+            Ok(client) => client,
+            Err(e) => return Embargo::Unknown(EmbargoUnknown::Unreadable(e.to_string())),
+        };
+        unless_cancelled(
+            &cancel,
+            client.embargo(&rrid, source, pr_url.as_deref(), &[]),
+        )
+        .await
+        .unwrap_or(Embargo::Unknown(EmbargoUnknown::Cancelled))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::testkit::{empty_session, matches};
+    use crate::commands::testkit::qem::{dashboard, incident as entry};
+    use crate::commands::testkit::teregen::CancelWhileReading;
+    use crate::commands::testkit::{empty_session, matches, session_with_hosts};
+    use serde_json::{Value, json};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
     fn name_and_fanout_scope() {
         assert_eq!(ListMetadata.name(), "list_metadata");
         assert_eq!(ListMetadata.scope(), Scope::Fanout);
+    }
+
+    #[test]
+    fn completes_json() {
+        let (session, _buf) = empty_session();
+        assert_eq!(
+            ListMetadata.complete(&session, "--j", "list_metadata --j"),
+            ["--json"]
+        );
     }
 
     #[tokio::test]
@@ -57,5 +175,237 @@ mod tests {
         assert!(out.contains("Build checks   :"), "{out}");
         assert!(out.contains("Testreport     :"), "{out}");
         assert!(!out.contains("Category"), "{out}");
+        assert!(
+            out.starts_with("Embargoed      : unknown (no update is loaded)\n"),
+            "{out}"
+        );
+    }
+
+    const RRID: &str = "SUSE:Maintenance:4100:900001";
+
+    fn list(entries: Vec<Value>) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(Value::Array(entries))
+    }
+
+    /// `list_metadata` and `list_metadata --json` of a loaded update against
+    /// `apiurl`: the first text line and the JSON document.
+    async fn both(apiurl: &str) -> (String, Value) {
+        let (mut session, buf) = session_with_hosts(RRID, &["h1"], "ok");
+        session.config.qem_dashboard_api = apiurl.to_owned();
+        ListMetadata
+            .call(&mut session, &matches(&ListMetadata, &[]))
+            .await
+            .unwrap();
+        let text = buf.contents();
+        let first = text.lines().next().unwrap().to_owned();
+        assert!(text.contains("ReviewRequestID: "), "{text}");
+        let (mut session, buf) = session_with_hosts(RRID, &["h1"], "ok");
+        session.config.qem_dashboard_api = apiurl.to_owned();
+        ListMetadata
+            .call(&mut session, &matches(&ListMetadata, &["--json"]))
+            .await
+            .unwrap();
+        (first, serde_json::from_str(buf.contents().trim()).unwrap())
+    }
+
+    async fn served(answer: ResponseTemplate) -> (String, Value) {
+        // The text and the JSON call read once each.
+        let server = dashboard(answer, 2).await;
+        both(&format!("{}/api", server.uri())).await
+    }
+
+    fn assert_state(got: &(String, Value), state: &str, reason: Option<&str>) {
+        let (line, doc) = got;
+        match reason {
+            None => assert_eq!(line, &format!("Embargoed      : {state}")),
+            Some(r) => assert_eq!(line, &format!("Embargoed      : {state} ({r})")),
+        }
+        assert_eq!(doc["rrid"], RRID, "{doc}");
+        assert_eq!(doc["embargoed"], state, "{doc}");
+        assert_eq!(doc["embargoed_reason"], json!(reason), "{doc}");
+        assert!(
+            doc["metadata"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["label"] == "ReviewRequestID" && r["value"] == RRID),
+            "{doc}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_true_flag_shows_yes() {
+        let got = served(list(vec![
+            entry(4099, "SUSE:Maintenance:4099", "smelt", Some(json!(false))),
+            entry(4100, "SUSE:Maintenance:4100", "smelt", Some(json!(true))),
+        ]))
+        .await;
+        assert_state(&got, "yes", None);
+    }
+
+    #[tokio::test]
+    async fn a_false_flag_shows_no() {
+        let got = served(list(vec![entry(
+            4100,
+            "SUSE:Maintenance:4100",
+            "smelt",
+            Some(json!(false)),
+        )]))
+        .await;
+        assert_state(&got, "no", None);
+    }
+
+    /// Kills treating a missing entry as `no`.
+    #[tokio::test]
+    async fn no_entry_shows_unknown() {
+        let got = served(list(vec![entry(
+            4099,
+            "SUSE:Maintenance:4099",
+            "smelt",
+            Some(json!(false)),
+        )]))
+        .await;
+        assert_state(
+            &got,
+            "unknown",
+            Some("the QEM Dashboard lists no incident for it"),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_non_boolean_flag_shows_unknown() {
+        for flag in [None, Some(json!("false"))] {
+            let got = served(list(vec![entry(
+                4100,
+                "SUSE:Maintenance:4100",
+                "smelt",
+                flag,
+            )]))
+            .await;
+            assert_state(
+                &got,
+                "unknown",
+                Some("its QEM Dashboard incident has no boolean embargoed flag"),
+            );
+        }
+    }
+
+    /// Kills treating a failed read as `no`, and failing the command on one.
+    #[tokio::test]
+    async fn a_server_error_shows_unknown_with_the_reason_and_succeeds() {
+        let server = dashboard(ResponseTemplate::new(500), 2).await;
+        let got = both(&format!("{}/api", server.uri())).await;
+        let (line, doc) = &got;
+        assert!(
+            line.starts_with("Embargoed      : unknown (the QEM Dashboard could not be read: ")
+                && line.contains("500")
+                && !line.contains("fetch failed"),
+            "{line}"
+        );
+        assert_eq!(doc["embargoed"], "unknown", "{doc}");
+        let reason = doc["embargoed_reason"].as_str().unwrap();
+        assert!(
+            reason.contains("500") && !reason.contains(&server.uri()),
+            "{reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_transport_failure_shows_unknown() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let (line, doc) = both(&format!("http://127.0.0.1:{port}/api")).await;
+        assert!(
+            line.starts_with("Embargoed      : unknown (the QEM Dashboard could not be read: "),
+            "{line}"
+        );
+        assert_eq!(doc["embargoed"], "unknown", "{doc}");
+    }
+
+    /// A git update pairs on its pull request's repository.
+    #[tokio::test]
+    async fn a_git_update_pairs_on_its_repository() {
+        let server = dashboard(
+            list(vec![
+                entry(41, "other/repo", "git", Some(json!(true))),
+                entry(41, "products/SLFO", "git", Some(json!(false))),
+            ]),
+            1,
+        )
+        .await;
+        let (mut session, buf) = session_with_hosts("SUSE:SLFO:1.2:41", &["h1"], "ok");
+        session.config.qem_dashboard_api = format!("{}/api", server.uri());
+        let base = session.metadata_mut().base_mut();
+        base.update_source = mtui_types::UpdateSource::Git;
+        base.giteapr = Some("https://src.example.com/products/SLFO/pulls/41".to_owned());
+        ListMetadata
+            .call(&mut session, &matches(&ListMetadata, &[]))
+            .await
+            .unwrap();
+        assert!(
+            buf.contents().starts_with("Embargoed      : no\n"),
+            "{}",
+            buf.contents()
+        );
+    }
+
+    /// A cancel during the read shows unknown, then reports the cancel.
+    #[tokio::test]
+    async fn a_cancel_during_the_read_is_unknown_and_cancelled() {
+        let (mut session, buf) = session_with_hosts(RRID, &["h1"], "ok");
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/incidents"))
+            .respond_with(CancelWhileReading(
+                session.cancel_token(),
+                list(vec![entry(
+                    4100,
+                    "SUSE:Maintenance:4100",
+                    "smelt",
+                    Some(json!(false)),
+                )])
+                .set_delay(std::time::Duration::from_secs(30)),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        session.config.qem_dashboard_api = format!("{}/api", server.uri());
+        let err = ListMetadata
+            .call(&mut session, &matches(&ListMetadata, &[]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CommandError::Cancelled(_)), "{err:?}");
+        assert!(
+            buf.contents()
+                .starts_with("Embargoed      : unknown (the QEM Dashboard read was cancelled)\n"),
+            "{}",
+            buf.contents()
+        );
+    }
+
+    #[test]
+    fn json_never_fans_out() {
+        let parsed = |argv: &[&str]| {
+            crate::engine::command_parser(&ListMetadata)
+                .try_get_matches_from(argv)
+                .unwrap()
+        };
+        let err = ListMetadata
+            .invocation_scope(&parsed(&["--json", "--all-templates"]))
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "--json reports one template; drop --all-templates and pick one with -T"
+        );
+        assert_eq!(
+            ListMetadata.invocation_scope(&parsed(&["--json"])).unwrap(),
+            Scope::Explicit
+        );
+        assert_eq!(
+            ListMetadata.invocation_scope(&parsed(&[])).unwrap(),
+            Scope::Fanout
+        );
     }
 }

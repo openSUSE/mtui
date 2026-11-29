@@ -546,6 +546,11 @@ expression: pretty
           "description": "Act on every loaded template (the default for this command); =false narrows to the active or sole one",
           "type": "boolean"
         },
+        "json": {
+          "default": false,
+          "description": "print one JSON object {rrid, embargoed, embargoed_reason, metadata: [{label, value}]} for one template: with --json the command never fans out, so --all-templates is refused and, with several templates loaded, -T picks one",
+          "type": "boolean"
+        },
         "template": {
           "description": "RRID of a single loaded template to act on",
           "type": "string"

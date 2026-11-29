@@ -507,9 +507,12 @@ Options:
 Lists the patchinfo metadata for the loaded test report.
 
 ```text
-Usage: list_metadata
+Usage: list_metadata [OPTIONS]
 
 Options:
+      --json
+          print one JSON object {rrid, embargoed, embargoed_reason, metadata: [{label, value}]} for one template: with --json the command never fans out, so --all-templates is refused and, with several templates loaded, -T picks one
+
   -h, --help
           Print help
 ```

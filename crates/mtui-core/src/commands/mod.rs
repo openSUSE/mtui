@@ -1703,7 +1703,9 @@ mod mcp_nonempty_success_guard {
             }
             // Testreport metadata & host-info.
             "list_metadata" => {
-                let (s, b) = hosts();
+                let (mut s, b) = hosts();
+                // Offline: the embargo read gets the mock's 404, not the real dashboard.
+                s.config.qem_dashboard_api = format!("{teregen}/api");
                 (s, b, argv(&[]))
             }
             "list_bugs" => {
