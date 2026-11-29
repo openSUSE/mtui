@@ -300,8 +300,9 @@ pub enum SlackError {
 ///
 /// The high-level entry points (`single_incidents`, `aggregated_updates`,
 /// `build_checks`) fold it into a typed note / empty result, so it escapes only
-/// from the lower-level `get_incident_info` and `incident_jobs`, whose callers
-/// convert it into a user-facing message.
+/// from the lower-level readers (`get_incident_info`, `incident_info`,
+/// `incident_jobs` and `scenario_history`), whose callers convert it into a
+/// user-facing message.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum OqaSearchError {

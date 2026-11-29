@@ -2576,4 +2576,36 @@ mod tests {
             "{out}"
         );
     }
+
+    /// Only the rows the row budget keeps have their history read: more red
+    /// scenarios than `ROW_CAP` make exactly `ROW_CAP` history requests.
+    #[tokio::test]
+    async fn history_reads_stop_at_the_row_budget() {
+        use super::super::row_budget::ROW_CAP;
+        let jobs: Vec<_> = (0..150)
+            .map(|i| {
+                job_with(
+                    1000 + i,
+                    &format!("red-{i:03}"),
+                    "failed",
+                    "done",
+                    failed(&["m"]),
+                )
+            })
+            .collect();
+        let server = server_with_jobs(serde_json::json!({ "jobs": jobs })).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/jobs"))
+            .and(query_param_is_missing("build"))
+            .and(query_param_is_missing("before"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "jobs": [] })),
+            )
+            .mount(&server)
+            .await;
+        let (result, out) = run_on(&server, &["--history", "1"]).await;
+        result.unwrap();
+        assert_eq!(row_lines(&out).len(), ROW_CAP, "{out}");
+        assert_eq!(history_requests(&server).await.len(), ROW_CAP);
+    }
 }
