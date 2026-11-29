@@ -273,10 +273,10 @@ impl Command for Updates {
         let wants_embargo = embargo_filter.is_some() || specs.iter().any(|s| s.needs_dashboard);
         let as_json = args.get_flag("json");
         let live = args.get_flag("live");
-        if live && !review_groups.is_empty() && live::judged_filter(&review_groups).is_empty() {
+        if live && live::names_automation(&review_groups) {
             return Err(CommandError::Other(
-                "--live judges a row on the review of a tester group, and -G names only \
-                 automation groups; name a tester group with -G or drop --live"
+                "--live judges a row on the review of a tester group, and -G names an \
+                 automation group (qam-auto, qam-openqa); drop it from -G or drop --live"
                     .to_owned(),
             ));
         }

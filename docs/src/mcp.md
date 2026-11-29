@@ -503,8 +503,12 @@ and nothing is written there.
     `warning:` line, and the call fails after the listing.
 
 - `updates` with `live: true` reads each shown row's review gate, owner and
-  template as `review_state` does, after `limit`/`offset`, and judges it on
-  the `review_group` groups, else on the qam groups TeReGen lists it for. The
+  template as `review_state` does, after `limit`/`offset`. `review_group`
+  lists a row in any of its groups, so a row is judged on the `review_group`
+  groups its own review groups also name (all of them when the row names
+  none); without `review_group`, on the qam groups TeReGen lists it for.
+  Automation groups (`qam-auto`, `qam-openqa`) never count, and the call is
+  refused, before any request, when `review_group` names one. The
   output starts with the summary (`live: read N of M shown rows: …`), the
   `dropped N rows whose verdict is no longer owed: …` line in the unassigned
   and `mine` views, and the line saying the untracked list was not read, so a
