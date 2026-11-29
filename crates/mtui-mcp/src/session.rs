@@ -4292,13 +4292,13 @@ mod tests {
         assert_eq!(
             out[1..3],
             [
-                "warning: 1 invisible character shown as <U+XXXX>; see the end for the lines",
+                "warning: 1 hidden character shown as <U+XXXX>; see the end for the lines",
                 "+a<U+202E>b",
             ],
             "{out:?}"
         );
         assert!(err.stdout.contains("max_output_bytes=600"), "{out:?}");
-        assert!(!err.stdout.contains(", on line 1"), "{out:?}");
+        assert!(!err.stdout.contains(", on diff line 1"), "{out:?}");
     }
 
     /// Runs `show_diff` over MCP on `diff`, with output capped at `cap` bytes.
@@ -4337,7 +4337,7 @@ mod tests {
         let out = show_diff_over_mcp("+a\u{202e}b\n", 100_000).await;
         assert!(out.contains("\n+a<U+202E>b\n"), "{out:?}");
         assert!(
-            out.contains("warning: 1 invisible character shown as <U+XXXX>, on line 1\n"),
+            out.contains("warning: 1 hidden character shown as <U+XXXX>, on diff line 1\n"),
             "{out:?}"
         );
     }
@@ -4353,12 +4353,12 @@ mod tests {
             "the reply was capped: {out:?}"
         );
         assert!(
-            !out.contains(", on line 1"),
+            !out.contains(", on diff line 1"),
             "the closing warning was cut: {out:?}"
         );
         assert!(
             out.contains(
-                "warning: 1 invisible character shown as <U+XXXX>; see the end for the lines\n"
+                "warning: 1 hidden character shown as <U+XXXX>; see the end for the lines\n"
             ),
             "{out:?}"
         );
