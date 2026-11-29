@@ -12,6 +12,8 @@
 //!   incident record.
 //! * [`key`] — [`IncidentKey`], the `(number, project, type)` identity the
 //!   dashboard's per-incident endpoints require.
+//! * [`embargo`] — [`Embargo`], whether the dashboard marks an update's
+//!   incident as embargoed, read from one fetch of the incident list.
 //! * [`dashboard_openqa`] — [`DashboardAutoOpenQA`], the auto-workflow data
 //!   provider that loads the incident + aggregate openQA jobs and renders the
 //!   review-facing `Results from openQA jobs` block.
@@ -27,10 +29,12 @@
 
 pub mod client;
 pub mod dashboard_openqa;
+pub mod embargo;
 pub mod incident;
 pub mod key;
 
 pub use client::QemDashboardClient;
 pub use dashboard_openqa::DashboardAutoOpenQA;
+pub use embargo::{Embargo, EmbargoUnknown, IncidentList};
 pub use incident::QemIncident;
 pub use key::IncidentKey;
