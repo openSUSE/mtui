@@ -13,8 +13,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `updates --live` checks each shown row (after `--limit`/`--offset`) against
   the live review gate, reading it as `review_state` does, and adds its
   `owner`, `gate`, `since`, `created` and `template`. A row is judged on the
-  `-G` groups, else on the qam groups TeReGen lists it for, and a pull
-  request is read for each of them. The unassigned and `--mine` views drop
+  `-G` groups its own review groups name (all of them when it names none),
+  else on the qam groups TeReGen lists it for, and a pull request is read
+  for each of them; a `-G` naming only automation groups is refused. The unassigned and `--mine` views drop
   the rows whose verdict every judged group gave, or whose request left
   review, and count them by reason; a group with no review, or groups that
   disagree, leave the row listed as not concluded. The unassigned view lists

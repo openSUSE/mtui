@@ -116,34 +116,48 @@ fn bare(group: &str) -> &str {
     group.strip_suffix("-review").unwrap_or(group)
 }
 
-/// The groups a row is judged on: the `-G` groups, else the row's own qam
-/// groups; automation groups never count. `None`: the row names none, so
-/// every tester group the read returns counts.
-fn wanted_groups(row: &Value, filter: &[String]) -> Option<Vec<String>> {
-    let own: Vec<String>;
-    let names: Vec<&str> = if filter.is_empty() {
-        own = row
-            .get("review_groups")?
-            .as_array()?
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|g| bare(g).to_owned())
-            .filter(|g| is_qam_group(g))
-            .collect();
-        if own.is_empty() {
-            return None;
-        }
-        own.iter().map(String::as_str).collect()
-    } else {
-        filter.iter().map(|g| bare(g)).collect()
-    };
-    let mut wanted: Vec<String> = Vec::new();
-    for g in names {
-        if !is_qam_automation_group(g) && !wanted.iter().any(|w| w == g) {
-            wanted.push(g.to_owned());
+/// The judged groups of `filter` (the `-G` list): `-review` stripped,
+/// automation groups and repeats dropped.
+pub(super) fn judged_filter(filter: &[String]) -> Vec<String> {
+    let mut judged: Vec<String> = Vec::new();
+    for g in filter.iter().map(|g| bare(g)) {
+        if !is_qam_automation_group(g) && !judged.iter().any(|j| j == g) {
+            judged.push(g.to_owned());
         }
     }
-    Some(wanted)
+    judged
+}
+
+/// The groups a row is judged on. `-G` is a union, so with `-G` the row is
+/// judged on the `-G` groups its own review groups also name, or on all of
+/// them when the row names none; without `-G`, on the row's own qam groups.
+/// Automation groups never count. `None`: neither names a group, so every
+/// tester group the read returns counts.
+fn wanted_groups(row: &Value, filter: &[String]) -> Option<Vec<String>> {
+    let own: Vec<String> = row
+        .get("review_groups")
+        .and_then(Value::as_array)
+        .map(|groups| {
+            groups
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|g| bare(g).to_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !filter.is_empty() {
+        let judged = judged_filter(filter);
+        if own.is_empty() {
+            return Some(judged);
+        }
+        return Some(judged.into_iter().filter(|g| own.contains(g)).collect());
+    }
+    let own: Vec<String> = judged_filter(
+        &own.into_iter()
+            .filter(|g| is_qam_group(g))
+            .collect::<Vec<_>>(),
+    );
+    (!own.is_empty()).then_some(own)
 }
 
 /// One group's gate as a verdict: `Ok(None)` when the group has no review.
@@ -615,6 +629,13 @@ fn classify_rows(
     }
 }
 
+/// The rows whose OBS `-F` read failed, and why when OBS refused them all.
+#[derive(Default)]
+struct FieldFailures {
+    rows: Vec<String>,
+    reason: Option<String>,
+}
+
 /// Fill the OBS-backed `-F` fields of the listed rows; returns the rows whose
 /// `-F` read failed. After a cancel nothing is read and the fields read
 /// `unavailable`.
@@ -622,7 +643,8 @@ async fn enrich_fields(
     session: &mut Session,
     entries: &mut [Entry],
     cancelled: bool,
-) -> Result<Vec<String>, CommandError> {
+) -> Result<FieldFailures, CommandError> {
+    let mut reason = None;
     let mut rows: Vec<Value> = entries
         .iter_mut()
         .map(|e| std::mem::take(&mut e.row))
@@ -638,10 +660,10 @@ async fn enrich_fields(
             .http_client()
             .map_err(|e| CommandError::Other(format!("could not build OBS client: {e}")))?;
         // Every refused row is already marked; the listing still prints.
-        if enrich_shown_with_obs(session.config.clone(), http, &mut rows, targets)
-            .await
-            .is_err()
+        if let Err(e) =
+            enrich_shown_with_obs(session.config.clone(), http, &mut rows, targets).await
         {
+            reason = Some(e.to_string());
             for &i in &indices {
                 if rows[i].get("obs_issues").is_none() {
                     mark_obs_unavailable(&mut rows[i]);
@@ -653,9 +675,9 @@ async fn enrich_fields(
         entry.row = row;
     }
     if cancelled {
-        return Ok(Vec::new());
+        return Ok(FieldFailures::default());
     }
-    Ok(indices
+    let rows = indices
         .into_iter()
         .filter(|&i| {
             let row = entries[i].row.as_object();
@@ -664,7 +686,8 @@ async fn enrich_fields(
                 .any(|k| row.is_some_and(|o| obs_unavailable(o, k)))
         })
         .map(|i| entries[i].review.update.clone())
-        .collect())
+        .collect();
+    Ok(FieldFailures { rows, reason })
 }
 
 /// The text listing: the summary lines first, so a capped reply keeps them.
@@ -783,7 +806,8 @@ fn print_section(session: &mut Session, header: &str, entries: &[&Entry], listin
 
 /// The call's result: a failed live read or `-F` read fails it after the
 /// listing, and outranks a cancel.
-fn outcome(classified: &Classified, field_failed: &[String]) -> CommandResult {
+fn outcome(classified: &Classified, fields: &FieldFailures) -> CommandResult {
+    let field_failed = &fields.rows;
     let s = &classified.summary;
     let failed: Vec<String> = classified
         .entries
@@ -802,12 +826,16 @@ fn outcome(classified: &Classified, field_failed: &[String]) -> CommandResult {
         ));
     }
     if !field_failed.is_empty() {
-        problems.push(format!(
+        let mut problem = format!(
             "the -F fields read from OBS are unavailable for {} shown {}: {}",
             field_failed.len(),
             noun(field_failed.len()),
             name_rows(field_failed)
-        ));
+        );
+        if let Some(reason) = &fields.reason {
+            problem.push_str(&format!(" ({reason})"));
+        }
+        problems.push(problem);
     }
     if s.cancelled {
         let read = format!("{} of {} shown {}", s.read, s.shown, noun(s.shown));
@@ -848,7 +876,7 @@ pub(super) async fn finish(session: &mut Session, listing: Listing<'_>) -> Comma
     let field_failed = if !as_json && !specs.is_empty() && needs_obs {
         enrich_fields(session, &mut classified.entries, cancelled).await?
     } else {
-        Vec::new()
+        FieldFailures::default()
     };
     let failures: Vec<Failure> = classified
         .entries
