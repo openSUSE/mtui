@@ -696,6 +696,8 @@ impl Gitea {
         other: Option<&str>,
         message: &str,
     ) -> Result<(), GiteaError> {
+        self.refuse_decision_text(reason)?;
+        self.refuse_decision_text(message)?;
         let a_user = self.require_open(other).await?;
         tracing::info!("Rejecting PR as {a_user} for group {}", self.group);
         let mut msg = format!("{}{DECLINE_KEYWORD}", decision_prefix(&self.group));

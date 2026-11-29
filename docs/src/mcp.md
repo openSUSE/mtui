@@ -279,7 +279,8 @@ prompt at the REPL never blocks waiting for input:
   `decline`, anywhere in the text, any letter case) before sending it: a
   decision goes through `approve` / `reject` and their checks. The rule is
   mtui's own, wider than the decisions mtui reads back; it is not taken from
-  the review bot's rules.
+  the review bot's rules. **`reject`** refuses the same phrase in its `message`,
+  before the reviewer upload.
 
 SSH authentication is public-key only in every surface. A failed key auth reports
 the host as unreachable; `mtui-mcp` never falls back to a password prompt.
