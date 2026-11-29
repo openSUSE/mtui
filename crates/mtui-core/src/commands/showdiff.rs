@@ -185,6 +185,14 @@ fn plural(n: usize, word: &str) -> String {
     }
 }
 
+/// How [`reveal`] writes a literal `<U+`, for the reader to decode it by.
+const ESCAPE_KEY: &str = "a literal <U+ is shown as <U+003C>U+";
+
+/// Whether [`reveal`] escapes a literal `<U+` in `text`.
+fn holds_literal_escape(text: &str) -> bool {
+    text.contains("<U+")
+}
+
 /// `text` with each invisible format character written as `<U+XXXX>`.
 ///
 /// A `<` that starts a literal `<U+` is written the same way, as `<U+003C>`,
@@ -206,6 +214,8 @@ fn reveal(text: &str) -> String {
 struct Hits {
     count: usize,
     lines: Vec<usize>,
+    /// Whether a line holds a literal `<U+` that [`reveal`] escapes.
+    escapes: bool,
 }
 
 impl Hits {
@@ -214,8 +224,10 @@ impl Hits {
         let mut hits = Self {
             count: 0,
             lines: Vec::new(),
+            escapes: false,
         };
         for (i, line) in lines.iter().enumerate() {
+            hits.escapes |= holds_literal_escape(line.as_ref());
             let found = line
                 .as_ref()
                 .chars()
@@ -227,6 +239,23 @@ impl Hits {
             }
         }
         hits
+    }
+
+    /// The line keying what [`reveal`] rewrote: `place` says where the
+    /// characters are; `None` when nothing was rewritten.
+    fn legend(&self, place: &str) -> Option<String> {
+        let mut out = if self.count > 0 {
+            format!("warning: {} shown as <U+XXXX>{place}", self.counted())
+        } else if self.escapes {
+            "note: no invisible characters".to_owned()
+        } else {
+            return None;
+        };
+        if self.escapes {
+            out.push_str("; ");
+            out.push_str(ESCAPE_KEY);
+        }
+        Some(out)
     }
 
     /// `10 invisible characters`.
@@ -439,21 +468,10 @@ impl Command for ShowDiff {
         let raw: Vec<&str> = text.split('\n').collect();
         let hits = Hits::scan(1, &raw);
         let mut lines: Vec<String> = Vec::with_capacity(raw.len() + 2);
-        // Also first: a capped MCP reply or a pager quit early still gets the count.
-        if hits.count > 0 {
-            lines.push(format!(
-                "warning: {} shown as <U+XXXX>; see the end for the lines",
-                hits.counted()
-            ));
-        }
+        // Also first: a capped MCP reply or a pager quit early still gets the key.
+        lines.extend(hits.legend("; see the end for the lines"));
         lines.extend(raw.iter().map(|line| reveal(line)));
-        if hits.count > 0 {
-            lines.push(format!(
-                "warning: {} shown as <U+XXXX>, on {}",
-                hits.counted(),
-                hits.locations()
-            ));
-        }
+        lines.extend(hits.legend(&format!(", on {}", hits.locations())));
         page_output(session, &lines).await;
         product.map_or(Ok(()), |pr| Err(CommandError::Other(pr.summary())))
     }
@@ -490,7 +508,7 @@ impl Command for AnalyzeDiff {
         let spec_lines = flatten(&sections, "spec files");
         if spec_lines.is_empty() {
             session.display.println("No spec mentioned in source.diff");
-            print_invisible(&mut session.display, &sections);
+            print_invisible(&mut session.display, &sections, false);
             return Ok(());
         }
 
@@ -536,9 +554,14 @@ impl Command for AnalyzeDiff {
     }
 }
 
-/// The invisible-character finding, one row per section holding any; nothing
+/// The invisible-character finding, one row per section holding any, and the
+/// key to a literal `<U+` when `escaped` says quoted text holds one; nothing
 /// for a clean diff.
-fn print_invisible(d: &mut crate::display::CommandPromptDisplay, sections: &[Section]) {
+fn print_invisible(
+    d: &mut crate::display::CommandPromptDisplay,
+    sections: &[Section],
+    escaped: bool,
+) {
     let mut header_printed = false;
     for section in sections {
         let hits = Hits::scan(section.first_line, &section.body);
@@ -560,7 +583,10 @@ fn print_invisible(d: &mut crate::display::CommandPromptDisplay, sections: &[Sec
             hits.locations()
         ));
     }
-    if header_printed {
+    if escaped {
+        d.println(&format!("  Note: {ESCAPE_KEY}"));
+    }
+    if header_printed || escaped {
         d.println("");
     }
 }
@@ -577,13 +603,31 @@ impl AnalyzeDiff {
         uses_automacro: bool,
         changes_text: &str,
     ) {
+        let old_archives = archives(&section_bodies(sections, "old"));
+        let new_archives = archives(&section_bodies(sections, "new"));
+        let bumps: BTreeSet<String> = flatten(sections, "spec files")
+            .iter()
+            .filter(|l| VERSION_BUMP.is_match(l))
+            .map(|l| l.trim().to_owned())
+            .collect();
+        let references: BTreeSet<String> = REFERENCE
+            .find_iter(changes_text)
+            .map(|m| m.as_str().to_owned())
+            .collect();
+        let escaped = old_archives
+            .iter()
+            .chain(&new_archives)
+            .chain(added_patches.iter().map(|(_, f)| f))
+            .chain(removed_patches)
+            .chain(&bumps)
+            .chain(&references)
+            .any(|t| holds_literal_escape(t));
+
         let d = &mut session.display;
         d.println("Source diff analysis:");
         d.println("");
-        print_invisible(d, sections);
+        print_invisible(d, sections, escaped);
 
-        let old_archives = archives(&section_bodies(sections, "old"));
-        let new_archives = archives(&section_bodies(sections, "new"));
         if !old_archives.is_empty() || !new_archives.is_empty() {
             d.println("  Source archives:");
             for name in &old_archives {
@@ -623,11 +667,6 @@ impl AnalyzeDiff {
             d.println("");
         }
 
-        let bumps: BTreeSet<String> = flatten(sections, "spec files")
-            .iter()
-            .filter(|l| VERSION_BUMP.is_match(l))
-            .map(|l| l.trim().to_owned())
-            .collect();
         if !bumps.is_empty() {
             d.println("  Version / macro changes:");
             for line in &bumps {
@@ -636,10 +675,6 @@ impl AnalyzeDiff {
             d.println("");
         }
 
-        let references: BTreeSet<String> = REFERENCE
-            .find_iter(changes_text)
-            .map(|m| m.as_str().to_owned())
-            .collect();
         if !references.is_empty() {
             d.println("  References in changelog:");
             d.println(&format!(
@@ -889,11 +924,13 @@ mod tests {
         );
         assert_eq!(
             body[0],
-            "warning: 1 invisible character shown as <U+XXXX>; see the end for the lines"
+            "warning: 1 invisible character shown as <U+XXXX>; see the end for the lines; \
+a literal <U+ is shown as <U+003C>U+"
         );
         assert_eq!(
             body[4],
-            "warning: 1 invisible character shown as <U+XXXX>, on line 2"
+            "warning: 1 invisible character shown as <U+XXXX>, on line 2; \
+a literal <U+ is shown as <U+003C>U+"
         );
     }
 
@@ -902,6 +939,30 @@ mod tests {
     async fn show_diff_leaves_a_clean_diff_alone() {
         let diff = "+a < b, U+202E\n+\u{e9}t\u{e9} \u{6f22}\u{5b57} \u{1f389} \u{2764}\u{fe0f}\n";
         assert_eq!(show_diff_output(diff).await, diff.to_owned() + "\n");
+    }
+
+    /// A diff that only mentions the convention is still rewritten, so the key
+    /// to read it by comes with it, first and last; no count is claimed.
+    #[tokio::test]
+    async fn show_diff_keys_an_escaped_literal_without_invisible_characters() {
+        let out = show_diff_output("+write <U+202E> as text\n").await;
+        let key = "note: no invisible characters; a literal <U+ is shown as <U+003C>U+";
+        assert_eq!(
+            out,
+            format!("{key}\n+write <U+003C>U+202E> as text\n\n{key}\n")
+        );
+    }
+
+    /// `analyze_diff` names the same key when text it quotes was rewritten.
+    #[tokio::test]
+    async fn analyze_diff_keys_an_escaped_literal_without_invisible_characters() {
+        let out = analyze_diff_output("spec files:\n-----\n+Patch1:  fix<U+202E>.patch\n").await;
+        assert!(
+            out.contains("\n  Note: a literal <U+ is shown as <U+003C>U+\n\n  Patches added"),
+            "{out}"
+        );
+        assert!(out.contains("    0 - fix<U+003C>U+202E>.patch"), "{out}");
+        assert!(!out.contains("Invisible characters"), "{out}");
     }
 
     #[tokio::test]

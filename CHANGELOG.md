@@ -172,20 +172,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   diff can hide its intent behind (bidirectional overrides, isolates and marks,
   zero-width characters, the BOM, Unicode tag characters) as `<U+XXXX>`, in the
   REPL and over MCP alike, instead of passing them on unseen or, in the REPL
-  pager, dropping them. A `<` that starts a literal `<U+` in the diff is
-  written as `<U+003C>`, so every `<U+XXXX>` in the output stands for one
-  character of the diff. `show_diff` puts a `warning:` line with the count
-  before the diff, so it survives an MCP reply cut at `[mcp] max_output_bytes`
-  and a pager quit early, and ends with one that also names the first five
-  lines holding one; on a Gitea-workflow update the count line follows the
-  `warning:` line saying the source was not reviewed, which stays first, and
-  the product diff is revealed the same way before the command fails.
-  `analyze_diff` reports the count and first lines per section, the text it
-  quotes from the diff is revealed the same way, and its findings are
-  unchanged: it still parses the diff as it is; on a Gitea-workflow update it
-  still refuses before fetching anything. A clean diff prints none of this
-  (#894). **MCP schema note:** `show_diff`'s description now also says
-  invisible characters are written as `<U+XXXX>`; its schema does not change.
+  pager, dropping them. A `<` that starts a literal `<U+` in the diff is written
+  as `<U+003C>`, so every `<U+XXXX>` in the output stands for one character of
+  the diff; whenever one is, both commands say so, even in a diff with no
+  invisible character (`show_diff` then prints a `note:` line, first and last,
+  and claims no count). `show_diff` puts a `warning:` line with the count before
+  the diff, so it survives an MCP reply cut at `[mcp] max_output_bytes` and a
+  pager quit early, and ends with one that also names the first five lines
+  holding one; on a Gitea-workflow update the count line follows the `warning:`
+  line saying the source was not reviewed, which stays first, and the product
+  diff is revealed the same way before the command fails. `analyze_diff` reports
+  the count and first lines per section, the text it quotes from the diff is
+  revealed the same way, and its findings are unchanged: it still parses the
+  diff as it is; on a Gitea-workflow update it still refuses before fetching
+  anything. A clean diff prints none of this (#894). **MCP schema note:**
+  `show_diff`'s description now also says invisible characters are written as
+  `<U+XXXX>`; its schema does not change.
 - The built-in default for `[qem_dashboard] api` is now
   `https://dashboard.qam.suse.de/api` instead of the plain `http://` URL, so
   dashboard reads are encrypted and, unless `ssl_verify = false`, the reply is
