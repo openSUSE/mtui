@@ -821,6 +821,32 @@ async fn make_testreport_slfo_malformed_head_fails_without_offering_to_regenerat
     assert_eq!(posts, 0, "no regeneration was requested");
 }
 
+/// A failed hash check that is not about the head gives no advice about the
+/// pull request: an untrusted origin is a configuration problem. Mutation
+/// caught: appending the pull-request hint to every failed check.
+#[tokio::test]
+async fn make_testreport_slfo_untrusted_origin_does_not_blame_the_pull_request() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut config, _gitea, _teregen, update) =
+        slfo_session(tmp.path().to_path_buf(), STALE_SHA, STALE_SHA).await;
+    config.gitea_url = "https://gitea.example.com".to_owned();
+
+    let report = make_testreport(
+        &update,
+        config,
+        UpdateKind::Kernel,
+        false,
+        LoadContext::default(),
+    )
+    .await
+    .expect("not cancelled");
+
+    assert!(!report.is_loaded());
+    let reason = report.base().load_error.as_deref().expect("a load_error");
+    assert!(reason.contains("untrusted URL"), "{reason}");
+    assert!(!reason.contains("check the pull request"), "{reason}");
+}
+
 /// A missing Gitea token abandons the load: the client refuses to build without
 /// one, so no network call is made. The hint names the file in use, under `~`.
 #[tokio::test]

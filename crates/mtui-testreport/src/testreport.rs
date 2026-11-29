@@ -794,6 +794,9 @@ pub enum HashCheck {
     /// The Gitea API call failed; carries the underlying error text for
     /// logging.
     Failed(String),
+    /// The PR head Gitea sent is missing or not a commit id; carries the
+    /// error text, which never quotes the head.
+    BadHead(String),
 }
 
 #[cfg(test)]

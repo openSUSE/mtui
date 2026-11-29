@@ -156,8 +156,9 @@ async fn check_hash_gitea_compare_mismatch() {
     );
 }
 
-/// A malformed PR head is a failed check, not a mismatch, and the failure
-/// does not quote it. Mutation caught: `get_hash` passing the raw head.
+/// A malformed PR head is its own failed check, not a mismatch, and does not
+/// quote it. Mutations caught: `get_hash` passing the raw head; reporting it
+/// as a generic `Failed`.
 #[tokio::test]
 async fn check_hash_fails_on_a_malformed_head() {
     let server = MockServer::start().await;
@@ -169,8 +170,12 @@ async fn check_hash_fails_on_a_malformed_head() {
     r.base_mut().giteacohash = Some(SHA_A.to_string());
     r.base_mut().giteaprapi = Some(format!("{}/api/v1/repos/owner/repo/pulls/1", server.uri()));
 
-    assert!(matches!(r.check_hash().await, HashCheck::Failed(m)
-            if m.ends_with("- malformed head.sha") && !m.contains("xyz")),);
+    let check = r.check_hash().await;
+    assert!(
+        matches!(&check, HashCheck::BadHead(m)
+            if m.ends_with("- malformed head.sha") && !m.contains("xyz")),
+        "{check:?}"
+    );
 }
 
 /// The `#398` gate restored: a git-served update at the classic `1.1`

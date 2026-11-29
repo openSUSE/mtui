@@ -564,7 +564,7 @@ async fn get_hash_refuses_a_malformed_head_without_quoting_it() {
         let err = gitea_for(&server).get_hash().await.unwrap_err();
         let expected = format!("{}{PR_PATH} - malformed head.sha", server.uri());
         assert!(
-            matches!(&err, GiteaError::FailedCall(m) if *m == expected),
+            matches!(&err, GiteaError::BadHead(m) if *m == expected),
             "{sha:?}: {err:?}"
         );
     }
@@ -586,7 +586,7 @@ async fn pull_state_refuses_a_malformed_head_without_quoting_it() {
     let err = gitea_for(&server).pull_state().await.unwrap_err();
     let expected = format!("{}{PR_PATH} - malformed head.sha", server.uri());
     assert!(
-        matches!(&err, GiteaError::FailedCall(m) if *m == expected),
+        matches!(&err, GiteaError::BadHead(m) if *m == expected),
         "{err:?}"
     );
 }
