@@ -1106,7 +1106,7 @@ impl Config {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1227,7 +1227,7 @@ mod tests {
 
     /// Every field of every event emitted by `f` on this thread. Installed
     /// globally: see `mtui-datasources/tests/log_capture.rs` for why.
-    fn capture_fields(f: impl FnOnce()) -> String {
+    pub(crate) fn capture_fields(f: impl FnOnce()) -> String {
         use std::cell::RefCell;
         use std::fmt::Write as _;
         use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
