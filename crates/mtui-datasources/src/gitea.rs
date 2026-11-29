@@ -39,7 +39,7 @@ use crate::error::GiteaError;
 use crate::http::{HttpClient, MAX_API_BODY, log_send_error, read_body_capped, sanitize_url};
 
 /// The default review group a [`Gitea`] client operates on behalf of.
-const DEFAULT_GROUP: &str = "qam-sle";
+pub const DEFAULT_GROUP: &str = "qam-sle";
 
 /// Template for an assignment marker comment (`user`, `group`).
 const ASSIGN_TEMPLATE: &str = "<MTUI: PR - UV assigned to user: {user} - group: {group} >";
@@ -389,6 +389,18 @@ impl Gitea {
         body: Option<serde_json::Value>,
         accept: &str,
     ) -> Result<(u16, Vec<u8>), GiteaError> {
+        let (status, _, bytes) = self.send_full(method, url, body, accept).await?;
+        Ok((status, bytes))
+    }
+
+    /// [`send`](Self::send), keeping the response headers.
+    async fn send_full(
+        &self,
+        method: &Method,
+        url: &str,
+        body: Option<serde_json::Value>,
+        accept: &str,
+    ) -> Result<(u16, reqwest::header::HeaderMap, Vec<u8>), GiteaError> {
         // Metadata (`gitea_pr_api`) is attacker-influenceable, so the token goes
         // only to the configured trusted origin; reqwest also strips
         // Authorization on a cross-origin redirect.
@@ -445,15 +457,16 @@ impl Gitea {
             )));
         }
 
+        let headers = response.headers().clone();
         if status.as_u16() == 204 {
-            return Ok((204, Vec::new()));
+            return Ok((204, headers, Vec::new()));
         }
         let bytes = read_body_capped(response, MAX_API_BODY)
             .await
             .map_err(|e| {
                 GiteaError::FailedCall(format!("{method} - {}: {e}", sanitize_url(url)))
             })?;
-        Ok((status.as_u16(), bytes.to_vec()))
+        Ok((status.as_u16(), headers, bytes.to_vec()))
     }
 
     /// The login of the account that owns the token (`GET .../api/v1/user`).
@@ -1162,6 +1175,151 @@ impl Gitea {
             head,
         })
     }
+}
+
+/// Open pull requests a listing page holds per request.
+pub const PULLS_PER_PAGE: u32 = 50;
+
+/// One open pull request as the repository listing names it (the fields read
+/// here).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenPull {
+    /// The pull request number.
+    pub number: u64,
+    /// Whether it is a draft; `None` when Gitea sent no `draft`.
+    pub draft: Option<bool>,
+    /// The users whose review it requests. Gitea keeps a reviewer here after
+    /// the review, so this is not "review owed".
+    pub requested: Vec<String>,
+}
+
+/// One page of `GET .../repos/<owner>/<repo>/pulls?state=open`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullPage {
+    /// The page's pull requests.
+    pub pulls: Vec<OpenPull>,
+    /// Entries that could not be read as an open pull request: the reason.
+    pub unreadable: Vec<String>,
+    /// Whether the `Link` header names a next page; `None` without a `Link`
+    /// header.
+    pub next: Option<bool>,
+    /// The `X-Total-Count` header, when sent.
+    pub total: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawPull {
+    #[serde(default)]
+    number: Option<u64>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    draft: Option<bool>,
+    #[serde(default)]
+    requested_reviewers: Option<Vec<RawUser>>,
+}
+
+/// One listing page, from its headers and body. Pure.
+fn pull_page(headers: &reqwest::header::HeaderMap, body: &[u8]) -> Result<PullPage, GiteaError> {
+    let raw: Vec<serde_json::Value> = serde_json::from_slice(body)
+        .map_err(|e| GiteaError::FailedCall(format!("decoding pull requests: {e}")))?;
+    let mut pulls = Vec::new();
+    let mut unreadable = Vec::new();
+    for (i, value) in raw.into_iter().enumerate() {
+        let entry: RawPull = match serde_json::from_value(value) {
+            Ok(entry) => entry,
+            Err(e) => {
+                unreadable.push(format!("entry {i}: {e}"));
+                continue;
+            }
+        };
+        let Some(number) = entry.number else {
+            unreadable.push(format!("entry {i} has no number"));
+            continue;
+        };
+        match entry.state.as_deref() {
+            Some("open") => {}
+            Some(_) => continue,
+            None => {
+                unreadable.push(format!("pull request {number} has no state"));
+                continue;
+            }
+        }
+        let Some(reviewers) = entry.requested_reviewers else {
+            unreadable.push(format!(
+                "pull request {number} names no requested_reviewers"
+            ));
+            continue;
+        };
+        let Some(requested) = reviewers
+            .into_iter()
+            .map(|u| u.login.filter(|l| !l.is_empty()))
+            .collect::<Option<Vec<String>>>()
+        else {
+            unreadable.push(format!(
+                "pull request {number} requests a reviewer without a login"
+            ));
+            continue;
+        };
+        pulls.push(OpenPull {
+            number,
+            draft: entry.draft,
+            requested,
+        });
+    }
+    let link = headers
+        .get(reqwest::header::LINK)
+        .and_then(|v| v.to_str().ok());
+    let total = headers
+        .get("x-total-count")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse().ok());
+    Ok(PullPage {
+        pulls,
+        unreadable,
+        next: link.map(|l| l.split(',').any(|part| part.contains("rel=\"next\""))),
+        total,
+    })
+}
+
+/// Page `page` of the open pull requests of `repo` (`owner/name`), oldest
+/// first, sent only to the trusted `gitea_url` origin. The next page is asked
+/// for by number, never by the URL a `Link` header names. Oldest first, a pull
+/// request opened while the pages are read is appended after them instead of
+/// shifting every page by one.
+///
+/// # Errors
+///
+/// [`GiteaError::MissingToken`] for an empty token, [`GiteaError::UntrustedOrigin`]
+/// for an unusable `gitea_url`, and [`GiteaError::FailedCall`] when the read
+/// fails or the body is not a list.
+pub async fn open_pulls_page(
+    http: HttpClient,
+    token: &str,
+    gitea_url: &str,
+    repo: &str,
+    page: u32,
+) -> Result<PullPage, GiteaError> {
+    if token.is_empty() {
+        return Err(GiteaError::MissingToken);
+    }
+    let pulls_api = format!(
+        "{}/api/v1/repos/{repo}/pulls",
+        gitea_url.trim_end_matches('/')
+    );
+    let client = Gitea::with_client(
+        http,
+        token.to_owned(),
+        String::new(),
+        &pulls_api,
+        gitea_url,
+        None,
+    )?;
+    let url = format!("{pulls_api}?state=open&sort=oldest&limit={PULLS_PER_PAGE}&page={page}");
+    let (_, headers, body) = client
+        .send_full(&Method::GET, &url, None, "application/json")
+        .await?;
+    pull_page(&headers, &body)
 }
 
 /// The login of the Gitea account that owns `token`, which is the name its

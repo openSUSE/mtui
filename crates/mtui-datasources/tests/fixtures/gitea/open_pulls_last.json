@@ -1,0 +1,10 @@
+[
+  {
+    "number": 7,
+    "state": "open",
+    "draft": false,
+    "requested_reviewers": [
+      {"login": "qam-sle-review"}
+    ]
+  }
+]

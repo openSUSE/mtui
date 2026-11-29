@@ -11,6 +11,8 @@
 
 #[path = "gitea.rs"]
 mod gitea;
+#[path = "gitea_pulls.rs"]
+mod gitea_pulls;
 #[path = "http_client.rs"]
 mod http_client;
 #[path = "keepalive_host.rs"]
