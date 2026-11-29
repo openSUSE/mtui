@@ -135,6 +135,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- The built-in default for `[qem_dashboard] api` is now
+  `https://dashboard.qam.suse.de/api` instead of the plain `http://` URL, so
+  dashboard reads are encrypted and, unless `ssl_verify = false`, the reply is
+  authenticated against the trust store `ssl_verify` selects. Where that store
+  lacks the dashboard's issuing CA (a custom bundle in `ssl_verify`, or a host
+  without it), dashboard reads now fail with a certificate error until the CA
+  is added or `api` is set. A config that sets the `http://` URL explicitly
+  keeps using it.
 - The `checkers` MCP tool is advertised read-only (`readOnlyHint: true`): it
   only reads TeReGen. As for every read-only tool, the audit log keeps its
   outcome record but no longer writes a pre-dispatch `intent` record for it.

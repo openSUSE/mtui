@@ -17,7 +17,7 @@ Config {
     bugzilla_url: "https://bugzilla.suse.com",
     reports_url: "https://qam.suse.de/testreports",
     fancy_reports_url: "https://qam.suse.de/reports",
-    qem_dashboard_api: "http://dashboard.qam.suse.de/api",
+    qem_dashboard_api: "https://dashboard.qam.suse.de/api",
     teregen_api: "https://qam.suse.de/api/v1",
     teregen_api_v2: "https://qam.suse.de/api/v2",
     openqa_instance: "https://openqa.suse.de",
