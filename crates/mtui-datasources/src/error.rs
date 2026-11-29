@@ -189,6 +189,12 @@ pub enum GiteaError {
     #[error("Gitea API call failed: {0}")]
     FailedCall(String),
 
+    /// The pull request's `head.sha` is missing or not a commit id. The
+    /// payload is `"{url} - missing head.sha"` or `"{url} - malformed
+    /// head.sha"`, with the URL sanitised and the field never quoted.
+    #[error("Gitea API call failed: {0}")]
+    BadHead(String),
+
     /// The PR has no pending review for the group, or was already decided.
     #[error("{0}")]
     NoReview(String),

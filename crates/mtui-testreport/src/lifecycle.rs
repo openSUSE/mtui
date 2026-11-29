@@ -235,9 +235,14 @@ pub async fn make_testreport(
             info!(error = %sanitize_log(&e, REASON_LIMIT), "TestReport isn't loaded");
             return Ok(Box::new(null_with_error(
                 checkout_config,
-                format!(
-                    "Gitea API call failed: {e}; check the pull request in Gitea, then load again"
-                ),
+                format!("Gitea API call failed: {e}"),
+            )));
+        }
+        HashCheck::BadHead(e) => {
+            error!("Gitea sent no usable PR head");
+            return Ok(Box::new(null_with_error(
+                checkout_config,
+                format!("{e}; check the pull request in Gitea, then load again"),
             )));
         }
         HashCheck::Mismatch { .. } => {

@@ -743,8 +743,9 @@ impl Gitea {
     ///
     /// # Errors
     ///
-    /// [`GiteaError::FailedCall`] if the API call fails, or the `head.sha`
-    /// field is missing or not such a SHA; the error never quotes the field.
+    /// [`GiteaError::FailedCall`] if the API call fails, and
+    /// [`GiteaError::BadHead`] if the `head.sha` field is missing or not such
+    /// a SHA; the error never quotes the field.
     pub async fn get_hash(&self) -> Result<String, GiteaError> {
         let data = self.request(Method::GET, &self.pr, None).await?;
         head_sha(&data, &self.pr)
@@ -955,27 +956,34 @@ fn gate_of(
     })
 }
 
-/// The `head.sha` of the pull request `pr` read from `pr_url`: 40 (SHA-1) or
-/// 64 (SHA-256) lowercase hex characters, the one spelling git prints.
+/// Whether `sha` is a commit id: 40 (SHA-1) or 64 (SHA-256) lowercase hex
+/// characters, the one spelling git prints.
+#[must_use]
+pub fn is_commit_id(sha: &str) -> bool {
+    // Uppercase is refused: the head is compared as a string, so a second
+    // spelling of one commit would never match the first.
+    matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The `head.sha` of the pull request `pr` read from `pr_url`, when it is a
+/// commit id ([`is_commit_id`]).
 ///
 /// # Errors
 ///
-/// [`GiteaError::FailedCall`] naming the sanitised `pr_url` when the field is
-/// missing or not such a SHA; the error never quotes the field.
+/// [`GiteaError::BadHead`] naming the sanitised `pr_url` when the field is
+/// missing or not a commit id; the error never quotes the field.
 fn head_sha(pr: &serde_json::Value, pr_url: &str) -> Result<String, GiteaError> {
     let sha = pr
         .get("head")
         .and_then(|h| h.get("sha"))
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| {
-            GiteaError::FailedCall(format!("{} - missing head.sha", sanitize_url(pr_url)))
+            GiteaError::BadHead(format!("{} - missing head.sha", sanitize_url(pr_url)))
         })?;
-    // Uppercase is refused: the head is compared as a string, so a second
-    // spelling of one commit would never match the first.
-    if matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if is_commit_id(sha) {
         Ok(sha.to_owned())
     } else {
-        Err(GiteaError::FailedCall(format!(
+        Err(GiteaError::BadHead(format!(
             "{} - malformed head.sha",
             sanitize_url(pr_url)
         )))
@@ -1015,9 +1023,10 @@ impl Gitea {
     ///
     /// # Errors
     ///
-    /// [`GiteaError::FailedCall`] when a read fails or the head is refused as
-    /// [`get_hash`](Self::get_hash) refuses it; [`GiteaError::UntrustedOrigin`]
-    /// for a pull request off the trusted origin.
+    /// [`GiteaError::FailedCall`] when a read fails, [`GiteaError::BadHead`]
+    /// when the head is refused as [`get_hash`](Self::get_hash) refuses it,
+    /// and [`GiteaError::UntrustedOrigin`] for a pull request off the trusted
+    /// origin.
     pub async fn pull_state(&self) -> Result<PullState, GiteaError> {
         let (pr, reviews, comments) = tokio::try_join!(
             self.request(Method::GET, &self.pr, None),
@@ -1091,7 +1100,7 @@ mod tests {
             (serde_json::json!({"head": {"sha": "abc"}}), "malformed"),
         ] {
             let err = head_sha(&pr, url).unwrap_err();
-            let GiteaError::FailedCall(m) = &err else {
+            let GiteaError::BadHead(m) = &err else {
                 panic!("{err:?}");
             };
             assert!(!m.contains("hunter2"), "{m}");

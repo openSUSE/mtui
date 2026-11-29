@@ -77,6 +77,7 @@ impl TestReport for SlReport {
                 expected: old,
                 actual: new,
             },
+            Err(e @ GiteaError::BadHead(_)) => HashCheck::BadHead(e.to_string()),
             Err(e) => {
                 debug!(error = %e, "check_hash: Gitea get_hash failed");
                 HashCheck::Failed(e.to_string())
