@@ -285,6 +285,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   compares nothing offers the hash it records as the head, `approve` refuses
   one that is not a commit id without showing it; elsewhere the recorded
   hash is shown cleaned to one line, as before.
+- On a Gitea pull request, `assign -u` / `unassign -u` (REPL and MCP tool)
+  refuse a user that is not a Gitea login (letters, digits, `-`, `_` and `.`,
+  starting with a letter or digit) before sending anything. The name is
+  written into the assignment comment, so a value with spaces or line breaks
+  could carry a review decision phrase past `approve` / `reject`.
 - On a Gitea pull request, `reject -m` (REPL and MCP tool) refuses a message
   that carries a review decision phrase for the group, the rule `comment`
   applies, before the reviewer upload or any request: the decline comment
