@@ -28,8 +28,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   cannot make another tester's update on the same host fail on a held ZYpp
   lock. It fails when any host is `fail` or `unknown`; a host that failed
   before a cancel is reported as that failure. Dependencies, needed patches
-  and a pending reboot are not checked, and the `ok` reading of
-  `failed_units` is not yet verified on a real host. `--json` prints one
+  and a pending reboot are not checked. The probe outputs are verified on
+  SLES 15-SP6, 12-SP5 and 16.0 x86_64 hosts; SLE 11, transactional hosts and
+  other architectures are not yet. `--json` prints one
   document for one template: the one `-T` names, else the only one loaded
   (in the REPL, the active one); with several loaded and no `-T` it is
   refused as ambiguous over MCP, and `--all-templates` is refused. **MCP

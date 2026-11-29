@@ -1,0 +1,8 @@
+[qa:12-SP5::pool]
+[sle-module-public-cloud:12::pool]
+[sle-module-public-cloud:12::update]
+[SLES:12-SP5::pool]
+[SLES:12-SP5::update]
+[sle-sdk:12-SP5::pool]
+[sle-sdk:12-SP5::update]
+[zabbix-official]

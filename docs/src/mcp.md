@@ -496,8 +496,9 @@ and nothing is written there.
   and is listed in that host's `not_checked` with a reason, without making it
   `unknown`; a YUM-family, disabled or unconnected host is `unknown` with a
   `reason`. With a report loaded, its own test repositories are not reported
-  as left over. The `ok` reading of `failed_units` (exit 0, nothing printed)
-  is not yet verified against a real host.
+  as left over. The probe outputs are verified on SLES 15-SP6, 12-SP5 and
+  16.0 x86_64 hosts; SLE 11, transactional hosts and other architectures are
+  not yet.
 - The `prepare` tool fails — instead of reporting success — when the loaded
   report's metadata names no package versions, and when no prepare command
   could be built for a connected host (#396), so automation keying on
