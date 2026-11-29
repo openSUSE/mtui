@@ -414,7 +414,7 @@ row, four rows at a time — and adds its `owner`, `gate`, `since`, `created` an
   `-G` groups its own review groups also name (all `-G` groups when the row
   names none); without `-G`, on the qam groups TeReGen lists it for.
   Automation groups (`qam-auto`, `qam-openqa`) never count, and `--live`
-  refuses a `-G` that names only automation groups. A pull request is read
+  refuses a `-G` that names one, before any request. A pull request is read
   for each judged group (for `qam-sle` when the row names none). The row is
   concluded only when every one of them was read: a group the read does not
   return fails the row.

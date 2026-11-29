@@ -996,9 +996,12 @@ fn wanted_groups_take_the_g_groups_the_row_names() {
     assert_eq!(wanted_groups(&json!({"review_groups": []}), &[]), None);
     assert_eq!(wanted_groups(&json!({}), &[]), None);
     assert_eq!(
-        judged_filter(&g(&["qam-openqa-review", "qam-auto"])),
-        g(&[])
+        judged_filter(&g(&["qam-sle-review", "qam-sle", "qam-cloud"])),
+        g(&["qam-sle", "qam-cloud"])
     );
+    assert!(names_automation(&g(&["qam-sle", "qam-openqa-review"])));
+    assert!(names_automation(&g(&["qam-auto"])));
+    assert!(!names_automation(&g(&["qam-sle", "qam-cloud"])));
 }
 
 #[test]
@@ -1079,7 +1082,30 @@ async fn live_refuses_g_with_only_automation_groups() {
     .await
     .unwrap_err();
     assert!(
-        matches!(&err, CommandError::Other(m) if m.contains("-G names only automation groups")),
+        matches!(&err, CommandError::Other(m) if m.contains("-G names an automation group")),
+        "{err:?}"
+    );
+    assert!(buf.contents().is_empty(), "{}", buf.contents());
+    assert!(paths(&server).await.is_empty());
+}
+
+/// A `-G` naming a tester group and an automation group is refused before
+/// any request: a row listed only for the automation group has no group to
+/// be judged on.
+#[tokio::test]
+async fn live_refuses_g_naming_any_automation_group() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row_for(8, &["qam-openqa"])])).await;
+    mount_slfo(&server, 8, "open", review("REQUEST_REVIEW"), json!([])).await;
+    let (mut session, buf) = session_at(&server);
+    let err = run(
+        &mut session,
+        &["--live", "-G", "qam-sle", "-G", "qam-openqa"],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&err, CommandError::Other(m) if m.contains("-G names an automation group")),
         "{err:?}"
     );
     assert!(buf.contents().is_empty(), "{}", buf.contents());

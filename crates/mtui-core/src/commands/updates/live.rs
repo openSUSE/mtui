@@ -116,12 +116,17 @@ fn bare(group: &str) -> &str {
     group.strip_suffix("-review").unwrap_or(group)
 }
 
-/// The judged groups of `filter` (the `-G` list): `-review` stripped,
-/// automation groups and repeats dropped.
-pub(super) fn judged_filter(filter: &[String]) -> Vec<String> {
+/// Whether the `-G` list names an automation group, which `--live` refuses:
+/// a row listed only for one would have no group to be judged on.
+pub(super) fn names_automation(filter: &[String]) -> bool {
+    filter.iter().any(|g| is_qam_automation_group(bare(g)))
+}
+
+/// `groups` with `-review` stripped and repeats dropped.
+pub(super) fn judged_filter(groups: &[String]) -> Vec<String> {
     let mut judged: Vec<String> = Vec::new();
-    for g in filter.iter().map(|g| bare(g)) {
-        if !is_qam_automation_group(g) && !judged.iter().any(|j| j == g) {
+    for g in groups.iter().map(|g| bare(g)) {
+        if !judged.iter().any(|j| j == g) {
             judged.push(g.to_owned());
         }
     }
@@ -130,9 +135,10 @@ pub(super) fn judged_filter(filter: &[String]) -> Vec<String> {
 
 /// The groups a row is judged on. `-G` is a union, so with `-G` the row is
 /// judged on the `-G` groups its own review groups also name, or on all of
-/// them when the row names none; without `-G`, on the row's own qam groups.
-/// Automation groups never count. `None`: neither names a group, so every
-/// tester group the read returns counts.
+/// them when the row names none; without `-G`, on the row's own qam groups,
+/// which leave out the automation groups (`--live` refuses a `-G` naming
+/// one). `None`: neither names a group, so every tester group the read
+/// returns counts.
 fn wanted_groups(row: &Value, filter: &[String]) -> Option<Vec<String>> {
     let own: Vec<String> = row
         .get("review_groups")
