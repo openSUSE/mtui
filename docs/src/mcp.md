@@ -422,9 +422,12 @@ and nothing is written there.
     request was closed with the review owed, `-` when the group has no
     review. A review whose state, reviewer, `dismissed` or `stale` cannot be
     read makes the gate `?` with the reason; a team review request is not the
-    group's and is skipped. `approve` and `assign` decide
-    "already decided" from decision comments and the requested reviewers
-    instead, so the two can disagree on one pull request.
+    group's and is skipped. `approve`, `reject` and `assign` count a
+    decision comment as "already decided" only while these reviews do not
+    show the group's review owed again, yet the two can still disagree: a
+    pull request approved with no decision comment is `approved` here but
+    still open to `approve`, and `assign`'s review-requested guard reads the
+    requested reviewers.
   - OBS: per qam group `new`, `new (assigned)` (an assign accepted the group
     review and its user review is open) or `accepted`, or the request's own
     state once it left review. Automation groups (`qam-auto`, `qam-openqa`)

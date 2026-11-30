@@ -850,7 +850,7 @@ Options:
   -h, --help
           Print help
 
-The SLFO gate is read from the pull request's reviews, while approve and assign judge "already decided" from decision comments and the requested reviewers, so the two can disagree on one pull request. BASE is the pull request's base branch as Gitea names it; mtui does not check it against the RRID.
+The SLFO gate is read from the pull request's reviews. approve, reject and assign count a decision comment as "already decided" only while those reviews do not show the group's review owed again, yet the two can still disagree: a pull request approved with no decision comment is approved here but still open to approve, and assign's review-requested guard reads the requested reviewers. BASE is the pull request's base branch as Gitea names it; mtui does not check it against the RRID.
 ```
 
 ## `openqa_overview`

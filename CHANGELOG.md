@@ -378,6 +378,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- `approve`, `reject` and `assign` refuse a Gitea pull request the review
+  group has already decided ("PR was already approved/rejected"), although
+  Gitea keeps listing the group as a requested reviewer after its verdict.
+  A decision comment now stands unless the group's reviews, read as
+  `review_state` reads them, show its review owed again (requested with no
+  verdict since, or the verdict made stale by a push). Reviews that cannot be
+  read, or a group listed as requested with no review at all, refuse with
+  the reason instead of guessing (#920).
 - A Gitea pull request's head is accepted only as a 40- or 64-character
   lowercase hex commit id; anything else fails the read with "malformed
   head.sha" and is not shown: `approve` refuses, loading a git-backed
