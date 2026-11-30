@@ -292,9 +292,9 @@ fn message_mentions_rrid(text: &str, rrid: &str) -> bool {
 /// a different value refuses and names the current head. A
 /// [`HashCheck::Mismatch`] is the only verdict an operator can otherwise act
 /// on: in the REPL with a prompter installed it asks (default no), anywhere
-/// else it refuses. [`HashCheck::MissingToken`], [`HashCheck::Failed`] and
-/// [`HashCheck::BadHead`] produced no verdict at all, so all three always
-/// refuse, as does a recorded hash that is not a commit id when it would
+/// else it refuses. [`HashCheck::MissingToken`] and [`HashCheck::Failed`] (a
+/// head Gitea sent malformed included) produced no verdict at all, so both
+/// always refuse, as does a recorded hash that is not a commit id when it would
 /// stand in for the head.
 async fn hash_gate(
     session: &mut Session,
@@ -1641,25 +1641,30 @@ mod tests {
         }
 
         /// A head Gitea sent malformed is no verdict: nothing is approved, with
-        /// or without a pin. Mutation caught: `BadHead` passing as `Ok(None)`,
-        /// which posts an unpinned LGTM.
+        /// or without a pin. Mutations caught: a bad head passing as `Ok(None)`,
+        /// which posts an unpinned LGTM; passing as the `--accept-head` value.
         #[tokio::test]
         async fn a_malformed_pr_head_verdict_approves_nothing() {
-            let gitea = gitea_approving(NEW).await;
-            let teregen = teregen_expecting(0).await;
-            let verdict = HashCheck::BadHead(format!(
-                "Gitea API call failed: {}/pulls/1 - malformed head.sha",
-                gitea.uri()
-            ));
-            let (mut session, _tmp) = gitea_session(verdict, &gitea.uri(), &teregen);
+            for args in [&[][..], &["--accept-head", NEW][..]] {
+                let gitea = gitea_approving(NEW).await;
+                let teregen = teregen_expecting(0).await;
+                let verdict = HashCheck::Failed(format!(
+                    "Gitea API call failed: {}/pulls/1 - malformed head.sha",
+                    gitea.uri()
+                ));
+                let (mut session, _tmp) = gitea_session(verdict, &gitea.uri(), &teregen);
 
-            let err = Approve
-                .call(&mut session, &matches(&Approve, &[]))
-                .await
-                .unwrap_err();
+                let err = Approve
+                    .call(&mut session, &matches(&Approve, args))
+                    .await
+                    .unwrap_err();
 
-            assert!(err.to_string().contains("malformed head.sha"), "{err}");
-            assert_eq!(approvals(&gitea).await, 0);
+                assert!(
+                    err.to_string().contains("malformed head.sha"),
+                    "{args:?}: {err}"
+                );
+                assert_eq!(approvals(&gitea).await, 0, "{args:?}");
+            }
         }
 
         #[tokio::test]
