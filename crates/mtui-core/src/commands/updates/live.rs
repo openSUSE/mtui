@@ -119,15 +119,23 @@ fn bare(group: &str) -> &str {
 /// Whether the `-G` list names an automation group, which `--live` refuses:
 /// a row listed only for one would have no group to be judged on.
 pub(super) fn names_automation(filter: &[String]) -> bool {
-    filter.iter().any(|g| is_qam_automation_group(bare(g)))
+    filter
+        .iter()
+        .any(|g| is_qam_automation_group(&group_name(g)))
 }
 
-/// `groups` with `-review` stripped and repeats dropped.
+/// A group as Gitea and OBS name it: lower case (Gitea logins ignore case),
+/// without the `-review` suffix.
+fn group_name(group: &str) -> String {
+    bare(&group.to_ascii_lowercase()).to_owned()
+}
+
+/// `groups` named as [`group_name`] does, repeats dropped.
 pub(super) fn judged_filter(groups: &[String]) -> Vec<String> {
     let mut judged: Vec<String> = Vec::new();
-    for g in groups.iter().map(|g| bare(g)) {
-        if !judged.iter().any(|j| j == g) {
-            judged.push(g.to_owned());
+    for g in groups.iter().map(|g| group_name(g)) {
+        if !judged.contains(&g) {
+            judged.push(g);
         }
     }
     judged
@@ -147,7 +155,7 @@ fn wanted_groups(row: &Value, filter: &[String]) -> Option<Vec<String>> {
             groups
                 .iter()
                 .filter_map(Value::as_str)
-                .map(|g| bare(g).to_owned())
+                .map(group_name)
                 .collect()
         })
         .unwrap_or_default();
