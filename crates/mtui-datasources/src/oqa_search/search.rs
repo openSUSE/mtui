@@ -395,9 +395,9 @@ fn failed_modules(job: &serde_json::Value) -> Option<Vec<String>> {
 /// `limit` per page is still read to the end. It stops incomplete when a page
 /// has no job ids or `before` does not move to older jobs (the next page could
 /// not be asked for), or past `cap` jobs; then the newest `cap` jobs read
-/// are kept. A failed request is turned into an error by `describe`, and with
-/// `require_list` a reply without a `jobs` list is an error too. It stops
-/// complete as soon as
+/// are kept. A failed request is turned into an error by `describe`; with
+/// `require_list`, a reply without a `jobs` list and an empty first page are
+/// errors too. It stops complete as soon as
 /// `enough` says the jobs read so far answer the caller.
 async fn fetch_all_jobs(
     oqa: &ruoqa::Client,
@@ -420,8 +420,9 @@ async fn fetch_all_jobs(
             .request(Method::GET, &path, None)
             .await
             .map_err(describe)?;
-        // A response without a `jobs` list ends paging: complete when it is
-        // the first page (no jobs), incomplete once jobs were read.
+        // Without `require_list`, a response without a `jobs` list ends
+        // paging: complete on the first page (no jobs), incomplete once jobs
+        // were read.
         let Some(page) = data.get("jobs").and_then(|j| j.as_array()) else {
             if require_list {
                 return Err(OqaSearchError::Http("openQA sent no job list".to_owned()));
@@ -429,6 +430,11 @@ async fn fetch_all_jobs(
             break jobs.is_empty();
         };
         if page.is_empty() {
+            if require_list && before.is_none() {
+                return Err(OqaSearchError::Http(
+                    "openQA listed no job of the scenario".to_owned(),
+                ));
+            }
             break true;
         }
         let lowest = page
@@ -478,7 +484,8 @@ pub const MAX_HISTORY_BUILDS: usize = 50;
 ///
 /// # Errors
 ///
-/// Returns [`OqaSearchError::Http`] if openQA cannot be reached.
+/// Returns [`OqaSearchError::Http`] if openQA cannot be reached, sends no job
+/// list, or lists no job on the first page.
 pub async fn scenario_history(
     oqa: &ruoqa::Client,
     scenario: &Scenario,
@@ -499,7 +506,7 @@ pub async fn scenario_history(
         &openqa_trimmed,
         MAX_HISTORY_JOBS,
         cause_only,
-        // The update's own job is of the scenario, so no list is no answer.
+        // The update's own job is of the scenario, so no job is no answer.
         true,
         |jobs| other_builds(jobs, scenario, own_builds, max_builds).len() >= max_builds,
     )

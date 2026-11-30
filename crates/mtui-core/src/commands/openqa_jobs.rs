@@ -2307,9 +2307,9 @@ mod tests {
             .and(query_param("test", "boot"))
             .and(query_param_is_missing("build"))
             .and(query_param_is_missing("before"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "jobs": [] })),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "jobs": [other(1, "boot", "BUILD-42", "failed")] }),
+            ))
             .mount(&server)
             .await;
         let (result, out) = run_on(&server, &["--history", "5"]).await;
@@ -2598,9 +2598,9 @@ mod tests {
             .and(path("/api/v1/jobs"))
             .and(query_param_is_missing("build"))
             .and(query_param_is_missing("before"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "jobs": [] })),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "jobs": [other(1, "red-000", "BUILD-42", "failed")] }),
+            ))
             .mount(&server)
             .await;
         let (result, out) = run_on(&server, &["--history", "1"]).await;
@@ -2632,6 +2632,33 @@ mod tests {
         assert_eq!(
             line_below(&out, 20),
             "      history: lookup failed: openQA/Dashboard request failed: openQA sent no job list"
+        );
+    }
+
+    /// An empty first history page is a failed lookup: the update's own job
+    /// is of the scenario, so a working server lists at least that one.
+    #[tokio::test]
+    async fn empty_first_history_page_is_a_failed_lookup() {
+        let server =
+            server_with_red(job_with(20, "boot", "failed", "done", failed(&["grub"]))).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/jobs"))
+            .and(query_param("test", "boot"))
+            .and(query_param_is_missing("build"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "jobs": [] })),
+            )
+            .mount(&server)
+            .await;
+        let (result, out) = run_on(&server, &["--history", "5"]).await;
+        assert!(
+            matches!(&result, Err(CommandError::Other(m)) if m == "history of 1 of 1 scenarios could not be read"),
+            "{result:?}"
+        );
+        assert_eq!(
+            line_below(&out, 20),
+            "      history: lookup failed: openQA/Dashboard request failed: \
+             openQA listed no job of the scenario"
         );
     }
 }
