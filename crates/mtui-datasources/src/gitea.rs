@@ -11,7 +11,11 @@
 //! * **decision** — a `@<group>-review: LGTM|approve|decline` comment records a
 //!   decision, but a *re-requested* review (e.g. after a rebuild) supersedes a
 //!   stale decision, so [`Gitea`] only treats the PR as decided when a decision
-//!   comment exists **and** the group is not currently a requested reviewer.
+//!   comment exists **and** the group's reviews hold a fresh verdict, or no
+//!   review while the group is not listed as a requested reviewer.
+//!
+//! The decision check reads `/pulls/<n>/reviews`, a shape not backed by a
+//! recorded response.
 //!
 //! Comments are ordered by their `updated_at` timestamp (RFC3339 with offset).
 //! reqwest fixes the TLS posture per-client, so [`Gitea::new`] resolves the
@@ -23,6 +27,7 @@ use std::sync::LazyLock;
 use chrono::{DateTime, FixedOffset};
 use mtui_config::Config;
 use mtui_types::Assignment;
+use mtui_types::sanitize::sanitize_external;
 use regex::Regex;
 use reqwest::Method;
 use serde_json::json;
@@ -198,7 +203,7 @@ fn decision_prefix(group: &str) -> String {
 /// (`@<group>-review: LGTM|approve[d]|decline[d]`).
 ///
 /// Pure over an already-fetched snapshot: only that a decision marker exists.
-/// Whether it *still* stands is [`Gitea::has_review`]'s question.
+/// Whether it *still* stands is `Gitea::is_done_from`'s question.
 #[must_use]
 fn decision_present(comments: &[Comment], group: &str) -> bool {
     let prefix = decision_prefix(group);
@@ -587,36 +592,80 @@ impl Gitea {
         }
     }
 
-    /// Whether the group's review is currently requested on the PR.
-    ///
-    /// Issues one GET on the PR endpoint. A write op calls this at most once,
-    /// and only when a decision comment exists (see [`decision_present`]).
-    async fn has_review(&self) -> Result<bool, GiteaError> {
-        let pr = self.request(Method::GET, &self.pr, None).await?;
+    /// Whether the group is listed in the PR's `requested_reviewers`. Gitea
+    /// keeps it there after the group's verdict, so this cannot tell a
+    /// decided review from an owed one.
+    fn has_review(&self, pr: &serde_json::Value) -> bool {
         let wanted = format!("{}-review", self.group);
-        Ok(pr
-            .get("requested_reviewers")
+        pr.get("requested_reviewers")
             .and_then(serde_json::Value::as_array)
             .is_some_and(|revs| {
                 revs.iter().any(|d| {
                     d.get("login").and_then(serde_json::Value::as_str) == Some(wanted.as_str())
                 })
-            }))
+            })
     }
 
     /// Whether the group's review is decided *and still stands*, derived from an
-    /// already-fetched comment snapshot.
+    /// already-fetched comment snapshot and, when given, the PR as read.
     ///
     /// The history is append-only, so a review re-requested after a rebuild
     /// supersedes a stale decision comment: "done" needs both a decision marker
-    /// and the group *not* currently a requested reviewer. The latter is checked
-    /// lazily, so no decision means no PR fetch at all.
-    async fn is_done_from(&self, comments: &[Comment]) -> Result<bool, GiteaError> {
+    /// and the group's review gate not owed. A verdict a push made stale is
+    /// owed again. The gate is read lazily, so no decision means no fetch.
+    ///
+    /// # Errors
+    ///
+    /// [`GiteaError::UnknownReview`] when the reviews cannot be read as a gate,
+    /// or the group is listed as requested yet has no review.
+    async fn is_done_from(
+        &self,
+        comments: &[Comment],
+        pr: Option<serde_json::Value>,
+    ) -> Result<bool, GiteaError> {
         if !decision_present(comments, &self.group) {
             return Ok(false);
         }
-        // A decision exists, but a pending re-request supersedes it.
-        Ok(!self.has_review().await?)
+        let (pr, reviews) = match pr {
+            Some(pr) => (pr, self.all_reviews().await?),
+            None => tokio::try_join!(
+                self.request(Method::GET, &self.pr, None),
+                self.all_reviews()
+            )?,
+        };
+        let head = head_sha(&pr, &self.pr)?;
+        let login = format!("{}-review", self.group);
+        match pull_gate(&reviews, &login, &head, pr_closed(&pr)) {
+            PullReviewGate::Known(g) => Ok(g.verdict != PullVerdict::Owed && !g.stale),
+            PullReviewGate::None if self.has_review(&pr) => Err(GiteaError::UnknownReview(
+                "the group is listed as a requested reviewer but has no review".to_owned(),
+            )),
+            // No review of the group at all: nothing re-requested the decision.
+            PullReviewGate::None => Ok(true),
+            PullReviewGate::Unknown(why) => Err(GiteaError::UnknownReview(sanitize_external(
+                &why,
+                Some(MAX_REASON_LEN),
+            ))),
+        }
+    }
+
+    /// Every review on the pull request, page by page until an empty page.
+    async fn all_reviews(&self) -> Result<Vec<RawReview>, GiteaError> {
+        let mut out = Vec::new();
+        for page in 1..=MAX_REVIEW_PAGES {
+            let url = format!("{}/reviews?page={page}", self.pr);
+            let value = self.request(Method::GET, &url, None).await?;
+            let batch: Vec<RawReview> = serde_json::from_value(value)
+                .map_err(|e| GiteaError::FailedCall(format!("decoding reviews: {e}")))?;
+            if batch.is_empty() {
+                return Ok(out);
+            }
+            out.extend(batch);
+        }
+        Err(GiteaError::FailedCall(format!(
+            "more than {MAX_REVIEW_PAGES} pages of reviews on {}",
+            sanitize_url(&self.pr)
+        )))
     }
 
     /// The checks a decision (approve or reject) needs, without posting
@@ -632,7 +681,7 @@ impl Gitea {
                 user: a_user,
             });
         }
-        if self.is_done_from(&comments).await? {
+        if self.is_done_from(&comments, None).await? {
             return Err(GiteaError::NoReview(
                 "PR was already approved/rejected".to_string(),
             ));
@@ -656,7 +705,8 @@ impl Gitea {
     /// # Errors
     ///
     /// [`GiteaError::AssignInvalid`] if the PR is not assigned to the acting
-    /// user; [`GiteaError::NoReview`] if it was already approved/rejected.
+    /// user; [`GiteaError::NoReview`] if it was already approved/rejected;
+    /// [`GiteaError::UnknownReview`] if the group's reviews cannot tell.
     pub async fn approve(&self, other: Option<&str>) -> Result<(), GiteaError> {
         self.approve_checked(other, None).await
     }
@@ -703,6 +753,7 @@ impl Gitea {
     ///
     /// [`GiteaError::AssignInvalid`] if the PR is not assigned to the acting
     /// user; [`GiteaError::NoReview`] if it was already approved/rejected;
+    /// [`GiteaError::UnknownReview`] if the group's reviews cannot tell;
     /// [`GiteaError::DecisionText`] if `reason` or `message` reads as a decision
     /// (nothing is sent).
     pub async fn reject(
@@ -736,20 +787,27 @@ impl Gitea {
     /// # Errors
     ///
     /// [`GiteaError::NoReview`] if no review is requested (and not `force`), or
-    /// the PR was already decided; [`GiteaError::AssignInvalid`] if the PR is
+    /// the PR was already decided; [`GiteaError::UnknownReview`] if the
+    /// group's reviews cannot tell; [`GiteaError::AssignInvalid`] if the PR is
     /// not unassigned (and not `force`); [`GiteaError::InvalidLogin`] if `other`
     /// is not a login.
     pub async fn assign(&self, other: Option<&str>, force: bool) -> Result<(), GiteaError> {
         check_login_override(other)?;
         let a_user = self.acting_user(other).await;
-        if !force && !self.has_review().await? {
-            return Err(GiteaError::NoReview(format!(
-                "There is no review for {}-review",
-                self.group
-            )));
-        }
+        let pr = if force {
+            None
+        } else {
+            let pr = self.request(Method::GET, &self.pr, None).await?;
+            if !self.has_review(&pr) {
+                return Err(GiteaError::NoReview(format!(
+                    "There is no review for {}-review",
+                    self.group
+                )));
+            }
+            Some(pr)
+        };
         let comments = self.load_sorted_comments().await?;
-        if self.is_done_from(&comments).await? {
+        if self.is_done_from(&comments, pr).await? {
             return Err(GiteaError::NoReview(
                 "PR was already approved/rejected".to_string(),
             ));
@@ -880,6 +938,180 @@ fn head_sha(pr: &serde_json::Value, pr_url: &str) -> Result<String, GiteaError> 
             sanitize_url(pr_url)
         )))
     }
+}
+
+/// Whether the pull request is closed (`None`: Gitea sent no state, or one
+/// other than open/closed).
+fn pr_closed(pr: &serde_json::Value) -> Option<bool> {
+    pr.get("state")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|s| match s {
+            "open" => Some(false),
+            "closed" => Some(true),
+            _ => None,
+        })
+}
+
+/// The group's verdict by Gitea's `ReviewStateType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PullVerdict {
+    /// `REQUEST_REVIEW`, or only a `COMMENT`: the group's verdict is owed.
+    Owed,
+    /// `APPROVED`.
+    Approved,
+    /// `REQUEST_CHANGES`.
+    ChangesRequested,
+}
+
+/// The group's review gate on a pull request, when it could be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PullGate {
+    /// The verdict of the group's latest review that carries one.
+    verdict: PullVerdict,
+    /// A push followed a submitted verdict (never set on [`PullVerdict::Owed`]).
+    stale: bool,
+}
+
+/// The group's review gate, or why it is not known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PullReviewGate {
+    /// The group has no review on the pull request.
+    None,
+    /// The gate, read.
+    Known(PullGate),
+    /// The reviews could be fetched but not read as a gate: the reason.
+    Unknown(String),
+}
+
+/// One entry of `GET .../pulls/<n>/reviews` (the fields read here). Every
+/// field is optional so that one Gitea did not send reads as unknown.
+#[derive(Debug, Clone, serde::Deserialize)]
+struct RawReview {
+    #[serde(default)]
+    id: Option<i64>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    dismissed: Option<bool>,
+    #[serde(default)]
+    stale: Option<bool>,
+    #[serde(default)]
+    commit_id: Option<String>,
+    #[serde(default)]
+    user: Option<RawUser>,
+    #[serde(default)]
+    team: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct RawUser {
+    #[serde(default)]
+    login: Option<String>,
+}
+
+impl RawReview {
+    fn login(&self) -> Option<&str> {
+        self.user
+            .as_ref()
+            .and_then(|u| u.login.as_deref())
+            .filter(|l| !l.is_empty())
+    }
+}
+
+/// Characters of a gate's reason kept in [`GiteaError::UnknownReview`]: it
+/// can quote a review state Gitea sent.
+const MAX_REASON_LEN: usize = 200;
+
+/// Review pages read before giving up, so a runaway listing stays bounded.
+const MAX_REVIEW_PAGES: u32 = 20;
+
+/// The gate from the group's reviews, the pull request's head and whether it
+/// is closed (`None`: Gitea sent no state, or one other than open/closed).
+/// Pure.
+///
+/// The latest review that carries a verdict decides: a later `COMMENT` or a
+/// `PENDING` draft does not. A `COMMENT` with no verdict anywhere leaves the
+/// verdict owed, since Gitea clears the request when any review is
+/// submitted. A review whose reviewer, state, `dismissed` or `stale` the
+/// verdict depends on cannot be read makes the gate unknown rather than a
+/// guess.
+fn pull_gate(
+    reviews: &[RawReview],
+    login: &str,
+    head: &str,
+    closed: Option<bool>,
+) -> PullReviewGate {
+    let mut ordered: Vec<(i64, &RawReview)> = Vec::with_capacity(reviews.len());
+    for r in reviews {
+        let Some(id) = r.id else {
+            return PullReviewGate::Unknown("a review has no id to order it by".to_owned());
+        };
+        ordered.push((id, r));
+    }
+    ordered.sort_by_key(|(id, _)| std::cmp::Reverse(*id));
+    // A comment carries no verdict, yet submitting it cleared the request.
+    let mut comment: Option<&RawReview> = None;
+    for (id, review) in ordered {
+        let Some(reviewer) = review.login() else {
+            // A team request has no user and is never the group's (a user).
+            if review.team.is_some() {
+                continue;
+            }
+            return PullReviewGate::Unknown(format!("review {id} carries no readable reviewer"));
+        };
+        if reviewer != login {
+            continue;
+        }
+        let verdict = match review.state.as_deref() {
+            Some("PENDING") => continue,
+            Some("COMMENT") => {
+                comment = comment.or(Some(review));
+                continue;
+            }
+            Some("REQUEST_REVIEW") => PullVerdict::Owed,
+            Some("APPROVED") => PullVerdict::Approved,
+            Some("REQUEST_CHANGES") => PullVerdict::ChangesRequested,
+            Some(other) => {
+                return PullReviewGate::Unknown(format!(
+                    "review {id} has the unknown state {other:?}"
+                ));
+            }
+            None => return PullReviewGate::Unknown(format!("review {id} has no state")),
+        };
+        match review.dismissed {
+            Some(true) => continue,
+            Some(false) => {}
+            None => {
+                return PullReviewGate::Unknown(format!("review {id} has no `dismissed` field"));
+            }
+        }
+        let stale = if verdict == PullVerdict::Owed {
+            false
+        } else {
+            let Some(flag) = review.stale else {
+                return PullReviewGate::Unknown(format!("review {id} has no `stale` field"));
+            };
+            // `head` is validated, so a malformed `commit_id` reads as stale.
+            flag || review
+                .commit_id
+                .as_deref()
+                .is_some_and(|c| !c.is_empty() && c != head)
+        };
+        return gate_of(verdict, stale, closed);
+    }
+    match comment {
+        Some(_) => gate_of(PullVerdict::Owed, false, closed),
+        None => PullReviewGate::None,
+    }
+}
+
+/// The gate for `verdict`; an owed one needs the pull request's open or closed
+/// state to be known.
+fn gate_of(verdict: PullVerdict, stale: bool, closed: Option<bool>) -> PullReviewGate {
+    if verdict == PullVerdict::Owed && closed.is_none() {
+        return PullReviewGate::Unknown("the pull request has no open or closed state".to_owned());
+    }
+    PullReviewGate::Known(PullGate { verdict, stale })
 }
 
 /// The login of the Gitea account that owns `token`, which is the name its

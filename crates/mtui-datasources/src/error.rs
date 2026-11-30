@@ -207,6 +207,11 @@ pub enum GiteaError {
     #[error("{0}")]
     NoReview(String),
 
+    /// The group's reviews could not be read as a gate, so whether the PR is
+    /// already decided is not known. The payload is the reason.
+    #[error("cannot tell whether the PR is already approved/rejected: {0}")]
+    UnknownReview(String),
+
     /// The PR is not in the assignment state the operation requires.
     #[error("{}", assign_invalid_message(*state, user))]
     AssignInvalid {
