@@ -3946,6 +3946,7 @@ mod embargo_tests {
     const GIT_NO: &str = "SUSE:SLFO:1.2:41";
     const NO_FLAG: &str = "SUSE:Maintenance:4400:900004";
     const TEXT_FLAG: &str = "SUSE:Maintenance:4500:900005";
+    const PI: &str = "SUSE:PI:16:900006";
 
     const NO_INCIDENT: &str = "unknown (the QEM Dashboard lists no incident for it)";
     const NO_BOOL: &str = "unknown (its QEM Dashboard incident has no boolean embargoed flag)";
@@ -4169,10 +4170,49 @@ mod embargo_tests {
             pairs(&[(ABSENT, NO_INCIDENT), (NO_FLAG, NO_BOOL)]),
             "{out}"
         );
+
+        // A field the user asked for, in any spelling, is not added again.
+        let dash = dashboard(served(incidents()), 1).await;
+        let (_teregen, mut session, buf) = session_for(&ids, &dash.uri()).await;
+        run(
+            &mut session,
+            &[
+                "--embargoed",
+                "all",
+                "-F",
+                "ReviewRequestID",
+                "-F",
+                "embargoed",
+            ],
+        )
+        .await
+        .unwrap();
+        let out = buf.contents();
+        let fields = out
+            .lines()
+            .filter(|l| l.starts_with("  Embargoed: "))
+            .count();
+        assert_eq!(fields, ids.len(), "{out}");
+        assert_eq!(field_states(&out).len(), ids.len(), "{out}");
     }
 
-    /// A row without an id, or with one that does not parse, cannot be paired:
-    /// `no` must drop it and `unknown` must keep it with that reason.
+    /// `--json` stays JSON when the filter keeps nothing.
+    #[tokio::test]
+    async fn json_with_no_matching_row_prints_an_empty_array() {
+        let dash = dashboard(served(incidents()), 1).await;
+        let (_teregen, mut session, buf) = session_for(&[NO, ABSENT], &dash.uri()).await;
+        run(&mut session, &["--json", "--embargoed", "yes"])
+            .await
+            .unwrap();
+        let out = buf.contents();
+        let parsed: Value =
+            serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("{e}: {out}"));
+        assert_eq!(parsed, json!([]));
+    }
+
+    /// A row without an id, with one that does not parse, or of a Product
+    /// Increment cannot be paired: `no` must drop it and `unknown` must keep it
+    /// with that reason.
     #[tokio::test]
     async fn a_row_without_a_parseable_id_is_unknown() {
         let rows = || {
@@ -4180,6 +4220,8 @@ mod embargo_tests {
                 json!({"priority": 3, "status": "testing", "kind": "Maintenance", "srcrpms": ["demo"]}),
                 json!({"id": "not-an-rrid", "priority": 2, "status": "testing",
                        "kind": "Maintenance", "srcrpms": ["demo"]}),
+                json!({"id": PI, "priority": 2, "status": "testing", "kind": "PI",
+                       "srcrpms": ["demo"]}),
                 queue_row(NO),
             ]
         };
@@ -4202,7 +4244,11 @@ mod embargo_tests {
         let out = buf.contents();
         assert_eq!(
             field_states(&out),
-            pairs(&[("-", UNPAIRABLE), ("not-an-rrid", UNPAIRABLE)]),
+            pairs(&[
+                ("-", UNPAIRABLE),
+                ("not-an-rrid", UNPAIRABLE),
+                (PI, UNPAIRABLE)
+            ]),
             "{out}"
         );
     }
