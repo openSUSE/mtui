@@ -472,15 +472,17 @@ impl Command for Updates {
             None => Ok(()),
         };
         if rows.is_empty() {
-            let empty = if as_json {
-                "[]".to_owned()
+            let message = format!(
+                "No updates in the queue match --embargoed {}",
+                embargo_filter.unwrap_or(EmbargoFilter::All).name()
+            );
+            if live {
+                live::print_empty(session, as_json, &message);
+            } else if as_json {
+                session.display.println("[]");
             } else {
-                format!(
-                    "No updates in the queue match --embargoed {}",
-                    embargo_filter.unwrap_or(EmbargoFilter::All).name()
-                )
-            };
-            session.display.println(&empty);
+                session.display.println(&message);
+            }
             return embargo_result();
         }
 
@@ -514,6 +516,13 @@ impl Command for Updates {
                     meta,
                     total: crushed.total,
                     truncated: crushed.truncated,
+                    wants_embargo,
+                    embargo_failure: embargo_failure.map(|failure| {
+                        format!(
+                            "embargo state unknown: the QEM Dashboard could not be read \
+                             ({failure})"
+                        )
+                    }),
                 },
             )
             .await;

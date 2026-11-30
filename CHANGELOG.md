@@ -26,9 +26,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   cancel prints the rows read. `--live --json` prints one document with a
   `summary`, the rows with their cells and typed read under `live`, `held`,
   `unsettled`, `live_failed` and `dropped`. Pull requests TeReGen has not
-  ingested are not listed, and `--live` says so. Without `--live` the output
-  and the requests are unchanged (#890). **MCP schema note:** the `updates`
-  tool gains an optional boolean `live`.
+  ingested are not listed, and `--live` says so. With `--embargoed` or `-F
+  Embargoed` the embargo filter runs first, so a row it drops costs no live
+  read; the default layout shows `embargoed=<state>`, a filter that leaves no
+  row prints the empty live listing, and a dashboard that cannot be read fails
+  the call after the listing. Without `--live` the output and the requests are
+  unchanged (#890). **MCP schema note:** the `updates` tool gains an optional
+  boolean `live`.
 - `report_check` lists what the report document still owes before it can be
   approved: owed fields left `null` or blank (`unanswered`), a
   `testing.install`/`testing.regression` the workflow needs or a `review` a
