@@ -968,6 +968,10 @@ a literal <U+ is shown as <U+003C>U+"
                 "    - a<U+003C>U+1>.tar.gz\n",
             ),
             (
+                format!("new:\n-----\n  a<U+1>.tar.gz\n{spec}+x\n"),
+                "    + a<U+003C>U+1>.tar.gz\n",
+            ),
+            (
                 format!("{spec}-Patch2:  b<U+1>.patch\n"),
                 "    0 - b<U+003C>U+1>.patch\n",
             ),
@@ -1114,6 +1118,17 @@ a literal <U+ is shown as <U+003C>U+"
         let out = show_diff_output("+a\tb\r\n").await;
         assert!(out.starts_with("+a\tb"), "{out:?}");
         assert!(!out.contains("<U+") && !out.contains("hidden"), "{out:?}");
+    }
+
+    /// A carriage return inside a line would let a terminal overprint it.
+    #[tokio::test]
+    async fn show_diff_reveals_a_mid_line_carriage_return() {
+        let out = show_diff_output("+evil();\r+safe();\n").await;
+        assert!(out.contains("\n+evil();<U+000D>+safe();\n"), "{out:?}");
+        assert!(
+            out.ends_with("warning: 1 hidden character shown as <U+XXXX>, on diff line 1\n"),
+            "{out:?}"
+        );
     }
 
     #[tokio::test]
