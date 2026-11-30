@@ -257,7 +257,15 @@ async fn approve_after_rebuild_rerequest_posts_comment() {
         ]),
     )
     .await;
-    mount_pr_reviewers(&server, json!([{ "login": "qam-sle-review" }])).await;
+    mount_pull_json(
+        &server,
+        pr_listing_the_group(),
+        json!([
+            review(3, "qam-sle-review", "REQUEST_CHANGES", SHA1_B),
+            review(5, "qam-sle-review", "REQUEST_REVIEW", ""),
+        ]),
+    )
+    .await;
     mount_post_comment(&server).await;
     mount_user(&server, USER).await;
 
@@ -276,7 +284,7 @@ async fn approve_after_rebuild_rerequest_posts_comment() {
 
 #[tokio::test]
 async fn approve_when_already_decided_raises() {
-    // A standing LGTM with no pending re-request blocks approve.
+    // A standing LGTM with no review of the group left to owe blocks approve.
     let server = MockServer::start().await;
     mount_comments(
         &server,
@@ -286,7 +294,7 @@ async fn approve_when_already_decided_raises() {
         ]),
     )
     .await;
-    mount_pr_reviewers(&server, json!([])).await;
+    mount_pull(&server, SHA1_A, "open", json!([])).await;
     mount_user(&server, USER).await;
 
     let err = gitea_for(&server).approve(None).await.unwrap_err();
@@ -333,7 +341,7 @@ async fn check_decidable_refuses_like_approve_and_never_posts() {
         ]),
     )
     .await;
-    mount_pr_reviewers(&decided, json!([])).await;
+    mount_pull(&decided, SHA1_A, "open", json!([])).await;
     mount_user(&decided, USER).await;
     let err = gitea_for(&decided).check_decidable(None).await.unwrap_err();
     assert!(matches!(err, GiteaError::NoReview(_)), "{err:?}");
@@ -1648,4 +1656,234 @@ async fn an_ordinary_login_override_posts_a_marker_that_reads_back() {
     mount_comments(&server, json!([comment_json(1, &marker, 1)])).await;
     mount_post_comment(&server).await;
     gitea_for(&server).unassign(Some(user)).await.unwrap();
+}
+
+// --- whether a decision still stands, read from the reviews ---
+
+/// An open PR at [`SHA1_A`] that still lists the group in
+/// `requested_reviewers`, as Gitea keeps it after the group's verdict.
+fn pr_listing_the_group() -> serde_json::Value {
+    let mut pr = pr_json(SHA1_A, "open");
+    pr["requested_reviewers"] = json!([{ "login": "qam-sle-review" }]);
+    pr
+}
+
+/// A PR with the group still listed in `requested_reviewers`, `comments` and
+/// `reviews`, with the comment POST and the token owner mounted.
+async fn decision_server(comments: serde_json::Value, reviews: serde_json::Value) -> MockServer {
+    let server = MockServer::start().await;
+    mount_comments(&server, comments).await;
+    mount_pull_json(&server, pr_listing_the_group(), reviews).await;
+    mount_post_comment(&server).await;
+    mount_user(&server, USER).await;
+    server
+}
+
+fn gets_of(requests: &[wiremock::Request], p: &str) -> usize {
+    requests
+        .iter()
+        .filter(|r| r.method == wiremock::http::Method::GET && r.url.path() == p)
+        .count()
+}
+
+/// `reject` shares the decision check, so it refuses a decided PR the group
+/// is still listed on. Mutation caught: judging "still owed" from
+/// `requested_reviewers` again (the decline is posted).
+#[tokio::test]
+async fn reject_refuses_a_pull_request_the_group_decided() {
+    let server = decision_server(
+        json!([
+            comment_json(1, &assign_marker(USER, GROUP), 1),
+            comment_json(2, &format!("@{GROUP}-review: LGTM"), 2),
+        ]),
+        json!([
+            review(3, "qam-sle-review", "REQUEST_REVIEW", ""),
+            review(5, "qam-sle-review", "APPROVED", SHA1_A),
+        ]),
+    )
+    .await;
+    let err = gitea_for(&server).reject("", None, "").await.unwrap_err();
+    assert!(
+        matches!(&err, GiteaError::NoReview(m) if m == "PR was already approved/rejected"),
+        "{err:?}"
+    );
+    assert_eq!(posts(&server.received_requests().await.unwrap()), 0);
+}
+
+/// The group's fresh verdict decides the PR although `requested_reviewers`
+/// still lists the group, for `approve` and `assign`, forced or not.
+/// Mutation caught: judging "still owed" from `requested_reviewers` again
+/// (every refusal turns into a post).
+#[tokio::test]
+async fn approve_and_assign_refuse_a_pull_request_the_group_decided() {
+    for (decision, state) in [("LGTM", "APPROVED"), ("decline", "REQUEST_CHANGES")] {
+        let reviews = json!([
+            review(3, "qam-sle-review", "REQUEST_REVIEW", ""),
+            review(5, "qam-sle-review", state, SHA1_A),
+        ]);
+        let decided = comment_json(2, &format!("@{GROUP}-review: {decision}"), 2);
+
+        let server = decision_server(
+            json!([comment_json(1, &assign_marker(USER, GROUP), 1), decided]),
+            reviews.clone(),
+        )
+        .await;
+        let err = gitea_for(&server).approve(None).await.unwrap_err();
+        assert!(
+            matches!(&err, GiteaError::NoReview(m) if m == "PR was already approved/rejected"),
+            "{decision}: {err:?}"
+        );
+        assert_eq!(posts(&server.received_requests().await.unwrap()), 0);
+
+        // Forced: no guard read, so the decision check reads the PR itself.
+        let server = decision_server(json!([decided]), reviews.clone()).await;
+        let err = gitea_for(&server).assign(None, true).await.unwrap_err();
+        assert!(
+            matches!(&err, GiteaError::NoReview(m) if m == "PR was already approved/rejected"),
+            "{decision}: {err:?}"
+        );
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(posts(&reqs), 0);
+        assert_eq!(gets_of(&reqs, PR_PATH), 1, "{decision}");
+        assert_eq!(gets_of(&reqs, REVIEWS_PATH), 2, "{decision}");
+
+        let server = decision_server(json!([decided]), reviews).await;
+        let err = gitea_for(&server).assign(None, false).await.unwrap_err();
+        assert!(
+            matches!(&err, GiteaError::NoReview(m) if m == "PR was already approved/rejected"),
+            "{decision}: {err:?}"
+        );
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(posts(&reqs), 0);
+        // The guard's PR read is reused, so the decision costs only the reviews.
+        assert_eq!(gets_of(&reqs, PR_PATH), 1, "{decision}");
+        assert_eq!(gets_of(&reqs, REVIEWS_PATH), 2, "{decision}");
+    }
+}
+
+/// A lone review request with no verdict, a review re-requested after the
+/// verdict, or a verdict a push made stale leaves the review owed: both
+/// proceed past a decision comment. Mutations caught: treating an owed or a
+/// stale gate as decided.
+#[tokio::test]
+async fn approve_and_assign_proceed_while_the_review_is_owed() {
+    let re_requested = json!([
+        review(3, "qam-sle-review", "REQUEST_CHANGES", SHA1_B),
+        review(5, "qam-sle-review", "REQUEST_REVIEW", ""),
+    ]);
+    let stale = json!([review(3, "qam-sle-review", "APPROVED", SHA1_B)]);
+    let lone_request = json!([review(3, "qam-sle-review", "REQUEST_REVIEW", "")]);
+    for (why, reviews) in [
+        ("lone request", lone_request),
+        ("re-requested", re_requested),
+        ("stale", stale),
+    ] {
+        let decided = comment_json(2, &format!("@{GROUP}-review: decline"), 2);
+
+        let server = decision_server(
+            json!([comment_json(1, &assign_marker(USER, GROUP), 1), decided]),
+            reviews.clone(),
+        )
+        .await;
+        gitea_for(&server).approve(None).await.unwrap();
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(posts(&reqs), 1, "{why}");
+        assert_eq!(gets_of(&reqs, REVIEWS_PATH), 2, "{why}: the reviews decide");
+
+        let server = decision_server(json!([decided]), reviews).await;
+        gitea_for(&server).assign(None, false).await.unwrap();
+        assert_eq!(
+            posts(&server.received_requests().await.unwrap()),
+            1,
+            "{why}"
+        );
+    }
+}
+
+/// Reviews that cannot be read as a gate refuse the write rather than guess.
+/// Mutation caught: reading an unknown gate as owed (the approve posts).
+#[tokio::test]
+async fn approve_refuses_when_the_reviews_cannot_tell_the_decision() {
+    let mut no_stale = review(5, "qam-sle-review", "APPROVED", SHA1_A);
+    no_stale.as_object_mut().unwrap().remove("stale");
+    let server = decision_server(
+        json!([
+            comment_json(1, &assign_marker(USER, GROUP), 1),
+            comment_json(2, &format!("@{GROUP}-review: LGTM"), 2),
+        ]),
+        json!([no_stale]),
+    )
+    .await;
+    let err = gitea_for(&server).approve(None).await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "cannot tell whether the PR is already approved/rejected: review 5 has no `stale` field"
+    );
+    assert_eq!(posts(&server.received_requests().await.unwrap()), 0);
+
+    let mut no_stale = review(5, "qam-sle-review", "APPROVED", SHA1_A);
+    no_stale.as_object_mut().unwrap().remove("stale");
+    let server = decision_server(
+        json!([comment_json(2, &format!("@{GROUP}-review: LGTM"), 2)]),
+        json!([no_stale]),
+    )
+    .await;
+    let err = gitea_for(&server).assign(None, false).await.unwrap_err();
+    assert!(matches!(err, GiteaError::UnknownReview(_)), "{err:?}");
+    assert_eq!(posts(&server.received_requests().await.unwrap()), 0);
+}
+
+/// A group Gitea lists as requested but with no review of its own
+/// contradicts itself: refused as unknown on every path, never "decided".
+/// Mutation caught: dropping the listed check (each refusal reads decided).
+#[tokio::test]
+async fn a_listed_group_without_a_review_is_unknown_not_decided() {
+    const WHY: &str = "cannot tell whether the PR is already approved/rejected: \
+        the group is listed as a requested reviewer but has no review";
+    let decided = comment_json(2, &format!("@{GROUP}-review: LGTM"), 2);
+    let server = decision_server(
+        json!([comment_json(1, &assign_marker(USER, GROUP), 1), decided]),
+        json!([]),
+    )
+    .await;
+    let err = gitea_for(&server).approve(None).await.unwrap_err();
+    assert_eq!(err.to_string(), WHY);
+    let err = gitea_for(&server).reject("", None, "").await.unwrap_err();
+    assert_eq!(err.to_string(), WHY);
+    for force in [false, true] {
+        let server = decision_server(json!([decided]), json!([])).await;
+        let err = gitea_for(&server).assign(None, force).await.unwrap_err();
+        assert_eq!(err.to_string(), WHY, "force={force}");
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(posts(&reqs), 0);
+        assert_eq!(gets_of(&reqs, PR_PATH), 1, "force={force}: one PR read");
+    }
+}
+
+/// A long unknown review state reaches the refusal cut to 200 characters, its
+/// newline escaped rather than breaking the line. Mutations caught: passing
+/// the reason through unbounded or with a larger bound, and quoting the state
+/// unescaped (`{other}` for `{other:?}`).
+#[tokio::test]
+async fn an_unknown_review_refusal_is_bounded() {
+    let long = format!("X\nY{}", "a".repeat(1000));
+    let server = decision_server(
+        json!([
+            comment_json(1, &assign_marker(USER, GROUP), 1),
+            comment_json(2, &format!("@{GROUP}-review: LGTM"), 2),
+        ]),
+        json!([review(5, "qam-sle-review", &long, SHA1_A)]),
+    )
+    .await;
+    let err = gitea_for(&server).approve(None).await.unwrap_err();
+    let GiteaError::UnknownReview(why) = &err else {
+        panic!("{err:?}");
+    };
+    assert!(
+        why.starts_with(r#"review 5 has the unknown state "X\nYaaa"#),
+        "{why}"
+    );
+    assert!(!why.contains('\n'), "{why}");
+    let kept: String = why.chars().take(200).collect();
+    assert_eq!(*why, format!("{kept}…[truncated]"));
 }

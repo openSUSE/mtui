@@ -11,9 +11,12 @@
 //! * **decision** — a `@<group>-review: LGTM|approve|decline` comment records a
 //!   decision, but a *re-requested* review (e.g. after a rebuild) supersedes a
 //!   stale decision, so [`Gitea`] only treats the PR as decided when a decision
-//!   comment exists **and** the group is not currently a requested reviewer.
+//!   comment exists **and** the group's reviews (the gate
+//!   [`Gitea::pull_state`] reads) hold a fresh verdict, or no review while the
+//!   group is not listed as a requested reviewer.
 //!
-//! [`Gitea::pull_state`] reads `/pulls/<n>/reviews`, a shape not backed by a recorded response.
+//! [`Gitea::pull_state`] and the decision check read `/pulls/<n>/reviews`, a
+//! shape not backed by a recorded response.
 //!
 //! Comments are ordered by their `updated_at` timestamp (RFC3339 with offset).
 //! [`Gitea::new`] resolves the verify policy via [`HttpClient::from_config`]
@@ -25,6 +28,7 @@ use std::sync::LazyLock;
 use chrono::{DateTime, FixedOffset};
 use mtui_config::Config;
 use mtui_types::Assignment;
+use mtui_types::sanitize::sanitize_external;
 use mtui_types::url_redaction::{host_of, is_loopback};
 use regex::Regex;
 use reqwest::Method;
@@ -177,7 +181,7 @@ fn decision_prefix(group: &str) -> String {
 /// (`@<group>-review: LGTM|approve[d]|decline[d]`).
 ///
 /// Pure over a fetched snapshot; whether it *still* stands is
-/// [`Gitea::has_review`]'s question.
+/// `Gitea::is_done_from`'s question.
 #[must_use]
 fn decision_present(comments: &[Comment], group: &str) -> bool {
     let prefix = decision_prefix(group);
@@ -548,36 +552,61 @@ impl Gitea {
         }
     }
 
-    /// Whether the group's review is currently requested on the PR.
-    ///
-    /// Issues one GET on the PR endpoint. A write op calls this at most once,
-    /// and only when a decision comment exists (see [`decision_present`]).
-    async fn has_review(&self) -> Result<bool, GiteaError> {
-        let pr = self.request(Method::GET, &self.pr, None).await?;
+    /// Whether the group is listed in the PR's `requested_reviewers`. Gitea
+    /// keeps it there after the group's verdict, so this cannot tell a
+    /// decided review from an owed one.
+    fn has_review(&self, pr: &serde_json::Value) -> bool {
         let wanted = format!("{}-review", self.group);
-        Ok(pr
-            .get("requested_reviewers")
+        pr.get("requested_reviewers")
             .and_then(serde_json::Value::as_array)
             .is_some_and(|revs| {
                 revs.iter().any(|d| {
                     d.get("login").and_then(serde_json::Value::as_str) == Some(wanted.as_str())
                 })
-            }))
+            })
     }
 
     /// Whether the group's review is decided *and still stands*, derived from an
-    /// already-fetched comment snapshot.
+    /// already-fetched comment snapshot and, when given, the PR as read.
     ///
     /// The history is append-only, so a review re-requested after a rebuild
     /// supersedes a stale decision comment: "done" needs both a decision marker
-    /// and the group *not* currently a requested reviewer. The latter is checked
-    /// lazily, so no decision means no PR fetch at all.
-    async fn is_done_from(&self, comments: &[Comment]) -> Result<bool, GiteaError> {
+    /// and the group's review gate not owed. A verdict a push made stale is
+    /// owed again. The gate is read lazily, so no decision means no fetch.
+    ///
+    /// # Errors
+    ///
+    /// [`GiteaError::UnknownReview`] when the reviews cannot be read as a gate,
+    /// or the group is listed as requested yet has no review.
+    async fn is_done_from(
+        &self,
+        comments: &[Comment],
+        pr: Option<serde_json::Value>,
+    ) -> Result<bool, GiteaError> {
         if !decision_present(comments, &self.group) {
             return Ok(false);
         }
-        // A decision exists, but a pending re-request supersedes it.
-        Ok(!self.has_review().await?)
+        let (pr, reviews) = match pr {
+            Some(pr) => (pr, self.all_reviews().await?),
+            None => tokio::try_join!(
+                self.request(Method::GET, &self.pr, None),
+                self.all_reviews()
+            )?,
+        };
+        let head = head_sha(&pr, &self.pr)?;
+        let login = format!("{}-review", self.group);
+        match pull_gate(&reviews, &login, &head, pr_closed(&pr)) {
+            PullReviewGate::Known(g) => Ok(g.verdict != PullVerdict::Owed && !g.stale),
+            PullReviewGate::None if self.has_review(&pr) => Err(GiteaError::UnknownReview(
+                "the group is listed as a requested reviewer but has no review".to_owned(),
+            )),
+            // No review of the group at all: nothing re-requested the decision.
+            PullReviewGate::None => Ok(true),
+            PullReviewGate::Unknown(why) => Err(GiteaError::UnknownReview(sanitize_external(
+                &why,
+                Some(MAX_REASON_LEN),
+            ))),
+        }
     }
 
     /// The checks a decision (approve or reject) needs, without posting
@@ -593,7 +622,7 @@ impl Gitea {
                 user: a_user,
             });
         }
-        if self.is_done_from(&comments).await? {
+        if self.is_done_from(&comments, None).await? {
             return Err(GiteaError::NoReview(
                 "PR was already approved/rejected".to_string(),
             ));
@@ -617,7 +646,8 @@ impl Gitea {
     /// # Errors
     ///
     /// [`GiteaError::AssignInvalid`] if the PR is not assigned to the acting
-    /// user; [`GiteaError::NoReview`] if it was already approved/rejected.
+    /// user; [`GiteaError::NoReview`] if it was already approved/rejected;
+    /// [`GiteaError::UnknownReview`] if the group's reviews cannot tell.
     pub async fn approve(&self, other: Option<&str>) -> Result<(), GiteaError> {
         self.approve_checked(other, None).await
     }
@@ -664,6 +694,7 @@ impl Gitea {
     ///
     /// [`GiteaError::AssignInvalid`] if the PR is not assigned to the acting
     /// user; [`GiteaError::NoReview`] if it was already approved/rejected;
+    /// [`GiteaError::UnknownReview`] if the group's reviews cannot tell;
     /// [`GiteaError::DecisionText`] if `reason` or `message` reads as a decision
     /// (nothing is sent).
     pub async fn reject(
@@ -697,20 +728,27 @@ impl Gitea {
     /// # Errors
     ///
     /// [`GiteaError::NoReview`] if no review is requested (and not `force`), or
-    /// the PR was already decided; [`GiteaError::AssignInvalid`] if the PR is
+    /// the PR was already decided; [`GiteaError::UnknownReview`] if the
+    /// group's reviews cannot tell; [`GiteaError::AssignInvalid`] if the PR is
     /// not unassigned (and not `force`); [`GiteaError::InvalidLogin`] if `other`
     /// is not a login.
     pub async fn assign(&self, other: Option<&str>, force: bool) -> Result<(), GiteaError> {
         check_login_override(other)?;
         let a_user = self.acting_user(other).await;
-        if !force && !self.has_review().await? {
-            return Err(GiteaError::NoReview(format!(
-                "There is no review for {}-review",
-                self.group
-            )));
-        }
+        let pr = if force {
+            None
+        } else {
+            let pr = self.request(Method::GET, &self.pr, None).await?;
+            if !self.has_review(&pr) {
+                return Err(GiteaError::NoReview(format!(
+                    "There is no review for {}-review",
+                    self.group
+                )));
+            }
+            Some(pr)
+        };
         let comments = self.load_sorted_comments().await?;
-        if self.is_done_from(&comments).await? {
+        if self.is_done_from(&comments, pr).await? {
             return Err(GiteaError::NoReview(
                 "PR was already approved/rejected".to_string(),
             ));
@@ -901,6 +939,10 @@ impl RawReview {
     }
 }
 
+/// Characters of a gate's reason kept in [`GiteaError::UnknownReview`]: it
+/// can quote a review state Gitea sent.
+const MAX_REASON_LEN: usize = 200;
+
 /// Review pages read before giving up, so a runaway listing stays bounded.
 const MAX_REVIEW_PAGES: u32 = 20;
 
@@ -1047,6 +1089,18 @@ fn head_sha(pr: &serde_json::Value, pr_url: &str) -> Result<String, GiteaError> 
     }
 }
 
+/// Whether the pull request is closed (`None`: Gitea sent no state, or one
+/// other than open/closed).
+fn pr_closed(pr: &serde_json::Value) -> Option<bool> {
+    pr.get("state")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|s| match s {
+            "open" => Some(false),
+            "closed" => Some(true),
+            _ => None,
+        })
+}
+
 fn json_str(value: &serde_json::Value, path: &[&str]) -> Option<String> {
     path.iter()
         .try_fold(value, |v, key| v.get(key))
@@ -1091,19 +1145,11 @@ impl Gitea {
             self.load_sorted_comments(),
         )?;
         let head = head_sha(&pr, &self.pr)?;
-        let closed = pr
-            .get("state")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|s| match s {
-                "open" => Some(false),
-                "closed" => Some(true),
-                _ => None,
-            });
         let login = format!("{}-review", self.group);
         Ok(PullState {
             group: self.group.clone(),
             owner: self.assignee_from_comments(&comments, &self.group),
-            gate: pull_gate(&reviews, &login, &head, closed),
+            gate: pull_gate(&reviews, &login, &head, pr_closed(&pr)),
             created: json_str(&pr, &["created_at"]),
             base: json_str(&pr, &["base", "ref"]),
             head,
