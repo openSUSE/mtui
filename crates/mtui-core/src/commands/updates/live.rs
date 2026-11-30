@@ -10,8 +10,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::{
-    FieldSpec, enrich_shown_with_obs, mark_obs_unavailable, obs_unavailable, partition_obs_rows,
-    render_fields, render_row,
+    FieldSpec, embargo_text, enrich_shown_with_obs, mark_obs_unavailable, obs_unavailable,
+    partition_obs_rows, render_fields, render_row,
 };
 use crate::commands::review_state::{SOURCE_BUDGET, row_cells, until_cancelled};
 use crate::commands::support::one_line;
@@ -384,6 +384,10 @@ pub(super) struct Listing<'a> {
     pub(super) meta: Option<Value>,
     pub(super) total: usize,
     pub(super) truncated: usize,
+    /// The embargo state was asked for: the default layout shows it.
+    pub(super) wants_embargo: bool,
+    /// The dashboard read failed: the call fails with this after the listing.
+    pub(super) embargo_failure: Option<String>,
 }
 
 struct Entry {
@@ -543,20 +547,22 @@ fn name_rows(names: &[String]) -> String {
     out
 }
 
-fn render_entry(entry: &Entry, is_testing: bool, specs: &[&'static FieldSpec]) -> String {
+fn render_entry(entry: &Entry, listing: &TextListing) -> String {
+    let (is_testing, specs) = (listing.is_testing, listing.specs);
     let cells = live_cells(&entry.review);
     if specs.is_empty() {
+        let mut row = render_row(&entry.row, is_testing);
+        if listing.wants_embargo {
+            row.push_str(" embargoed=");
+            row.push_str(&embargo_text(&entry.row));
+        }
         let live = LIVE_KEYS
             .iter()
             .zip(&cells)
             .map(|(k, v)| format!("{k}={v}"))
             .collect::<Vec<_>>()
             .join(" ");
-        format!(
-            "{} {}",
-            render_row(&entry.row, is_testing),
-            one_line(&live, Some(TEXT_LIMIT))
-        )
+        format!("{row} {}", one_line(&live, Some(TEXT_LIMIT)))
     } else {
         let mut block = render_fields(&entry.row, specs);
         for (k, v) in LIVE_KEYS.iter().zip(&cells) {
@@ -796,6 +802,7 @@ struct TextListing<'a> {
     truncated: usize,
     apart_title: &'static str,
     see_dropped: Option<&'static str>,
+    wants_embargo: bool,
 }
 
 fn print_section(session: &mut Session, header: &str, entries: &[&Entry], listing: &TextListing) {
@@ -804,15 +811,17 @@ fn print_section(session: &mut Session, header: &str, entries: &[&Entry], listin
         if i > 0 && !listing.specs.is_empty() {
             session.display.println("");
         }
-        session
-            .display
-            .println(&render_entry(entry, listing.is_testing, listing.specs));
+        session.display.println(&render_entry(entry, listing));
     }
 }
 
-/// The call's result: a failed live read or `-F` read fails it after the
-/// listing, and outranks a cancel.
-fn outcome(classified: &Classified, fields: &FieldFailures) -> CommandResult {
+/// The call's result: the dashboard failure (read first), a failed live read
+/// and a failed `-F` read fail it after the listing, and outrank a cancel.
+fn outcome(
+    classified: &Classified,
+    fields: &FieldFailures,
+    embargo_failure: Option<String>,
+) -> CommandResult {
     let field_failed = &fields.rows;
     let s = &classified.summary;
     let failed: Vec<String> = classified
@@ -821,7 +830,7 @@ fn outcome(classified: &Classified, fields: &FieldFailures) -> CommandResult {
         .filter(|e| e.section == Section::Failed)
         .map(|e| e.review.update.clone())
         .collect();
-    let mut problems = Vec::new();
+    let mut problems: Vec<String> = embargo_failure.into_iter().collect();
     if !failed.is_empty() {
         problems.push(format!(
             "the live read failed for {} shown {}: {}; listed with ?, neither dropped nor \
@@ -873,6 +882,8 @@ pub(super) async fn finish(session: &mut Session, listing: Listing<'_>) -> Comma
         meta,
         total,
         truncated,
+        wants_embargo,
+        embargo_failure,
     } = listing;
     let wanted: Vec<Option<Vec<String>>> =
         shown.iter().map(|row| wanted_groups(row, groups)).collect();
@@ -894,7 +905,7 @@ pub(super) async fn finish(session: &mut Session, listing: Listing<'_>) -> Comma
         .iter()
         .flat_map(|e| e.review.notes.iter().cloned())
         .collect();
-    let result = outcome(&classified, &field_failed);
+    let result = outcome(&classified, &field_failed, embargo_failure);
     if as_json {
         let Classified {
             entries,
@@ -943,6 +954,7 @@ pub(super) async fn finish(session: &mut Session, listing: Listing<'_>) -> Comma
             truncated,
             apart_title,
             see_dropped,
+            wants_embargo,
         };
         print_text(session, &text, &classified, &failures, &notes);
     }

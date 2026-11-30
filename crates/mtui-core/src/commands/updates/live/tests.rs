@@ -1245,3 +1245,161 @@ async fn control_characters_in_an_owner_reach_neither_text_nor_json() {
         }
     }
 }
+
+// ------------------------------------------------------- with --embargoed
+
+/// A dashboard answering `answer` to the incident list, and a session whose
+/// TeReGen, Gitea and OBS are `server` and whose dashboard is that one.
+async fn with_dashboard(
+    server: &MockServer,
+    answer: ResponseTemplate,
+) -> (MockServer, Session, Buffer) {
+    let dashboard = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/incidents"))
+        .respond_with(answer)
+        .mount(&dashboard)
+        .await;
+    let (mut session, buf) = session_at(server);
+    session.config.qem_dashboard_api = format!("{}/api", dashboard.uri());
+    (dashboard, session, buf)
+}
+
+fn slfo_row_with_package(n: u64) -> Value {
+    let mut row = slfo_row(n);
+    row["srcrpms"] = json!(["demo"]);
+    row
+}
+
+/// A dashboard that cannot be read fails `--live --embargoed` after the
+/// listing, in text and in JSON, as it fails the plain listing.
+#[tokio::test]
+async fn an_unread_dashboard_fails_the_live_call() {
+    for json_out in [false, true] {
+        let server = MockServer::start().await;
+        mount_queue(&server, json!([slfo_row(7)])).await;
+        mount_slfo(&server, 7, "open", review("REQUEST_REVIEW"), json!([])).await;
+        let (_dashboard, mut session, buf) =
+            with_dashboard(&server, ResponseTemplate::new(500)).await;
+        let argv: &[&str] = if json_out {
+            &["--live", "--embargoed", "all", "--json"]
+        } else {
+            &["--live", "--embargoed", "all"]
+        };
+        let err = run(&mut session, argv).await.unwrap_err();
+        assert!(
+            matches!(&err, CommandError::Other(m)
+                if m.starts_with("embargo state unknown: the QEM Dashboard could not be read (")),
+            "{json_out}: {err:?}"
+        );
+        let out = buf.contents();
+        if json_out {
+            let doc: Value = serde_json::from_str(&out).expect("one JSON document");
+            assert_eq!(doc["rows"][0]["qem_embargoed"], "unknown", "{out}");
+        } else {
+            assert!(
+                out.starts_with("warning: every embargo state below is unknown"),
+                "{out}"
+            );
+            assert!(out.contains("\nUpdate queue (1):\n"), "{out}");
+        }
+    }
+}
+
+/// The unread dashboard is a failure collected before the live reads, so it
+/// outranks a cancel during them.
+#[tokio::test]
+async fn an_unread_dashboard_outranks_a_cancel() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(7)])).await;
+    let (_dashboard, mut session, _buf) = with_dashboard(&server, ResponseTemplate::new(500)).await;
+    mount_cancel(&server, &mut session).await;
+    let err = run(&mut session, &["--live", "--embargoed", "all"])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CommandError::Other(m)
+            if m.starts_with("embargo state unknown: the QEM Dashboard could not be read (")
+                && m.ends_with("; cancelled after reading 0 of 1 shown row")),
+        "{err:?}"
+    );
+}
+
+/// The default layout shows the embargo state exactly when the plain listing
+/// does: with `--embargoed`, not without.
+#[tokio::test]
+async fn the_live_layout_shows_the_embargo_state_when_asked() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(7)])).await;
+    mount_slfo(&server, 7, "open", review("REQUEST_REVIEW"), json!([])).await;
+    let (_dashboard, mut session, buf) = with_dashboard(&server, ok(json!([]))).await;
+    run(&mut session, &["--live", "--embargoed", "all"])
+        .await
+        .unwrap();
+    let out = buf.contents();
+    let row = line_with(&out, "SUSE:SLFO:1.2:7");
+    assert!(
+        row.contains(
+            " assignee=unassigned embargoed=unknown (the QEM Dashboard lists no incident for \
+             it) owner=- gate=owed"
+        ),
+        "{out}"
+    );
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live"]).await.unwrap();
+    assert!(!buf.contents().contains("embargoed="), "{}", buf.contents());
+}
+
+/// A filter that leaves no row prints the live empty listing: the message and
+/// the untracked line in text, the live document in JSON.
+#[tokio::test]
+async fn an_embargo_filter_leaving_no_row_prints_the_live_empty_listing() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(7)])).await;
+    let (_dashboard, mut session, buf) = with_dashboard(&server, ok(json!([]))).await;
+    run(&mut session, &["--live", "--embargoed", "yes"])
+        .await
+        .unwrap();
+    assert_eq!(
+        buf.contents(),
+        "No updates in the queue match --embargoed yes\nthe untracked list was not read: \
+         mtui cannot list Gitea pull requests, so pull requests TeReGen has not ingested are \
+         not shown\n"
+    );
+    let (_dashboard, mut session, buf) = with_dashboard(&server, ok(json!([]))).await;
+    run(&mut session, &["--live", "--embargoed", "yes", "--json"])
+        .await
+        .unwrap();
+    let doc: Value = serde_json::from_str(&buf.contents()).expect("one JSON document");
+    assert_eq!(doc["summary"]["shown"], 0);
+    assert_eq!(doc["rows"], json!([]));
+    assert_eq!(doc["untracked"], "not_read");
+}
+
+/// The embargo filter runs before the live reads: a row it drops costs no
+/// Gitea or TeReGen read.
+#[tokio::test]
+async fn a_row_the_embargo_filter_drops_is_not_read() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(7), slfo_row_with_package(8)])).await;
+    mount_slfo(&server, 7, "open", review("REQUEST_REVIEW"), json!([])).await;
+    mount_slfo(&server, 8, "open", review("REQUEST_REVIEW"), json!([])).await;
+    let not_embargoed = json!([crate::commands::testkit::qem::incident(
+        8,
+        "products/SLFO",
+        "git",
+        Some(json!(false))
+    )]);
+    let (_dashboard, mut session, buf) = with_dashboard(&server, ok(not_embargoed)).await;
+    run(&mut session, &["--live", "--embargoed", "no"])
+        .await
+        .unwrap();
+    let out = buf.contents();
+    assert!(out.contains("live: read 1 of 1 shown row: "), "{out}");
+    let seen = paths(&server).await;
+    assert!(
+        seen.iter()
+            .all(|p| !p.ends_with("/pulls/7") && !p.contains("SLFO:1.2:7")),
+        "{seen:?}"
+    );
+}

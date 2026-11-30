@@ -441,6 +441,13 @@ row, four rows at a time — and adds its `owner`, `gate`, `since`, `created` an
   `-F` read.
 - Pull requests TeReGen has not ingested yet are not listed: mtui cannot list
   Gitea pull requests, and `--live` says that the untracked list was not read.
+- With `--embargoed` (or `-F Embargoed`) the embargo filter runs first, as in
+  the plain listing: before `--limit`/`--offset` and the row budget, so a row
+  it drops costs no live read. The default layout then shows
+  `embargoed=<state>` before the live cells, a filter that leaves no row
+  prints its message and the untracked line (the empty live document with
+  `--json`), and a dashboard that cannot be read fails the call after the
+  listing, ahead of any live failure and of a cancel.
 
 `--live --json` prints one document, `{"summary", "rows", "held",
 "unsettled", "live_failed", "dropped", "untracked", "notes",

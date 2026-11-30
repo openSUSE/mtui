@@ -523,6 +523,13 @@ and nothing is written there.
   `null`) and the typed read under `review`. It fails the same way. Without
   `live` the tool's output and cost are unchanged. The tool is still
   advertised `read_only: false`; `live` adds only reads.
+  - Together with `embargoed` (or `field: ["Embargoed"]`) the embargo filter
+    runs first, before `limit`/`offset` and the row budget, so a row it drops
+    costs no live read. The default layout shows `embargoed=<state>` before
+    the live cells; a filter that leaves no row gives the empty live document
+    (with `json`) or its message and the untracked line; a dashboard that
+    cannot be read fails the call after the listing, named ahead of any live
+    failure and outranking a cancel.
 
 - The `openqa_overview` and `openqa_jobs` tools hide their operator override
   flags (`--url-openqa`, `--url-dashboard-qam`, `--url-qam`, `--test-pattern`,
