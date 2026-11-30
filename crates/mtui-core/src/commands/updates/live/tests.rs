@@ -2077,3 +2077,31 @@ async fn an_untracked_pull_request_with_a_sha256_head_is_read() {
         "{out}"
     );
 }
+
+/// `-G` compares ignoring case, as Gitea logins do: `-G QAM-SLE` judges a row
+/// listed for qam-sle on that group and finds its holder.
+#[tokio::test]
+async fn g_compares_groups_ignoring_case() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(7)])).await;
+    mount_slfo(
+        &server,
+        7,
+        "open",
+        review("REQUEST_REVIEW"),
+        assigned_to("alice"),
+    )
+    .await;
+    let (mut session, buf) = session_at(&server);
+    run(
+        &mut session,
+        &["--live", "--all-assignees", "-G", "QAM-SLE"],
+    )
+    .await
+    .unwrap();
+    let out = buf.contents();
+    assert!(
+        line_with(&out, "SUSE:SLFO:1.2:7").contains("owner=alice gate=owed"),
+        "{out}"
+    );
+}
