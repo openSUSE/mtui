@@ -1112,6 +1112,43 @@ async fn live_refuses_g_naming_any_automation_group() {
     assert!(paths(&server).await.is_empty());
 }
 
+/// The refusal comes before `--mine` asks Gitea who the token belongs to.
+#[tokio::test]
+#[serial_test::serial(osc_config_env)]
+async fn live_refuses_an_automation_g_before_mine_asks_gitea() {
+    let _guard = NoOscrc::set();
+    let server = MockServer::start().await;
+    get(&server, "/api/v1/user", ok(json!({"login": "alice"}))).await;
+    mount_queue(&server, json!([slfo_row(7)])).await;
+    let (mut session, buf) = session_at(&server);
+    let err = run(&mut session, &["--live", "--mine", "-G", "qam-openqa"])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CommandError::Other(m) if m.contains("-G names an automation group")),
+        "{err:?}"
+    );
+    assert!(buf.contents().is_empty(), "{}", buf.contents());
+    assert!(paths(&server).await.is_empty());
+}
+
+/// An empty `-G` value names no group: `--live -G ""` judges rows as plain
+/// `--live` does.
+#[tokio::test]
+async fn an_empty_g_value_is_ignored() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(7)])).await;
+    mount_slfo(&server, 7, "open", review("REQUEST_REVIEW"), json!([])).await;
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live", "-G", ""]).await.unwrap();
+    let out = buf.contents();
+    let queue = section(&out, "Update queue (1):\n");
+    assert!(
+        line_with(&queue, "SUSE:SLFO:1.2:7").contains("gate=owed"),
+        "{out}"
+    );
+}
+
 /// A failed template status on an approved row is a failed read: the row is
 /// listed with the failures, never dropped, and the call fails.
 #[tokio::test]
