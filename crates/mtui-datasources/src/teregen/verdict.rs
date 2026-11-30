@@ -277,7 +277,8 @@ mod tests {
 
     /// The refusals are a user-facing contract shared by both backends: pin
     /// every one byte for byte. Mutations caught: naming the workflow when no
-    /// finding depends on it, and sending an absent `review` to `commit`.
+    /// finding depends on it (an owed field under `/testing/` does not), and
+    /// sending an absent `review` to `commit`.
     #[test]
     fn each_refusal_renders_its_exact_text() {
         let rrid = || ID.to_owned();
@@ -349,6 +350,16 @@ mod tests {
                  workflow of the loaded template (set_workflow changes it): missing-section \
                  /testing/install; run `report_check --source server`, fix and `commit` the report \
                  first (refusing to approve)",
+            ),
+            (
+                VerdictRefusal::Unfinished {
+                    rrid: rrid(),
+                    workflow: Workflow::Manual,
+                    findings: unanswered(&["/testing/install/verdict"]),
+                },
+                "report document for SUSE:Maintenance:1:56789 still owes 1 error: unanswered \
+                 /testing/install/verdict; run `report_check --source server`, fix and `commit` \
+                 the report first (refusing to approve)",
             ),
             (
                 VerdictRefusal::Unfinished {

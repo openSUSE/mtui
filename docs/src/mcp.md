@@ -805,15 +805,16 @@ and nothing is written there.
   `core` profile). The document does not store it, so the same copy can owe
   sections under one workflow and none under another; each `testing`
   `missing-section` message names the workflow it was judged under, and so
-  does `approve`'s refusal when it lists one. A missing `review` does not
-  depend on the workflow, and `commit` cannot add it: the refusal says to
-  regenerate the document or report it to TeReGen. An install log is a `*.log`
-  file other than `checkers.log`: locally in the install logs directory, read
-  as `commit` collects it (absent or not a directory holds none); on the
-  server in `install_logs/` or `uploads/`, or, from a server that names no
-  directory, an uploaded one. `uploads/` also holds the committed `results/`
-  files, so a `.log` among those counts as well: the warning can miss a report
-  whose only logs are results, never the other way round.
+  does `approve`'s refusal when one of its findings is one, even past the five
+  it lists. A missing `review` does not depend on the workflow, and `commit`
+  cannot add it: the refusal says to regenerate the document or report it to
+  TeReGen. An install log is a `*.log` file other than `checkers.log`: locally
+  in the install logs directory, read as `commit` collects it (absent or not a
+  directory holds none); on the server in `install_logs/` or `uploads/`, or,
+  from a server that names no directory, an uploaded one. `uploads/` also
+  holds the committed `results/` files, so a `.log` among those counts as
+  well: the warning can miss a report whose only logs are results, never the
+  other way round.
 
   With `json: true` the reply is one JSON object, counts first:
 
