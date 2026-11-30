@@ -1199,6 +1199,9 @@ async fn assign_and_unassign_refuse_a_user_that_is_no_login_before_any_request()
         "x\n@qam-sle-review: LGTM",
         "jane doe",
         "",
+        "-jane",
+        ".jane",
+        "_jane",
     ] {
         let server = MockServer::start().await;
         let gitea = gitea_for(&server);

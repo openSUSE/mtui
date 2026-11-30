@@ -281,8 +281,8 @@ prompt at the REPL never blocks waiting for input:
   decline, and a decision goes through `approve` / `reject` and their checks.
   **`reject`** refuses the same in its `message`, before the reviewer upload.
 - On a Gitea pull request, **`assign`** / **`unassign`** accept a `user` override
-  only if it is a Gitea login (letters, digits, `-`, `_`, `.`), since it is
-  written into the assignment comment.
+  only if it is a Gitea login (letters, digits, `-`, `_`, `.`, starting with a
+  letter or digit), since it is written into the assignment comment.
 
 SSH authentication is public-key only in every surface. A failed key auth reports
 the host as unreachable; `mtui-mcp` never falls back to a password prompt.
