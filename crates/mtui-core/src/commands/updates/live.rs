@@ -907,21 +907,37 @@ fn outcome(
 ) -> CommandResult {
     let field_failed = &fields.rows;
     let s = &classified.summary;
-    let failed: Vec<String> = classified
-        .entries
-        .iter()
-        .filter(|e| e.judged.standing == Standing::Failed)
-        .map(|e| e.review.update.clone())
-        .collect();
+    let failed = |untracked: bool| -> Vec<String> {
+        classified
+            .entries
+            .iter()
+            .filter(|e| e.judged.standing == Standing::Failed)
+            .filter(|e| (e.section == Section::Untracked) == untracked)
+            .map(|e| e.review.update.clone())
+            .collect()
+    };
+    let shown_failed = failed(false);
+    let untracked_failed = failed(true);
     let mut problems: Vec<String> = embargo_failure.into_iter().collect();
-    if !failed.is_empty() {
-        problems.push(format!(
-            "the live read failed for {} shown {}: {}; listed with ?, neither dropped nor \
-             counted as free",
-            failed.len(),
-            noun(failed.len()),
-            name_rows(&failed)
-        ));
+    for (names, what) in [
+        (&shown_failed, format!("shown {}", noun(shown_failed.len()))),
+        (
+            &untracked_failed,
+            if untracked_failed.len() == 1 {
+                "untracked pull request".to_owned()
+            } else {
+                "untracked pull requests".to_owned()
+            },
+        ),
+    ] {
+        if !names.is_empty() {
+            problems.push(format!(
+                "the live read failed for {} {what}: {}; listed with ?, neither dropped nor \
+                 counted as free",
+                names.len(),
+                name_rows(names)
+            ));
+        }
     }
     if !field_failed.is_empty() {
         let mut problem = format!(
@@ -979,7 +995,7 @@ pub(super) async fn finish(session: &mut Session, listing: Listing<'_>) -> Comma
     let wanted: Vec<Option<Vec<String>>> =
         shown.iter().map(|row| wanted_groups(row, groups)).collect();
     let (reviews, cancelled) = read_rows(session, &shown, &wanted).await?;
-    let tracked_rows = shown.clone();
+    let tracked = untracked::tracked_numbers(&shown);
     let mut classified = classify_rows(shown, reviews, &wanted, &view, cancelled);
     if cancelled {
         classified.untracked = untracked::Untracked::cancelled();
@@ -991,7 +1007,7 @@ pub(super) async fn finish(session: &mut Session, listing: Listing<'_>) -> Comma
              embargo state is unknown"
         ));
     } else {
-        let found = untracked::find(session, groups, &tracked_rows, untracked::LIMITS).await;
+        let found = untracked::find(session, groups, tracked, untracked::LIMITS).await;
         classified.summary.cancelled |= found.cancelled;
         classify_untracked(&mut classified, found, &view, &untracked_embargo);
     }

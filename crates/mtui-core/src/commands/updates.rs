@@ -277,7 +277,7 @@ impl Command for Updates {
             specs.push(resolve_field("Embargoed")?);
         }
         let wants_embargo = embargo_filter.is_some() || specs.iter().any(|s| s.needs_dashboard);
-        let untracked_embargo = || untracked_embargo_of(wants_embargo, embargo_filter);
+        let untracked_embargo = untracked_embargo_of(wants_embargo, embargo_filter);
         let as_json = args.get_flag("json");
         let live = args.get_flag("live");
         if live && live::names_automation(&review_groups) {
@@ -411,6 +411,26 @@ impl Command for Updates {
         if let Some(note) = &note {
             session.display.println(&format!("note: {note}"));
         }
+        let live_listing =
+            |shown: Vec<Value>, empty_message: Option<String>, embargo_failure: Option<String>| {
+                live::Listing {
+                    shown,
+                    view: live_view(unassigned, args, &assignees),
+                    groups: &review_groups,
+                    is_testing,
+                    specs: &specs,
+                    needs_obs,
+                    as_json,
+                    notice: None,
+                    meta: None,
+                    total: 0,
+                    truncated: 0,
+                    wants_embargo,
+                    embargo_failure,
+                    empty_message,
+                    untracked_embargo: untracked_embargo.clone(),
+                }
+            };
         if rows.is_empty() {
             let empty = if as_json {
                 "[]".to_owned()
@@ -423,27 +443,7 @@ impl Command for Updates {
                 )
             };
             if live {
-                return live::finish(
-                    session,
-                    live::Listing {
-                        shown: Vec::new(),
-                        view: live_view(unassigned, args, &assignees),
-                        groups: &review_groups,
-                        is_testing,
-                        specs: &specs,
-                        needs_obs,
-                        as_json,
-                        notice: None,
-                        meta: None,
-                        total: 0,
-                        truncated: 0,
-                        wants_embargo,
-                        embargo_failure: None,
-                        empty_message: Some(empty),
-                        untracked_embargo: untracked_embargo(),
-                    },
-                )
-                .await;
+                return live::finish(session, live_listing(Vec::new(), Some(empty), None)).await;
             }
             session.display.println(&empty);
             return Ok(());
@@ -499,23 +499,11 @@ impl Command for Updates {
             if live {
                 return live::finish(
                     session,
-                    live::Listing {
-                        shown: Vec::new(),
-                        view: live_view(unassigned, args, &assignees),
-                        groups: &review_groups,
-                        is_testing,
-                        specs: &specs,
-                        needs_obs,
-                        as_json,
-                        notice: None,
-                        meta: None,
-                        total: 0,
-                        truncated: 0,
-                        wants_embargo,
-                        embargo_failure: embargo_failure.as_deref().map(embargo_unread),
-                        empty_message: Some(message),
-                        untracked_embargo: untracked_embargo(),
-                    },
+                    live_listing(
+                        Vec::new(),
+                        Some(message),
+                        embargo_failure.as_deref().map(embargo_unread),
+                    ),
                 )
                 .await;
             }
@@ -539,21 +527,11 @@ impl Command for Updates {
             return live::finish(
                 session,
                 live::Listing {
-                    shown,
-                    view: live_view(unassigned, args, &assignees),
-                    groups: &review_groups,
-                    is_testing,
-                    specs: &specs,
-                    needs_obs,
-                    as_json,
                     notice,
                     meta,
                     total: crushed.total,
                     truncated: crushed.truncated,
-                    wants_embargo,
-                    embargo_failure: embargo_failure.as_deref().map(embargo_unread),
-                    empty_message: None,
-                    untracked_embargo: untracked_embargo(),
+                    ..live_listing(shown, None, embargo_failure.as_deref().map(embargo_unread))
                 },
             )
             .await;

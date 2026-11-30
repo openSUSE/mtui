@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use mtui_datasources::gitea::{DEFAULT_GROUP, OpenPull, open_pulls_page};
 use mtui_datasources::{HttpClient, TeReGen, UpdatesQuery, sanitize_url};
+use mtui_types::url_redaction::sanitize_urls_in_text;
 use mtui_types::{RequestKind, RequestReviewID};
 use serde::Serialize;
 use serde_json::Value;
@@ -113,9 +114,9 @@ impl Untracked {
         }
     }
 
-    fn fail(&mut self, reason: &str) {
+    pub(super) fn fail(&mut self, reason: &str) {
         self.status = Status::Failed;
-        self.reason = Some(one_line(&sanitize_url(reason), Some(TEXT_LIMIT)));
+        self.reason = Some(one_line(&sanitize_urls_in_text(reason), Some(TEXT_LIMIT)));
     }
 
     /// The one line the text listing prints for it, a partial list said so
@@ -127,9 +128,11 @@ impl Untracked {
             Status::Failed => {
                 format!("the untracked list could not be read: {reason}; it is unknown, not empty")
             }
-            Status::Cancelled => {
-                "the untracked list was not read: cancelled; it is unknown, not empty".to_owned()
-            }
+            Status::Cancelled => format!(
+                "the untracked list was cancelled after listing {} open pull requests and \
+                 reading {} of {} candidates; it is unknown, not complete",
+                self.open_read, self.read, self.candidates
+            ),
             Status::Complete | Status::Partial => {
                 let lead = if self.status == Status::Partial {
                     format!("untracked list PARTIAL ({reason}): ")
@@ -194,7 +197,7 @@ fn groups_for(filter: &[String]) -> Vec<String> {
 
 /// The SLFO review ids of TeReGen's rows: an SLFO RRID's pull request is the
 /// one whose number is its review id, as the live read pairs them.
-fn tracked_numbers(rows: &[Value]) -> HashSet<u64> {
+pub(super) fn tracked_numbers(rows: &[Value]) -> HashSet<u64> {
     rows.iter()
         .filter_map(|r| r.get("id").and_then(Value::as_str))
         .filter_map(|id| RequestReviewID::parse(id).ok())
@@ -235,6 +238,9 @@ enum End {
     Last,
     /// Stopped early: why.
     Cut(String),
+    /// A page with pull requests and no `Link` header, as Gitea answers a
+    /// listing that fits on one page: only the count can say it is complete.
+    NoLink,
     /// Failed: why.
     Failed(String),
     Cancelled,
@@ -244,6 +250,9 @@ struct Listed {
     pulls: Vec<OpenPull>,
     /// Entries read, duplicates included.
     entries: usize,
+    /// `X-Total-Count` on the first page that sent one.
+    first_total: Option<u64>,
+    /// `X-Total-Count` on the last page that sent one.
     total: Option<u64>,
     end: End,
 }
@@ -262,6 +271,7 @@ async fn list(
     let mut out = Listed {
         pulls: Vec::new(),
         entries: 0,
+        first_total: None,
         total: None,
         end: End::Last,
     };
@@ -296,6 +306,7 @@ async fn list(
             ));
             return out;
         }
+        out.first_total = out.first_total.or(read.total);
         out.total = read.total.or(out.total);
         out.entries += read.pulls.len();
         let empty = read.pulls.is_empty();
@@ -309,7 +320,7 @@ async fn list(
             Some(false) => return out,
             None if empty => return out,
             None => {
-                out.end = End::Cut("Gitea sent no Link header, so more pages may exist".into());
+                out.end = End::NoLink;
                 return out;
             }
         }
@@ -317,13 +328,13 @@ async fn list(
     out
 }
 
-/// Read the untracked list. `filter` is the `-G` list as given. Never fails
-/// the call itself: a failure is in the summary, for the caller to report
-/// after the listing.
+/// Read the untracked list. `filter` is the `-G` list as given, `tracked` the
+/// review ids the shown rows already pair. Never fails the call itself: a
+/// failure is in the summary, for the caller to report after the listing.
 pub(super) async fn find(
     session: &mut Session,
     filter: &[String],
-    shown_rows: &[Value],
+    mut tracked: HashSet<u64>,
     limits: Limits,
 ) -> Found {
     let repo = session.config.gitea_pulls_repo.clone();
@@ -365,8 +376,7 @@ pub(super) async fn find(
             return Found::summary(summary, false);
         }
     };
-    let mut tracked = tracked_numbers(&testing);
-    tracked.extend(tracked_numbers(shown_rows));
+    tracked.extend(tracked_numbers(&testing));
     let http = match session.http_client() {
         Ok(h) => h,
         Err(e) => {
@@ -391,7 +401,20 @@ pub(super) async fn find(
             return Found::summary(summary, false);
         }
         End::Cut(reason) => cut.push(reason),
-        End::Last => {}
+        End::NoLink if listed.total.is_none() => {
+            cut.push("Gitea sent no Link header and no count, so more pages may exist".to_owned());
+        }
+        End::NoLink | End::Last => {}
+    }
+    if let (Some(first), Some(last)) = (listed.first_total, listed.total)
+        && first != last
+    {
+        // A pull request closed while the pages are read shifts the later
+        // ones back, so one is never listed though nothing repeats.
+        cut.push(format!(
+            "Gitea's count of open pull requests went from {first} to {last} while the pages \
+             were read"
+        ));
     }
     if listed.entries > distinct.len() {
         cut.push(format!(
@@ -422,8 +445,14 @@ pub(super) async fn find(
     summary.read = reads.len();
     summary.not_read = numbers.len() - reads.len();
     if cancelled {
-        cut.push("cancelled before every candidate was read".to_owned());
-    } else if summary.not_read > 0 {
+        summary.status = Status::Cancelled;
+        return Found {
+            summary,
+            reads,
+            cancelled,
+        };
+    }
+    if summary.not_read > 0 {
         cut.push(format!(
             "{} candidate(s) not read past {} kept or {} read",
             summary.not_read, limits.kept, limits.reads
@@ -487,6 +516,7 @@ async fn read_candidates(
         let take = limits
             .batch
             .min(limits.reads - out.len())
+            .min(limits.kept - kept)
             .min(numbers.len() - next);
         let batch: Vec<_> = numbers[next..next + take]
             .iter()
