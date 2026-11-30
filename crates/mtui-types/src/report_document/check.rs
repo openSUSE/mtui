@@ -138,7 +138,24 @@ impl Finding {
     pub const fn severity(&self) -> FindingSeverity {
         self.code.severity()
     }
+
+    /// Whether the finding depends on the workflow it was judged under: a
+    /// `testing` section the workflow needs.
+    #[must_use]
+    pub fn depends_on_workflow(&self) -> bool {
+        self.code == FindingCode::MissingSection && self.pointer.starts_with("/testing/")
+    }
+
+    /// Whether the finding is a `review` section the copy lacks, which no
+    /// tester edit can add.
+    #[must_use]
+    pub fn is_absent_review(&self) -> bool {
+        self.code == FindingCode::MissingSection && self.pointer == REVIEW
+    }
 }
+
+/// The pointer of the `review` section.
+const REVIEW: &str = "/review";
 
 impl Serialize for FindingCode {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -274,7 +291,7 @@ pub fn check(doc: &ReportDocument, workflow: Workflow) -> Vec<Finding> {
         // The parse tolerates its absence; the schema does not.
         out.push(Finding::new(
             FindingCode::MissingSection,
-            "/review",
+            REVIEW,
             "absent: a maintenance or SLFO report carries the source and build-log review",
         ));
     }

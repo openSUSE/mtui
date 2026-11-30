@@ -1164,10 +1164,7 @@ async fn the_content_check_refuses_an_unfinished_document_and_posts_nothing() {
 
     let msg = err.to_string();
     assert!(
-        msg.contains(
-            "still owes 7 errors under the auto workflow of the loaded template \
-             (set_workflow changes it): unanswered /issues/bnc#1276308/reproducer"
-        ),
+        msg.contains("still owes 7 errors: unanswered /issues/bnc#1276308/reproducer"),
         "{msg}"
     );
     assert!(msg.contains(" and 2 more;"), "{msg}");
