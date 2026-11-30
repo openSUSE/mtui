@@ -13,16 +13,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `report_check` lists what the report document still owes before it can be
   approved: owed fields left `null` or blank (`unanswered`), a
   `testing.install`/`testing.regression` the workflow needs or a `review` a
-  maintenance or SLFO copy lacks (`missing-section`), a `PASSED` report over a `FAILED` part
-  (`contradiction`) and a `FAILED` one without a comment (`reject-reason`),
-  plus warnings for install rows that show no update, a kernel regression
-  comment of only the export's block, `openqa_overview` rows still running
-  and install checks without an install log. `--source server` checks
-  TeReGen's stored copy, the one `approve` reads; a failed read fails the
-  command. The workflow is the loaded template's (`set_workflow`), and each
-  `missing-section` names it. `--json` prints one object with the counts
-  first and at most 50 findings, every error before any warning, with how
-  many of each were left out. **MCP schema note:** new read-only tool
+  maintenance or SLFO copy lacks (`missing-section`), a `PASSED` report over a
+  `FAILED` part (`contradiction`) and a `FAILED` one without a comment
+  (`reject-reason`), plus warnings for install rows that show no update, a
+  kernel regression comment of only the export's block, `openqa_overview` rows
+  still running and install checks without an install log. `--source server`
+  checks TeReGen's stored copy, the one `approve` reads; a failed read fails
+  the command. The workflow is the loaded template's (`set_workflow`), and
+  each `testing` `missing-section` names it. `--json` prints one object with
+  the counts first and at most 50 findings, every error before any warning,
+  with how many of each were left out. **MCP schema note:** new read-only tool
   `report_check` with `source`, `json`, `template` and `all_templates`.
 - `openqa_jobs --history N` (0-50, default 0: off) adds one indented line
   under each listed red row: how the job's scenario (`DISTRI`, `VERSION`,
@@ -204,13 +204,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - The MCP `core` profile includes `set_workflow`: `approve`'s refusal under
   `[report] approve_check` names it as the way to judge a report under
   another workflow.
-- `approve` can refuse a report that still owes something: with the new
-  config key `[report] approve_check = true` (off by default; `config set
+- `approve` can refuse a report that still owes something: with the new config
+  key `[report] approve_check = true` (off by default; `config set
   report_approve_check true`) it refuses while TeReGen's copy of the report
-  document has a `report_check` error, naming up to five findings and the
-  workflow they were judged under, and posts nothing. It checks the document
-  the verdict gate already reads, on OBS and Gitea, so no extra request is
-  made; warnings never refuse, `reject` is unchanged, and a Product
+  document has a `report_check` error, naming up to five findings, and posts
+  nothing. A missing `testing` section names the workflow it was judged under
+  and `set_workflow`; a copy without `review` says to regenerate the document
+  or report it to TeReGen, since `commit` cannot add the section. It checks
+  the document the verdict gate already reads, on OBS and Gitea, so no extra
+  request is made; warnings never refuse, `reject` is unchanged, and a Product
   Increment is not checked. With the key off `approve` behaves as before.
 - `commit` prints `report_check: <n> errors, <m> warnings` (plural nouns at
   any count) after the document is stored, from the same check as

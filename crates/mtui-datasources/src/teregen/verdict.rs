@@ -92,11 +92,12 @@ pub enum VerdictRefusal {
     /// The document still owes a `report_check` error; only with the opt-in
     /// content check.
     #[error(
-        "report document for {rrid} still owes {count} under the {workflow} workflow of the \
-         loaded template (set_workflow changes it): {named}; run `report_check --source \
-         server`, fix and `commit` the report first (refusing to approve)",
+        "report document for {rrid} still owes {count}{under}: {named}; {hint} (refusing to \
+         approve)",
         count = owed_count(.findings.len()),
-        named = Named(.findings)
+        under = Under(*.workflow, .findings),
+        named = Named(.findings),
+        hint = Hint(.findings)
     )]
     Unfinished {
         /// The report the document belongs to.
@@ -119,6 +120,45 @@ pub enum VerdictRefusal {
 
 fn owed_count(n: usize) -> String {
     format!("{n} {}", if n == 1 { "error" } else { "errors" })
+}
+
+/// The workflow clause, only when a finding depends on the workflow.
+struct Under<'a>(Workflow, &'a [Finding]);
+
+impl fmt::Display for Under<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.1.iter().any(Finding::depends_on_workflow) {
+            write!(
+                f,
+                " under the {} workflow of the loaded template (set_workflow changes it)",
+                self.0
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// What can clear the findings: a fix and `commit` for what a tester can
+/// edit; for an absent `review`, which `commit` cannot add, a new document.
+struct Hint<'a>(&'a [Finding]);
+
+impl fmt::Display for Hint<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let absent_review = self.0.iter().any(Finding::is_absent_review);
+        if self.0.iter().any(|x| !x.is_absent_review()) {
+            f.write_str("run `report_check --source server`, fix and `commit` the report first")?;
+            if absent_review {
+                f.write_str("; ")?;
+            }
+        }
+        if absent_review {
+            f.write_str(
+                "the server copy has no review section, which `commit` cannot add: regenerate \
+                 the document or report it to TeReGen",
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// The first [`MAX_NAMED`] findings as `code pointer`, one printable line.
@@ -226,8 +266,18 @@ mod tests {
             .collect()
     }
 
+    /// A `missing-section` finding at `pointer`, as the check reports it.
+    fn missing(pointer: &str) -> Finding {
+        Finding {
+            code: mtui_types::report_document::check::FindingCode::MissingSection,
+            pointer: pointer.to_owned(),
+            message: "absent".to_owned(),
+        }
+    }
+
     /// The refusals are a user-facing contract shared by both backends: pin
-    /// every one byte for byte.
+    /// every one byte for byte. Mutations caught: naming the workflow when no
+    /// finding depends on it, and sending an absent `review` to `commit`.
     #[test]
     fn each_refusal_renders_its_exact_text() {
         let rrid = || ID.to_owned();
@@ -274,8 +324,7 @@ mod tests {
                     workflow: Workflow::Auto,
                     findings: unanswered(&["/verdict"]),
                 },
-                "report document for SUSE:Maintenance:1:56789 still owes 1 error under the auto \
-                 workflow of the loaded template (set_workflow changes it): unanswered \
+                "report document for SUSE:Maintenance:1:56789 still owes 1 error: unanswered \
                  /verdict; run `report_check --source server`, fix and `commit` the report first \
                  (refusing to approve)",
             ),
@@ -285,11 +334,42 @@ mod tests {
                     workflow: Workflow::Manual,
                     findings: unanswered(&["/a\nforged", "/b", "/c", "/d", "/e", "/f", "/g"]),
                 },
-                "report document for SUSE:Maintenance:1:56789 still owes 7 errors under the \
-                 manual workflow of the loaded template (set_workflow changes it): unanswered \
-                 /a forged, unanswered /b, unanswered /c, unanswered /d, unanswered /e and 2 more; run \
-                 `report_check --source server`, fix and `commit` the report first (refusing to \
-                 approve)",
+                "report document for SUSE:Maintenance:1:56789 still owes 7 errors: unanswered \
+                 /a forged, unanswered /b, unanswered /c, unanswered /d, unanswered /e and 2 more; \
+                 run `report_check --source server`, fix and `commit` the report first (refusing \
+                 to approve)",
+            ),
+            (
+                VerdictRefusal::Unfinished {
+                    rrid: rrid(),
+                    workflow: Workflow::Manual,
+                    findings: vec![missing("/testing/install")],
+                },
+                "report document for SUSE:Maintenance:1:56789 still owes 1 error under the manual \
+                 workflow of the loaded template (set_workflow changes it): missing-section \
+                 /testing/install; run `report_check --source server`, fix and `commit` the report \
+                 first (refusing to approve)",
+            ),
+            (
+                VerdictRefusal::Unfinished {
+                    rrid: rrid(),
+                    workflow: Workflow::Auto,
+                    findings: vec![missing("/review")],
+                },
+                "report document for SUSE:Maintenance:1:56789 still owes 1 error: missing-section \
+                 /review; the server copy has no review section, which `commit` cannot add: \
+                 regenerate the document or report it to TeReGen (refusing to approve)",
+            ),
+            (
+                VerdictRefusal::Unfinished {
+                    rrid: rrid(),
+                    workflow: Workflow::Kernel,
+                    findings: [unanswered(&["/verdict"]), vec![missing("/review")]].concat(),
+                },
+                "report document for SUSE:Maintenance:1:56789 still owes 2 errors: unanswered \
+                 /verdict, missing-section /review; run `report_check --source server`, fix and \
+                 `commit` the report first; the server copy has no review section, which `commit` \
+                 cannot add: regenerate the document or report it to TeReGen (refusing to approve)",
             ),
             (
                 VerdictRefusal::NoComment { rrid: rrid() },
