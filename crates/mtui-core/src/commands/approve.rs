@@ -1676,25 +1676,30 @@ mod tests {
         }
 
         /// A head Gitea sent malformed is no verdict: nothing is approved, with
-        /// or without a pin. Mutation caught: `BadHead` passing as `Ok(None)`,
-        /// which posts an unpinned LGTM.
+        /// or without a pin. Mutations caught: `BadHead` passing as `Ok(None)`,
+        /// which posts an unpinned LGTM; passing as the `--accept-head` value.
         #[tokio::test]
         async fn a_malformed_pr_head_verdict_approves_nothing() {
-            let gitea = gitea_approving(NEW).await;
-            let teregen = teregen_expecting(0).await;
-            let verdict = HashCheck::BadHead(format!(
-                "Gitea API call failed: {}/pulls/1 - malformed head.sha",
-                gitea.uri()
-            ));
-            let (mut session, _tmp) = gitea_session(verdict, &gitea.uri(), &teregen);
+            for args in [&[][..], &["--accept-head", NEW][..]] {
+                let gitea = gitea_approving(NEW).await;
+                let teregen = teregen_expecting(0).await;
+                let verdict = HashCheck::BadHead(format!(
+                    "Gitea API call failed: {}/pulls/1 - malformed head.sha",
+                    gitea.uri()
+                ));
+                let (mut session, _tmp) = gitea_session(verdict, &gitea.uri(), &teregen);
 
-            let err = Approve
-                .call(&mut session, &matches(&Approve, &[]))
-                .await
-                .unwrap_err();
+                let err = Approve
+                    .call(&mut session, &matches(&Approve, args))
+                    .await
+                    .unwrap_err();
 
-            assert!(err.to_string().contains("malformed head.sha"), "{err}");
-            assert_eq!(approvals(&gitea).await, 0);
+                assert!(
+                    err.to_string().contains("malformed head.sha"),
+                    "{args:?}: {err}"
+                );
+                assert_eq!(approvals(&gitea).await, 0, "{args:?}");
+            }
         }
 
         #[tokio::test]
