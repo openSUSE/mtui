@@ -2084,4 +2084,59 @@ async fn scenario_history_refuses_a_reply_without_a_job_list() {
         err,
         "openQA/Dashboard request failed: openQA sent no job list"
     );
+
+    // A later page without a list fails the read too, not only the first.
+    let paged = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/jobs"))
+        .and(query_param_is_missing("before"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jobs": [build_job(10, "A", "64bit", "passed", "done")]
+        })))
+        .mount(&paged)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/jobs"))
+        .and(query_param("before", "10"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .mount(&paged)
+        .await;
+    let err = scenario_history(
+        &oqa_client(&paged.uri()),
+        &history_scenario(),
+        &own(&[":own"]),
+        5,
+    )
+    .await
+    .expect_err("no job list on page 2")
+    .to_string();
+    assert_eq!(
+        err,
+        "openQA/Dashboard request failed: openQA sent no job list"
+    );
+}
+
+/// An empty first page lists not even the update's own job of the scenario,
+/// so it is an error, not an empty history.
+#[tokio::test]
+async fn scenario_history_refuses_an_empty_first_page() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/jobs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "jobs": [] })))
+        .mount(&server)
+        .await;
+    let err = scenario_history(
+        &oqa_client(&server.uri()),
+        &history_scenario(),
+        &own(&[":own"]),
+        5,
+    )
+    .await
+    .expect_err("empty first page")
+    .to_string();
+    assert_eq!(
+        err,
+        "openQA/Dashboard request failed: openQA listed no job of the scenario"
+    );
 }
