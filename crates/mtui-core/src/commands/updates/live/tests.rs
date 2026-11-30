@@ -7,7 +7,7 @@ use serde_json::json;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-const HEAD: &str = "0123456789abcdef0123";
+const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 
 fn ts(day: u32) -> String {
     format!("2026-01-{day:02}T00:00:00+00:00")
