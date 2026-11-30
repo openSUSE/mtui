@@ -508,21 +508,21 @@ and nothing is written there.
   groups its own review groups also name (all of them when the row names
   none); without `review_group`, on the qam groups TeReGen lists it for.
   Automation groups (`qam-auto`, `qam-openqa`) never count, and the call is
-  refused, before any request, when `review_group` names one. The
-  output starts with the summary (`live: read N of M shown rows: …`), the
-  `dropped N rows whose verdict is no longer owed: …` line in the unassigned
-  and `mine` views, and the line saying the untracked list was not read, so a
-  capped reply keeps them; each row's live cells are one bounded line. Rows
-  held by someone the view does not admit, rows not concluded (no review of
-  a group, or groups that disagree) and rows whose read failed are listed
-  apart; a failed read makes the call a tool error carrying the listing and
-  naming those rows. With `json: true` it is one document, `{"summary",
-  "rows", "held", "unsettled", "live_failed", "dropped", "untracked",
-  "notes", "truncation"?}`; each row's `live` object carries `standing`,
-  `owner`, `gate`, `since`, `created` and `template` as the row shows them
-  (unknown is `null`) and the typed read under `review`. It fails the same
-  way. Without `live` the tool's output and cost are unchanged. The tool is
-  still advertised `read_only: false`; `live` adds only reads.
+  refused, before any request, when `review_group` names one. The output
+  starts with the summary (`live: read N of M shown rows: …`), the `dropped N
+  rows whose verdict is no longer owed: …` line in the unassigned and `mine`
+  views, and the line saying the untracked list was not read, so a capped
+  reply keeps them; each row's live cells are one bounded line. Rows held by
+  someone the view does not admit, rows not concluded (no review of a group,
+  or groups that disagree) and rows whose read failed are listed apart; a
+  failed read makes the call a tool error carrying the listing and naming
+  those rows. With `json: true` it is one document, `{"summary", "rows",
+  "held", "unsettled", "live_failed", "dropped", "untracked", "notes",
+  "truncation"?}`; each row's `live` object carries `standing`, `owner`,
+  `gate`, `since`, `created` and `template` as the row shows them (unknown is
+  `null`) and the typed read under `review`. It fails the same way. Without
+  `live` the tool's output and cost are unchanged. The tool is still
+  advertised `read_only: false`; `live` adds only reads.
 
 - The `openqa_overview` and `openqa_jobs` tools hide their operator override
   flags (`--url-openqa`, `--url-dashboard-qam`, `--url-qam`, `--test-pattern`,

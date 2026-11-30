@@ -254,7 +254,11 @@ impl Command for Updates {
         let review_groups: Vec<String> = {
             let mut seen = HashSet::new();
             args.get_many::<String>("review_group")
-                .map(|v| v.filter(|g| seen.insert((*g).clone())).cloned().collect())
+                .map(|v| {
+                    v.filter(|g| !g.is_empty() && seen.insert((*g).clone()))
+                        .cloned()
+                        .collect()
+                })
                 .unwrap_or_default()
         };
         // Resolved up front so a typo errors before any query.
