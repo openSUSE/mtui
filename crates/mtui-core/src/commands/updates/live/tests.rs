@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::super::Updates;
 use super::*;
 use crate::command::Command;
@@ -1064,26 +1066,28 @@ async fn mount_listing_linking(
     pulls: Value,
     total: u64,
 ) {
+    // As Gitea links: next and last while a later page exists, first and prev
+    // past the first page, and no `Link` header for a single page.
     let at = |p: u32| format!("<{link_base}{PULLS}?limit=50&page={p}&sort=oldest&state=open>");
-    let link = if page < last {
-        format!("{}; rel=\"next\",{}; rel=\"last\"", at(page + 1), at(last))
-    } else {
-        format!(
-            "{}; rel=\"first\",{}; rel=\"prev\"",
-            at(1),
-            at(last.max(2) - 1)
-        )
-    };
+    let mut links = Vec::new();
+    if page < last {
+        links.push(format!("{}; rel=\"next\"", at(page + 1)));
+        links.push(format!("{}; rel=\"last\"", at(last)));
+    }
+    if page > 1 {
+        links.push(format!("{}; rel=\"first\"", at(1)));
+        links.push(format!("{}; rel=\"prev\"", at(page.min(last) - 1)));
+    }
+    let mut response = ok(pulls).insert_header("X-Total-Count", total.to_string().as_str());
+    if !links.is_empty() {
+        response = response.insert_header("Link", links.join(",").as_str());
+    }
     Mock::given(method("GET"))
         .and(path(PULLS))
         .and(query_param("state", "open"))
         .and(query_param("sort", "oldest"))
         .and(query_param("page", page.to_string()))
-        .respond_with(
-            ok(pulls)
-                .insert_header("Link", link.as_str())
-                .insert_header("X-Total-Count", total.to_string().as_str()),
-        )
+        .respond_with(response)
         .mount(server)
         .await;
 }
@@ -1122,7 +1126,8 @@ async fn untracked_server(gate_12: &str) -> MockServer {
 }
 
 /// The untracked pull request is listed apart with its live cells; the
-/// tracked one, the draft and the one for another group are not read.
+/// tracked one is read once, as the shown row, and the draft and the one for
+/// another group are not read.
 #[tokio::test]
 async fn an_untracked_pull_request_is_listed_and_read() {
     let server = untracked_server("REQUEST_REVIEW").await;
@@ -1144,7 +1149,15 @@ async fn an_untracked_pull_request_is_listed_and_read() {
     );
     let row = line_with(&untracked, "/products/SLFO/pulls/12");
     assert!(row.contains("owner=- gate=owed"), "{out}");
+    assert!(!untracked.contains("/pulls/7"), "{out}");
     let seen = paths(&server).await;
+    assert_eq!(
+        seen.iter()
+            .filter(|p| *p == "/api/v1/repos/products/SLFO/pulls/7")
+            .count(),
+        1,
+        "the tracked pull request is read once, as a shown row: {seen:?}"
+    );
     for absent in ["/pulls/13", "/pulls/14"] {
         assert!(
             seen.iter().all(|p| !p.ends_with(absent)),
@@ -1225,7 +1238,8 @@ async fn a_listing_without_link_headers_is_partial() {
     let out = buf.contents();
     assert!(
         out.contains(
-            "untracked list PARTIAL (Gitea sent no Link header, so more pages may exist): 1 of ?"
+            "untracked list PARTIAL (Gitea sent no Link header and no count, so more pages may \
+             exist): 1 of ?"
         ),
         "{out}"
     );
@@ -1303,7 +1317,10 @@ async fn a_cancel_between_pages_stops_the_listing() {
         let err = run(&mut session, &["--live"]).await.unwrap_err();
         let out = buf.contents();
         assert!(
-            out.contains("the untracked list was not read: cancelled; it is unknown, not empty"),
+            out.contains(
+                "the untracked list was cancelled after listing 1 open pull requests and \
+                 reading 0 of 0 candidates; it is unknown, not complete"
+            ),
             "{out}"
         );
         if with_failure {
@@ -1490,7 +1507,7 @@ async fn reading_stops_at_the_kept_cap_and_counts_the_rest() {
         .collect();
     mount_listing(&server, 1, 1, json!(pulls), 3).await;
     let (mut session, _buf) = untracked_session(&server);
-    let found = untracked::find(&mut session, &[], &[], limits(30, 1, 10, 10_000)).await;
+    let found = untracked::find(&mut session, &[], HashSet::new(), limits(30, 1, 10, 10_000)).await;
     let read: Vec<u64> = found.reads.iter().map(|c| c.number).collect();
     assert_eq!(read, [13, 12]);
     assert_eq!(found.summary.not_read, 1);
@@ -1499,7 +1516,7 @@ async fn reading_stops_at_the_kept_cap_and_counts_the_rest() {
         found.summary.reason.as_deref(),
         Some("1 candidate(s) not read past 1 kept or 10 read")
     );
-    let found = untracked::find(&mut session, &[], &[], limits(30, 10, 2, 10_000)).await;
+    let found = untracked::find(&mut session, &[], HashSet::new(), limits(30, 10, 2, 10_000)).await;
     assert_eq!(found.reads.len(), 2);
     assert_eq!(found.summary.not_read, 1);
 }
@@ -1514,7 +1531,7 @@ async fn the_listing_stops_at_its_cap_budget_and_unreadable_entries() {
         mount_listing(&server, page, 9, json!([]), 0).await;
     }
     let (mut session, _buf) = untracked_session(&server);
-    let found = untracked::find(&mut session, &[], &[], limits(2, 10, 10, 10_000)).await;
+    let found = untracked::find(&mut session, &[], HashSet::new(), limits(2, 10, 10, 10_000)).await;
     assert_eq!(found.summary.status, untracked::Status::Partial);
     assert_eq!(
         found.summary.reason.as_deref(),
@@ -1529,7 +1546,7 @@ async fn the_listing_stops_at_its_cap_budget_and_unreadable_entries() {
         .mount(&slow)
         .await;
     let (mut session, _buf) = untracked_session(&slow);
-    let found = untracked::find(&mut session, &[], &[], limits(30, 10, 10, 300)).await;
+    let found = untracked::find(&mut session, &[], HashSet::new(), limits(30, 10, 10, 300)).await;
     assert_eq!(found.summary.status, untracked::Status::Failed);
     assert_eq!(
         found.summary.reason.as_deref(),
@@ -1547,7 +1564,13 @@ async fn the_listing_stops_at_its_cap_budget_and_unreadable_entries() {
     )
     .await;
     let (mut session, _buf) = untracked_session(&broken);
-    let found = untracked::find(&mut session, &[], &[], limits(30, 10, 10, 10_000)).await;
+    let found = untracked::find(
+        &mut session,
+        &[],
+        HashSet::new(),
+        limits(30, 10, 10, 10_000),
+    )
+    .await;
     assert_eq!(found.summary.status, untracked::Status::Failed);
     assert_eq!(
         found.summary.reason.as_deref(),
@@ -2103,5 +2126,205 @@ async fn g_compares_groups_ignoring_case() {
     assert!(
         line_with(&out, "SUSE:SLFO:1.2:7").contains("owner=alice gate=owed"),
         "{out}"
+    );
+}
+
+// ----------------------------------------------- listing review follow-ups
+
+/// A reason with an `@` but no URL is kept whole, not cut at the `@`.
+#[test]
+fn an_untracked_failure_reason_with_an_at_sign_is_kept() {
+    let reason = "decoding pull requests: unknown reviewer bot@example at line 1";
+    let mut failed = untracked::Untracked::not_read("");
+    failed.fail(reason);
+    assert_eq!(failed.reason.as_deref(), Some(reason));
+}
+
+/// A pull request closed on an earlier page shifts the later ones back, so one
+/// open pull request is never listed while the count drops to match: the
+/// count changing between pages makes the list partial.
+#[tokio::test]
+async fn a_count_that_changes_between_pages_is_partial() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([])).await;
+    let pull = |n| open_pull(n, false, &["reviewer-a"]);
+    mount_listing(&server, 1, 2, json!([pull(10), pull(11)]), 4).await;
+    mount_listing(&server, 2, 2, json!([pull(13)]), 3).await;
+    let (mut session, buf) = untracked_session(&server);
+    run(&mut session, &["--live"]).await.unwrap();
+    assert!(
+        buf.contents().contains(
+            "untracked list PARTIAL (Gitea's count of open pull requests went from 4 to 3 \
+             while the pages were read): 3 of 3"
+        ),
+        "{}",
+        buf.contents()
+    );
+}
+
+/// One page and no `Link` header, as Gitea sends a listing that fits on one
+/// page: the count settles it, so the list is complete.
+#[tokio::test]
+async fn a_single_page_whose_count_matches_is_complete() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([])).await;
+    mount_listing(
+        &server,
+        1,
+        1,
+        json!([open_pull(13, false, &["reviewer-a"])]),
+        1,
+    )
+    .await;
+    let (mut session, buf) = untracked_session(&server);
+    run(&mut session, &["--live"]).await.unwrap();
+    assert!(
+        buf.contents()
+            .contains("\nuntracked list: 1 of 1 open pull requests in products/SLFO listed;"),
+        "{}",
+        buf.contents()
+    );
+}
+
+/// A failed read of an untracked pull request is not called a shown row.
+#[tokio::test]
+async fn a_failed_untracked_read_is_named_as_untracked() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([])).await;
+    mount_slfo(&server, 12, "open", Value::Null, json!([])).await;
+    mount_listing(
+        &server,
+        1,
+        1,
+        json!([open_pull(12, false, &["qam-sle-review"])]),
+        1,
+    )
+    .await;
+    let (mut session, _buf) = untracked_session(&server);
+    let err = run(&mut session, &["--live"]).await.unwrap_err();
+    assert!(
+        matches!(&err, CommandError::Other(m) if *m == format!(
+            "the live read failed for 1 untracked pull request: {}/products/SLFO/pulls/12; \
+             listed with ?, neither dropped nor counted as free",
+            server.uri()
+        )),
+        "{err:?}"
+    );
+}
+
+/// An unread dashboard is named ahead of a failed untracked read.
+#[tokio::test]
+async fn an_unread_dashboard_is_named_ahead_of_an_untracked_failure() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(7)])).await;
+    mount_slfo(&server, 7, "open", review("REQUEST_REVIEW"), json!([])).await;
+    mount_slfo(&server, 12, "open", Value::Null, json!([])).await;
+    mount_listing(
+        &server,
+        1,
+        1,
+        json!([open_pull(12, false, &["qam-sle-review"])]),
+        1,
+    )
+    .await;
+    let (_dashboard, mut session, _buf) = with_dashboard(&server, ResponseTemplate::new(500)).await;
+    session.config.gitea_pulls_repo = "products/SLFO".to_owned();
+    let err = run(&mut session, &["--live", "--embargoed", "all"])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CommandError::Other(m)
+            if m.starts_with("embargo state unknown: the QEM Dashboard could not be read (")
+                && m.contains("); the live read failed for 1 untracked pull request: ")),
+        "{err:?}"
+    );
+}
+
+/// `--embargoed no` reads no untracked list; `unknown` and `-F Embargoed`
+/// read it and show the unknown state.
+#[tokio::test]
+async fn the_untracked_list_follows_each_embargo_filter() {
+    let (server, _dashboard, mut session, buf) = untracked_with_dashboard().await;
+    run(&mut session, &["--live", "--embargoed", "no"])
+        .await
+        .unwrap();
+    assert!(
+        buf.contents().contains(
+            "\nthe untracked list was not read: --embargoed no keeps no untracked pull request:"
+        ),
+        "{}",
+        buf.contents()
+    );
+    assert!(paths(&server).await.iter().all(|p| p != PULLS));
+    for argv in [
+        &["--live", "--embargoed", "unknown"][..],
+        &["--live", "-F", "Embargoed"],
+    ] {
+        let (_server, _dashboard, mut session, buf) = untracked_with_dashboard().await;
+        run(&mut session, argv).await.unwrap();
+        let out = buf.contents();
+        assert!(
+            line_with(&out, "/products/SLFO/pulls/12")
+                .contains("pulls/12 embargoed=unknown (no QEM Dashboard incident can be paired"),
+            "{argv:?}: {out}"
+        );
+    }
+}
+
+/// Reading stops exactly at the kept cap, even inside a batch.
+#[tokio::test]
+async fn reading_stops_exactly_at_the_kept_cap() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([])).await;
+    for n in [11, 12, 13] {
+        mount_slfo(&server, n, "open", review("REQUEST_REVIEW"), json!([])).await;
+    }
+    let pulls: Vec<Value> = [11, 12, 13]
+        .iter()
+        .map(|n| open_pull(*n, false, &["qam-sle-review"]))
+        .collect();
+    mount_listing(&server, 1, 1, json!(pulls), 3).await;
+    let (mut session, _buf) = untracked_session(&server);
+    let mut caps = limits(30, 2, 10, 10_000);
+    caps.batch = 4;
+    let found = untracked::find(&mut session, &[], HashSet::new(), caps).await;
+    assert_eq!(found.reads.len(), 2);
+    assert_eq!(found.summary.not_read, 1);
+}
+
+/// A cancel during the candidate reads reports the list as cancelled, as a
+/// cancel during the listing does, with what was read so far.
+#[tokio::test]
+async fn a_cancel_during_the_reads_is_cancelled() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([])).await;
+    mount_slfo(&server, 13, "open", review("REQUEST_REVIEW"), json!([])).await;
+    let pulls: Vec<Value> = [12, 13]
+        .iter()
+        .map(|n| open_pull(*n, false, &["qam-sle-review"]))
+        .collect();
+    mount_listing(&server, 1, 1, json!(pulls), 2).await;
+    let (mut session, _buf) = untracked_session(&server);
+    let token = tokio_util::sync::CancellationToken::new();
+    session.set_cancel_token(token.clone());
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/products/SLFO/pulls/12"))
+        .respond_with(CancelOnRequest { token })
+        .mount(&server)
+        .await;
+    let found = untracked::find(
+        &mut session,
+        &[],
+        HashSet::new(),
+        limits(30, 10, 10, 10_000),
+    )
+    .await;
+    assert!(found.cancelled);
+    assert_eq!(found.summary.status, untracked::Status::Cancelled);
+    assert_eq!(found.reads.len(), 1);
+    assert_eq!(
+        found.summary.line(),
+        "the untracked list was cancelled after listing 2 open pull requests and reading 1 \
+         of 2 candidates; it is unknown, not complete"
     );
 }

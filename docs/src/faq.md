@@ -452,18 +452,24 @@ row, four rows at a time — and adds its `owner`, `gate`, `since`, `created` an
 - Each candidate is read like a shown row, newest first; one whose verdict
   was already given is dropped and counted, the rest are listed under
   `Untracked`. Drafts are not part of the list; how many were skipped is
-  said. Reading stops once 20 candidates still owe a verdict or 60 were read
-  (a given verdict does not use up the room of an owed one), and the line
-  counts the candidates not read.
+  said. Reading stops once exactly 20 candidates still owe a verdict, or 60
+  were read (a given verdict does not use up the room of an owed one), and
+  the line counts the candidates not read. An untracked pull request whose
+  live read names a holder is still listed, under `Untracked` with its owner,
+  in the unassigned and `--mine` views too.
 - The listing asks Gitea for the oldest pull requests first, so one opened
   while the pages are read is appended instead of shifting them, and reads at
-  most 30 pages of 50 within one source's time budget. A list cut short by
-  the page cap, a missing `Link` header, a pull request listed twice or a
-  count short of Gitea's `X-Total-Count` says `PARTIAL` and why. A listing or
-  a TeReGen testing list that cannot be read is "unknown, not empty" and
-  fails the command after the output; a cancel between pages leaves it
-  unread. Without the setting `--live` says the untracked list was not read
-  and why.
+  most 30 pages of 50 within one source's time budget; past that cap the
+  newest pull requests are the ones not listed. A list cut short by the page
+  cap, a pull request listed twice, Gitea's `X-Total-Count` changing between
+  pages (a pull request closed while they are read hides one) or falling short
+  of what was listed, or a page with neither a `Link` header nor a count says
+  `PARTIAL` and why. A listing that fits on one page comes without a `Link`
+  header, and the count settles it. A listing or a TeReGen testing list that
+  cannot be read is "unknown, not empty" and fails the command after the
+  output; a cancel, while listing or reading, says how far it got and leaves
+  the list "unknown, not complete". Without the setting `--live` says the
+  untracked list was not read and why.
 - With `--embargoed` (or `-F Embargoed`) the embargo filter runs first, as in
   the plain listing: before `--limit`/`--offset` and the row budget, so a row
   it drops costs no live read. The default layout then shows
