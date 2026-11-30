@@ -466,9 +466,7 @@ impl Command for Updates {
         // Asked for and unread: fail after the listing, so a filtered or blank
         // result never reads as an answer.
         let embargo_result = || match &embargo_failure {
-            Some(failure) => Err(CommandError::Other(format!(
-                "embargo state unknown: the QEM Dashboard could not be read ({failure})"
-            ))),
+            Some(failure) => Err(CommandError::Other(embargo_unread(failure))),
             None => Ok(()),
         };
         if rows.is_empty() {
@@ -478,7 +476,9 @@ impl Command for Updates {
             );
             if live {
                 live::print_empty(session, as_json, &message);
-            } else if as_json {
+                return embargo_result();
+            }
+            if as_json {
                 session.display.println("[]");
             } else {
                 session.display.println(&message);
@@ -517,12 +517,7 @@ impl Command for Updates {
                     total: crushed.total,
                     truncated: crushed.truncated,
                     wants_embargo,
-                    embargo_failure: embargo_failure.map(|failure| {
-                        format!(
-                            "embargo state unknown: the QEM Dashboard could not be read \
-                             ({failure})"
-                        )
-                    }),
+                    embargo_failure: embargo_failure.as_deref().map(embargo_unread),
                 },
             )
             .await;
@@ -594,6 +589,11 @@ impl Command for Updates {
         }
         embargo_result()
     }
+}
+
+/// The failure of a call whose embargo states could not be read.
+fn embargo_unread(failure: &str) -> String {
+    format!("embargo state unknown: the QEM Dashboard could not be read ({failure})")
 }
 
 /// Which embargo states `--embargoed` keeps.

@@ -1275,6 +1275,7 @@ fn slfo_row_with_package(n: u64) -> Value {
 /// listing, in text and in JSON, as it fails the plain listing.
 #[tokio::test]
 async fn an_unread_dashboard_fails_the_live_call() {
+    let mut text_error = None;
     for json_out in [false, true] {
         let server = MockServer::start().await;
         mount_queue(&server, json!([slfo_row(7)])).await;
@@ -1287,23 +1288,79 @@ async fn an_unread_dashboard_fails_the_live_call() {
             &["--live", "--embargoed", "all"]
         };
         let err = run(&mut session, argv).await.unwrap_err();
-        assert!(
-            matches!(&err, CommandError::Other(m)
-                if m.starts_with("embargo state unknown: the QEM Dashboard could not be read (")),
-            "{json_out}: {err:?}"
-        );
+        let CommandError::Other(message) = err else {
+            panic!("{json_out}: {err:?}");
+        };
         let out = buf.contents();
         if json_out {
             let doc: Value = serde_json::from_str(&out).expect("one JSON document");
             assert_eq!(doc["rows"][0]["qem_embargoed"], "unknown", "{out}");
+            assert_eq!(Some(message), text_error.take());
         } else {
-            assert!(
-                out.starts_with("warning: every embargo state below is unknown"),
-                "{out}"
+            let failure = out
+                .lines()
+                .next()
+                .and_then(|l| {
+                    l.strip_prefix(
+                        "warning: every embargo state below is unknown: the QEM Dashboard \
+                         could not be read (",
+                    )
+                })
+                .and_then(|l| l.strip_suffix(')'))
+                .unwrap_or_else(|| panic!("{out}"));
+            assert_eq!(
+                message,
+                format!("embargo state unknown: the QEM Dashboard could not be read ({failure})")
             );
             assert!(out.contains("\nUpdate queue (1):\n"), "{out}");
+            text_error = Some(message);
         }
     }
+}
+
+/// A filter that leaves no row over an unread dashboard prints the empty live
+/// listing and still fails: the blank result is not an answer.
+#[tokio::test]
+async fn an_unread_dashboard_that_empties_the_filter_still_fails() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(7)])).await;
+    let (_dashboard, mut session, buf) = with_dashboard(&server, ResponseTemplate::new(500)).await;
+    let err = run(&mut session, &["--live", "--embargoed", "yes"])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CommandError::Other(m)
+            if m.starts_with("embargo state unknown: the QEM Dashboard could not be read (")),
+        "{err:?}"
+    );
+    let out = buf.contents();
+    assert!(
+        out.ends_with(
+            "\nNo updates in the queue match --embargoed yes\nthe untracked list was not read: \
+             mtui cannot list Gitea pull requests, so pull requests TeReGen has not ingested \
+             are not shown\n"
+        ),
+        "{out}"
+    );
+}
+
+/// The dashboard failure is read first, so it is named ahead of a live read
+/// failure.
+#[tokio::test]
+async fn an_unread_dashboard_is_named_ahead_of_a_live_failure() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(10)])).await;
+    mount_slfo(&server, 10, "open", Value::Null, json!([])).await;
+    let (_dashboard, mut session, _buf) = with_dashboard(&server, ResponseTemplate::new(500)).await;
+    let err = run(&mut session, &["--live", "--embargoed", "all"])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CommandError::Other(m)
+            if m.starts_with("embargo state unknown: the QEM Dashboard could not be read (")
+                && m.contains("); the live read failed for 1 shown row: SUSE:SLFO:1.2:10;")),
+        "{err:?}"
+    );
 }
 
 /// The unread dashboard is a failure collected before the live reads, so it
