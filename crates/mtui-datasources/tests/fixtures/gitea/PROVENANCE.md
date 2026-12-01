@@ -24,7 +24,8 @@ number of open pull requests on every page, and a `Link` header naming
 is newest first (highest number first); `sort=oldest` is honoured, with the
 same `X-Total-Count`, and is what mtui asks for.
 
-Every value is replaced: the pull request numbers, the counts and page
-numbers in the headers the tests serve, the user login (`reviewer-a`) and the
-host are invented, and no title, body, name, e-mail or avatar is kept. The group logins (`qam-sle-review`, `qam-openqa-review`) are
-the ones the rest of the repository already uses.
+Every value is replaced: the pull request numbers, the counts and page numbers
+in the headers the tests serve, the user login (`reviewer-a`) and the host are
+invented, and no title, body, name, e-mail or avatar is kept. The group logins
+(`qam-sle-review`, `qam-openqa-review`) are the ones the rest of the
+repository already uses.
