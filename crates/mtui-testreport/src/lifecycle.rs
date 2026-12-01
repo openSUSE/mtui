@@ -234,9 +234,8 @@ pub async fn make_testreport_with(
     match report.check_hash().await {
         HashCheck::Ok => {}
         HashCheck::MissingToken => {
-            let msg = "Gitea API token is not configured. Pass -g/--gitea_token, \
-                 set GITEA_TOKEN in your environment, or add a [gitea] token \
-                 entry to ~/.mtuirc.";
+            let msg = "Gitea API token is not configured. Pass -g/--gitea-token, or \
+                 set token under [gitea] in mtui.toml.";
             error!("{msg}");
             return Ok(Box::new(null_with_error(checkout_config, msg.to_owned())));
         }

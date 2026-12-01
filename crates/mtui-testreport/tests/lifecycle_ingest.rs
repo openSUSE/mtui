@@ -815,7 +815,7 @@ async fn make_testreport_slfo_hash_match_loads_document() {
 }
 
 /// A missing Gitea token abandons the load: the client refuses to build without
-/// one, so no network call is made.
+/// one, so no network call is made. The hint names only what mtui reads.
 #[tokio::test]
 async fn make_testreport_slfo_missing_token_yields_null_document() {
     let tmp = tempfile::tempdir().unwrap();
@@ -839,9 +839,11 @@ async fn make_testreport_slfo_missing_token_yields_null_document() {
     );
     assert_eq!(report.id(), "");
     let reason = report.base().load_error.as_deref().expect("a load_error");
-    assert!(
-        reason.contains("token is not configured"),
-        "load_error should name the missing token: {reason}"
+    assert_eq!(
+        reason,
+        "Gitea API token is not configured. Pass -g/--gitea-token, or set token under \
+         [gitea] in mtui.toml.",
+        "the hint names only what mtui reads"
     );
 }
 
