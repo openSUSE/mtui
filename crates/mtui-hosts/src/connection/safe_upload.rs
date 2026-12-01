@@ -26,7 +26,7 @@ use futures::future;
 use russh_sftp::client::RawSftpSession;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::rawsession::Limits;
-use russh_sftp::protocol::{FileAttributes, OpenFlags, Packet, StatusCode, Version};
+use russh_sftp::protocol::{FileAttributes, OpenFlags, Packet, SftpHandle, StatusCode, Version};
 
 use crate::error::{HostError, Result, UploadRefusal};
 
@@ -55,16 +55,16 @@ pub(super) trait SftpOps {
         &self,
         path: &str,
         mode: u32,
-    ) -> std::result::Result<String, SftpError>;
+    ) -> std::result::Result<SftpHandle, SftpError>;
     async fn write(
         &self,
-        handle: &str,
+        handle: &SftpHandle,
         offset: u64,
         data: &[u8],
     ) -> std::result::Result<(), SftpError>;
-    async fn fchmod(&self, handle: &str, mode: u32) -> std::result::Result<(), SftpError>;
-    async fn fstat(&self, handle: &str) -> std::result::Result<FileAttributes, SftpError>;
-    async fn close(&self, handle: &str) -> std::result::Result<(), SftpError>;
+    async fn fchmod(&self, handle: &SftpHandle, mode: u32) -> std::result::Result<(), SftpError>;
+    async fn fstat(&self, handle: &SftpHandle) -> std::result::Result<FileAttributes, SftpError>;
+    async fn close(&self, handle: &SftpHandle) -> std::result::Result<(), SftpError>;
     async fn remove(&self, path: &str) -> std::result::Result<(), SftpError>;
     async fn rmdir(&self, path: &str) -> std::result::Result<(), SftpError>;
     async fn posix_rename(&self, from: &str, to: &str) -> std::result::Result<(), SftpError>;
@@ -119,7 +119,7 @@ impl SftpOps for RawSftpSession {
         &self,
         path: &str,
         mode: u32,
-    ) -> std::result::Result<String, SftpError> {
+    ) -> std::result::Result<SftpHandle, SftpError> {
         let flags = OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE;
         Ok(RawSftpSession::open(self, path, flags, mode_attrs(mode))
             .await?
@@ -128,7 +128,7 @@ impl SftpOps for RawSftpSession {
 
     async fn write(
         &self,
-        handle: &str,
+        handle: &SftpHandle,
         offset: u64,
         data: &[u8],
     ) -> std::result::Result<(), SftpError> {
@@ -137,17 +137,17 @@ impl SftpOps for RawSftpSession {
             .map(drop)
     }
 
-    async fn fchmod(&self, handle: &str, mode: u32) -> std::result::Result<(), SftpError> {
+    async fn fchmod(&self, handle: &SftpHandle, mode: u32) -> std::result::Result<(), SftpError> {
         RawSftpSession::fsetstat(self, handle, mode_attrs(mode))
             .await
             .map(drop)
     }
 
-    async fn fstat(&self, handle: &str) -> std::result::Result<FileAttributes, SftpError> {
+    async fn fstat(&self, handle: &SftpHandle) -> std::result::Result<FileAttributes, SftpError> {
         Ok(RawSftpSession::fstat(self, handle).await?.attrs)
     }
 
-    async fn close(&self, handle: &str) -> std::result::Result<(), SftpError> {
+    async fn close(&self, handle: &SftpHandle) -> std::result::Result<(), SftpError> {
         RawSftpSession::close(self, handle).await.map(drop)
     }
 
@@ -483,7 +483,7 @@ async fn write_payload<O: SftpOps>(
     staged: &Staged,
     data: &[u8],
     uid: u32,
-    open_handle: &mut Option<String>,
+    open_handle: &mut Option<SftpHandle>,
 ) -> std::result::Result<(), Stop> {
     let handle = ops
         .create_exclusive(&staged.payload, 0o600)
@@ -503,7 +503,7 @@ async fn write_payload<O: SftpOps>(
     for batch in writes.chunks(WRITE_WINDOW) {
         let mut inflight = Vec::with_capacity(batch.len());
         for &(at, piece) in batch {
-            let handle = handle.as_str();
+            let handle = &handle;
             inflight.push(async move { ops.write(handle, at, piece).await.map_err(|e| (at, e)) });
         }
         future::try_join_all(inflight)
@@ -536,7 +536,11 @@ async fn write_payload<O: SftpOps>(
 }
 
 /// Best-effort removal of this call's own staging, naming what was left.
-async fn clean_up<O: SftpOps>(ops: &O, staged: &Staged, handle: Option<&str>) -> Option<String> {
+async fn clean_up<O: SftpOps>(
+    ops: &O,
+    staged: &Staged,
+    handle: Option<&SftpHandle>,
+) -> Option<String> {
     let mut left = Vec::new();
     if let Some(h) = handle
         && let Err(e) = ops.close(h).await
@@ -591,7 +595,7 @@ async fn run<O: SftpOps>(
 
     let mut open_handle = None;
     if let Err(stop) = write_payload(ops, &staged, data, uid, &mut open_handle).await {
-        return Err(abandon(ops, &staged, open_handle.as_deref(), stop).await);
+        return Err(abandon(ops, &staged, open_handle.as_ref(), stop).await);
     }
 
     match ops.posix_rename(&staged.payload, &target).await {
@@ -610,7 +614,12 @@ async fn run<O: SftpOps>(
 }
 
 /// Cleans up after a pre-publication failure, keeping the original cause.
-async fn abandon<O: SftpOps>(ops: &O, staged: &Staged, handle: Option<&str>, stop: Stop) -> Fail {
+async fn abandon<O: SftpOps>(
+    ops: &O,
+    staged: &Staged,
+    handle: Option<&SftpHandle>,
+    stop: Stop,
+) -> Fail {
     let Stop { reason, lost } = stop;
     let note = if lost {
         Some(format!("staging {} left behind (session lost)", staged.dir))
@@ -666,7 +675,7 @@ mod tests {
     /// applies it to a small in-memory tree, without using the code under test.
     struct Fake {
         nodes: Mutex<BTreeMap<String, Node>>,
-        handles: Mutex<BTreeMap<String, String>>,
+        handles: Mutex<BTreeMap<Vec<u8>, String>>,
         log: Mutex<Vec<String>>,
         inject: Mutex<Vec<Inject>>,
         names: Mutex<VecDeque<String>>,
@@ -782,11 +791,11 @@ mod tests {
             }
         }
 
-        fn path_of(&self, handle: &str) -> String {
+        fn path_of(&self, handle: &SftpHandle) -> String {
             self.handles
                 .lock()
                 .unwrap()
-                .get(handle)
+                .get(handle.as_bytes())
                 .cloned()
                 .expect("known handle")
         }
@@ -832,7 +841,7 @@ mod tests {
             &self,
             path: &str,
             mode: u32,
-        ) -> std::result::Result<String, SftpError> {
+        ) -> std::result::Result<SftpHandle, SftpError> {
             self.record("open", path)?;
             if self.node(path).is_some() {
                 return Err(status(StatusCode::Failure));
@@ -849,13 +858,13 @@ mod tests {
             self.handles
                 .lock()
                 .unwrap()
-                .insert(handle.clone(), path.to_owned());
-            Ok(handle)
+                .insert(handle.clone().into_bytes(), path.to_owned());
+            Ok(handle.into())
         }
 
         async fn write(
             &self,
-            handle: &str,
+            handle: &SftpHandle,
             offset: u64,
             data: &[u8],
         ) -> std::result::Result<(), SftpError> {
@@ -873,7 +882,11 @@ mod tests {
             Ok(())
         }
 
-        async fn fchmod(&self, handle: &str, mode: u32) -> std::result::Result<(), SftpError> {
+        async fn fchmod(
+            &self,
+            handle: &SftpHandle,
+            mode: u32,
+        ) -> std::result::Result<(), SftpError> {
             let path = self.path_of(handle);
             self.record("fchmod", &path)?;
             if let Some(Node::File { mode: m, .. }) = self.nodes.lock().unwrap().get_mut(&path) {
@@ -882,7 +895,10 @@ mod tests {
             Ok(())
         }
 
-        async fn fstat(&self, handle: &str) -> std::result::Result<FileAttributes, SftpError> {
+        async fn fstat(
+            &self,
+            handle: &SftpHandle,
+        ) -> std::result::Result<FileAttributes, SftpError> {
             let path = self.path_of(handle);
             self.record("fstat", &path)?;
             let mut attrs = Self::attrs(&self.node(&path).expect("open file"));
@@ -890,7 +906,7 @@ mod tests {
             Ok(attrs)
         }
 
-        async fn close(&self, handle: &str) -> std::result::Result<(), SftpError> {
+        async fn close(&self, handle: &SftpHandle) -> std::result::Result<(), SftpError> {
             let path = self.path_of(handle);
             self.record("close", &path)
         }
