@@ -8,6 +8,289 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Changed
+
+- The built-in default for `[qem_dashboard] api` is now
+  `https://dashboard.qam.suse.de/api` instead of the plain `http://` URL, so
+  dashboard reads are encrypted and, unless `ssl_verify = false`, the reply is
+  authenticated against the trust store `ssl_verify` selects. Where that store
+  lacks the dashboard's issuing CA (a custom bundle in `ssl_verify`, or a host
+  without it), dashboard reads now fail with a certificate error until the CA
+  is added or `api` is set. A config that sets the `http://` URL explicitly
+  keeps using it.
+- Gitea `approve`, `reject`, `comment`, `assign` and `unassign` refuse calls
+  that 26.4.1 accepted, as the fixes below describe: `approve` and `reject`
+  need the report document's verdict (`PASSED`; `FAILED` with a comment) and
+  a committed document, a malformed pull request head or recorded hash is
+  refused, `comment`, `reject -m` and `assign -u` refuse a decision phrase
+  or a user that is no login, and a pull request the group already decided is
+  refused. A legitimate call still goes through (#896, #917, #919, #920).
+- `updates` refuses `--assignee`, `--mine` and `--all-assignees`, and an
+  assignment-derived `-F` field, with any `--status` other than `testing`,
+  `--status all` included, before a query is sent. The assignment flags with
+  any such status, and the field with a named one, used to list the testing
+  queue and now fail; the field with `--status all` was already refused, and
+  only its message changed. 26.4.1 shipped this refusal but listed it under
+  Fixed, together with the wrong-queue fix it belongs to.
+- Two changes that 26.4.1 shipped without a note. `regenerate` counts any 2xx
+  reply from TeReGen as an enqueued job, whatever its body: a 2xx whose JSON
+  body carried an `error` key, or a non-`202` 2xx without a JSON object body,
+  was read as a refusal. Library: `mtui_datasources::RegenOutcome` has a new
+  public field, `failed` (a request TeReGen answered with an error status
+  other than 409), so code building it with a struct literal must name it or
+  use `..Default::default()`.
+- Library, additive only: `mtui_testreport::make_testreport_with` takes a
+  `LoadContext` and returns `LoadCancelled` on a cancel, next to the unchanged
+  `make_testreport`; `TestReport::release_pool_claims_within` bounds the pool
+  release, next to the unchanged `release_pool_claims`;
+  `mtui_config::error::ConfigError::TomlAt` and `Position` carry a parse error
+  by position, and `ConfigError::Toml` is no longer produced;
+  `TeregenV2WriteError::Invalid`'s `pointers` are cleaned and bounded, the
+  last element counting the entries left out; `GiteaError::BadHead`,
+  `DecisionText`, `InvalidLogin` and `UnknownReview` and
+  `mtui_datasources::is_commit_id` are new, and a malformed pull request head
+  reaches `HashCheck::Failed`.
+
+### Fixed
+
+- `approve`, `reject` and `assign` refuse a Gitea pull request the review
+  group has already decided ("PR was already approved/rejected"), although
+  Gitea keeps listing the group as a requested reviewer after its verdict.
+  A decision comment now stands unless the group's reviews, read from
+  the pull request's review list, show its review owed again (requested with no
+  verdict since, or the verdict made stale by a push). Reviews that cannot be
+  read, or a group listed as requested with no review at all, refuse with
+  the reason instead of guessing (#920).
+- A Gitea pull request's head is accepted only as a 40- or 64-character
+  lowercase hex commit id; anything else fails the read with "malformed
+  head.sha" and is not shown: `approve` refuses, loading a git-backed
+  template stops as a failed Gitea call (saying to check the pull request,
+  then load again) instead of offering to regenerate. Wherever these show or
+  compare the pull request's head — `approve`'s mismatch prompt, its `PR head
+  is …` refusal, the moved-head error and its log — it is therefore a validated commit id, and
+  `--accept-head` takes it exactly as git prints it. Where a report that
+  compares nothing offers the hash it records as the head, `approve` refuses
+  one that is not a commit id without showing it; elsewhere the recorded
+  hash is shown cleaned to one line, as before.
+- On a Gitea pull request, `assign -u` / `unassign -u` (REPL and MCP tool)
+  refuse a user that is not a Gitea login (letters, digits, `-`, `_` and `.`,
+  starting with a letter or digit) before sending anything. The name is
+  written into the assignment comment, so a value with spaces or line breaks
+  could carry a review decision phrase past `approve` / `reject`.
+- On a Gitea pull request, `reject -m` (REPL and MCP tool) refuses a message
+  that contains `@<group>-review:`, the rule `comment` applies, before the
+  reviewer upload or any request: the decline comment would otherwise carry a
+  second, contradicting decision line.
+- On a Gitea pull request, `comment` (REPL and MCP tool) now refuses, before
+  sending anything, text containing `@<group>-review:` for the review group
+  (anywhere in the text, in any letter case, with or without spaces before the
+  colon), and points to `approve` / `reject`. The review bot
+  ([`group-review`](https://src.opensuse.org/git-workflow/autogits/src/branch/main/group-review/main.go#L33-L79))
+  reads such a line as an approval when `LGTM` or `approve` follows the colon
+  and as a decline otherwise, so posting it recorded a decision without any of
+  the checks those commands make. A comment that only mentions the group
+  without the colon, or names another group, still posts; OBS comments are
+  unchanged, since there a comment never changes a review.
+- `commit` cleans the pointers TeReGen names when it refuses a document as
+  invalid: escape sequences, control characters and bidirectional overrides
+  are dropped and a newline shows as a space, so each pointer stays on one
+  line. Each is quoted, so a comma in one or an empty one cannot pass for
+  another entry; at most 20 are shown, each cut to 200 characters and the
+  whole list to 2048 bytes, and the rest, with any entry that is not text,
+  are counted as `(+N more)`. A refusal that names no location says so.
+  `regenerate`'s refusal and failure lines likewise keep TeReGen's text on
+  one line. Library: `mtui_datasources::TeregenV2WriteError::Invalid`, which
+  26.4.1 shipped, has a new public field, `omitted`, so code building or
+  destructuring the variant must name it (or use `..` in a pattern), and its
+  `pointers` are now the cleaned and bounded list, no longer the server's
+  text verbatim.
+- A config file that fails to parse is now reported by file, line, column and
+  reason only, without quoting the offending source line, so a mistake on
+  `[gitea] token` or `[slack] token` no longer prints the token to the terminal
+  or the log. A type mistake keeps its kind and expectation but no longer
+  quotes the value (`invalid type: string, expected a boolean`), wherever the
+  value was put.
+- openQA's, the QEM Dashboard's and the build-check logs' text is sanitised
+  before mtui shows it: escape sequences, control characters and bidirectional
+  overrides no longer reach the output of `openqa_jobs`, `openqa_overview` or
+  `openqa_summary`. A newline or tab in a build, job name, setting, version
+  label or build-check line is shown as a space, so it can neither pass for a
+  row of its own nor shift a column, and Dashboard text in mtui's log stays on
+  one line. Credentials embedded in `[url] testreports` are masked in the
+  build-check URLs these commands print and in the ones `openqa_overview
+  --export` and `export` write into the report document, and credentials in
+  the configured openQA URL are masked in the job URLs `openqa_summary`
+  prints.
+- The filter mtui runs over text it did not author before showing or logging
+  it (the REPL pager, checker output, OBS and TeReGen text, masked
+  URLs) now also drops the invisible format characters, not only the
+  bidirectional overrides and isolates: zero-width characters (U+200B–U+200D,
+  the word joiner, the BOM), the soft hyphen, the directional marks (LRM, RLM,
+  ALM), the Unicode tag characters (U+E0000–U+E007F), which carry an invisible
+  copy of ASCII text, and the other format characters that draw nothing. The
+  zero-width joiner and non-joiner go too, so an emoji sequence built with
+  U+200D shows as its separate emoji, and Persian and Indic text that uses
+  them loses them. The format characters that draw a sign (the Arabic number
+  signs and their kin) are kept, and so are variation selectors. Output that
+  does not pass through this filter, such as headless and MCP `run`,
+  `show_log` and `show_diff`, is not changed.
+- `export` no longer logs credentials embedded in the configured openQA URL
+  when an install log fails to download.
+- More of TeReGen's text is sanitised before mtui shows it: escape sequences,
+  control characters and bidirectional overrides no longer reach the output
+  of `load_template`, `checkout`, `commit` or the MCP `report_file_read` tool
+  through TeReGen's reason for rejecting an id or an upload; nor `regenerate`'s
+  message for a job that did not finish (its state and error, each now cut to
+  500 characters like the refusal), `commit`'s refusal over a drifted report
+  schema, a failed load's reason, which can quote the document's `id`, or the
+  hash the report records, which `approve` shows on one line, cut to 120
+  characters, in its line, prompt and refusal for a PR head that differs from
+  it. A document value that fails to parse is quoted on one clean line
+  wherever the parse error is shown: a failed load, `checkout`, `regenerate`'s
+  check for tester-authored content, `commit`'s upload and the OBS
+  `approve`/`assign` refusal. A newline or tab in any of this text is shown
+  as a space, so a message stays on one line.
+- A newline in TeReGen's text no longer starts a new line in mtui's log, where
+  it could pass for a record of its own: it is written as `\n` in the log
+  lines that carry TeReGen's text and in the error logged for each template a
+  command fails on. The same holds for the report document's `id`, the
+  recorded hash `approve` logs on a mismatch, and the key names logged when a
+  `checkers` reply does not match the expected shape.
+- `approve` and `reject` on a Gitea pull request (every SLFO update) now check
+  the report document's verdict as they do on OBS: `approve` refuses unless
+  TeReGen's copy says `PASSED`, `reject` unless it says `FAILED` with a
+  non-blank top `comment`, and a plain `approve` or `reject` refuses while the
+  loaded document has uncommitted edits, naming `commit` or `--reviewer`. The
+  verdict is read immediately before the `LGTM` or `decline` is posted (after
+  `approve -r` / `reject --reviewer` uploads the document); the PR head pin
+  stays the last check. Nothing stops the document changing on TeReGen
+  between that read and the post. A document TeReGen cannot serve (404, 5xx,
+  unreachable) refuses and names the cause. A refusal, or a cancel during the
+  read, posts nothing to the pull request. On both backends TeReGen's error
+  text in that refusal is now one line with control characters, escape
+  sequences and bidirectional overrides removed, and cut at 4096 characters
+  (TeReGen's own detail, capped at 2048 bytes, still arrives whole). OBS
+  output differs only where that text carried such characters, or was longer,
+  as when a document that fails to parse repeats a huge value. Before, a Gitea
+  approval went through with a `null` or `FAILED` verdict (#896).
+- The hint after "Gitea API token is not configured" names what mtui reads:
+  `-g/--gitea-token`, or `token` under `[gitea]` in `mtui.toml`. It used to
+  name a `GITEA_TOKEN` variable and a `~/.mtuirc` file mtui never reads, and
+  misspelled the flag as `--gitea_token` (#899).
+- `update` no longer confirms a bare success on a host where a tracked
+  package did not end at the update's version, or whose version query did not
+  answer: the REPL output and the MCP tool result name each such package with
+  the host and its versions before and after the patch and in the update, and
+  the confirmation is qualified with the degradation count (#903).
+- TeReGen's text no longer reaches mtui's log unfiltered. Escape sequences,
+  control characters and bidirectional overrides are stripped, as the display
+  already did, and each text is cut to 500 characters, in: the schema-drift
+  warning any load can log; the Gitea error a failed hash check logs; and,
+  when a stale template is regenerated on load, the reason a regeneration was
+  refused or failed, the job's state and error, and a failed reload's reason.
+  Every URL mtui shows with its credentials masked now also drops those
+  characters, and newlines and tabs, so the document's PR API URL is clean in
+  every line a failed Gitea call or a refused Gitea origin writes.
+- A Ctrl-C or MCP `job_cancel` now stops `load_template` while it waits for
+  TeReGen — to finish generating the document or to regenerate a stale
+  template — instead of only after the wait of up to ten minutes ends. The
+  command fails as cancelled and loads nothing; a cancel during the
+  regeneration says that the requested regeneration continues on the server,
+  and a regeneration job that fails is still reported as the failure.
+  `regenerate` still treats a cancel during its own wait as success, but a
+  cancel during its reload of the finished template now fails the command as
+  cancelled, noting that the regeneration completed (#868).
+- A failed `update` no longer says the test update repositories are left on a
+  host where the update script already removed them, and neither does the
+  `warning:` line a later `remove_host`, `unload`, `quit` or reload prints.
+  The update script now ends with a `mtui: test repository cleanup: removed`,
+  `…: failed` or `…: unmatched` line (visible in `show_log`), and both
+  messages, plus the one for a failed lock before the post-update removal,
+  follow it:
+  - a host whose update stopped before that step, whose cleanup reported a
+    failure, or whose later checked removal failed is named as "the test
+    update repositories are still configured on <hosts>";
+  - a host where nothing reported the outcome (its output was lost, carried
+    no such line, or its listing matched none of the repositories), a
+    transactional host whose script removed them from the running system
+    (the staged snapshot its next boot activates may still list them), and a
+    host whose checked removal never answered get a new "may still be
+    configured on <hosts> (their removal is not confirmed; …)" clause, and
+    the teardown a matching "may still be configured" warning;
+  - a host the script reported clean, or one this session added no
+    repositories to, gets no repository clause at all.
+
+  The update failure message names hosts instead of saying "there", and no
+  longer says "left in place … for retry/diagnosis"; a host the automatic
+  rollback reverts is named, if at all, in a separate `after the rollback, …`
+  line once the rollback has run. The teardown line now reads "the test update
+  repositories are still configured" and no longer says "(this session's last
+  repository change there was an add)". The lock-failure diagnostic names only
+  the hosts whose record still carries the repositories, instead of "left
+  configured on every host" (#879).
+- `add_host` without `-t`, and the autoconnect after `load_template`, no
+  longer skip a test-target slot because a host drawn for another slot also
+  matches it, such as an `SLE_HPC` host carrying the `SLES-LTSS` addon. Slots
+  are now matched to hosts so that each gets a host of its own whenever the
+  free candidates allow it, a host stays with the slot it was drawn for when a
+  later `add_host` meets the slots in another order, and a backup host is
+  tried for a slot whose own host failed to connect even when another slot's
+  host is one of its candidates. `add_host` names a slot whose every
+  candidate already serves another slot as `unserved slot <slot>: every
+  candidate already serves another slot (<hosts>)`, and a slot whose other
+  candidates are claimed by another RRID as `unserved slot <slot>: all <n>
+  candidates claimed (<host> by <RRID>, …) or already serving another slot
+  (<hosts>)` (#880, #882).
+- A TeReGen reason that is only whitespace counts as no reason. A failed
+  `checkers` or `updates` read says `TeReGen answered 502 Bad Gateway`
+  instead of ending in `: `, and a `regenerate` refusal with a blank reason
+  says `Regeneration refused: HTTP 409` instead of leaving the reason blank
+  (#863).
+- `regenerate --no-wait` no longer prints `Regeneration job ? enqueued` when
+  TeReGen names no job id, or a non-id value, in its reply; it says
+  `Regeneration job enqueued for <id> (TeReGen named no job id)`. A string job
+  id is printed without JSON quotes when it is 1 to 100 letters, digits, `.`,
+  `_`, `:` or `-`; any other string, one with whitespace or control
+  characters included, counts as no job id (#863).
+- MCP: each `report_files` `server_only` entry carries the `path` that
+  `report_file_read` reads that copy from, or null when no path does: a
+  same-named file in `uploads` is read in place of the pipeline's
+  `install_logs` copy, a server that names no `dir`, or a `dir` other than
+  `build_checks`, `install_logs` and `uploads`, has no endpoint for a single
+  file, and neither has a name that is not a plain file name. The description
+  claimed every such file could be read.
+  **MCP schema note:** additive only — a `path` key in `server_only` entries,
+  and the `report_files` tool description names it (#863).
+- `remove_host`, `unload`, `quit`, and a reload of an already-loaded update
+  (`load_template`, `regenerate`) no longer report a clean teardown when
+  something was left on a host. The reply now carries one `warning: <host>: …`
+  line for each operation lock or pool claim the session still holds after the
+  close (the link was down, the release failed, or the teardown was
+  abandoned), with how it goes away, or that it now belongs to another owner
+  and the close did not release it; for the update's repositories when the
+  session's last repository change on that host was an add; and for packages
+  the session's `install` put there that no later `uninstall` removed. The
+  teardown itself is still never refused, and the check runs nothing on the
+  host (#874).
+- The teardown that `quit`, Ctrl-D, `SIGHUP` and `SIGTERM` run now gives
+  releasing the pool claims the same 45-second budget that closing the hosts
+  gets. The budget covers all hosts at once, and each host whose release has
+  not finished when it ends is named. The other hosts' claims are released
+  and the close still runs on every host. The close retries a hung release,
+  so each loaded template can take up to 90 seconds, one after another.
+  Before, one host that stopped answering during the release held the
+  teardown forever, and after a hangup nothing could end it but `SIGKILL`,
+  leaving every lock and claim not yet released. `unload` bounds the release
+  the same way and counts those hosts in its summary line. The `mtui-mcp`
+  session close gives a hung release half of its budget, so the close still
+  runs on every host (#858).
+- The `downgrade` row that `downgrade`, and `update`'s automatic rollback,
+  append to `/var/log/mtui.log` now names only the packages a downgrade
+  command was sent for on that host. A host a cancel stopped between packages,
+  or one with no earlier version of some package, no longer gets a row listing
+  packages it never downgraded. A host that downgraded every package gets the
+  same row as before (#864).
+
 ## [26.4.1] - 2026-11-25
 
 ### Added
