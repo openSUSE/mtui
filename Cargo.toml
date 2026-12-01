@@ -271,7 +271,7 @@ rmcp = {
 ruoqa = "0.4"
 # ssh
 russh = "0.65.4"
-russh-sftp = "3"
+russh-sftp = "4"
 # zstd-compressed rpm-md primary metadata (`show_update_repos --check`): pure
 # Rust, so the static binaries gain no C library. `hash` computes the frame
 # checksum `repo_check` compares.
