@@ -268,7 +268,7 @@ rmcp = {
 # and in `config::resolve`'s bare-authority stripping
 # (crates/mtui-datasources/src/openqa/client.rs), and a resolver allowed to
 # pick an older release would silently reintroduce the leak.
-ruoqa = "0.3"
+ruoqa = "0.4"
 # ssh
 russh = "0.65.4"
 russh-sftp = "3"
