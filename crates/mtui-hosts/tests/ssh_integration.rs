@@ -18,7 +18,8 @@ use russh::keys::{Algorithm, PrivateKey};
 use russh::server::{Auth, Msg, Server as _, Session};
 use russh::{Channel, ChannelId};
 use russh_sftp::protocol::{
-    Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status, StatusCode, Version,
+    Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, SftpHandle, Status, StatusCode,
+    Version,
 };
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -427,6 +428,11 @@ impl SftpHandler {
     }
 }
 
+/// The fake server hands out the opened path as the handle.
+fn handle_key(handle: &SftpHandle) -> String {
+    String::from_utf8_lossy(handle.as_bytes()).into_owned()
+}
+
 impl russh_sftp::server::Handler for SftpHandler {
     type Error = StatusCode;
 
@@ -534,17 +540,18 @@ impl russh_sftp::server::Handler for SftpHandler {
         }
         Ok(Handle {
             id,
-            handle: filename,
+            handle: filename.into(),
         })
     }
 
     async fn read(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
+        let handle = handle_key(&handle);
         let mut fs = self.fs.lock().await;
         fs.reads.push((offset, len));
         if fs.failing_reads.contains(&handle) {
@@ -566,10 +573,11 @@ impl russh_sftp::server::Handler for SftpHandler {
     async fn write(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
+        let handle = handle_key(&handle);
         let append = self.append.contains(&handle);
         let mut fs = self.fs.lock().await;
         let buf = fs.files.entry(handle).or_default();
@@ -581,16 +589,20 @@ impl russh_sftp::server::Handler for SftpHandler {
         Ok(Self::ok(id))
     }
 
-    async fn close(&mut self, id: u32, _handle: String) -> Result<Status, Self::Error> {
+    async fn close(&mut self, id: u32, _handle: SftpHandle) -> Result<Status, Self::Error> {
         Ok(Self::ok(id))
     }
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
         self.listed.insert(path.clone(), false);
-        Ok(Handle { id, handle: path })
+        Ok(Handle {
+            id,
+            handle: path.into(),
+        })
     }
 
-    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
+        let handle = handle_key(&handle);
         if *self.listed.get(&handle).unwrap_or(&true) {
             return Err(StatusCode::Eof);
         }
@@ -627,9 +639,10 @@ impl russh_sftp::server::Handler for SftpHandler {
     async fn fsetstat(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
+        let handle = handle_key(&handle);
         if let Some(mode) = attrs.permissions {
             self.fs.lock().await.modes.insert(handle, mode);
         }
@@ -716,8 +729,9 @@ impl russh_sftp::server::Handler for SftpHandler {
     async fn fstat(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
     ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
+        let handle = handle_key(&handle);
         let fs = self.fs.lock().await;
         let contents = fs.files.get(&handle).ok_or(StatusCode::NoSuchFile)?;
         let size = fs
