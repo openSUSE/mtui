@@ -1197,6 +1197,52 @@ async fn json_carries_the_untracked_list() {
     assert_eq!(untracked["rows"][0]["live"]["gate"], "owed");
 }
 
+/// A pull request TeReGen tracks under a row `--limit` hides is kept out of
+/// the untracked list by the testing list alone.
+#[tokio::test]
+async fn a_hidden_tracked_row_keeps_its_pull_request_out_of_the_untracked_list() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(7), slfo_row(8)])).await;
+    for n in [7, 8] {
+        mount_slfo(&server, n, "open", review("REQUEST_REVIEW"), json!([])).await;
+    }
+    mount_listing(
+        &server,
+        1,
+        1,
+        json!([
+            open_pull(8, false, &["qam-sle-review"]),
+            open_pull(7, false, &["qam-sle-review"])
+        ]),
+        2,
+    )
+    .await;
+    let (mut session, buf) = untracked_session(&server);
+    run(&mut session, &["--live", "--limit", "1"])
+        .await
+        .unwrap();
+    let out = buf.contents();
+    assert!(out.contains("SUSE:SLFO:1.2:7 "), "{out}");
+    assert!(!out.contains("SUSE:SLFO:1.2:8 "), "{out}");
+    assert!(
+        out.contains(
+            "\nuntracked list: 2 of 2 open pull requests in products/SLFO listed; 0 request \
+             the review of qam-sle and are not in TeReGen's testing list;"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("Untracked:"), "{out}");
+    assert!(!out.contains("/pulls/8"), "{out}");
+
+    let (mut session, buf) = untracked_session(&server);
+    run(&mut session, &["--live", "--limit", "1", "--json"])
+        .await
+        .unwrap();
+    let doc: Value = serde_json::from_str(&buf.contents()).unwrap();
+    assert_eq!(doc["untracked"]["candidates"], 0, "{doc}");
+    assert_eq!(doc["untracked"]["rows"], json!([]), "{doc}");
+}
+
 /// Two pages are followed by their `Link` header; the next page is asked
 /// for by number, never at the URL the header names (another server here).
 #[tokio::test]
