@@ -8,6 +8,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [26.4.2] - 2026-12-01
+
 ### Changed
 
 - The built-in default for `[qem_dashboard] api` is now
