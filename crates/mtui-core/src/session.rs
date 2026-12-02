@@ -557,6 +557,16 @@ pub enum ReportAccess {
     Busy,
 }
 
+/// `not loaded` or `busy`, as in "the template is …".
+impl std::fmt::Display for ReportAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotLoaded => "not loaded",
+            Self::Busy => "busy",
+        })
+    }
+}
+
 /// The log levels `set_log_level` accepts (`info`/`warning`/`error`/
 /// `debug`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

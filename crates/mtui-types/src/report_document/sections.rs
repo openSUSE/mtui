@@ -201,7 +201,7 @@ fn collect_nulls(value: &Value, path: &mut String, out: &mut Vec<String>) {
             for key in keys {
                 let mark = path.len();
                 path.push('/');
-                path.push_str(&key.replace('~', "~0").replace('/', "~1"));
+                path.push_str(&super::escape_token(key));
                 collect_nulls(&map[key], path, out);
                 path.truncate(mark);
             }

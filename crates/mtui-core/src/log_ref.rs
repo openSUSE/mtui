@@ -134,7 +134,7 @@ pub enum LogRefError {
         budget: usize,
     },
     /// The template written to could not be reached.
-    #[error("log reference {reference}: template {rrid} {}", access_text(*.access))]
+    #[error("log reference {reference}: template {rrid} is {access}{}", unresolved(*.access))]
     Access {
         /// The first reference written.
         reference: String,
@@ -145,10 +145,10 @@ pub enum LogRefError {
     },
 }
 
-fn access_text(access: ReportAccess) -> &'static str {
+fn unresolved(access: ReportAccess) -> &'static str {
     match access {
-        ReportAccess::NotLoaded => "is not loaded, so none of its logs resolve",
-        ReportAccess::Busy => "is busy",
+        ReportAccess::NotLoaded => ", so none of its logs resolve",
+        ReportAccess::Busy => "",
     }
 }
 
@@ -1075,6 +1075,29 @@ mod tests {
         assert_eq!(
             session.protocol_logs("SUSE:Maintenance:7:7"),
             Err(ReportAccess::NotLoaded)
+        );
+    }
+
+    #[test]
+    fn an_unreachable_template_says_why() {
+        let err = |access| LogRefError::Access {
+            reference: "{{log:h1:1}}".to_owned(),
+            rrid: RRID.to_owned(),
+            access,
+        };
+        assert_eq!(
+            err(ReportAccess::NotLoaded).to_string(),
+            format!(
+                "log reference {{{{log:h1:1}}}}: template {RRID} is not loaded, so none of its logs resolve"
+            )
+        );
+        assert_eq!(
+            err(ReportAccess::Busy).to_string(),
+            format!("log reference {{{{log:h1:1}}}}: template {RRID} is busy")
+        );
+        assert_eq!(
+            crate::commands::ReportCheckError::Protocol(ReportAccess::Busy).to_string(),
+            "cannot read the command protocol: the template is busy"
         );
     }
 
