@@ -138,7 +138,7 @@ mod tests {
                     for (key, child) in map {
                         let mark = path.len();
                         path.push('/');
-                        path.push_str(&key.replace('~', "~0").replace('/', "~1"));
+                        path.push_str(&crate::report_document::escape_token(key));
                         if key == "description"
                             && let Value::String(text) = child
                         {

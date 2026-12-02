@@ -373,6 +373,11 @@ impl From<serde_path_to_error::Error<serde_json::Error>> for DocumentError {
     }
 }
 
+/// `token` escaped as one RFC 6901 pointer segment (`~` → `~0`, `/` → `~1`).
+pub(crate) fn escape_token(token: &str) -> String {
+    token.replace('~', "~0").replace('/', "~1")
+}
+
 /// Render a `serde_path_to_error::Path` as an RFC 6901 JSON pointer
 /// (`~`→`~0`, `/`→`~1` in map keys; a sequence segment renders as its plain
 /// index).
@@ -382,7 +387,7 @@ fn pointer_from_path(path: &Path) -> String {
         match segment {
             Segment::Map { key } => {
                 out.push('/');
-                out.push_str(&key.replace('~', "~0").replace('/', "~1"));
+                out.push_str(&escape_token(key));
             }
             Segment::Seq { index } => {
                 out.push('/');
@@ -421,7 +426,7 @@ fn collect_dropped(
             for (key, orig_val) in orig_map {
                 let mark = path.len();
                 path.push('/');
-                path.push_str(&key.replace('~', "~0").replace('/', "~1"));
+                path.push_str(&escape_token(key));
                 match rt_map.get(key) {
                     Some(rt_val) => collect_dropped(orig_val, rt_val, path, out),
                     None => out.push(path.clone()),

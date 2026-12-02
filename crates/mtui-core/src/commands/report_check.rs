@@ -76,15 +76,8 @@ pub enum ReportCheckError {
     #[error("cannot look for install logs: the report has no working directory")]
     NoWorkingDirectory,
     /// The loaded template's command protocol could not be read.
-    #[error("cannot read the command protocol: {}", access(*.0))]
+    #[error("cannot read the command protocol: the template is {0}")]
     Protocol(ReportAccess),
-}
-
-fn access(a: ReportAccess) -> &'static str {
-    match a {
-        ReportAccess::NotLoaded => "the template is not loaded",
-        ReportAccess::Busy => "the template is busy",
-    }
 }
 
 /// Why quoted blocks were not compared with the command protocol.
