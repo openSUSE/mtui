@@ -66,6 +66,7 @@ fn attr_value(config: &Config, attr: &str) -> Option<String> {
         "slack_poll_interval" => config.slack_poll_interval.to_string(),
         "slack_watch_timeout" => config.slack_watch_timeout.to_string(),
         "report_approve_check" => config.report_approve_check.to_string(),
+        "lint_accepted_gap_arches" => config.lint_accepted_gap_arches.join(", "),
         "target_tempdir" => config.target_tempdir.display().to_string(),
         "target_protected_packages" => config.target_protected_packages.join(", "),
         "target_required_packages" => config.target_required_packages.join(", "),
@@ -205,7 +206,7 @@ fn print_notices(session: &mut Session) {
 
 /// The attribute names `show` lists when given none, in a stable order.
 /// Part of the `attr_value`/`MCP_HIDDEN_ATTRS`/`MCP_URL_ATTRS` single-change unit.
-const ATTRS: [&str; 43] = [
+const ATTRS: [&str; 44] = [
     "template_dir",
     "session_user",
     "install_logs",
@@ -238,6 +239,7 @@ const ATTRS: [&str; 43] = [
     "slack_poll_interval",
     "slack_watch_timeout",
     "report_approve_check",
+    "lint_accepted_gap_arches",
     "target_tempdir",
     "target_protected_packages",
     "target_required_packages",
@@ -666,6 +668,37 @@ mod tests {
             assert!(err.to_string().contains("read-only"), "{attr}: {err}");
         }
         assert_eq!(session.config.target_min_root_free, 1024);
+    }
+
+    #[tokio::test]
+    async fn accepted_gap_arches_are_shown_on_both_surfaces_and_read_only() {
+        for is_repl in [true, false] {
+            let (mut session, buf) = empty_session();
+            session.is_repl = is_repl;
+            session.config.lint_accepted_gap_arches = vec!["ppc64le".into(), "s390x".into()];
+            ConfigCmd
+                .call(
+                    &mut session,
+                    &matches(&ConfigCmd, &["show", "lint_accepted_gap_arches"]),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                buf.contents().trim_end(),
+                "lint_accepted_gap_arches = \"ppc64le, s390x\"",
+                "is_repl={is_repl}"
+            );
+        }
+        let (mut session, _buf) = empty_session();
+        let err = ConfigCmd
+            .call(
+                &mut session,
+                &matches(&ConfigCmd, &["set", "lint_accepted_gap_arches", "x86_64"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("read-only"), "{err}");
+        assert!(session.config.lint_accepted_gap_arches.is_empty());
     }
 
     #[tokio::test]

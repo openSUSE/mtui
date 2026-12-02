@@ -41,6 +41,10 @@ Config {
     ],
     target_min_root_free: 512,
     report_approve_check: false,
+    lint_accepted_gap_arches: [
+        "s390x",
+        "aarch64",
+    ],
     lock_reap_stale: true,
     lock_stale_age: 28,
     pool_reap_stale: true,

@@ -244,6 +244,43 @@ where
     Ok(Some(names))
 }
 
+/// Reads `[lint] accepted_gap_arches` leniently, at parse time like the package
+/// lists: `None` for a non-array value or an array with no valid arch, while
+/// `[]` clears it.
+fn lenient_arch_list<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    const OPTION: &str = "accepted_gap_arches";
+    let toml::Value::Array(entries) = toml::Value::deserialize(deserializer)? else {
+        tracing::error!(
+            option = OPTION,
+            "expected an array of architectures; ignoring the option"
+        );
+        return Ok(None);
+    };
+    let had_entries = !entries.is_empty();
+    let arches: Vec<String> = entries
+        .into_iter()
+        .filter_map(|entry| {
+            let arch = entry.as_str().map(str::trim).unwrap_or_default();
+            if arch.is_empty() || !arch.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                tracing::error!(option = OPTION, entry = %entry, "expected an architecture name; dropping the entry");
+                return None;
+            }
+            Some(arch.to_owned())
+        })
+        .collect();
+    if had_entries && arches.is_empty() {
+        tracing::error!(
+            option = OPTION,
+            "no valid architecture; keeping the earlier list"
+        );
+        return Ok(None);
+    }
+    Ok(Some(arches))
+}
+
 /// Floor under a non-zero `[mcp] audit_log_max_bytes`.
 ///
 /// Below about one record the sink rotates on every append and the audit trail
@@ -359,6 +396,14 @@ pub(crate) struct ReportSection {
     pub approve_check: Option<bool>,
 }
 
+/// `[lint]` table — what `report_check` accepts as a stated gap.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct LintSection {
+    #[serde(deserialize_with = "lenient_arch_list")]
+    pub accepted_gap_arches: Option<Vec<String>>,
+}
+
 /// `[lock]` table — remote-lock behaviour on target hosts: stale-lock reaping
 /// on connect and the host-arbitration pool-claim wait queue.
 #[derive(Debug, Default, Deserialize)]
@@ -431,6 +476,7 @@ pub(crate) struct RawConfig {
     pub gitea: GiteaSection,
     pub slack: SlackSection,
     pub report: ReportSection,
+    pub lint: LintSection,
     pub lock: LockSection,
     pub mcp: McpSection,
     pub obs: ObsSection,
@@ -483,6 +529,7 @@ impl RawConfig {
         take!(slack, poll_interval);
         take!(slack, watch_timeout);
         take!(report, approve_check);
+        take!(lint, accepted_gap_arches);
         take!(lock, reap_stale);
         take!(lock, stale_age);
         take!(lock, pool_reap_stale);
@@ -639,6 +686,11 @@ pub struct Config {
     /// has a `report_check` error. Opt-in.
     pub report_approve_check: bool,
 
+    // [lint]
+    /// Architectures whose test-platform slots `report_check` reports as a
+    /// note, not a warning, when no install check or stated gap covers them.
+    pub lint_accepted_gap_arches: Vec<String>,
+
     // [lock]
     /// On connect, force-remove a pre-existing remote lock older than
     /// [`lock_stale_age`](Self::lock_stale_age) seconds regardless of owner.
@@ -788,6 +840,7 @@ impl Default for Config {
             slack_poll_interval: 120,
             slack_watch_timeout: 3600,
             report_approve_check: false,
+            lint_accepted_gap_arches: Vec::new(),
             target_tempdir: PathBuf::from("/tmp"),
             target_protected_packages: Vec::new(),
             target_required_packages: Vec::new(),
@@ -980,6 +1033,10 @@ impl Config {
                 d.slack_watch_timeout
             ),
             report_approve_check: raw.report.approve_check.unwrap_or(d.report_approve_check),
+            lint_accepted_gap_arches: raw
+                .lint
+                .accepted_gap_arches
+                .unwrap_or(d.lint_accepted_gap_arches),
             target_tempdir: raw
                 .target
                 .tempdir
@@ -1605,6 +1662,29 @@ pub(crate) mod tests {
         assert_eq!(
             Config::from_raw(merged).target_required_packages,
             vec!["netsvc".to_owned()]
+        );
+    }
+
+    #[test]
+    fn accepted_gap_arches_default_empty_and_drop_invalid_entries() {
+        assert!(Config::default().lint_accepted_gap_arches.is_empty());
+        let c = Config::from_raw(parse(
+            "[lint]\naccepted_gap_arches = [\" ppc64le \", 3, \"s390x\", \"x 86\", \"\"]\n",
+        ));
+        assert_eq!(c.lint_accepted_gap_arches, ["ppc64le", "s390x"]);
+
+        let mut merged = parse("[lint]\naccepted_gap_arches = [\"s390x\"]\n");
+        merged.merge(parse("[lint]\naccepted_gap_arches = \"s390x\"\n"));
+        assert_eq!(Config::from_raw(merged).lint_accepted_gap_arches, ["s390x"]);
+        let mut merged = parse("[lint]\naccepted_gap_arches = [\"s390x\"]\n");
+        merged.merge(parse("[lint]\naccepted_gap_arches = [\"?\"]\n"));
+        assert_eq!(Config::from_raw(merged).lint_accepted_gap_arches, ["s390x"]);
+        let mut cleared = parse("[lint]\naccepted_gap_arches = [\"s390x\"]\n");
+        cleared.merge(parse("[lint]\naccepted_gap_arches = []\n"));
+        assert!(
+            Config::from_raw(cleared)
+                .lint_accepted_gap_arches
+                .is_empty()
         );
     }
 
