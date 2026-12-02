@@ -275,6 +275,13 @@ fn longest_backtick_run(text: &str) -> usize {
 /// Renders `entry` as a fenced block; the fence is longer than any backtick
 /// run inside, so the content cannot close it.
 fn render(r: &LogRef<'_>, entry: &CommandLog) -> Result<String, LogRefError> {
+    let body = block_body(r, entry)?;
+    let fence = "`".repeat(longest_backtick_run(&body).max(2) + 1);
+    Ok(format!("{fence}text\n{body}{fence}"))
+}
+
+/// The text between the fences of `entry`'s block.
+fn block_body(r: &LogRef<'_>, entry: &CommandLog) -> Result<String, LogRefError> {
     if entry.command.is_empty() {
         return Err(LogRefError::NothingRun {
             reference: r.text.to_owned(),
@@ -316,8 +323,67 @@ fn render(r: &LogRef<'_>, entry: &CommandLog) -> Result<String, LogRefError> {
     }
     footer.push_str("]\n");
     body.push_str(&footer);
-    let fence = "`".repeat(longest_backtick_run(&body).max(2) + 1);
-    Ok(format!("{fence}text\n{body}{fence}"))
+    Ok(body)
+}
+
+/// How a quoted block stands against the protocol entry its header names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Quote {
+    /// The block is the entry, whole or trimmed as a reference trims it.
+    Matches,
+    /// Same command, but the output, exit code or runtime differ.
+    Differs,
+    /// The entry holds another command: written from another protocol.
+    OtherCommand,
+    /// The entry records no command, so no reference can have written it.
+    NothingRun,
+}
+
+/// The cut count of a `[... <n> lines cut by mtui ...]` marker line.
+fn cut_marker(line: &str) -> Option<usize> {
+    let n = line
+        .strip_prefix("[... ")?
+        .strip_suffix(" cut by mtui ...]")?;
+    let n = n
+        .strip_suffix(" lines")
+        .or_else(|| n.strip_suffix(" line"))?;
+    positive(n)
+}
+
+/// Whether `body` is `entry`'s block as some trim renders it; the trims tried
+/// are the ones the block's own cut markers describe.
+pub(crate) fn compare_quote(host: &str, n: usize, body: &str, entry: &CommandLog) -> Quote {
+    if entry.command.is_empty() {
+        return Quote::NothingRun;
+    }
+    let head = format!("{host} (log:{host}:{n})\n$ {}\n", entry.command);
+    let Some(rest) = body.strip_prefix(&head) else {
+        return Quote::OtherCommand;
+    };
+    let total = entry.stdout.split_inclusive('\n').count();
+    let lead = rest.lines().next().and_then(cut_marker).unwrap_or(0);
+    let mut trims = vec![None];
+    for tail in std::iter::once(0).chain(rest.lines().filter_map(cut_marker)) {
+        for start in [0, lead] {
+            if (start, tail) != (0, 0) && start + tail < total {
+                trims.push(Some(Trim::Lines(start + 1, total - tail)));
+            }
+        }
+    }
+    let matches = trims.into_iter().any(|trim| {
+        let r = LogRef {
+            text: "",
+            host,
+            entry: n,
+            trim,
+        };
+        block_body(&r, entry).is_ok_and(|b| b == body)
+    });
+    if matches {
+        Quote::Matches
+    } else {
+        Quote::Differs
+    }
 }
 
 /// Expands every reference in `text`, scanning the input only, so expanded
@@ -474,6 +540,34 @@ fn first_reference(
 }
 
 impl Session {
+    /// The command log of every host of template `rrid` as `show_log` reads
+    /// it, a disabled host's too: an attached host's live log, a removed
+    /// one's retained log.
+    ///
+    /// # Errors
+    /// [`ReportAccess`] when the template cannot be reached.
+    pub(crate) fn protocol_logs(
+        &self,
+        rrid: &str,
+    ) -> Result<BTreeMap<String, HostLog>, ReportAccess> {
+        self.with_report(rrid, |report| {
+            let targets = &report.base().targets;
+            let mut logs: BTreeMap<String, HostLog> = targets
+                .names()
+                .into_iter()
+                .filter_map(|h| targets.get(&h).map(|t| (h, t.out().clone())))
+                .collect();
+            for host in self.detached_hosts(rrid) {
+                if !logs.contains_key(&host)
+                    && let Some(log) = self.detached_log(rrid, &host)
+                {
+                    logs.insert(host, (*log).clone());
+                }
+            }
+            logs
+        })
+    }
+
     /// Replaces every `{{log:<host>:<n>[:<trim>]}}` in the strings of `value`
     /// with the fenced protocol entry of `<host>` in template `rrid`. `value`
     /// is written at the document pointer `base`, and a reference may stand
@@ -884,6 +978,103 @@ mod tests {
         assert_eq!(
             expand(&session, "{{log:h1:1}}").unwrap(),
             "```text\nh1 (log:h1:1)\n$ t\n[no exit code recorded, runtime 3 s]\n```"
+        );
+    }
+
+    /// The body between the fences of an expanded block.
+    fn body_of(block: &str) -> String {
+        let open = block.find('\n').unwrap() + 1;
+        let close = block.rfind('\n').unwrap() + 1;
+        block[open..close].to_owned()
+    }
+
+    /// Every trim a reference takes reads back as the entry it quotes.
+    /// Mutations caught: trying no trim, or only the untrimmed body.
+    #[tokio::test]
+    async fn an_expanded_block_compares_as_its_entry_whatever_the_trim() {
+        let session = session().await;
+        let entry = session.targets().get("h1").unwrap().out()[1].clone();
+        for trim in [
+            "",
+            ":tail=2",
+            ":head=1",
+            ":lines=2-3",
+            ":lines=4-99",
+            ":tail=99",
+        ] {
+            let block = expand(&session, &format!("{{{{log:h1:2{trim}}}}}")).unwrap();
+            assert_eq!(
+                compare_quote("h1", 2, &body_of(&block), &entry),
+                Quote::Matches,
+                "{trim}"
+            );
+        }
+    }
+
+    /// Mutation caught: rendering the compared body with another footer
+    /// than the one a reference writes, for any negative exit code.
+    #[test]
+    fn a_block_of_an_entry_without_an_exit_code_matches() {
+        for code in [-1, -2] {
+            let entry = CommandLog::new("t", "out\n", "", code, 9);
+            let body = "h1 (log:h1:1)\n$ t\nout\n[no exit code recorded, runtime 9 s]\n";
+            assert_eq!(
+                compare_quote("h1", 1, body, &entry),
+                Quote::Matches,
+                "{code}"
+            );
+        }
+    }
+
+    /// Mutation caught: judging a block of an entry that ran nothing.
+    #[test]
+    fn an_entry_that_ran_nothing_cannot_be_quoted() {
+        let entry = CommandLog::new("", "", "", 0, 0);
+        let body = "h1 (log:h1:1)\n$ \n[exit code 0, runtime 0 s]\n";
+        assert_eq!(compare_quote("h1", 1, body, &entry), Quote::NothingRun);
+    }
+
+    #[tokio::test]
+    async fn an_edited_block_differs_and_another_entry_is_another_command() {
+        let session = session().await;
+        let entries = session.targets().get("h1").unwrap().out().to_vec();
+        let body = body_of(&expand(&session, "{{log:h1:2:tail=2}}").unwrap());
+        for edited in [
+            body.replace("cut by mtui ...]\n4", "cut by mtui ...]\n9"),
+            body.replace("3 lines cut", "2 lines cut"),
+            body.replace("exit code 7", "exit code 0"),
+            body.replace("runtime 4 s", "runtime 1 s"),
+            body.replace("oops", "fine"),
+        ] {
+            assert_ne!(edited, body);
+            assert_eq!(
+                compare_quote("h1", 2, &edited, &entries[1]),
+                Quote::Differs,
+                "{edited}"
+            );
+        }
+        assert_eq!(
+            compare_quote("h1", 2, &body, &entries[0]),
+            Quote::OtherCommand
+        );
+    }
+
+    #[tokio::test]
+    async fn the_protocol_holds_every_host_a_disabled_and_a_removed_one_too() {
+        let mut session = session().await;
+        session
+            .targets_mut()
+            .get_mut("h1")
+            .unwrap()
+            .set_state(TargetState::Disabled);
+        let args = matches(&RemoveHost, &["-t", "h2"]);
+        RemoveHost.call(&mut session, &args).await.unwrap();
+        let logs = session.protocol_logs(RRID).unwrap();
+        assert_eq!(logs.keys().collect::<Vec<_>>(), ["h1", "h2"]);
+        assert_eq!(logs["h2"][1].stdout, "other\n");
+        assert_eq!(
+            session.protocol_logs("SUSE:Maintenance:7:7"),
+            Err(ReportAccess::NotLoaded)
         );
     }
 

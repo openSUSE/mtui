@@ -24,6 +24,8 @@ pub enum FindingSeverity {
     Error,
     /// Needs the tester's explanation; mtui cannot judge it.
     Warning,
+    /// Worth knowing, owed by nobody: a gap the configuration accepts.
+    Note,
 }
 
 impl FindingSeverity {
@@ -33,6 +35,7 @@ impl FindingSeverity {
         match self {
             Self::Error => "error",
             Self::Warning => "warning",
+            Self::Note => "note",
         }
     }
 }
@@ -62,32 +65,74 @@ pub enum FindingCode {
     OpenqaRunning,
     /// Install checks are recorded but no install log is.
     NoInstallLog,
+    /// A quoted block differs from the protocol entry it names.
+    LogMismatch,
+    /// A quoted block names an entry, or a host, the template's protocol lacks.
+    LogUnverified,
+    /// An evidence block with a command line and no log reference.
+    UnreferencedEvidence,
+    /// One host's quoted blocks out of run order.
+    RunOrder,
+    /// A host's last quoted command is not a health check after its cleanup.
+    NoFinalHealthCheck,
+    /// An updated host without its own quoted rollback or cleanup.
+    TeardownEvidence,
+    /// Prose pointing at another host's evidence instead of quoting its own.
+    BorrowedEvidence,
+    /// A declared test-platform slot with no install check and no stated gap.
+    SlotOwed,
+    /// [`SlotOwed`](Self::SlotOwed) on an architecture the configuration accepts.
+    SlotGapAccepted,
+    /// Review flags that contradict each other.
+    FlagConflict,
 }
 
 impl FindingCode {
     /// Every code, errors first.
     #[cfg(test)]
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 18] = [
         Self::Unanswered,
         Self::MissingSection,
         Self::Contradiction,
         Self::RejectReason,
+        Self::LogMismatch,
         Self::InstallRow,
         Self::ExportOnly,
         Self::OpenqaRunning,
         Self::NoInstallLog,
+        Self::LogUnverified,
+        Self::UnreferencedEvidence,
+        Self::RunOrder,
+        Self::NoFinalHealthCheck,
+        Self::TeardownEvidence,
+        Self::BorrowedEvidence,
+        Self::SlotOwed,
+        Self::SlotGapAccepted,
+        Self::FlagConflict,
     ];
 
     /// The code's severity.
     #[must_use]
     pub const fn severity(self) -> FindingSeverity {
         match self {
-            Self::Unanswered | Self::MissingSection | Self::Contradiction | Self::RejectReason => {
-                FindingSeverity::Error
-            }
-            Self::InstallRow | Self::ExportOnly | Self::OpenqaRunning | Self::NoInstallLog => {
-                FindingSeverity::Warning
-            }
+            Self::Unanswered
+            | Self::MissingSection
+            | Self::Contradiction
+            | Self::RejectReason
+            | Self::LogMismatch => FindingSeverity::Error,
+            Self::InstallRow
+            | Self::ExportOnly
+            | Self::OpenqaRunning
+            | Self::NoInstallLog
+            | Self::LogUnverified
+            | Self::UnreferencedEvidence
+            | Self::RunOrder
+            | Self::NoFinalHealthCheck
+            | Self::TeardownEvidence
+            | Self::BorrowedEvidence
+            | Self::SlotOwed
+            | Self::FlagConflict => FindingSeverity::Warning,
+            Self::SlotGapAccepted => FindingSeverity::Note,
         }
     }
 
@@ -103,6 +148,16 @@ impl FindingCode {
             Self::ExportOnly => "export-only",
             Self::OpenqaRunning => "openqa-running",
             Self::NoInstallLog => "no-install-log",
+            Self::LogMismatch => "log-mismatch",
+            Self::LogUnverified => "log-unverified",
+            Self::UnreferencedEvidence => "unreferenced-evidence",
+            Self::RunOrder => "run-order",
+            Self::NoFinalHealthCheck => "no-final-health-check",
+            Self::TeardownEvidence => "teardown-evidence",
+            Self::BorrowedEvidence => "borrowed-evidence",
+            Self::SlotOwed => "slot-owed",
+            Self::SlotGapAccepted => "slot-gap-accepted",
+            Self::FlagConflict => "flag-conflict",
         }
     }
 }
@@ -125,7 +180,8 @@ pub struct Finding {
 }
 
 impl Finding {
-    fn new(code: FindingCode, pointer: impl Into<String>, message: impl Into<String>) -> Self {
+    /// A finding of `code` at `pointer`.
+    pub fn new(code: FindingCode, pointer: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             code,
             pointer: pointer.into(),
@@ -174,11 +230,12 @@ impl Serialize for Finding {
     }
 }
 
-/// Error and warning counts of a set of findings.
+/// Error, warning and note counts of a set of findings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
 pub struct Tally {
     pub errors: usize,
     pub warnings: usize,
+    pub notes: usize,
 }
 
 impl Tally {
@@ -189,13 +246,15 @@ impl Tally {
             match f.severity() {
                 FindingSeverity::Error => t.errors += 1,
                 FindingSeverity::Warning => t.warnings += 1,
+                FindingSeverity::Note => t.notes += 1,
             }
             t
         })
     }
 }
 
-/// `1 error, 2 warnings`: the nouns agree with their counts.
+/// `1 error, 2 warnings`, then `, 1 note` when there are notes: the nouns
+/// agree with their counts.
 impl fmt::Display for Tally {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let noun =
@@ -207,7 +266,11 @@ impl fmt::Display for Tally {
             noun(self.errors, "error", "errors"),
             self.warnings,
             noun(self.warnings, "warning", "warnings")
-        )
+        )?;
+        if self.notes > 0 {
+            write!(f, ", {} {}", self.notes, noun(self.notes, "note", "notes"))?;
+        }
+        Ok(())
     }
 }
 
@@ -1092,18 +1155,27 @@ mod tests {
             tally,
             Tally {
                 errors: 1,
-                warnings: 1
+                warnings: 1,
+                notes: 0
             }
         );
         assert_eq!(tally.to_string(), "1 error, 1 warning");
         assert_eq!(
             Tally {
                 errors: 0,
-                warnings: 2
+                warnings: 2,
+                notes: 0
             }
             .to_string(),
             "0 errors, 2 warnings"
         );
+        let notes = |notes| Tally {
+            errors: 0,
+            warnings: 0,
+            notes,
+        };
+        assert_eq!(notes(1).to_string(), "0 errors, 0 warnings, 1 note");
+        assert_eq!(notes(2).to_string(), "0 errors, 0 warnings, 2 notes");
     }
 
     #[test]
@@ -1126,8 +1198,15 @@ mod tests {
                 "unanswered",
                 "missing-section",
                 "contradiction",
-                "reject-reason"
+                "reject-reason",
+                "log-mismatch"
             ]
         );
+        let notes: Vec<&str> = FindingCode::ALL
+            .into_iter()
+            .filter(|c| c.severity() == FindingSeverity::Note)
+            .map(FindingCode::as_str)
+            .collect();
+        assert_eq!(notes, ["slot-gap-accepted"]);
     }
 }
