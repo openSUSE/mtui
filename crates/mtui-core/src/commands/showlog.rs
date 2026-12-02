@@ -142,7 +142,7 @@ impl Command for ShowLog {
         // log as detached. Only a truly gone host reads detached, and a
         // detached entry lost to a racing `unload` still errors when
         // explicitly named.
-        let mut per_host: Vec<(String, usize, Vec<LogEntry>)> = Vec::new();
+        let mut per_host: Vec<HostWindow> = Vec::new();
         for name in &hosts {
             if session.targets().contains(name) {
                 if let Some(t) = session
@@ -152,14 +152,22 @@ impl Command for ShowLog {
                 {
                     let log = t.out();
                     let (total, entries) = windowed_log(log, offset, limit);
-                    per_host.push((name.clone(), total, entries));
+                    per_host.push(HostWindow {
+                        host: name.clone(),
+                        detached: false,
+                        total,
+                        entries,
+                    });
                 }
                 continue;
             }
             match session.detached_window(&rrid, name, start, end) {
-                Some((total, entries)) => {
-                    per_host.push((format!("{name} (detached)"), total, entries))
-                }
+                Some((total, entries)) => per_host.push(HostWindow {
+                    host: name.clone(),
+                    detached: true,
+                    total,
+                    entries,
+                }),
                 None if explicit => {
                     return Err(CommandError::Other(
                         mtui_hosts::HostError::NotConnected { host: name.clone() }.to_string(),
@@ -170,12 +178,13 @@ impl Command for ShowLog {
         }
 
         let mut output: Vec<String> = Vec::new();
-        for (name, total, entries) in &per_host {
+        for window in &per_host {
             let mut sink = |line: &str| output.push(line.to_owned());
             CommandPromptDisplay::show_log(
-                name,
-                entries,
-                windowed.then_some((offset, *total)),
+                &window.host,
+                window.detached,
+                &window.entries,
+                windowed.then_some((offset, window.total)),
                 &mut sink,
             );
         }
@@ -183,6 +192,16 @@ impl Command for ShowLog {
         page_output(session, &output).await;
         Ok(())
     }
+}
+
+/// One host's windowed log, as `show_log` renders it.
+struct HostWindow {
+    host: String,
+    /// Read from the log `remove_host` retained.
+    detached: bool,
+    /// Entries before windowing.
+    total: usize,
+    entries: Vec<LogEntry>,
 }
 
 /// Slice a host log to the `--offset`/`--limit` window, returning the
@@ -452,7 +471,40 @@ mod tests {
         ShowLog.call(&mut session, &args).await.unwrap();
         assert_eq!(
             buf.contents(),
-            "log from h1:\nh1:~> cmd-one [0]\nstdout:\none-out\n\nstderr:\n\nh1:~> cmd-two [0]\nstdout:\ntwo-out\n\nstderr:\n\n"
+            "log from h1:\nh1:~> cmd-one [0] (log:h1:1)\nstdout:\none-out\n\nstderr:\n\nh1:~> cmd-two [0] (log:h1:2)\nstdout:\ntwo-out\n\nstderr:\n\n"
+        );
+    }
+
+    /// The reference is the host's unwindowed entry number, so a window
+    /// starting at 2 labels its first entry 2, and a detached host's
+    /// reference names the host without the `(detached)` marker.
+    #[tokio::test]
+    async fn entry_references_follow_offset_numbering() {
+        let (mut session, buf) = scripted_session(&[
+            ("cmd-one", "one-out\n"),
+            ("cmd-two", "two-out\n"),
+            ("cmd-three", "three-out\n"),
+        ])
+        .await;
+        let args = matches(&ShowLog, &["-t", "h1", "--offset", "2", "--limit", "1"]);
+        ShowLog.call(&mut session, &args).await.unwrap();
+        let out = buf.contents();
+        assert_eq!(
+            out.lines().nth(1),
+            Some("h1:~> cmd-two [0] (log:h1:2)"),
+            "{out}"
+        );
+
+        let args = matches(&RemoveHost, &["-t", "h1"]);
+        RemoveHost.call(&mut session, &args).await.unwrap();
+        let seen = buf.contents().len();
+        let args = matches(&ShowLog, &["-t", "h1", "--offset", "3"]);
+        ShowLog.call(&mut session, &args).await.unwrap();
+        let out = buf.contents()[seen..].to_owned();
+        assert_eq!(
+            out.lines().nth(1),
+            Some("h1 (detached):~> cmd-three [0] (log:h1:3)"),
+            "{out}"
         );
     }
 
