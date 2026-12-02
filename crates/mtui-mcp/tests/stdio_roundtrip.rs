@@ -941,3 +941,60 @@ async fn a_partial_review_state_is_a_tool_error_carrying_the_table() {
     );
     assert!(text.contains("1 lookup(s) failed"), "{text}");
 }
+
+/// Only `tools` is advertised, so the default handlers for the other
+/// capability families answer `-32601` instead of an empty result.
+#[tokio::test]
+async fn unadvertised_capability_methods_answer_method_not_found() {
+    let (mut reader, mut write_half, server_task) = spawn_raw_server();
+
+    send_line(
+        &mut write_half,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "stdio-roundtrip", "version": "0" },
+            }
+        }),
+    )
+    .await;
+    let _ = recv_line(&mut reader).await;
+    send_line(
+        &mut write_half,
+        serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await;
+
+    let probes = [
+        ("prompts/list", serde_json::json!({})),
+        ("resources/list", serde_json::json!({})),
+        ("resources/templates/list", serde_json::json!({})),
+        (
+            "completion/complete",
+            serde_json::json!({
+                "ref": { "type": "ref/prompt", "name": "p" },
+                "argument": { "name": "a", "value": "" },
+            }),
+        ),
+    ];
+    for (id, (method, params)) in (2..).zip(probes) {
+        send_line(
+            &mut write_half,
+            serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+        )
+        .await;
+        let response = recv_line(&mut reader).await;
+        assert_eq!(
+            response["error"]["code"], -32601,
+            "{method} must be method-not-found: {response}"
+        );
+    }
+
+    drop(reader);
+    drop(write_half);
+    let _ = server_task.await;
+}
