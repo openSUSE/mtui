@@ -425,13 +425,22 @@ impl CommandPromptDisplay {
     ///
     /// Each entry is `(cmdline, stdout, stderr, exitcode)`; the sink is called
     /// once per output line (appending its own newline). `window` is
-    /// `Some((1-based first entry, total before windowing))` when paged.
+    /// `Some((1-based first entry, total before windowing))` when paged. Each
+    /// command line ends with its `log:<host>:<n>` reference, `n` counting the
+    /// host's whole log as `--offset` does; `detached` marks a removed host.
     pub(crate) fn show_log(
-        hostname: &str,
+        host: &str,
+        detached: bool,
         hostlog: &[(String, String, String, i32)],
         window: Option<(usize, usize)>,
         sink: &mut dyn FnMut(&str),
     ) {
+        let hostname = if detached {
+            format!("{host} (detached)")
+        } else {
+            host.to_owned()
+        };
+        let first = window.map_or(1, |(offset, _)| offset);
         let header = match window {
             None => format!("log from {hostname}:"),
             Some((_, total)) if hostlog.is_empty() => {
@@ -443,8 +452,10 @@ impl CommandPromptDisplay {
             ),
         };
         sink(&header);
-        for (cmdline, stdout, stderr, exitcode) in hostlog {
-            sink(&format!("{hostname}:~> {cmdline} [{exitcode}]"));
+        for (n, (cmdline, stdout, stderr, exitcode)) in (first..).zip(hostlog) {
+            sink(&format!(
+                "{hostname}:~> {cmdline} [{exitcode}] (log:{host}:{n})"
+            ));
             sink("stdout:");
             // A successful dry run's XML runs to hundreds of KB; a failed one
             // holds zypper's reason, so it is shown.
@@ -1004,6 +1015,7 @@ mod tests {
             let mut sink = |m: &str| captured.push(m.to_owned());
             CommandPromptDisplay::show_log(
                 "test_host",
+                false,
                 &[("cmd".to_owned(), "out".to_owned(), "err".to_owned(), 0)],
                 None,
                 &mut sink,
@@ -1026,6 +1038,7 @@ mod tests {
                 let mut sink = |m: &str| captured.push(m.to_owned());
                 CommandPromptDisplay::show_log(
                     "test_host",
+                    false,
                     &[(
                         "zypper -x -n rm --dry-run libfoo".to_owned(),
                         stdout.to_owned(),
@@ -1043,7 +1056,7 @@ mod tests {
         assert_eq!(
             captured[1..4],
             [
-                "test_host:~> zypper -x -n rm --dry-run libfoo [0]",
+                "test_host:~> zypper -x -n rm --dry-run libfoo [0] (log:test_host:1)",
                 "stdout:",
                 "(dry-run XML omitted)"
             ]
@@ -1073,7 +1086,7 @@ mod tests {
         let mut captured: Vec<String> = Vec::new();
         {
             let mut sink = |m: &str| captured.push(m.to_owned());
-            CommandPromptDisplay::show_log("test_host", &[entry], Some((2, 5)), &mut sink);
+            CommandPromptDisplay::show_log("test_host", false, &[entry], Some((2, 5)), &mut sink);
         }
         assert_eq!(
             captured[0],
@@ -1083,7 +1096,7 @@ mod tests {
         let mut empty: Vec<String> = Vec::new();
         {
             let mut sink = |m: &str| empty.push(m.to_owned());
-            CommandPromptDisplay::show_log("test_host", &[], Some((3, 5)), &mut sink);
+            CommandPromptDisplay::show_log("test_host", false, &[], Some((3, 5)), &mut sink);
         }
         assert_eq!(empty[0], "log from test_host: (showing entries 0 of 5)");
     }
