@@ -972,6 +972,35 @@ and nothing is written there.
   copy with its own check and is unchanged by these rules: none of them,
   `log-mismatch` included, refuses an approval.
 
+  Policy warnings, on either copy: `fixed-without-before-after` (on an
+  update whose `category` is `security`, an issue the pipeline filed with
+  status `FIXED` whose comment quotes no command twice, as a run on the
+  released build and one on the update would, and has no `Blocker:` line
+  beside at least one quoted command), `reproducer-unclaimed` (an issue's
+  `reproducer` `false` while its L3 record names a reproducer; nothing is
+  fetched, so a trigger described only in the bug tracker goes unseen),
+  `not-on-host-form` (a line starting `Not on host` that is not the fixed
+  form above), `not-on-host-ran` (a gap line on a version and architecture
+  an install check row ran on), `install-only-cover` (a gap line whose
+  cover is one of the jobs in `testing.openqa.install`, which install and
+  test nothing), `openqa-claim-without-job` (a prose line in an evidence
+  field that says openQA `passed`, `green`, `covered`, `covers` or
+  `succeeded` while neither it nor another line of its paragraph, up to a
+  blank line, holds a number of five or more digits), `unshown-script` (a quoted
+  command that runs a file under `/tmp/` or `/var/tmp/`, directly or
+  through `sh`, `bash`, `python*`, `perl`, `ruby` or `source`, with no
+  quoted `cat` of a file of that name and no fenced listing under a line
+  naming it), `secret-in-text` (a `password`, `passwd`, `secret`, `token`,
+  `api_key` or `apikey` followed by `:` or `=` and a value of four or more
+  characters that is not a placeholder such as `<set>`, an
+  `Authorization: Bearer` or `Basic` value, or a URL password other than
+  `***`; the message masks the value, up to its closing quote when it opened
+  with one) and `placeholder-bug-id` (an issue key
+  or a `bsc#`, `boo#`, `bnc#`, `bug#` or `poo#` id in the tester's text
+  that is not a non-zero number, such as `bsc#TBD`). A softfail's module
+  and reason, and a leftover check after the cleanup, are not judged. Every
+  finding that quotes a line of the report masks such values the same way.
+
   The workflow is the loaded template's, set at load: auto for `load_template
   -a`, switched to manual when the QEM Dashboard has no install results (or
   cannot be read); kernel for `-k`; `set_workflow` changes it (it is in the

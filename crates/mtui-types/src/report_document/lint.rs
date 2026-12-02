@@ -1,6 +1,7 @@
 //! Rules over what the tester wrote: the fenced blocks a `{{log:}}`
 //! reference expands to, the hosts they name, the test-platform slots the
-//! report declares and the review flags.
+//! report declares and the review flags, and the QE policy over issues,
+//! stated gaps, scripts and text that must not be in a report.
 //!
 //! Pure: [`lint`] reads the document only. Comparing a quoted block with the
 //! command protocol it names is the caller's, through [`quoted_blocks`].
@@ -9,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::check::{Finding, FindingCode};
 use super::testing::{KERNEL_BLOCK_BEGIN, KERNEL_BLOCK_END};
-use super::{PlatformRef, ReportDocument, Verdict};
+use super::{IssueStatus, PlatformRef, ReportDocument, Verdict};
 
 /// What the configuration lets [`lint`] accept.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -380,9 +381,15 @@ pub fn quoted_blocks(doc: &ReportDocument) -> Vec<QuotedBlock> {
     out
 }
 
-/// The first `LIMIT` characters of `text`, one line.
+/// The first `LIMIT` characters of `text`, every secret masked first so no
+/// finding carries one.
 fn quote(text: &str) -> String {
     const LIMIT: usize = 120;
+    let text: Vec<String> = text
+        .lines()
+        .map(|l| masked_secrets(l).unwrap_or_else(|| l.to_owned()))
+        .collect();
+    let text = text.join("\n");
     let line: String = text.trim().chars().take(LIMIT).collect();
     if text.trim().chars().count() > LIMIT {
         format!("{line}…")
@@ -459,6 +466,11 @@ pub fn lint(doc: &ReportDocument, policy: &LintPolicy) -> Vec<Finding> {
     host_rules(doc, &mut out);
     slot_rules(doc, &fields, policy, &mut out);
     flag_rules(doc, &mut out);
+    issue_rules(doc, &mut out);
+    gap_rules(doc, &fields, &mut out);
+    script_rules(&fields, &mut out);
+    secret_rules(&fields, &mut out);
+    placeholder_rules(doc, &fields, &mut out);
     out.sort_by_key(Finding::severity);
     out
 }
@@ -738,6 +750,415 @@ fn flag_rules(doc: &ReportDocument, out: &mut Vec<Finding>) {
             "/review/build_log/test_suite_sufficient",
             "true while test_suite_present is false",
         ));
+    }
+}
+
+/// The command a hand-typed command line shows, its `$ ` dropped.
+fn typed_command(line: &str) -> &str {
+    let t = line.trim();
+    t.strip_prefix("$ ").unwrap_or(t).trim()
+}
+
+/// The commands a field quotes: each block's `$` line, and each hand-typed
+/// command line.
+fn commands(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for piece in pieces(text) {
+        if let Piece::Block(body) = piece {
+            if block_header(&body).is_some() {
+                out.push(typed_command(body[1]).to_owned());
+            } else {
+                out.extend(
+                    body.iter()
+                        .filter(|l| is_command_line(l))
+                        .map(|l| typed_command(l).to_owned()),
+                );
+            }
+        }
+    }
+    out
+}
+
+/// `fixed-without-before-after` and `reproducer-unclaimed`, per issue.
+fn issue_rules(doc: &ReportDocument, out: &mut Vec<Finding>) {
+    let security = doc
+        .update
+        .category
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case("security"));
+    for (key, issue) in &doc.issues {
+        let base = format!("/issues/{}", escape(key.as_str()));
+        if let Some(steps) = issue
+            .l3
+            .as_ref()
+            .and_then(|l3| l3.reproducer.as_deref())
+            .filter(|r| !r.trim().is_empty())
+            && issue.reproducer.0 == Some(false)
+        {
+            out.push(Finding::new(
+                FindingCode::ReproducerUnclaimed,
+                format!("{base}/reproducer"),
+                format!(
+                    "false while the L3 record names a reproducer: {}",
+                    quote(steps)
+                ),
+            ));
+        }
+        if !security || issue.new == Some(true) || issue.status.0 != Some(IssueStatus::Fixed) {
+            continue;
+        }
+        let text = issue.comment.as_deref().unwrap_or_default();
+        let quoted = commands(text);
+        let pair = quoted
+            .iter()
+            .enumerate()
+            .any(|(i, c)| quoted[i + 1..].contains(c));
+        let blocker = text.lines().any(|l| l.trim_start().starts_with("Blocker:"));
+        if !pair && !(blocker && !quoted.is_empty()) {
+            out.push(Finding::new(
+                FindingCode::FixedWithoutBeforeAfter,
+                format!("{base}/comment"),
+                "FIXED on a security update, but no command is quoted twice (on the released \
+                 build and on the update) and no `Blocker:` line names what stopped it, with \
+                 the steps tried quoted",
+            ));
+        }
+    }
+}
+
+/// `not-on-host-form`, `not-on-host-ran`, `install-only-cover` and
+/// `openqa-claim-without-job`.
+fn gap_rules(doc: &ReportDocument, fields: &[Field], out: &mut Vec<Finding>) {
+    let tested: BTreeSet<(Vec<String>, &str)> = doc
+        .testing
+        .install
+        .iter()
+        .flat_map(|i| &i.checks)
+        .map(|c| (version_key(&c.target.version), c.target.arch.as_str()))
+        .collect();
+    let install_jobs: BTreeSet<i64> = doc
+        .testing
+        .openqa
+        .iter()
+        .flat_map(|o| &o.install)
+        .flat_map(|i| &i.jobs)
+        .filter_map(|j| j.job)
+        .collect();
+    for field in fields {
+        let mut claims = Vec::new();
+        let pieces = pieces(&field.text);
+        for (at, piece) in pieces.iter().enumerate() {
+            let Piece::Line(line) = *piece else {
+                continue;
+            };
+            let lower = line.trim_start().to_lowercase();
+            if lower.starts_with("not on host") {
+                let Some(gap) = not_on_host(line) else {
+                    out.push(Finding::new(
+                        FindingCode::NotOnHostForm,
+                        field.pointer.clone(),
+                        format!(
+                            "not the form `Not on host: <product> <version> <arch> — <why>; \
+                             cover: <none | openQA <job id>>`: {}",
+                            quote(line)
+                        ),
+                    ));
+                    continue;
+                };
+                if tested.contains(&(version_key(&gap.version), gap.arch.as_str())) {
+                    out.push(Finding::new(
+                        FindingCode::NotOnHostRan,
+                        field.pointer.clone(),
+                        format!(
+                            "an install check row ran on {} {}, so it is not a gap: {}",
+                            gap.version,
+                            gap.arch,
+                            quote(line)
+                        ),
+                    ));
+                }
+                for job in gap.cover.iter().filter(|j| install_jobs.contains(j)) {
+                    out.push(Finding::new(
+                        FindingCode::InstallOnlyCover,
+                        field.pointer.clone(),
+                        format!(
+                            "openQA job {job} is one of testing.openqa's install jobs, which \
+                             cover no function: {}",
+                            quote(line)
+                        ),
+                    ));
+                }
+            } else if field.evidence
+                && lower.contains("openqa")
+                && ["passed", "green", "covered", "covers", "succeeded"]
+                    .iter()
+                    .any(|w| lower.contains(w))
+                && !paragraph_has_job_id(&pieces, at)
+            {
+                claims.push(line);
+            }
+        }
+        if let Some(first) = claims.first() {
+            out.push(Finding::new(
+                FindingCode::OpenqaClaimWithoutJob,
+                field.pointer.clone(),
+                format!(
+                    "an openQA result claimed without a job id: {}",
+                    quote(first)
+                ),
+            ));
+        }
+    }
+}
+
+/// Whether the paragraph of the line at `at` (the prose lines around it, up
+/// to a blank line) holds a job id.
+fn paragraph_has_job_id(pieces: &[Piece<'_>], at: usize) -> bool {
+    let prose = |p: &&Piece<'_>| matches!(p, Piece::Line(l) if !l.trim().is_empty());
+    let before = pieces[..at].iter().rev().take_while(prose);
+    let after = pieces[at..].iter().take_while(prose);
+    before
+        .chain(after)
+        .any(|p| matches!(p, Piece::Line(l) if has_job_id(l)))
+}
+
+/// Whether `line` holds a run of at least five digits, as an openQA job id.
+fn has_job_id(line: &str) -> bool {
+    line.split(|c: char| !c.is_ascii_digit())
+        .any(|run| run.len() >= 5)
+}
+
+/// The path a command runs from a scratch directory, if it runs one.
+fn scratch_script(words: &[String]) -> Option<&str> {
+    let first = words.first()?;
+    let script = match basename(first) {
+        "sh" | "bash" | "source" | "." | "perl" | "ruby" => {
+            words[1..].iter().find(|a| !a.starts_with('-'))?
+        }
+        name if name.starts_with("python") => words[1..].iter().find(|a| !a.starts_with('-'))?,
+        _ => first,
+    };
+    ["/tmp/", "/var/tmp/"]
+        .iter()
+        .any(|dir| script.starts_with(dir))
+        .then_some(script.as_str())
+}
+
+/// `unshown-script`: a script run from a scratch directory, whose source no
+/// `cat` of it and no listing under a line naming it shows.
+fn script_rules(fields: &[Field], out: &mut Vec<Finding>) {
+    let mut run: Vec<(String, String)> = Vec::new();
+    let mut shown: BTreeSet<String> = BTreeSet::new();
+    for field in fields {
+        let mut lead = "";
+        for piece in pieces(&field.text) {
+            match piece {
+                Piece::Line(line) => {
+                    if !line.trim().is_empty() {
+                        lead = line;
+                    }
+                }
+                Piece::Block(body) => {
+                    let lines: Vec<&str> = if block_header(&body).is_some() {
+                        vec![typed_command(body[1])]
+                    } else {
+                        body.iter()
+                            .filter(|l| is_command_line(l))
+                            .map(|l| typed_command(l))
+                            .collect()
+                    };
+                    if lines.is_empty() {
+                        shown.extend(lead.split_whitespace().map(|w| {
+                            basename(w.trim_matches(|c: char| "`'\":,.()".contains(c))).to_owned()
+                        }));
+                    }
+                    for words in lines.iter().flat_map(|l| simple_commands(l)) {
+                        if basename(&words[0]) == "cat" {
+                            shown.extend(words[1..].iter().map(|w| basename(w).to_owned()));
+                        }
+                        if let Some(path) = scratch_script(&words)
+                            && !run.iter().any(|(_, p)| p == path)
+                        {
+                            run.push((field.pointer.clone(), path.to_owned()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (pointer, path) in run {
+        if !shown.contains(basename(&path)) {
+            out.push(Finding::new(
+                FindingCode::UnshownScript,
+                pointer,
+                format!(
+                    "runs {path}, whose source the report does not show: quote a `cat` of it, \
+                     or list it under a line naming it"
+                ),
+            ));
+        }
+    }
+}
+
+const SECRET_KEYS: [&str; 6] = ["password", "passwd", "secret", "token", "api_key", "apikey"];
+
+/// A value that reads as a real secret rather than a placeholder.
+fn plausible_secret(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    value.chars().count() >= 4
+        && !value.starts_with(['<', '$', '*', '{', '%', '['])
+        && !value.chars().all(|c| c == 'x' || c == 'X' || c == '*')
+        && ![
+            "none", "null", "redacted", "masked", "<set>", "true", "false",
+        ]
+        .contains(&lower.as_str())
+}
+
+/// `line` with the first literal secret it holds replaced by `***`, if any:
+/// a `<key>: <value>` or `<key>=<value>` for a password-like key, an
+/// `Authorization: Bearer|Basic <value>` header, or a URL's password.
+fn masked_secret(line: &str) -> Option<String> {
+    let lower = line.to_ascii_lowercase();
+    let mask = |start: usize, len: usize| format!("{}***{}", &line[..start], &line[start + len..]);
+    let value_at = |from: usize| -> (usize, usize) {
+        let rest = &line[from..];
+        let skip = rest.len() - rest.trim_start_matches([' ', '"', '\'']).len();
+        let value = &rest[skip..];
+        let len = match rest[..skip].chars().next_back().filter(|c| *c != ' ') {
+            Some(quote) => value.find(quote),
+            None => value.find(|c: char| c.is_whitespace() || "\"',;)}]".contains(c)),
+        }
+        .unwrap_or(value.len());
+        (from + skip, len)
+    };
+    for key in SECRET_KEYS {
+        for (at, _) in lower.match_indices(key) {
+            let after = at + key.len();
+            let rest = &line[after..];
+            let sep = rest.len() - rest.trim_start_matches(['"', '\'', ' ']).len();
+            let Some(next) = line[after + sep..].chars().next() else {
+                continue;
+            };
+            if next != ':' && next != '=' {
+                continue;
+            }
+            let (start, len) = value_at(after + sep + 1);
+            if plausible_secret(&line[start..start + len]) {
+                return Some(mask(start, len));
+            }
+        }
+    }
+    if let Some(at) = lower.find("authorization:") {
+        let rest = lower[at + "authorization:".len()..].trim_start();
+        for scheme in ["bearer ", "basic "] {
+            if rest.starts_with(scheme) {
+                let from = line.len() - rest.len() + scheme.len();
+                let (start, len) = value_at(from);
+                if plausible_secret(&line[start..start + len]) {
+                    return Some(mask(start, len));
+                }
+            }
+        }
+    }
+    for (at, _) in line.match_indices("://") {
+        let authority = &line[at + 3..];
+        let end = authority
+            .find(|c: char| c == '/' || c.is_whitespace())
+            .unwrap_or(authority.len());
+        let Some((userinfo, _)) = authority[..end].rsplit_once('@') else {
+            continue;
+        };
+        if let Some((_, password)) = userinfo.split_once(':')
+            && plausible_secret(password)
+        {
+            let start = at + 3 + userinfo.len() - password.len();
+            return Some(mask(start, password.len()));
+        }
+    }
+    None
+}
+
+/// `line` with every literal secret masked, or `None` when it holds none.
+/// Terminates: a mask is never itself a plausible secret.
+fn masked_secrets(line: &str) -> Option<String> {
+    let mut masked = masked_secret(line)?;
+    while let Some(more) = masked_secret(&masked) {
+        masked = more;
+    }
+    Some(masked)
+}
+
+/// `secret-in-text`: one finding per field, every value masked.
+fn secret_rules(fields: &[Field], out: &mut Vec<Finding>) {
+    for field in fields {
+        let found: Vec<String> = field.text.lines().filter_map(masked_secrets).collect();
+        if let Some(first) = found.first() {
+            out.push(Finding::new(
+                FindingCode::SecretInText,
+                field.pointer.clone(),
+                format!(
+                    "{} line(s) hold a literal password, token or key; remove it and rotate \
+                     it: {}",
+                    found.len(),
+                    quote(first)
+                ),
+            ));
+        }
+    }
+}
+
+/// Trackers whose ids are numbers.
+const NUMERIC_TRACKERS: [&str; 5] = ["bsc#", "boo#", "bnc#", "bug#", "poo#"];
+
+/// The bug ids in `text` that hold no real number, such as `bsc#TBD`.
+fn placeholder_ids(text: &str) -> Vec<&str> {
+    let lower = text.to_ascii_lowercase();
+    let mut out = Vec::new();
+    for tracker in NUMERIC_TRACKERS {
+        for (at, _) in lower.match_indices(tracker) {
+            if lower[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            {
+                continue;
+            }
+            let from = at + tracker.len();
+            let len = text[from..]
+                .find(|c: char| c.is_whitespace() || ",.;:)]}\"'".contains(c))
+                .unwrap_or(text.len() - from);
+            let id = &text[from..from + len];
+            if id.is_empty()
+                || !id.bytes().all(|b| b.is_ascii_digit())
+                || id.bytes().all(|b| b == b'0')
+            {
+                out.push(&text[at..from + len]);
+            }
+        }
+    }
+    out
+}
+
+/// `placeholder-bug-id`, in an issue key or in the tester's text.
+fn placeholder_rules(doc: &ReportDocument, fields: &[Field], out: &mut Vec<Finding>) {
+    for key in doc.issues.keys() {
+        if !placeholder_ids(key.as_str()).is_empty() {
+            out.push(Finding::new(
+                FindingCode::PlaceholderBugId,
+                format!("/issues/{}", escape(key.as_str())),
+                format!("{key} is a placeholder, not a bug id"),
+            ));
+        }
+    }
+    for field in fields {
+        let ids = placeholder_ids(&field.text);
+        if !ids.is_empty() {
+            out.push(Finding::new(
+                FindingCode::PlaceholderBugId,
+                field.pointer.clone(),
+                format!("placeholder bug id(s): {}", quote(&ids.join(", "))),
+            ));
+        }
     }
 }
 
@@ -1279,5 +1700,305 @@ mod tests {
             "{text}\n{KERNEL_BLOCK_BEGIN}\n```\n$ ltp\nok\n```\n{KERNEL_BLOCK_END}\n"
         ));
         assert_eq!(codes(&v), []);
+    }
+
+    fn with_regression_line(line: &str) -> Value {
+        let mut v = clean();
+        let text = v["testing"]["regression"]["comment"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        v["testing"]["regression"]["comment"] = json!(format!("{text}\n{line}\n"));
+        v
+    }
+
+    /// The fixture's issue, filed by the pipeline rather than the tester.
+    fn pipeline_issue(comment: &str) -> Value {
+        let mut v = clean();
+        let issue = &mut v["issues"]["bsc#1234567"];
+        issue.as_object_mut().unwrap().remove("new");
+        issue["comment"] = json!(comment);
+        v
+    }
+
+    #[test]
+    fn a_fixed_security_bug_needs_a_before_and_after_run_or_a_blocker() {
+        let pointer = "/issues/bsc#1234567/comment".to_owned();
+        let run = |cmd: &str, n: usize| block("h2", n, cmd, "ok\n", 0);
+        let tripped = [
+            pipeline_issue("Verified the fix."),
+            pipeline_issue(&format!("After:\n{}", run("examplepkg --check", 2))),
+            pipeline_issue("Blocker: no reproducer environment."),
+        ];
+        for v in &tripped {
+            assert_eq!(
+                codes(v),
+                [(FindingCode::FixedWithoutBeforeAfter, pointer.clone())]
+            );
+        }
+        let held = [
+            pipeline_issue(&format!(
+                "Before:\n{}\nAfter:\n{}",
+                run("examplepkg --check", 1),
+                run("examplepkg --check", 2)
+            )),
+            pipeline_issue(&format!(
+                "Blocker: the trigger needs a cluster.\n{}",
+                run("examplepkg --cluster", 1)
+            )),
+        ];
+        for v in &held {
+            assert_eq!(codes(v), []);
+        }
+        let mut v = tripped[0].clone();
+        v["update"]["category"] = json!("recommended");
+        assert_eq!(codes(&v), [], "only a security update owes it");
+        let mut v = tripped[0].clone();
+        v["issues"]["bsc#1234567"]["new"] = json!(true);
+        assert_eq!(codes(&v), [], "a bug the tester filed owes no fix run");
+        let mut v = tripped[0].clone();
+        v["issues"]["bsc#1234567"]["status"] = json!("NOT_FIXED");
+        assert_eq!(codes(&v), []);
+    }
+
+    #[test]
+    fn no_reproducer_while_the_l3_record_names_one_is_a_warning() {
+        let mut v = clean();
+        v["issues"]["bsc#1234567"]["reproducer"] = json!(false);
+        assert_eq!(
+            codes(&v),
+            [(
+                FindingCode::ReproducerUnclaimed,
+                "/issues/bsc#1234567/reproducer".to_owned()
+            )]
+        );
+        assert_eq!(
+            messages(&v),
+            ["false while the L3 record names a reproducer: steps to reproduce"]
+        );
+        v["issues"]["bsc#1234567"]["l3"]["reproducer"] = json!(" ");
+        assert_eq!(codes(&v), []);
+    }
+
+    fn with_gap(line: &str) -> Value {
+        let mut v = clean();
+        v["testing"]["install"]["comment"] = json!(format!("host-x86-1: ok\n\n{line}"));
+        v
+    }
+
+    const INSTALL: &str = "/testing/install/comment";
+
+    #[test]
+    fn a_gap_line_not_in_the_fixed_form_is_a_warning() {
+        let v = with_gap("Not on host: SLES 15-SP6 aarch64 - no reference host");
+        let got = codes(&v);
+        assert!(
+            got.contains(&(FindingCode::NotOnHostForm, INSTALL.to_owned())),
+            "{got:?}"
+        );
+        assert!(
+            got.iter().any(|(c, _)| *c == FindingCode::SlotOwed),
+            "a malformed line states no gap: {got:?}"
+        );
+    }
+
+    #[test]
+    fn a_gap_on_a_slot_a_host_ran_is_a_warning() {
+        let line = "Not on host: SLES 15-SP6 x86_64 — openQA only; cover: none";
+        let mut v = clean();
+        let text = v["testing"]["install"]["comment"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        v["testing"]["install"]["comment"] = json!(format!("{text}\n{line}"));
+        assert_eq!(codes(&v), [(FindingCode::NotOnHostRan, INSTALL.to_owned())]);
+    }
+
+    #[test]
+    fn an_install_job_is_no_cover() {
+        let v =
+            with_gap("Not on host: SLES 15-SP6 aarch64 — no reference host; cover: openQA 1234567");
+        assert_eq!(
+            codes(&v),
+            [(FindingCode::InstallOnlyCover, INSTALL.to_owned())]
+        );
+        let v =
+            with_gap("Not on host: SLES 15-SP6 aarch64 — no reference host; cover: openQA 1234568");
+        assert_eq!(codes(&v), []);
+    }
+
+    #[test]
+    fn an_openqa_claim_needs_a_job_id() {
+        let v = with_regression_line("openQA passed on all architectures.");
+        assert_eq!(
+            codes(&v),
+            [(FindingCode::OpenqaClaimWithoutJob, REGRESSION.to_owned())]
+        );
+        let v = with_regression_line("openQA passed: job 1234568.");
+        assert_eq!(codes(&v), []);
+    }
+
+    #[test]
+    fn a_script_run_from_a_scratch_directory_needs_its_source_shown() {
+        let ran = block("h2", 1, "sh /tmp/repro.sh", "ok\n", 0);
+        let v = with_regression_line(&ran);
+        assert_eq!(
+            codes(&v),
+            [(FindingCode::UnshownScript, REGRESSION.to_owned())]
+        );
+        assert_eq!(
+            messages(&v),
+            [
+                "runs /tmp/repro.sh, whose source the report does not show: quote a `cat` of it, \
+              or list it under a line naming it"
+            ]
+        );
+        let cat = block("h2", 2, "cat /tmp/repro.sh", "echo ok\n", 0);
+        assert_eq!(codes(&with_regression_line(&format!("{ran}\n\n{cat}"))), []);
+        let listing = "The reproducer, repro.sh:\n\n```sh\necho ok\n```";
+        assert_eq!(
+            codes(&with_regression_line(&format!("{listing}\n\n{ran}"))),
+            []
+        );
+        let elsewhere = block("h2", 1, "sh ./repro.sh", "ok\n", 0);
+        assert_eq!(codes(&with_regression_line(&elsewhere)), []);
+    }
+
+    #[test]
+    fn a_literal_secret_is_a_warning_with_the_value_masked() {
+        for (line, shown) in [
+            ("db password: hunter2x", "db password: ***"),
+            ("export API_KEY=abcd1234", "export API_KEY=***"),
+            (
+                "curl https://user:s3cretpw@host/x",
+                "curl https://user:***@host/x",
+            ),
+            (
+                "Authorization: Bearer abcdef123",
+                "Authorization: Bearer ***",
+            ),
+        ] {
+            let v = with_regression_line(line);
+            assert_eq!(
+                codes(&v),
+                [(FindingCode::SecretInText, REGRESSION.to_owned())],
+                "{line}"
+            );
+            let message = &messages(&v)[0];
+            assert!(message.ends_with(&format!(": {shown}")), "{message}");
+        }
+        for line in [
+            "password: <set>",
+            "token: none",
+            "https://user:***@host/x",
+            "tokens: 5",
+            "the password is rotated",
+            "password: abc",
+            "password: <your password>",
+        ] {
+            assert_eq!(codes(&with_regression_line(line)), [], "{line}");
+        }
+    }
+
+    /// Mutation caught: ending the mask at the first space of a quoted value.
+    #[test]
+    fn a_quoted_secret_is_masked_to_its_closing_quote() {
+        for (line, shown) in [
+            (
+                r#"password = "correct horse battery""#,
+                r#"password = "***""#,
+            ),
+            ("token: 'a b c d' and more", "token: '***' and more"),
+            (
+                r#"$ mysql --user=root --password="correct horse battery" -e 'select 1'"#,
+                r#"$ mysql --user=root --password="***" -e 'select 1'"#,
+            ),
+            (
+                "$ mysql --password=hunter2x -e 'select 1'",
+                "$ mysql --password=*** -e 'select 1'",
+            ),
+        ] {
+            let messages = messages(&with_regression_line(line));
+            assert!(messages[0].ends_with(&format!(": {shown}")), "{messages:?}");
+        }
+    }
+
+    /// Mutation caught: masking in the secret rule only.
+    #[test]
+    fn no_finding_quotes_a_secret() {
+        let mut v = with_regression_line(
+            "Same as on x86_64, password: hunter2x\n\nopenQA passed, token=hunter2x\n\n```\n$ \
+             curl --password=hunter2x\n```",
+        );
+        v["issues"]["bsc#1234567"]["reproducer"] = json!(false);
+        v["issues"]["bsc#1234567"]["l3"]["reproducer"] = json!("mysql -p password=hunter2x");
+        let doc: ReportDocument = v.to_string().parse().unwrap();
+        let found = lint(&doc, &LintPolicy::default());
+        let quoting: Vec<FindingCode> = found
+            .iter()
+            .filter(|f| f.message.contains("***"))
+            .map(|f| f.code)
+            .collect();
+        for code in [
+            FindingCode::BorrowedEvidence,
+            FindingCode::OpenqaClaimWithoutJob,
+            FindingCode::UnreferencedEvidence,
+            FindingCode::ReproducerUnclaimed,
+            FindingCode::SecretInText,
+        ] {
+            assert!(quoting.contains(&code), "{code}: {found:?}");
+        }
+        assert!(
+            found.iter().all(|f| !f.message.contains("hunter2x")),
+            "{found:?}"
+        );
+    }
+
+    /// Mutation caught: reading the job id on the claim's line only.
+    #[test]
+    fn an_openqa_claim_may_name_its_job_in_its_paragraph() {
+        let v = with_regression_line("openQA passed on all architectures:\njobs 1234568, 1234569.");
+        assert_eq!(codes(&v), []);
+        let v = with_regression_line("openQA passed on all architectures.\n\nJob 1234568 failed.");
+        assert_eq!(
+            codes(&v),
+            [(FindingCode::OpenqaClaimWithoutJob, REGRESSION.to_owned())]
+        );
+    }
+
+    #[test]
+    fn every_secret_on_a_line_is_masked() {
+        let v = with_regression_line("user=a1 password=hunter2x token=tok3n123");
+        let message = &messages(&v)[0];
+        assert!(
+            message.ends_with(": user=a1 password=*** token=***"),
+            "{message}"
+        );
+        let v = with_regression_line("Authorization: Bearer abcdef123 password: hunter2x");
+        assert!(
+            messages(&v)[0].ends_with(": Authorization: Bearer *** password: ***"),
+            "{:?}",
+            messages(&v)
+        );
+    }
+
+    #[test]
+    fn a_placeholder_bug_id_is_a_warning() {
+        let v = with_regression_line("Filed bsc#TBD and boo#0 for it.");
+        assert_eq!(
+            codes(&v),
+            [(FindingCode::PlaceholderBugId, REGRESSION.to_owned())]
+        );
+        assert_eq!(messages(&v), ["placeholder bug id(s): bsc#TBD, boo#0"]);
+        for line in ["Filed bsc#1234567.", "Tracked as jsc#PED-1234.", "absc#TBD"] {
+            assert_eq!(codes(&with_regression_line(line)), [], "{line}");
+        }
+        let mut v = clean();
+        let issue = v["issues"]["bsc#1234567"].clone();
+        v["issues"]["bsc#TBD"] = issue;
+        assert_eq!(
+            codes(&v),
+            [(FindingCode::PlaceholderBugId, "/issues/bsc#TBD".to_owned())]
+        );
     }
 }
