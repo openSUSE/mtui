@@ -903,6 +903,75 @@ and nothing is written there.
   but no install log). The top `comment`, the reviewer and `new_issues` are
   not owed, and nothing judges whether an answer is right.
 
+  The evidence rules read the fenced blocks a log reference wrote (see
+  [Quoting the command log](#quoting-the-command-log)): a block whose first
+  line is `<host> (log:<host>:<n>)` and whose second starts with `$ `. Only
+  on the `local` copy, each such block is compared with entry `<n>` of the
+  loaded template's command protocol for that host (a disabled or removed
+  host's too; a short host name finds its full one): `log-mismatch` (an
+  **error**: the block's `$` line is not the entry's command, or its output,
+  stderr, exit code or runtime differ from the entry under every trim its own
+  `[... <n> lines cut by mtui ...]` markers describe) and `log-unverified` (a
+  warning: the host's protocol holds no such entry, or one that records no
+  command, as a disabled host ran nothing; or, once the template
+  has a host or a retained log at all, the host is none of them, never
+  attached and with no retained log, so a header nobody can check is never
+  read as clean: one finding per such host, counting its blocks). The
+  protocol lives in memory, so after a restart a host's log is empty or
+  holds other commands: the blocks of a host whose log is empty, every
+  block while the template has no host and no retained log yet, and every
+  block of a host whose log matches none of them, are not compared; once one block of a host
+  matches, every other block of that host is judged as above. The `server`
+  copy is never compared. The reply says how many blocks were not compared
+  and why, and never reads that as clean.
+  Warnings on either copy, in the evidence fields, which are each issue's
+  `comment` and the `comment` of `testing.install` and `testing.regression`
+  (the kernel export's block left out): `run-order` (one host's blocks
+  quoted out of entry order within a field), `borrowed-evidence` (a prose
+  line saying `same as`, `identical to`, `identical on` or `as on`, followed
+  within three words by a host or architecture the report names, or by
+  `other host(s)` or `other arch(es)`) and, in the `testing.install` and
+  `testing.regression` comments only, which record runs on the reference
+  hosts, `unreferenced-evidence` (a fenced block with a command line, a `$ `
+  line, a shell prompt or `run`'s `<host>:-> cmd [n]`, but no log
+  reference; one per field, quoting its first command). A block in an issue
+  or review comment, such as a command run off-host, is not judged by it.
+  Over the whole document: `teardown-evidence` (a host of
+  `testing.install.checks` with no quoted rollback or no quoted cleanup
+  block of its own) and `no-final-health-check` (a host with a quoted
+  rollback or cleanup whose highest-numbered quoted entry is not a health
+  check); both take a short host name and its full one as one host. The
+  command class of a block is read from its `$` line only, never its output,
+  the strongest first: a rollback (`--oldpackage`, `transactional-update
+  rollback`, `snapper rollback`, `yum`/`dnf downgrade`), an update (`zypper
+  patch`/`up`/`update`/`dup`/`dist-upgrade` or `in -t patch`, the
+  `transactional-update` equivalents, `yum`/`dnf update`/`upgrade`), a
+  cleanup (`zypper rm`/`rr` without `--dry-run`, `rpm -e`,
+  `transactional-update pkg rm`, `yum`/`dnf remove`) or a health check
+  (`zypper verify`, `rpm -V`, `systemctl --failed` or `is-system-running`,
+  or a script whose name holds `health` or `baseline`). `slot-owed` (a
+  warning) is a slot of `install.test_platforms`, by version digits and
+  architecture, that a `PASSED` report recording `testing.install` covers
+  with neither an install check row nor a line `Not on host: <product>
+  <version> <arch> — <why>; cover: <none | openQA <job id>[, <job id>…]>`;
+  on an architecture listed in `[lint] accepted_gap_arches` it is a
+  `slot-gap-accepted` **note** instead, which counts as neither a warning
+  nor an error, unless an install check row names a reference host on that
+  architecture, for another version, which keeps the slot owed. A report
+  without `testing.install`, or a kernel report with no install check row,
+  owes no slot. `flag-conflict` (a warning) is `test_suite_sufficient` true
+  while `test_suite_present` is false; `test_suite_passed` is not judged,
+  since generated documents set it `true` with no suite present. These rules
+  read text: they say a block or line is missing or out of place, never that
+  one is true.
+
+  `report_check` exits successfully whenever it ran: findings, errors
+  included, do not change its exit status, and `ok` says whether there was
+  an error. Of the other commands only `commit` prints the count of errors
+  and warnings. `approve`'s `[report] approve_check` gate reads the server
+  copy with its own check and is unchanged by these rules: none of them,
+  `log-mismatch` included, refuses an approval.
+
   The workflow is the loaded template's, set at load: auto for `load_template
   -a`, switched to manual when the QEM Dashboard has no install results (or
   cannot be read); kernel for `-k`; `set_workflow` changes it (it is in the
@@ -923,16 +992,26 @@ and nothing is written there.
   With `json: true` the reply is one JSON object, counts first:
 
   ```json
-  {"ok": false, "errors": 1, "warnings": 0, "id": "SUSE:Maintenance:1:2",
-   "source": "server", "workflow": "manual", "verdict": "PASSED",
-   "etag": "\"abc\"", "dirty": false, "listed": 1,
-   "omitted": {"errors": 0, "warnings": 0},
+  {"ok": false, "errors": 1, "warnings": 0, "notes": 0,
+   "id": "SUSE:Maintenance:1:2", "source": "server", "workflow": "manual",
+   "verdict": "PASSED", "etag": "\"abc\"", "dirty": false,
+   "log_blocks": {"quoted": 2, "compared": 0, "not_compared": 2,
+     "reasons": ["server-copy"]},
+   "listed": 1, "omitted": {"errors": 0, "warnings": 0, "notes": 0},
    "findings": [{"code": "unanswered", "severity": "error",
      "pointer": "/testing/regression/comment", "message": "not answered"}]}
   ```
 
-  `ok` is true only when the check ran and found no error. At most 50
-  findings are listed, every error before any warning; `listed` says how
+  `ok` is true only when the check ran and found no error. `log_blocks`
+  counts the blocks a log reference wrote and how many were compared;
+  `reasons` lists why the others were not: `server-copy`, `no-session-log`
+  (the host's log is empty, or the template has no host yet), `other-session` (the host's log matches none
+  of its blocks) and `unknown-host` (the host is not one of the template's;
+  each such host is also one `log-unverified` warning). It is empty when
+  every block was compared (or there is none), and the text form says the
+  same on the line after the summary. At most 50
+  findings are listed, every error before any warning and every warning
+  before any note; `listed` says how
   many and `omitted` how many of each were left out, and the counts cover
   all. `etag` is the server copy's, or for `local` the one the loaded copy
   was read or committed at, and `null` while the loaded copy has uncommitted

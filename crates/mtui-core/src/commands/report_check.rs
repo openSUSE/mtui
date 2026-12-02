@@ -1,5 +1,6 @@
 //! The `report_check` command: what the report document still owes.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::path::Path;
 
@@ -10,7 +11,8 @@ use mtui_datasources::teregen::{
 };
 use mtui_testreport::{CollectError, has_install_log, is_install_log_name};
 use mtui_types::Workflow;
-use mtui_types::report_document::check::{Finding, Tally, check, install_log_finding};
+use mtui_types::report_document::check::{Finding, FindingCode, Tally, check, install_log_finding};
+use mtui_types::report_document::lint::{LintPolicy, QuotedBlock, lint, quoted_blocks, same_host};
 use mtui_types::report_document::{ReportDocument, Verdict};
 use serde::Serialize;
 use thiserror::Error;
@@ -21,7 +23,8 @@ use super::support::{
 };
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
-use crate::session::Session;
+use crate::log_ref::{Quote, compare_quote};
+use crate::session::{ReportAccess, Session};
 
 /// The most findings listed; the counts always cover all of them.
 const MAX_LISTED: usize = 50;
@@ -72,6 +75,63 @@ pub enum ReportCheckError {
     /// The loaded report has no working directory to look in.
     #[error("cannot look for install logs: the report has no working directory")]
     NoWorkingDirectory,
+    /// The loaded template's command protocol could not be read.
+    #[error("cannot read the command protocol: {}", access(*.0))]
+    Protocol(ReportAccess),
+}
+
+fn access(a: ReportAccess) -> &'static str {
+    match a {
+        ReportAccess::NotLoaded => "the template is not loaded",
+        ReportAccess::Busy => "the template is busy",
+    }
+}
+
+/// Why quoted blocks were not compared with the command protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum NotCompared {
+    /// Only the local copy is compared.
+    ServerCopy,
+    /// Their hosts have no command log in this session.
+    NoSessionLog,
+    /// No block of the host matches its log.
+    OtherSession,
+    /// Their hosts are not hosts of the loaded template.
+    UnknownHost,
+}
+
+impl NotCompared {
+    const fn why(self) -> &'static str {
+        match self {
+            Self::ServerCopy => "only the local copy is compared",
+            Self::NoSessionLog => {
+                "their hosts have no command log in this session, so what ran is unknown"
+            }
+            Self::OtherSession => {
+                "the host's log does not hold these entries; it was restarted or the blocks are \
+                 from another session"
+            }
+            Self::UnknownHost => "their hosts are unknown to this template",
+        }
+    }
+}
+
+/// The blocks a log reference wrote, and how many were compared with the
+/// protocol entry they name.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+struct LogBlocks {
+    quoted: usize,
+    compared: usize,
+    not_compared: usize,
+    reasons: BTreeSet<NotCompared>,
+}
+
+impl LogBlocks {
+    fn skip(&mut self, n: usize, reason: NotCompared) {
+        self.not_compared += n;
+        self.reasons.insert(reason);
+    }
 }
 
 fn clean(e: &dyn Display) -> String {
@@ -90,6 +150,7 @@ struct Outcome {
     verdict: Option<Verdict>,
     etag: Option<String>,
     dirty: bool,
+    log_blocks: LogBlocks,
     listed: usize,
     omitted: Tally,
     findings: Vec<Finding>,
@@ -131,12 +192,13 @@ impl Command for ReportCheck {
                 .long("json")
                 .action(ArgAction::SetTrue)
                 .help(
-                    "print one JSON object {ok, errors, warnings, id, source, workflow, \
-                     verdict, etag, dirty, listed, omitted: {errors, warnings}, findings: \
-                     [{code, severity, pointer, message}]} for one template, at most 50 \
-                     findings listed, errors first: with --json the command never fans out, \
-                     so --all-templates is refused and, with several templates loaded, -T \
-                     picks one",
+                    "print one JSON object {ok, errors, warnings, notes, id, source, workflow, \
+                     verdict, etag, dirty, log_blocks: {quoted, compared, not_compared, \
+                     reasons}, listed, omitted: {errors, warnings, notes}, findings: [{code, \
+                     severity, pointer, message}]} for one template, at most 50 findings \
+                     listed, errors first: with --json the command never fans out, so \
+                     --all-templates is refused and, with several templates loaded, -T picks \
+                     one",
                 ),
         )
     }
@@ -163,18 +225,27 @@ impl Command for ReportCheck {
         let dirty = base.document_dirty;
         let outcome = match source {
             Source::Local => {
-                let findings = local_findings(session, local)?;
+                let (findings, blocks) = local_check(session, local)?;
                 // A dirty copy is no longer the content that ETag names.
                 let etag = base.document_etag.clone().filter(|_| !dirty);
-                outcome(local, source, workflow, etag, dirty, findings)
+                outcome(local, source, workflow, (etag, dirty), blocks, findings)
             }
             Source::Server => {
                 let v2 =
                     TeregenV2::with_client(session_http(session)?, &session.config.teregen_api_v2);
-                let (doc, etag, findings) =
+                let (doc, etag, mut findings) =
                     server_findings(&session.cancel_token(), &v2, &rrid.to_string(), workflow)
                         .await?;
-                outcome(&doc, source, workflow, etag, dirty, findings)
+                findings.extend(lint(&doc, &lint_policy(session)));
+                let quoted = quoted_blocks(&doc).len();
+                let mut blocks = LogBlocks {
+                    quoted,
+                    ..LogBlocks::default()
+                };
+                if quoted > 0 {
+                    blocks.skip(quoted, NotCompared::ServerCopy);
+                }
+                outcome(&doc, source, workflow, (etag, dirty), blocks, findings)
             }
         };
         if args.get_flag("json") {
@@ -262,7 +333,24 @@ pub(crate) fn local_findings(
     session: &Session,
     doc: &ReportDocument,
 ) -> Result<Vec<Finding>, ReportCheckError> {
+    local_check(session, doc).map(|(findings, _)| findings)
+}
+
+fn lint_policy(session: &Session) -> LintPolicy {
+    LintPolicy {
+        accepted_gap_arches: session.config.lint_accepted_gap_arches.clone(),
+    }
+}
+
+/// [`local_findings`], with how the quoted blocks were compared.
+fn local_check(
+    session: &Session,
+    doc: &ReportDocument,
+) -> Result<(Vec<Finding>, LogBlocks), ReportCheckError> {
     let mut findings = check(doc, session.metadata().workflow());
+    findings.extend(lint(doc, &lint_policy(session)));
+    let (protocol, blocks) = protocol_findings(session, doc)?;
+    findings.extend(protocol);
     if needs_install_log(doc) {
         let report_path = session.metadata().base().path.as_deref();
         let wd = report_path
@@ -272,7 +360,122 @@ pub(crate) fn local_findings(
             .map_err(ReportCheckError::InstallLogs)?;
         findings.extend(install_log_finding(doc, present));
     }
-    Ok(findings)
+    Ok((findings, blocks))
+}
+
+/// Compares every quoted block with the entry of the loaded template's
+/// command protocol it names. The protocol lives in memory, so after a
+/// restart a host's log is empty or holds other commands: a host with an
+/// empty log, or whose log matches none of its blocks, is not compared. A
+/// host that matches one block has every block judged.
+fn protocol_findings(
+    session: &Session,
+    doc: &ReportDocument,
+) -> Result<(Vec<Finding>, LogBlocks), ReportCheckError> {
+    let quoted = quoted_blocks(doc);
+    let mut blocks = LogBlocks {
+        quoted: quoted.len(),
+        ..LogBlocks::default()
+    };
+    if quoted.is_empty() {
+        return Ok((Vec::new(), blocks));
+    }
+    let logs = match session.metadata().rrid() {
+        Some(rrid) => session
+            .protocol_logs(&rrid.to_string())
+            .map_err(ReportCheckError::Protocol)?,
+        None => Default::default(),
+    };
+    let mut findings = Vec::new();
+    let mut by_host: BTreeMap<&str, Vec<&QuotedBlock>> = BTreeMap::new();
+    let mut unknown: BTreeMap<&str, Vec<&QuotedBlock>> = BTreeMap::new();
+    for b in &quoted {
+        let found = logs
+            .get_key_value(&b.host)
+            .or_else(|| logs.iter().find(|(h, _)| same_host(h, &b.host)));
+        match found {
+            // No host at all yet: nothing to tell a forged header from.
+            None if logs.is_empty() => blocks.skip(1, NotCompared::NoSessionLog),
+            None => unknown.entry(&b.host).or_default().push(b),
+            Some((_, log)) if log.is_empty() => blocks.skip(1, NotCompared::NoSessionLog),
+            Some((host, _)) => by_host.entry(host).or_default().push(b),
+        }
+    }
+    for (host, mine) in unknown {
+        blocks.skip(mine.len(), NotCompared::UnknownHost);
+        findings.push(Finding::new(
+            FindingCode::LogUnverified,
+            mine[0].pointer.clone(),
+            format!(
+                "{host}: the host is unknown to this template (never attached, no retained \
+                 log), so its {} quoted block(s) cannot be compared with what ran",
+                mine.len()
+            ),
+        ));
+    }
+    for (host, mine) in by_host {
+        let log = &logs[host];
+        let judged: Vec<_> = mine
+            .iter()
+            .map(|b| {
+                let entry = log.get(b.entry - 1);
+                (
+                    b,
+                    entry.map(|e| (compare_quote(&b.host, b.entry, &b.body, e), e)),
+                )
+            })
+            .collect();
+        if !judged
+            .iter()
+            .any(|(_, j)| matches!(j, Some((Quote::Matches, _))))
+        {
+            blocks.skip(mine.len(), NotCompared::OtherSession);
+            continue;
+        }
+        blocks.compared += mine.len();
+        for (b, judgement) in judged {
+            let mismatch = |why: String| {
+                Finding::new(
+                    FindingCode::LogMismatch,
+                    b.pointer.clone(),
+                    format!("{} entry {}: {why}", b.host, b.entry),
+                )
+            };
+            match judgement {
+                None => findings.push(Finding::new(
+                    FindingCode::LogUnverified,
+                    b.pointer.clone(),
+                    format!(
+                        "{} entry {}: this session's protocol holds {} entries for the host; \
+                         quote it again from this session's protocol",
+                        b.host,
+                        b.entry,
+                        log.len()
+                    ),
+                )),
+                Some((Quote::Matches, _)) => {}
+                Some((Quote::NothingRun, _)) => findings.push(Finding::new(
+                    FindingCode::LogUnverified,
+                    b.pointer.clone(),
+                    format!(
+                        "{} entry {}: the command protocol records no command there, as a \
+                         disabled host ran nothing, so no block can quote it",
+                        b.host, b.entry
+                    ),
+                )),
+                Some((Quote::OtherCommand, _)) => findings.push(mismatch(
+                    "the quoted command differs from the one the command protocol records there"
+                        .to_owned(),
+                )),
+                Some((Quote::Differs, entry)) => findings.push(mismatch(format!(
+                    "the quoted output, exit code or runtime differ from the command protocol, \
+                     which records exit code {}",
+                    entry.exitcode
+                ))),
+            }
+        }
+    }
+    Ok((findings, blocks))
 }
 
 /// The outcome to print: every error is listed before any warning is left
@@ -281,8 +484,8 @@ fn outcome(
     doc: &ReportDocument,
     source: Source,
     workflow: Workflow,
-    etag: Option<String>,
-    dirty: bool,
+    (etag, dirty): (Option<String>, bool),
+    log_blocks: LogBlocks,
     mut findings: Vec<Finding>,
 ) -> Outcome {
     findings.sort_by_key(Finding::severity);
@@ -306,10 +509,12 @@ fn outcome(
         verdict: doc.verdict.0,
         etag: etag.map(|e| one_line(&e, Some(MESSAGE_LIMIT))),
         dirty,
+        log_blocks,
         listed: findings.len(),
         omitted: Tally {
             errors: tally.errors - shown.errors,
             warnings: tally.warnings - shown.warnings,
+            notes: tally.notes - shown.notes,
         },
         findings,
     }
@@ -324,6 +529,14 @@ fn text_lines(o: &Outcome) -> Vec<String> {
         o.workflow,
         o.tally
     )];
+    if !o.log_blocks.reasons.is_empty() {
+        let why: Vec<&str> = o.log_blocks.reasons.iter().map(|r| r.why()).collect();
+        let why = why.join("; ");
+        lines.push(format!(
+            "note: {} of {} log-referenced blocks not compared with the command protocol: {why}",
+            o.log_blocks.not_compared, o.log_blocks.quoted
+        ));
+    }
     if o.source == Source::Server && o.dirty {
         lines.push(
             "note: the loaded document has edits not yet committed; the server copy checked \
@@ -349,6 +562,7 @@ fn text_lines(o: &Outcome) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use mtui_types::fixtures::{MAINTENANCE_OBS, MAXIMAL};
+    use mtui_types::hostlog::CommandLog;
     use serde_json::{Value, json};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -362,15 +576,56 @@ mod tests {
         raw.parse().unwrap()
     }
 
-    /// The maximal fixture with its failed row dropped and its regression
-    /// passed: a finished manual report.
+    const HOST: &str = "host-x86-1.suse.de";
+
+    /// A block as `{{log:HOST:n}}` expands `entry`.
+    fn quoted(n: usize, entry: &CommandLog) -> String {
+        let footer = format!(
+            "[exit code {}, runtime {} s]",
+            entry.exitcode, entry.runtime
+        );
+        format!(
+            "```text\n{HOST} (log:{HOST}:{n})\n$ {}\n{}{footer}\n```",
+            entry.command, entry.stdout
+        )
+    }
+
+    /// The protocol the finished manual report quotes, entries 1 to 3.
+    fn protocol() -> Vec<CommandLog> {
+        vec![
+            CommandLog::new(
+                "zypper -n in -C --force-resolution --oldpackage -y examplepkg=1.2.2-1.1",
+                "done\n",
+                "",
+                0,
+                2,
+            ),
+            CommandLog::new("zypper -n rm examplepkg-devel", "removed\n", "", 0, 1),
+            CommandLog::new("systemctl --failed", "1\n2\n3\n4\n", "", 0, 1),
+        ]
+    }
+
+    /// The maximal fixture with its failed row dropped, its regression
+    /// passed with the host's rollback, cleanup and health check quoted, and
+    /// its other slot a stated gap: a finished manual report.
     fn finished_manual() -> Value {
         let mut v: Value = serde_json::from_str(MAXIMAL).unwrap();
         v["testing"]["install"]["checks"]
             .as_array_mut()
             .unwrap()
             .truncate(1);
-        v["testing"]["regression"]["verdict"] = json!("PASSED");
+        v["testing"]["install"]["comment"] = json!(
+            "host-x86-1: ok\n\nNot on host: SLES 15-SP6 aarch64 — no reference host; cover: none"
+        );
+        let blocks: Vec<String> = protocol()
+            .iter()
+            .enumerate()
+            .map(|(i, e)| quoted(i + 1, e))
+            .collect();
+        v["testing"]["regression"] = json!({
+            "verdict": "PASSED",
+            "comment": format!("Exercised examplepkg.\n\n{}\n", blocks.join("\n\n")),
+        });
         v
     }
 
@@ -577,7 +832,7 @@ mod tests {
         assert_eq!(out["findings"].as_array().unwrap().len(), MAX_LISTED);
         assert_eq!(
             out["omitted"],
-            json!({"errors": total - MAX_LISTED, "warnings": 0})
+            json!({"errors": total - MAX_LISTED, "warnings": 0, "notes": 0})
         );
 
         let (mut s, buf) = session(Some(parse(&v.to_string())), Workflow::Auto);
@@ -599,20 +854,29 @@ mod tests {
         let warning = install_log_finding(&parse(&finished_manual().to_string()), false).unwrap();
         let mut findings = vec![warning.clone(), warning];
         findings.extend(std::iter::repeat_n(error, MAX_LISTED - 1));
-        let o = outcome(&doc, Source::Local, Workflow::Auto, None, false, findings);
+        let o = outcome(
+            &doc,
+            Source::Local,
+            Workflow::Auto,
+            (None, false),
+            LogBlocks::default(),
+            findings,
+        );
         assert_eq!(o.listed, MAX_LISTED);
         assert_eq!(
             Tally::of(&o.findings),
             Tally {
                 errors: MAX_LISTED - 1,
-                warnings: 1
+                warnings: 1,
+                notes: 0
             }
         );
         assert_eq!(
             o.omitted,
             Tally {
                 errors: 0,
-                warnings: 1
+                warnings: 1,
+                notes: 0
             }
         );
         assert_eq!(
@@ -637,7 +901,10 @@ mod tests {
             .expect(&out);
         assert!(!row.contains('\u{1b}'), "{row}");
         assert!(row.ends_with("row verdict not answered"), "{row}");
-        assert_eq!(out.lines().count(), 3, "{out}");
+        assert!(!out.contains('\u{1b}'), "{out}");
+        // The summary, the not-compared note, the row, its host's missing
+        // teardown evidence and the missing install log.
+        assert_eq!(out.lines().count(), 5, "{out}");
     }
 
     #[test]
@@ -741,6 +1008,37 @@ mod tests {
         assert_eq!(out["source"], "server");
         assert_eq!(out["etag"], "\"s1\"");
         assert_eq!(out["findings"], json!([]));
+        assert_eq!(
+            out["log_blocks"],
+            json!({"quoted": 3, "compared": 0, "not_compared": 3, "reasons": ["server-copy"]})
+        );
+    }
+
+    /// The server copy gets the evidence rules too, under the configured
+    /// accepted gaps. Mutation caught: linting the local copy only.
+    #[tokio::test]
+    async fn the_server_copy_is_linted_with_the_configured_gaps() {
+        let mut v = finished_manual();
+        v["testing"]["install"]["comment"] = json!("host-x86-1: ok");
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            ResponseTemplate::new(200).set_body_string(v.to_string()),
+        )
+        .await;
+        artifacts(json!([{"name": "h1.log", "size": 1, "at": 1, "origin": "uploaded"}]))
+            .mount(&server)
+            .await;
+        let (mut s, buf) = server_session(&server.uri()).await;
+        s.config.lint_accepted_gap_arches = vec!["aarch64".to_owned()];
+        run(&mut s, &["--source", "server", "--json"])
+            .await
+            .unwrap();
+        let out = json_out(&buf);
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!((&out["warnings"], &out["notes"]), (&json!(0), &json!(1)));
+        assert_eq!(out["findings"][0]["code"], "slot-gap-accepted", "{out}");
+        assert_eq!(out["findings"][0]["severity"], "note");
     }
 
     /// The listing's directory decides where an install log may be; a server
@@ -965,6 +1263,322 @@ mod tests {
             "{out}"
         );
         assert!(lines[1].starts_with("note: the loaded document has edits not yet committed"));
+    }
+
+    /// A manual session whose host ran [`protocol`], with `doc` loaded and an
+    /// install log in place.
+    async fn session_with_protocol(doc: &Value) -> (Session, Buffer, tempfile::TempDir) {
+        session_with_log(doc, protocol()).await
+    }
+
+    /// A session whose one host, [`HOST`], ran `ran`.
+    async fn with_log(ran: Vec<CommandLog>) -> (Session, Buffer) {
+        use mtui_hosts::{MockConnection, Target};
+        use mtui_types::enums::TargetState;
+        let conn = ran.iter().cloned().fold(MockConnection::new(HOST), |c, e| {
+            c.with_response(e.command.clone(), e)
+        });
+        let target = Target::with_connection(HOST, TargetState::Enabled, Box::new(conn));
+        let (mut s, buf) = crate::commands::testkit::session_with_targets(RRID, vec![target]);
+        for e in ran {
+            s.targets_mut().run(e.command.as_str()).await;
+        }
+        (s, buf)
+    }
+
+    /// A manual session whose host ran `ran`, with `doc` loaded and an
+    /// install log in place.
+    async fn session_with_log(
+        doc: &Value,
+        ran: Vec<CommandLog>,
+    ) -> (Session, Buffer, tempfile::TempDir) {
+        let (mut s, buf) = with_log(ran).await;
+        let base = s.metadata_mut().base_mut();
+        base.document = Some(parse(&doc.to_string()));
+        base.workflow = Workflow::Manual;
+        let wd = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(wd.path().join("install_logs")).unwrap();
+        std::fs::write(wd.path().join("install_logs/h1.log"), "log").unwrap();
+        s.config.install_logs = "install_logs".into();
+        s.metadata_mut().base_mut().path = Some(wd.path().join("log"));
+        (s, buf, wd)
+    }
+
+    fn with_regression(edit: impl FnOnce(&str) -> String) -> Value {
+        let mut v = finished_manual();
+        let text = v["testing"]["regression"]["comment"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        v["testing"]["regression"]["comment"] = json!(edit(&text));
+        v
+    }
+
+    #[tokio::test]
+    async fn blocks_that_match_the_protocol_are_clean_and_counted_compared() {
+        let (mut s, buf, _wd) = session_with_protocol(&finished_manual()).await;
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = json_out(&buf);
+        assert_eq!(out["findings"], json!([]), "{out}");
+        assert_eq!(
+            out["log_blocks"],
+            json!({"quoted": 3, "compared": 3, "not_compared": 0, "reasons": []})
+        );
+    }
+
+    /// Mutations caught: dropping the comparison, or reading a mismatch as a
+    /// match or as unverified.
+    #[tokio::test]
+    async fn an_edited_block_is_a_log_mismatch_error() {
+        for (name, from, to) in [
+            ("output", "removed\n", "removed cleanly\n"),
+            (
+                "exit code",
+                "removed\n[exit code 0",
+                "removed\n[exit code 1",
+            ),
+            ("stderr", "removed\n", "removed\n[stderr]\nnone\n"),
+        ] {
+            let v = with_regression(|t| t.replacen(from, to, 1));
+            let (mut s, buf, _wd) = session_with_protocol(&v).await;
+            run(&mut s, &["--json"]).await.unwrap();
+            let out = json_out(&buf);
+            assert_eq!(out["ok"], false, "{name}: {out}");
+            assert_eq!(
+                out["findings"],
+                json!([{
+                    "code": "log-mismatch",
+                    "severity": "error",
+                    "pointer": "/testing/regression/comment",
+                    "message": format!(
+                        "{HOST} entry 2: the quoted output, exit code or runtime differ from \
+                         the command protocol, which records exit code 0"
+                    ),
+                }]),
+                "{name}"
+            );
+        }
+    }
+
+    /// Mutation caught: reading an entry past the end of the log as clean.
+    #[tokio::test]
+    async fn a_block_naming_no_entry_is_unverified() {
+        let v = with_regression(|t| {
+            t.replacen(
+                "(log:host-x86-1.suse.de:3)",
+                "(log:host-x86-1.suse.de:9)",
+                1,
+            )
+        });
+        let (mut s, buf, _wd) = session_with_protocol(&v).await;
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = json_out(&buf);
+        assert_eq!(
+            out["findings"],
+            json!([{
+                "code": "log-unverified",
+                "severity": "warning",
+                "pointer": "/testing/regression/comment",
+                "message": format!(
+                    "{HOST} entry 9: this session's protocol holds 3 entries for the host; \
+                     quote it again from this session's protocol"
+                ),
+            }]),
+            "{out}"
+        );
+    }
+
+    /// Mutation caught: reading a block whose `$` line is not the entry's
+    /// command as unverified, while another block of the host matches.
+    #[tokio::test]
+    async fn a_block_quoting_another_command_is_a_log_mismatch_error() {
+        let v = with_regression(|t| {
+            t.replacen(
+                "$ zypper -n rm examplepkg-devel",
+                "$ zypper -n rm examplepkg-doc",
+                1,
+            )
+        });
+        let (mut s, buf, _wd) = session_with_protocol(&v).await;
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = json_out(&buf);
+        assert_eq!(out["ok"], false, "{out}");
+        assert_eq!(
+            out["findings"],
+            json!([{
+                "code": "log-mismatch",
+                "severity": "error",
+                "pointer": "/testing/regression/comment",
+                "message": format!(
+                    "{HOST} entry 2: the quoted command differs from the one the command \
+                     protocol records there"
+                ),
+            }]),
+            "{out}"
+        );
+        assert_eq!(
+            out["log_blocks"],
+            json!({"quoted": 3, "compared": 3, "not_compared": 0, "reasons": []})
+        );
+    }
+
+    /// A disabled host's run records an entry with no command, which no
+    /// reference can quote. Mutation caught: reading it as a mismatch.
+    #[tokio::test]
+    async fn a_block_naming_an_entry_that_ran_nothing_is_unverified() {
+        let block = quoted(
+            4,
+            &CommandLog::new("systemctl --failed", "1\n2\n3\n4\n", "", 0, 1),
+        );
+        let v = with_regression(|t| format!("{}\n{block}\n", t.trim_end()));
+        let (mut s, buf, _wd) = session_with_protocol(&v).await;
+        let set = |s: &mut Session, state| s.targets_mut().get_mut(HOST).unwrap().set_state(state);
+        set(&mut s, mtui_types::enums::TargetState::Disabled);
+        s.targets_mut().run("systemctl --failed").await;
+        set(&mut s, mtui_types::enums::TargetState::Enabled);
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = json_out(&buf);
+        assert_eq!(
+            out["findings"],
+            json!([{
+                "code": "log-unverified",
+                "severity": "warning",
+                "pointer": "/testing/regression/comment",
+                "message": format!(
+                    "{HOST} entry 4: the command protocol records no command there, as a \
+                     disabled host ran nothing, so no block can quote it"
+                ),
+            }]),
+            "{out}"
+        );
+    }
+
+    /// After a restart the host is attached again with an empty log.
+    /// Mutation caught: counting its blocks as compared and each unverified.
+    #[tokio::test]
+    async fn a_host_with_an_empty_log_is_not_compared() {
+        let (mut s, buf, _wd) = session_with_log(&finished_manual(), Vec::new()).await;
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = json_out(&buf);
+        assert_eq!(out["findings"], json!([]), "{out}");
+        assert_eq!(
+            out["log_blocks"],
+            json!({"quoted": 3, "compared": 0, "not_compared": 3, "reasons": ["no-session-log"]})
+        );
+        let (mut s, buf, _wd) = session_with_log(&finished_manual(), Vec::new()).await;
+        run(&mut s, &[]).await.unwrap();
+        let out = buf.contents();
+        assert_eq!(
+            out.lines().nth(1),
+            Some(
+                "note: 3 of 3 log-referenced blocks not compared with the command protocol: \
+                 their hosts have no command log in this session, so what ran is unknown"
+            ),
+            "{out}"
+        );
+    }
+
+    /// A restarted host ran other commands since; none of its blocks
+    /// matches. Mutation caught: flagging each block instead.
+    #[tokio::test]
+    async fn a_host_whose_log_holds_none_of_its_blocks_is_not_compared() {
+        let ran = vec![
+            CommandLog::new("uname -r", "6.4.0\n", "", 0, 1),
+            CommandLog::new("zypper -n lr", "repos\n", "", 0, 1),
+            CommandLog::new("rpm -qa", "a\nb\n", "", 0, 1),
+        ];
+        let (mut s, buf, _wd) = session_with_log(&finished_manual(), ran).await;
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = json_out(&buf);
+        assert_eq!(out["findings"], json!([]), "{out}");
+        assert_eq!(
+            out["log_blocks"],
+            json!({"quoted": 3, "compared": 0, "not_compared": 3, "reasons": ["other-session"]})
+        );
+        let (mut s, buf, _wd) =
+            session_with_log(&finished_manual(), protocol()[..1].to_vec()).await;
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = json_out(&buf);
+        let codes: Vec<&Value> = out["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| &f["code"])
+            .collect();
+        assert_eq!(
+            codes,
+            ["log-unverified", "log-unverified"],
+            "one matching block makes the host's blocks judged strictly: {out}"
+        );
+    }
+
+    /// Mutation caught: a forged header for a host this template never had
+    /// ending in a clean count.
+    #[tokio::test]
+    async fn a_block_of_a_host_unknown_to_the_template_is_a_warning() {
+        let v = with_regression(|t| t.replace(HOST, "forged.suse.de"));
+        let (mut s, buf, _wd) = session_with_protocol(&v).await;
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = json_out(&buf);
+        let unknown: Vec<&Value> = out["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["code"] == "log-unverified")
+            .collect();
+        assert_eq!(
+            unknown,
+            [&json!({
+                "code": "log-unverified",
+                "severity": "warning",
+                "pointer": "/testing/regression/comment",
+                "message": "forged.suse.de: the host is unknown to this template (never \
+                            attached, no retained log), so its 3 quoted block(s) cannot be \
+                            compared with what ran",
+            })],
+            "one finding per host, not per block: {out}"
+        );
+        assert_eq!(
+            out["log_blocks"],
+            json!({"quoted": 3, "compared": 0, "not_compared": 3, "reasons": ["unknown-host"]})
+        );
+    }
+
+    /// A report opened before any host is connected. Mutation caught:
+    /// warning about every host as unknown to the template.
+    #[tokio::test]
+    async fn a_template_without_any_host_log_compares_nothing() {
+        let doc = parse(&finished_manual().to_string());
+        let (mut s, buf) = session(Some(doc), Workflow::Manual);
+        let wd = tempfile::tempdir().unwrap();
+        s.metadata_mut().base_mut().path = Some(wd.path().join("log"));
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = json_out(&buf);
+        let codes: Vec<&Value> = out["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| &f["code"])
+            .collect();
+        assert_eq!(codes, ["no-install-log"], "{out}");
+        assert_eq!(
+            out["log_blocks"],
+            json!({"quoted": 3, "compared": 0, "not_compared": 3, "reasons": ["no-session-log"]})
+        );
+    }
+
+    /// Mutation caught: looking a host's log up by the exact header name.
+    #[tokio::test]
+    async fn a_short_host_name_finds_the_full_names_log() {
+        let v = with_regression(|t| t.replace(HOST, "host-x86-1"));
+        let (mut s, buf, _wd) = session_with_protocol(&v).await;
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = json_out(&buf);
+        assert_eq!(out["findings"], json!([]), "{out}");
+        assert_eq!(
+            out["log_blocks"],
+            json!({"quoted": 3, "compared": 3, "not_compared": 0, "reasons": []})
+        );
     }
 
     #[tokio::test]

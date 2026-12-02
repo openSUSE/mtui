@@ -444,7 +444,8 @@ mod tests {
         assert_eq!(
             check_line(Ok(Tally {
                 errors: 1,
-                warnings: 1
+                warnings: 1,
+                notes: 1
             })),
             "report_check: 1 errors, 1 warnings"
         );
@@ -490,10 +491,11 @@ mod tests {
 
         let out = buf.contents();
         assert!(out.contains("document stored in teregen"), "{out}");
-        // The contradiction; the failed row and the missing install log.
+        // The contradiction; the failed row, the missing install log and two
+        // updated hosts quoting no rollback or cleanup.
         assert!(
             out.lines()
-                .any(|l| l == "report_check: 1 errors, 2 warnings"),
+                .any(|l| l == "report_check: 1 errors, 4 warnings"),
             "{out}"
         );
     }
