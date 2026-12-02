@@ -2231,3 +2231,648 @@ async fn file_tool_arguments_are_checked() {
         assert!(msg.contains(needle), "{name}: {msg}");
     }
 }
+
+/// A host whose log holds one entry per `(command, stdout, stderr, exit)`.
+async fn logged_target(host: &str, entries: &[(&str, &str, &str, i16)]) -> mtui_hosts::Target {
+    use mtui_hosts::{MockConnection, Target};
+    use mtui_types::enums::TargetState;
+    use mtui_types::hostlog::CommandLog;
+
+    let conn = entries
+        .iter()
+        .fold(MockConnection::new(host), |c, (cmd, out, err, code)| {
+            c.with_response(*cmd, CommandLog::new(*cmd, *out, *err, *code, 2))
+        });
+    let mut group = mtui_hosts::HostsGroup::new(
+        vec![Target::with_connection(
+            host,
+            TargetState::Enabled,
+            Box::new(conn),
+        )],
+        false,
+    );
+    for (cmd, ..) in entries {
+        group.run(*cmd).await;
+    }
+    group.remove(host).unwrap()
+}
+
+/// [`loaded`] with `targets` on the report, plus `OTHER` holding host `h9`
+/// when `other` is set.
+async fn loaded_with_logs(targets: Vec<mtui_hosts::Target>, other: bool) -> Arc<McpSession> {
+    let session = McpSession::new(Config::default());
+    {
+        let mut guard = session.session().lock().await;
+        if other {
+            let mut sibling = report(&guard, OTHER, Some(MAINTENANCE_OBS));
+            let h9 = logged_target("h9", &[("uname -m", "s390x\n", "", 0)]).await;
+            sibling.base_mut().targets = mtui_hosts::HostsGroup::new(vec![h9], false);
+            guard.templates.add(Box::new(sibling));
+        }
+        let mut report = report(&guard, RRID, Some(MAINTENANCE_OBS));
+        report.base_mut().targets = mtui_hosts::HostsGroup::new(targets, false);
+        guard.templates.add(Box::new(report));
+        guard.templates.set_active(RRID);
+    }
+    session
+}
+
+async fn two_logged_hosts() -> Vec<mtui_hosts::Target> {
+    vec![
+        logged_target(
+            "h1",
+            &[
+                ("rpm -q kernel", "kernel-a\n", "", 0),
+                (
+                    "uname -m | grep x",
+                    "x86_64\nline2\nline3\nline4\n",
+                    "warn: a\n",
+                    3,
+                ),
+            ],
+        )
+        .await,
+        logged_target("h2", &[("uname -m | grep x", "aarch64\n", "", 1)]).await,
+    ]
+}
+
+async fn regression_comment(session: &McpSession) -> Value {
+    call(
+        session,
+        "report_section_read",
+        json!({"section": "testing"}),
+    )
+    .await["data"]["regression"]["comment"]
+        .clone()
+}
+
+#[tokio::test]
+async fn a_log_reference_writes_each_hosts_entry_verbatim_and_in_order() {
+    let session = loaded_with_logs(two_logged_hosts().await, false).await;
+    let comment = "before {{log:h1:2}}\n{{log:h2:1}}\nafter";
+    call(
+        &session,
+        "report_section_write",
+        json!({"section": "testing", "value": {"regression": {"verdict": "PASSED", "comment": comment}}}),
+    )
+    .await;
+
+    assert_eq!(
+        regression_comment(&session).await,
+        "before \n```text\nh1 (log:h1:2)\n$ uname -m | grep x\nx86_64\nline2\nline3\nline4\n\
+         [stderr]\nwarn: a\n[exit code 3, runtime 2 s]\n```\n\
+         ```text\nh2 (log:h2:1)\n$ uname -m | grep x\naarch64\n[exit code 1, runtime 2 s]\n```\nafter"
+    );
+    let (document, dirty) = state(&session, RRID).await;
+    assert!(dirty);
+    assert!(!document.contains("{{log:"), "{document}");
+}
+
+#[tokio::test]
+async fn a_trimmed_reference_marks_the_cut_lines() {
+    let session = loaded_with_logs(two_logged_hosts().await, false).await;
+    for (reference, kept) in [
+        (
+            "{{log:h1:2:tail=1}}",
+            "[... 3 lines cut by mtui ...]\nline4\n",
+        ),
+        (
+            "{{log:h1:2:lines=2-3}}",
+            "[... 1 line cut by mtui ...]\nline2\nline3\n[... 1 line cut by mtui ...]\n",
+        ),
+        (
+            "{{log:h1:2:head=1}}",
+            "x86_64\n[... 3 lines cut by mtui ...]\n",
+        ),
+    ] {
+        call(
+            &session,
+            "report_section_write",
+            json!({"section": "testing", "value": {"regression": {"verdict": "PASSED", "comment": reference}}}),
+        )
+        .await;
+        assert_eq!(
+            regression_comment(&session).await,
+            format!(
+                "```text\nh1 (log:h1:2)\n$ uname -m | grep x\n{kept}[stderr]\nwarn: a\n\
+                 [exit code 3, runtime 2 s]\n```"
+            ),
+            "{reference}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unresolvable_reference_refuses_every_writer_and_writes_nothing() {
+    let session = loaded_with_logs(two_logged_hosts().await, true).await;
+    let (document, _) = state(&session, RRID).await;
+    let section = |text: &str| {
+        (
+            "report_section_write",
+            json!({"section": "testing", "template": RRID,
+                   "value": {"regression": {"verdict": "PASSED", "comment": format!("ok {{{{log:h1:1}}}} {text}")}}}),
+        )
+    };
+    let cases = [
+        (section("{{log:nohost:1}}"), "{{log:nohost:1}}"),
+        (section("{{log:h1:3}}"), "{{log:h1:3}}"),
+        (section("{{log:h9:1}}"), "{{log:h9:1}}"),
+        (section("{{log:h1:0}}"), "{{log:h1:0}}"),
+        (section("{{log:h1:1:tail=x}}"), "{{log:h1:1:tail=x}}"),
+        (section("{{log:h1:1:lines=5-9}}"), "{{log:h1:1:lines=5-9}}"),
+        (section("{{log:h1:1"), "{{log:h1:1"),
+        (
+            (
+                "report_field_write",
+                json!({"pointer": "/testing/regression/comment", "value": "{{log:h1:9}}", "template": RRID}),
+            ),
+            "{{log:h1:9}}",
+        ),
+        (
+            (
+                "report_issue_write",
+                json!({"issue_id": "bnc#1276308", "template": RRID, "value": {
+                    "comment": "{{log:h2:2}}", "reproducer": null, "severity": "major",
+                    "status": null, "title": "SLES 15 SP7 - Add patches from smc-tools 1.8.8"}}),
+            ),
+            "{{log:h2:2}}",
+        ),
+        (
+            (
+                "report_new_issue_write",
+                json!({"issue_id": "bsc#1", "title": "t", "comment": "{{log:h2}}", "template": RRID}),
+            ),
+            "{{log:h2}}",
+        ),
+        (
+            (
+                "report_section_write",
+                json!({"section": "testing", "template": RRID, "value": {"regression": {
+                    "verdict": "PASSED", "comment": "ok", "{{log:h1:1}}": "x"}}}),
+            ),
+            "object key {{log:h1:1}}",
+        ),
+    ];
+    for ((tool, kwargs), reference) in cases {
+        let msg = refusal(&session, tool, kwargs).await;
+        assert!(msg.contains(reference), "{tool}: {msg}");
+        assert_eq!(
+            state(&session, RRID).await,
+            (document.clone(), false),
+            "{tool} {reference} changed the document"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_resolved_references_reach_issue_and_new_issue_text() {
+    let session = loaded_with_logs(two_logged_hosts().await, false).await;
+    let block =
+        "```text\nh2 (log:h2:1)\n$ uname -m | grep x\naarch64\n[exit code 1, runtime 2 s]\n```";
+    call(
+        &session,
+        "report_issue_write",
+        json!({"issue_id": "bnc#1276308", "value": {
+            "comment": "{{log:h2:1}}", "reproducer": null, "severity": "major",
+            "status": null, "title": "SLES 15 SP7 - Add patches from smc-tools 1.8.8"}}),
+    )
+    .await;
+    let issue = call(
+        &session,
+        "report_issue_read",
+        json!({"issue_id": "bnc#1276308"}),
+    )
+    .await;
+    assert_eq!(issue["issue"]["comment"], block);
+
+    call(
+        &session,
+        "report_new_issue_write",
+        json!({"issue_id": "bsc#1", "title": "t", "comment": "{{log:h2:1}}"}),
+    )
+    .await;
+    let filed = call(&session, "report_issue_read", json!({"issue_id": "bsc#1"})).await;
+    assert_eq!(filed["issue"]["comment"], block);
+}
+
+#[tokio::test]
+async fn a_removed_hosts_retained_log_resolves() {
+    let session = loaded_with_logs(two_logged_hosts().await, false).await;
+    let registry = mtui_core::register_all();
+    session
+        .run_command(
+            &registry,
+            "remove_host",
+            &["-t".to_owned(), "h2".to_owned()],
+        )
+        .await
+        .expect("remove_host");
+    call(
+        &session,
+        "report_section_write",
+        json!({"section": "testing", "value": {"regression": {"verdict": "PASSED", "comment": "{{log:h2:1}}"}}}),
+    )
+    .await;
+    assert_eq!(
+        regression_comment(&session).await,
+        "```text\nh2 (log:h2:1)\n$ uname -m | grep x\naarch64\n[exit code 1, runtime 2 s]\n```"
+    );
+}
+
+#[tokio::test]
+async fn an_entry_over_the_input_budget_is_refused() {
+    let mut config = Config::default();
+    config.mcp_max_input_bytes = 64;
+    let session = McpSession::new(config);
+    {
+        let mut guard = session.session().lock().await;
+        let mut report = report(&guard, RRID, Some(MAINTENANCE_OBS));
+        report.base_mut().targets = mtui_hosts::HostsGroup::new(two_logged_hosts().await, false);
+        guard.templates.add(Box::new(report));
+        guard.templates.set_active(RRID);
+    }
+    let (document, _) = state(&session, RRID).await;
+    let msg = refusal(
+        &session,
+        "report_section_write",
+        json!({"section": "testing", "value": {"regression": {"verdict": "PASSED", "comment": "{{log:h1:2}}"}}}),
+    )
+    .await;
+    assert!(
+        msg.contains("{{log:h1:2}}") && msg.contains("tail="),
+        "{msg}"
+    );
+    assert_eq!(state(&session, RRID).await, (document, false));
+}
+
+#[tokio::test]
+async fn a_field_write_stores_the_expanded_entry() {
+    let session = loaded_with_logs(two_logged_hosts().await, false).await;
+    call(
+        &session,
+        "report_field_write",
+        json!({"pointer": "/testing/regression/comment", "value": "see {{log:h2:1}}"}),
+    )
+    .await;
+    assert_eq!(
+        regression_comment(&session).await,
+        "see \n```text\nh2 (log:h2:1)\n$ uname -m | grep x\naarch64\n[exit code 1, runtime 2 s]\n```"
+    );
+}
+
+#[tokio::test]
+async fn a_disabled_hosts_reference_is_refused_and_nothing_is_written() {
+    let session = loaded_with_logs(two_logged_hosts().await, false).await;
+    session
+        .session()
+        .lock()
+        .await
+        .with_report_mut(RRID, |r| {
+            r.base_mut()
+                .targets
+                .get_mut("h2")
+                .unwrap()
+                .set_state(mtui_types::enums::TargetState::Disabled);
+        })
+        .unwrap();
+    let (document, _) = state(&session, RRID).await;
+    let msg = refusal(
+        &session,
+        "report_section_write",
+        json!({"section": "testing", "value": {"regression": {"verdict": "PASSED", "comment": "{{log:h2:1}}"}}}),
+    )
+    .await;
+    assert_eq!(msg, "log reference {{log:h2:1}}: host h2 is disabled");
+    assert_eq!(state(&session, RRID).await, (document, false));
+}
+
+#[tokio::test]
+async fn a_reference_to_an_unloaded_templates_host_names_itself() {
+    let session = loaded_with_logs(two_logged_hosts().await, true).await;
+    let registry = mtui_core::register_all();
+    for (command, args) in [
+        ("remove_host", vec!["-T", RRID, "-t", "h2"]),
+        ("unload", vec![RRID]),
+    ] {
+        let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+        session
+            .run_command(&registry, command, &args)
+            .await
+            .unwrap_or_else(|e| panic!("{command}: {e:?}"));
+    }
+    let (document, _) = state(&session, OTHER).await;
+    let msg = refusal(
+        &session,
+        "report_section_write",
+        json!({"section": "testing", "template": OTHER,
+               "value": {"regression": {"verdict": "PASSED", "comment": "{{log:h2:1}}"}}}),
+    )
+    .await;
+    assert_eq!(
+        msg,
+        "log reference {{log:h2:1}}: host h2 has no command log in SUSE:Maintenance:2:2"
+    );
+    assert_eq!(state(&session, OTHER).await, (document, false));
+}
+
+/// A block may land only in a comment field, whichever writer carries it.
+/// Mutation caught: dropping the pointer check expands into each of these.
+#[tokio::test]
+async fn a_reference_outside_a_comment_field_is_refused_by_every_writer() {
+    let session = loaded_with_logs(two_logged_hosts().await, false).await;
+    let (document, _) = state(&session, RRID).await;
+    let mut issues = call(
+        &session,
+        "report_section_read",
+        json!({"section": "issues"}),
+    )
+    .await["data"]
+        .clone();
+    issues["bnc#1276308"]["title"] = json!("see {{log:h2:1}}");
+    let issue = issues["bnc#1276308"].clone();
+    let cases = [
+        (
+            "report_new_issue_write",
+            json!({"issue_id": "bsc#1", "title": "see {{log:h2:1}}", "comment": "{{log:h2:1}}"}),
+            "/issues/bsc#1/title",
+        ),
+        (
+            "report_issue_write",
+            json!({"issue_id": "bnc#1276308", "value": issue}),
+            "/issues/bnc#1276308/title",
+        ),
+        (
+            "report_field_write",
+            json!({"pointer": "/issues/bnc#1276308/title", "value": "see {{log:h2:1}}"}),
+            "/issues/bnc#1276308/title",
+        ),
+        (
+            "report_section_write",
+            json!({"section": "issues", "value": issues}),
+            "/issues/bnc#1276308/title",
+        ),
+        (
+            "report_field_write",
+            json!({"pointer": "/people/reviewer/name", "value": "{{log:h2:1}}"}),
+            "/people/reviewer/name",
+        ),
+    ];
+    for (tool, kwargs, pointer) in cases {
+        assert_eq!(
+            refusal(&session, tool, kwargs).await,
+            format!(
+                "{pointer} contains `{{{{log:`; references are expanded in comment fields \
+                 only, as a title, a name or a fixed word is one line"
+            ),
+            "{tool}"
+        );
+        assert_eq!(
+            state(&session, RRID).await,
+            (document.clone(), false),
+            "{tool} {pointer} changed the document"
+        );
+    }
+}
+
+const PIPELINE_TITLE: &str = "smc-tools: {{log:h1:1}} printed literally";
+
+/// [`loaded_with_logs`] whose pipeline issue title holds a resolvable
+/// `{{log:` reference.
+async fn loaded_with_a_referencing_title() -> Arc<McpSession> {
+    let session = loaded_with_logs(two_logged_hosts().await, false).await;
+    let raw = MAINTENANCE_OBS.replace(
+        "SLES 15 SP7 - Add patches from smc-tools 1.8.8",
+        PIPELINE_TITLE,
+    );
+    session
+        .session()
+        .lock()
+        .await
+        .with_report_mut(RRID, |r| r.base_mut().document = Some(raw.parse().unwrap()))
+        .unwrap();
+    session
+}
+
+async fn issue_title(session: &McpSession) -> Value {
+    call(
+        session,
+        "report_issue_read",
+        json!({"issue_id": "bnc#1276308"}),
+    )
+    .await["issue"]["title"]
+        .clone()
+}
+
+/// A title sent back as read is not the tester's text: it is neither refused
+/// nor expanded. Mutations caught: judging every string refuses the write;
+/// expanding every string rewrites the title.
+#[tokio::test]
+async fn an_issue_write_changing_only_its_comment_keeps_a_referencing_title() {
+    let session = loaded_with_a_referencing_title().await;
+    let mut issue = call(
+        &session,
+        "report_issue_read",
+        json!({"issue_id": "bnc#1276308"}),
+    )
+    .await["issue"]
+        .clone();
+    issue["comment"] = json!("{{log:h2:1}}");
+    call(
+        &session,
+        "report_issue_write",
+        json!({"issue_id": "bnc#1276308", "value": issue}),
+    )
+    .await;
+
+    assert_eq!(issue_title(&session).await, PIPELINE_TITLE);
+    let comment = call(
+        &session,
+        "report_issue_read",
+        json!({"issue_id": "bnc#1276308"}),
+    )
+    .await["issue"]["comment"]
+        .clone();
+    assert_eq!(
+        comment,
+        "```text\nh2 (log:h2:1)\n$ uname -m | grep x\naarch64\n[exit code 1, runtime 2 s]\n```"
+    );
+}
+
+#[tokio::test]
+async fn a_section_write_changing_only_a_comment_keeps_a_referencing_title() {
+    let session = loaded_with_a_referencing_title().await;
+    let mut issues = call(
+        &session,
+        "report_section_read",
+        json!({"section": "issues"}),
+    )
+    .await["data"]
+        .clone();
+    issues["bnc#1276308"]["comment"] = json!("checked");
+    call(
+        &session,
+        "report_section_write",
+        json!({"section": "issues", "value": issues}),
+    )
+    .await;
+
+    assert_eq!(issue_title(&session).await, PIPELINE_TITLE);
+    let (document, dirty) = state(&session, RRID).await;
+    assert!(dirty);
+    assert!(document.contains(r#""comment":"checked""#), "{document}");
+}
+
+/// [`loaded_with_logs`] whose document is `raw`, edited by `edit` first.
+async fn loaded_with_document(raw: &str, edit: impl FnOnce(&mut Value)) -> Arc<McpSession> {
+    let session = loaded_with_logs(two_logged_hosts().await, false).await;
+    let mut doc: Value = serde_json::from_str(raw).unwrap();
+    edit(&mut doc);
+    session
+        .session()
+        .lock()
+        .await
+        .with_report_mut(RRID, |r| {
+            r.base_mut().document = Some(serde_json::from_value(doc).unwrap());
+        })
+        .unwrap();
+    session
+}
+
+/// Removing a filed bug moves the next one up a place, where it is still
+/// paired with its stored entry by `id`; a bug filed in the same write is
+/// new text. Mutations caught: pairing by index expands the next bug's stored
+/// comment against the current log, or refuses its stored title as newly
+/// written.
+#[tokio::test]
+async fn removing_a_filed_bug_keeps_the_next_ones_stored_reference() {
+    let title = "second {{log:h1:1}} regression";
+    let second = json!({"id": "bsc#99999", "title": title, "comment": "see {{log:h2:1}}"});
+    let session = loaded_with_document(MAINTENANCE_NEW_ISSUES, |doc| {
+        doc["issues"]["bsc#99999"] = json!({
+            "title": title, "comment": "see {{log:h2:1}}",
+            "new": true, "reproducer": null, "status": null
+        });
+        doc["new_issues"]
+            .as_array_mut()
+            .unwrap()
+            .push(second.clone());
+    })
+    .await;
+    let read = call(
+        &session,
+        "report_section_read",
+        json!({"section": "new_issues"}),
+    )
+    .await["data"]
+        .clone();
+    assert_eq!(read[1], second);
+
+    call(
+        &session,
+        "report_section_write",
+        json!({"section": "new_issues", "value": [
+            read[1].clone(),
+            {"id": "bsc#1", "title": "third", "comment": "{{log:h1:1}}"},
+        ]}),
+    )
+    .await;
+
+    let after = call(
+        &session,
+        "report_section_read",
+        json!({"section": "new_issues"}),
+    )
+    .await["data"]
+        .clone();
+    let filed = json!({"id": "bsc#1", "title": "third",
+        "comment": "```text\nh1 (log:h1:1)\n$ rpm -q kernel\nkernel-a\n[exit code 0, runtime 2 s]\n```"});
+    assert_eq!(after, json!([filed, second]));
+}
+
+/// A field write names its one field, so its value is the writer's text even
+/// when it equals the stored one. Mutations caught: keeping text equal to the
+/// stored one leaves the placeholder `commit` refuses, and lets it stand in a
+/// title.
+#[tokio::test]
+async fn a_field_write_of_the_stored_text_is_judged_as_written() {
+    let session = loaded_with_document(MAINTENANCE_OBS, |doc| {
+        doc["comment"] = json!("see {{log:h2:1}}");
+    })
+    .await;
+    call(
+        &session,
+        "report_field_write",
+        json!({"pointer": "/comment", "value": "see {{log:h2:1}}"}),
+    )
+    .await;
+    let (document, _) = state(&session, RRID).await;
+    let document: Value = serde_json::from_str(&document).unwrap();
+    assert_eq!(
+        document["comment"],
+        "see \n```text\nh2 (log:h2:1)\n$ uname -m | grep x\naarch64\n[exit code 1, runtime 2 s]\n```"
+    );
+
+    let session = loaded_with_a_referencing_title().await;
+    let (document, _) = state(&session, RRID).await;
+    let msg = refusal(
+        &session,
+        "report_field_write",
+        json!({"pointer": "/issues/bnc#1276308/title", "value": PIPELINE_TITLE}),
+    )
+    .await;
+    assert_eq!(
+        msg,
+        "/issues/bnc#1276308/title contains `{{log:`; references are expanded in comment \
+         fields only, as a title, a name or a fixed word is one line"
+    );
+    assert_eq!(state(&session, RRID).await, (document, false));
+}
+
+/// A new-issue write names one filed bug, so its `title` and `comment` are
+/// the writer's text even when they equal the stored ones. Mutation caught:
+/// keeping text equal to the stored one leaves the placeholder `commit`
+/// refuses, and lets one stand in a title.
+#[tokio::test]
+async fn a_new_issue_write_of_the_stored_text_is_judged_as_written() {
+    let session = loaded_with_document(MAINTENANCE_NEW_ISSUES, |doc| {
+        doc["issues"]["bsc#999"]["comment"] = json!("see {{log:h2:1}}");
+        doc["new_issues"][0]["comment"] = json!("see {{log:h2:1}}");
+    })
+    .await;
+    call(
+        &session,
+        "report_new_issue_write",
+        json!({"issue_id": "bsc#999", "title": "regression in foo", "comment": "see {{log:h2:1}}"}),
+    )
+    .await;
+    let filed = call(
+        &session,
+        "report_issue_read",
+        json!({"issue_id": "bsc#999"}),
+    )
+    .await;
+    assert_eq!(
+        filed["issue"]["comment"],
+        "see \n```text\nh2 (log:h2:1)\n$ uname -m | grep x\naarch64\n[exit code 1, runtime 2 s]\n```"
+    );
+
+    let title = "regression {{log:h1:1}} in foo";
+    let session = loaded_with_document(MAINTENANCE_NEW_ISSUES, |doc| {
+        doc["issues"]["bsc#999"]["title"] = json!(title);
+        doc["new_issues"][0]["title"] = json!(title);
+    })
+    .await;
+    let (document, _) = state(&session, RRID).await;
+    let msg = refusal(
+        &session,
+        "report_new_issue_write",
+        json!({"issue_id": "bsc#999", "title": title, "comment": "checked"}),
+    )
+    .await;
+    assert_eq!(
+        msg,
+        "/issues/bsc#999/title contains `{{log:`; references are expanded in comment \
+         fields only, as a title, a name or a fixed word is one line"
+    );
+    assert_eq!(state(&session, RRID).await, (document, false));
+}

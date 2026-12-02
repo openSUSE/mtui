@@ -6,7 +6,7 @@ use clap::{Arg, ArgAction, ArgMatches};
 use mtui_datasources::teregen::{ArtifactStored, TeregenV2};
 use mtui_testreport::{collect_artifacts, upload_current};
 use mtui_types::report_document::check::Tally;
-use mtui_types::report_document::{ReportDocument, Req};
+use mtui_types::report_document::{ReportDocument, Req, policy};
 
 use super::apicall::teregen_v2_writer;
 use super::report_check::{ReportCheckError, local_findings};
@@ -117,9 +117,10 @@ pub(crate) struct UploadSummary {
 
 /// Uploads the loaded document and every local artifact, printing the
 /// "document stored", per-artifact and "skipped" lines. A document failure is
-/// an `Err`, and so is a report schema that drifted from this build's, refused
-/// before anything is sent; an artifact failure is only counted, so every
-/// artifact is still attempted.
+/// an `Err`, and so are a report schema that drifted from this build's and a
+/// comment field holding an unexpanded `{{log:` reference, refused before
+/// anything is sent; an artifact failure is only counted, so every artifact is still
+/// attempted.
 pub(crate) async fn upload_and_report(
     session: &mut Session,
     client: &TeregenV2,
@@ -128,6 +129,19 @@ pub(crate) async fn upload_and_report(
         return Err(CommandError::Other(format!(
             "teregen's report schema differs from this mtui's ({}); upgrade mtui before writing",
             one_line(drift, Some(500))
+        )));
+    }
+    // Expanded later, a placeholder would quote whatever log the session then holds.
+    let placeholder = session.metadata().base().document.as_ref().and_then(|doc| {
+        serde_json::to_value(doc)
+            .ok()
+            .and_then(|value| policy::unexpanded_log_comment(&value, ""))
+    });
+    if let Some(pointer) = placeholder {
+        return Err(CommandError::Other(format!(
+            "{} holds an unexpanded `{{{{log:` reference; remove it, or on MCP rewrite the \
+             field with report_field_write, which expands the references it is sent",
+            one_line(&pointer, Some(200))
         )));
     }
     let report_wd = session
@@ -544,6 +558,94 @@ mod tests {
             "{err:?}"
         );
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// A `{{log:` placeholder never reaches teregen. Mutation caught: removing
+    /// the guard sends the document PUT.
+    #[tokio::test]
+    async fn document_path_log_placeholder_sends_nothing() {
+        let server = MockServer::start().await;
+        let (_dir, store_file) = store_path();
+        mount_auth_success(&server).await;
+        let doc_id = "SUSE:Maintenance:1:1";
+        let mut doc = minimal_document(doc_id);
+        Mock::given(method("PUT"))
+            .and(wpath(format!("/reports/{doc_id}")))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .set_body_string(serde_json::to_string(&doc).unwrap())
+                    .insert_header("etag", "\"fresh\""),
+            )
+            .mount(&server)
+            .await;
+        doc.comment = Req(Some("see {{log:h1:3}}".to_owned()));
+        let (mut session, _buf) = session_with_hosts(doc_id, &["h1"], "ok");
+        let _tmp = set_bare_report_wd(&mut session);
+        let base = session.metadata_mut().base_mut();
+        base.document = Some(doc);
+        base.document_etag = Some("\"x\"".to_owned());
+
+        let client = teregen_v2_client(&server, store_file);
+        let err = commit_document(&mut session, &client).await.unwrap_err();
+
+        assert!(
+            matches!(&err, CommandError::Other(m)
+                if m == "/comment holds an unexpanded `{{log:` reference; remove it, or on \
+                         MCP rewrite the field with report_field_write, which expands the \
+                         references it is sent"),
+            "{err:?}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Pipeline text is not the tester's to change, so a `{{log:` in it
+    /// uploads. Mutation caught: checking every string refuses the commit.
+    #[tokio::test]
+    async fn a_log_reference_in_pipeline_text_uploads() {
+        let server = MockServer::start().await;
+        let (_dir, store_file) = store_path();
+        mount_auth_success(&server).await;
+        let doc_id = "SUSE:Maintenance:1:1";
+        let mut raw = serde_json::to_value(minimal_document(doc_id)).unwrap();
+        raw["update"]["patches"][0]["title"] = serde_json::json!("fix {{log:h1:3}} parsing");
+        raw["issues"]["bsc#1"] = serde_json::json!({
+            "title": "smc-tools: {{log:h1:1}} printed literally", "severity": "major",
+            "status": null, "reproducer": null, "comment": null
+        });
+        let doc: ReportDocument = serde_json::from_value(raw).unwrap();
+        Mock::given(method("PUT"))
+            .and(wpath(format!("/reports/{doc_id}")))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .set_body_string(serde_json::to_string(&doc).unwrap())
+                    .insert_header("etag", "\"fresh\""),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (mut session, _buf) = session_with_hosts(doc_id, &["h1"], "ok");
+        let _tmp = set_bare_report_wd(&mut session);
+        let base = session.metadata_mut().base_mut();
+        base.document = Some(doc);
+        base.document_etag = Some("\"x\"".to_owned());
+
+        let client = teregen_v2_client(&server, store_file);
+        commit_document(&mut session, &client).await.unwrap();
+
+        let sent = server.received_requests().await.unwrap();
+        let put = sent
+            .iter()
+            .find(|r| r.method.as_str() == "PUT" && r.url.path() == format!("/reports/{doc_id}"))
+            .expect("the document PUT reached teregen");
+        let body: serde_json::Value = serde_json::from_slice(&put.body).unwrap();
+        assert_eq!(
+            body["update"]["patches"][0]["title"],
+            "fix {{log:h1:3}} parsing"
+        );
+        assert_eq!(
+            body["issues"]["bsc#1"]["title"],
+            "smc-tools: {{log:h1:1}} printed literally"
+        );
     }
 
     /// The drift names keys from TeReGen's live schema, so it is server text.

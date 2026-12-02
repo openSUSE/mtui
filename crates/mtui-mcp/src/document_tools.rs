@@ -39,6 +39,20 @@ const DOCUMENT_NOTE: &str =
 const WRITE_NOTE: &str = "Validated against the report schema locally, refused with the offending pointers, and \
      applied to local state only; `commit` uploads it.";
 
+const LOG_REF_NOTE: &str = "In a `comment` field, `{{log:<host>:<n>}}` is replaced by entry <n> of <host>'s \
+     command log as show_log numbers it (`log:<host>:<n>`): a fenced block with the command, its \
+     output, exit code and runtime. `:lines=<a>-<b>`, `:head=<n>` or `:tail=<n>` after <n> trims \
+     stdout.";
+
+const LOG_REF_KEPT: &str = "Text sent back as stored is kept as it is; a reference newly written in any \
+     other field, or one that does not resolve, refuses the whole write.";
+
+const LOG_REF_FIELD: &str = "`value` is read even when it equals the stored text; a reference in any \
+     other field, or one that does not resolve, refuses the write.";
+
+const LOG_REF_NEW_ISSUE: &str = "`title` and `comment` are read even when they equal the stored text; \
+     a reference in `title`, or one that does not resolve, refuses the write.";
+
 fn no_document() -> McpCommandError {
     refuse("no report document loaded — run load_template or regenerate")
 }
@@ -109,8 +123,8 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
              on a PI report) is refused; an `issues` write must keep exactly the same issue \
              keys (use report_issue_write for one entry); `new_issues` is the list of tester-filed \
              bugs and a write replaces it (report_new_issue_write changes one). {WRITE_NOTE} A later `export` \
-             overwrites testing.install, testing.openqa and people.testers. \
-             {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
+             overwrites testing.install, testing.openqa and people.testers. {LOG_REF_NOTE} \
+             {LOG_REF_KEPT} {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
         ),
         input_schema: schema(
             vec![
@@ -177,7 +191,7 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
              (`refhost`, `before`, `after`) and testing.openqa are refused. The next `export` \
              rewrites every covered host's check row, its `verdict` included. An absent \
              testing.regression is created with its keys null first. {WRITE_NOTE} \
-             {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
+             {LOG_REF_NOTE} {LOG_REF_FIELD} {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
         ),
         input_schema: schema(
             vec![
@@ -231,7 +245,8 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
         description: format!(
             "Replace one existing issue of the report document with `value`; the issue set \
              cannot grow or shrink (use report_new_issue_write / report_new_issue_delete for \
-             tester-filed bugs). {WRITE_NOTE} {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
+             tester-filed bugs). {WRITE_NOTE} {LOG_REF_NOTE} {LOG_REF_KEPT} {DOCUMENT_NOTE} \
+             {TEMPLATE_NOTE}"
         ),
         input_schema: schema(
             vec![
@@ -259,8 +274,8 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
             "File a bug the tester found during validation, or update the `title`/`comment` \
              of one already filed (`new: true` in report_issue_read). An existing entry keeps \
              its reproducer, status and severity; an empty `comment` clears it. A pipeline \
-             issue is refused: use report_issue_write for those. {WRITE_NOTE} {DOCUMENT_NOTE} \
-             {TEMPLATE_NOTE}"
+             issue is refused: use report_issue_write for those. {WRITE_NOTE} {LOG_REF_NOTE} \
+             {LOG_REF_NEW_ISSUE} {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
         ),
         input_schema: schema(
             vec![
@@ -584,12 +599,45 @@ async fn write_base<R>(
     ran_under: Option<&ScopeSlot>,
     f: impl FnOnce(&mut TestReportBase) -> Result<R, McpCommandError>,
 ) -> Result<R, McpCommandError> {
+    write_expanded(
+        session,
+        template,
+        ran_under,
+        "",
+        Value::Null,
+        true,
+        |base, _| f(base),
+    )
+    .await
+}
+
+/// [`write_base`] handing `f` the client's `value`, written at the document
+/// pointer `at`, with its log references expanded from the target template's
+/// protocol, under the same locks, so a reference that does not resolve or
+/// stands outside a comment field leaves the document untouched. With
+/// `keep_stored`, a string equal to the stored one is kept as it is.
+async fn write_expanded<R>(
+    session: &McpSession,
+    template: Option<&str>,
+    ran_under: Option<&ScopeSlot>,
+    at: &str,
+    value: Value,
+    keep_stored: bool,
+    f: impl FnOnce(&mut TestReportBase, Value) -> Result<R, McpCommandError>,
+) -> Result<R, McpCommandError> {
     let _scope = session.scoped_lock(template).await;
     let mut guard = session.session().lock().await;
     let rrid = resolve_rrid(&guard, template)?;
     record_scope(ran_under, || CallScope::Templates(vec![rrid.clone()]));
+    let max = session.max_input_bytes();
+    let value = if keep_stored {
+        guard.expand_log_refs(&rrid, at, value, max)
+    } else {
+        guard.expand_written_log_refs(&rrid, at, value, max)
+    }
+    .map_err(|e| refuse(e.to_string()))?;
     guard
-        .with_report_mut(&rrid, |report| f(report.base_mut()))
+        .with_report_mut(&rrid, |report| f(report.base_mut(), value))
         .map_err(|access| access_refusal(access, &rrid))?
 }
 
@@ -896,17 +944,26 @@ async fn report_section_write(
     template: Option<&str>,
     ran_under: Option<&ScopeSlot>,
 ) -> Result<Value, McpCommandError> {
-    write_base(session, template, ran_under, |base| {
-        let doc = base.document.as_ref().ok_or_else(no_document)?;
-        let updated = doc.with_section(section, value).map_err(write_refusal)?;
-        let size = updated
-            .section(section)
-            .map_or(0, |data| data.to_string().len());
-        let id = updated.id.clone();
-        base.document = Some(updated);
-        base.mark_document_authored(&[&format!("/{}", section.as_str())]);
-        Ok(json!({ "id": id, "section": section.as_str(), "dirty": true, "size": size }))
-    })
+    let at = format!("/{}", section.as_str());
+    write_expanded(
+        session,
+        template,
+        ran_under,
+        &at,
+        value,
+        true,
+        |base, value| {
+            let doc = base.document.as_ref().ok_or_else(no_document)?;
+            let updated = doc.with_section(section, value).map_err(write_refusal)?;
+            let size = updated
+                .section(section)
+                .map_or(0, |data| data.to_string().len());
+            let id = updated.id.clone();
+            base.document = Some(updated);
+            base.mark_document_authored(&[&format!("/{}", section.as_str())]);
+            Ok(json!({ "id": id, "section": section.as_str(), "dirty": true, "size": size }))
+        },
+    )
     .await
 }
 
@@ -917,15 +974,23 @@ async fn report_field_write(
     template: Option<&str>,
     ran_under: Option<&ScopeSlot>,
 ) -> Result<Value, McpCommandError> {
-    write_base(session, template, ran_under, |base| {
-        let doc = base.document.as_ref().ok_or_else(no_document)?;
-        let updated = doc.with_field(pointer, value).map_err(write_refusal)?;
-        let id = updated.id.clone();
-        base.document = Some(updated);
-        let section = pointer.split('/').nth(1).unwrap_or_default();
-        base.mark_document_authored(&[&format!("/{section}")]);
-        Ok(json!({ "id": id, "pointer": pointer, "section": section, "dirty": true }))
-    })
+    write_expanded(
+        session,
+        template,
+        ran_under,
+        pointer,
+        value,
+        false,
+        |base, value| {
+            let doc = base.document.as_ref().ok_or_else(no_document)?;
+            let updated = doc.with_field(pointer, value).map_err(write_refusal)?;
+            let id = updated.id.clone();
+            base.document = Some(updated);
+            let section = pointer.split('/').nth(1).unwrap_or_default();
+            base.mark_document_authored(&[&format!("/{section}")]);
+            Ok(json!({ "id": id, "pointer": pointer, "section": section, "dirty": true }))
+        },
+    )
     .await
 }
 
@@ -936,14 +1001,23 @@ async fn report_issue_write(
     template: Option<&str>,
     ran_under: Option<&ScopeSlot>,
 ) -> Result<Value, McpCommandError> {
-    write_base(session, template, ran_under, |base| {
-        let doc = base.document.as_ref().ok_or_else(no_document)?;
-        let updated = doc.with_issue(issue_id, value).map_err(write_refusal)?;
-        let id = updated.id.clone();
-        base.document = Some(updated);
-        base.mark_document_authored(&[&format!("/issues/{issue_id}")]);
-        Ok(json!({ "id": id, "issue_id": issue_id, "dirty": true }))
-    })
+    let at = issue_pointer(issue_id);
+    write_expanded(
+        session,
+        template,
+        ran_under,
+        &at,
+        value,
+        true,
+        |base, value| {
+            let doc = base.document.as_ref().ok_or_else(no_document)?;
+            let updated = doc.with_issue(issue_id, value).map_err(write_refusal)?;
+            let id = updated.id.clone();
+            base.document = Some(updated);
+            base.mark_document_authored(&[&format!("/issues/{issue_id}")]);
+            Ok(json!({ "id": id, "issue_id": issue_id, "dirty": true }))
+        },
+    )
     .await
 }
 
@@ -955,17 +1029,34 @@ async fn report_new_issue_write(
     template: Option<&str>,
     ran_under: Option<&ScopeSlot>,
 ) -> Result<Value, McpCommandError> {
-    write_base(session, template, ran_under, |base| {
-        let doc = base.document.as_ref().ok_or_else(no_document)?;
-        let updated = doc
-            .with_new_issue(issue_id, title, comment)
-            .map_err(write_refusal)?;
-        let id = updated.id.clone();
-        base.document = Some(updated);
-        base.mark_document_authored(&["/new_issues", &format!("/issues/{issue_id}")]);
-        Ok(json!({ "id": id, "issue_id": issue_id, "dirty": true }))
-    })
+    // A filed bug is stored under `issues`, so its fields share their pointers.
+    let at = issue_pointer(issue_id);
+    let value = json!({ "title": title, "comment": comment });
+    write_expanded(
+        session,
+        template,
+        ran_under,
+        &at,
+        value,
+        false,
+        |base, value| {
+            let (title, comment) = (value["title"].as_str(), value["comment"].as_str());
+            let doc = base.document.as_ref().ok_or_else(no_document)?;
+            let updated = doc
+                .with_new_issue(issue_id, title.unwrap_or_default(), comment)
+                .map_err(write_refusal)?;
+            let id = updated.id.clone();
+            base.document = Some(updated);
+            base.mark_document_authored(&["/new_issues", &format!("/issues/{issue_id}")]);
+            Ok(json!({ "id": id, "issue_id": issue_id, "dirty": true }))
+        },
+    )
     .await
+}
+
+/// The document pointer of issue `issue_id`.
+fn issue_pointer(issue_id: &str) -> String {
+    format!("/issues/{}", issue_id.replace('~', "~0").replace('/', "~1"))
 }
 
 async fn report_new_issue_delete(

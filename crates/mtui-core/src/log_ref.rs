@@ -1,0 +1,987 @@
+//! Expanding `{{log:<host>:<n>[:<trim>]}}` references to the command protocol.
+//!
+//! A reference names one entry of a host's protocol by the 1-based number
+//! `show_log` prints next to it (`log:<host>:<n>`, the same number its
+//! `--offset` counts). [`Session::expand_log_refs`] replaces each reference in
+//! the comment fields of a JSON value with a fenced block holding the entry as
+//! recorded: the host, `$ <command>`, stdout, stderr, the exit code and the
+//! runtime. Any reference that does not resolve, or that stands anywhere but
+//! in a comment field, fails the whole expansion, so a caller writes either
+//! every block or nothing. A string equal to the one stored at its place
+//! (array items carrying an `id` are paired by it) is not the writer's text:
+//! it is kept as it is, neither judged nor expanded, unless the caller hands
+//! in a whole written value ([`Session::expand_written_log_refs`]).
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use mtui_types::enums::TargetState;
+use mtui_types::hostlog::{CommandLog, HostLog};
+use mtui_types::report_document::policy;
+use serde_json::Value;
+
+use crate::commands::support::one_line;
+use crate::session::{ReportAccess, Session};
+
+/// What opens a reference; text holding it is read as one.
+const OPEN: &str = policy::LOG_REF_OPEN;
+const CLOSE: &str = "}}";
+/// How much of a malformed reference an error quotes.
+const QUOTE_LIMIT: usize = 80;
+
+/// Why a reference could not be expanded; every variant names the reference.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LogRefError {
+    /// Text opens a reference but is not one.
+    #[error(
+        "malformed log reference {text}: expected {{{{log:<host>:<n>}}}}, optionally with \
+         :lines=<a>-<b>, :head=<n> or :tail=<n>"
+    )]
+    Malformed {
+        /// The offending text, one line and bounded.
+        text: String,
+    },
+    /// The host has no protocol in the template written to.
+    #[error("log reference {reference}: host {host} has no command log in {rrid}")]
+    UnknownHost {
+        /// The reference as written.
+        reference: String,
+        /// The host it names.
+        host: String,
+        /// The template written to.
+        rrid: String,
+    },
+    /// The host is attached but disabled, so `show_log` does not list it.
+    #[error("log reference {reference}: host {host} is disabled")]
+    Disabled {
+        /// The reference as written.
+        reference: String,
+        /// The host it names.
+        host: String,
+    },
+    /// The entry number is past the end of the host's protocol.
+    #[error("log reference {reference}: {host} has {total} log entries")]
+    OutOfRange {
+        /// The reference as written.
+        reference: String,
+        /// The host it names.
+        host: String,
+        /// How many entries the host's log holds.
+        total: usize,
+    },
+    /// `lines=` starts past the end of the entry's stdout.
+    #[error("log reference {reference}: stdout has {total} lines")]
+    LinesOutOfRange {
+        /// The reference as written.
+        reference: String,
+        /// How many stdout lines the entry holds.
+        total: usize,
+    },
+    /// The kept stdout holds `{{log:` itself, which a later write would read
+    /// as a reference.
+    #[error(
+        "log reference {reference}: the entry's stdout contains `{{{{log:`, which a later \
+         write would read as a reference; cut it out with lines=, head= or tail="
+    )]
+    SelfReferencing {
+        /// The reference as written.
+        reference: String,
+    },
+    /// The command or stderr holds `{{log:`; a trim cuts stdout only.
+    #[error(
+        "log reference {reference}: the entry's {part} contains `{{{{log:`, which a later \
+         write would read as a reference, so the entry cannot be quoted"
+    )]
+    Unquotable {
+        /// The reference as written.
+        reference: String,
+        /// `command` or `stderr`.
+        part: &'static str,
+    },
+    /// An object key holds `{{log:`; only comment fields are expanded.
+    #[error("object key {key} contains `{{{{log:`; references are expanded in comment fields only")]
+    KeyReference {
+        /// The key, one line and bounded.
+        key: String,
+    },
+    /// A reference stands in a field that is not free text.
+    #[error(
+        "{pointer} contains `{{{{log:`; references are expanded in comment fields only, \
+         as a title, a name or a fixed word is one line"
+    )]
+    NotQuotable {
+        /// Where the reference stands, one line and bounded.
+        pointer: String,
+    },
+    /// The entry records no command: a disabled host's placeholder.
+    #[error("log reference {reference}: the entry records no command, so nothing was run")]
+    NothingRun {
+        /// The reference as written.
+        reference: String,
+    },
+    /// The expanded blocks exceed the write's byte budget.
+    #[error(
+        "log reference {reference}: the expanded blocks reach {size} bytes, above the \
+         {budget}-byte budget ([mcp] max_input_bytes); trim the entry with lines=, head= or tail="
+    )]
+    TooLarge {
+        /// The reference that crossed the budget.
+        reference: String,
+        /// The bytes the blocks add up to with it.
+        size: usize,
+        /// The budget.
+        budget: usize,
+    },
+    /// The template written to could not be reached.
+    #[error("log reference {reference}: template {rrid} {}", access_text(*.access))]
+    Access {
+        /// The first reference written.
+        reference: String,
+        /// The template written to.
+        rrid: String,
+        /// Why it could not be reached.
+        access: ReportAccess,
+    },
+}
+
+fn access_text(access: ReportAccess) -> &'static str {
+    match access {
+        ReportAccess::NotLoaded => "is not loaded, so none of its logs resolve",
+        ReportAccess::Busy => "is busy",
+    }
+}
+
+/// Which part of an entry's stdout a reference keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trim {
+    /// Lines `a..=b`, 1-based.
+    Lines(usize, usize),
+    /// The first `n` lines.
+    Head(usize),
+    /// The last `n` lines.
+    Tail(usize),
+}
+
+/// One parsed reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LogRef<'a> {
+    /// The reference as written, braces included, for error messages.
+    text: &'a str,
+    host: &'a str,
+    entry: usize,
+    trim: Option<Trim>,
+}
+
+/// A strictly positive decimal with no sign (`str::parse` would take `+1`).
+fn positive(text: &str) -> Option<usize> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok().filter(|n| *n > 0)
+}
+
+fn parse_trim(text: &str) -> Option<Trim> {
+    let (key, value) = text.split_once('=')?;
+    match key {
+        "lines" => {
+            let (a, b) = value.split_once('-')?;
+            let (a, b) = (positive(a)?, positive(b)?);
+            (a <= b).then_some(Trim::Lines(a, b))
+        }
+        "head" => positive(value).map(Trim::Head),
+        "tail" => positive(value).map(Trim::Tail),
+        _ => None,
+    }
+}
+
+/// Parses the text between `{{log:` and `}}`; `text` is the whole reference.
+/// The host is everything before the entry number, so it may hold `:`.
+fn parse_ref<'a>(text: &'a str, inner: &'a str) -> Result<LogRef<'a>, LogRefError> {
+    let malformed = || LogRefError::Malformed {
+        text: one_line(text, Some(QUOTE_LIMIT)),
+    };
+    if inner.contains(|c: char| c.is_whitespace() || c == '{' || c == '}') {
+        return Err(malformed());
+    }
+    let (rest, trim) = match inner.rsplit_once(':') {
+        Some((rest, trim)) if trim.contains('=') => {
+            (rest, Some(parse_trim(trim).ok_or_else(malformed)?))
+        }
+        _ => (inner, None),
+    };
+    let (host, entry) = rest.rsplit_once(':').ok_or_else(malformed)?;
+    let entry = positive(entry).ok_or_else(malformed)?;
+    if host.is_empty() {
+        return Err(malformed());
+    }
+    Ok(LogRef {
+        text,
+        host,
+        entry,
+        trim,
+    })
+}
+
+/// The kept stdout plus a marker line wherever lines were cut.
+fn trimmed(stdout: &str, trim: Option<Trim>, reference: &str) -> Result<String, LogRefError> {
+    let Some(trim) = trim else {
+        return Ok(stdout.to_owned());
+    };
+    let lines: Vec<&str> = stdout.split_inclusive('\n').collect();
+    let total = lines.len();
+    let (start, end) = match trim {
+        Trim::Lines(a, _) if a > total => {
+            return Err(LogRefError::LinesOutOfRange {
+                reference: reference.to_owned(),
+                total,
+            });
+        }
+        Trim::Lines(a, b) => (a - 1, b.min(total)),
+        Trim::Head(n) => (0, n.min(total)),
+        Trim::Tail(n) => (total.saturating_sub(n), total),
+    };
+    let mut out = String::new();
+    let marker = |out: &mut String, cut: usize| {
+        if cut > 0 {
+            let noun = if cut == 1 { "line" } else { "lines" };
+            let _ = writeln!(out, "[... {cut} {noun} cut by mtui ...]");
+        }
+    };
+    marker(&mut out, start);
+    for line in &lines[start..end] {
+        out.push_str(line);
+    }
+    if end > start && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    marker(&mut out, total - end);
+    Ok(out)
+}
+
+/// Appends `text` and a newline unless `text` is empty or already ends in one.
+fn push_block_text(body: &mut String, text: &str) {
+    body.push_str(text);
+    if !text.is_empty() && !text.ends_with('\n') {
+        body.push('\n');
+    }
+}
+
+/// The longest run of backticks in `text`.
+fn longest_backtick_run(text: &str) -> usize {
+    text.split(|c| c != '`').map(str::len).max().unwrap_or(0)
+}
+
+/// Renders `entry` as a fenced block; the fence is longer than any backtick
+/// run inside, so the content cannot close it.
+fn render(r: &LogRef<'_>, entry: &CommandLog) -> Result<String, LogRefError> {
+    if entry.command.is_empty() {
+        return Err(LogRefError::NothingRun {
+            reference: r.text.to_owned(),
+        });
+    }
+    for (part, text) in [("command", &entry.command), ("stderr", &entry.stderr)] {
+        if text.contains(OPEN) {
+            return Err(LogRefError::Unquotable {
+                reference: r.text.to_owned(),
+                part,
+            });
+        }
+    }
+    let stdout = trimmed(&entry.stdout, r.trim, r.text)?;
+    if stdout.contains(OPEN) {
+        return Err(LogRefError::SelfReferencing {
+            reference: r.text.to_owned(),
+        });
+    }
+    let mut body = format!(
+        "{} (log:{}:{})\n$ {}\n",
+        r.host, r.host, r.entry, entry.command
+    );
+    push_block_text(&mut body, &stdout);
+    if !entry.stderr.is_empty() {
+        body.push_str("[stderr]\n");
+        push_block_text(&mut body, &entry.stderr);
+    }
+    let mut footer = if entry.exitcode < 0 {
+        format!("[no exit code recorded, runtime {} s", entry.runtime)
+    } else {
+        format!("[exit code {}, runtime {} s", entry.exitcode, entry.runtime)
+    };
+    if entry.timed_out {
+        footer.push_str(", timed out");
+    }
+    if entry.truncated {
+        footer.push_str(", output capped by mtui's capture limit");
+    }
+    footer.push_str("]\n");
+    body.push_str(&footer);
+    let fence = "`".repeat(longest_backtick_run(&body).max(2) + 1);
+    Ok(format!("{fence}text\n{body}{fence}"))
+}
+
+/// Expands every reference in `text`, scanning the input only, so expanded
+/// output is never read again. `None` when `text` holds no reference.
+fn expand_text<'l>(
+    text: &str,
+    lookup: &dyn Fn(&LogRef<'_>) -> Result<&'l CommandLog, LogRefError>,
+    budget: &mut Budget,
+) -> Result<Option<String>, LogRefError> {
+    if !text.contains(OPEN) {
+        return Ok(None);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(OPEN) {
+        let (before, tail) = rest.split_at(at);
+        out.push_str(before);
+        let Some(close) = tail[OPEN.len()..].find(CLOSE) else {
+            return Err(LogRefError::Malformed {
+                text: one_line(tail, Some(QUOTE_LIMIT)),
+            });
+        };
+        let end = OPEN.len() + close + CLOSE.len();
+        let reference = parse_ref(&tail[..end], &tail[OPEN.len()..OPEN.len() + close])?;
+        let block = render(&reference, lookup(&reference)?)?;
+        budget.spend(block.len(), reference.text)?;
+        // A fence only opens and closes at the start of a line.
+        if !(out.is_empty() || out.ends_with('\n')) {
+            out.push('\n');
+        }
+        out.push_str(&block);
+        rest = &tail[end..];
+        if !(rest.is_empty() || rest.starts_with('\n')) {
+            out.push('\n');
+        }
+    }
+    out.push_str(rest);
+    Ok(Some(out))
+}
+
+/// The bytes the blocks of one write may add up to; `0` disables it.
+struct Budget {
+    limit: usize,
+    spent: usize,
+}
+
+impl Budget {
+    fn spend(&mut self, bytes: usize, reference: &str) -> Result<(), LogRefError> {
+        self.spent = self.spent.saturating_add(bytes);
+        if self.limit != 0 && self.spent > self.limit {
+            return Err(LogRefError::TooLarge {
+                reference: reference.to_owned(),
+                size: self.spent,
+                budget: self.limit,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Whether `text` comes back as `stored` holds it.
+fn unchanged(text: &str, stored: Option<&Value>) -> bool {
+    stored.and_then(Value::as_str) == Some(text)
+}
+
+/// Expands the references in every changed string of `value`, in document
+/// order; [`first_reference`] has already refused one outside a comment field.
+fn expand_value<'l>(
+    value: &mut Value,
+    stored: Option<&Value>,
+    lookup: &dyn Fn(&LogRef<'_>) -> Result<&'l CommandLog, LogRefError>,
+    budget: &mut Budget,
+) -> Result<(), LogRefError> {
+    match value {
+        Value::String(text) => {
+            if unchanged(text, stored) {
+                return Ok(());
+            }
+            if let Some(expanded) = expand_text(text, lookup, budget)? {
+                *text = expanded;
+            }
+        }
+        Value::Array(items) => {
+            for (i, item) in items.iter_mut().enumerate() {
+                let stored = policy::stored_item(item, i, stored);
+                expand_value(item, stored, lookup, budget)?;
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map.iter_mut() {
+                expand_value(item, stored.and_then(|s| s.get(key)), lookup, budget)?;
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+    Ok(())
+}
+
+/// The first reference in the changed strings of `value`, which sits at
+/// `pointer` and was stored as `stored`, quoted for an error, after checking
+/// that every such reference stands in a comment field and no object key
+/// holds one.
+fn first_reference(
+    value: &Value,
+    stored: Option<&Value>,
+    pointer: &str,
+) -> Result<Option<String>, LogRefError> {
+    match value {
+        Value::String(text) => {
+            let Some(at) = text.find(OPEN).filter(|_| !unchanged(text, stored)) else {
+                return Ok(None);
+            };
+            if !policy::quotes_log(pointer) {
+                return Err(LogRefError::NotQuotable {
+                    pointer: one_line(pointer, Some(QUOTE_LIMIT)),
+                });
+            }
+            let tail = &text[at..];
+            let end = tail.find(CLOSE).map_or(tail.len(), |c| c + CLOSE.len());
+            Ok(Some(one_line(&tail[..end], Some(QUOTE_LIMIT))))
+        }
+        Value::Array(items) => {
+            let mut first = None;
+            for (i, item) in items.iter().enumerate() {
+                let found = first_reference(
+                    item,
+                    policy::stored_item(item, i, stored),
+                    &format!("{pointer}/{i}"),
+                )?;
+                first = first.or(found);
+            }
+            Ok(first)
+        }
+        Value::Object(map) => {
+            if let Some(key) = map.keys().find(|key| key.contains(OPEN)) {
+                return Err(LogRefError::KeyReference {
+                    key: one_line(key, Some(QUOTE_LIMIT)),
+                });
+            }
+            let mut first = None;
+            for (key, item) in map {
+                let token = key.replace('~', "~0").replace('/', "~1");
+                let found = first_reference(
+                    item,
+                    stored.and_then(|s| s.get(key)),
+                    &format!("{pointer}/{token}"),
+                )?;
+                first = first.or(found);
+            }
+            Ok(first)
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => Ok(None),
+    }
+}
+
+impl Session {
+    /// Replaces every `{{log:<host>:<n>[:<trim>]}}` in the strings of `value`
+    /// with the fenced protocol entry of `<host>` in template `rrid`. `value`
+    /// is written at the document pointer `base`, and a reference may stand
+    /// only in a comment field ([`policy::quotes_log`]). A string equal to
+    /// the one the loaded document holds at its pointer is left untouched.
+    ///
+    /// Hosts resolve as `show_log` reads them: an attached host from its live
+    /// log (a disabled one is refused), a removed one from its retained log.
+    /// `max_bytes` bounds the bytes all blocks add up to (`0`: unbounded).
+    ///
+    /// # Errors
+    /// [`LogRefError`] for the first reference that does not resolve, for
+    /// one outside a comment field, or for an object key holding one; `value`
+    /// is then dropped, so nothing half-expanded can be written.
+    pub fn expand_log_refs(
+        &self,
+        rrid: &str,
+        base: &str,
+        value: Value,
+        max_bytes: usize,
+    ) -> Result<Value, LogRefError> {
+        self.expand(rrid, base, value, max_bytes, true)
+    }
+
+    /// [`Session::expand_log_refs`] for a `value` that is the writer's text
+    /// as a whole, such as the one field a field write names: every string
+    /// is judged and expanded, even one equal to the stored text.
+    ///
+    /// # Errors
+    /// As [`Session::expand_log_refs`].
+    pub fn expand_written_log_refs(
+        &self,
+        rrid: &str,
+        base: &str,
+        value: Value,
+        max_bytes: usize,
+    ) -> Result<Value, LogRefError> {
+        self.expand(rrid, base, value, max_bytes, false)
+    }
+
+    fn expand(
+        &self,
+        rrid: &str,
+        base: &str,
+        mut value: Value,
+        max_bytes: usize,
+        keep_stored: bool,
+    ) -> Result<Value, LogRefError> {
+        if policy::log_placeholder(&value, None, base).is_none() {
+            return Ok(value);
+        }
+        // An unreachable report leaves `stored` empty; the access error follows.
+        let stored = keep_stored
+            .then(|| {
+                self.with_report(rrid, |report| {
+                    let document = serde_json::to_value(report.base().document.as_ref()?).ok()?;
+                    document.pointer(base).cloned()
+                })
+                .ok()
+                .flatten()
+            })
+            .flatten();
+        let Some(first) = first_reference(&value, stored.as_ref(), base)? else {
+            return Ok(value);
+        };
+        let mut budget = Budget {
+            limit: max_bytes,
+            spent: 0,
+        };
+        self.with_report(rrid, |report| {
+            let targets = &report.base().targets;
+            let retained: BTreeMap<String, Arc<HostLog>> = self
+                .detached_hosts(rrid)
+                .into_iter()
+                .filter(|host| !targets.contains(host))
+                .filter_map(|host| self.detached_log(rrid, &host).map(|log| (host, log)))
+                .collect();
+            let lookup = |r: &LogRef<'_>| -> Result<&CommandLog, LogRefError> {
+                let log: &HostLog = if let Some(target) = targets.get(r.host) {
+                    if target.state() == TargetState::Disabled {
+                        return Err(LogRefError::Disabled {
+                            reference: r.text.to_owned(),
+                            host: r.host.to_owned(),
+                        });
+                    }
+                    target.out()
+                } else if let Some(log) = retained.get(r.host) {
+                    log
+                } else {
+                    return Err(LogRefError::UnknownHost {
+                        reference: r.text.to_owned(),
+                        host: r.host.to_owned(),
+                        rrid: rrid.to_owned(),
+                    });
+                };
+                log.get(r.entry - 1).ok_or_else(|| LogRefError::OutOfRange {
+                    reference: r.text.to_owned(),
+                    host: r.host.to_owned(),
+                    total: log.len(),
+                })
+            };
+            expand_value(&mut value, stored.as_ref(), &lookup, &mut budget)
+        })
+        .map_err(|access| LogRefError::Access {
+            reference: first,
+            rrid: rrid.to_owned(),
+            access,
+        })??;
+        Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::Command as _;
+    use crate::commands::testkit::{fake_report, matches, session_with_targets};
+    use crate::commands::{RemoveHost, Unload};
+    use mtui_hosts::{MockConnection, Target};
+    use serde_json::json;
+
+    const RRID: &str = "SUSE:Maintenance:1:1";
+
+    fn target(host: &str, entries: &[(&str, &str, &str, i16)]) -> Target {
+        let conn = entries
+            .iter()
+            .fold(MockConnection::new(host), |c, (cmd, out, err, code)| {
+                c.with_response(*cmd, CommandLog::new(*cmd, *out, *err, *code, 4))
+            });
+        Target::with_connection(host, TargetState::Enabled, Box::new(conn))
+    }
+
+    /// `h1` ran `a` then `b`; `h2` ran `b` with other output.
+    async fn session() -> Session {
+        let (mut session, _buf) = session_with_targets(
+            RRID,
+            vec![
+                target(
+                    "h1",
+                    &[("a", "a-out\n", "", 0), ("b", "1\n2\n3\n4\n5", "oops\n", 7)],
+                ),
+                target("h2", &[("b", "other\n", "", 0)]),
+            ],
+        );
+        session.targets_mut().run("a").await;
+        session.targets_mut().run("b").await;
+        session
+    }
+
+    fn expand(session: &Session, text: &str) -> Result<String, LogRefError> {
+        session
+            .expand_log_refs(RRID, "/comment", json!(text), 0)
+            .map(|v| v.as_str().unwrap().to_owned())
+    }
+
+    #[test]
+    fn parse_accepts_the_grammar_and_a_host_with_colons() {
+        let r = parse_ref("x", "fe80::1:12:tail=3").unwrap();
+        assert_eq!(
+            (r.host, r.entry, r.trim),
+            ("fe80::1", 12, Some(Trim::Tail(3)))
+        );
+        let r = parse_ref("x", "h1:2:lines=4-9").unwrap();
+        assert_eq!(
+            (r.host, r.entry, r.trim),
+            ("h1", 2, Some(Trim::Lines(4, 9)))
+        );
+        let r = parse_ref("x", "h1:2:head=1").unwrap();
+        assert_eq!(r.trim, Some(Trim::Head(1)));
+        assert_eq!(parse_ref("x", "h1:2").unwrap().trim, None);
+    }
+
+    #[test]
+    fn parse_refuses_every_malformed_reference() {
+        for inner in [
+            "h1",
+            ":1",
+            "h1:0",
+            "h1:+1",
+            "h1:x",
+            "h 1:1",
+            "h1:1:tail=0",
+            "h1:1:tail=",
+            "h1:1:lines=3-2",
+            "h1:1:lines=0-2",
+            "h1:1:lines=3",
+            "h1:1:bogus=1",
+        ] {
+            assert!(
+                matches!(parse_ref("x", inner), Err(LogRefError::Malformed { .. })),
+                "{inner}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_entry_expands_verbatim_with_its_exit_code() {
+        let session = session().await;
+        assert_eq!(
+            expand(&session, "see {{log:h1:2}} and {{log:h2:2}}").unwrap(),
+            "see \n```text\nh1 (log:h1:2)\n$ b\n1\n2\n3\n4\n5\n[stderr]\noops\n\
+             [exit code 7, runtime 4 s]\n```\n and \n```text\nh2 (log:h2:2)\n$ b\nother\n\
+             [exit code 0, runtime 4 s]\n```"
+        );
+    }
+
+    #[tokio::test]
+    async fn trims_cut_stdout_and_say_how_much() {
+        let session = session().await;
+        let block = |kept: &str| {
+            format!(
+                "```text\nh1 (log:h1:2)\n$ b\n{kept}[stderr]\noops\n[exit code 7, runtime 4 s]\n```"
+            )
+        };
+        assert_eq!(
+            expand(&session, "{{log:h1:2:tail=2}}").unwrap(),
+            block("[... 3 lines cut by mtui ...]\n4\n5\n")
+        );
+        assert_eq!(
+            expand(&session, "{{log:h1:2:head=1}}").unwrap(),
+            block("1\n[... 4 lines cut by mtui ...]\n")
+        );
+        assert_eq!(
+            expand(&session, "{{log:h1:2:lines=2-2}}").unwrap(),
+            block("[... 1 line cut by mtui ...]\n2\n[... 3 lines cut by mtui ...]\n")
+        );
+        assert_eq!(
+            expand(&session, "{{log:h1:2:lines=4-99}}").unwrap(),
+            block("[... 3 lines cut by mtui ...]\n4\n5\n")
+        );
+        assert_eq!(
+            expand(&session, "{{log:h1:2:tail=99}}").unwrap(),
+            block("1\n2\n3\n4\n5\n")
+        );
+        assert!(matches!(
+            expand(&session, "{{log:h1:2:lines=6-7}}"),
+            Err(LogRefError::LinesOutOfRange { total: 5, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn unresolvable_references_name_themselves() {
+        let mut session = session().await;
+        session
+            .templates
+            .add(fake_report("SUSE:Maintenance:2:2", &["h9"], ""));
+        let err = |text: &str| expand(&session, text).unwrap_err();
+        assert!(
+            matches!(err("{{log:h9:1}}"), LogRefError::UnknownHost { host, .. } if host == "h9")
+        );
+        assert!(matches!(
+            err("{{log:h1:3}}"),
+            LogRefError::OutOfRange { total: 2, .. }
+        ));
+        assert!(
+            matches!(err("ok {{log:h1:1"), LogRefError::Malformed { text } if text == "{{log:h1:1")
+        );
+        assert!(matches!(
+            err("{{log:h1:1}} {{log:h1:x}}"),
+            LogRefError::Malformed { .. }
+        ));
+        assert!(err("{{log:h1:3}}").to_string().contains("{{log:h1:3}}"));
+
+        session
+            .targets_mut()
+            .get_mut("h2")
+            .unwrap()
+            .set_state(TargetState::Disabled);
+        assert!(matches!(
+            expand(&session, "{{log:h2:1}}"),
+            Err(LogRefError::Disabled { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_removed_host_resolves_until_unload() {
+        let mut session = session().await;
+        let args = matches(&RemoveHost, &["-t", "h2"]);
+        RemoveHost.call(&mut session, &args).await.unwrap();
+        assert!(!session.targets().contains("h2"));
+        assert_eq!(
+            expand(&session, "{{log:h2:2}}").unwrap(),
+            "```text\nh2 (log:h2:2)\n$ b\nother\n[exit code 0, runtime 4 s]\n```"
+        );
+
+        let args = matches(&Unload, &[RRID]);
+        Unload.call(&mut session, &args).await.unwrap();
+        let err = session
+            .expand_log_refs(
+                RRID,
+                "/new_issues",
+                json!([{"comment": "x"}, {"comment": "{{log:h2:1}} {{log:h1:1}}"}]),
+                0,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "log reference {{log:h2:1}}: template SUSE:Maintenance:1:1 is not loaded, so none \
+             of its logs resolve"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_fence_outgrows_backticks_in_the_output() {
+        let (mut session, _buf) =
+            session_with_targets(RRID, vec![target("h1", &[("c", "```\n````x", "", 0)])]);
+        session.targets_mut().run("c").await;
+        assert_eq!(
+            expand(&session, "{{log:h1:1}}").unwrap(),
+            "`````text\nh1 (log:h1:1)\n$ c\n```\n````x\n[exit code 0, runtime 4 s]\n`````"
+        );
+    }
+
+    #[tokio::test]
+    async fn output_holding_a_reference_is_refused_not_reexpanded() {
+        let (mut session, _buf) = session_with_targets(
+            RRID,
+            vec![target("h1", &[("c", "ok\n{{log:h1:1}}\n", "", 0)])],
+        );
+        session.targets_mut().run("c").await;
+        assert!(matches!(
+            expand(&session, "{{log:h1:1}}"),
+            Err(LogRefError::SelfReferencing { .. })
+        ));
+        // Trimming the reference out makes the entry quotable.
+        assert_eq!(
+            expand(&session, "{{log:h1:1:head=1}}").unwrap(),
+            "```text\nh1 (log:h1:1)\n$ c\nok\n[... 1 line cut by mtui ...]\n\
+             [exit code 0, runtime 4 s]\n```"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_command_or_stderr_holding_a_reference_cannot_be_quoted() {
+        let (mut session, _buf) = session_with_targets(
+            RRID,
+            vec![target(
+                "h1",
+                &[
+                    ("echo {{log:h1:1}}", "ok\n", "", 0),
+                    ("c", "ok\n", "bad {{log:x:1}}\n", 0),
+                ],
+            )],
+        );
+        session.targets_mut().run("echo {{log:h1:1}}").await;
+        session.targets_mut().run("c").await;
+        assert_eq!(
+            expand(&session, "{{log:h1:1:head=1}}")
+                .unwrap_err()
+                .to_string(),
+            "log reference {{log:h1:1:head=1}}: the entry's command contains `{{log:`, which a \
+             later write would read as a reference, so the entry cannot be quoted"
+        );
+        assert_eq!(
+            expand(&session, "{{log:h1:2}}").unwrap_err().to_string(),
+            "log reference {{log:h1:2}}: the entry's stderr contains `{{log:`, which a later \
+             write would read as a reference, so the entry cannot be quoted"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_footer_says_when_a_command_timed_out_or_was_capped() {
+        let conn = MockConnection::new("h1")
+            .with_response(
+                "t",
+                CommandLog::new("t", "", "", -1, 9).with_flags(false, true),
+            )
+            .with_response(
+                "c",
+                CommandLog::new("c", "x\n", "", 0, 1).with_flags(true, false),
+            );
+        let (mut session, _buf) = session_with_targets(
+            RRID,
+            vec![Target::with_connection(
+                "h1",
+                TargetState::Enabled,
+                Box::new(conn),
+            )],
+        );
+        session.targets_mut().run("t").await;
+        session.targets_mut().run("c").await;
+        assert_eq!(
+            expand(&session, "{{log:h1:1}}").unwrap(),
+            "```text\nh1 (log:h1:1)\n$ t\n[no exit code recorded, runtime 9 s, timed out]\n```"
+        );
+        assert_eq!(
+            expand(&session, "{{log:h1:2}}").unwrap(),
+            "```text\nh1 (log:h1:2)\n$ c\nx\n\
+             [exit code 0, runtime 1 s, output capped by mtui's capture limit]\n```"
+        );
+    }
+
+    /// Every negative exit code is a sentinel, not only -1. Mutation caught:
+    /// matching -1 alone prints `[exit code -2, ...]`.
+    #[tokio::test]
+    async fn any_negative_exit_code_reads_as_none_recorded() {
+        let conn =
+            MockConnection::new("h1").with_response("t", CommandLog::new("t", "", "", -2, 3));
+        let (mut session, _buf) = session_with_targets(
+            RRID,
+            vec![Target::with_connection(
+                "h1",
+                TargetState::Enabled,
+                Box::new(conn),
+            )],
+        );
+        session.targets_mut().run("t").await;
+        assert_eq!(
+            expand(&session, "{{log:h1:1}}").unwrap(),
+            "```text\nh1 (log:h1:1)\n$ t\n[no exit code recorded, runtime 3 s]\n```"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_budget_counts_every_block_of_one_value() {
+        let session = session().await;
+        let one = expand(&session, "{{log:h2:2}}").unwrap().len();
+        let value =
+            json!({"bsc#1": {"comment": "{{log:h2:2}}"}, "bsc#2": {"comment": "{{log:h2:2}}"}});
+        assert!(
+            session
+                .expand_log_refs(RRID, "/issues", value.clone(), 2 * one)
+                .is_ok()
+        );
+        assert!(matches!(
+            session.expand_log_refs(RRID, "/issues", value, 2 * one - 1),
+            Err(LogRefError::TooLarge { size, .. }) if size == 2 * one
+        ));
+    }
+
+    #[tokio::test]
+    async fn non_strings_are_left_alone_and_a_key_reference_is_refused() {
+        let session = session().await;
+        let value = json!({"k": [true, 1, null], "comment": "{{log:h1:1}}"});
+        let out = session
+            .expand_log_refs(RRID, "/issues/bsc#1", value, 0)
+            .unwrap();
+        assert_eq!(out["k"], json!([true, 1, null]));
+        assert!(
+            out["comment"]
+                .as_str()
+                .unwrap()
+                .starts_with("```text\nh1 (log:h1:1)\n$ a\n")
+        );
+
+        let value = json!({"x": "plain", "y": [{"a {{log:h1:1}}": "v"}]});
+        assert_eq!(
+            session
+                .expand_log_refs(RRID, "/issues", value, 0)
+                .unwrap_err()
+                .to_string(),
+            "object key a {{log:h1:1}} contains `{{log:`; references are expanded in comment \
+             fields only"
+        );
+    }
+
+    /// Mutation caught: dropping the pointer check expands into a title.
+    #[tokio::test]
+    async fn a_reference_outside_a_comment_field_is_refused_by_its_pointer() {
+        let session = session().await;
+        let value = json!({"bsc#1": {"comment": "{{log:h1:1}}", "title": "see {{log:h1:1}}"}});
+        assert_eq!(
+            session
+                .expand_log_refs(RRID, "/issues", value, 0)
+                .unwrap_err(),
+            LogRefError::NotQuotable {
+                pointer: "/issues/bsc#1/title".to_owned()
+            }
+        );
+        // Refused by its place before it is resolved.
+        assert_eq!(
+            session
+                .expand_log_refs(RRID, "/people/reviewer/name", json!("{{log:h9:1}}"), 0)
+                .unwrap_err()
+                .to_string(),
+            "/people/reviewer/name contains `{{log:`; references are expanded in comment \
+             fields only, as a title, a name or a fixed word is one line"
+        );
+        assert_eq!(
+            session
+                .expand_log_refs(RRID, "", json!({"a/b": {"comment": "{{log:h1:1}}"}}), 0)
+                .unwrap_err(),
+            LogRefError::NotQuotable {
+                pointer: "/a~1b/comment".to_owned()
+            }
+        );
+    }
+
+    /// A disabled host's run records an empty entry; quoting it would state
+    /// an exit that never happened. Mutation caught: dropping the check
+    /// renders `$ ` and `[exit code 0, ...]`.
+    #[tokio::test]
+    async fn a_disabled_hosts_placeholder_entry_is_refused() {
+        let (mut session, _buf) =
+            session_with_targets(RRID, vec![target("h1", &[("a", "a-out\n", "", 0)])]);
+        let set = |session: &mut Session, state| {
+            session
+                .targets_mut()
+                .get_mut("h1")
+                .unwrap()
+                .set_state(state);
+        };
+        set(&mut session, TargetState::Disabled);
+        session.targets_mut().run("a").await;
+        set(&mut session, TargetState::Enabled);
+        assert_eq!(
+            expand(&session, "{{log:h1:1}}").unwrap_err().to_string(),
+            "log reference {{log:h1:1}}: the entry records no command, so nothing was run"
+        );
+    }
+}
