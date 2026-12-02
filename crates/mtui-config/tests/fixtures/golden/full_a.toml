@@ -85,3 +85,6 @@ put_dirs = ["/srv/a/put1", "/srv/a/put2"]
 [obs]
 api_url = "https://obs.a.example.com"
 request_timeout = 30
+
+[lint]
+accepted_gap_arches = ["ppc64le"]

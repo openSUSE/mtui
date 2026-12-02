@@ -194,3 +194,8 @@
 # [report]
 # Refuse approve while the report copy on TeReGen still has a report_check error.
 # approve_check = false
+
+# [lint]
+# Architectures whose uncovered test-platform slots report_check lists as a
+# note, not a warning.
+# accepted_gap_arches = ["ppc64le", "s390x"]

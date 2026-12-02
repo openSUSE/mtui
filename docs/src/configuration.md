@@ -71,11 +71,12 @@ config set max_parallel 8
 
 `config` addresses options by flattened attribute names — `session_user`,
 `refhosts_*`, `openqa_instance*`, `target_tempdir`, `lock_*`, `slack_*`, and so
-on — rather than by `[section]` key. `config show` lists 41 attributes and
+on — rather than by `[section]` key. `config show` lists 44 attributes and
 omits `max_oqa_parallel`, the `[mcp]` table and the `[obs]` table.
 `template_dir`, `install_logs`, `refhosts_path`, `target_tempdir`,
-`target_protected_packages`, `target_required_packages` and
-`target_min_root_free` can be shown but not `set`.
+`target_protected_packages`, `target_required_packages`,
+`target_min_root_free` and `lint_accepted_gap_arches` can be shown but not
+`set`.
 
 Secret options are never echoed: `config show`/`config set` print `<set>` for a
 configured secret (`gitea_token` and `slack_token`) instead of its value. Over MCP,
@@ -242,6 +243,14 @@ What the report document must hold before `approve` posts.
 | Key | Type | Default | Meaning |
 |-----|------|---------|---------|
 | `approve_check` | bool | `false` | When `true`, `approve` refuses while TeReGen's copy of the report document has a `report_check` error (`unanswered`, `missing-section`, `contradiction`), naming the findings; a maintenance or SLFO copy without `review` is a `missing-section` under any workflow. It runs on the document the verdict gate already reads, on OBS and Gitea alike, so it costs no extra request; warnings never refuse, and `reject` is unchanged. Like the verdict gate it does not apply to a Product Increment. `missing-section` follows the loaded template's workflow, set at load (auto for `load_template -a`, switched to manual when the QEM Dashboard has no install results; kernel for `-k`) and changed with `set_workflow`, which the refusal names for a missing `testing` section: the same server copy can pass under one workflow and be refused under another. A copy without `review` is refused under any workflow, and the refusal says to regenerate the document or report it to TeReGen, since `commit` cannot add the section. |
+
+### `[lint]`
+
+What `report_check` accepts as a stated gap.
+
+| Key | Type | Default | Meaning |
+|-----|------|---------|---------|
+| `accepted_gap_arches` | array of strings | `[]` | Architectures, such as `["ppc64le", "s390x"]`, whose test-platform slots `report_check` reports as a `slot-gap-accepted` note instead of a `slot-owed` warning when no install check row and no `Not on host:` line covers them. A note never counts as a warning or an error. Each entry is trimmed; an empty or non-string entry, or one with a character other than a letter, a digit or `_`, is dropped with an error and the rest are kept. A value that is not an array, or an array with no valid entry, is ignored with an error and the list from a lower-precedence file stays; an explicit `[]` clears it. `config show` prints it as `lint_accepted_gap_arches`. |
 
 ### `[lock]`
 
