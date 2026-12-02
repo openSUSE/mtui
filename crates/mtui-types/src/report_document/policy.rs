@@ -33,6 +33,22 @@ const EDITABLE: &[&str] = &[
     "/review/build_log/comment",
 ];
 
+/// Opens a reference to the command log, `{{log:<host>:<n>}}`; only the MCP
+/// report writers expand one, and never into a leaf [`quotes_log`] refuses.
+pub const LOG_REF_OPEN: &str = "{{log:";
+
+/// The free-text leaves a log reference may expand into: the schema's
+/// `comment` fields. Every other string is one line or a fixed word.
+const LOG_QUOTABLE: &[&str] = &[
+    "/comment",
+    "/issues/*/comment",
+    "/new_issues/*/comment",
+    "/testing/install/comment",
+    "/testing/regression/comment",
+    "/review/source/comment",
+    "/review/build_log/comment",
+];
+
 /// Optional subtrees the editor lists even when absent.
 pub const CREATABLE_ROOTS: &[&str] = &["/testing/install", "/testing/regression"];
 
@@ -52,6 +68,72 @@ fn matches(pattern: &str, pointer: &str) -> bool {
 #[must_use]
 pub fn is_editable(pointer: &str) -> bool {
     EDITABLE.iter().any(|pattern| matches(pattern, pointer))
+}
+
+/// Whether the leaf at `pointer` may hold an expanded log reference.
+#[must_use]
+pub fn quotes_log(pointer: &str) -> bool {
+    LOG_QUOTABLE.iter().any(|pattern| matches(pattern, pointer))
+}
+
+/// The item of the stored array `stored` that `item`, written at index `i`,
+/// is compared with: the one with the same `id` when `item` carries one, so
+/// a removed entry does not shift the rest, else the one at `i`.
+#[must_use]
+pub fn stored_item<'a>(item: &Value, i: usize, stored: Option<&'a Value>) -> Option<&'a Value> {
+    match item.get("id") {
+        Some(id) => stored?
+            .as_array()?
+            .iter()
+            .find(|entry| entry.get("id") == Some(id)),
+        None => stored?.get(i),
+    }
+}
+
+/// The pointer of the first string under `value`, which sits at `base`,
+/// holding [`LOG_REF_OPEN`] and differing from the string at the same place
+/// in `stored` (array items paired by [`stored_item`]), or of the first
+/// object key holding it.
+/// Text sent back as stored is not the writer's, so it is not judged.
+#[must_use]
+pub fn log_placeholder(value: &Value, stored: Option<&Value>, base: &str) -> Option<String> {
+    match value {
+        Value::String(text) => (text.contains(LOG_REF_OPEN)
+            && stored.and_then(Value::as_str) != Some(text.as_str()))
+        .then(|| base.to_owned()),
+        Value::Array(items) => items.iter().enumerate().find_map(|(i, item)| {
+            log_placeholder(item, stored_item(item, i, stored), &format!("{base}/{i}"))
+        }),
+        Value::Object(map) => map.iter().find_map(|(key, item)| {
+            let pointer = format!("{base}/{}", key.replace('~', "~0").replace('/', "~1"));
+            if key.contains(LOG_REF_OPEN) {
+                Some(pointer)
+            } else {
+                log_placeholder(item, stored.and_then(|s| s.get(key)), &pointer)
+            }
+        }),
+        Value::Null | Value::Bool(_) | Value::Number(_) => None,
+    }
+}
+
+/// The pointer of the first comment field ([`quotes_log`]) under `value`,
+/// which sits at `base`, holding [`LOG_REF_OPEN`].
+#[must_use]
+pub fn unexpanded_log_comment(value: &Value, base: &str) -> Option<String> {
+    match value {
+        Value::String(text) => {
+            (text.contains(LOG_REF_OPEN) && quotes_log(base)).then(|| base.to_owned())
+        }
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .find_map(|(i, item)| unexpanded_log_comment(item, &format!("{base}/{i}"))),
+        Value::Object(map) => map.iter().find_map(|(key, item)| {
+            let pointer = format!("{base}/{}", key.replace('~', "~0").replace('/', "~1"));
+            unexpanded_log_comment(item, &pointer)
+        }),
+        Value::Null | Value::Bool(_) | Value::Number(_) => None,
+    }
 }
 
 /// Whether `pointer` holds an editable leaf below it rather than being one.
@@ -195,6 +277,76 @@ mod tests {
         assert!(is_editable("/new_issues/0/title"));
         assert!(is_editable("/new_issues/0/comment"));
         assert!(!is_editable("/new_issues/0/id"));
+    }
+
+    #[test]
+    fn only_comment_fields_quote_the_log() {
+        for pointer in [
+            "/comment",
+            "/issues/bsc#1/comment",
+            "/new_issues/0/comment",
+            "/testing/install/comment",
+            "/testing/regression/comment",
+            "/review/source/comment",
+            "/review/build_log/comment",
+        ] {
+            assert!(quotes_log(pointer), "{pointer}");
+        }
+        for pointer in [
+            "/verdict",
+            "/people/reviewer/name",
+            "/issues/bsc#1/title",
+            "/issues/bsc#1/l3/reproducer",
+            "/new_issues/0/title",
+            "/testing/install/checks/0/refhost",
+            "/issues/bsc#1/comment/x",
+        ] {
+            assert!(!quotes_log(pointer), "{pointer}");
+        }
+    }
+
+    #[test]
+    fn a_placeholder_is_found_in_a_string_or_a_key_by_its_pointer() {
+        let value = serde_json::json!({
+            "a": ["x", {"b/c": "see {{log:h1:1}}"}],
+            "z": "{{log:h1:2}}",
+        });
+        assert_eq!(
+            log_placeholder(&value, None, "/s").as_deref(),
+            Some("/s/a/1/b~1c")
+        );
+        let key = serde_json::json!({"k": {"{{log:h1:1}}": 1}});
+        assert_eq!(
+            log_placeholder(&key, None, "").as_deref(),
+            Some("/k/{{log:h1:1}}")
+        );
+        assert_eq!(
+            log_placeholder(&serde_json::json!({"a": "{log:"}), None, ""),
+            None
+        );
+    }
+
+    /// Mutation caught: pairing items by index judges `b`'s stored comment
+    /// once `a` is removed.
+    #[test]
+    fn items_with_an_id_are_paired_with_the_stored_item_of_that_id() {
+        let stored = serde_json::json!([
+            {"id": "a", "comment": "x"},
+            {"id": "b", "comment": "see {{log:h1:1}}"},
+        ]);
+        let shifted = serde_json::json!([{"id": "b", "comment": "see {{log:h1:1}}"}]);
+        assert_eq!(log_placeholder(&shifted, Some(&stored), "/n"), None);
+        let unknown = serde_json::json!([{"id": "c", "comment": "see {{log:h1:1}}"}]);
+        assert_eq!(
+            log_placeholder(&unknown, Some(&stored), "/n").as_deref(),
+            Some("/n/0/comment")
+        );
+        let plain = serde_json::json!(["see {{log:h1:1}}"]);
+        let stored_plain = serde_json::json!(["x", "see {{log:h1:1}}"]);
+        assert_eq!(
+            log_placeholder(&plain, Some(&stored_plain), "/n").as_deref(),
+            Some("/n/0")
+        );
     }
 
     #[test]

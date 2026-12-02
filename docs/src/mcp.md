@@ -959,6 +959,77 @@ The sections are `verdict`, `comment`, `people`, `update`, `install`, `issues`,
 `new_issues` from a report whose teregen predates it. Reads never change
 the report.
 
+### Quoting the command log
+
+`report_section_write`, `report_field_write`, `report_issue_write` and
+`report_new_issue_write` replace a log reference in a comment field with the
+recorded protocol entry, so evidence is never retyped. The comment fields are
+`/comment`, `/issues/*/comment`, `/new_issues/*/comment`,
+`/testing/install/comment`, `/testing/regression/comment`,
+`/review/source/comment` and `/review/build_log/comment`; every other string
+is one line or a fixed word, and a reference there refuses the write. `show_log` ends each command line with the entry's reference,
+`(log:<host>:<n>)`; `<n>` counts the host's whole log from 1, the number
+`--offset` takes. `show_log` has no JSON form, so the reference is in its
+text output only. The placeholder is that reference in double braces:
+
+```
+{{log:h1:3}}                 entry 3 of h1, as recorded
+{{log:h1:3:tail=20}}         only the last 20 lines of its stdout
+{{log:h1:3:head=20}}         only the first 20 lines
+{{log:h1:3:lines=10-40}}     lines 10 to 40 (40 past the end stops at the end)
+```
+
+- The placeholder becomes a fenced `text` block, on lines of its own: the host
+  and reference, `$ ` and the command as mtui issued it, stdout, a `[stderr]`
+  section when stderr is not empty, and a closing
+  `[exit code <n>, runtime <s> s]` line with the code mtui recorded, or
+  `[no exit code recorded, runtime <s> s]` when the exit status never
+  arrived (`show_log` prints that as `[-1]`), plus `timed out`, or
+  `output capped by mtui's capture limit`, when the record says so. mtui records how long a command ran, not when it started, so the
+  block carries the runtime only. Output may itself hold lines that look like
+  these markers; only the footer line before the closing fence is mtui's
+  statement of exit code and runtime. Without a trim, stdout and stderr are
+  the recorded bytes, plus a final newline where one is missing; a trim
+  cuts stdout only and writes a `[... <n> lines cut by mtui ...]` line
+  wherever it cut. The fence is one
+  backtick longer than any backtick run in the entry, so the output cannot
+  close it. A successful zypper dry run's XML, which `show_log` omits, is
+  quoted in full; trim it.
+- Each placeholder is expanded on its own, in the order written; blocks from
+  different hosts are never merged. Expanded text is not scanned again.
+- The command and output are quoted as recorded: the protocol already masks
+  the credentials of `scheme://` URLs, and nothing else is masked.
+- Hosts resolve as `show_log` reads them, in the template written to (the
+  `template` argument): an attached host from its log, a removed host from the
+  log `remove_host` retained, until `unload`. A host of another loaded
+  template does not resolve. A host removed and added again starts a new log
+  numbered from 1, and a reference then names that log's entry.
+- `report_section_write` and `report_issue_write` read only text that
+  differs from the value stored at its place: a string sent back as stored
+  (a pipeline title holding `{{log:`, say) is kept as it is, neither
+  expanded nor refused. A `new_issues` entry is compared with the
+  stored entry of the same `id`, so removing one leaves the rest as stored; an
+  entry whose `id` is not stored is read as new. `report_field_write` names
+  one field, and `report_new_issue_write` one filed bug, so their values are
+  always read: a stored placeholder sent back is expanded in a comment field
+  and refused anywhere else.
+- The REPL `edit` editor does not expand references, and refuses to save
+  one typed into a field, naming it. `commit`, and the uploads of
+  `approve --reviewer` and `request_review`, refuse a document whose comment
+  field still holds `{{log:`, naming its pointer, and send nothing.
+- The write is refused, naming the reference or the pointer, and nothing is
+  written when any reference does not resolve: a `{{log:` outside a comment
+  field (a title, a name or a fixed word, `report_new_issue_write`'s `title`
+  included), text that starts `{{log:` but is not a reference, an unknown or
+  disabled host, an entry or `lines=` start past the end, an entry that
+  records no command (a disabled host's placeholder: nothing was run), an
+  entry whose quoted part itself contains `{{log:` (a later write would read
+  it as a reference: trim it out of stdout; in the command or stderr the
+  entry cannot be quoted), an object key holding `{{log:`, or blocks that
+  together exceed `[mcp] max_input_bytes` (trim the entry). A placeholder a
+  write adds is never written through.
+- Only string values are expanded; booleans and numbers are kept as given.
+
 ### `report_sections` (read-only)
 
 - Parameters: `template` (optional).
@@ -1040,7 +1111,10 @@ report_field_write pointer=/testing/install/checks/1/verdict value="PASSED"
 
 - Parameters (required): `pointer`, `value` (declared as a string or a
   boolean). Plus optional `template`. `value` replaces the field as given: a
-  string is stored literally, so `"null"` or `"{}"` is text, and a JSON `null`
+  string is stored literally, so `"null"` or `"{}"` is text (log references
+  in a comment field are expanded first, see
+  [Quoting the command log](#quoting-the-command-log)),
+  and a JSON `null`
   clears the field back to unanswered, but the declared schema has no null
   arm, so a client that builds its call from the schema cannot send one: such
   a client clears a nested field with `report_section_write`, where the `null`

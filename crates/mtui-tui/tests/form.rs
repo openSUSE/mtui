@@ -37,6 +37,67 @@ fn a_verdict_edit_saves_as_a_document_with_one_touched_section() {
     assert_eq!(saved.touched, ["/verdict"]);
 }
 
+/// The editor cannot expand a log reference, so it must not store one.
+/// Mutation caught: dropping the check saves the placeholder as typed.
+#[test]
+fn a_save_holding_a_log_reference_is_refused_at_its_field() {
+    let mut form = form(OPENQA_L3);
+
+    form.set_text("/comment", "see {{log:h1:3}}").unwrap();
+    let refused = form.save().unwrap_err();
+
+    assert_eq!(refused.pointer, "/comment");
+    assert!(
+        refused
+            .message
+            .starts_with("`{{log:` references are expanded only by the MCP"),
+        "{refused:?}"
+    );
+}
+
+/// A pipeline title the editor shows read-only is not the tester's text.
+/// Mutation caught: judging the whole changed section refuses the save.
+#[test]
+fn a_comment_edit_saves_beside_a_referencing_pipeline_title() {
+    let title = "smc-tools: {{log:h1:1}} printed literally";
+    let raw = mtui_types::fixtures::MAINTENANCE_OBS
+        .replace("SLES 15 SP7 - Add patches from smc-tools 1.8.8", title);
+    let mut form = form(&raw);
+
+    form.set_text("/issues/bnc#1276308/comment", "checked")
+        .unwrap();
+    let saved = form.save().unwrap();
+
+    let issue = &serde_json::to_value(&saved.document).unwrap()["issues"]["bnc#1276308"];
+    assert_eq!(issue["title"], title);
+    assert_eq!(issue["comment"], "checked");
+    assert_eq!(saved.touched, ["/issues"]);
+}
+
+/// Deleting a filed bug moves the next one up a place, where it is still
+/// paired with its loaded entry by `id`. Mutation caught: pairing by index
+/// refuses the next bug's stored reference as typed.
+#[test]
+fn deleting_a_filed_bug_saves_beside_the_next_ones_stored_reference() {
+    let mut doc: serde_json::Value = serde_json::from_str(NEW_ISSUES).unwrap();
+    let comment = "see {{log:h2:1}}";
+    doc["issues"]["bsc#99999"] = serde_json::json!({
+        "title": "second regression", "comment": comment,
+        "new": true, "reproducer": null, "status": null
+    });
+    doc["new_issues"].as_array_mut().unwrap().push(
+        serde_json::json!({"id": "bsc#99999", "title": "second regression", "comment": comment}),
+    );
+    let mut form = form(&doc.to_string());
+
+    form.remove_new_issue("/new_issues/0").unwrap();
+    let saved = form.save().unwrap();
+
+    let saved = serde_json::to_value(&saved.document).unwrap();
+    assert_eq!(saved["issues"]["bsc#99999"]["comment"], comment);
+    assert!(saved["issues"].get("bsc#999").is_none(), "{saved}");
+}
+
 #[test]
 fn an_untouched_form_saves_a_byte_equal_document() {
     for raw in [

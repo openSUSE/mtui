@@ -24,6 +24,7 @@ pub mod entrypoint;
 pub mod error;
 pub(crate) mod fold;
 pub mod log_filter;
+pub mod log_ref;
 pub mod registry;
 pub mod review;
 pub mod session;

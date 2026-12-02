@@ -1317,10 +1317,7 @@ impl Session {
         start: usize,
         end: usize,
     ) -> Option<(usize, Vec<LogEntry>)> {
-        let log = self
-            .logs_or_recovered()
-            .get(&(rrid.to_owned(), host.to_owned()))
-            .cloned()?;
+        let log = self.detached_log(rrid, host)?;
         let total = log.len();
         let end = end.min(total);
         let start = start.min(total).min(end);
@@ -1336,6 +1333,14 @@ impl Session {
             })
             .collect();
         Some((total, entries))
+    }
+
+    /// The retained log of removed host `host` under `rrid`.
+    #[must_use]
+    pub(crate) fn detached_log(&self, rrid: &str, host: &str) -> Option<Arc<HostLog>> {
+        self.logs_or_recovered()
+            .get(&(rrid.to_owned(), host.to_owned()))
+            .cloned()
     }
 
     /// Drops every retained log under `rrid` (after `unload` or a reload).

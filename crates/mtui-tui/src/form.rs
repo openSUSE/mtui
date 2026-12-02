@@ -602,7 +602,9 @@ impl Form {
     ///
     /// # Errors
     ///
-    /// The first section the document refuses, naming the offending pointer.
+    /// The first section the document refuses, or the first string of a
+    /// changed section that differs from the loaded one and holds a `{{log:`
+    /// reference, naming the offending pointer.
     pub fn save(&self) -> Result<Saved, FieldError> {
         let mut document = self.document.clone();
         let mut touched = Vec::new();
@@ -613,6 +615,15 @@ impl Form {
             };
             if self.original.get(key) == Some(value) {
                 continue;
+            }
+            if let Some(pointer) =
+                policy::log_placeholder(value, self.original.get(key), &format!("/{key}"))
+            {
+                return Err(refuse(
+                    &pointer,
+                    "`{{log:` references are expanded only by the MCP report writers \
+                     (report_field_write, report_section_write); the editor would store it as typed",
+                ));
             }
             document = document
                 .with_section(section, value.clone())

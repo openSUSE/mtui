@@ -10,6 +10,25 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- Report writers quote the command protocol verbatim: `show_log` ends each
+  command line with the entry's `(log:<host>:<n>)` reference (n counts the
+  host's whole log from 1, as `--offset` does), and `report_section_write`,
+  `report_field_write`, `report_issue_write` and `report_new_issue_write`
+  replace `{{log:<host>:<n>}}` in a comment field with a fenced block holding
+  the host, the command as issued, its stdout and stderr, the recorded exit
+  code (or `no exit code recorded`) and the runtime. `:lines=<a>-<b>`,
+  `:head=<n>` or `:tail=<n>` trims stdout, with a marker line for each cut.
+  Text the section and issue writers send back as stored is kept as it is
+  (a filed bug is matched by its `id`), while `report_field_write` and
+  `report_new_issue_write` always read their values; a reference newly
+  written outside a comment field, one that does not resolve, an entry that
+  records no command, or a `{{log:` in an object key refuses the whole write
+  and nothing is written; a removed host's retained log resolves until
+  `unload`. The `edit` editor refuses to save a `{{log:` typed into a field,
+  and `commit`, `approve --reviewer` and `request_review` refuse to upload a
+  document with one in a comment field.
+  **MCP schema note:** the descriptions of those four tools gain a sentence
+  on log references; no property changed.
 - `mtui-mcp` gains explicit session handles for stateless HTTP clients. The new
   tools `session_open`, `session_close` and `session_info` open a session, end
   it and describe it; every other tool takes an optional `session` argument (or
