@@ -245,8 +245,8 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 # `transport-io` for the stdio runner; `transport-async-rw` for the
 # in-memory duplex round-trip test. No `macros` — tools are synthesised from the
 # runtime command registry, so we hand-build schemas/handlers, not `#[tool]`.
-# "3.12.0" is a floor: it strips cache hints from legacy-peer list results and
-# rejects methods for capabilities the server did not advertise.
+# "3.12.0" is a floor: its dispatcher fills `ttlMs`/`cacheScope` on 2026-07-28 list results,
+# and its default handlers answer -32601 for capabilities the server did not advertise.
 rmcp = {
   version = "3.12.0",
   default-features = false,
