@@ -11,20 +11,25 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Added
 
 - `report_check` reads the evidence a report quotes. On the local copy each
-  block a log reference wrote is compared with the command protocol entry
-  it names: another command, or an edited output, stderr, exit code or
-  runtime, is a `log-mismatch` error; an entry the host's log lacks, or a
-  host the template never had, is a `log-unverified` warning. The blocks
-  of a host whose log is empty or matches none of them (after a restart),
-  of a template with no host yet, and of the server copy are counted as
-  not compared, never as clean. New warnings on either copy: `unreferenced-evidence`, `run-order`,
-  `borrowed-evidence`, `teardown-evidence`, `no-final-health-check`,
-  `slot-owed` and `flag-conflict`; a `slot-owed` slot on an architecture in
-  the new `[lint] accepted_gap_arches` is a `slot-gap-accepted` note, a new
-  severity that counts as neither. `commit`'s count line counts the new
-  warnings; `approve`'s gate is unchanged. **MCP schema note:** the
-  `report_check` `json` property's description names the new `notes`,
-  `log_blocks` and `omitted.notes` keys; no property changed.
+  block a log reference wrote is compared with the command protocol entry it
+  names: another command, or an edited output, stderr, exit code or runtime,
+  is a `log-mismatch` error; an entry the host's log lacks, or a host the
+  template never had, is a `log-unverified` warning. The blocks of a host
+  whose log is empty or matches none of them (after a restart), of a
+  template with no host yet, and of the server copy are counted as not
+  compared, never as clean. New warnings on either copy:
+  `unreferenced-evidence`, `run-order`, `borrowed-evidence`,
+  `teardown-evidence`, `no-final-health-check`, `slot-owed` and
+  `flag-conflict`; a `slot-owed` slot on an architecture in the new `[lint]
+  accepted_gap_arches` that no install check row names a host on is a
+  `slot-gap-accepted` note, a new severity that counts as neither. QE policy
+  warnings: `fixed-without-before-after`, `reproducer-unclaimed`,
+  `not-on-host-form`, `not-on-host-ran`, `install-only-cover`,
+  `openqa-claim-without-job`, `unshown-script`, `secret-in-text` and
+  `placeholder-bug-id`; no finding quotes a secret unmasked. `commit`'s
+  count line counts the new warnings; `approve`'s gate is unchanged. **MCP
+  schema note:** the `report_check` `json` property's description names the
+  new `notes`, `log_blocks` and `omitted.notes` keys; no property changed.
 - Report writers quote the command protocol verbatim: `show_log` ends each
   command line with the entry's `(log:<host>:<n>)` reference (n counts the
   host's whole log from 1, as `--offset` does), and `report_section_write`,

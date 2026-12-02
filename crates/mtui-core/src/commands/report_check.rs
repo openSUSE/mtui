@@ -821,7 +821,7 @@ mod tests {
         let mut v: Value = serde_json::from_str(MAINTENANCE_OBS).unwrap();
         let issue = v["issues"]["bnc#1276308"].clone();
         for n in 0..30 {
-            v["issues"][format!("bsc#{n}")] = issue.clone();
+            v["issues"][format!("bsc#{}", n + 1)] = issue.clone();
         }
         let (mut s, buf) = session(Some(parse(&v.to_string())), Workflow::Auto);
         run(&mut s, &["--json"]).await.unwrap();
@@ -1578,6 +1578,44 @@ mod tests {
         assert_eq!(
             out["log_blocks"],
             json!({"quoted": 3, "compared": 3, "not_compared": 0, "reasons": []})
+        );
+    }
+
+    /// Mutation caught: a finding other than `secret-in-text` printing the
+    /// line it quotes unmasked.
+    #[tokio::test]
+    async fn no_output_quotes_a_secret() {
+        let v = with_regression(|t| {
+            format!("{t}\n```\n$ mysql --password=\"correct horse battery\" -e 'select 1'\n```\n")
+        });
+        let (mut s, buf, _wd) = session_with_protocol(&v).await;
+        run(&mut s, &["--json"]).await.unwrap();
+        let raw = buf.contents();
+        assert!(!raw.contains("horse"), "{raw}");
+        let out = json_out(&buf);
+        let unreferenced: Vec<&Value> = out["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["code"] == "unreferenced-evidence")
+            .collect();
+        assert_eq!(unreferenced.len(), 1, "{out}");
+        assert!(
+            unreferenced[0]["message"]
+                .as_str()
+                .unwrap()
+                .ends_with(r#": $ mysql --password="***" -e 'select 1'"#),
+            "{out}"
+        );
+        let (mut s, buf, _wd) = session_with_protocol(&v).await;
+        run(&mut s, &[]).await.unwrap();
+        let text = buf.contents();
+        assert!(!text.contains("horse"), "{text}");
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with("warning unreferenced-evidence")
+                    && l.ends_with(r#": $ mysql --password="***" -e 'select 1'"#)),
+            "{text}"
         );
     }
 

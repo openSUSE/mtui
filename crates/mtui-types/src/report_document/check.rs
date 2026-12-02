@@ -85,12 +85,30 @@ pub enum FindingCode {
     SlotGapAccepted,
     /// Review flags that contradict each other.
     FlagConflict,
+    /// A `FIXED` bug of a security update with no run before and after.
+    FixedWithoutBeforeAfter,
+    /// `reproducer` false while the L3 record names one.
+    ReproducerUnclaimed,
+    /// A `Not on host` line not in the fixed form.
+    NotOnHostForm,
+    /// A `Not on host` line on a slot an install check ran on.
+    NotOnHostRan,
+    /// A `Not on host` line covered by an install-only openQA job.
+    InstallOnlyCover,
+    /// An openQA result claimed without a job id.
+    OpenqaClaimWithoutJob,
+    /// A script run from a scratch directory whose source is not shown.
+    UnshownScript,
+    /// A literal password, token or key in the report.
+    SecretInText,
+    /// A bug id that is a placeholder, such as `bsc#TBD`.
+    PlaceholderBugId,
 }
 
 impl FindingCode {
     /// Every code, errors first.
     #[cfg(test)]
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 27] = [
         Self::Unanswered,
         Self::MissingSection,
         Self::Contradiction,
@@ -109,6 +127,15 @@ impl FindingCode {
         Self::SlotOwed,
         Self::SlotGapAccepted,
         Self::FlagConflict,
+        Self::FixedWithoutBeforeAfter,
+        Self::ReproducerUnclaimed,
+        Self::NotOnHostForm,
+        Self::NotOnHostRan,
+        Self::InstallOnlyCover,
+        Self::OpenqaClaimWithoutJob,
+        Self::UnshownScript,
+        Self::SecretInText,
+        Self::PlaceholderBugId,
     ];
 
     /// The code's severity.
@@ -131,7 +158,16 @@ impl FindingCode {
             | Self::TeardownEvidence
             | Self::BorrowedEvidence
             | Self::SlotOwed
-            | Self::FlagConflict => FindingSeverity::Warning,
+            | Self::FlagConflict
+            | Self::FixedWithoutBeforeAfter
+            | Self::ReproducerUnclaimed
+            | Self::NotOnHostForm
+            | Self::NotOnHostRan
+            | Self::InstallOnlyCover
+            | Self::OpenqaClaimWithoutJob
+            | Self::UnshownScript
+            | Self::SecretInText
+            | Self::PlaceholderBugId => FindingSeverity::Warning,
             Self::SlotGapAccepted => FindingSeverity::Note,
         }
     }
@@ -158,6 +194,15 @@ impl FindingCode {
             Self::SlotOwed => "slot-owed",
             Self::SlotGapAccepted => "slot-gap-accepted",
             Self::FlagConflict => "flag-conflict",
+            Self::FixedWithoutBeforeAfter => "fixed-without-before-after",
+            Self::ReproducerUnclaimed => "reproducer-unclaimed",
+            Self::NotOnHostForm => "not-on-host-form",
+            Self::NotOnHostRan => "not-on-host-ran",
+            Self::InstallOnlyCover => "install-only-cover",
+            Self::OpenqaClaimWithoutJob => "openqa-claim-without-job",
+            Self::UnshownScript => "unshown-script",
+            Self::SecretInText => "secret-in-text",
+            Self::PlaceholderBugId => "placeholder-bug-id",
         }
     }
 }
