@@ -4,7 +4,8 @@
 
 use mtui_core::registry::register_all;
 use mtui_mcp::{
-    build_tools, document_tool_descriptors, job_tool_descriptors, transfer_tool_descriptors,
+    build_tools, document_tool_descriptors, job_tool_descriptors, session_tool_descriptors,
+    transfer_tool_descriptors,
 };
 use serde_json::{Value, json};
 
@@ -30,7 +31,7 @@ fn transfer_tool_schemas_snapshot() {
 
 /// `McpServer::build` chains descriptor sources with no dedup, so same-name
 /// reuse is only sound while the synthesized `get`/`put` stay denied. This is
-/// the tripwire: a name collision anywhere across the four sources means a
+/// the tripwire: a name collision anywhere across the five sources means a
 /// deny-list regression (or a new hand-written tool shadowing a command).
 #[test]
 fn tool_surface_has_no_duplicate_names() {
@@ -40,6 +41,7 @@ fn tool_surface_has_no_duplicate_names() {
         .chain(job_tool_descriptors().into_iter().map(|d| d.name))
         .chain(document_tool_descriptors().into_iter().map(|d| d.name))
         .chain(transfer_tool_descriptors().into_iter().map(|d| d.name))
+        .chain(session_tool_descriptors().into_iter().map(|d| d.name))
         .collect();
     let total = names.len();
     names.sort();

@@ -32,6 +32,8 @@ mod session_close;
 mod session_concurrency;
 #[path = "session_registry.rs"]
 mod session_registry;
+#[path = "session_tools.rs"]
+mod session_tools;
 #[path = "slim_profile.rs"]
 mod slim_profile;
 #[path = "stdio_roundtrip.rs"]

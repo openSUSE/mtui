@@ -6,8 +6,9 @@
 //! primitive, supplying the [`McpCommandError`] envelope and the
 //! `[mcp] max_output_bytes` cap. The non-interactive contract
 //! (`interactive = false`, unset prompter) comes from `capture::session` passing
-//! `is_repl = false`. stdio has one instance, http one per client, both reached
-//! through the same tool layer, which stays transport-agnostic.
+//! `is_repl = false`. stdio has one instance, http one per legacy connection and
+//! one per `session_open` handle, all reached through the same tool layer, which
+//! stays transport-agnostic.
 //!
 //! **Per-template lock discipline.** A shared/exclusive registry gate
 //! (a `tokio::sync::RwLock`) plus a lazily-created per-RRID lock map:
@@ -48,15 +49,16 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use base64ct::{Base64UrlUnpadded, Encoding as _};
 use mtui_config::Config;
 use mtui_core::{
     ColorMode, CommandError, CommandPromptDisplay, EngineError, HOST_CLOSE_TIMEOUT, Registry,
-    ResolvedTemplates, Session, addresses_template, canonical_template_name, dispatch_argv,
-    dispatch_command, resolve_command_templates,
+    ReportEntry, ResolvedTemplates, Session, addresses_template, canonical_template_name,
+    dispatch_argv, dispatch_command, resolve_command_templates,
 };
 use mtui_hosts::{ContendedSurface, LockOutcome, LockOwner, contended_lock_reason};
 use tokio::sync::Mutex;
@@ -611,6 +613,82 @@ fn unlock_scope(dispatched: &ScopeSlot, minted: &CallScope) -> CallScope {
 /// sessions never share one (freshness independent of heap-address reuse).
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(0);
 
+/// How a client's calls reach this session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionKind {
+    /// The one session of a stdio process.
+    Process,
+    /// The implicit session of one legacy HTTP connection (`Mcp-Session-Id`).
+    Connection,
+    /// A session a stateless HTTP client opened with `session_open`.
+    Handle,
+}
+
+impl SessionKind {
+    /// The `kind` string `session_info` reports.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            SessionKind::Process => "process",
+            SessionKind::Connection => "connection",
+            SessionKind::Handle => "handle",
+        }
+    }
+}
+
+/// The SHA-256 of a handle: the key every lookup goes through.
+pub(crate) type HandleDigest = [u8; 32];
+
+/// The bearer capability that addresses one [`McpSession`].
+///
+/// Server-minted from the OS-seeded CSPRNG, 256 bits. It reaches an LLM
+/// transcript by design, so it is never rendered by `Debug`/`Display`, never
+/// audited, and the session table keys on its digest rather than the value.
+pub(crate) struct SessionHandle {
+    raw: String,
+    digest: HandleDigest,
+}
+
+impl SessionHandle {
+    const PREFIX: &'static str = "mtui_s_";
+
+    pub(crate) fn mint() -> Self {
+        let bytes: [u8; 32] = rand::random();
+        let raw = format!(
+            "{}{}",
+            Self::PREFIX,
+            Base64UrlUnpadded::encode_string(&bytes)
+        );
+        let digest = Self::digest_of(&raw);
+        Self { raw, digest }
+    }
+
+    pub(crate) fn digest_of(value: &str) -> HandleDigest {
+        use sha2::{Digest as _, Sha256};
+        Sha256::digest(value.as_bytes()).into()
+    }
+
+    /// The value a client presents. The only place it leaves this type.
+    pub(crate) fn expose(&self) -> &str {
+        &self.raw
+    }
+
+    pub(crate) fn digest(&self) -> HandleDigest {
+        self.digest
+    }
+}
+
+impl std::fmt::Debug for SessionHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SessionHandle(<masked>)")
+    }
+}
+
+impl std::fmt::Display for SessionHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<session handle>")
+    }
+}
+
 /// A headless mtui session backing one MCP client.
 ///
 /// The [`Session`] sits behind a [`Mutex`] because dispatch
@@ -670,6 +748,22 @@ pub struct McpSession {
     /// OTLP exporter handle, if the process enabled one via the `OTEL_*`
     /// environment. Cloned from the global at mint; tests inject a mock.
     otel: Option<Arc<OtelExporter>>,
+    /// Monotonic millis of the last call that resolved to this session, read
+    /// by the http registry's idle sweeper.
+    last_touch: AtomicU64,
+    /// What a client presents to address this session.
+    handle: SessionHandle,
+    kind: SessionKind,
+    /// `config.mcp_session_idle_timeout`, for `session_info`.
+    idle_timeout_s: u64,
+    /// Set once a handle session's close began. The session is no longer
+    /// addressable by then, so only a call already running can still reach it,
+    /// and it closes the session again when it ends.
+    closed: AtomicBool,
+    /// Teardown units a close gave up on. The registry cannot return the null
+    /// report's hosts, which the close takes out of the session, so the next
+    /// close retries them from here.
+    stranded: StdMutex<Vec<ReportEntry>>,
 }
 
 /// An acquired hold on the concurrency gate for one command/tool invocation.
@@ -723,6 +817,23 @@ impl McpSession {
         transport: &'static str,
         otel: Option<Arc<OtelExporter>>,
     ) -> Arc<Self> {
+        let kind = if transport == "http" {
+            SessionKind::Connection
+        } else {
+            SessionKind::Process
+        };
+        Self::new_of_kind(config, transport, otel, kind)
+    }
+
+    /// [`new_with_otel`](Self::new_with_otel) with an explicit [`SessionKind`].
+    #[must_use]
+    pub(crate) fn new_of_kind(
+        config: Config,
+        transport: &'static str,
+        otel: Option<Arc<OtelExporter>>,
+        kind: SessionKind,
+    ) -> Arc<Self> {
+        let idle_timeout_s = config.mcp_session_idle_timeout;
         let max_output_bytes = config.mcp_max_output_bytes;
         let max_input_bytes = config.mcp_max_input_bytes;
         let put_dirs = config.mcp_put_dirs.clone();
@@ -755,7 +866,55 @@ impl McpSession {
             audit,
             transport,
             otel,
+            last_touch: AtomicU64::new(crate::provider::mono_millis()),
+            handle: SessionHandle::mint(),
+            kind,
+            idle_timeout_s,
+            closed: AtomicBool::new(false),
+            stranded: StdMutex::new(Vec::new()),
         })
+    }
+
+    /// Whether this handle session's close has begun.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn kind(&self) -> SessionKind {
+        self.kind
+    }
+
+    /// The handle a client passes as `session` to address this session.
+    pub(crate) fn handle(&self) -> &SessionHandle {
+        &self.handle
+    }
+
+    pub(crate) fn handle_matches(&self, presented: &str) -> bool {
+        SessionHandle::digest_of(presented) == self.handle.digest()
+    }
+
+    /// Record activity (monotonic millis), for the idle sweeper.
+    pub(crate) fn touch(&self) {
+        self.last_touch
+            .store(crate::provider::mono_millis(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn last_touch_millis(&self) -> u64 {
+        self.last_touch.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_last_touch_millis(&self, millis: u64) {
+        self.last_touch.store(millis, Ordering::Relaxed);
+    }
+
+    /// Seconds of inactivity before the idle sweep closes this session; `0`
+    /// means nothing does (always, for the stdio process session).
+    pub(crate) fn idle_timeout_s(&self) -> u64 {
+        match self.kind {
+            SessionKind::Process => 0,
+            SessionKind::Connection | SessionKind::Handle => self.idle_timeout_s,
+        }
     }
 
     /// The process-unique, monotonic id assigned at construction — a valid
@@ -1125,15 +1284,23 @@ impl McpSession {
     /// [`Session::take_teardown_units`](mtui_core::Session::take_teardown_units).
     /// The timeout covers the mutex-taking preamble too, so a busy session is
     /// abandoned rather than hanging the idle-sweep.
-    pub async fn close(&self) {
-        self.close_with_timeout(HOST_CLOSE_TIMEOUT).await;
+    ///
+    /// Returns `true` when every host was released, `false` when a busy session
+    /// or a stuck host made it give up, so the caller can try again later.
+    pub async fn close(&self) -> bool {
+        self.close_with_timeout(HOST_CLOSE_TIMEOUT).await
     }
 
     /// [`close`](Self::close) with an explicit fan-out budget.
     ///
     /// The timeout seam exists so the colocated wedged-close unit test can bound
     /// the wait to a fraction of a second instead of [`HOST_CLOSE_TIMEOUT`].
-    async fn close_with_timeout(&self, timeout: Duration) {
+    async fn close_with_timeout(&self, timeout: Duration) -> bool {
+        // A handle session has no connection whose end closes it again, so a
+        // call that outlives this close must be able to see it and close again.
+        if self.kind == SessionKind::Handle {
+            self.closed.store(true, Ordering::Release);
+        }
         // Armed before the preamble, as in `unlock_after_abort`: the
         // mutex-taking preamble must be inside the budget too.
         let deadline = Instant::now() + timeout;
@@ -1151,32 +1318,56 @@ impl McpSession {
                 ?timeout,
                 "close: session busy past the budget; host teardown abandoned entirely"
             );
-            return;
+            return false;
         };
 
+        // A carried unit the take no longer yields (a moved-out null group) is
+        // the one that cannot be recovered later, so it goes ahead of the rest.
+        let carried = std::mem::take(&mut *self.stranded.lock().expect("stranded poisoned"));
+        let mut units: Vec<ReportEntry> = carried
+            .into_iter()
+            .filter(|entry| !handles.iter().any(|h| Arc::ptr_eq(h, entry)))
+            .collect();
+        units.extend(handles);
+        let handles = units;
+
+        let mut complete = true;
         for entry in handles {
+            let kept = Arc::clone(&entry);
             let left = deadline.saturating_duration_since(Instant::now());
             let unit = async {
                 let mut report = entry.lock().await;
                 // Half the remainder, so a hung release still leaves the close a share.
                 let budget = left / 2;
                 let secs = budget.as_secs();
+                let mut unfinished = false;
                 for host in report.release_pool_claims(budget).await {
                     tracing::warn!("pool-claim release on {host} unfinished after {secs} seconds");
+                    unfinished = true;
                 }
                 // Plain disconnect: no reboot/poweroff on an eviction, unlike
                 // the REPL `quit` bootarg, and per-host outcomes are irrelevant.
                 let _ = report.base_mut().targets.close(None).await;
+                !unfinished
             };
             // Each unit only gets what remains of the shared deadline, so the
             // fan-out stays bounded by `timeout` regardless of unit count.
-            if tokio::time::timeout(left, unit).await.is_err() {
-                tracing::warn!(
-                    ?timeout,
-                    "host disconnect timed out; abandoning this report's teardown"
-                );
+            let done = match tokio::time::timeout(left, unit).await {
+                Ok(done) => done,
+                Err(_) => {
+                    tracing::warn!(
+                        ?timeout,
+                        "host disconnect timed out; abandoning this report's teardown"
+                    );
+                    false
+                }
+            };
+            if !done {
+                self.stranded.lock().expect("stranded poisoned").push(kept);
             }
+            complete &= done;
         }
+        complete
     }
 
     /// A fresh capture buffer, bounded to the session's output budget, and the
@@ -2354,7 +2545,11 @@ mod tests {
             sess.close_with_timeout(Duration::from_millis(200)),
         )
         .await;
-        assert!(bounded.is_ok(), "close_with_timeout did not return in time");
+        assert_eq!(
+            bounded.ok(),
+            Some(false),
+            "a close that hit the deadline is incomplete"
+        );
 
         assert!(
             good.is_closed(),
@@ -2401,7 +2596,11 @@ mod tests {
             sess.close_with_timeout(Duration::from_secs(2)),
         ))
         .await;
-        closed.expect("close_with_timeout did not return in time");
+        assert_eq!(
+            closed.ok(),
+            Some(false),
+            "an unfinished pool-claim release is incomplete"
+        );
 
         // Catches a release given the whole remainder: the close never runs.
         assert!(
@@ -2419,6 +2618,131 @@ mod tests {
             vec!["pool-claim release on hung-host unfinished after 0 seconds"],
             "only the hung host is named"
         );
+    }
+
+    /// A claim release that ran out of its budget leaves the close incomplete
+    /// even when the host's disconnect then finishes inside the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn close_with_timeout_reports_an_unfinished_claim_release() {
+        use mtui_hosts::{HostsGroup, MockConnection, POOL_LOCK_PATH, Target};
+        use mtui_testreport::{ObsReport, TestReport};
+        use mtui_types::RequestReviewID;
+        use mtui_types::enums::TargetState;
+
+        let rrid = "SUSE:Maintenance:1:1";
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let claim = format!(
+            "1700000000:{}:1:mtui pool {rrid} [{rrid}]",
+            Config::default().session_user
+        );
+        let host = MockConnection::new("slow-host")
+            .with_file(POOL_LOCK_PATH, claim)
+            .with_blocking_sftp_remove(Arc::clone(&gate));
+        let mut target =
+            Target::with_connection("slow-host", TargetState::Enabled, Box::new(host.clone()));
+        target.set_rrid(rrid);
+
+        let sess = McpSession::new(Config::default());
+        {
+            let mut guard = sess.session().lock().await;
+            let mut report = ObsReport::new(guard.config.clone());
+            report.base_mut().rrid = Some(RequestReviewID::parse(rrid).unwrap());
+            report.base_mut().targets = HostsGroup::new(vec![target], false);
+            report.base_mut().pool_claims.insert("slow-host".to_owned());
+            guard.templates.add(Box::new(report));
+            guard.templates.set_active(rrid);
+        }
+
+        // The release gets 1 s of the 2 s; the gate opens at 1.2 s, in time for
+        // the disconnect that follows.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            loop {
+                gate.notify_waiters();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let complete = sess.close_with_timeout(Duration::from_secs(2)).await;
+
+        assert!(host.is_closed(), "the disconnect still ran");
+        assert!(!complete, "the unfinished release is reported");
+    }
+
+    /// The null report's hosts leave the session when a close takes them, so a
+    /// unit that timed out must be retried from the session's own list.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_retries_a_null_group_unit_that_timed_out() {
+        use mtui_hosts::{MockConnection, Target};
+        use mtui_types::enums::TargetState;
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let wedged = MockConnection::new("null-host").with_blocking_close(Arc::clone(&gate));
+        let sess = McpSession::new(Config::default());
+        sess.session()
+            .lock()
+            .await
+            .targets_mut()
+            .add(Target::with_connection(
+                "null-host",
+                TargetState::Enabled,
+                Box::new(wedged.clone()),
+            ));
+
+        assert!(!sess.close_with_timeout(Duration::from_millis(200)).await);
+        assert!(!wedged.is_closed());
+
+        // A permit, since the abandoned close no longer waits on the gate.
+        gate.notify_one();
+        assert!(sess.close_with_timeout(Duration::from_secs(5)).await);
+        assert!(wedged.is_closed(), "the second close reached the host");
+    }
+
+    /// A carried null-group unit is closed before the registry's units, so a
+    /// wedged template cannot spend the budget the carried unit needs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_runs_a_carried_unit_before_the_registry_units() {
+        use mtui_hosts::{HostsGroup, MockConnection, Target};
+        use mtui_testreport::{ObsReport, TestReport};
+        use mtui_types::RequestReviewID;
+        use mtui_types::enums::TargetState;
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let carried = MockConnection::new("null-host")
+            .with_close_delay(Duration::from_millis(100))
+            .with_blocking_close(Arc::clone(&gate));
+        let sess = McpSession::new(Config::default());
+        sess.session()
+            .lock()
+            .await
+            .targets_mut()
+            .add(Target::with_connection(
+                "null-host",
+                TargetState::Enabled,
+                Box::new(carried.clone()),
+            ));
+        assert!(!sess.close_with_timeout(Duration::from_millis(200)).await);
+
+        let wedged = MockConnection::new("wedged-host")
+            .with_blocking_close(Arc::new(tokio::sync::Notify::new()));
+        {
+            let mut guard = sess.session().lock().await;
+            let mut report = ObsReport::new(guard.config.clone());
+            report.base_mut().rrid = Some(RequestReviewID::parse("SUSE:Maintenance:1:1").unwrap());
+            report.base_mut().targets = HostsGroup::new(
+                vec![Target::with_connection(
+                    "wedged-host",
+                    TargetState::Enabled,
+                    Box::new(wedged),
+                )],
+                false,
+            );
+            guard.templates.add(Box::new(report));
+            guard.templates.set_active("SUSE:Maintenance:1:1");
+        }
+
+        gate.notify_one();
+        assert!(!sess.close_with_timeout(Duration::from_secs(1)).await);
+        assert!(carried.is_closed(), "the carried unit got its budget");
     }
 
     /// Nor must a session mutex held for the whole duration, as an exclusive
@@ -6292,5 +6616,93 @@ mod tests {
             3,
             "every tick before completion attempted a send (40/80/120ms)"
         );
+    }
+}
+
+#[cfg(test)]
+mod handle_tests {
+    use super::*;
+
+    #[test]
+    fn minted_handles_are_unique_long_and_url_safe() {
+        let handles: std::collections::HashSet<String> = (0..1000)
+            .map(|_| SessionHandle::mint().expose().to_owned())
+            .collect();
+        assert_eq!(handles.len(), 1000, "no collision in 1000 mints");
+        for handle in &handles {
+            let body = handle
+                .strip_prefix(SessionHandle::PREFIX)
+                .expect("fixed prefix");
+            assert_eq!(body.len(), 43, "256 bits as unpadded base64url: {handle}");
+            assert!(
+                body.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                "URL-safe charset: {handle}"
+            );
+        }
+    }
+
+    #[test]
+    fn debug_and_display_never_carry_the_value() {
+        let handle = SessionHandle::mint();
+        let raw = handle.expose().to_owned();
+        let body = raw.strip_prefix(SessionHandle::PREFIX).expect("prefix");
+        for rendered in [
+            format!("{handle:?}"),
+            format!("{handle}"),
+            format!("{handle:#?}"),
+        ] {
+            assert!(!rendered.contains(body), "leaked: {rendered}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_matches_only_its_own_handle() {
+        let a = McpSession::new(Config::default());
+        let b = McpSession::new(Config::default());
+        assert!(a.handle_matches(a.handle().expose()));
+        assert!(!a.handle_matches(b.handle().expose()));
+        assert!(!a.handle_matches(""));
+        assert_eq!(
+            a.handle().digest(),
+            SessionHandle::digest_of(a.handle().expose())
+        );
+    }
+
+    #[test]
+    fn every_byte_of_the_handle_is_random() {
+        let bodies: Vec<Vec<u8>> = (0..1000)
+            .map(|_| {
+                let handle = SessionHandle::mint();
+                let body = handle.expose().strip_prefix(SessionHandle::PREFIX).unwrap();
+                Base64UrlUnpadded::decode_vec(body).expect("base64url body")
+            })
+            .collect();
+        for position in 0..32 {
+            let distinct: std::collections::HashSet<u8> =
+                bodies.iter().map(|b| b[position]).collect();
+            assert!(
+                distinct.len() > 100,
+                "byte {position} took {} values across 1000 mints",
+                distinct.len()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_handle_differing_in_its_last_character_matches_nothing() {
+        let session = McpSession::new(Config::default());
+        let mut tampered = session.handle().expose().to_owned();
+        let last = tampered.pop().expect("non-empty");
+        tampered.push(if last == 'A' { 'B' } else { 'A' });
+        assert!(!session.handle_matches(&tampered));
+        assert_ne!(
+            SessionHandle::digest_of(&tampered),
+            session.handle().digest(),
+            "the whole value is hashed"
+        );
+        // And a truncated prefix of it.
+        let prefix = &session.handle().expose()[..session.handle().expose().len() - 1];
+        assert!(!session.handle_matches(prefix));
     }
 }

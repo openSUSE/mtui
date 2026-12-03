@@ -1,35 +1,44 @@
-//! The http [`SessionRegistry`] factory with its cap + idle-TTL enforcement.
+//! The http [`SessionRegistry`]: session store, factory, cap and idle-TTL.
 //!
 //! Under stdio one process serves one client with a single [`McpSession`]. Under
-//! http the [`SessionRegistry`] *factory* (`try_make_server`), which rmcp's
-//! streamable-HTTP transport calls once per new MCP session, binds a fresh
-//! isolated session per client; rmcp owns the `Mcp-Session-Id` keying and the
-//! transport teardown.
+//! http a client reaches a session one of two ways:
+//!
+//! * a **connection** session — the legacy `initialize` handshake binds the
+//!   [`McpServer`] rmcp keeps for that `Mcp-Session-Id` to a fresh session
+//!   (`SessionRegistry::mint_connection`); rmcp owns the transport teardown;
+//! * a **handle** session — a stateless 2026-07-28 request has no protocol
+//!   session, so `session_open` mints one the registry owns
+//!   (`SessionRegistry::mint_handle_session`) and the client presents its
+//!   handle on every call ([`SessionRegistry::resolve`]).
+//!
+//! rmcp calls the service factory per POST on the stateless path, so the factory
+//! (`SessionRegistry::front`) only wires the shared command registry and
+//! tool surface together; it mints nothing.
 //!
 //! ## Cap + idle-TTL
 //!
 //! rmcp has no max-sessions or idle-TTL knob, its `service_factory` receives
 //! **no** session key, and it offers no teardown hook. So the `[mcp]
 //! session_cap` / `session_idle_timeout` bounds are enforced
-//! **application-side, wrapped around the factory**:
+//! **application-side**, over both kinds of session:
 //!
-//! * the **cap**: [`SessionRegistry::try_make_server`] refuses a new session past
-//!   `session_cap` with an [`io::Error`] (surfaced as an internal-error HTTP
-//!   response), bounding the fleet of SSH-holding sessions;
+//! * the **cap**: minting past `session_cap` is refused, bounding the fleet of
+//!   SSH-holding sessions;
 //! * the idle **sweeper** ([`SessionRegistry::spawn_sweeper`]): evicts +
 //!   [`McpSession::close`]-es any session untouched for `session_idle_timeout`
 //!   seconds (reclaiming its SSH host connections); `0` disables it.
 //!
-//! Each minted [`McpServer`] carries a [`SessionGuard`] that removes the session
-//! from the live set on `Drop` (so a session rmcp tears down frees a cap slot
-//! with no teardown hook), spawns that session's [`McpSession::close`], and
-//! shares the last-touch timestamp [`McpServer`] bumps per tool call. Activity is therefore measured at the *tool-call* boundary;
-//! pure SSE-GET keepalive traffic (owned by rmcp, invisible here) is not counted
-//! — acceptable for a DoS/idle guard.
+//! A connection session's [`McpServer`] carries a [`SessionGuard`] that removes
+//! it from the live set on `Drop` (so a session rmcp tears down frees a cap slot
+//! with no teardown hook) and spawns its [`McpSession::close`]. A handle session
+//! has no connection to end, so only `session_close`, the sweep, or shutdown
+//! ends it. Activity is measured at the call boundary — every call that resolves
+//! to a session bumps its `McpSession::touch`; pure SSE-GET keepalive traffic
+//! (owned by rmcp, invisible here) is not counted — acceptable for a DoS/idle
+//! guard.
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
@@ -39,13 +48,13 @@ use mtui_hosts::OpLockHolders;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::server::McpServer;
-use crate::session::McpSession;
+use crate::server::{McpServer, Surface};
+use crate::session::{HandleDigest, McpSession, SessionHandle, SessionKind};
 
 /// A monotonic clock reading in milliseconds, for last-touch bookkeeping.
 ///
 /// Measured against a process-lifetime epoch so the value is a plain comparable
-/// `u64` shareable through an [`AtomicU64`] (an `Instant` is not atomically
+/// `u64` shareable through an `AtomicU64` (an `Instant` is not atomically
 /// storable). Only *differences* are meaningful.
 pub(crate) fn mono_millis() -> u64 {
     use std::sync::OnceLock;
@@ -68,42 +77,66 @@ pub(crate) fn install_log_level(session: &McpSession, control: &LogLevelControl)
         .set_log_level_sink(Box::new(move |level| control(level)));
 }
 
+/// Who keeps a tracked session alive.
+enum Owner {
+    /// rmcp owns the [`McpServer`], and the `Arc<McpSession>` inside it; only a
+    /// [`Weak`] is held here, so a session rmcp already dropped upgrades to
+    /// `None` and is pruned.
+    Connection(Weak<McpSession>),
+    /// The registry itself: nothing else ends the session but `session_close`,
+    /// the sweep or shutdown.
+    Handle(Arc<McpSession>),
+}
+
 /// One tracked live session in the [`SessionRegistry`]'s live set.
-///
-/// Only a [`Weak`] is held (rmcp owns the strong [`McpServer`], and the
-/// `Arc<McpSession>` inside it), so a session rmcp already dropped upgrades to
-/// `None` and is pruned. `last_touch` is shared with that [`McpServer`].
 struct TrackedSession {
-    session: Weak<McpSession>,
-    last_touch: Arc<AtomicU64>,
+    owner: Owner,
+    digest: HandleDigest,
+}
+
+impl TrackedSession {
+    fn session(&self) -> Option<Arc<McpSession>> {
+        match &self.owner {
+            Owner::Connection(weak) => weak.upgrade(),
+            Owner::Handle(session) => Some(Arc::clone(session)),
+        }
+    }
+
+    fn is_dead(&self) -> bool {
+        matches!(&self.owner, Owner::Connection(weak) if weak.strong_count() == 0)
+    }
 }
 
 /// The registry's shared live-session table: sessions keyed by a monotonic id.
 #[derive(Default)]
 struct LiveState {
     sessions: HashMap<u64, TrackedSession>,
+    /// Handle digest → session id, the only way a handle is looked up.
+    by_digest: HashMap<HandleDigest, u64>,
     /// Closes spawned by a dropped [`SessionGuard`] or a sweep, awaited by
     /// `close_all` so neither a cancelled sweep nor shutdown abandons them.
     closing: Vec<JoinHandle<()>>,
+    /// Handle sessions already out of the table whose close gave up (a call or
+    /// job held the session). Retried by every sweep and at shutdown, and still
+    /// counted against the cap, so a stuck session cannot be shed by closing it.
+    retired: Vec<Arc<McpSession>>,
 }
 
 impl LiveState {
-    fn insert(&mut self, id: u64, session: Weak<McpSession>, last_touch: Arc<AtomicU64>) {
-        self.sessions.insert(
-            id,
-            TrackedSession {
-                session,
-                last_touch,
-            },
-        );
+    fn insert(&mut self, id: u64, owner: Owner, digest: HandleDigest) {
+        self.by_digest.insert(digest, id);
+        self.sessions.insert(id, TrackedSession { owner, digest });
     }
 
     fn remove(&mut self, id: u64) {
-        self.sessions.remove(&id);
+        if let Some(tracked) = self.sessions.remove(&id) {
+            self.by_digest.remove(&tracked.digest);
+        }
     }
 
     fn clear(&mut self) {
         self.sessions.clear();
+        self.by_digest.clear();
     }
 
     /// Sessions whose server is already gone.
@@ -111,7 +144,7 @@ impl LiveState {
         let dead: Vec<u64> = self
             .sessions
             .iter()
-            .filter(|(_, t)| t.session.strong_count() == 0)
+            .filter(|(_, t)| t.is_dead())
             .map(|(id, _)| *id)
             .collect();
         for id in dead {
@@ -121,27 +154,21 @@ impl LiveState {
 
     /// Strong handles to every live session, skipping the dead.
     fn upgrades(&self) -> Vec<Arc<McpSession>> {
-        self.sessions
-            .values()
-            .filter_map(|t| t.session.upgrade())
-            .collect()
+        self.sessions.values().filter_map(|t| t.session()).collect()
     }
 
     /// Live sessions only; a server rmcp already dropped is pruned lazily and
     /// is not counted here in the meantime.
     fn live_len(&self) -> usize {
-        self.sessions
-            .values()
-            .filter(|t| t.session.strong_count() > 0)
-            .count()
+        self.sessions.values().filter(|t| !t.is_dead()).count()
     }
 }
 
 /// The registry's shared live-session table, behind one mutex.
 type LiveSet = Arc<StdMutex<LiveState>>;
 
-/// RAII handle owned by each minted [`McpServer`]: unregisters its session on
-/// `Drop` and closes it.
+/// RAII handle owned by each connection session's [`McpServer`]: unregisters its
+/// session on `Drop` and closes it.
 ///
 /// When rmcp drops the `McpServer` at session close, this frees a
 /// `session_cap` slot and spawns the session's [`McpSession::close`]. The close
@@ -193,20 +220,23 @@ fn spawn_tracked(
     }
 }
 
-/// The http per-client session factory with cap + idle-TTL enforcement.
+/// The http session store and service factory, with cap + idle-TTL enforcement.
 ///
 /// Each client must see **only its own** loaded template + SSH `targets`, so
-/// [`try_make_server`](Self::try_make_server), invoked once per session by rmcp,
-/// mints a **fresh, fully isolated** [`McpServer`] with its own [`McpSession`].
+/// every session minted here is **fully isolated**: its own [`McpSession`] over
+/// a clone of the base config.
 ///
-/// The live set holds [`Weak`] handles (rmcp owns the session map) and carries
-/// the cap + idle-TTL bounds described in the module docs.
+/// The live set holds [`Weak`] handles to connection sessions (rmcp owns them)
+/// and strong ones to handle sessions, and carries the cap + idle-TTL bounds
+/// described in the module docs.
 #[derive(Clone)]
 pub struct SessionRegistry {
     /// The shared command registry every minted server dispatches against.
     registry: Arc<Registry>,
+    /// The tool surface every minted server shares.
+    surface: Arc<Surface>,
     /// Cloned per session, isolating any scalar a command rebinds on `config`.
-    config: Config,
+    config: Arc<Config>,
     /// Ceiling on concurrent live sessions (`[mcp] session_cap`).
     cap: usize,
     /// Idle-TTL before a quiet session is swept (`[mcp] session_idle_timeout`);
@@ -219,8 +249,6 @@ pub struct SessionRegistry {
     live: LiveSet,
     /// `sweep_parallel` permits shared by every [`SessionGuard`]'s close.
     close_permits: Arc<tokio::sync::Semaphore>,
-    /// Monotonic session-id counter (each mint gets a fresh id).
-    next_id: Arc<AtomicU64>,
     /// Shared by every minted session: they all live in one process, so their
     /// targets' operation locks all read as ours on the wire and only this
     /// registry tells one session's hold from another's.
@@ -238,15 +266,21 @@ impl SessionRegistry {
         let cap = config.mcp_session_cap;
         let idle_timeout = Duration::from_secs(config.mcp_session_idle_timeout);
         let sweep_parallel = config.mcp_sweep_parallel.max(1);
+        let surface = Surface::build(
+            &registry,
+            &config.mcp_profile,
+            &config.mcp_tools_allow,
+            &config.mcp_tools_deny,
+        );
         Self {
             registry,
-            config,
+            surface,
+            config: Arc::new(config),
             cap,
             idle_timeout,
             sweep_parallel,
             live: Arc::new(StdMutex::new(LiveState::default())),
             close_permits: Arc::new(tokio::sync::Semaphore::new(sweep_parallel)),
-            next_id: Arc::new(AtomicU64::new(0)),
             op_lock_holders: OpLockHolders::default(),
             log_level: None,
         }
@@ -273,8 +307,8 @@ impl SessionRegistry {
     }
 
     /// The number of live sessions currently tracked. A server rmcp already
-    /// dropped is pruned lazily (by [`try_make_server`](Self::try_make_server) or
-    /// the sweeper) and is not counted here in the meantime.
+    /// dropped is pruned lazily (by a mint or the sweeper) and is not counted
+    /// here in the meantime.
     #[must_use]
     pub fn live_count(&self) -> usize {
         self.live.lock().map(|s| s.live_len()).unwrap_or(0)
@@ -290,12 +324,21 @@ impl SessionRegistry {
 
     /// Mint a fresh [`McpSession`], cloning the base [`Config`] so its mutable
     /// scalar state is independent (own `metadata` / `targets` / capture sink).
-    /// The isolation boundary: [`try_make_server`](Self::try_make_server) wraps
-    /// it for the transport, and tests use it directly. Sessions minted here
-    /// serve HTTP, so their audit `transport` agrees with the server's.
+    /// The isolation boundary: the mints below wrap it, and tests use it
+    /// directly. Sessions minted here serve HTTP, so their audit `transport`
+    /// agrees with the server's.
     #[must_use]
     pub fn make_session(&self) -> Arc<McpSession> {
-        let session = McpSession::new_with_transport(self.config.clone(), "http");
+        self.make_session_of(SessionKind::Connection)
+    }
+
+    fn make_session_of(&self, kind: SessionKind) -> Arc<McpSession> {
+        let session = McpSession::new_of_kind(
+            (*self.config).clone(),
+            "http",
+            crate::otel::OtelExporter::global(),
+            kind,
+        );
         session
             .session()
             .try_lock()
@@ -307,17 +350,8 @@ impl SessionRegistry {
         session
     }
 
-    /// Mint a fresh, isolated, cap-checked [`McpServer`] for one MCP session.
-    ///
-    /// On success it registers the session's [`Weak`] handle + a shared
-    /// last-touch timestamp, and hands the [`McpServer`] a [`SessionGuard`]
-    /// (frees the slot on `Drop`) plus that last-touch handle.
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`io::Error`] of kind [`io::ErrorKind::Other`] when the live
-    /// set already holds [`cap`](Self::cap) sessions.
-    pub fn try_make_server(&self) -> io::Result<McpServer> {
+    /// The cap check and slot reservation shared by both mints.
+    fn track(&self, kind: SessionKind) -> io::Result<(u64, Arc<McpSession>)> {
         let mut state = self
             .live
             .lock()
@@ -329,7 +363,7 @@ impl SessionRegistry {
 
         // Pruned above, so every tracked session is live: count directly
         // instead of re-filtering.
-        if state.sessions.len() >= self.cap {
+        if state.sessions.len() + state.retired.len() >= self.cap {
             return Err(io::Error::other(format!(
                 "session registry full: {} concurrent client sessions already \
                  active; retry once a session is released or raise \
@@ -338,12 +372,27 @@ impl SessionRegistry {
             )));
         }
 
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let session = self.make_session();
-        let last_touch = Arc::new(AtomicU64::new(mono_millis()));
-        state.insert(id, Arc::downgrade(&session), Arc::clone(&last_touch));
-        drop(state);
+        let session = self.make_session_of(kind);
+        let id = session.id();
+        let owner = match kind {
+            SessionKind::Handle => Owner::Handle(Arc::clone(&session)),
+            SessionKind::Connection | SessionKind::Process => {
+                Owner::Connection(Arc::downgrade(&session))
+            }
+        };
+        state.insert(id, owner, session.handle().digest());
+        Ok((id, session))
+    }
 
+    /// Mint the isolated, cap-checked session of one legacy connection, with the
+    /// guard that frees its slot when the connection's server drops.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`io::Error`] of kind [`io::ErrorKind::Other`] when the live
+    /// set already holds [`cap`](Self::cap) sessions.
+    pub(crate) fn mint_connection(&self) -> io::Result<(Arc<McpSession>, SessionGuard)> {
+        let (id, session) = self.track(SessionKind::Connection)?;
         let guard = SessionGuard {
             live: Arc::clone(&self.live),
             id,
@@ -351,12 +400,92 @@ impl SessionRegistry {
             runtime: tokio::runtime::Handle::try_current().ok(),
             permits: Arc::clone(&self.close_permits),
         };
-        Ok(McpServer::new_tracked(
+        Ok((session, guard))
+    }
+
+    /// Mint a cap-checked session the registry owns, for `session_open` on a
+    /// stateless request.
+    ///
+    /// # Errors
+    ///
+    /// As [`mint_connection`](Self::mint_connection).
+    pub(crate) fn mint_handle_session(&self) -> io::Result<Arc<McpSession>> {
+        self.track(SessionKind::Handle).map(|(_, session)| session)
+    }
+
+    /// The live session `handle` addresses, touched as the call that presented
+    /// it; `None` for an unknown, closed or swept handle.
+    pub fn resolve(&self, handle: &str) -> Option<Arc<McpSession>> {
+        let digest = SessionHandle::digest_of(handle);
+        let state = self.live.lock().ok()?;
+        let id = state.by_digest.get(&digest)?;
+        let session = state.sessions.get(id)?.session()?;
+        // Under the lock, so the sweeper cannot see it stale and evict it.
+        session.touch();
+        Some(session)
+    }
+
+    /// End a handle session: forget its handle, so nothing can address it, and
+    /// close it, bounded by the host-close deadline. Runs to completion even if the
+    /// caller is dropped.
+    ///
+    /// Returns `false` when the close gave up because a call or job still held
+    /// the session. It is then kept for a retry by the sweep and at shutdown, and
+    /// a call already running on it closes it again when it ends.
+    pub(crate) async fn close_handle(&self, session: &Arc<McpSession>) -> bool {
+        if let Ok(mut state) = self.live.lock() {
+            state.remove(session.id());
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return false;
+        };
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let live = Arc::clone(&self.live);
+        let session = Arc::clone(session);
+        spawn_tracked(&self.live, &runtime, async move {
+            let incomplete = close_sessions(vec![Arc::clone(&session)], 1).await;
+            let _ = done_tx.send(settle(&live, &session, incomplete));
+        });
+        done_rx.await.unwrap_or(false)
+    }
+
+    /// Closes a handle session again once the call that outlived its close has
+    /// ended: that call may have connected hosts after the close ran.
+    pub(crate) fn close_late(&self, session: &Arc<McpSession>) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let live = Arc::clone(&self.live);
+        let session = Arc::clone(session);
+        spawn_tracked(&self.live, &runtime, async move {
+            let incomplete = close_sessions(vec![Arc::clone(&session)], 1).await;
+            settle(&live, &session, incomplete);
+        });
+    }
+
+    /// The service factory rmcp calls per request: an unbound [`McpServer`]
+    /// over the shared tool surface. Cheap and infallible — nothing is minted
+    /// until a legacy `initialize` binds a connection or `session_open` opens
+    /// a handle session.
+    #[must_use]
+    pub fn front(&self) -> McpServer {
+        McpServer::unbound(
             Arc::clone(&self.registry),
-            session,
-            guard,
-            last_touch,
-        ))
+            Arc::clone(&self.surface),
+            self.clone(),
+        )
+    }
+
+    /// A [`front`](Self::front) server already bound to a fresh connection
+    /// session: what a legacy `initialize` produces, minted eagerly.
+    ///
+    /// # Errors
+    ///
+    /// As `mint_connection`: the cap refuses it.
+    pub fn try_make_server(&self) -> io::Result<McpServer> {
+        let server = self.front();
+        server.bind_connection()?;
+        Ok(server)
     }
 
     /// Start the background idle-TTL sweeper.
@@ -387,8 +516,9 @@ impl SessionRegistry {
     ///
     /// The HTTP counterpart to the stdio serve loop's [`McpSession::close`].
     /// Cancelling the sweeper alone does **not** release live sessions (the
-    /// registry holds only [`Weak`] handles whose `Drop` cannot run the async
-    /// pool-claim release), so a clean shutdown would otherwise leak every
+    /// registry holds only [`Weak`] handles to connection sessions, whose `Drop`
+    /// cannot run the async pool-claim release, and handle sessions are never
+    /// dropped on their own), so a clean shutdown would otherwise leak every
     /// active session's pool claims and SSH connections.
     ///
     /// Closes concurrently under [`sweep_parallel`](Self::sweep_parallel) with a
@@ -403,7 +533,8 @@ impl SessionRegistry {
                     Ok(s) => s,
                     Err(_) => return,
                 };
-                let sessions = state.upgrades();
+                let mut sessions = state.upgrades();
+                sessions.append(&mut state.retired);
                 state.clear();
                 (sessions, std::mem::take(&mut state.closing))
             };
@@ -412,6 +543,7 @@ impl SessionRegistry {
             }
             let round = async {
                 tokio::join!(
+                    // One attempt: shutdown has no later sweep to retry in.
                     close_sessions(sessions, self.sweep_parallel),
                     futures::future::join_all(closing)
                 )
@@ -430,17 +562,24 @@ impl SessionRegistry {
 /// Shared by the idle sweep ([`sweep_once`]) and graceful shutdown
 /// (`SessionRegistry::close_all`). One budget, not N×, so the batch returns
 /// even if every close wedges and teardown latency stays ~independent of session
-/// count.
-async fn close_sessions(sessions: Vec<Arc<McpSession>>, parallel: usize) {
+/// count. Returns the sessions whose close did not complete.
+async fn close_sessions(sessions: Vec<Arc<McpSession>>, parallel: usize) -> Vec<Arc<McpSession>> {
     use futures::stream::StreamExt as _;
 
     if sessions.is_empty() {
-        return;
+        return Vec::new();
     }
-    let batch =
-        futures::stream::iter(sessions).for_each_concurrent(parallel, |session| async move {
-            session.close().await;
-        });
+    let pending = Arc::new(StdMutex::new(sessions.clone()));
+    let batch = futures::stream::iter(sessions).for_each_concurrent(parallel, |session| {
+        let pending = Arc::clone(&pending);
+        async move {
+            if session.close().await
+                && let Ok(mut pending) = pending.lock()
+            {
+                pending.retain(|p| !Arc::ptr_eq(p, &session));
+            }
+        }
+    });
     let deadline = HOST_CLOSE_TIMEOUT + Duration::from_secs(1);
     if tokio::time::timeout(deadline, batch).await.is_err() {
         tracing::warn!(
@@ -448,6 +587,36 @@ async fn close_sessions(sessions: Vec<Arc<McpSession>>, parallel: usize) {
             "session teardown timed out; abandoning remaining closes"
         );
     }
+    pending.lock().map(|p| p.clone()).unwrap_or_default()
+}
+
+/// Keeps `sessions` for another close attempt. Only handle sessions: a
+/// connection's own guard closes it again when rmcp drops the connection.
+fn retire(live: &LiveSet, sessions: Vec<Arc<McpSession>>) {
+    if let Ok(mut state) = live.lock() {
+        for session in sessions {
+            if session.kind() == SessionKind::Handle
+                && !state.retired.iter().any(|r| r.id() == session.id())
+            {
+                state.retired.push(session);
+            }
+        }
+    }
+}
+
+/// Records the outcome of one close of `session`: retired again when it gave up,
+/// off the retired list (freeing its cap slot) when it completed. Returns whether
+/// it completed.
+fn settle(live: &LiveSet, session: &Arc<McpSession>, incomplete: Vec<Arc<McpSession>>) -> bool {
+    let done = incomplete.is_empty();
+    if done {
+        if let Ok(mut state) = live.lock() {
+            state.retired.retain(|r| r.id() != session.id());
+        }
+    } else {
+        retire(live, incomplete);
+    }
+    done
 }
 
 /// Collect the ids + strong handles of sessions idle for at least `timeout`.
@@ -465,8 +634,8 @@ fn collect_stale(live: &LiveSet, timeout: Duration, now: u64) -> Vec<(u64, Arc<M
     state
         .sessions
         .iter()
-        .filter(|(_, t)| now.saturating_sub(t.last_touch.load(Ordering::Relaxed)) >= timeout_ms)
-        .filter_map(|(id, t)| t.session.upgrade().map(|s| (*id, s)))
+        .filter_map(|(id, t)| t.session().map(|s| (*id, s)))
+        .filter(|(_, s)| now.saturating_sub(s.last_touch_millis()) >= timeout_ms)
         .collect()
 }
 
@@ -496,17 +665,19 @@ async fn sweep_once(live: &LiveSet, timeout: Duration, parallel: usize) {
     // Phase 1 (serial, lock-held): the re-read and the removal run with no await
     // between them, so a client refresh cannot slip into that gap. Only sessions
     // removed here are closed, so a spared session is never torn down.
-    let mut to_close: Vec<Arc<McpSession>> = Vec::new();
+    let mut to_close: Vec<Arc<McpSession>> = live
+        .lock()
+        .map(|mut state| std::mem::take(&mut state.retired))
+        .unwrap_or_default();
     for (id, session) in collect_stale(live, timeout, now) {
         let mut state = match live.lock() {
             Ok(s) => s,
             Err(_) => continue,
         };
-        let Some(tracked) = state.sessions.get(&id) else {
+        if !state.sessions.contains_key(&id) {
             continue; // already evicted elsewhere
-        };
-        let touched = tracked.last_touch.load(Ordering::Relaxed);
-        if mono_millis().saturating_sub(touched) < timeout_ms {
+        }
+        if mono_millis().saturating_sub(session.last_touch_millis()) < timeout_ms {
             tracing::info!(id, "skipping sweep: session re-activated");
             continue;
         }
@@ -523,8 +694,10 @@ async fn sweep_once(live: &LiveSet, timeout: Duration, parallel: usize) {
     // out of the live set, so a sweep cancelled at shutdown must leave its
     // closes for `close_all` to await rather than abandon them.
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let retry = Arc::clone(live);
     spawn_tracked(live, &tokio::runtime::Handle::current(), async move {
-        close_sessions(to_close, parallel).await;
+        let incomplete = close_sessions(to_close, parallel).await;
+        retire(&retry, incomplete);
         let _ = done_tx.send(());
     });
     let _ = done_rx.await;
@@ -561,18 +734,14 @@ mod tests {
     /// Register a session directly in the live set (bypassing the cap-checked
     /// factory) with a controllable last-touch. The strong `Arc` is the
     /// caller's.
-    fn track(
-        reg: &SessionRegistry,
-        session: &Arc<McpSession>,
-        touch: u64,
-    ) -> (u64, Arc<AtomicU64>) {
-        let id = reg.next_id.fetch_add(1, Ordering::Relaxed);
-        let last_touch = Arc::new(AtomicU64::new(touch));
-        reg.live
-            .lock()
-            .unwrap()
-            .insert(id, Arc::downgrade(session), Arc::clone(&last_touch));
-        (id, last_touch)
+    fn track(reg: &SessionRegistry, session: &Arc<McpSession>, touch: u64) -> u64 {
+        session.set_last_touch_millis(touch);
+        reg.live.lock().unwrap().insert(
+            session.id(),
+            Owner::Connection(Arc::downgrade(session)),
+            session.handle().digest(),
+        );
+        session.id()
     }
 
     #[tokio::test]
@@ -580,7 +749,7 @@ mod tests {
         let reg = reg_with_idle(Duration::from_millis(200));
         let session = reg.make_session();
         // The sweeper's first cycle (>= 1s later) sees it aged past the 200ms TTL.
-        let (_id, _touch) = track(&reg, &session, mono_millis());
+        let _id = track(&reg, &session, mono_millis());
         assert_eq!(reg.live_count(), 1);
 
         let cancel = CancellationToken::new();
@@ -649,7 +818,7 @@ mod tests {
     async fn sweeper_spares_freshly_touched_session() {
         let reg = reg_with_idle(Duration::from_millis(200));
         let session = reg.make_session();
-        let (_id, touch) = track(&reg, &session, mono_millis());
+        track(&reg, &session, mono_millis());
 
         let cancel = CancellationToken::new();
         let sweeper = reg.spawn_sweeper(cancel.clone()).unwrap();
@@ -657,7 +826,7 @@ mod tests {
         // Keep touching under the TTL for ~600ms (several sweep cycles).
         for _ in 0..12 {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            touch.store(mono_millis(), Ordering::Relaxed);
+            session.set_last_touch_millis(mono_millis());
         }
         let alive = reg.live_count();
         cancel.cancel();
@@ -673,7 +842,7 @@ mod tests {
         let session = reg.make_session();
         // Age the entry into staleness by elapsing the TTL, rather than
         // back-dating: robust regardless of the monotonic epoch's value.
-        let (id, touch) = track(&reg, &session, mono_millis());
+        let id = track(&reg, &session, mono_millis());
         tokio::time::sleep(Duration::from_millis(250)).await;
 
         let now = mono_millis();
@@ -681,14 +850,14 @@ mod tests {
         assert_eq!(stale.len(), 1, "aged session is stale");
 
         // A client re-activates it before the sweep evicts.
-        touch.store(mono_millis(), Ordering::Relaxed);
+        session.set_last_touch_millis(mono_millis());
 
         // Drive the loop's per-entry re-check manually.
         let timeout_ms = reg.idle_timeout.as_millis() as u64;
         {
             let state = reg.live.lock().unwrap();
             let tracked = state.sessions.get(&id).unwrap();
-            let touched = tracked.last_touch.load(Ordering::Relaxed);
+            let touched = tracked.session().unwrap().last_touch_millis();
             assert!(
                 mono_millis().saturating_sub(touched) < timeout_ms,
                 "re-check must see the fresh touch and spare the session"
@@ -1132,5 +1301,253 @@ mod tests {
             until_closed(probe).await;
             assert!(probe.is_closed());
         }
+    }
+
+    #[tokio::test]
+    async fn the_cap_counts_both_kinds_of_session() {
+        let mut config = Config::default();
+        config.mcp_session_cap = 2;
+        let reg = SessionRegistry::new(Arc::new(mtui_core::register_all()), config);
+
+        let _conn = reg.try_make_server().expect("a connection fits");
+        let _handle = reg.mint_handle_session().expect("a handle fits");
+        let Err(err) = reg.mint_handle_session() else {
+            panic!("a handle past the cap must be refused");
+        };
+        assert!(err.to_string().contains("session registry full"), "{err}");
+        let Err(err) = reg.try_make_server() else {
+            panic!("a connection past the cap must be refused");
+        };
+        assert!(err.to_string().contains("session registry full"), "{err}");
+        assert_eq!(reg.live_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn resolve_finds_a_live_handle_and_nothing_else() {
+        let reg = reg_with_idle(Duration::ZERO);
+        let session = reg.mint_handle_session().expect("mint");
+        let handle = session.handle().expose().to_owned();
+
+        let resolved = reg.resolve(&handle).expect("resolves");
+        assert!(Arc::ptr_eq(&resolved, &session));
+        assert!(reg.resolve("mtui_s_nope").is_none());
+        assert!(reg.resolve("").is_none());
+        let mut tampered = handle.clone();
+        let last = tampered.pop().expect("non-empty");
+        tampered.push(if last == 'A' { 'B' } else { 'A' });
+        assert!(
+            reg.resolve(&tampered).is_none(),
+            "the whole handle is compared"
+        );
+
+        // A connection's implicit session is addressable by its handle too.
+        let server = reg.try_make_server().expect("connection");
+        let own = server.test_session();
+        assert!(Arc::ptr_eq(
+            &reg.resolve(own.handle().expose()).expect("resolves"),
+            &own
+        ));
+    }
+
+    #[tokio::test]
+    async fn resolve_bumps_the_idle_clock() {
+        let reg = reg_with_idle(Duration::ZERO);
+        let session = reg.mint_handle_session().expect("mint");
+        session.set_last_touch_millis(0);
+        assert!(reg.resolve(session.handle().expose()).is_some());
+        assert!(
+            session.last_touch_millis() > 0,
+            "a call that resolves to a session keeps it alive"
+        );
+    }
+
+    #[tokio::test]
+    async fn close_handle_forgets_the_handle_closes_the_session_and_frees_the_slot() {
+        let reg = reg_with_idle(Duration::ZERO);
+        let session = reg.mint_handle_session().expect("mint");
+        let probe = seed_closeable_host(&session).await;
+        assert_eq!(reg.live_count(), 1);
+
+        reg.close_handle(&session).await;
+
+        assert_eq!(reg.live_count(), 0, "slot freed");
+        assert!(reg.resolve(session.handle().expose()).is_none(), "unknown");
+        assert!(probe.is_closed(), "its host was disconnected");
+    }
+
+    #[tokio::test]
+    async fn the_sweeper_evicts_and_closes_an_idle_handle_session() {
+        let reg = reg_with_idle(Duration::from_millis(200));
+        let session = reg.mint_handle_session().expect("mint");
+        let probe = seed_closeable_host(&session).await;
+        // Only the registry holds it: dropping this Arc must not rescue it.
+        let handle = session.handle().expose().to_owned();
+        drop(session);
+
+        let cancel = CancellationToken::new();
+        let sweeper = reg.spawn_sweeper(cancel.clone()).unwrap();
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if reg.live_count() == 0 {
+                break;
+            }
+        }
+        cancel.cancel();
+        let _ = sweeper.await;
+
+        assert_eq!(reg.live_count(), 0, "idle handle session swept");
+        assert!(reg.resolve(&handle).is_none());
+        assert!(probe.is_closed(), "and its close ran");
+    }
+
+    #[tokio::test]
+    async fn close_all_closes_handle_sessions() {
+        let reg = reg_with_idle(Duration::ZERO);
+        let session = reg.mint_handle_session().expect("mint");
+        let probe = seed_closeable_host(&session).await;
+        drop(session);
+
+        reg.close_all().await;
+
+        assert_eq!(reg.live_count(), 0);
+        assert!(
+            probe.is_closed(),
+            "shutdown released the handle session's host"
+        );
+    }
+
+    /// Attach one mock host to `session`, returning the probe that observes its close.
+    async fn seed_closeable_host(session: &Arc<McpSession>) -> mtui_hosts::MockConnection {
+        use mtui_hosts::{HostsGroup, MockConnection, Target};
+        use mtui_testreport::{ObsReport, TestReport};
+        use mtui_types::RequestReviewID;
+        use mtui_types::enums::TargetState;
+
+        let probe = MockConnection::new("handle-host");
+        let target =
+            Target::with_connection("handle-host", TargetState::Enabled, Box::new(probe.clone()));
+        let mut guard = session.session().lock().await;
+        let mut report = ObsReport::new(guard.config.clone());
+        report.base_mut().rrid = Some(RequestReviewID::parse("SUSE:Maintenance:1:1").unwrap());
+        report.base_mut().targets = HostsGroup::new(vec![target], false);
+        guard.templates.add(Box::new(report));
+        guard.templates.set_active("SUSE:Maintenance:1:1");
+        probe
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_handle_session_is_retired_and_released_by_the_next_sweep() {
+        let reg = reg_with_idle(Duration::from_secs(3600));
+        let session = reg.mint_handle_session().expect("mint");
+        let probe = seed_closeable_host(&session).await;
+
+        // A foreground call holds the session mutex through the whole close.
+        let busy = session.session().lock().await;
+        assert!(
+            !reg.close_handle(&session).await,
+            "gave up on a busy session"
+        );
+        assert!(!probe.is_closed(), "nothing was released");
+        assert!(
+            reg.resolve(session.handle().expose()).is_none(),
+            "unaddressable"
+        );
+        assert_eq!(
+            reg.live.lock().unwrap().retired.len(),
+            1,
+            "kept for a retry"
+        );
+
+        // Still counts against the cap, so closing cannot shed a stuck session.
+        let mut config = Config::default();
+        config.mcp_session_cap = 1;
+        let capped = SessionRegistry::new(Arc::new(mtui_core::register_all()), config);
+        let stuck = capped.mint_handle_session().expect("mint");
+        let _held = stuck.session().lock().await;
+        assert!(!capped.close_handle(&stuck).await);
+        assert!(
+            capped.mint_handle_session().is_err(),
+            "the retired session holds its slot"
+        );
+
+        drop(busy);
+        sweep_once(&reg.live, Duration::from_secs(3600), 1).await;
+        assert!(probe.is_closed(), "the retry released the host");
+        assert!(
+            reg.live.lock().unwrap().retired.is_empty(),
+            "and forgot the session"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_is_retired_once_however_many_closes_fail() {
+        let reg = reg_with_idle(Duration::from_secs(3600));
+        let session = reg.mint_handle_session().expect("mint");
+        let _busy = session.session().lock().await;
+
+        assert!(!reg.close_handle(&session).await);
+        assert!(!reg.close_handle(&session).await);
+        reg.close_late(&session);
+        for _ in 0..3 {
+            tokio::time::sleep(HOST_CLOSE_TIMEOUT + Duration::from_secs(2)).await;
+        }
+        assert_eq!(reg.live.lock().unwrap().retired.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_close_that_succeeds_frees_the_retired_slot() {
+        let mut config = Config::default();
+        config.mcp_session_cap = 1;
+        let reg = SessionRegistry::new(Arc::new(mtui_core::register_all()), config);
+        let session = reg.mint_handle_session().expect("mint");
+        let busy = session.session().lock().await;
+        assert!(!reg.close_handle(&session).await);
+        assert!(reg.mint_handle_session().is_err(), "the slot is held");
+
+        drop(busy);
+        reg.close_late(&session);
+        for _ in 0..50 {
+            if reg.live.lock().unwrap().retired.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(reg.live.lock().unwrap().retired.is_empty());
+        reg.mint_handle_session().expect("the slot was freed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_retries_a_retired_session() {
+        let reg = reg_with_idle(Duration::from_secs(3600));
+        let session = reg.mint_handle_session().expect("mint");
+        let probe = seed_closeable_host(&session).await;
+        let busy = session.session().lock().await;
+        assert!(!reg.close_handle(&session).await);
+        drop(busy);
+        drop(session);
+
+        reg.close_all().await;
+
+        assert!(probe.is_closed());
+    }
+
+    #[tokio::test]
+    async fn no_digest_outlives_its_session() {
+        let reg = reg_with_idle(Duration::from_millis(100));
+        let swept = reg.mint_handle_session().expect("mint");
+        let closed = reg.mint_handle_session().expect("mint");
+        let _kept = reg.try_make_server().expect("connection");
+        let consistent = || {
+            let state = reg.live.lock().unwrap();
+            assert_eq!(state.by_digest.len(), state.sessions.len(), "digest index");
+        };
+        consistent();
+        reg.close_handle(&closed).await;
+        consistent();
+
+        drop(swept);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        sweep_once(&reg.live, Duration::from_millis(100), 1).await;
+        consistent();
     }
 }

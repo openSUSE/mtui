@@ -103,7 +103,7 @@ Options:
           Override config `mtui.ssl_verify`: TLS certificate verification for all outbound HTTP. Accepts `true`/`false` (and the spellings `yes`/`no`/ `on`/`off`/`1`/`0`), or a path to a custom CA bundle/certificate
 
       --transport <TRANSPORT>
-          MCP transport to serve on: `stdio` (default, one client) or `http` (streamable HTTP, per-client session isolation)
+          MCP transport to serve on: `stdio` (default, one client) or `http` (streamable HTTP, per-session isolation)
 
           Possible values:
           - stdio: Serve over stdin/stdout (default). One process serves one client

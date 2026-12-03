@@ -7,7 +7,7 @@
 //! via the `load_template` / `add_host` tools.
 //!
 //! Both transports are served: `stdio` (default, one process == one client) and
-//! `http` (streamable HTTP, per-client session isolation). `--host`/`--port` bind
+//! `http` (streamable HTTP, per-session isolation). `--host`/`--port` bind
 //! the http listener and are ignored under stdio.
 
 use std::path::PathBuf;
@@ -70,7 +70,7 @@ pub struct McpArgs {
     ssl_verify: Option<String>,
 
     /// MCP transport to serve on: `stdio` (default, one client) or `http`
-    /// (streamable HTTP, per-client session isolation).
+    /// (streamable HTTP, per-session isolation).
     #[arg(long = "transport", value_enum, default_value_t = Transport::Stdio)]
     pub(crate) transport: Transport,
 
@@ -117,7 +117,7 @@ impl McpArgs {
 /// The `--transport` choice.
 ///
 /// `stdio` (one process == one client) is the default; `http` serves many
-/// clients over streamable HTTP with per-client session isolation.
+/// clients over streamable HTTP with per-session isolation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 #[value(rename_all = "lower")]
 pub enum Transport {

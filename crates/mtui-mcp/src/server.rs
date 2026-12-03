@@ -3,8 +3,8 @@
 //! A hand-written [`ServerHandler`] whose
 //! [`list_tools`](ServerHandler::list_tools) and
 //! [`call_tool`](ServerHandler::call_tool) surfaces are synthesised at *runtime*
-//! from the command [`Registry`] rather than declared per tool. On construction
-//! it precomputes, once:
+//! from the command [`Registry`] rather than declared per tool. The `Surface`
+//! is built once per process, precomputing:
 //!
 //! * the `rmcp::model::Tool` list (command tools from [`build_tools`](crate::tools::build_tools) + the four
 //!   job tools from [`job_tool_descriptors`]), each carrying a `readOnlyHint`;
@@ -15,17 +15,18 @@
 //! so a `call_tool` for e.g. `shell`/`edit` resolves to no route and returns
 //! `method_not_found`.
 //!
-//! Scope: this handler serves **one** [`McpSession`]. Under stdio one server
-//! instance serves the process's one client; under http the
-//! [`SessionRegistry`](crate::provider::SessionRegistry) mints a fresh server —
-//! hence a fresh isolated session — per MCP session. The report-document
-//! and transfer tools are hand-written; the job tools drive the session's
-//! background-job table.
+//! Scope: a handler serves calls against an [`McpSession`] it resolves **per
+//! call**. Under stdio one server instance is bound to the process's one session.
+//! Under http the [`SessionRegistry`] mints a
+//! cheap unbound server per rmcp request; a legacy `initialize` binds it to a
+//! fresh connection session, and a stateless request addresses a session by the
+//! handle `session_open` returned. The report-document and transfer tools are
+//! hand-written; the job tools drive the session's background-job table.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io;
+use std::sync::{Arc, OnceLock};
 
 use std::future::Future;
 use std::pin::Pin;
@@ -34,140 +35,83 @@ use mtui_core::Registry;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ListToolsResult, PaginatedRequestParams, ProgressNotificationParam, ProgressToken,
-    ProtocolVersion, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+    InitializeRequestParams, InitializeResult, ListToolsResult, PaginatedRequestParams,
+    ProgressNotificationParam, ProgressToken, ProtocolVersion, ServerCapabilities, ServerConfig,
+    Tool, ToolAnnotations,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, Peer, RoleServer};
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::provider::SessionGuard;
+use crate::provider::{SessionGuard, SessionRegistry};
 use crate::session::{
     AbortUnlock, CallScope, McpSession, ProgressSink, ScopeSlot, ToolOutcome, forced_abort_note,
+};
+use crate::session_tools::{
+    SESSION_ARG, SESSION_CLOSE, SESSION_META_KEY, SESSION_OPEN, SessionToolCtx,
 };
 use crate::tools::{
     ToolDescriptor, ToolRoute, dispatch_job_tool, dispatch_tool, job_call_waits,
     job_tool_descriptors, synthesise,
 };
 
-/// The runtime-synthesised MCP server backing one [`McpSession`].
+/// The tool surface every session of one process shares, built once.
 ///
-/// Holds the command [`Registry`], the client's [`McpSession`] and the
-/// precomputed tool list + route map. `McpSession` guards the underlying
-/// `Session` behind a mutex — [`mtui_core::dispatch_argv`] needs
-/// `&mut Session` while `ServerHandler`'s methods take `&self` — and owns the
-/// capture sink for a command's display output.
-#[derive(Clone)]
-pub struct McpServer {
-    registry: Arc<Registry>,
-    session: Arc<McpSession>,
-    /// The full tool surface, built once at construction.
-    tools: Arc<Vec<Tool>>,
+/// Stateless http calls the service factory per POST, so nothing here may be
+/// rebuilt per server.
+pub(crate) struct Surface {
+    /// The full tool list.
+    pub(crate) tools: Vec<Tool>,
     /// tool-name → command route, for dispatching command tools.
-    routes: Arc<BTreeMap<String, ToolRoute>>,
+    pub(crate) routes: BTreeMap<String, ToolRoute>,
     /// The set of job-control tool names (`job_list`/…), for dispatch routing.
-    job_tools: Arc<HashSet<String>>,
+    pub(crate) job_tools: HashSet<String>,
     /// The set of hand-written report-document tool names (`report_sections`/…).
-    document_tools: Arc<HashSet<String>>,
+    pub(crate) document_tools: HashSet<String>,
     /// The set of hand-written in-band transfer tool names (`get`/`put`).
-    transfer_tools: Arc<HashSet<String>>,
+    pub(crate) transfer_tools: HashSet<String>,
+    /// The set of session-lifecycle tool names (`session_open`/…).
+    pub(crate) session_tools: HashSet<String>,
     /// Names advertised with `readOnlyHint: true`, taken from the same
     /// descriptors that build [`tools`](Self::tools) so the classification and
     /// the hint cannot drift. A tool outside this set writes an `intent`
     /// record before it runs.
-    read_only_tools: Arc<HashSet<String>>,
-    /// Last-touch timestamp (monotonic millis), bumped on every tool call and
-    /// `list_tools`, read by the http registry's idle sweeper. Under stdio /
-    /// tests it is a private throwaway atomic no sweeper observes.
-    last_touch: Arc<AtomicU64>,
-    /// RAII registry membership for an http-minted server: dropping it (when rmcp
-    /// drops the server on session close, or the sweeper evicts it) frees a
-    /// `session_cap` slot. `None` under stdio / tests (no registry). Held behind
-    /// an `Arc` so `McpServer` stays `Clone` — the slot is freed when the last
-    /// clone drops.
-    _guard: Option<Arc<SessionGuard>>,
-    /// Which transport this server was built for, deciding
-    /// [`supported_protocol_versions`](ServerHandler::supported_protocol_versions).
-    transport: Transport,
+    pub(crate) read_only_tools: HashSet<String>,
 }
 
-/// The transport an [`McpServer`] was built for.
-///
-/// Set once by the constructor that built it ([`McpServer::new`] → `Stdio`,
-/// [`McpServer::new_tracked`] → `Http`) and never changed afterwards.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Transport {
-    Stdio,
-    Http,
-}
-
-impl McpServer {
-    /// Builds the server from a registry and the client's session.
-    ///
-    /// Synthesises the full tool surface once, plus the route map
-    /// [`call_tool`](ServerHandler::call_tool) uses.
-    #[must_use]
-    pub fn new(registry: Arc<Registry>, session: Arc<McpSession>) -> Self {
-        // Untracked: stdio (one process, one client) and unit tests.
-        Self::build(
-            registry,
-            session,
-            None,
-            Arc::new(AtomicU64::new(0)),
-            Transport::Stdio,
-        )
-    }
-
-    /// Builds a server tracked by the http [`SessionRegistry`](crate::provider::SessionRegistry).
-    ///
-    /// Same synthesis as [`new`](Self::new), but carrying the registry's
-    /// per-session [`SessionGuard`] (dropping it frees a `session_cap` slot) and
-    /// the shared `last_touch` the handler bumps on every tool call, so the idle
-    /// sweeper only reaps quiet sessions.
-    #[must_use]
-    pub(crate) fn new_tracked(
-        registry: Arc<Registry>,
-        session: Arc<McpSession>,
-        guard: SessionGuard,
-        last_touch: Arc<AtomicU64>,
-    ) -> Self {
-        Self::build(
-            registry,
-            session,
-            Some(Arc::new(guard)),
-            last_touch,
-            Transport::Http,
-        )
-    }
-
-    /// Shared synthesis body for [`new`](Self::new) / [`new_tracked`](Self::new_tracked).
-    fn build(
-        registry: Arc<Registry>,
-        session: Arc<McpSession>,
-        guard: Option<Arc<SessionGuard>>,
-        last_touch: Arc<AtomicU64>,
-        transport: Transport,
-    ) -> Self {
-        let (command_descriptors, mut routes) = synthesise(&registry);
+impl Surface {
+    /// Synthesises the full tool surface and the route map
+    /// [`call_tool`](ServerHandler::call_tool) uses, narrowed to the profile.
+    pub(crate) fn build(
+        registry: &Registry,
+        profile: &str,
+        allow: &[String],
+        deny: &[String],
+    ) -> Arc<Self> {
+        let (command_descriptors, mut routes) = synthesise(registry);
         let job_descriptors = job_tool_descriptors();
         let document_descriptors = crate::document_tools::document_tool_descriptors();
         let transfer_descriptors = crate::transfer_tools::transfer_tool_descriptors();
+        let session_descriptors = crate::session_tools::session_tool_descriptors();
         let family_names = |descriptors: &[ToolDescriptor]| -> Vec<String> {
             descriptors.iter().map(|d| d.name.clone()).collect()
         };
         let job_names = family_names(&job_descriptors);
         let document_names = family_names(&document_descriptors);
         let transfer_names = family_names(&transfer_descriptors);
+        let session_names = family_names(&session_descriptors);
 
         // Command tools + the four job tools + the report-document tools
         // + the in-band get/put transfer tools (their command forms are on
-        // MCP_DENYLIST, which makes the same-name reuse here collision-free).
+        // MCP_DENYLIST, which makes the same-name reuse here collision-free)
+        // + the session-lifecycle tools.
         let mut descriptors: Vec<ToolDescriptor> = command_descriptors
             .into_iter()
             .chain(job_descriptors)
             .chain(document_descriptors)
             .chain(transfer_descriptors)
+            .chain(session_descriptors)
             .collect();
 
         // Token-budget passes: slim every tool's JSON schema of redundant
@@ -176,12 +120,7 @@ impl McpServer {
         for descriptor in &mut descriptors {
             descriptor.input_schema = crate::slim::slim_input_schema(&descriptor.input_schema);
         }
-        let kept = crate::profiles::apply_profile(
-            &mut descriptors,
-            session.profile(),
-            session.tools_allow(),
-            session.tools_deny(),
-        );
+        let kept = crate::profiles::apply_profile(&mut descriptors, profile, allow, deny);
         let kept: HashSet<String> = kept.into_iter().collect();
 
         // Keep the dispatch views in lockstep with the (possibly filtered) tool
@@ -193,6 +132,7 @@ impl McpServer {
         let job_tools = kept_of(job_names);
         let document_tools = kept_of(document_names);
         let transfer_tools = kept_of(transfer_names);
+        let session_tools = kept_of(session_names);
 
         // From the post-profile descriptors, so membership is exactly what the
         // surface advertises — the pin `read_only_tools_match_advertised_hints`
@@ -203,31 +143,225 @@ impl McpServer {
             .map(|d| d.name.clone())
             .collect();
 
+        // Served-only: the handlers never see `session`, so the descriptors
+        // (and the strict argument checks built on them) stay without it.
+        for descriptor in descriptors.iter_mut().filter(|d| d.name != SESSION_OPEN) {
+            inject_session_property(&mut descriptor.input_schema);
+        }
         let tools: Vec<Tool> = descriptors.iter().map(descriptor_to_tool).collect();
 
+        Arc::new(Self {
+            tools,
+            routes,
+            job_tools,
+            document_tools,
+            transfer_tools,
+            session_tools,
+            read_only_tools,
+        })
+    }
+}
+
+/// Adds the optional `session` handle argument to `schema`'s properties.
+fn inject_session_property(schema: &mut Map<String, Value>) {
+    let properties = schema
+        .entry("properties")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Value::Object(properties) = properties {
+        properties.insert(
+            SESSION_ARG.to_owned(),
+            serde_json::json!({
+                "type": "string",
+                "description": "Handle from session_open."
+            }),
+        );
+    }
+}
+
+/// A legacy HTTP connection's own session and the registry slot it holds.
+struct Connection {
+    session: Arc<McpSession>,
+    /// Dropping it (when rmcp drops the server on session close, or the sweeper
+    /// evicts the session) frees a `session_cap` slot.
+    _guard: SessionGuard,
+}
+
+/// Which session a call runs against.
+#[derive(Clone)]
+enum SessionBinding {
+    /// stdio and unit tests: the one session of the server.
+    Fixed(Arc<McpSession>),
+    /// http: the connection session minted by a legacy `initialize`, absent for
+    /// a stateless request, which addresses a handle session instead. Behind an
+    /// `Arc` so `McpServer` stays `Clone`.
+    Registry {
+        sessions: SessionRegistry,
+        connection: Arc<OnceLock<Connection>>,
+    },
+}
+
+/// The runtime-synthesised MCP server.
+///
+/// Holds the command [`Registry`], the shared `Surface` and the
+/// `SessionBinding` that decides which [`McpSession`] a call dispatches
+/// against. `McpSession` guards the underlying `Session` behind a mutex —
+/// [`mtui_core::dispatch_argv`] needs `&mut Session` while `ServerHandler`'s
+/// methods take `&self` — and owns the capture sink for a command's display
+/// output.
+#[derive(Clone)]
+pub struct McpServer {
+    registry: Arc<Registry>,
+    surface: Arc<Surface>,
+    binding: SessionBinding,
+}
+
+impl McpServer {
+    /// Builds the server from a registry and the one session it serves.
+    ///
+    /// Synthesises the full tool surface once, plus the route map
+    /// [`call_tool`](ServerHandler::call_tool) uses.
+    #[must_use]
+    pub fn new(registry: Arc<Registry>, session: Arc<McpSession>) -> Self {
+        let surface = Surface::build(
+            &registry,
+            session.profile(),
+            session.tools_allow(),
+            session.tools_deny(),
+        );
         Self {
             registry,
-            session,
-            tools: Arc::new(tools),
-            routes: Arc::new(routes),
-            job_tools: Arc::new(job_tools),
-            document_tools: Arc::new(document_tools),
-            transfer_tools: Arc::new(transfer_tools),
-            read_only_tools: Arc::new(read_only_tools),
-            last_touch,
-            _guard: guard,
-            transport,
+            surface,
+            binding: SessionBinding::Fixed(session),
         }
     }
 
-    /// Record activity on this session (monotonic millis), for the idle sweeper.
-    ///
-    /// Called at the top of `call_tool` / `list_tools`; under stdio and tests the
-    /// atomic is private and unobserved.
-    fn touch(&self) {
-        self.last_touch
-            .store(crate::provider::mono_millis(), Ordering::Relaxed);
+    /// A server bound to no session: the http service factory's product, cheap
+    /// enough to build per request.
+    pub(crate) fn unbound(
+        registry: Arc<Registry>,
+        surface: Arc<Surface>,
+        sessions: SessionRegistry,
+    ) -> Self {
+        Self {
+            registry,
+            surface,
+            binding: SessionBinding::Registry {
+                sessions,
+                connection: Arc::new(OnceLock::new()),
+            },
+        }
     }
+
+    /// Binds an unbound server to a fresh connection session, as a legacy
+    /// `initialize` does. A no-op when already bound.
+    ///
+    /// # Errors
+    ///
+    /// The registry's refusal when it already holds `session_cap` sessions.
+    pub(crate) fn bind_connection(&self) -> io::Result<()> {
+        let SessionBinding::Registry {
+            sessions,
+            connection,
+        } = &self.binding
+        else {
+            return Ok(());
+        };
+        if connection.get().is_none() {
+            let (session, guard) = sessions.mint_connection()?;
+            let _ = connection.set(Connection {
+                session,
+                _guard: guard,
+            });
+        }
+        Ok(())
+    }
+
+    /// The tools as served on the wire (with the injected `session` argument).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn served_tool_list(&self) -> Vec<Tool> {
+        self.surface.tools.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_session(&self) -> Arc<McpSession> {
+        Arc::clone(self.implicit_session().expect("a bound server"))
+    }
+
+    /// The session every call of a stdio server, or of a bound http connection,
+    /// runs against.
+    fn implicit_session(&self) -> Option<&Arc<McpSession>> {
+        match &self.binding {
+            SessionBinding::Fixed(session) => Some(session),
+            SessionBinding::Registry { connection, .. } => connection.get().map(|c| &c.session),
+        }
+    }
+
+    /// The registry tracking handle sessions; `None` on stdio.
+    fn sessions(&self) -> Option<&SessionRegistry> {
+        match &self.binding {
+            SessionBinding::Fixed(_) => None,
+            SessionBinding::Registry { sessions, .. } => Some(sessions),
+        }
+    }
+
+    /// Resolves the session a call runs against, or the refusal to report.
+    fn resolve_session(&self, name: &str, presented: Option<&str>) -> Result<Resolved, String> {
+        let unknown = || {
+            "unknown or expired session: call `session_open` for a new one and pass its handle \
+             as `session`"
+                .to_owned()
+        };
+        let existing = |session: &Arc<McpSession>| Resolved {
+            session: Arc::clone(session),
+            minted: false,
+        };
+        match (&self.binding, presented) {
+            (SessionBinding::Fixed(session), None) => Ok(existing(session)),
+            (SessionBinding::Fixed(session), Some(handle)) if session.handle_matches(handle) => {
+                Ok(existing(session))
+            }
+            (SessionBinding::Fixed(_), Some(_)) => Err(unknown()),
+            (SessionBinding::Registry { sessions, .. }, Some(handle)) => sessions
+                .resolve(handle)
+                .map(|session| Resolved {
+                    session,
+                    minted: false,
+                })
+                .ok_or_else(unknown),
+            (
+                SessionBinding::Registry {
+                    sessions,
+                    connection,
+                },
+                None,
+            ) => {
+                if let Some(connection) = connection.get() {
+                    return Ok(existing(&connection.session));
+                }
+                if name == SESSION_OPEN {
+                    return sessions
+                        .mint_handle_session()
+                        .map(|session| Resolved {
+                            session,
+                            minted: true,
+                        })
+                        .map_err(|err| err.to_string());
+                }
+                Err(format!(
+                    "no session: call `session_open` and pass the handle as `session` \
+                     (or in `_meta` under `{SESSION_META_KEY}`)"
+                ))
+            }
+        }
+    }
+}
+
+/// The session a call runs against.
+struct Resolved {
+    session: Arc<McpSession>,
+    /// `session_open` minted it for this call.
+    minted: bool,
 }
 
 /// Convert a transport-free [`ToolDescriptor`] into an `rmcp::model::Tool`,
@@ -253,6 +387,38 @@ fn outcome_of<T, E>(result: &Result<T, E>) -> crate::audit::AuditOutcome {
 /// Extract the tool-call arguments as a JSON object (empty when omitted).
 fn call_arguments(request: &CallToolRequestParams) -> Map<String, Value> {
     request.arguments.clone().unwrap_or_default()
+}
+
+/// The `session` handle a call presents: the tool argument, which wins, else
+/// the `_meta` key. Removed from `kwargs` so nothing downstream — dispatch,
+/// strict argument checks, the audit record — ever sees it. `null` means none;
+/// anything but a non-empty string is refused rather than matched against
+/// nothing, which would also hide a valid `_meta` handle behind a bad argument.
+fn take_presented_handle(
+    kwargs: &mut Map<String, Value>,
+    meta: &Map<String, Value>,
+) -> Result<Option<String>, String> {
+    let from_arg = kwargs.remove(SESSION_ARG);
+    for (value, origin) in [
+        (from_arg.as_ref(), "argument"),
+        (meta.get(SESSION_META_KEY), "_meta key"),
+    ] {
+        match value {
+            None | Some(Value::Null) => {}
+            Some(Value::String(handle)) if !handle.is_empty() => return Ok(Some(handle.clone())),
+            Some(_) => {
+                return Err(format!(
+                    "the `session` {origin} must be the non-empty string `session_open` returned"
+                ));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// An `isError` tool result: the call was understood and refused.
+fn refusal(message: String) -> CallToolResponse {
+    CallToolResult::error(vec![ContentBlock::text(message)]).into()
 }
 
 /// The rmcp-backed [`ProgressSink`]: sends `notifications/progress` back to the
@@ -283,35 +449,15 @@ impl ProgressSink for PeerProgressSink {
     }
 }
 
-/// The protocol revisions `initialize` and `server/discover` negotiate down to
-/// on **http**: [`rmcp::model::ProtocolVersion::KNOWN_VERSIONS`] minus
-/// `V_2026_07_28`.
+/// The protocol revisions `initialize` and `server/discover` negotiate down to,
+/// on every transport: everything this rmcp build knows up to 2026-07-28.
 ///
-/// Revision 2026-07-28 removes protocol-level sessions: rmcp's tower layer
-/// would serve any non-`initialize` request carrying its `_meta` on a
-/// throwaway [`McpServer`], bypassing
-/// [`crate::provider::SessionRegistry::try_make_server`] and rebuilding the
-/// per-session `McpSession` (SSH connections, pool claims) on every request. So
-/// http must keep refusing the revision: a client that asks for it gets
-/// `-32022` and falls back to one of these four.
-///
-/// This does **not** apply to stdio, which has one client per process and no
-/// per-request session churn to protect — see [`SUPPORTED_PROTOCOL_VERSIONS_STDIO`].
-const SUPPORTED_PROTOCOL_VERSIONS_HTTP: &[ProtocolVersion] = &[
-    ProtocolVersion::V_2024_11_05,
-    ProtocolVersion::V_2025_03_26,
-    ProtocolVersion::V_2025_06_18,
-    ProtocolVersion::V_2025_11_25,
-];
-
-/// The protocol revisions `initialize` and `server/discover` negotiate down to
-/// on **stdio**: every revision this rmcp build knows, including
-/// `V_2026_07_28`.
-///
-/// stdio has one client per process, so the stateless lifecycle is harmless
-/// there, while refusing the revision would break clients that open with
-/// `server/discover` at 2026-07-28 and have no fallback.
-const SUPPORTED_PROTOCOL_VERSIONS_STDIO: &[ProtocolVersion] = ProtocolVersion::KNOWN_VERSIONS;
+/// A 2026-07-28 request has no protocol session, so it addresses its
+/// [`McpSession`] with an explicit handle (`session_open`); a legacy one keeps
+/// the implicit per-connection session.
+fn supported_versions() -> &'static [ProtocolVersion] {
+    ProtocolVersion::known_up_to(&ProtocolVersion::V_2026_07_28)
+}
 
 impl ServerHandler for McpServer {
     fn get_info(&self) -> ServerConfig {
@@ -320,10 +466,22 @@ impl ServerHandler for McpServer {
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-        Cow::Borrowed(match self.transport {
-            Transport::Stdio => SUPPORTED_PROTOCOL_VERSIONS_STDIO,
-            Transport::Http => SUPPORTED_PROTOCOL_VERSIONS_HTTP,
-        })
+        Cow::Borrowed(supported_versions())
+    }
+
+    /// The legacy handshake: negotiates, then binds an http connection to its
+    /// own session. A registry at its cap refuses here, so the client learns it
+    /// before its first tool call.
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, McpError> {
+        let info = self.negotiate_initialize(&request)?;
+        self.bind_connection()
+            .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+        context.peer.set_peer_info(request);
+        Ok(info)
     }
 
     async fn list_tools(
@@ -331,8 +489,10 @@ impl ServerHandler for McpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        self.touch();
-        Ok(ListToolsResult::with_all_items((*self.tools).clone()))
+        if let Some(session) = self.implicit_session() {
+            session.touch();
+        }
+        Ok(ListToolsResult::with_all_items(self.surface.tools.clone()))
     }
 
     async fn call_tool(
@@ -340,7 +500,6 @@ impl ServerHandler for McpServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        self.touch();
         let name = request.name.as_ref().to_owned();
         let kwargs = call_arguments(&request);
         // W3C trace correlation (SEP-414): strict lowercase 55-byte
@@ -364,12 +523,69 @@ impl ServerHandler for McpServer {
                 });
         let sink = sink.as_ref().map(|s| s as &dyn ProgressSink);
 
-        self.dispatch_audited(&name, &kwargs, sink, &context.ct, traceparent, tracestate)
-            .await
+        self.call_resolved(
+            &name,
+            kwargs,
+            &context.meta,
+            sink,
+            &context.ct,
+            traceparent,
+            tracestate,
+        )
+        .await
     }
 }
 
 impl McpServer {
+    /// Everything [`call_tool`](ServerHandler::call_tool) does once the request
+    /// is unpacked: take the presented handle out of the arguments, resolve the
+    /// session it addresses (or refuse), then dispatch audited.
+    ///
+    /// Tests drive this directly, since a real `RequestContext` needs a peer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn call_resolved(
+        &self,
+        name: &str,
+        mut kwargs: Map<String, Value>,
+        meta: &Map<String, Value>,
+        sink: Option<&dyn ProgressSink>,
+        client_ct: &CancellationToken,
+        traceparent: Option<&str>,
+        tracestate: Option<&str>,
+    ) -> Result<CallToolResponse, McpError> {
+        let presented = match take_presented_handle(&mut kwargs, meta) {
+            Ok(presented) => presented,
+            Err(message) => return Ok(refusal(message)),
+        };
+        let Resolved { session, minted } = match self.resolve_session(name, presented.as_deref()) {
+            Ok(resolved) => resolved,
+            Err(message) => return Ok(refusal(message)),
+        };
+        let handed_out = |result: &Result<CallToolResponse, McpError>| matches!(result, Ok(CallToolResponse::Complete(r)) if r.is_error != Some(true));
+        session.touch();
+        let result = self
+            .dispatch_audited(
+                &session,
+                name,
+                &kwargs,
+                sink,
+                client_ct,
+                traceparent,
+                tracestate,
+            )
+            .await;
+        if let Some(sessions) = self.sessions() {
+            if minted && !handed_out(&result) {
+                // A session no client was given the handle of.
+                sessions.close_handle(&session).await;
+            } else if session.is_closed() && name != SESSION_CLOSE {
+                // Closed while this call ran: it may have connected hosts since.
+                sessions.close_late(&session);
+            }
+        }
+        result
+    }
+
     /// The audited dispatch behind [`call_tool`](ServerHandler::call_tool):
     /// the single chokepoint every tool call funnels through.
     ///
@@ -395,8 +611,10 @@ impl McpServer {
     /// dispatch verbatim.
     ///
     /// Tests drive this directly, since a real `RequestContext` needs a peer.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn dispatch_audited(
         &self,
+        session: &Arc<McpSession>,
         name: &str,
         kwargs: &Map<String, Value>,
         sink: Option<&dyn ProgressSink>,
@@ -427,7 +645,7 @@ impl McpServer {
         if tracestate.is_some() && traced_state.is_none() {
             tracing::debug!("ignoring invalid tracestate");
         }
-        let auditing = self.session.auditing();
+        let auditing = session.auditing();
         // The intent and outcome records carry the identical `args`, and
         // building them is not free — a `put` body is hashed — so sanitise once
         // per call rather than once per record.
@@ -444,19 +662,17 @@ impl McpServer {
         // the one case where refusing is honest: nothing ran, and no record
         // claims otherwise.
         let mut intent_seq: Option<u64> = None;
-        if auditing && !self.read_only_tools.contains(name) {
+        if auditing && !self.surface.read_only_tools.contains(name) {
             let seq = crate::audit::next_seq();
-            let mut record =
-                record_header(&self.session, started_ms, seq, AuditEvent::Intent, name);
+            let mut record = record_header(session, started_ms, seq, AuditEvent::Intent, name);
             record["args"] = serde_json::json!(args.clone());
             with_trace(&mut record, traced, traced_state);
-            if let Some(audit) = self.session.audit_log()
+            if let Some(audit) = session.audit_log()
                 && let Err(err) = audit.append_async(record.clone()).await
             {
                 return Err(refuse_error(&err));
             }
-            self.session
-                .export_best_effort(&record, name, kwargs, trace);
+            session.export_best_effort(&record, name, kwargs, trace);
             intent_seq = Some(seq);
         }
 
@@ -470,22 +686,17 @@ impl McpServer {
         let mut result: Result<CallToolResponse, McpError>;
 
         // A job-control tool: poll/control the session's background-job table.
-        if self.job_tools.contains(name) {
+        if self.surface.job_tools.contains(name) {
             // A `wait_seconds` park holds no lock, so a plain drop on cancel
             // strands nothing; with a `progressToken` it also gets heartbeats.
             // A plain poll, `job_list` and `job_cancel` stay fast and unwrapped —
             // cancelling `job_cancel` makes no sense.
             if !job_call_waits(name, kwargs) {
-                let dispatched = dispatch_job_tool(&self.session, name, kwargs, None).await;
+                let dispatched = dispatch_job_tool(session, name, kwargs, None).await;
                 outcome = outcome_of(&dispatched);
                 result = Ok(render(dispatched).into());
             } else {
-                match cancellable(
-                    dispatch_job_tool(&self.session, name, kwargs, sink),
-                    client_ct,
-                )
-                .await
-                {
+                match cancellable(dispatch_job_tool(session, name, kwargs, sink), client_ct).await {
                     None => {
                         outcome = AuditOutcome::Error;
                         result = Err(cancelled_error(None));
@@ -501,16 +712,18 @@ impl McpServer {
         // tool. The document tools edit the loaded document in memory, never the
         // engine or a host, so a plain drop on cancel strands nothing; a transfer
         // holds only per-call locks.
-        else if self.document_tools.contains(name) || self.transfer_tools.contains(name) {
+        else if self.surface.document_tools.contains(name)
+            || self.surface.transfer_tools.contains(name)
+        {
             // Filled only once the tool resolved its template (or chose its
             // session) under its locks.
             let ran_under = auditing.then(ScopeSlot::new);
-            let is_document = self.document_tools.contains(name);
+            let is_document = self.surface.document_tools.contains(name);
             let dispatched = cancellable(
                 async {
                     if is_document {
                         crate::document_tools::dispatch_document_tool_scoped(
-                            &self.session,
+                            session,
                             name,
                             kwargs,
                             sink,
@@ -520,7 +733,7 @@ impl McpServer {
                         .await
                     } else {
                         crate::transfer_tools::dispatch_transfer_tool_scoped(
-                            &self.session,
+                            session,
                             name,
                             kwargs,
                             sink,
@@ -553,14 +766,25 @@ impl McpServer {
                 }
             }
         }
+        // A session-lifecycle tool: acts on the resolved session itself, never
+        // on the engine or a host.
+        else if self.surface.session_tools.contains(name) {
+            let ctx = SessionToolCtx {
+                session,
+                sessions: self.sessions(),
+            };
+            let dispatched = crate::session_tools::dispatch_session_tool(ctx, name, kwargs).await;
+            outcome = outcome_of(&dispatched);
+            result = Ok(render(dispatched.map(|v| v.to_string())).into());
+        }
         // Dispatch through the shared engine. The one branch that can hold
         // `/var/lock/mtui.lock` on a real host, so a plain `cancellable` drop
         // would strand it: `dispatch_tool` gets the client's own token and runs
         // the two-stage cancel/abort/unlock sequence `job_cancel` uses.
-        else if let Some(route) = self.routes.get(name) {
+        else if let Some(route) = self.surface.routes.get(name) {
             let dispatched = dispatch_tool(
                 &self.registry,
-                &self.session,
+                session,
                 route,
                 kwargs,
                 sink,
@@ -595,9 +819,9 @@ impl McpServer {
             // Minted here, after the intent record, so `intent < outcome` holds
             // per call and the file's order tracks `seq`.
             let seq = crate::audit::next_seq();
-            let hosts = self.session.audit_hosts(&scope).await;
+            let hosts = session.audit_hosts(&scope).await;
             let response_bytes = response_bytes_of(&result);
-            let mut record = record_header(&self.session, started_ms, seq, event, name);
+            let mut record = record_header(session, started_ms, seq, event, name);
             record["args"] = serde_json::json!(args);
             record["outcome"] = serde_json::json!(outcome.as_str());
             record["duration_ms"] = serde_json::json!(start.elapsed().as_millis() as u64);
@@ -624,7 +848,7 @@ impl McpServer {
             // happened. A `warn!` alone would leave the client believing a
             // record exists that does not.
             let mut lost: Option<String> = None;
-            if let Some(audit) = self.session.audit_log()
+            if let Some(audit) = session.audit_log()
                 && let Err(err) = audit.append_async(record.clone()).await
             {
                 tracing::warn!(
@@ -636,8 +860,7 @@ impl McpServer {
                 lost = Some(err.to_string());
             }
             // OTLP second, same seq and verbatim line.
-            self.session
-                .export_best_effort(&record, name, kwargs, trace);
+            session.export_best_effort(&record, name, kwargs, trace);
             if let Some(reason) = lost {
                 result = with_audit_notice(result, &reason);
             }
@@ -702,8 +925,8 @@ fn response_bytes_of(result: &Result<CallToolResponse, McpError>) -> Option<usiz
 /// `biased` so a future that is already resolved is never starved by the
 /// cancellation branch. Returns `None` when `ct` fires first.
 ///
-/// Only an explicit client cancel fires it (rmcp's disconnect cancellation
-/// exists only on the stateless HTTP paths mtui declines, `docs/src/mcp.md`).
+/// An explicit client cancel fires it, and on stateless HTTP so does a dropped
+/// response stream (`docs/src/mcp.md`).
 /// The job-control branch is wrapped only for a `job_status`/`job_result` call
 /// parked on `wait_seconds`.
 ///
@@ -773,7 +996,12 @@ mod tests {
     }
 
     fn tool_names(server: &McpServer) -> Vec<String> {
-        server.tools.iter().map(|t| t.name.to_string()).collect()
+        server
+            .surface
+            .tools
+            .iter()
+            .map(|t| t.name.to_string())
+            .collect()
     }
 
     #[test]
@@ -801,10 +1029,10 @@ mod tests {
         assert!(names.iter().any(|n| n == "job_list"));
         assert!(names.iter().any(|n| n == "report_sections"));
         assert!(!names.iter().any(|n| n == "shell"));
-        assert!(server.routes.contains_key("run"));
-        assert!(!server.routes.contains_key("shell"));
-        assert!(server.job_tools.contains("job_list"));
-        assert!(server.document_tools.contains("report_sections"));
+        assert!(server.surface.routes.contains_key("run"));
+        assert!(!server.surface.routes.contains_key("shell"));
+        assert!(server.surface.job_tools.contains("job_list"));
+        assert!(server.surface.document_tools.contains("report_sections"));
     }
 
     #[test]
@@ -820,14 +1048,19 @@ mod tests {
             !names.iter().any(|n| n == "set_log_level"),
             "non-core tool removed from list"
         );
-        assert!(server.routes.contains_key("run"), "core route kept");
+        assert!(server.surface.routes.contains_key("run"), "core route kept");
         assert!(
-            !server.routes.contains_key("set_log_level"),
+            !server.surface.routes.contains_key("set_log_level"),
             "non-core route pruned"
         );
         // Job and document tools are always core.
-        assert!(server.job_tools.contains("job_list"));
-        assert!(server.document_tools.contains("report_section_write"));
+        assert!(server.surface.job_tools.contains("job_list"));
+        assert!(
+            server
+                .surface
+                .document_tools
+                .contains("report_section_write")
+        );
     }
 
     #[test]
@@ -841,7 +1074,10 @@ mod tests {
 
         assert!(names.iter().any(|n| n == "whoami"), "allow adds back");
         assert!(!names.iter().any(|n| n == "run"), "deny wins");
-        assert!(!server.routes.contains_key("run"), "denied route pruned");
+        assert!(
+            !server.surface.routes.contains_key("run"),
+            "denied route pruned"
+        );
     }
 
     #[test]
@@ -852,7 +1088,7 @@ mod tests {
         let server = server_with(config);
 
         assert!(!tool_names(&server).iter().any(|n| n == "shell"));
-        assert!(!server.routes.contains_key("shell"));
+        assert!(!server.surface.routes.contains_key("shell"));
     }
 
     /// #410: `config_set` is permanently denied — absent from the listing and
@@ -863,8 +1099,8 @@ mod tests {
         let names = tool_names(&server);
         assert!(names.iter().any(|n| n == "config_show"));
         assert!(!names.iter().any(|n| n == "config_set"));
-        assert!(server.routes.contains_key("config_show"));
-        assert!(!server.routes.contains_key("config_set"));
+        assert!(server.surface.routes.contains_key("config_show"));
+        assert!(!server.surface.routes.contains_key("config_set"));
     }
 
     /// #410: `tools_allow` cannot restore a never-synthesised tool — the
@@ -879,10 +1115,11 @@ mod tests {
         let server = server_with(config);
 
         assert!(!tool_names(&server).iter().any(|n| n == "config_set"));
-        assert!(!server.routes.contains_key("config_set"));
+        assert!(!server.surface.routes.contains_key("config_set"));
 
         let err = server
             .dispatch_audited(
+                &server.test_session(),
                 "config_set",
                 &serde_json::json!({"attribute": "session_user", "value": "x"})
                     .as_object()
@@ -907,30 +1144,24 @@ mod tests {
         let server = registry.try_make_server().expect("http server");
 
         assert!(!tool_names(&server).iter().any(|n| n == "shell"));
-        assert!(!server.routes.contains_key("shell"));
+        assert!(!server.surface.routes.contains_key("shell"));
     }
 
     #[test]
-    fn stdio_supported_protocol_versions_includes_the_stateless_revision() {
-        // stdio has one client per process, so the inline 2026-07-28 lifecycle
-        // is safe (#591) and must be negotiable.
-        let server = server_with(Config::default());
-        let versions = server.supported_protocol_versions();
-        assert!(versions.contains(&rmcp::model::ProtocolVersion::V_2026_07_28));
-    }
-
-    #[test]
-    fn http_supported_protocol_versions_excludes_the_stateless_revision() {
-        // 2026-07-28 is served statelessly regardless of `legacy_session_mode`
-        // (rmcp classifies it from the request), which would bypass the http
-        // per-session `McpServer` allocation, so it must never be negotiable.
-        // Anti-vacuity: the latest legacy revision must be present, so an
-        // accidentally emptied list cannot green this.
+    fn every_transport_advertises_the_same_protocol_versions() {
+        use rmcp::model::ProtocolVersion as V;
+        let expected = [
+            V::V_2024_11_05,
+            V::V_2025_03_26,
+            V::V_2025_06_18,
+            V::V_2025_11_25,
+            V::V_2026_07_28,
+        ];
+        let stdio = server_with(Config::default());
         let registry = SessionRegistry::new(Arc::new(register_all()), Config::default());
-        let server = registry.try_make_server().expect("http server");
-        let versions = server.supported_protocol_versions();
-        assert!(!versions.contains(&rmcp::model::ProtocolVersion::V_2026_07_28));
-        assert!(versions.contains(&rmcp::model::ProtocolVersion::V_2025_11_25));
+        let http = registry.front();
+        assert_eq!(stdio.supported_protocol_versions().as_ref(), expected);
+        assert_eq!(http.supported_protocol_versions().as_ref(), expected);
     }
 
     #[test]
@@ -983,7 +1214,7 @@ mod tests {
             let mut config = Config::default();
             config.mcp_profile = profile.to_owned();
             let server = server_with(config);
-            for tool in server.tools.iter() {
+            for tool in server.surface.tools.iter() {
                 let hinted = tool
                     .annotations
                     .as_ref()
@@ -992,19 +1223,19 @@ mod tests {
                 let name = tool.name.to_string();
                 assert_eq!(
                     hinted,
-                    server.read_only_tools.contains(&name),
+                    server.surface.read_only_tools.contains(&name),
                     "{profile}/{name}: classification must follow the advertised hint"
                 );
             }
             for name in read_only {
                 assert!(
-                    server.read_only_tools.contains(name),
+                    server.surface.read_only_tools.contains(name),
                     "{profile}: {name} is read-only"
                 );
             }
             for name in mutating {
                 assert!(
-                    !server.read_only_tools.contains(name),
+                    !server.surface.read_only_tools.contains(name),
                     "{profile}: {name} mutates"
                 );
             }
@@ -1049,7 +1280,7 @@ mod tests {
     fn schemas_are_slimmed_on_the_wire() {
         // The slimming pass ran over the live surface.
         let server = server_with(Config::default());
-        for tool in server.tools.iter() {
+        for tool in server.surface.tools.iter() {
             let blob = serde_json::to_string(&*tool.input_schema).unwrap();
             // A title keyword has a string value; a property named `title` an object.
             assert!(
@@ -1217,6 +1448,7 @@ mod tests {
     ) -> Result<CallToolResponse, McpError> {
         server
             .dispatch_audited(
+                &server.test_session(),
                 tool,
                 kwargs.as_object().expect("kwargs object"),
                 None,
@@ -1630,7 +1862,10 @@ mod tests {
 
         // The refusal is the intent write failing, so it only applies to a
         // tool that is not advertised read-only.
-        assert!(!server.read_only_tools.contains("run"), "run mutates");
+        assert!(
+            !server.surface.read_only_tools.contains("run"),
+            "run mutates"
+        );
         let err = audited_call(
             &server,
             "run",
@@ -1663,7 +1898,7 @@ mod tests {
             let registry = Arc::new(register_all());
             let session = McpSession::new(config);
             let server = McpServer::new(registry, session);
-            assert!(server.read_only_tools.contains("whoami"));
+            assert!(server.surface.read_only_tools.contains("whoami"));
             let (response, logs) = capture_logs(audited_call(&server, "whoami", json!({}))).await;
             let response = response.expect("a read-only call is never refused for the sink");
             (complete_result(&response).clone(), logs)
@@ -1853,7 +2088,7 @@ mod tests {
         // or a poll loop would be the one dispatch path with no audit trail.
         let (server, session, _dir, path) = audited_server();
         assert!(
-            server.read_only_tools.contains("job_status"),
+            server.surface.read_only_tools.contains("job_status"),
             "job_status is advertised read-only, which is what makes one record right"
         );
         let job_id = start_endless_job(&session);
@@ -1886,6 +2121,7 @@ mod tests {
         let kwargs = json!({ "job_id": job_id, "wait_seconds": 60 });
 
         let dispatch = server.dispatch_audited(
+            &session,
             "job_status",
             kwargs.as_object().expect("kwargs object"),
             None,
@@ -2162,6 +2398,7 @@ mod tests {
     ) -> Result<CallToolResponse, McpError> {
         server
             .dispatch_audited(
+                &server.test_session(),
                 tool,
                 kwargs.as_object().expect("kwargs object"),
                 None,
@@ -2353,7 +2590,7 @@ mod tests {
         let session = McpSession::new_with_otel(config, "stdio", Some(exporter.clone()));
         let server = McpServer::new(registry, session);
         assert!(
-            !server.read_only_tools.contains("unload"),
+            !server.surface.read_only_tools.contains("unload"),
             "unload mutates, so it writes an intent record"
         );
 
@@ -3085,6 +3322,7 @@ mod tests {
 
         server
             .dispatch_audited(
+                &server.test_session(),
                 "put",
                 json!({"filename": "f", "content": "x"})
                     .as_object()
@@ -3236,7 +3474,7 @@ mod tests {
         // so it writes intent then outcome even for an unloaded RRID.
         let (server, _session, _dir, path) = audited_server();
         assert!(
-            !server.read_only_tools.contains("unload"),
+            !server.surface.read_only_tools.contains("unload"),
             "unload mutates, so it writes intent then outcome"
         );
         let traceparent = "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ca902b7-01";
@@ -3363,7 +3601,7 @@ mod tests {
         // out of the intent one too, not just the outcome.
         let (server, _session, _dir, path) = audited_server();
         assert!(
-            !server.read_only_tools.contains("unload"),
+            !server.surface.read_only_tools.contains("unload"),
             "unload mutates, so it writes intent then outcome"
         );
         audited_call_traced(
@@ -3533,5 +3771,440 @@ mod tests {
             "worker stalled on slow sink: only {ticks_during} ticks during {elapsed:?}"
         );
         assert_eq!(audit_records(&path).len(), 2, "both records still landed");
+    }
+
+    // ------------------------------------------------------ session handles
+
+    /// An http front over a registry auditing to a temp file.
+    fn audited_front() -> (
+        SessionRegistry,
+        McpServer,
+        tempfile::TempDir,
+        std::path::PathBuf,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audit.jsonl");
+        let mut config = test_config();
+        config.mcp_audit_log = Some(path.clone());
+        let reg = SessionRegistry::new(Arc::new(register_all()), config);
+        let server = reg.front();
+        (reg, server, dir, path)
+    }
+
+    /// Drive [`McpServer::call_resolved`] the way `call_tool` does.
+    async fn resolved_call(
+        server: &McpServer,
+        tool: &str,
+        kwargs: Value,
+        meta: Value,
+    ) -> Result<CallToolResponse, McpError> {
+        server
+            .call_resolved(
+                tool,
+                kwargs.as_object().cloned().expect("kwargs object"),
+                meta.as_object().expect("meta object"),
+                None,
+                &CancellationToken::new(),
+                None,
+                None,
+            )
+            .await
+    }
+
+    fn opened_handle(response: &CallToolResponse) -> String {
+        assert_ne!(
+            complete_result(response).is_error,
+            Some(true),
+            "{response:?}"
+        );
+        let payload: Value = serde_json::from_str(&response_text(response)).expect("JSON");
+        payload["session"].as_str().expect("session").to_owned()
+    }
+
+    #[tokio::test]
+    async fn a_stateless_call_without_a_handle_is_refused_and_leaves_no_trace() {
+        let (reg, server, _dir, path) = audited_front();
+
+        let response = resolved_call(&server, "whoami", json!({}), json!({}))
+            .await
+            .expect("a refusal is a tool result, not a protocol error");
+
+        assert_eq!(complete_result(&response).is_error, Some(true));
+        assert!(
+            response_text(&response).contains("session_open"),
+            "names the way out: {}",
+            response_text(&response)
+        );
+        assert_eq!(reg.live_count(), 0, "no session minted");
+        assert!(
+            !path.exists() || audit_records(&path).is_empty(),
+            "nothing ran, so nothing is attributed"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_handle_never_reaches_the_audit_log() {
+        let (reg, server, _dir, path) = audited_front();
+
+        let opened = resolved_call(&server, "session_open", json!({}), json!({}))
+            .await
+            .expect("session_open");
+        let handle = opened_handle(&opened);
+        assert_eq!(reg.live_count(), 1, "stateless open mints a handle session");
+
+        // A mutating call carrying the handle both ways, so an intent record
+        // exists to leak it.
+        let closed = resolved_call(
+            &server,
+            "session_close",
+            json!({}),
+            json!({ SESSION_META_KEY: handle }),
+        )
+        .await
+        .expect("meta-carried close");
+        assert_ne!(complete_result(&closed).is_error, Some(true), "{closed:?}");
+        let opened = resolved_call(&server, "session_open", json!({}), json!({}))
+            .await
+            .expect("second open");
+        let handle = opened_handle(&opened);
+        let closed = resolved_call(
+            &server,
+            "session_close",
+            json!({ "session": handle }),
+            json!({}),
+        )
+        .await
+        .expect("arg-carried close");
+        assert_ne!(complete_result(&closed).is_error, Some(true), "{closed:?}");
+
+        let records = audit_records(&path);
+        assert!(
+            records.len() >= 6,
+            "intent + outcome per mutating call: {records:?}"
+        );
+        for record in &records {
+            assert!(
+                record["args"].get("session").is_none(),
+                "the handle argument is stripped before the record: {record}"
+            );
+        }
+        let file = std::fs::read_to_string(&path).expect("sink readable");
+        assert!(
+            !file.contains(&handle) && !file.contains("mtui_s_"),
+            "no handle value appears anywhere in the log: {file}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_open_is_not_audited_and_a_failed_intent_releases_the_mint() {
+        // Cap full: a refusal before any session resolves.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audit.jsonl");
+        let mut config = test_config();
+        config.mcp_audit_log = Some(path.clone());
+        config.mcp_session_cap = 0;
+        let reg = SessionRegistry::new(Arc::new(register_all()), config);
+        let response = resolved_call(&reg.front(), "session_open", json!({}), json!({}))
+            .await
+            .expect("refusal");
+        assert_eq!(complete_result(&response).is_error, Some(true));
+        assert!(response_text(&response).contains("session registry full"));
+        assert!(!path.exists() || audit_records(&path).is_empty());
+
+        // An unwritable sink refuses the intent record, so nothing ran: the
+        // session minted for it must not linger holding a slot.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config();
+        config.mcp_audit_log = Some(dir.path().to_path_buf());
+        let reg = SessionRegistry::new(Arc::new(register_all()), config);
+        let result = resolved_call(&reg.front(), "session_open", json!({}), json!({})).await;
+        assert!(result.is_err(), "intent write failure refuses the call");
+        assert_eq!(reg.live_count(), 0, "the unannounced session was released");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_handle_is_refused_on_every_binding() {
+        let reg = SessionRegistry::new(Arc::new(register_all()), test_config());
+        let fixed = server_with(test_config());
+        let connection = reg.try_make_server().expect("connection");
+        for server in [reg.front(), fixed, connection] {
+            let response = resolved_call(
+                &server,
+                "whoami",
+                json!({ "session": "mtui_s_not-minted-here" }),
+                json!({}),
+            )
+            .await
+            .expect("refusal");
+            assert_eq!(complete_result(&response).is_error, Some(true));
+            assert!(response_text(&response).contains("unknown or expired session"));
+        }
+        // A handle minted elsewhere is as unknown as a made-up one.
+        let other = SessionRegistry::new(Arc::new(register_all()), test_config());
+        let foreign = other.mint_handle_session().expect("mint");
+        let response = resolved_call(
+            &reg.front(),
+            "whoami",
+            json!({ "session": foreign.handle().expose() }),
+            json!({}),
+        )
+        .await
+        .expect("refusal");
+        assert_eq!(complete_result(&response).is_error, Some(true));
+    }
+
+    #[tokio::test]
+    async fn an_implicit_session_runs_calls_with_or_without_its_handle() {
+        let reg = SessionRegistry::new(Arc::new(register_all()), test_config());
+        for server in [
+            server_with(test_config()),
+            reg.try_make_server().expect("conn"),
+        ] {
+            let own = server.test_session();
+            let bare = resolved_call(&server, "whoami", json!({}), json!({}))
+                .await
+                .expect("whoami");
+            assert_ne!(complete_result(&bare).is_error, Some(true), "{bare:?}");
+            let named = resolved_call(
+                &server,
+                "whoami",
+                json!({ "session": own.handle().expose() }),
+                json!({}),
+            )
+            .await
+            .expect("whoami");
+            assert_ne!(complete_result(&named).is_error, Some(true), "{named:?}");
+        }
+    }
+
+    #[test]
+    fn the_tool_argument_wins_over_meta_and_is_removed() {
+        let meta = json!({ SESSION_META_KEY: "from-meta" });
+        let meta = meta.as_object().expect("object");
+
+        let mut kwargs = json!({ "session": "from-arg", "x": 1 })
+            .as_object()
+            .cloned()
+            .expect("object");
+        assert_eq!(
+            take_presented_handle(&mut kwargs, meta),
+            Ok(Some("from-arg".to_owned()))
+        );
+        assert!(
+            !kwargs.contains_key("session"),
+            "stripped for everything downstream"
+        );
+        assert!(kwargs.contains_key("x"), "other arguments untouched");
+
+        assert_eq!(
+            take_presented_handle(&mut Map::new(), meta),
+            Ok(Some("from-meta".to_owned()))
+        );
+        assert_eq!(
+            take_presented_handle(&mut Map::new(), &Map::new()),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn null_means_absent_and_anything_but_a_string_is_refused() {
+        let meta = json!({ SESSION_META_KEY: "from-meta" });
+        let meta = meta.as_object().expect("object");
+        let take = |kwargs: Value, meta: &Map<String, Value>| {
+            take_presented_handle(&mut kwargs.as_object().cloned().expect("object"), meta)
+        };
+
+        // `null` is how a client says "unused optional parameter".
+        assert_eq!(take(json!({ "session": null }), &Map::new()), Ok(None));
+        assert_eq!(
+            take(json!({ "session": null }), meta),
+            Ok(Some("from-meta".to_owned())),
+            "a null argument does not hide the _meta handle"
+        );
+        let null_meta = json!({ SESSION_META_KEY: null });
+        assert_eq!(
+            take(json!({}), null_meta.as_object().expect("object")),
+            Ok(None)
+        );
+
+        for bad in [json!(""), json!(7), json!(true), json!({}), json!([])] {
+            let refused = take(json!({ "session": bad }), meta).expect_err("refused");
+            assert!(refused.contains("non-empty string"), "{bad}: {refused}");
+        }
+        let bad_meta = json!({ SESSION_META_KEY: 7 });
+        assert!(take(json!({}), bad_meta.as_object().expect("object")).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_null_or_malformed_session_argument_on_an_implicit_session() {
+        let reg = SessionRegistry::new(Arc::new(register_all()), test_config());
+        for server in [
+            server_with(test_config()),
+            reg.try_make_server().expect("connection"),
+        ] {
+            let null = resolved_call(&server, "whoami", json!({ "session": null }), json!({}))
+                .await
+                .expect("whoami");
+            assert_ne!(complete_result(&null).is_error, Some(true), "{null:?}");
+
+            let empty = resolved_call(&server, "whoami", json!({ "session": "" }), json!({}))
+                .await
+                .expect("refusal");
+            assert_eq!(complete_result(&empty).is_error, Some(true));
+            assert!(response_text(&empty).contains("non-empty string"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_open_releases_the_session_it_minted() {
+        let reg = SessionRegistry::new(Arc::new(register_all()), test_config());
+        let server = reg.front();
+        for _ in 0..3 {
+            let refused = resolved_call(&server, "session_open", json!({ "x": 1 }), json!({}))
+                .await
+                .expect("a tool error, not a protocol error");
+            assert_eq!(
+                complete_result(&refused).is_error,
+                Some(true),
+                "{refused:?}"
+            );
+            assert_eq!(reg.live_count(), 0, "the unannounced session was released");
+        }
+        let ok = resolved_call(&server, "session_open", json!({}), json!({}))
+            .await
+            .expect("open");
+        assert_eq!(reg.live_count(), 1);
+        opened_handle(&ok);
+    }
+
+    #[tokio::test]
+    async fn every_call_resolving_to_a_session_keeps_it_alive() {
+        let reg = SessionRegistry::new(Arc::new(register_all()), test_config());
+        for server in [
+            server_with(test_config()),
+            reg.try_make_server().expect("connection"),
+        ] {
+            let session = server.test_session();
+            session.set_last_touch_millis(0);
+            resolved_call(&server, "whoami", json!({}), json!({}))
+                .await
+                .expect("whoami");
+            assert!(
+                session.last_touch_millis() > 0,
+                "touched by a handle-less call"
+            );
+        }
+    }
+
+    #[test]
+    fn servers_share_one_surface() {
+        let reg = SessionRegistry::new(Arc::new(register_all()), test_config());
+        assert!(Arc::ptr_eq(&reg.front().surface, &reg.front().surface));
+    }
+
+    /// A session closed while a call runs on it stops being addressable, and closes
+    /// again when that call ends: the call may have connected hosts after the
+    /// close ran, and nothing else would release them.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_closed_under_a_running_call_is_closed_again_when_it_ends() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let registry = registry_with(Probe::stubborn("busy_probe", started_tx));
+        let reg = SessionRegistry::new(registry, test_config());
+        let server = reg.front();
+        let session = reg.mint_handle_session().expect("mint");
+        let handle = session.handle().expose().to_owned();
+
+        let ct = CancellationToken::new();
+        let call = tokio::spawn({
+            let server = server.clone();
+            let handle = handle.clone();
+            let ct = ct.clone();
+            async move {
+                resolved_call_with_ct(&server, "busy_probe", json!({ "session": handle }), &ct)
+                    .await
+            }
+        });
+        started_rx.await.expect("the call is running");
+
+        // The running call holds the session, so the close gives up.
+        assert!(
+            !reg.close_handle(&session).await,
+            "busy session is not closed"
+        );
+        assert!(session.is_closed());
+        let refused = resolved_call(&server, "whoami", json!({ "session": handle }), json!({}))
+            .await
+            .expect("refusal");
+        assert_eq!(complete_result(&refused).is_error, Some(true));
+
+        // The call connects a host after the close ran, then ends.
+        let probe = seed_late_host(&session).await;
+        ct.cancel();
+        let _ = call.await.expect("call task");
+        for _ in 0..50 {
+            if probe.is_closed() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            probe.is_closed(),
+            "the host connected after the close was released"
+        );
+    }
+
+    async fn resolved_call_with_ct(
+        server: &McpServer,
+        tool: &str,
+        kwargs: Value,
+        ct: &CancellationToken,
+    ) -> Result<CallToolResponse, McpError> {
+        server
+            .call_resolved(
+                tool,
+                kwargs.as_object().cloned().expect("kwargs object"),
+                &Map::new(),
+                None,
+                ct,
+                None,
+                None,
+            )
+            .await
+    }
+
+    /// Attach a mock host to `session` the way a call still running on it would.
+    async fn seed_late_host(session: &McpSession) -> MockConnection {
+        let probe = MockConnection::new("late-host");
+        let target =
+            Target::with_connection("late-host", TargetState::Enabled, Box::new(probe.clone()));
+        session.session().lock().await.targets_mut().add(target);
+        probe
+    }
+
+    #[test]
+    fn every_served_tool_but_session_open_takes_a_session_argument() {
+        let server = server_with(Config::default());
+        let mut seen = 0;
+        for tool in server.surface.tools.iter() {
+            let property = tool
+                .input_schema
+                .get("properties")
+                .and_then(|p| p.get("session"));
+            if tool.name == SESSION_OPEN {
+                assert!(
+                    property.is_none(),
+                    "session_open mints the handle: {tool:?}"
+                );
+            } else {
+                assert_eq!(
+                    property,
+                    Some(&json!({"type": "string", "description": "Handle from session_open."})),
+                    "{} takes the handle",
+                    tool.name
+                );
+                seen += 1;
+            }
+        }
+        assert!(seen > 50, "the whole surface was checked: {seen}");
     }
 }

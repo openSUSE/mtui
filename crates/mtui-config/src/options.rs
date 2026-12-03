@@ -361,7 +361,7 @@ pub(crate) struct LockSection {
 /// `[mcp]` table — `mtui-mcp` server behaviour.
 ///
 /// `session_cap` / `session_idle_timeout` budget the http transport's
-/// per-client sessions; `profile` / `tools_allow` / `tools_deny` select the
+/// sessions, connection and handle alike; `profile` / `tools_allow` / `tools_deny` select the
 /// exposed tool surface (the two list keys are TOML string arrays).
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -670,9 +670,9 @@ pub struct Config {
     /// records per session, evicted oldest-finished-first; running jobs never.
     /// `0` disables the cap. Default 128.
     pub mcp_max_completed_jobs: usize,
-    /// Ceiling on concurrent per-client sessions under `--transport http` (DoS
-    /// guard), enforced by
-    /// `mtui_mcp::provider::SessionRegistry::try_make_server`. Default 32.
+    /// Ceiling on concurrent sessions under `--transport http`, legacy
+    /// connections and `session_open` handle sessions together (DoS guard),
+    /// enforced by `mtui_mcp::provider::SessionRegistry::track`. Default 32.
     pub mcp_session_cap: usize,
     /// Seconds of inactivity after which an idle http session is swept; a `0`
     /// in the file is rejected for the default. Also pins the rmcp streamable-HTTP session

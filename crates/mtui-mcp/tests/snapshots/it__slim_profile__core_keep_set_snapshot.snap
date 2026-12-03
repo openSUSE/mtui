@@ -39,6 +39,9 @@ report_section_read
 report_section_write
 report_sections
 run
+session_close
+session_info
+session_open
 set_repo
 set_workflow
 show_diff

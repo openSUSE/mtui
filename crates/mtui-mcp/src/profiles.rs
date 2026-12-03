@@ -19,11 +19,12 @@ use crate::tools::ToolDescriptor;
 
 /// The curated everyday tool set exposed under `profile = core`: load → inspect
 /// → run/install → fill report → approve/reject, without the long tail of
-/// host-bookkeeping and server-tuning verbs. The `report_*` and `job_*` tools
-/// are always core, since report editing and the background-command flow depend
-/// on them; the `get`/`put` transfer tools are deliberately full-profile
-/// only, like the synthesised commands they replaced, and `tools_allow` restores
-/// them under `core`.
+/// host-bookkeeping and server-tuning verbs. The `report_*`, `job_*` and
+/// `session_*` tools are always core, since report editing, the
+/// background-command flow and stateless addressing depend on them; the
+/// `get`/`put` transfer tools are deliberately full-profile only, like the
+/// synthesised commands they replaced, and `tools_allow` restores them under
+/// `core`.
 pub const CORE: &[&str] = &[
     // load / inspect
     "load_template",
@@ -76,6 +77,9 @@ pub const CORE: &[&str] = &[
     "job_status",
     "job_result",
     "job_cancel",
+    "session_open",
+    "session_close",
+    "session_info",
 ];
 
 /// The `core` profile as an owned set.

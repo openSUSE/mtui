@@ -2586,6 +2586,7 @@ dependencies = [
  "mtui-testreport",
  "mtui-types",
  "nix 0.32.0",
+ "rand",
  "reqwest",
  "rmcp",
  "serde_json",
