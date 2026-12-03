@@ -32,7 +32,7 @@ Two transports are served:
   mtui-mcp                       # stdio
   ```
 
-- **streamable HTTP** — many clients, with per-client session isolation.
+- **streamable HTTP** — many clients, with per-session isolation.
 
   ```sh
   mtui-mcp --transport http --host 127.0.0.1 --port 8000
@@ -64,8 +64,8 @@ Fine-tune with `[mcp] tools_allow` (add specific tools on top of the profile) an
 in [Configuration](configuration.md) for these and the resource caps
 (`max_output_bytes`, `max_active_jobs`, session budget, …).
 
-Agent clients should prefer **`core`**: the full surface (78 tools) is sent on
-every request, while `core` (45 tools) covers the everyday flow — load →
+Agent clients should prefer **`core`**: the full surface (81 tools) is sent on
+every request, while `core` (48 tools) covers the everyday flow — load →
 inspect → run/install → fill the report → approve/reject — without the host
 bookkeeping and server-tuning tail. If a workflow never lists the queue or
 polls openQA, deny those on top:
@@ -143,11 +143,13 @@ it. Key/oscrc/store file paths stay REPL-only.
 
 ## Session state and isolation
 
-Session state is isolated per client. Under **stdio** one process serves one
+Session state is isolated per session. Under **stdio** one process serves one
 client, so there is exactly one config / loaded template set / group of connected
-hosts. Under **HTTP** each connected client gets its own isolated session (its own
-config view, loaded templates, and hosts), so concurrent clients never see each
-other's state. Clients load their own state at runtime via the `load_template` and
+hosts. Under **HTTP** each legacy connection, and each session a client opens with
+`session_open`, gets its own isolated session (its own config view, loaded
+templates, and hosts), so concurrent sessions never see each other's state. A
+handle session belongs to whoever holds its handle, not to a connection (see
+[Session handles](#session-handles)). Clients load their own state at runtime via the `load_template` and
 `add_host` tools — `mtui-mcp` takes no boot-time update/host flags (see
 [Invocation](invocation.md)).
 
@@ -159,8 +161,8 @@ its session).
 A session's teardown releases its pool claims, removes its operation locks
 (with or without a `lock -c` comment) and disconnects its hosts. It runs when
 the session ends: on stdin EOF, `SIGINT`, `SIGTERM` or `SIGHUP` under stdio;
-under HTTP when the client ends the session (`DELETE`), when the transport's
-keep-alive gives up on it, at the idle sweep, and for every session at server
+under HTTP when the client ends the session (`DELETE`, or `session_close` for a
+handle session), when the transport's keep-alive gives up on it, at the idle sweep, and for every session at server
 shutdown on the same signals. A teardown gives up after 45 seconds. Nothing runs
 on `SIGKILL` or a crash: those holds stay until a later session reaps them
 past `[lock] stale_age` / `pool_stale_age` (one day by default) or someone runs
@@ -188,20 +190,76 @@ pool-claimed. The reply is a bare array unless rows were cut; then it is
 does not reserve the host, a host your own update pool-claimed shows as taken,
 and one host can be the only free candidate for slots of two testplatforms.
 
-This isolation depends on rmcp's legacy `Mcp-Session-Id` session lifecycle, so
-over **HTTP** `mtui-mcp` advertises protocol revisions `2024-11-05` through
-`2025-11-25` and declines `2026-07-28`: that revision removes protocol-level
-sessions, and rmcp's transport layer classifies any non-`initialize` request
-carrying complete 2026-07-28 metadata as stateless regardless of config, mints
-a throwaway server for it, and serves it inline — which would tear down and
-rebuild the per-client `McpSession` (its SSH connections, pool claims) on every
-such request. A client asking for it over HTTP falls back to the latest
-revision `mtui-mcp` does support.
+A session is addressed one of two ways, by protocol revision:
 
-Over **stdio** there is one client per process and no per-request session to
-protect, so that inline lifecycle is harmless: `mtui-mcp` advertises
-`2026-07-28` there too, so a client that opens with `server/discover` at that
-revision succeeds instead of being refused.
+- **stdio, and a legacy HTTP connection** (`initialize`, revisions `2024-11-05`
+  through `2025-11-25`): the connection *is* the session. Tool calls need no
+  extra argument; over HTTP rmcp keys the connection by `Mcp-Session-Id`, and
+  the session ends with it.
+- **a stateless HTTP request** (`2026-07-28`, which has no protocol-level
+  session): each request stands alone, so the client opens a session with
+  `session_open` and passes the handle it returns on every later call. See
+  [Session handles](#session-handles).
+
+`mtui-mcp` advertises `2024-11-05` through `2026-07-28` on both transports. A
+stateless request that carries no handle is refused, never served on a session
+of its own: the SSH connections, pool claims and loaded templates of a session
+only exist for as long as something holds it.
+
+## Session handles
+
+The three lifecycle tools are always part of the `core` profile.
+
+- **`session_open`** returns `{"session": "<handle>", "idle_timeout_s": n}`. On
+  a stateless HTTP request it mints a new session. Over stdio or a legacy
+  connection there is already exactly one, so it returns that session's own
+  handle, the same one every time, and mints nothing.
+- **`session_close`** releases the session's pool claims, disconnects its hosts
+  and invalidates the handle. A stdio process's session and a legacy
+  connection's session end with the connection, so closing them is refused.
+- **`session_info`** (read-only) reports the session's `kind` (`process`,
+  `connection` or `handle`), `transport`, `idle_timeout_s`, `idle_remaining_s`
+  (`null` on stdio, where nothing sweeps), the loaded `templates`, the
+  `active` one and `jobs_running`. `templates` and `active` are `null` while an
+  exclusive call holds the session.
+
+Every other tool takes an optional **`session`** argument. A client that cannot
+add a tool argument may send the handle in the request's `_meta` under
+`org.opensuse.mtui/session`; when both are present the tool argument wins. With
+neither, a stdio or legacy-connection call runs on the connection's own session,
+and a stateless call is refused with a tool error that names `session_open`. A
+handle the server does not know, or that has been closed or swept, is refused
+too. On HTTP a handle always resolves, whichever revision presents it: a
+stateless request may address a legacy connection's session by its handle. On
+stdio only the process's own handle is valid.
+
+The handle is a bearer secret: 256 bits from a CSPRNG seeded by the operating
+system, and whoever holds it drives that session's loaded template and its root
+SSH access. It reaches the model by design, so treat the transcript like a
+credential; the server never writes it to the [audit log](#audit-log), to
+OTLP or to its own log at the default levels (raising `rmcp::service` to debug
+through `RUST_LOG` makes rmcp log request arguments, handle included), and keeps
+only a digest to look it up. Handles do not
+survive a restart of `mtui-mcp`, since the sessions they name do not. Adding the
+`session` argument grows the tool list by about 70 bytes per tool.
+
+Handle sessions count towards `[mcp] session_cap` with connection sessions, and
+the idle sweep (`[mcp] session_idle_timeout`) closes either kind; every call that
+resolves to a session restarts its clock. A client that abandons a handle
+session without `session_close` holds its pool claims and host connections until
+that sweep or until shutdown; the cap bounds how many it can hold.
+
+`session_close` stops the handle from addressing anything at once. If a running
+call or background job still holds the session, or a host did not disconnect
+in time, the close is incomplete: the reply is `{"closed": false, …}` and the
+session keeps its `session_cap` slot. A foreground call that was running closes
+the session again when it ends. A background job does not: the session is
+retried at the next idle sweep that finds nothing holding it, which can be
+well after the job ended, and once at shutdown. The job's result cannot be read
+meanwhile, since the handle no longer resolves. A pool-claim release that did
+not finish is reported once, in that reply: the hosts are disconnected by then,
+so the retry has no claim left to release and the claim stays on the host until
+`[lock] pool_stale_age`.
 
 ## Multiple templates: scoping and fan-out
 
@@ -1227,9 +1285,10 @@ output, or a "still running" error that now points at `wait_seconds`. Keep it
 under the client's own request timeout; a value above 120 is refused, not
 clamped. While parked the call emits progress heartbeats if the client supplied
 a `progressToken`, and a `notifications/cancelled` interrupts it. Over HTTP rmcp
-additionally pings the per-request SSE stream every 15s; a client that silently
-disconnects instead leaves the wait to run out its budget server-side, holding
-nothing.
+additionally pings the per-request SSE stream every 15s; on a legacy connection a
+client that silently disconnects instead leaves the wait to run out its budget
+server-side, holding nothing, and on stateless HTTP the dropped stream ends the
+wait.
 
 A job blocked mid host-operation cannot stop at a checkpoint, so cancelling it
 force-aborts the dispatch — which skips the operation's own `unlock()`. A forced
@@ -1547,8 +1606,14 @@ call's own group actually took (never a comment-marked reservation) and the
 error text names what it unlocked, what is still locked and by whom, and
 what could not be reached inside the release budget.
 
-**This only helps a client that sends the notification.** mtui-mcp's default
-transport is stdio, where there is no per-request connection to drop — a
+On **stateless HTTP** (`2026-07-28`) there is no `notifications/cancelled`:
+the client cancels by dropping the response stream, and the dropped stream
+cancels the call through the same two-stage sequence. A client or proxy that
+closes the stream on its own timeout therefore cancels a long foreground call;
+run long work with `background=true` and poll it with the `job_*` tools.
+
+**Over stdio and a legacy HTTP connection this only helps a client that sends
+the notification.** There is no per-request connection to drop — a
 client that simply stops waiting (e.g. because it hit its own timeout) sends
 nothing, and the server has no way to learn the caller gave up. In that case
 the lock is still released, just on the ordinary schedule: the `connect_timeout`
@@ -1597,3 +1662,12 @@ opencode (remote HTTP) — start `mtui-mcp --transport http --port 8765`, then i
 
 opencode also accepts `"type": "local"` with `"command": ["mtui-mcp",
 "--transport", "stdio"]` to spawn it per-session instead.
+
+Which revision a client speaks decides how it reaches its session. A client that
+negotiates `2026-07-28` over HTTP must call `session_open` first; one that still
+opens with `initialize` gets the connection's session and may ignore `session_*`
+entirely. By their own documentation Claude Code, opencode (`protocol: auto`) and
+GitHub Copilot CLI default to the modern revision, Claude Code opts out with
+`MCP_PROTOCOL_NEGOTIATION=legacy`, and OpenAI Codex and clients built on the
+rmcp or TypeScript SDK defaults use `initialize`; this has not been checked
+against those clients. See [Session handles](#session-handles).
