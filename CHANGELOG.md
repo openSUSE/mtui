@@ -10,6 +10,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `mtui-mcp` gains explicit session handles for stateless HTTP clients. The new
+  tools `session_open`, `session_close` and `session_info` open a session, end
+  it and describe it; every other tool takes an optional `session` argument (or
+  the `_meta` key `org.opensuse.mtui/session`, which the argument overrides)
+  carrying the handle `session_open` returned (`null` counts as absent). Over
+  stdio and a legacy HTTP connection, which already have one session,
+  `session_open` returns that session's own handle, `session` may be omitted,
+  and `session_close` is refused. Handle sessions count towards `[mcp]
+  session_cap` and the idle sweep (`[mcp] session_idle_timeout`) like
+  connection sessions. **MCP schema note:** three new tools, in the `core`
+  profile too, and an optional string `session` property on every other tool
+  (about 70 bytes each).
 - `updates --live` checks each shown row (after `--limit`/`--offset`) against
   the live review gate, reading it as `review_state` does, and adds its
   `owner`, `gate`, `since`, `created` and `template`. A row is judged on the
@@ -249,6 +261,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- `mtui-mcp --transport http` advertises protocol revisions up to 2026-07-28
+  instead of declining it, and a stateless request (one that carries its own
+  `_meta` and no `Mcp-Session-Id`, at any version) that names no session is
+  refused with a tool error pointing at `session_open`. Before, such a request
+  was served on a throwaway session, so a loaded template, connected hosts and
+  background jobs were gone by the next call. On stateless HTTP a client that
+  drops the response stream cancels the call; run long work with
+  `background=true`.
 - The MCP `core` profile includes `set_workflow`: `approve`'s refusal under
   `[report] approve_check` names it as the way to judge a report under
   another workflow.

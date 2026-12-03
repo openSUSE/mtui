@@ -1,0 +1,36 @@
+---
+source: crates/mtui-mcp/tests/session_tools.rs
+expression: "serde_json::to_string_pretty(&Value::Array(rendered)).unwrap()"
+---
+[
+  {
+    "description": "Open a session and return its handle as `session`; pass it as the `session` argument of every other tool (or in `_meta` under `org.opensuse.mtui/session`). Required on stateless HTTP; over stdio and a legacy connection it returns that connection's own handle and `session` may be omitted. Handles are secret. A handle session is closed between 1 and 1.5 times `idle_timeout_s` seconds after its last call; over stdio `idle_timeout_s` is 0 and it never expires.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "name": "session_open",
+    "read_only": false
+  },
+  {
+    "description": "Close the session: release its pool claims, disconnect its hosts and invalidate the handle. Refused for a stdio or legacy connection's own session, which ends with the connection.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "name": "session_close",
+    "read_only": false
+  },
+  {
+    "description": "Describe the session: `kind` (process, connection, handle), `transport`, `idle_timeout_s`, `idle_remaining_s` (null when nothing sweeps it), loaded `templates`, the `active` one and `jobs_running`.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "name": "session_info",
+    "read_only": true
+  }
+]

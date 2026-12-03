@@ -148,9 +148,11 @@
 # max_active_jobs = 16
 # Ceiling on retained terminal (done/failed/cancelled) job records per session. 0 disables.
 # max_completed_jobs = 128
-# Ceiling on concurrent per-client sessions under --transport http.
+# Ceiling on concurrent sessions under --transport http: legacy connections
+# and session_open handle sessions.
 # session_cap = 32
-# Seconds of inactivity after which an idle http session is swept.
+# Seconds of inactivity after which an idle http session (connection or
+# handle) is swept.
 # session_idle_timeout = 14400
 # Max stale sessions the idle sweeper tears down concurrently per cycle.
 # sweep_parallel = 4

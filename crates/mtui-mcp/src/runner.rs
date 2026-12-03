@@ -7,10 +7,11 @@
 //! * **stdio** (default) — one process == one client: a single [`McpSession`]
 //!   serves the [`McpServer`] over `(stdin, stdout)`
 //!   until the client disconnects.
-//! * **http** — one process serves many clients: a [`SessionRegistry`] mints a
-//!   fresh isolated [`McpServer`] per MCP session (rmcp's streamable-HTTP
-//!   transport invokes the factory once per session and owns `Mcp-Session-Id`
-//!   keying), mounted on an `axum` router bound to `--host`/`--port`.
+//! * **http** — one process serves many clients: a [`SessionRegistry`] backs the
+//!   [`McpServer`] rmcp's streamable-HTTP transport asks for per request. A
+//!   legacy `initialize` (which rmcp keys by `Mcp-Session-Id`) binds the server
+//!   to a fresh isolated session; a stateless request addresses one by handle.
+//!   Mounted on an `axum` router bound to `--host`/`--port`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -196,7 +197,7 @@ async fn serve_http(args: &McpArgs, log_level: Option<LogLevelControl>) -> anyho
         idle_timeout_s = config.mcp_session_idle_timeout,
         keep_alive =
             keep_alive.map_or_else(|| "disabled".to_owned(), |d| format!("{}s", d.as_secs())),
-        "mtui-mcp: http transport — per-client session isolation \
+        "mtui-mcp: http transport — per-session isolation \
          (session cap + idle-TTL enforced; rmcp keep-alive pinned)"
     );
 
@@ -230,7 +231,7 @@ async fn serve_http(args: &McpArgs, log_level: Option<LogLevelControl>) -> anyho
     Ok(())
 }
 
-/// The [`SessionRegistry`] `serve_http` mints its per-client sessions from,
+/// The [`SessionRegistry`] `serve_http` mints its sessions from,
 /// each wired to the process log level when there is a control to wire.
 #[doc(hidden)]
 pub fn http_sessions(
@@ -250,8 +251,8 @@ pub fn http_sessions(
 /// Shared by `serve_http` and the `http_isolation` integration
 /// test, so the posture that test pins cannot drift from what production mounts:
 /// flipping `legacy_session_mode` here stops the legacy handshake minting a
-/// session, and widening `SUPPORTED_PROTOCOL_VERSIONS_HTTP` in `server.rs` turns
-/// the refused stateless call into a dispatched one — either reddens that test.
+/// session, and a stateless call without a handle must stay refused — either
+/// reddens that test.
 #[doc(hidden)]
 pub fn http_app(
     sessions: SessionRegistry,
@@ -269,13 +270,12 @@ pub fn http_app(
     let mut session_manager = LocalSessionManager::default();
     session_manager.session_config = session_config;
     // `legacy_session_mode` is already rmcp's default; set explicitly so a future
-    // default flip cannot silently make mtui stateless (per-client http isolation
-    // depends on that session lifecycle, which is why http declines the
-    // 2026-07-28 protocol revision — see `SUPPORTED_PROTOCOL_VERSIONS_HTTP` in
-    // `server.rs`). `max_request_body_bytes` governs rmcp's own pre-session body
-    // buffering, below the `body_layer` below.
+    // default flip cannot silently drop the implicit per-connection session that
+    // legacy clients depend on. Stateless 2026-07-28 requests bypass it and
+    // address a session by handle instead. `max_request_body_bytes` governs
+    // rmcp's own pre-session body buffering, below the `body_layer` below.
     let service = StreamableHttpService::new(
-        move || factory_sessions.try_make_server(),
+        move || Ok(factory_sessions.front()),
         Arc::new(session_manager),
         StreamableHttpServerConfig::default()
             .with_legacy_session_mode(true)

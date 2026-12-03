@@ -3,14 +3,14 @@
 //! Under `--transport http` one process serves many clients, and each must see
 //! **only its own** loaded template + SSH `targets`; sharing one session would
 //! let one client's `load_template` clobber another's. rmcp's streamable-HTTP
-//! transport enforces that by calling [`SessionRegistry::make_server`] once per
-//! new MCP session, so the offline property to prove at that factory boundary is:
-//! **it mints independent sessions whose state does not bleed.**
+//! transport enforces that for a legacy connection by keeping one server per
+//! `Mcp-Session-Id`, and a stateless 2026-07-28 request addresses its session by
+//! an explicit handle, so the offline property to prove is: **sessions are
+//! independent and state does not bleed.**
 //!
-//! The 2026-07-28 refusal is pinned over the real
+//! The stateless and legacy paths are pinned over the real
 //! [`StreamableHttpService`](rmcp::transport::StreamableHttpService), not over
-//! `negotiate_initialize`: that helper is pure (no session touch) and answers
-//! 2025-11-25 even when the HTTP list wrongly gains 2026-07-28, so it pins
+//! `negotiate_initialize`: that helper is pure (no session touch), so it pins
 //! rmcp rather than mtui.
 
 #![cfg(feature = "mcp")]
@@ -201,134 +201,527 @@ async fn sessions_keep_job_isolation() {
     assert!(msg.contains("already done"), "got: {msg:?}");
 }
 
-/// The http posture over the real transport: a stateless 2026-07-28 request is
-/// refused with `-32022` and mints no session, while a legacy `initialize`
-/// still mints one.
-///
-/// Spins the production shape ([`mtui_mcp::http_app`] — the same
-/// `StreamableHttpService` + body layer `serve_http` mounts) on a loopback
-/// socket. Widening `SUPPORTED_PROTOCOL_VERSIONS_HTTP` with 2026-07-28 turns
-/// the refused call into a dispatched one (no `-32022`); flipping
-/// `legacy_session_mode` off stops the legacy handshake minting a session —
-/// either reddens this test.
-#[tokio::test]
-async fn http_stateless_2026_07_28_is_refused_without_session() {
-    use std::time::Duration;
+/// A `StreamableHttpService` as `serve_http` mounts it, on a loopback socket.
+struct Wire {
+    client: reqwest::Client,
+    url: String,
+    server: tokio::task::JoinHandle<()>,
+}
 
-    let reg = registry("alice");
-    assert_eq!(reg.live_count(), 0, "no session before any request");
+impl Drop for Wire {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
 
-    // The production knobs `http_app` takes; `registry()` only overrides
-    // `session_user`, so the mcp defaults match the registry's own.
-    let defaults = Config::default();
-    let keep_alive = (defaults.mcp_session_idle_timeout != 0)
-        .then(|| Duration::from_secs(defaults.mcp_session_idle_timeout));
-    let app = mtui_mcp::http_app(reg.clone(), keep_alive, defaults.mcp_max_request_bytes);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("loopback bind");
-    let addr = listener.local_addr().expect("local addr");
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    let url = format!("http://{addr}/");
-    let client = reqwest::Client::new();
+impl Wire {
+    async fn spawn(reg: &SessionRegistry) -> Self {
+        use std::time::Duration;
 
-    async fn post_stateless_2026_07_28(client: &reqwest::Client, url: &str) -> reqwest::Response {
-        client
-            .post(url)
+        // The production knobs `http_app` takes; `registry()` only overrides
+        // `session_user`, so the mcp defaults match the registry's own.
+        let defaults = Config::default();
+        let keep_alive = (defaults.mcp_session_idle_timeout != 0)
+            .then(|| Duration::from_secs(defaults.mcp_session_idle_timeout));
+        let app = mtui_mcp::http_app(reg.clone(), keep_alive, defaults.mcp_max_request_bytes);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("loopback bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Self {
+            client: reqwest::Client::new(),
+            url: format!("http://{addr}/"),
+            server,
+        }
+    }
+
+    /// POST a JSON-RPC request and decode the reply, which is plain JSON or an
+    /// SSE stream whose first `data:` line is the JSON-RPC message.
+    async fn post(
+        &self,
+        headers: &[(&str, &str)],
+        body: serde_json::Value,
+    ) -> (
+        reqwest::StatusCode,
+        reqwest::header::HeaderMap,
+        serde_json::Value,
+    ) {
+        let mut request = self
+            .client
+            .post(&self.url)
             .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream")
-            .header("MCP-Protocol-Version", "2026-07-28")
-            .header("Mcp-Method", "tools/call")
-            .header("Mcp-Name", "whoami")
-            .body(
+            .header("Accept", "application/json, text/event-stream");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = request.body(body.to_string()).send().await.expect("POST");
+        let status = response.status();
+        let response_headers = response.headers().clone();
+        let text = response.text().await.expect("body");
+        let json = serde_json::from_str(&text).unwrap_or_else(|_| {
+            text.lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .filter_map(|data| serde_json::from_str(data.trim()).ok())
+                .find(|v: &serde_json::Value| v.get("result").is_some() || v.get("error").is_some())
+                .unwrap_or(serde_json::Value::Null)
+        });
+        (status, response_headers, json)
+    }
+
+    /// A stateless `tools/call` at `version`, optionally carrying `session` as
+    /// a tool argument and/or in `_meta`.
+    async fn stateless_call(
+        &self,
+        version: &str,
+        tool: &str,
+        mut arguments: serde_json::Value,
+        arg_session: Option<&str>,
+        meta_session: Option<&str>,
+    ) -> serde_json::Value {
+        if let Some(handle) = arg_session {
+            arguments["session"] = serde_json::json!(handle);
+        }
+        let mut meta = serde_json::json!({
+            "io.modelcontextprotocol/protocolVersion": version,
+            "io.modelcontextprotocol/clientCapabilities": {},
+        });
+        if let Some(handle) = meta_session {
+            meta["org.opensuse.mtui/session"] = serde_json::json!(handle);
+        }
+        let (status, _, body) = self
+            .post(
+                &[
+                    ("MCP-Protocol-Version", version),
+                    ("Mcp-Method", "tools/call"),
+                    ("Mcp-Name", tool),
+                ],
                 serde_json::json!({
                     "jsonrpc": "2.0",
                     "id": 1,
                     "method": "tools/call",
+                    "params": { "name": tool, "arguments": arguments, "_meta": meta },
+                }),
+            )
+            .await;
+        assert!(status.is_success(), "HTTP {status}: {body}");
+        body
+    }
+
+    /// The legacy handshake; returns the `Mcp-Session-Id`.
+    async fn initialize(&self) -> Result<String, serde_json::Value> {
+        let (_, headers, body) = self
+            .post(
+                &[],
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "initialize",
                     "params": {
-                        "name": "whoami",
-                        "arguments": {},
-                        "_meta": {
-                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                            "io.modelcontextprotocol/clientCapabilities": {},
-                        },
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {},
+                        "clientInfo": {"name": "http-isolation", "version": "0"},
                     },
-                })
-                .to_string(),
+                }),
+            )
+            .await;
+        if body.get("error").is_some() {
+            return Err(body);
+        }
+        let id = headers
+            .get("mcp-session-id")
+            .expect("legacy initialize mints a session id")
+            .to_str()
+            .expect("ascii")
+            .to_owned();
+        let (status, ..) = self
+            .client
+            .post(&self.url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .header("Mcp-Session-Id", &id)
+            .header("MCP-Protocol-Version", "2025-11-25")
+            .body(
+                serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+                    .to_string(),
             )
             .send()
             .await
-            .expect("stateless POST reaches the transport")
+            .map(|r| (r.status(),))
+            .expect("initialized");
+        assert!(status.is_success(), "initialized: HTTP {status}");
+        Ok(id)
     }
 
-    for round in 1..=2 {
-        let response = post_stateless_2026_07_28(&client, &url).await;
-        assert_eq!(
-            response.status(),
-            reqwest::StatusCode::BAD_REQUEST,
-            "round {round}: stateless 2026-07-28 must map to HTTP 400"
-        );
-        assert!(
-            response.headers().get("mcp-session-id").is_none(),
-            "round {round}: a refused stateless request mints no session id"
-        );
-        let body: serde_json::Value = response.json().await.expect("JSON-RPC body");
-        assert_eq!(
-            body["error"]["code"], -32022,
-            "round {round}: 2026-07-28 tools/call must be refused, got: {body}"
-        );
-        assert_eq!(
-            reg.live_count(),
-            0,
-            "round {round}: no session may linger after a refused stateless request"
-        );
+    /// A legacy `tools/call` on the connection `session_id`.
+    async fn legacy_call(
+        &self,
+        session_id: &str,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> serde_json::Value {
+        let (status, _, body) = self
+            .post(
+                &[
+                    ("Mcp-Session-Id", session_id),
+                    ("MCP-Protocol-Version", "2025-11-25"),
+                ],
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": arguments },
+                }),
+            )
+            .await;
+        assert!(status.is_success(), "HTTP {status}: {body}");
+        body
     }
+}
 
-    // Control: the legacy handshake still mints a session, pinning
-    // `legacy_session_mode(true)`.
-    let init = client
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json, text/event-stream")
-        .body(
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 10,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-11-25",
-                    "capabilities": {},
-                    "clientInfo": {"name": "http-isolation", "version": "0"},
-                },
-            })
-            .to_string(),
+fn is_error(body: &serde_json::Value) -> bool {
+    body["result"]["isError"] == true
+}
+
+fn text(body: &serde_json::Value) -> String {
+    body["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The handle `session_open` returned.
+fn handle_of(body: &serde_json::Value) -> String {
+    assert!(!is_error(body), "session_open failed: {body}");
+    let payload: serde_json::Value = serde_json::from_str(&text(body)).expect("JSON payload");
+    payload["session"].as_str().expect("session").to_owned()
+}
+
+const STATELESS: &str = "2026-07-28";
+const LEGACY_ERA: &str = "2025-11-25";
+
+/// A stateless call carrying no handle is refused and mints no session — at
+/// 2026-07-28, and equally at 2025-11-25: rmcp routes any request carrying
+/// complete `_meta` to the stateless path whatever version it names, so the
+/// old behaviour ran such a call on a throwaway session.
+#[tokio::test]
+async fn stateless_call_without_a_handle_is_refused_and_mints_nothing() {
+    let reg = registry("alice");
+    let wire = Wire::spawn(&reg).await;
+
+    for version in [STATELESS, LEGACY_ERA] {
+        for round in 1..=2 {
+            let body = wire
+                .stateless_call(version, "whoami", serde_json::json!({}), None, None)
+                .await;
+            assert!(is_error(&body), "{version} round {round}: refused: {body}");
+            assert!(
+                text(&body).contains("session_open"),
+                "{version} round {round}: names the way out: {}",
+                text(&body)
+            );
+            assert_eq!(
+                reg.live_count(),
+                0,
+                "{version} round {round}: a refusal mints nothing"
+            );
+        }
+    }
+}
+
+/// `session_open` mints one handle session that later POSTs address, and state
+/// lives in it: a job started in one request is found by the next, and is
+/// unknown under another handle.
+#[tokio::test]
+async fn a_handle_addresses_the_same_state_across_stateless_requests() {
+    let reg = registry("alice");
+    let wire = Wire::spawn(&reg).await;
+
+    let a = handle_of(
+        &wire
+            .stateless_call(STATELESS, "session_open", serde_json::json!({}), None, None)
+            .await,
+    );
+    let b = handle_of(
+        &wire
+            .stateless_call(STATELESS, "session_open", serde_json::json!({}), None, None)
+            .await,
+    );
+    assert_ne!(a, b, "each open mints a new session");
+    assert_eq!(reg.live_count(), 2);
+
+    let job = reg
+        .resolve(&a)
+        .expect("a resolves")
+        .start_job(Arc::new(register_all()), "whoami", Vec::new())
+        .expect("job starts");
+
+    let found = wire
+        .stateless_call(
+            STATELESS,
+            "job_status",
+            serde_json::json!({ "job_id": job }),
+            Some(&a),
+            None,
         )
-        .send()
-        .await
-        .expect("legacy initialize reaches the transport");
+        .await;
+    assert!(!is_error(&found), "second POST finds the job: {found}");
+    assert!(text(&found).contains(&job), "got: {}", text(&found));
+
+    let other = wire
+        .stateless_call(
+            STATELESS,
+            "job_status",
+            serde_json::json!({ "job_id": job }),
+            Some(&b),
+            None,
+        )
+        .await;
+    assert!(is_error(&other), "another handle never sees it: {other}");
     assert!(
-        init.status().is_success(),
-        "legacy initialize must succeed, got HTTP {}",
-        init.status()
-    );
-    assert!(
-        init.headers().get("mcp-session-id").is_some(),
-        "legacy initialize must mint a session id"
-    );
-    assert_eq!(
-        reg.live_count(),
-        1,
-        "one legacy session must be tracked after initialize"
-    );
-    let text = init.text().await.expect("initialize SSE body");
-    assert!(
-        text.contains("2025-11-25"),
-        "legacy handshake must negotiate 2025-11-25, got: {text}"
+        text(&other).contains("no such job"),
+        "got: {}",
+        text(&other)
     );
 
-    server.abort();
+    let unknown = wire
+        .stateless_call(
+            STATELESS,
+            "job_list",
+            serde_json::json!({}),
+            Some("mtui_s_not-a-handle"),
+            None,
+        )
+        .await;
+    assert!(
+        is_error(&unknown),
+        "an unknown handle is refused: {unknown}"
+    );
+    assert!(
+        text(&unknown).contains("unknown or expired"),
+        "got: {}",
+        text(&unknown)
+    );
+}
+
+/// The `_meta` key carries a handle too, and the tool argument wins when both
+/// are present and differ.
+#[tokio::test]
+async fn meta_carries_a_handle_and_the_tool_argument_wins() {
+    let reg = registry("alice");
+    let wire = Wire::spawn(&reg).await;
+
+    let a = handle_of(
+        &wire
+            .stateless_call(STATELESS, "session_open", serde_json::json!({}), None, None)
+            .await,
+    );
+    let b = handle_of(
+        &wire
+            .stateless_call(STATELESS, "session_open", serde_json::json!({}), None, None)
+            .await,
+    );
+    let job = reg
+        .resolve(&a)
+        .expect("a resolves")
+        .start_job(Arc::new(register_all()), "whoami", Vec::new())
+        .expect("job starts");
+
+    let via_meta = wire
+        .stateless_call(STATELESS, "job_list", serde_json::json!({}), None, Some(&a))
+        .await;
+    assert!(
+        text(&via_meta).contains(&job),
+        "_meta alone: {}",
+        text(&via_meta)
+    );
+
+    let arg_wins = wire
+        .stateless_call(
+            STATELESS,
+            "job_list",
+            serde_json::json!({}),
+            Some(&a),
+            Some(&b),
+        )
+        .await;
+    assert!(
+        text(&arg_wins).contains(&job),
+        "arg a over meta b: {}",
+        text(&arg_wins)
+    );
+
+    let arg_wins_again = wire
+        .stateless_call(
+            STATELESS,
+            "job_list",
+            serde_json::json!({}),
+            Some(&b),
+            Some(&a),
+        )
+        .await;
+    assert!(
+        !is_error(&arg_wins_again),
+        "arg b over meta a resolves: {arg_wins_again}"
+    );
+    assert!(
+        !text(&arg_wins_again).contains(&job),
+        "arg b over meta a: {}",
+        text(&arg_wins_again)
+    );
+}
+
+/// A handle session ends with `session_close`, after which its handle is
+/// unknown and its slot is free.
+#[tokio::test]
+async fn session_close_ends_a_handle_session() {
+    let reg = registry("alice");
+    let wire = Wire::spawn(&reg).await;
+
+    let handle = handle_of(
+        &wire
+            .stateless_call(STATELESS, "session_open", serde_json::json!({}), None, None)
+            .await,
+    );
+    let closed = wire
+        .stateless_call(
+            STATELESS,
+            "session_close",
+            serde_json::json!({}),
+            Some(&handle),
+            None,
+        )
+        .await;
+    assert!(!is_error(&closed), "close succeeds: {closed}");
+    assert_eq!(reg.live_count(), 0, "the slot is free");
+
+    let after = wire
+        .stateless_call(
+            STATELESS,
+            "session_info",
+            serde_json::json!({}),
+            Some(&handle),
+            None,
+        )
+        .await;
+    assert!(is_error(&after), "a closed handle is unknown: {after}");
+}
+
+/// The legacy handshake keeps its implicit per-connection session: `session`
+/// may be omitted, `session_open` returns the connection's own handle (twice
+/// the same), and `session_close` refuses. A stateless request may address the
+/// connection's session by that handle.
+#[tokio::test]
+async fn legacy_connection_keeps_its_implicit_session() {
+    let reg = registry("alice");
+    let wire = Wire::spawn(&reg).await;
+    assert_eq!(reg.live_count(), 0, "no session before any request");
+
+    let connection = wire.initialize().await.expect("legacy initialize");
+    assert_eq!(reg.live_count(), 1, "one session after initialize");
+
+    let whoami = wire
+        .legacy_call(&connection, "whoami", serde_json::json!({}))
+        .await;
+    assert!(!is_error(&whoami), "no handle needed: {whoami}");
+    assert!(
+        text(&whoami).contains("User: alice"),
+        "got: {}",
+        text(&whoami)
+    );
+
+    let first = handle_of(
+        &wire
+            .legacy_call(&connection, "session_open", serde_json::json!({}))
+            .await,
+    );
+    let second = handle_of(
+        &wire
+            .legacy_call(&connection, "session_open", serde_json::json!({}))
+            .await,
+    );
+    assert_eq!(first, second, "open is idempotent on a connection");
+    assert_eq!(reg.live_count(), 1, "and mints nothing");
+
+    let close = wire
+        .legacy_call(&connection, "session_close", serde_json::json!({}))
+        .await;
+    assert!(
+        is_error(&close),
+        "a connection's own session cannot be closed: {close}"
+    );
+    assert_eq!(reg.live_count(), 1);
+
+    let info = wire
+        .stateless_call(
+            STATELESS,
+            "session_info",
+            serde_json::json!({}),
+            Some(&first),
+            None,
+        )
+        .await;
+    assert!(
+        !is_error(&info),
+        "a stateless request addresses it by handle: {info}"
+    );
+    let info: serde_json::Value = serde_json::from_str(&text(&info)).expect("JSON payload");
+    assert_eq!(info["kind"], "connection");
+}
+
+/// Past `session_cap`, `session_open` is refused with a tool error and
+/// `initialize` with a JSON-RPC error; neither leaves a session behind.
+#[tokio::test]
+async fn cap_refuses_both_kinds_of_session() {
+    let mut config = Config::default();
+    config.mcp_session_cap = 1;
+    let reg = SessionRegistry::new(Arc::new(register_all()), config);
+    let wire = Wire::spawn(&reg).await;
+
+    let handle = handle_of(
+        &wire
+            .stateless_call(STATELESS, "session_open", serde_json::json!({}), None, None)
+            .await,
+    );
+    assert_eq!(reg.live_count(), 1);
+
+    let full = wire
+        .stateless_call(STATELESS, "session_open", serde_json::json!({}), None, None)
+        .await;
+    assert!(is_error(&full), "open past the cap: {full}");
+    assert!(
+        text(&full).contains("session registry full"),
+        "got: {}",
+        text(&full)
+    );
+
+    let refused = wire
+        .initialize()
+        .await
+        .expect_err("initialize past the cap");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("session registry full")),
+        "got: {refused}"
+    );
+    assert_eq!(reg.live_count(), 1, "neither mint left a session behind");
+
+    wire.stateless_call(
+        STATELESS,
+        "session_close",
+        serde_json::json!({}),
+        Some(&handle),
+        None,
+    )
+    .await;
+    assert_eq!(reg.live_count(), 0);
+    wire.initialize()
+        .await
+        .expect("a free slot admits a connection");
+    assert_eq!(reg.live_count(), 1);
 }
 
 /// The disabled body-limit path composes: `max_request_bytes == 0` builds the

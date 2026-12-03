@@ -37,6 +37,8 @@ pub mod server;
 #[cfg(feature = "mcp")]
 pub mod session;
 #[cfg(feature = "mcp")]
+pub mod session_tools;
+#[cfg(feature = "mcp")]
 pub mod slim;
 /// One `tracing` capture shared by the crate's unit tests: `set_global_default`
 /// succeeds once, so a second copy in a test module would capture nothing.
@@ -66,6 +68,8 @@ pub use provider::{LogLevelControl, SessionRegistry};
 pub use server::McpServer;
 #[cfg(feature = "mcp")]
 pub use session::{JobState, JobView, McpCommandError, McpSession};
+#[cfg(feature = "mcp")]
+pub use session_tools::session_tool_descriptors;
 #[cfg(feature = "mcp")]
 pub use slim::slim_input_schema;
 #[cfg(feature = "mcp")]

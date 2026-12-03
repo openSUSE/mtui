@@ -1,0 +1,67 @@
+---
+source: crates/mtui-mcp/tests/session_tools.rs
+expression: "serde_json::to_string_pretty(&Value::Array(rendered)).unwrap()"
+---
+[
+  {
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "name": "session_open"
+  },
+  {
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "session": {
+          "description": "Handle from session_open.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "session_info"
+  },
+  {
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "job_id": {
+          "description": "The background job id.",
+          "type": "string"
+        },
+        "session": {
+          "description": "Handle from session_open.",
+          "type": "string"
+        },
+        "wait_seconds": {
+          "default": 0,
+          "description": "Block up to this many seconds for the job to finish (max 120; keep below the client's request timeout).",
+          "maximum": 120,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "job_id"
+      ],
+      "type": "object"
+    },
+    "name": "job_status"
+  },
+  {
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "session": {
+          "description": "Handle from session_open.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "whoami"
+  }
+]

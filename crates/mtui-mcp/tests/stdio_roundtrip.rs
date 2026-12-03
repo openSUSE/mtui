@@ -998,3 +998,147 @@ async fn unadvertised_capability_methods_answer_method_not_found() {
     drop(write_half);
     let _ = server_task.await;
 }
+
+fn call_params(tool: &str, arguments: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "name": tool,
+        "arguments": arguments,
+        "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+        }
+    })
+}
+
+async fn call_line(
+    write: &mut (impl tokio::io::AsyncWrite + Unpin),
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    id: u64,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    send_line(
+        write,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": call_params(tool, arguments),
+        }),
+    )
+    .await;
+    recv_line(reader).await
+}
+
+fn result_text(response: &serde_json::Value) -> &str {
+    response["result"]["content"][0]["text"]
+        .as_str()
+        .expect("text content block")
+}
+
+/// The stdio process has one session: `session_open` hands back its own handle
+/// (the same one every time), the handle is accepted as `session`, a different
+/// one is refused, and `session_close` refuses to end the process's session.
+#[tokio::test]
+async fn stdio_session_open_returns_the_process_sessions_stable_handle() {
+    let (mut reader, mut write, server_task) = spawn_raw_server();
+    send_line(
+        &mut write,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "server/discover",
+            "params": { "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            } }
+        }),
+    )
+    .await;
+    recv_line(&mut reader).await;
+
+    let open = call_line(
+        &mut write,
+        &mut reader,
+        2,
+        "session_open",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_ne!(open["result"]["isError"], true, "{open}");
+    let handle =
+        serde_json::from_str::<serde_json::Value>(result_text(&open)).expect("JSON")["session"]
+            .as_str()
+            .expect("session")
+            .to_owned();
+    let again = call_line(
+        &mut write,
+        &mut reader,
+        3,
+        "session_open",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(
+        result_text(&open),
+        result_text(&again),
+        "stable across calls"
+    );
+
+    let with_handle = call_line(
+        &mut write,
+        &mut reader,
+        4,
+        "whoami",
+        serde_json::json!({ "session": handle }),
+    )
+    .await;
+    assert!(
+        result_text(&with_handle).starts_with("User: testuser"),
+        "{with_handle}"
+    );
+
+    let foreign = call_line(
+        &mut write,
+        &mut reader,
+        5,
+        "whoami",
+        serde_json::json!({ "session": "mtui_s_someone-elses" }),
+    )
+    .await;
+    assert_eq!(foreign["result"]["isError"], true, "{foreign}");
+    assert!(
+        result_text(&foreign).contains("unknown or expired"),
+        "{foreign}"
+    );
+
+    let close = call_line(
+        &mut write,
+        &mut reader,
+        6,
+        "session_close",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(close["result"]["isError"], true, "{close}");
+
+    let info = call_line(
+        &mut write,
+        &mut reader,
+        7,
+        "session_info",
+        serde_json::json!({}),
+    )
+    .await;
+    let info: serde_json::Value = serde_json::from_str(result_text(&info)).expect("JSON");
+    assert_eq!(info["kind"], "process");
+    assert_eq!(info["transport"], "stdio");
+    assert!(
+        info["idle_remaining_s"].is_null(),
+        "nothing sweeps stdio: {info}"
+    );
+
+    drop(reader);
+    drop(write);
+    let _ = server_task.await;
+}

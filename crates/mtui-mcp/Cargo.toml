@@ -58,6 +58,7 @@ mtui-datasources = { workspace = true, optional = true }
 mtui-hosts = { workspace = true, optional = true }
 mtui-testreport = { workspace = true, optional = true }
 mtui-types = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 rmcp = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
@@ -115,6 +116,7 @@ mcp = [
   "dep:mtui-hosts",
   "dep:mtui-testreport",
   "dep:mtui-types",
+  "dep:rand",
   "dep:reqwest",
   "dep:rmcp",
   "dep:serde_json",
