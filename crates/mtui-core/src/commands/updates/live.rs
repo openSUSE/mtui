@@ -957,14 +957,28 @@ fn outcome(
             classified.untracked.reason.as_deref().unwrap_or("?")
         ));
     }
-    if s.cancelled || classified.untracked.status == untracked::Status::Cancelled {
+    let u = &classified.untracked;
+    let cancel = if s.cancelled {
         let read = format!("{} of {} shown {}", s.read, s.shown, noun(s.shown));
+        Some((
+            format!("live read cancelled after reading {read}"),
+            format!("cancelled after reading {read}"),
+        ))
+    } else if u.status == untracked::Status::Cancelled {
+        let what = format!(
+            "untracked list cancelled after listing {} open pull requests and reading {} of {} \
+             candidates",
+            u.open_read, u.read, u.candidates
+        );
+        Some((what.clone(), what))
+    } else {
+        None
+    };
+    if let Some((alone, among)) = cancel {
         if problems.is_empty() {
-            return Err(CommandError::Cancelled(format!(
-                "live read cancelled after reading {read}"
-            )));
+            return Err(CommandError::Cancelled(alone));
         }
-        problems.push(format!("cancelled after reading {read}"));
+        problems.push(among);
     }
     if problems.is_empty() {
         Ok(())
@@ -1008,12 +1022,12 @@ pub(super) async fn finish(session: &mut Session, listing: Listing<'_>) -> Comma
         ));
     } else {
         let found = untracked::find(session, groups, tracked, untracked::LIMITS).await;
-        classified.summary.cancelled |= found.cancelled;
         classify_untracked(&mut classified, found, &view, &untracked_embargo);
     }
+    let any_cancel = cancelled || classified.untracked.status == untracked::Status::Cancelled;
     // `--json` refuses `-F`, so only the text listing reads OBS fields.
     let field_failed = if !as_json && !specs.is_empty() && needs_obs {
-        enrich_fields(session, &mut classified.entries, cancelled).await?
+        enrich_fields(session, &mut classified.entries, any_cancel).await?
     } else {
         FieldFailures::default()
     };

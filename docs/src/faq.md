@@ -438,8 +438,9 @@ row, four rows at a time — and adds its `owner`, `gate`, `since`, `created` an
   listed apart under `Live read failed` with `?` and the reason; the list
   prints, then the command fails naming those rows. With `-F`, a row whose
   OBS fields cannot be read shows them `unavailable` and fails the command
-  after the listing too. A cancel prints the rows already read and starts no
-  `-F` read.
+  after the listing too. A cancel, of the shown rows or of the untracked list,
+  prints the rows already read and starts no `-F` read; the summary line says
+  the shown-row read was cancelled only when it was.
 - With `[gitea] pulls_repo` set, `--live` also lists the open pull requests
   of that repository that request the review of a judged group (the `-G`
   groups, else `qam-sle`; logins compare ignoring case) and that TeReGen's

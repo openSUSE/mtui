@@ -171,15 +171,13 @@ pub(super) struct Candidate {
 pub(super) struct Found {
     pub(super) summary: Untracked,
     pub(super) reads: Vec<Candidate>,
-    pub(super) cancelled: bool,
 }
 
 impl Found {
-    fn summary(summary: Untracked, cancelled: bool) -> Self {
+    fn summary(summary: Untracked) -> Self {
         Self {
             summary,
             reads: Vec::new(),
-            cancelled,
         }
     }
 }
@@ -339,13 +337,10 @@ pub(super) async fn find(
 ) -> Found {
     let repo = session.config.gitea_pulls_repo.clone();
     if repo.is_empty() {
-        return Found::summary(
-            Untracked::not_read(
-                "no [gitea] pulls_repo is set; set it to list the open pull requests TeReGen \
-                 has not ingested",
-            ),
-            false,
-        );
+        return Found::summary(Untracked::not_read(
+            "no [gitea] pulls_repo is set; set it to list the open pull requests TeReGen \
+             has not ingested",
+        ));
     }
     let groups = groups_for(filter);
     let mut summary = Untracked {
@@ -356,24 +351,24 @@ pub(super) async fn find(
     let cancel = session.cancel_token();
     if session.config.gitea_token.is_empty() {
         summary.fail("no [gitea] token is set");
-        return Found::summary(summary, false);
+        return Found::summary(summary);
     }
     let teregen = match teregen_client(session) {
         Ok(t) => t,
         Err(e) => {
             summary.fail(&e.to_string());
-            return Found::summary(summary, false);
+            return Found::summary(summary);
         }
     };
     let testing = match testing_list(&teregen, &cancel).await {
         Ok(Some(rows)) => rows,
         Ok(None) => {
             summary.status = Status::Cancelled;
-            return Found::summary(summary, true);
+            return Found::summary(summary);
         }
         Err(reason) => {
             summary.fail(&reason);
-            return Found::summary(summary, false);
+            return Found::summary(summary);
         }
     };
     tracked.extend(tracked_numbers(&testing));
@@ -381,7 +376,7 @@ pub(super) async fn find(
         Ok(h) => h,
         Err(e) => {
             summary.fail(&format!("could not build an HTTP client: {e}"));
-            return Found::summary(summary, false);
+            return Found::summary(summary);
         }
     };
     let gitea_url = session.config.gitea_url.clone();
@@ -394,11 +389,11 @@ pub(super) async fn find(
     match listed.end {
         End::Cancelled => {
             summary.status = Status::Cancelled;
-            return Found::summary(summary, true);
+            return Found::summary(summary);
         }
         End::Failed(reason) => {
             summary.fail(&reason);
-            return Found::summary(summary, false);
+            return Found::summary(summary);
         }
         End::Cut(reason) => cut.push(reason),
         End::NoLink if listed.total.is_none() => {
@@ -446,11 +441,7 @@ pub(super) async fn find(
     summary.not_read = numbers.len() - reads.len();
     if cancelled {
         summary.status = Status::Cancelled;
-        return Found {
-            summary,
-            reads,
-            cancelled,
-        };
+        return Found { summary, reads };
     }
     if summary.not_read > 0 {
         cut.push(format!(
@@ -462,11 +453,7 @@ pub(super) async fn find(
         summary.status = Status::Partial;
         summary.reason = Some(cut.join("; "));
     }
-    Found {
-        summary,
-        reads,
-        cancelled,
-    }
+    Found { summary, reads }
 }
 
 /// TeReGen's testing list for every assignee and every group: `Ok(None)` on a
