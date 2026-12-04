@@ -436,3 +436,38 @@ async fn job_groups_over_sixteen_mib_is_fetched() {
 
     assert!(groups.is_ok(), "{groups:?}");
 }
+
+#[tokio::test]
+#[serial_test::serial(openqa_config_env)]
+async fn job_groups_gzip_parses() {
+    let _env = ApiEnvGuard::new();
+    let server = MockServer::start().await;
+    let json = serde_json::to_vec(&serde_json::json!([
+        {"id": 1, "name": "SLE 15 SP5 Core Incidents", "template": "x"}
+    ]))
+    .unwrap();
+    Mock::given(method("GET"))
+        .and(path("/api/v1/job_groups"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .insert_header("content-encoding", "gzip")
+                .set_body_bytes(crate::gzip_util::gzip(&json)),
+        )
+        .mount(&server)
+        .await;
+
+    let transport =
+        mtui_datasources::HttpClient::openqa_transport(VerifyPolicy::Default(true)).unwrap();
+    let client =
+        mtui_datasources::build_openqa_client_with_transport(transport, &server.uri()).unwrap();
+
+    let groups = mtui_datasources::oqa_search::fetch_job_groups(&client)
+        .await
+        .expect("a gzip job_groups body parses");
+
+    assert!(
+        format!("{groups:?}").contains("SLE 15 SP5 Core Incidents"),
+        "{groups:?}"
+    );
+}

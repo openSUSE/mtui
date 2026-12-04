@@ -734,3 +734,28 @@ async fn read_artifact_keeps_a_dotted_slfo_id_intact() {
         .unwrap();
     assert_eq!(bytes, b"ok");
 }
+
+#[tokio::test]
+async fn gzip_document_is_decoded_and_its_etag_passed_through() {
+    let json = minimal_document(RRID);
+    let wire = crate::gzip_util::gzip(json.as_bytes());
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/reports/{RRID}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-encoding", "gzip")
+                .insert_header("etag", "\"abc\"")
+                .set_body_bytes(wire),
+        )
+        .mount(&server)
+        .await;
+
+    let fetch = client(&server).fetch_document(RRID, None).await.unwrap();
+    let DocumentFetch::Fresh { raw, etag, .. } = fetch else {
+        panic!("expected Fresh, got NotModified");
+    };
+    assert_eq!(etag.as_deref(), Some("\"abc\""));
+    assert_eq!(raw, json);
+}

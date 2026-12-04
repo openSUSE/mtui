@@ -5,14 +5,16 @@
 //! crate + its heavy deps are linked once, not once per file. Add new
 //! integration tests as a module here, not as a new top-level `tests/*.rs`.
 //!
-//! `log_capture` and `mock_agent` are shared test support rather than test
-//! modules: the former installs one process-global tracing subscriber, which
-//! cannot be done per file.
+//! `log_capture`, `mock_agent` and `gzip_util` are shared test support rather
+//! than test modules: `log_capture` installs one process-global tracing
+//! subscriber, which cannot be done per file.
 
 #[path = "gitea.rs"]
 mod gitea;
 #[path = "gitea_pulls.rs"]
 mod gitea_pulls;
+#[path = "gzip_util.rs"]
+mod gzip_util;
 #[path = "http_client.rs"]
 mod http_client;
 #[path = "keepalive_host.rs"]
