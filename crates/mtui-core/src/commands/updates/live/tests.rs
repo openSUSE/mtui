@@ -1377,6 +1377,78 @@ async fn a_cancel_between_pages_stops_the_listing() {
     }
 }
 
+/// One OBS row 11, its comments answering 500, and a listing whose page 2
+/// cancels the session.
+async fn untracked_cancel_after_shown_rows() -> (MockServer, Session, Buffer) {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([obs_row(11, &["qam-sle"])])).await;
+    mount_obs(&server, 11, "review", OPEN, 500).await;
+    let (mut session, buf) = untracked_session(&server);
+    let token = tokio_util::sync::CancellationToken::new();
+    session.set_cancel_token(token.clone());
+    Mock::given(method("GET"))
+        .and(path(PULLS))
+        .and(query_param("page", "2"))
+        .respond_with(CancelOnRequest { token })
+        .mount(&server)
+        .await;
+    mount_listing(
+        &server,
+        1,
+        2,
+        json!([open_pull(13, false, &["qam-sle-review"])]),
+        2,
+    )
+    .await;
+    (server, session, buf)
+}
+
+/// A cancel in the untracked list after every shown row was read starts no
+/// `-F` read, stays a cancel, and names the untracked list, not the rows.
+#[tokio::test]
+#[serial_test::serial(osc_config_env)]
+async fn a_cancel_in_the_untracked_list_starts_no_field_read() {
+    let (server, mut session, buf) = untracked_cancel_after_shown_rows().await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let _guard = NoOscrc::set_to(&write_oscrc(dir.path(), &server));
+    let err = run(&mut session, &["--live", "-F", "Comments"])
+        .await
+        .unwrap_err();
+    let out = buf.contents();
+    assert!(
+        !paths(&server)
+            .await
+            .contains(&"/comments/request/11".to_owned()),
+        "{out}"
+    );
+    assert!(
+        matches!(&err, CommandError::Cancelled(m)
+            if m == "untracked list cancelled after listing 1 open pull requests and \
+                     reading 0 of 0 candidates"),
+        "{err:?}"
+    );
+    assert_eq!(
+        out.lines().next(),
+        Some("live: read 1 of 1 shown row: 1 owed, 0 held, 0 given, 0 not concluded, 0 failed"),
+        "{out}"
+    );
+}
+
+/// `--json`'s `summary.cancelled` is the shown-row read's alone.
+#[tokio::test]
+#[serial_test::serial(osc_config_env)]
+async fn a_cancel_in_the_untracked_list_leaves_the_json_summary_uncancelled() {
+    let (server, mut session, buf) = untracked_cancel_after_shown_rows().await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let _guard = NoOscrc::set_to(&write_oscrc(dir.path(), &server));
+    let err = run(&mut session, &["--live", "--json"]).await.unwrap_err();
+    assert!(matches!(&err, CommandError::Cancelled(_)), "{err:?}");
+    let doc: Value = serde_json::from_str(&buf.contents()).unwrap();
+    assert_eq!(doc["summary"]["read"], 1, "{doc}");
+    assert_eq!(doc["summary"]["cancelled"], false, "{doc}");
+    assert_eq!(doc["untracked"]["status"], "cancelled", "{doc}");
+}
+
 /// The pages hold fewer pull requests than Gitea counts: the list is partial.
 #[tokio::test]
 async fn a_listing_short_of_its_total_is_partial() {
@@ -2365,7 +2437,6 @@ async fn a_cancel_during_the_reads_is_cancelled() {
         limits(30, 10, 10, 10_000),
     )
     .await;
-    assert!(found.cancelled);
     assert_eq!(found.summary.status, untracked::Status::Cancelled);
     assert_eq!(found.reads.len(), 1);
     assert_eq!(
