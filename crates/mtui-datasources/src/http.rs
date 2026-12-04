@@ -52,7 +52,8 @@ const READ_TIMEOUT: Duration = HTTP_TIMEOUT.1;
 pub const MAX_API_BODY: usize = 16 * 1024 * 1024;
 
 /// Maximum body size for an openQA API response: the `job_groups` list carries
-/// every group's YAML template and is about 19 MB on openqa.suse.de.
+/// every group's YAML template and is about 21 MB on openqa.suse.de (counted
+/// after gzip decoding).
 pub(crate) const MAX_OPENQA_BODY: usize = 64 * 1024 * 1024;
 
 /// Maximum body size for a bulk *download* (a `refhosts.yml` database or an
@@ -255,6 +256,8 @@ impl HttpClient {
         }
         let built = base_builder(self.verify.clone(), READ_TIMEOUT)?
             .redirect(reqwest::redirect::Policy::none())
+            // Repository size caps and compression sniffing apply to the bytes as served.
+            .no_gzip()
             .build()?;
         Ok(self.unredirected.get_or_init(|| built))
     }

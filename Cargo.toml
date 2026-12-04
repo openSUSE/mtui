@@ -240,7 +240,7 @@ reedline = "0.53"
 # regex — SMELT testplatform grammar parsing (refhost Attributes::from_testplatform)
 regex = "1"
 # http
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "gzip", "http2"] }
 # mcp. `server` for the ServerHandler surface + model types;
 # `transport-io` for the stdio runner; `transport-async-rw` for the
 # in-memory duplex round-trip test. No `macros` — tools are synthesised from the

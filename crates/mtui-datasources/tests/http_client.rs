@@ -3,6 +3,7 @@
 //! Exercises the `get_bytes` group against a real HTTP transport (`wiremock`):
 //! a 2xx returns the body bytes, a non-2xx surfaces as an error.
 
+use crate::gzip_util::gzip;
 use mtui_datasources::{HttpClient, HttpError, VerifyPolicy};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -219,4 +220,78 @@ async fn credentialed_redirect_target_never_reaches_a_status_error() {
         msg.contains("404"),
         "the status must survive the URL strip: {msg}"
     );
+}
+
+// --- Gzip response bodies ---
+
+#[tokio::test]
+async fn get_bytes_decodes_a_gzip_body() {
+    let server = MockServer::start().await;
+    let json = br#"{"jobs":[1,2,3]}"#.to_vec();
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-encoding", "gzip")
+                .set_body_bytes(gzip(&json)),
+        )
+        .mount(&server)
+        .await;
+
+    let out = client()
+        .get_bytes(&format!("{}/api", server.uri()))
+        .await
+        .expect("a gzip body is decoded");
+
+    assert_eq!(out, json);
+}
+
+#[tokio::test]
+async fn request_advertises_gzip() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(wiremock::matchers::header("accept-encoding", "gzip"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"ok".to_vec()))
+        .mount(&server)
+        .await;
+
+    let out = client()
+        .get_bytes(&format!("{}/api", server.uri()))
+        .await
+        .expect("the request advertises gzip");
+
+    assert_eq!(out, b"ok");
+}
+
+/// The cap bounds what the caller receives, not what crossed the wire, so a
+/// compressed bomb cannot slip under it.
+#[tokio::test]
+async fn gzip_cap_counts_decompressed_bytes() {
+    let server = MockServer::start().await;
+    let zeros = vec![0u8; 1024 * 1024];
+    let wire = gzip(&zeros);
+    assert!(wire.len() < 64 * 1024, "the bomb must fit under the cap");
+    Mock::given(method("GET"))
+        .and(path("/bomb"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-encoding", "gzip")
+                .set_body_bytes(wire),
+        )
+        .mount(&server)
+        .await;
+
+    let err = client()
+        .get_bytes_capped(&format!("{}/bomb", server.uri()), 64 * 1024)
+        .await
+        .expect_err("the decompressed body is over the cap");
+
+    match err {
+        HttpError::BodyTooLarge { limit, seen } => {
+            assert_eq!(limit, 64 * 1024);
+            assert_eq!(seen, None, "a decoded body has no honest length up front");
+        }
+        other => panic!("expected BodyTooLarge, got {other:?}"),
+    }
 }

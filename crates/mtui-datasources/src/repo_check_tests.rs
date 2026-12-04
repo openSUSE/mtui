@@ -391,3 +391,30 @@ async fn a_served_bomb_under_the_wire_cap_is_no_answer() {
         RepoCheck::NoAnswer(NoAnswer::Primary(PrimaryError::TooLarge(BIG)))
     );
 }
+
+#[tokio::test]
+async fn gz_primary_with_content_encoding_is_capped_as_served() {
+    let wire = gzip(PRIMARY.as_bytes());
+    let max_primary = wire.len() + 16;
+    assert!(
+        PRIMARY.len() > max_primary,
+        "the fixture must unpack past the cap for this test to discriminate"
+    );
+    let server = MockServer::start().await;
+    serve(&server, "/repodata/repomd.xml", REPOMD.as_bytes().to_vec()).await;
+    Mock::given(method("GET"))
+        .and(path("/repodata/00-primary.xml.gz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-encoding", "gzip")
+                .set_body_bytes(wire),
+        )
+        .mount(&server)
+        .await;
+    let limits = CheckLimits {
+        max_primary,
+        ..CheckLimits::default()
+    };
+    let got = check_with(&client(), &server.uri(), &Listed::new(), &limits).await;
+    assert_eq!(got.status(), RepoStatus::Ok, "{got:?}");
+}
