@@ -18,7 +18,7 @@ use mtui_config::Config;
 use mtui_types::report_document::{DocumentError, ReportDocument, parse_and_warn_on_dropped_keys};
 use mtui_types::sanitize::sanitize_external;
 use reqwest::StatusCode;
-use reqwest::header::{CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, RANGE};
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, RANGE};
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -440,7 +440,13 @@ impl TeregenV2 {
             urlencoding::encode(dir),
             urlencoding::encode(name)
         );
-        let mut request = self.http.inner().get(&url).timeout(HTTP_TIMEOUT.1);
+        // Identity keeps the read bounded by wire bytes, and a ranged slice decodable.
+        let mut request = self
+            .http
+            .inner()
+            .get(&url)
+            .timeout(HTTP_TIMEOUT.1)
+            .header(ACCEPT_ENCODING, "identity");
         if max_bytes > 0 {
             request = request.header(RANGE, format!("bytes=0-{max_bytes}"));
         }
