@@ -602,6 +602,7 @@ async fn read_artifact_sends_a_range_one_byte_past_the_cap() {
     Mock::given(method("GET"))
         .and(path(artifact_path(RRID, "uploads", "h1.log")))
         .and(header("range", "bytes=0-4"))
+        .and(header("accept-encoding", "identity"))
         .respond_with(ResponseTemplate::new(206).set_body_bytes(b"abcde".to_vec()))
         .expect(1)
         .mount(&server)
@@ -631,6 +632,11 @@ async fn read_artifact_with_no_cap_sends_no_range() {
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 1);
     assert!(!requests[0].headers.contains_key("range"));
+    assert_eq!(
+        requests[0].headers.get("accept-encoding").unwrap(),
+        "identity",
+        "an uncapped read must not be decoded either"
+    );
 }
 
 #[tokio::test]
