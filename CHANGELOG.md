@@ -10,6 +10,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `report_check` gains three policy warnings: `softfail-unexplained` (an
+  openQA softfail in an evidence field whose paragraph does not name its
+  module and its reason), `leftover-unchecked` (a package the update added
+  to a host that quotes a cleanup, not shown gone by a query or a
+  leftover check after it) and `trigger-without-reproducer` (`reproducer`
+  false while the bug's title or L3 summary says what triggers it; nothing
+  is fetched). An install-only openQA job outside `testing.openqa.install`
+  is still not judged: the document cannot tell one apart.
 - `report_check` reads the evidence a report quotes. On the local copy each
   block a log reference wrote is compared with the command protocol entry it
   names: another command, or an edited output, stderr, exit code or runtime,

@@ -984,16 +984,41 @@ and nothing is written there.
   beside at least one quoted command), `reproducer-unclaimed` (an issue's
   `reproducer` `false` while its L3 record names a reproducer; nothing is
   fetched, so a trigger described only in the bug tracker goes unseen),
+  `trigger-without-reproducer` (an issue's `reproducer` `false`, where
+  `reproducer-unclaimed` does not apply, while its title or L3 summary
+  holds the word `when`, `whenever` or `upon`, or `triggered by`; the
+  document holds no bug description, so only those two are read),
   `not-on-host-form` (a line starting `Not on host` that is not the fixed
   form above), `not-on-host-ran` (a gap line on a version and architecture
   an install check row ran on), `install-only-cover` (a gap line whose
   cover is one of the jobs in `testing.openqa.install`, which install and
-  test nothing), `openqa-claim-without-job` (a prose line in an evidence
+  test nothing; any other job is not judged, since the document records no
+  test name that would tell an install-only job apart),
+  `openqa-claim-without-job` (a prose line in an evidence
   field that says openQA `passed`, `green`, `covered`, `covers` or
   `succeeded` while neither it nor another line of its paragraph, up to a
   blank line, names a job: a `/tests/<n>` URL, a `t<n>` word, or `job`,
   `jobs`, `job id` or `openQA` followed by `<n>` or `#<n>`; a bare number,
-  such as a date, a build or a `bsc#` id, is none), `unshown-script` (a quoted
+  such as a date, a build or a `bsc#` id, is none), `softfail-unexplained`
+  (a paragraph of an evidence field, its prose lines up to a blank line or
+  a block, with a word starting `softfail` or `soft-fail` that none of
+  `no`, `0`, `zero`, `not` or `without` precedes within three words, that
+  does not name both the module, as a word holding `_` or `/` such as
+  `zypper_lr` or `console/zypper_ref` (not a path, URL or architecture), or
+  as `module` or `modules` next to a word holding `-` or a digit or next to
+  a `:`, and the reason, as `because`,
+  `reason`, `due to`, `caused by`, `known issue` or a `bsc#`, `boo#`,
+  `bnc#`, `bug#` or `poo#` id that is a non-zero number),
+  `leftover-unchecked` (a host with an install check row that quotes a
+  cleanup, where a package in the row's `after` and not its `before`, one
+  the update added, is not shown gone by a block of that host after its
+  last cleanup: an `rpm` command, such as `rpm -q`, naming it, or it with
+  an architecture suffix such as `.x86_64`, that prints `package <name> is
+  not installed`; a `zypper search` (or `se`) with `-i` or
+  `--installed-only` naming it that prints `No matching items found`; an
+  `rpm -qa | grep <name>` that printed nothing and exited 1; or a script
+  whose name holds `leftover` or `baseline`, which counts for every
+  package), `unshown-script` (a quoted
   command that runs a file under `/tmp/` or `/var/tmp/`, directly or
   through `sh`, `bash`, `python*`, `perl`, `ruby` or `source`, with no
   quoted `cat` of a file of that name and no fenced listing under a line
@@ -1012,9 +1037,8 @@ and nothing is written there.
   flag such as `curl -u user:pass`, `sshpass -p pass` or `mysql -ppass` is
   not read) and `placeholder-bug-id` (an issue key
   or a `bsc#`, `boo#`, `bnc#`, `bug#` or `poo#` id in the tester's text
-  that is not a non-zero number, such as `bsc#TBD`). A softfail's module
-  and reason, and a leftover check after the cleanup, are not judged. Every
-  finding that quotes a line of the report masks such values the same way.
+  that is not a non-zero number, such as `bsc#TBD`). Every finding that
+  quotes a line of the report masks such values the same way.
 
   The workflow is the loaded template's, set at load: auto for `load_template
   -a`, switched to manual when the QEM Dashboard has no install results (or
