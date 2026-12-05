@@ -1748,6 +1748,11 @@ impl Session {
         let mut target = if let Some(conn) = injected {
             Target::with_connection_and_config(config, host.clone(), TargetState::Enabled, conn)
         } else {
+            #[cfg(test)]
+            assert!(
+                host.ends_with(".invalid") || host.starts_with("127.0.0.1:"),
+                "test dialled real host {host}: inject a mock or use a .invalid name"
+            );
             Target::new(config, host.clone(), TargetState::Enabled)
         };
         target.set_rrid(rrid.to_owned());
@@ -3081,12 +3086,18 @@ mod tests {
     /// materializes it into a fresh temp dir; the returned dir must outlive
     /// the session under test.
     fn config_with_path_refhosts() -> (tempfile::TempDir, Config) {
+        config_with_refhosts_yml(mtui_types::fixtures::REFHOSTS_YML)
+    }
+
+    /// [`config_with_path_refhosts`] over hosts that fail DNS immediately; `tag`
+    /// must be unique per test.
+    fn config_with_unreachable_refhosts(tag: &str) -> (tempfile::TempDir, Config) {
+        config_with_refhosts_yml(&crate::commands::testkit::unreachable_refhosts(tag))
+    }
+
+    fn config_with_refhosts_yml(yml: &str) -> (tempfile::TempDir, Config) {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("refhosts.yml"),
-            mtui_types::fixtures::REFHOSTS_YML,
-        )
-        .unwrap();
+        std::fs::write(dir.path().join("refhosts.yml"), yml).unwrap();
         let mut c = Config::default();
         c.refhosts_resolvers = "path".to_owned();
         c.refhosts_path = dir.path().join("refhosts.yml");
@@ -3717,7 +3728,7 @@ mod tests {
     /// path is exercised.
     #[tokio::test]
     async fn add_testplatform_hosts_resolves_and_connects() {
-        let (_refhosts_dir, refhosts_config) = config_with_path_refhosts();
+        let (_refhosts_dir, refhosts_config) = config_with_unreachable_refhosts("session-resolves");
         let mut s = Session::new(refhosts_config, false);
         seed_active_report(
             &mut s,

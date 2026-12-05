@@ -171,19 +171,25 @@ mod tests {
     use mtui_types::enums::TargetState;
     use mtui_types::hostlog::CommandLog;
 
-    use crate::commands::testkit::{matches, session_with_hosts};
+    use crate::commands::testkit::{matches, session_with_hosts, unreachable_refhosts};
 
     /// Points the session's config at a live copy of the
     /// `mtui_types::fixtures` inventory through the offline `path` refhosts
     /// resolver (no network). Returns the temp dir holding that copy, which
     /// must outlive the session under test.
     fn use_path_refhosts(session: &mut Session) -> tempfile::TempDir {
+        use_refhosts_yml(session, mtui_types::fixtures::REFHOSTS_YML)
+    }
+
+    /// [`use_path_refhosts`] over hosts that fail DNS immediately; `tag` must be
+    /// unique per test.
+    fn use_unreachable_refhosts(session: &mut Session, tag: &str) -> tempfile::TempDir {
+        use_refhosts_yml(session, &unreachable_refhosts(tag))
+    }
+
+    fn use_refhosts_yml(session: &mut Session, yml: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("refhosts.yml"),
-            mtui_types::fixtures::REFHOSTS_YML,
-        )
-        .unwrap();
+        std::fs::write(dir.path().join("refhosts.yml"), yml).unwrap();
         session.config.refhosts_resolvers = "path".to_owned();
         session.config.refhosts_path = dir.path().join("refhosts.yml");
         dir
@@ -362,7 +368,7 @@ mod tests {
     #[tokio::test]
     async fn no_target_resolves_testplatforms() {
         let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
-        let _refhosts_dir = use_path_refhosts(&mut session);
+        let _refhosts_dir = use_unreachable_refhosts(&mut session, "addhost-resolves");
         set_testplatforms(&mut session, &["base=sles(major=15,minor=5);arch=[x86_64]"]);
         let args = matches(&AddHost, &[]);
         AddHost.call(&mut session, &args).await.unwrap();
@@ -394,7 +400,7 @@ mod tests {
     #[tokio::test]
     async fn no_target_names_testplatform_arch_without_refhost() {
         let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
-        let _refhosts_dir = use_path_refhosts(&mut session);
+        let _refhosts_dir = use_unreachable_refhosts(&mut session, "addhost-arch");
         let tp = "base=sles(major=15,minor=5);arch=[aarch64,s390x]";
         set_testplatforms(&mut session, &[tp]);
         let args = matches(&AddHost, &[]);
