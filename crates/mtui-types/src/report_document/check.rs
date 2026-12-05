@@ -89,6 +89,8 @@ pub enum FindingCode {
     FixedWithoutBeforeAfter,
     /// `reproducer` false while the L3 record names one.
     ReproducerUnclaimed,
+    /// `reproducer` false while the bug's title or L3 summary names a trigger.
+    TriggerWithoutReproducer,
     /// A `Not on host` line not in the fixed form.
     NotOnHostForm,
     /// A `Not on host` line on a slot an install check ran on.
@@ -97,6 +99,10 @@ pub enum FindingCode {
     InstallOnlyCover,
     /// An openQA result claimed without a job id.
     OpenqaClaimWithoutJob,
+    /// An openQA softfail claimed without its module or its reason.
+    SoftfailUnexplained,
+    /// A package the update added not shown gone after the host's cleanup.
+    LeftoverUnchecked,
     /// A script run from a scratch directory whose source is not shown.
     UnshownScript,
     /// A literal password, token or key in the report.
@@ -108,7 +114,7 @@ pub enum FindingCode {
 impl FindingCode {
     /// Every code, errors first.
     #[cfg(test)]
-    const ALL: [Self; 27] = [
+    const ALL: [Self; 30] = [
         Self::Unanswered,
         Self::MissingSection,
         Self::Contradiction,
@@ -129,10 +135,13 @@ impl FindingCode {
         Self::FlagConflict,
         Self::FixedWithoutBeforeAfter,
         Self::ReproducerUnclaimed,
+        Self::TriggerWithoutReproducer,
         Self::NotOnHostForm,
         Self::NotOnHostRan,
         Self::InstallOnlyCover,
         Self::OpenqaClaimWithoutJob,
+        Self::SoftfailUnexplained,
+        Self::LeftoverUnchecked,
         Self::UnshownScript,
         Self::SecretInText,
         Self::PlaceholderBugId,
@@ -161,10 +170,13 @@ impl FindingCode {
             | Self::FlagConflict
             | Self::FixedWithoutBeforeAfter
             | Self::ReproducerUnclaimed
+            | Self::TriggerWithoutReproducer
             | Self::NotOnHostForm
             | Self::NotOnHostRan
             | Self::InstallOnlyCover
             | Self::OpenqaClaimWithoutJob
+            | Self::SoftfailUnexplained
+            | Self::LeftoverUnchecked
             | Self::UnshownScript
             | Self::SecretInText
             | Self::PlaceholderBugId => FindingSeverity::Warning,
@@ -196,10 +208,13 @@ impl FindingCode {
             Self::FlagConflict => "flag-conflict",
             Self::FixedWithoutBeforeAfter => "fixed-without-before-after",
             Self::ReproducerUnclaimed => "reproducer-unclaimed",
+            Self::TriggerWithoutReproducer => "trigger-without-reproducer",
             Self::NotOnHostForm => "not-on-host-form",
             Self::NotOnHostRan => "not-on-host-ran",
             Self::InstallOnlyCover => "install-only-cover",
             Self::OpenqaClaimWithoutJob => "openqa-claim-without-job",
+            Self::SoftfailUnexplained => "softfail-unexplained",
+            Self::LeftoverUnchecked => "leftover-unchecked",
             Self::UnshownScript => "unshown-script",
             Self::SecretInText => "secret-in-text",
             Self::PlaceholderBugId => "placeholder-bug-id",
