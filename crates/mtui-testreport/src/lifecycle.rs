@@ -502,6 +502,21 @@ fn unfinished_message(outcome: &RegenOutcome) -> String {
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 const POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Test-only override for [`poll_interval`], in ms; scoped, so it cannot
+    /// leak into a sibling test.
+    static POLL_INTERVAL_MS: u64;
+}
+
+fn poll_interval() -> std::time::Duration {
+    #[cfg(test)]
+    if let Ok(ms) = POLL_INTERVAL_MS.try_with(|ms| *ms) {
+        return std::time::Duration::from_millis(ms);
+    }
+    POLL_INTERVAL
+}
+
 /// Calls `fetch` again every [`POLL_INTERVAL`] while TeReGen answers that it is
 /// generating or busy, until [`POLL_TIMEOUT`] has passed or `cancel` fires.
 async fn fetch_while_busy<T, F, Fut>(
@@ -523,7 +538,7 @@ where
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => return Err(LoadCancelled::Document),
-                    () = tokio::time::sleep(POLL_INTERVAL) => {}
+                    () = tokio::time::sleep(poll_interval()) => {}
                 }
             }
             other => return Ok(other),
@@ -839,9 +854,7 @@ mod ingest_tests {
     }
 
     /// The bounded backoff: a `503` followed by a `200` must be
-    /// retried, not refused immediately. Real-time bound by one
-    /// `POLL_INTERVAL` sleep (~5s) — the single test in this file that pays
-    /// that cost.
+    /// retried, not refused immediately. The poll interval is shrunk to 10 ms.
     #[tokio::test]
     async fn load_via_document_retries_past_a_single_generating_response() {
         let server = MockServer::start().await;
@@ -858,16 +871,20 @@ mod ingest_tests {
 
         let config = config_for(&server);
         let mut report = obs_report(&config);
-        load_via_document(
-            &mut report,
-            &rrid(),
-            &config,
-            &trpath,
-            None,
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+        POLL_INTERVAL_MS
+            .scope(
+                10,
+                load_via_document(
+                    &mut report,
+                    &rrid(),
+                    &config,
+                    &trpath,
+                    None,
+                    &CancellationToken::new(),
+                ),
+            )
+            .await
+            .unwrap();
 
         assert_eq!(report.base().document.as_ref().unwrap().id, RRID_STR);
         assert_eq!(report.base().path.as_deref(), Some(trpath.as_path()));
@@ -892,16 +909,20 @@ mod ingest_tests {
         let trpath = dir.path().join("log");
         let config = config_for(&server);
         let mut report = obs_report(&config);
-        load_via_document(
-            &mut report,
-            &rrid(),
-            &config,
-            &trpath,
-            None,
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+        POLL_INTERVAL_MS
+            .scope(
+                10,
+                load_via_document(
+                    &mut report,
+                    &rrid(),
+                    &config,
+                    &trpath,
+                    None,
+                    &CancellationToken::new(),
+                ),
+            )
+            .await
+            .unwrap();
 
         assert_eq!(report.base().document.as_ref().unwrap().id, RRID_STR);
     }
