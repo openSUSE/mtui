@@ -985,6 +985,11 @@ type Connector = fn(&mtui_config::Config, &str) -> Target;
 
 /// The production [`Connector`]: a real SSH target.
 fn ssh_target(config: &mtui_config::Config, name: &str) -> Target {
+    #[cfg(test)]
+    assert!(
+        name.ends_with(".invalid") || name.starts_with("127.0.0.1:"),
+        "test dialled real host {name}: inject a mock or use a .invalid name"
+    );
     Target::new(config, name.to_owned(), TargetState::Enabled)
 }
 
@@ -1975,14 +1980,14 @@ default:
     #[tokio::test]
     async fn free_window_reports_pre_window_totals() {
         use crate::commands::testkit::matches;
-        // Tiny inventory so the --free probes fail fast (unresolvable names);
+        // Tiny inventory so the --free probes fail fast (`.invalid` names);
         // windowing must happen before probing and the footer must still name
         // the pre-window matched total. A pure window emits only the probe
         // note, never a truncation notice with fabricated anomaly counts.
         let mut yaml = String::from("default:\n");
         for i in 0..5 {
             yaml.push_str(&format!(
-                "  - name: host-{i:03}\n    arch: x86_64\n    product:\n      name: sles\n      version:\n        major: 15\n        minor: 6\n"
+                "  - name: host-{i:03}.invalid\n    arch: x86_64\n    product:\n      name: sles\n      version:\n        major: 15\n        minor: 6\n"
             ));
         }
         let (mut session, buf, _dir) = session_with_refhosts_file(&yaml);
@@ -2024,7 +2029,7 @@ default:
         let mut yaml = String::from("default:\n");
         for i in 0..150 {
             yaml.push_str(&format!(
-                "  - name: host-{i:03}\n    arch: x86_64\n    product:\n      name: sles\n      version:\n        major: 15\n        minor: 6\n"
+                "  - name: host-{i:03}.invalid\n    arch: x86_64\n    product:\n      name: sles\n      version:\n        major: 15\n        minor: 6\n"
             ));
         }
         let (mut session, buf, _dir) = session_with_refhosts_file(&yaml);
