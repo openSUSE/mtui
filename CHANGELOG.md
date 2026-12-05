@@ -17,7 +17,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   template never had, is a `log-unverified` warning. The blocks of a host
   whose log is empty or matches none of them (after a restart), of a
   template with no host yet, and of the server copy are counted as not
-  compared, never as clean. New warnings on either copy:
+  compared, never as clean; on the local copy each such host is also a
+  `log-unverified` warning. New warnings on either copy:
   `unreferenced-evidence`, `run-order`, `borrowed-evidence`,
   `teardown-evidence`, `no-final-health-check`, `slot-owed` and
   `flag-conflict`; a `slot-owed` slot on an architecture in the new `[lint]

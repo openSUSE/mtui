@@ -500,6 +500,49 @@ mod tests {
         );
     }
 
+    /// Quoted blocks no log can be compared with are counted. Mutation
+    /// caught: skipping a host's blocks without a finding, which leaves the
+    /// count line clean.
+    #[tokio::test]
+    async fn blocks_not_compared_with_the_protocol_are_counted() {
+        let server = MockServer::start().await;
+        let (_dir, store_file) = store_path();
+        mount_auth_success(&server).await;
+        let doc_id = "SUSE:Maintenance:99999:999999";
+        let mut v: serde_json::Value = serde_json::from_str(mtui_types::fixtures::MAXIMAL).unwrap();
+        v["testing"]["regression"]["comment"] = serde_json::json!(
+            "```text\nh1 (log:h1:1)\n$ uname -r\n6.4.0\n[exit code 0, runtime 1 s]\n```"
+        );
+        let doc: ReportDocument = v.to_string().parse().unwrap();
+        Mock::given(method("PUT"))
+            .and(wpath(format!("/reports/{doc_id}")))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .set_body_string(serde_json::to_string(&doc).unwrap())
+                    .insert_header("etag", "\"fresh\""),
+            )
+            .mount(&server)
+            .await;
+
+        let (mut session, buf) = session_with_hosts(doc_id, &["h1"], "ok");
+        let tmp = set_bare_report_wd(&mut session);
+        session.config.install_logs = "install_logs".into();
+        std::fs::write(tmp.path().join("install_logs"), b"not a directory").unwrap();
+        session.metadata_mut().base_mut().document = Some(doc);
+        session.metadata_mut().base_mut().document_etag = Some("\"stale\"".to_owned());
+        session.metadata_mut().base_mut().workflow = mtui_types::Workflow::Manual;
+        let client = teregen_v2_client(&server, store_file);
+        commit_document(&mut session, &client).await.unwrap();
+
+        let out = buf.contents();
+        // The plural test's findings, and h1's block that no log holds.
+        assert!(
+            out.lines()
+                .any(|l| l == "report_check: 1 errors, 5 warnings"),
+            "{out}"
+        );
+    }
+
     #[tokio::test]
     async fn document_path_412_errors_and_leaves_document_unchanged() {
         let server = MockServer::start().await;

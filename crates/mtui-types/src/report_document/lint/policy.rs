@@ -149,10 +149,32 @@ pub(super) fn paragraph_has_job_id(pieces: &[Piece<'_>], at: usize) -> bool {
         .any(|p| matches!(p, Piece::Line(l) if has_job_id(l)))
 }
 
-/// Whether `line` holds a run of at least five digits, as an openQA job id.
+/// Whether `line` names an openQA job: a `/tests/<n>` URL, a `t<n>` word,
+/// or `job`, `jobs`, `job id` or `openQA` followed by `<n>` or `#<n>`. A
+/// bare number, such as a date, a build or a tracker id, is none.
 pub(super) fn has_job_id(line: &str) -> bool {
-    line.split(|c: char| !c.is_ascii_digit())
-        .any(|run| run.len() >= 5)
+    let lower = line.to_lowercase();
+    let digits = |w: &str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit());
+    if lower
+        .match_indices("/tests/")
+        .any(|(at, p)| lower[at + p.len()..].starts_with(|c: char| c.is_ascii_digit()))
+    {
+        return true;
+    }
+    let words: Vec<&str> = lower
+        .split(|c: char| c.is_whitespace() || ",.;:()[]".contains(c))
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().enumerate().any(|(i, w)| {
+        let named = || {
+            let rest = &words[i + 1..];
+            let rest = rest.strip_prefix(&["id"]).unwrap_or(rest);
+            rest.first()
+                .is_some_and(|n| digits(n.strip_prefix('#').unwrap_or(n)))
+        };
+        w.strip_prefix('t').is_some_and(digits)
+            || (matches!(*w, "job" | "jobs" | "openqa") && named())
+    })
 }
 
 /// The path a command runs from a scratch directory, if it runs one.
@@ -392,8 +414,34 @@ mod tests {
             codes(&v),
             [(FindingCode::OpenqaClaimWithoutJob, REGRESSION.to_owned())]
         );
-        let v = with_regression_line("openQA passed: job 1234568.");
-        assert_eq!(codes(&v), []);
+        for line in [
+            "openQA passed: job 1234568.",
+            "openQA passed: https://openqa.suse.de/tests/1234568",
+            "openQA passed (t1234568).",
+            "openQA job id 1234568 passed.",
+            "openQA job #1234568 passed.",
+            "openQA 1234568 passed.",
+        ] {
+            assert_eq!(codes(&with_regression_line(line)), [], "{line}");
+        }
+    }
+
+    /// Mutation caught: taking any long digit run for a job id.
+    #[test]
+    fn a_tracker_id_date_or_build_is_no_job_id() {
+        for line in [
+            "openQA passed, see bsc#1234567.",
+            "openQA passed for boo#1234567 and bnc#1234567.",
+            "openQA passed (jsc#PED-12345, CVE-2026-12345).",
+            "openQA passed on 20261204.",
+            "openQA passed on build 20261204.1.",
+        ] {
+            assert_eq!(
+                codes(&with_regression_line(line)),
+                [(FindingCode::OpenqaClaimWithoutJob, REGRESSION.to_owned())],
+                "{line}"
+            );
+        }
     }
 
     #[test]

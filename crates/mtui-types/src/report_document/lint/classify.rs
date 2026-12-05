@@ -9,20 +9,68 @@ pub(super) enum Class {
     Health,
 }
 
-/// The simple commands of `line`: split on `;`, `&&`, `||` and `|`, each as
-/// words, with `sudo`, `env` and leading assignments dropped.
+/// The simple commands of `line`: split on unquoted `;`, `&&`, `||` and
+/// `|`, each as words, with `sudo`, `env` and leading assignments dropped,
+/// and the script of `sh -c`/`bash -c` read as commands of its own.
 pub(super) fn simple_commands(line: &str) -> Vec<Vec<String>> {
-    line.split([';', '|', '&'])
-        .map(|part| {
-            let words = shlex::split(part)
-                .unwrap_or_else(|| part.split_whitespace().map(str::to_owned).collect());
-            words
+    unquoted_parts(line)
+        .into_iter()
+        .flat_map(|part| {
+            let words: Vec<String> = shlex::split(part)
+                .unwrap_or_else(|| part.split_whitespace().map(str::to_owned).collect())
                 .into_iter()
                 .skip_while(|w| w == "sudo" || w == "env" || is_assignment(w))
-                .collect::<Vec<String>>()
+                .collect();
+            match shell_script(&words) {
+                Some(script) => simple_commands(script),
+                None => vec![words],
+            }
         })
         .filter(|words| !words.is_empty())
         .collect()
+}
+
+/// `line` cut at every `;`, `|` and `&` outside quotes, so an operator
+/// inside a quoted word stays in it.
+fn unquoted_parts(line: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut start, mut quote, mut escaped) = (0, None, false);
+    for (at, c) in line.char_indices() {
+        match (quote, c) {
+            _ if escaped => escaped = false,
+            (Some('\''), '\'') => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => escaped = true,
+            (Some('"'), '"') => quote = None,
+            (None, '\'' | '"') => quote = Some(c),
+            (None, ';' | '|' | '&') => {
+                parts.push(&line[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&line[start..]);
+    parts
+}
+
+/// The script string of `sh -c <script>` or `bash -c <script>`, the `c` perhaps
+/// in a cluster such as `-lc`; `-o <name>` and `+o <name>` before it are skipped.
+fn shell_script(words: &[String]) -> Option<&str> {
+    if !matches!(basename(words.first()?), "sh" | "bash") {
+        return None;
+    }
+    let mut args = words[1..].iter();
+    while let Some(arg) = args.next() {
+        if arg == "-o" || arg == "+o" {
+            args.next();
+        } else if short_flag(arg, 'c') {
+            return args.next().map(String::as_str);
+        } else if !arg.starts_with(['-', '+']) {
+            return None;
+        }
+    }
+    None
 }
 
 pub(super) fn is_assignment(word: &str) -> bool {
@@ -174,5 +222,39 @@ mod tests {
             classify(&["zypper -n rr r", "zypper -n in -l -y -t patch P"]),
             Some(Class::Update)
         );
+    }
+
+    /// Mutations caught: splitting before tokenizing, not reading the script
+    /// `sh -c` runs, and taking an `-o`/`+o` option's name for the script.
+    #[test]
+    fn a_quoted_operator_stays_in_its_word_and_sh_c_is_read() {
+        assert_eq!(
+            simple_commands(r#"grep -E "a|b" f; echo 'x && y'|wc -l"#),
+            [
+                vec!["grep", "-E", "a|b", "f"],
+                vec!["echo", "x && y"],
+                vec!["wc", "-l"]
+            ]
+        );
+        for (cmd, want) in [
+            (r#"bash -c "zypper -n rm x""#, Some(Class::Cleanup)),
+            (
+                "sudo sh -c 'uname -r; zypper -n rr r'",
+                Some(Class::Cleanup),
+            ),
+            (r#"bash -lc "zypper -n patch""#, Some(Class::Update)),
+            (
+                r#"bash -o pipefail -c "zypper -n rm x""#,
+                Some(Class::Cleanup),
+            ),
+            (
+                r#"sh +o errexit -e -c "zypper -n rr r""#,
+                Some(Class::Cleanup),
+            ),
+            (r#"echo "zypper -n rm x""#, None),
+            (r#"bash ./t.sh -c "zypper -n rm x""#, None),
+        ] {
+            assert_eq!(classify(&[cmd]), want, "{cmd}");
+        }
     }
 }

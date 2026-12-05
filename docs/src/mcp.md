@@ -908,7 +908,8 @@ and nothing is written there.
   line is `<host> (log:<host>:<n>)` and whose second starts with `$ `. Only
   on the `local` copy, each such block is compared with entry `<n>` of the
   loaded template's command protocol for that host (a disabled or removed
-  host's too; a short host name finds its full one): `log-mismatch` (an
+  host's too; a short host name without a dot finds the full name it
+  begins, while two dotted names or IP addresses must be equal): `log-mismatch` (an
   **error**: the block's `$` line is not the entry's command, or its output,
   stderr, exit code or runtime differ from the entry under every trim its own
   `[... <n> lines cut by mtui ...]` markers describe) and `log-unverified` (a
@@ -921,9 +922,11 @@ and nothing is written there.
   holds other commands: the blocks of a host whose log is empty, every
   block while the template has no host and no retained log yet, and every
   block of a host whose log matches none of them, are not compared; once one block of a host
-  matches, every other block of that host is judged as above. The `server`
-  copy is never compared. The reply says how many blocks were not compared
-  and why, and never reads that as clean.
+  matches, every other block of that host is judged as above. Each host
+  whose blocks are not compared is one `log-unverified` warning per reason,
+  naming the host, the reason and how many blocks, so `commit`'s count
+  shows it. The `server` copy is never compared. The reply says how many
+  blocks were not compared and why, and never reads that as clean.
   Warnings on either copy, in the evidence fields, which are each issue's
   `comment` and the `comment` of `testing.install` and `testing.regression`
   (the kernel export's block left out): `run-order` (one host's blocks
@@ -940,9 +943,11 @@ and nothing is written there.
   `testing.install.checks` with no quoted rollback or no quoted cleanup
   block of its own) and `no-final-health-check` (a host with a quoted
   rollback or cleanup whose highest-numbered quoted entry is not a health
-  check); both take a short host name and its full one as one host. The
+  check); both take a short host name and its full one as one host, by the
+  same rule. The
   command class of a block is read from its `$` line only, never its output,
-  the strongest first: a rollback (`--oldpackage`, `transactional-update
+  each command between unquoted `;`, `|` and `&` and the script of `sh -c`
+  or `bash -c` read on its own, the strongest first: a rollback (`--oldpackage`, `transactional-update
   rollback`, `snapper rollback`, `yum`/`dnf downgrade`), an update (`zypper
   patch`/`up`/`update`/`dup`/`dist-upgrade` or `in -t patch`, the
   `transactional-update` equivalents, `yum`/`dnf update`/`upgrade`), a
@@ -986,16 +991,26 @@ and nothing is written there.
   test nothing), `openqa-claim-without-job` (a prose line in an evidence
   field that says openQA `passed`, `green`, `covered`, `covers` or
   `succeeded` while neither it nor another line of its paragraph, up to a
-  blank line, holds a number of five or more digits), `unshown-script` (a quoted
+  blank line, names a job: a `/tests/<n>` URL, a `t<n>` word, or `job`,
+  `jobs`, `job id` or `openQA` followed by `<n>` or `#<n>`; a bare number,
+  such as a date, a build or a `bsc#` id, is none), `unshown-script` (a quoted
   command that runs a file under `/tmp/` or `/var/tmp/`, directly or
   through `sh`, `bash`, `python*`, `perl`, `ruby` or `source`, with no
   quoted `cat` of a file of that name and no fenced listing under a line
-  naming it), `secret-in-text` (a `password`, `passwd`, `secret`, `token`,
-  `api_key` or `apikey` followed by `:` or `=` and a value of four or more
-  characters that is not a placeholder such as `<set>`, an
-  `Authorization: Bearer` or `Basic` value, or a URL password other than
-  `***`; the message masks the value, up to its closing quote when it opened
-  with one) and `placeholder-bug-id` (an issue key
+  naming it), `secret-in-text` (best effort, so a secret in another form
+  goes unseen: a `password`, `passwd`, `secret`, `token`, `api_key`,
+  `apikey` or `api-key` (so `X-Api-Key:` too) followed by `:` or `=`, or
+  as a `--<key>` option followed by a space, and a value of four or more
+  characters that is not a placeholder such as `<set>`; an upper-case
+  `<NAME>=` whose `SECRET` part is followed only by `_ACCESS` and `_KEY`
+  parts, such as `AWS_SECRET_ACCESS_KEY=` (a name such as
+  `TOKEN_FILE=` names a path and is not read); an `Authorization:
+  Bearer` or `Basic` value; a URL password other than `***`; or a
+  `-----BEGIN … PRIVATE KEY-----` line; the message masks the whole value,
+  up to its closing quote when it opened with one (a `\"` does not close a
+  double-quoted value) and up to the next space when not; a single-letter
+  flag such as `curl -u user:pass`, `sshpass -p pass` or `mysql -ppass` is
+  not read) and `placeholder-bug-id` (an issue key
   or a `bsc#`, `boo#`, `bnc#`, `bug#` or `poo#` id in the tester's text
   that is not a non-zero number, such as `bsc#TBD`). A softfail's module
   and reason, and a leftover check after the cleanup, are not judged. Every
@@ -1035,8 +1050,9 @@ and nothing is written there.
   counts the blocks a log reference wrote and how many were compared;
   `reasons` lists why the others were not: `server-copy`, `no-session-log`
   (the host's log is empty, or the template has no host yet), `other-session` (the host's log matches none
-  of its blocks) and `unknown-host` (the host is not one of the template's;
-  each such host is also one `log-unverified` warning). It is empty when
+  of its blocks) and `unknown-host` (the host is not one of the template's);
+  each host skipped for one of the last three is also one `log-unverified`
+  warning. It is empty when
   every block was compared (or there is none), and the text form says the
   same on the line after the summary. At most 50
   findings are listed, every error before any warning and every warning

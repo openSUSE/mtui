@@ -268,7 +268,7 @@ where
                 tracing::error!(option = OPTION, entry = %entry, "expected an architecture name; dropping the entry");
                 return None;
             }
-            Some(arch.to_owned())
+            Some(arch.to_ascii_lowercase())
         })
         .collect();
     if had_entries && arches.is_empty() {
@@ -1669,7 +1669,7 @@ pub(crate) mod tests {
     fn accepted_gap_arches_default_empty_and_drop_invalid_entries() {
         assert!(Config::default().lint_accepted_gap_arches.is_empty());
         let c = Config::from_raw(parse(
-            "[lint]\naccepted_gap_arches = [\" ppc64le \", 3, \"s390x\", \"x 86\", \"\"]\n",
+            "[lint]\naccepted_gap_arches = [\" PPC64LE \", 3, \"s390x\", \"x 86\", \"\"]\n",
         ));
         assert_eq!(c.lint_accepted_gap_arches, ["ppc64le", "s390x"]);
 
