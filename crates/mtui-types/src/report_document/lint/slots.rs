@@ -135,7 +135,10 @@ pub(super) fn slot_rules(
             {
                 continue;
             }
-            let listed = policy.accepted_gap_arches.contains(arch);
+            let listed = policy
+                .accepted_gap_arches
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(arch));
             let accepted = listed && !hosted.contains(arch.as_str());
             let code = if accepted {
                 FindingCode::SlotGapAccepted
@@ -184,6 +187,14 @@ mod tests {
         assert_eq!(
             run(&v, &accepted),
             [(FindingCode::SlotGapAccepted, pointer.clone())]
+        );
+        let upper = LintPolicy {
+            accepted_gap_arches: vec!["AARCH64".to_owned()],
+        };
+        assert_eq!(
+            run(&v, &upper),
+            [(FindingCode::SlotGapAccepted, pointer.clone())],
+            "the architecture is compared ignoring case"
         );
         let other = LintPolicy {
             accepted_gap_arches: vec!["s390x".to_owned()],

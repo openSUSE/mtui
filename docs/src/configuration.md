@@ -250,7 +250,7 @@ What `report_check` accepts as a stated gap.
 
 | Key | Type | Default | Meaning |
 |-----|------|---------|---------|
-| `accepted_gap_arches` | array of strings | `[]` | Architectures, such as `["ppc64le", "s390x"]`, whose test-platform slots `report_check` reports as a `slot-gap-accepted` note instead of a `slot-owed` warning when no install check row and no `Not on host:` line covers them and no install check row names a reference host on the architecture. A note never counts as a warning or an error. Each entry is trimmed; an empty or non-string entry, or one with a character other than a letter, a digit or `_`, is dropped with an error and the rest are kept. A value that is not an array, or an array with no valid entry, is ignored with an error and the list from a lower-precedence file stays; an explicit `[]` clears it. `config show` prints it as `lint_accepted_gap_arches`. |
+| `accepted_gap_arches` | array of strings | `[]` | Architectures, such as `["ppc64le", "s390x"]`, whose test-platform slots `report_check` reports as a `slot-gap-accepted` note instead of a `slot-owed` warning when no install check row and no `Not on host:` line covers them and no install check row names a reference host on the architecture. A note never counts as a warning or an error. Each entry is trimmed and lower-cased, and matched ignoring case; an empty or non-string entry, or one with a character other than a letter, a digit or `_`, is dropped with an error and the rest are kept. A value that is not an array, or an array with no valid entry, is ignored with an error and the list from a lower-precedence file stays; an explicit `[]` clears it. `config show` prints it as `lint_accepted_gap_arches`. |
 
 ### `[lock]`
 

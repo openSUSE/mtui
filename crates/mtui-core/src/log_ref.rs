@@ -360,17 +360,7 @@ pub(crate) fn compare_quote(host: &str, n: usize, body: &str, entry: &CommandLog
     let Some(rest) = body.strip_prefix(&head) else {
         return Quote::OtherCommand;
     };
-    let total = entry.stdout.split_inclusive('\n').count();
-    let lead = rest.lines().next().and_then(cut_marker).unwrap_or(0);
-    let mut trims = vec![None];
-    for tail in std::iter::once(0).chain(rest.lines().filter_map(cut_marker)) {
-        for start in [0, lead] {
-            if (start, tail) != (0, 0) && start + tail < total {
-                trims.push(Some(Trim::Lines(start + 1, total - tail)));
-            }
-        }
-    }
-    let matches = trims.into_iter().any(|trim| {
+    let matches = quote_trims(rest, entry).into_iter().any(|trim| {
         let r = LogRef {
             text: "",
             host,
@@ -384,6 +374,29 @@ pub(crate) fn compare_quote(host: &str, n: usize, body: &str, entry: &CommandLog
     } else {
         Quote::Differs
     }
+}
+
+/// The trims `rest`, a block's text after its `$` line, can have been
+/// rendered with: a cut marker can only open the stdout or close it, so at
+/// most four.
+fn quote_trims(rest: &str, entry: &CommandLog) -> Vec<Option<Trim>> {
+    let total = entry.stdout.split_inclusive('\n').count();
+    let lead = rest.lines().next().and_then(cut_marker).unwrap_or(0);
+    let footer = rest.trim_end_matches('\n').rfind('\n').map_or(0, |i| i + 1);
+    let mut stdout = &rest[..footer];
+    if !entry.stderr.is_empty() {
+        let mut stderr = String::from("[stderr]\n");
+        push_block_text(&mut stderr, &entry.stderr);
+        stdout = stdout.strip_suffix(stderr.as_str()).unwrap_or(stdout);
+    }
+    let tail = stdout.lines().next_back().and_then(cut_marker).unwrap_or(0);
+    let mut trims = vec![None];
+    for (start, end) in [(lead, 0), (0, tail), (lead, tail)] {
+        if (start, end) != (0, 0) && start + end < total {
+            trims.push(Some(Trim::Lines(start + 1, total - end)));
+        }
+    }
+    trims
 }
 
 /// Expands every reference in `text`, scanning the input only, so expanded
@@ -1024,6 +1037,21 @@ mod tests {
                 "{code}"
             );
         }
+    }
+
+    /// Mutation caught: trying a trim for every cut marker in the block, which
+    /// renders the entry once per marker.
+    #[test]
+    fn a_block_of_many_cut_markers_tries_at_most_four_trims() {
+        let stdout: String = (1..=3000).map(|i| format!("{i}\n")).collect();
+        let entry = CommandLog::new("c", &stdout, "", 0, 1);
+        let rest: String = (1..=1000)
+            .map(|i| format!("[... {i} lines cut by mtui ...]\n"))
+            .chain(["[exit code 0, runtime 1 s]\n".to_owned()])
+            .collect();
+        assert!(quote_trims(&rest, &entry).len() <= 4);
+        let body = format!("h1 (log:h1:1)\n$ c\n{rest}");
+        assert_eq!(compare_quote("h1", 1, &body, &entry), Quote::Differs);
     }
 
     /// Mutation caught: judging a block of an entry that ran nothing.

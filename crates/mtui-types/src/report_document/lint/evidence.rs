@@ -102,9 +102,15 @@ impl Others {
     /// arch of the report, or `other host(s)`/`arch(es)`.
     fn borrowed(&self, line: &str) -> bool {
         let lower = line.to_lowercase();
+        let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
         ["same as", "identical to", "identical on", "as on"]
             .iter()
-            .flat_map(|phrase| lower.match_indices(phrase).map(|(at, p)| at + p.len()))
+            .flat_map(|phrase| lower.match_indices(phrase))
+            .filter(|(at, p)| {
+                !word(lower[..*at].chars().next_back())
+                    && !word(lower[at + p.len()..].chars().next())
+            })
+            .map(|(at, p)| at + p.len())
             .any(|end| {
                 let words: Vec<&str> = lower[end..]
                     .split_whitespace()
@@ -121,12 +127,23 @@ impl Others {
     }
 }
 
-/// Whether `a` and `b` name one host, either by its short name perhaps,
-/// ignoring case.
+/// Whether `a` and `b` name one host, ignoring case: equal, or one a short
+/// name without a dot that is the other's first label. An IP literal is
+/// never shortened.
 #[must_use]
 pub fn same_host(a: &str, b: &str) -> bool {
-    let short = |h: &str| h.split('.').next().unwrap_or(h).to_ascii_lowercase();
-    a.eq_ignore_ascii_case(b) || short(a) == short(b)
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    let ip = |h: &str| h.parse::<std::net::IpAddr>().is_ok();
+    let short_of = |short: &str, full: &str| {
+        !short.contains('.')
+            && !ip(full)
+            && full
+                .split_once('.')
+                .is_some_and(|(first, _)| first.eq_ignore_ascii_case(short))
+    };
+    short_of(a, b) || short_of(b, a)
 }
 
 /// `teardown-evidence` and `no-final-health-check`, a host's short and full
@@ -375,6 +392,52 @@ mod tests {
         assert_eq!(codes(&v), []);
     }
 
+    /// Mutations caught: shortening a dotted name or an IP literal.
+    #[test]
+    fn only_a_short_name_matches_a_full_one() {
+        for (a, b) in [
+            ("host-x86-1", "host-x86-1.suse.de"),
+            ("host-x86-1.SUSE.de", "HOST-x86-1.suse.de"),
+            ("10.1.1.1", "10.1.1.1"),
+            ("fe80::1", "FE80::1"),
+        ] {
+            assert!(same_host(a, b), "{a} {b}");
+            assert!(same_host(b, a), "{b} {a}");
+        }
+        for (a, b) in [
+            ("10.1.1.1", "10.9.9.9"),
+            ("10.1.1.1", "10"),
+            ("a.suse.de", "a.example.com"),
+            ("a.suse.de", "a.suse.de.example.com"),
+            ("fe80::1", "fe80::2"),
+            ("::ffff:10.1.1.1", "::ffff:10.9.9.9"),
+            ("host-x86-1", "host-x86-2.suse.de"),
+        ] {
+            assert!(!same_host(a, b), "{a} {b}");
+            assert!(!same_host(b, a), "{b} {a}");
+        }
+    }
+
+    /// Mutation caught: crediting a host with a same-named host's teardown
+    /// in another domain.
+    #[test]
+    fn another_domains_host_does_not_tear_this_one_down() {
+        let mut v = clean();
+        let other = |b: String| b.replace(HOST, "host-x86-1.example.com");
+        v["testing"]["regression"]["comment"] = json!(regression(&[
+            other(rollback(3)),
+            other(cleanup(4)),
+            other(health(5))
+        ]));
+        assert_eq!(
+            codes(&v),
+            [(
+                FindingCode::TeardownEvidence,
+                "/testing/install/checks/0".to_owned()
+            )]
+        );
+    }
+
     /// Mutation caught: reading any "same as" as borrowed evidence.
     #[test]
     fn borrowed_evidence_points_at_another_host_or_arch() {
@@ -393,6 +456,8 @@ mod tests {
             "The output is the same as expected.",
             "Identical to the released version.",
             "Ran as on any other day.",
+            "The install was on x86_64 only",
+            "the same assertion held, x86_64",
         ] {
             assert_eq!(codes(&with_regression_line(line)), [], "{line}");
         }
