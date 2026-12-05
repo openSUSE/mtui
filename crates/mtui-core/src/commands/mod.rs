@@ -173,6 +173,20 @@ pub(crate) mod testkit {
         Target::with_connection(host, TargetState::Enabled, Box::new(conn))
     }
 
+    /// The `mtui_types::fixtures` inventory with every host renamed to
+    /// `<name>.<tag>.invalid`, which fails DNS at once instead of waiting out
+    /// the connect timeout on a resolver search domain. `tag` keeps tests that
+    /// draw the same slot from the process-wide arbiter apart.
+    pub(crate) fn unreachable_refhosts(tag: &str) -> String {
+        mtui_types::fixtures::REFHOSTS_YML
+            .lines()
+            .map(|l| match l.strip_prefix("  - name: ") {
+                Some(n) => format!("  - name: {n}.{tag}.invalid\n"),
+                None => format!("{l}\n"),
+            })
+            .collect()
+    }
+
     /// Gets past the pre-flight that refuses a report naming no package
     /// versions.
     pub(crate) fn seed_package(session: &mut Session) {
