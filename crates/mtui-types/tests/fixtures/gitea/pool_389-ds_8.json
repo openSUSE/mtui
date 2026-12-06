@@ -1,0 +1,15 @@
+{
+  "number": 8,
+  "html_url": "https://src.suse.de/pool/389-ds/pulls/8",
+  "state": "closed",
+  "merged": true,
+  "title": "Slfo 1.2 20260909",
+  "body": "(package pull request description, not kept)",
+  "head": {
+    "sha": "c249406256534d2bb426a7896c64ad2b7c1ff9ed1d1b3bca0fcba7f3fbb22aa9"
+  },
+  "base": {
+    "ref": "slfo-1.2"
+  },
+  "merge_commit_sha": "c249406256534d2bb426a7896c64ad2b7c1ff9ed1d1b3bca0fcba7f3fbb22aa9"
+}

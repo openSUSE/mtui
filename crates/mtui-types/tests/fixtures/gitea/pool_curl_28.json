@@ -1,0 +1,15 @@
+{
+  "number": 28,
+  "html_url": "https://src.suse.de/pool/curl/pulls/28",
+  "state": "open",
+  "merged": false,
+  "title": "update curl to 8.22.0 and fix a number of security issues",
+  "body": "(package pull request description, not kept)",
+  "head": {
+    "sha": "304028c7581e2c3e64d3ff611ca0fd82b17f1a18e94d991b085b5961e14b652e"
+  },
+  "base": {
+    "ref": "slfo-1.1"
+  },
+  "merge_commit_sha": null
+}

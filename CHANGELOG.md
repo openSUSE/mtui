@@ -308,6 +308,26 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- On a Gitea-workflow (SLFO) update `show_diff` and `analyze_diff` follow the
+  product pull request to the package pull requests it bumps or adds: each
+  submodule the product diff moves is matched to the `PR: pool/<repo>!<n>`
+  line of the product pull request's description, and that pull request's
+  diff is read when its head (or merge commit) is the commit the submodule
+  moves to. A `PR:` line outside `pool/` is not followed. `show_diff` shows
+  the product diff, then each package diff under a `==== pool/<repo>!<n> ====`
+  line; `analyze_diff` reports on each package diff as on an OBS
+  `source.diff` (archives, patches, version changes, changelog references)
+  under `Source diff analysis of pool/<repo>!<n>:`. A package with no such
+  line, at another commit, not found or not readable is named first on a
+  `warning: the source of <package> was not reviewed: <why>` line. Both
+  commands fail when no package diff was read (`no package source was
+  reviewed: …`), and succeed, repeating those warnings last, when some were.
+  A cancel stops between packages and names the diffs read. With a report
+  document the product diff is read live on every run (and still written to
+  `source.diff`); a report without one reads its checkout's `source.diff` and
+  names that file when a package pull request has moved past it. **MCP
+  note:** both tools' descriptions changed with their help text; no property
+  changed (#893).
 - `mtui-mcp --transport http` advertises protocol revisions up to 2026-07-28
   instead of declining it, and a stateless request (one that carries its own
   `_meta` and no `Mcp-Session-Id`, at any version) that names no session is
