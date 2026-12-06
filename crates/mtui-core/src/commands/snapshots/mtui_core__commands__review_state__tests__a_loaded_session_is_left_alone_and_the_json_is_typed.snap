@@ -9,7 +9,7 @@ expression: buf.contents()
     {
       "base": {
         "status": "known",
-        "value": "main"
+        "value": "slfo-1.2"
       },
       "created": {
         "status": "known",

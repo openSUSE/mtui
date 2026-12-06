@@ -308,6 +308,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- `review_state` judges an SLFO pull request's base branch: for
+  `SUSE:SLFO:<codestream>:<n>` it must be `slfo-<codestream>`. Any other
+  branch, or none, is a `gitea` failure under the table (`pull request <n>'s
+  base branch is <actual>, not slfo-<codestream>`), the row's cells are `?`
+  and the command fails. A bare pull request URL names no RRID, so its base
+  branch is still only shown. `updates --live` reads its SLFO rows the same
+  way, so it lists such a row with `?` under "could not read". **MCP note:**
+  the tools' results change as described; their schemas do not.
 - `mtui-mcp --transport http` advertises protocol revisions up to 2026-07-28
   instead of declining it, and a stateless request (one that carries its own
   `_meta` and no `Mcp-Session-Id`, at any version) that names no session is
