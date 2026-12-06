@@ -107,17 +107,12 @@ pub struct CheckArgs<'a> {
 /// stable reason string otherwise.
 pub type CheckFn = Box<dyn Fn(CheckArgs<'_>) -> Result<Vec<Diagnostic>, UpdateError> + Send + Sync>;
 
-/// zypper's documented exit codes, by their `zypper(8)` names.
-pub(crate) const ZYPPER_EXIT_ERR_ZYPP: i32 = 4;
-pub(crate) const ZYPPER_EXIT_ERR_PRIVILEGES: i32 = 5;
-pub(crate) const ZYPPER_EXIT_ERR_COMMIT: i32 = 8;
-pub(crate) const ZYPPER_EXIT_INF_UPDATE_NEEDED: i32 = 100;
-pub(crate) const ZYPPER_EXIT_INF_SEC_UPDATE_NEEDED: i32 = 101;
-pub(crate) const ZYPPER_EXIT_INF_REBOOT_NEEDED: i32 = 102;
-pub(crate) const ZYPPER_EXIT_INF_RESTART_NEEDED: i32 = 103;
-pub(crate) const ZYPPER_EXIT_INF_CAP_NOT_FOUND: i32 = 104;
-pub(crate) const ZYPPER_EXIT_INF_REPO_SKIPPED: i32 = 106;
-pub(crate) const ZYPPER_EXIT_INF_RPM_SCRIPT_FAILED: i32 = 107;
+pub(crate) use mtui_types::zypper::{
+    ZYPPER_EXIT_ERR_COMMIT, ZYPPER_EXIT_ERR_PRIVILEGES, ZYPPER_EXIT_ERR_ZYPP,
+    ZYPPER_EXIT_INF_CAP_NOT_FOUND, ZYPPER_EXIT_INF_REBOOT_NEEDED, ZYPPER_EXIT_INF_REPO_SKIPPED,
+    ZYPPER_EXIT_INF_RESTART_NEEDED, ZYPPER_EXIT_INF_RPM_SCRIPT_FAILED,
+    ZYPPER_EXIT_INF_SEC_UPDATE_NEEDED, ZYPPER_EXIT_INF_UPDATE_NEEDED,
+};
 /// mtui's own "the command never produced a status" sentinel — *not* zypper's.
 pub(crate) const EXIT_NOT_RUN: i32 = -1;
 

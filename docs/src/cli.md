@@ -552,7 +552,7 @@ Options:
 
 ## `check_hosts`
 
-Checks the connected hosts read-only (packages, root space, failed units, leftover test repositories) and gives each a verdict: ok, warn, fail or unknown. Fails when any host is fail or unknown. Takes no operation lock or pool claim, runs no zypper and changes nothing on the hosts.
+Checks the connected hosts read-only (packages, root space, failed units, leftover test repositories, dependencies, needed patches, a pending reboot) and gives each a verdict: ok, warn, fail or unknown. Fails when any host is fail or unknown. Takes no operation lock or pool claim and changes nothing on the hosts; its zypper probes hold the ZYpp lock while they run and are skipped on a host whose operation lock another session holds.
 
 ```text
 Usage: check_hosts [OPTIONS]

@@ -295,21 +295,34 @@ pub fn contended_lock_reason(
 ) -> String {
     let check = surface.check();
     let scope_note = surface.scope_note();
-    if let Some(label) = &owner.sibling {
-        let holder = sibling_holder_name(label);
-        format!("held by {holder}, another template or session; retry once its operation finishes")
+    let held = lock_holder_phrase(owner, session_user);
+    if owner.sibling.is_some() {
+        format!("{held}; retry once its operation finishes")
     } else if owner.by.is_empty() {
-        format!("held by an unknown owner, possibly a live mtui; {check}{scope_note}")
+        format!("{held}, possibly a live mtui; {check}{scope_note}")
     } else if owner.by == session_user {
         format!(
-            "held by {} (you) since {}, possibly another mtui of yours; {check} and your other sessions{scope_note}",
-            owner.by, owner.since
+            "{held}, possibly another mtui of yours; {check} and your other sessions{scope_note}"
         )
     } else {
+        format!("{held}, possibly a live mtui; {check}{scope_note}")
+    }
+}
+
+/// `held by …`: who holds a contended operation lock, with no next step.
+#[must_use]
+pub(crate) fn lock_holder_phrase(owner: &LockOwner, session_user: &str) -> String {
+    if let Some(label) = &owner.sibling {
         format!(
-            "held by {} since {}, possibly a live mtui; {check}{scope_note}",
-            owner.by, owner.since
+            "held by {}, another template or session",
+            sibling_holder_name(label)
         )
+    } else if owner.by.is_empty() {
+        "held by an unknown owner".to_owned()
+    } else if owner.by == session_user {
+        format!("held by {} (you) since {}", owner.by, owner.since)
+    } else {
+        format!("held by {} since {}", owner.by, owner.since)
     }
 }
 
@@ -649,6 +662,11 @@ impl<C: Clock> TargetLock<C> {
     /// [`owned_here`](Self::owned_here)).
     pub(crate) fn held_elsewhere(&self) -> bool {
         !self.is_invalid() && !self.owned_here().unwrap_or(false)
+    }
+
+    /// The user this lock claims as.
+    pub(crate) fn user(&self) -> &str {
+        &self.i_am_user
     }
 
     /// Whether the last [`load`](Self::load) found an invalid lockfile.

@@ -1,0 +1,2 @@
+No core libraries or services have been updated since the last system boot.
+Reboot is probably not necessary.

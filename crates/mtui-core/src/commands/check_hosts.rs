@@ -13,16 +13,14 @@ use crate::session::Session;
 /// Characters of a check's detail printed.
 const DETAIL_LIMIT: usize = 200;
 
-/// What the check leaves out, said wherever a verdict is printed so `ok` is
-/// never read as covering it.
-const NOT_CHECKED: &str = "dependencies, pending patches and a pending reboot are not checked";
-
 /// Checks the selected hosts read-only and gives each a verdict.
 ///
 /// Every host is reported, a disabled or unreachable one too. The command
 /// takes neither the operation lock nor a pool claim, writes no history row,
-/// records nothing in the host log, changes no package or repository and runs
-/// no zypper; it fails when any host's verdict is `fail` or `unknown`, after
+/// records nothing in the host log and changes no package or repository; its
+/// zypper probes take the ZYpp lock while they run, and are not sent to a host
+/// whose operation lock another session holds. It fails when any host's
+/// verdict is `fail` or `unknown`, after
 /// printing every host. A check that does not apply to a host is listed, not
 /// failed.
 pub struct CheckHosts;
@@ -36,9 +34,11 @@ impl Command for CheckHosts {
     fn about(&self) -> Option<&'static str> {
         Some(
             "Checks the connected hosts read-only (packages, root space, failed units, leftover \
-             test repositories) and gives each a verdict: ok, warn, fail or unknown. Fails when \
-             any host is fail or unknown. Takes no operation lock or pool claim, runs no \
-             zypper and changes nothing on the hosts.",
+             test repositories, dependencies, needed patches, a pending reboot) and gives each a \
+             verdict: ok, warn, fail or unknown. Fails when any host is fail or unknown. Takes \
+             no operation lock or pool claim and changes nothing on the hosts; its zypper \
+             probes hold the ZYpp lock while they run and are skipped on a host whose \
+             operation lock another session holds.",
         )
     }
 
@@ -215,7 +215,7 @@ fn summary(report: &HealthReport) -> String {
     };
     let stop = if report.cancelled { "; cancelled" } else { "" };
     format!(
-        "check_hosts: {} — {} of {} hosts{partly}{stop}; {NOT_CHECKED}",
+        "check_hosts: {} — {} of {} hosts{partly}{stop}",
         overall(report),
         tally.join(", "),
         report.hosts.len()
@@ -297,7 +297,7 @@ fn render_json(report: &HealthReport, template: Option<&str>) -> Value {
         "cancelled": report.cancelled,
         "template": template,
         "checks": CheckName::ALL.map(CheckName::as_str),
-        "unchecked": ["dependencies", "patches", "reboot"],
+        "unchecked": [],
         "hosts": hosts,
     })
 }
@@ -331,6 +331,28 @@ mod tests {
                          ! -e \"$1\" ] && [ ! -L \"$1\" ]; then echo \"mtui: no repository file\"; \
                          exit 0; fi; exec grep \
                          -h -e \"^\\[\" -- \"$@\"'";
+
+    const VERIFY: &str = "LC_ALL=C zypper -n --no-refresh verify --dry-run";
+    const LP: &str = "LC_ALL=C zypper -n --no-refresh lp";
+    const NEEDS_REBOOTING: &str = "LC_ALL=C zypper -n needs-rebooting";
+    const SNAPSHOT: &str = "LC_ALL=C sh -c 'zypper -n needs-rebooting 2>&1; echo \"mtui: exit \
+                            $?\"; grep -E \" / \" /proc/self/mounts 2>&1; echo \"mtui: exit \
+                            $?\"; btrfs subvolume get-default / 2>&1; echo \"mtui: exit $?\"'";
+    const VERIFY_OK: &str = "Loading repository data...\nReading installed packages...\n\
+                             Dependencies of all installed packages are satisfied.\n";
+    const LP_NONE: &str =
+        "Loading repository data...\nReading installed packages...\nNo updates found.\n";
+    const REBOOT_OK: &str = "No core libraries or services have been updated since the last \
+                             system boot.\nReboot is probably not necessary.\n";
+    const LOCKED: &str = "System management is locked by the application with pid 31715 \
+                          (zypper).\nClose this application before trying again.\n";
+
+    /// `conn` answering the zypper probes as the captured healthy hosts did.
+    fn with_zypper(conn: MockConnection) -> MockConnection {
+        conn.with_response(VERIFY, log(VERIFY_OK, "", 0))
+            .with_response(LP, log(LP_NONE, "", 0))
+            .with_response(NEEDS_REBOOTING, log(REBOOT_OK, "", 0))
+    }
 
     const RRID: &str = "SUSE:Maintenance:1:1";
     const DF_OK: &str = "Filesystem     1024-blocks    Used Available Capacity Mounted on\n\
@@ -383,11 +405,13 @@ mod tests {
     /// answer.
     fn sles_mock(name: &str, rpm_absent: &[&str], units: &str) -> MockConnection {
         let rpm = sles_rpm();
-        mock(name)
-            .with_response(rpm.clone(), log(&rpm_answer(&rpm, rpm_absent), "", 1))
-            .with_response(DF, log(DF_OK, "", 0))
-            .with_response(SYSTEMCTL, log(units, "", 0))
-            .with_response(REPOS, log(REPOS_OK, "", 0))
+        with_zypper(
+            mock(name)
+                .with_response(rpm.clone(), log(&rpm_answer(&rpm, rpm_absent), "", 1))
+                .with_response(DF, log(DF_OK, "", 0))
+                .with_response(SYSTEMCTL, log(units, "", 0))
+                .with_response(REPOS, log(REPOS_OK, "", 0)),
+        )
     }
 
     fn target(name: &str, conn: MockConnection, sys: System, root: Transactional) -> Target {
@@ -412,16 +436,29 @@ mod tests {
             DF.to_owned(),
             SYSTEMCTL.to_owned(),
             REPOS.to_owned(),
+            VERIFY.to_owned(),
+            LP.to_owned(),
+            NEEDS_REBOOTING.to_owned(),
         ]
+    }
+
+    /// [`sles_probes`] without the zypper ones.
+    fn sles_non_zypper_probes() -> Vec<String> {
+        sles_probes()
+            .into_iter()
+            .filter(|p| ![VERIFY, LP, NEEDS_REBOOTING].contains(&p.as_str()))
+            .collect()
     }
 
     /// A healthy SLE 11 host: no `systemctl`.
     fn sle11(name: &str) -> Target {
         let old_rpm = rpm("rpm zypper glibc bash");
-        let conn = mock(name)
-            .with_response(old_rpm.clone(), log(&rpm_answer(&old_rpm, &[]), "", 1))
-            .with_response(DF, log(DF_OK, "", 0))
-            .with_response(REPOS, log(REPOS_OK, "", 0));
+        let conn = with_zypper(
+            mock(name)
+                .with_response(old_rpm.clone(), log(&rpm_answer(&old_rpm, &[]), "", 1))
+                .with_response(DF, log(DF_OK, "", 0))
+                .with_response(REPOS, log(REPOS_OK, "", 0)),
+        );
         target(name, conn, system("SLES", "11-SP3"), Transactional::No)
     }
 
@@ -466,7 +503,22 @@ mod tests {
             .with_response(sles_rpm(), log(&rpm_answer(&sles_rpm(), &[]), "", 1))
             .with_response(DF, log(DF_OK, "", 0))
             .with_response(SYSTEMCTL, log("", "", 0))
-            .with_response(REPOS, log(REPOS_OK, "", 0));
+            .with_response(REPOS, log(REPOS_OK, "", 0))
+            .with_response(VERIFY, log(VERIFY_OK, "", 0))
+            .with_response(LP, log(LP_NONE, "", 0))
+            .with_response(
+                SNAPSHOT,
+                log(
+                    &format!(
+                        "{REBOOT_OK}mtui: exit 0\n/dev/vda3 / btrfs \
+                         ro,relatime,subvolid=3840,subvol=/@/.snapshots/189/snapshot 0 0\n\
+                         mtui: exit 0\nID 3840 gen 328046 top level 257 path \
+                         @/.snapshots/189/snapshot\nmtui: exit 0\n"
+                    ),
+                    "",
+                    0,
+                ),
+            );
         let (mut session, buf) = session_with_targets(
             RRID,
             vec![
@@ -501,7 +553,7 @@ mod tests {
 
         let out = buf.contents();
         assert!(
-            out.starts_with("check_hosts: ok — 1 ok, 0 warn, 0 fail, 0 unknown of 1 hosts;"),
+            out.starts_with("check_hosts: ok — 1 ok, 0 warn, 0 fail, 0 unknown of 1 hosts\n"),
             "{out}"
         );
         assert!(out.contains("\nh1: ok\n"), "{out}");
@@ -559,6 +611,74 @@ mod tests {
         );
     }
 
+    /// Another process holding the ZYpp lock answers no zypper question, so
+    /// the host is unknown and the command fails.
+    #[tokio::test]
+    async fn a_held_zypp_lock_is_unknown_and_fails_the_command() {
+        let conn = sles_mock("h1", &[], "")
+            .with_response(VERIFY, log(LOCKED, "", 7))
+            .with_response(LP, log(LOCKED, "", 7))
+            .with_response(NEEDS_REBOOTING, log(LOCKED, "", 7));
+        let t = target("h1", conn, system("SLES", "15-SP5"), Transactional::No);
+        let (mut session, buf) = session_with_targets(RRID, vec![t]);
+
+        let err = CheckHosts
+            .call(&mut session, &matches(&CheckHosts, &[]))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "check_hosts: 1 of 1 hosts not healthy: h1 (unknown)"
+        );
+        let out = buf.contents();
+        for row in [
+            "  dependencies      unknown zypper verify exited 7, the ZYpp lock is held: System \
+             management is locked by the application with pid 31715 (zypper).",
+            "  patches           unknown zypper lp exited 7, the ZYpp lock is held: System \
+             management is locked by the application with pid 31715 (zypper).",
+            "  reboot            unknown zypper needs-rebooting exited 7, the ZYpp lock is held: \
+             System management is locked by the application with pid 31715 (zypper).",
+        ] {
+            assert!(out.lines().any(|l| l == row), "{row:?} not in {out}");
+        }
+    }
+
+    /// Needed patches and a reboot zypper asks for are worth a look, not a
+    /// failure.
+    #[tokio::test]
+    async fn needed_patches_and_a_needed_reboot_warn_without_failing() {
+        let table = "Loading repository data...\nReading installed packages...\n\n\
+                     Repository | Name | Category | Severity | Interactive | Status | Since | \
+                     Summary\n---+---+---+---+---+---+---+---\n\
+                     SLES:15-SP5::update | SUSE-2026-1 | security | important | reboot | needed \
+                     | - | Security update\n\nFound 1 applicable patch:\n";
+        let conn = sles_mock("h1", &[], "")
+            .with_response(LP, log(table, "", 0))
+            .with_response(NEEDS_REBOOTING, log("", "", 102));
+        let t = target("h1", conn, system("SLES", "15-SP5"), Transactional::No);
+        let (mut session, buf) = session_with_targets(RRID, vec![t]);
+
+        CheckHosts
+            .call(&mut session, &matches(&CheckHosts, &[]))
+            .await
+            .expect("warn passes");
+
+        let out = buf.contents();
+        assert!(out.starts_with("check_hosts: warn — 0 ok, 1 warn"), "{out}");
+        assert!(
+            out.lines()
+                .any(|l| l == "  patches           warn    1 needed patch"),
+            "{out}"
+        );
+        assert!(
+            out.lines().any(|l| l
+                == "  reboot            warn    a reboot is needed: zypper needs-rebooting \
+                    exited 102"),
+            "{out}"
+        );
+    }
+
     #[tokio::test]
     async fn json_is_one_self_describing_document() {
         let (good, _) = host("good", &[], "");
@@ -585,18 +705,34 @@ mod tests {
             .with_file(POOL_LOCK_PATH, pool.clone());
         let handle = conn.clone();
         let t = target("h1", conn, system("SLES", "15-SP5"), Transactional::No);
-        let (mut session, _buf) = session_with_targets(RRID, vec![t]);
+        let (free, free_handle) = host("h2", &[], "");
+        let (mut session, buf) = session_with_targets(RRID, vec![t, free]);
 
-        CheckHosts
+        let err = CheckHosts
             .call(&mut session, &matches(&CheckHosts, &[]))
             .await
-            .expect("healthy");
+            .unwrap_err();
 
-        assert_eq!(handle.sftp_ops(), Vec::<MockSftpOp>::new());
+        assert_eq!(
+            err.to_string(),
+            "check_hosts: 1 of 2 hosts not healthy: h1 (unknown)"
+        );
+        let open = vec![MockSftpOp::Open(TARGET_LOCK_PATH.into())];
+        assert_eq!(handle.sftp_ops(), open);
         assert_eq!(handle.file_contents(TARGET_LOCK_PATH), Some(lock));
         assert_eq!(handle.file_contents(POOL_LOCK_PATH), Some(pool));
-        assert_eq!(handle.commands(), sles_probes());
+        assert_eq!(handle.commands(), sles_non_zypper_probes());
+        assert_eq!(free_handle.sftp_ops(), open);
+        assert_eq!(free_handle.commands(), sles_probes());
         assert!(!session.targets().get("h1").unwrap().holds_operation_lock());
+        assert!(
+            buf.contents().lines().any(|l| l
+                == "  dependencies      unknown not run: the operation lock is held by alice \
+                    since Tuesday, 14.11.2023 22:13 UTC, and a zypper probe could make its \
+                    transaction exit 7"),
+            "{}",
+            buf.contents()
+        );
     }
 
     /// The probes stay out of the host log, which `show_log` prints and
@@ -647,7 +783,7 @@ mod tests {
             ),
             "{out}"
         );
-        assert_eq!(out.matches("not run: cancelled").count(), 4, "{out}");
+        assert_eq!(out.matches("not run: cancelled").count(), 7, "{out}");
         assert!(handle.commands().is_empty());
     }
 
@@ -778,11 +914,13 @@ mod tests {
     async fn required_packages_from_the_config_reach_the_check() {
         let required = "ca-certificates-site";
         let rpm = rpm(&format!("rpm zypper glibc systemd bash {required}"));
-        let conn = mock("h1")
-            .with_response(rpm.clone(), log(&rpm_answer(&rpm, &[required]), "", 1))
-            .with_response(DF, log(DF_OK, "", 0))
-            .with_response(SYSTEMCTL, log("", "", 0))
-            .with_response(REPOS, log(REPOS_OK, "", 0));
+        let conn = with_zypper(
+            mock("h1")
+                .with_response(rpm.clone(), log(&rpm_answer(&rpm, &[required]), "", 1))
+                .with_response(DF, log(DF_OK, "", 0))
+                .with_response(SYSTEMCTL, log("", "", 0))
+                .with_response(REPOS, log(REPOS_OK, "", 0)),
+        );
         let t = target("h1", conn, system("SLES", "15-SP5"), Transactional::No);
         let (mut session, buf) = session_with_targets(RRID, vec![t]);
         session.config.target_required_packages = vec![required.to_owned()];

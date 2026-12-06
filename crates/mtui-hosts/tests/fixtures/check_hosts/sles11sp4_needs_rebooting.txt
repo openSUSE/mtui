@@ -1,0 +1,2 @@
+Unknown command 'needs-rebooting'
+Type 'zypper help' to get a list of global options and commands.

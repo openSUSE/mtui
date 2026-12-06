@@ -1,0 +1,2 @@
+System management is locked by the application with pid 31715 (zypper).
+Close this application before trying again.
