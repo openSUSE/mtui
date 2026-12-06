@@ -629,9 +629,12 @@ and nothing is written there.
   its reason comes back once as `<host>: its prepare was refused: …` however
   the update ends, and the failed result names the host; a host its
   `--newpackage` prepare refuses comes back in a `newpackage prepare after
-  update failed (…)` warning while the update stands. Transactional, SLE 11
-  and `YUM` hosts are not checked, and each comes back once as `<host>: no dry
-  run exists for this host, …`. `allow_removal: true` skips the check. `run`
+  update failed (…)` warning while the update stands. SLE 11 and `YUM` hosts
+  are not checked, nor transactional ones except in `uninstall`, which is
+  checked only when the booted snapshot is the btrfs default one; each
+  unchecked host comes back once as `<host>: <reason>, so what the
+  transaction removes was not checked`. `allow_removal: true` skips the
+  check. `run`
   and the rollback of a failed `update` are not checked.
 - `check_hosts` runs up to four root commands per host (`rpm -q`, `df -Pk /`,
   `systemctl --failed`, and a `grep` of the section headers of

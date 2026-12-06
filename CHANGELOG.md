@@ -308,6 +308,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- `uninstall` now runs the removal guard on transactional hosts (SL Micro,
+  transactional SLES 16) too: a `zypper -x -n --no-refresh rm --dry-run` on
+  the booted root, run only when the booted snapshot is the btrfs default one,
+  so a removal that would take a protected package is refused there as
+  elsewhere.
+  When another snapshot is the default or the check cannot be read, the host
+  runs unchecked and the reply says why, as
+  `<host>: <reason>, so what the transaction removes was not checked`;
+  `install`, `prepare` and `downgrade` stay unchecked on these hosts. That the
+  snapshot's transaction removes exactly what the booted-root dry run lists is
+  not verified. **MCP note:** the `uninstall` result can now fail a
+  transactional host by name, and carries the new unchecked reasons (#877).
 - `mtui-mcp --transport http` advertises protocol revisions up to 2026-07-28
   instead of declining it, and a stateless request (one that carries its own
   `_meta` and no `Mcp-Session-Id`, at any version) that names no session is

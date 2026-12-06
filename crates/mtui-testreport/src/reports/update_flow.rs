@@ -1120,7 +1120,7 @@ fn reboot_error(failure: RebootFailure) -> UpdateError {
 /// [`removal_verdicts`]).
 async fn guard_removals(
     targets: &mut HostsGroup,
-    probes: Vec<(String, Option<String>)>,
+    probes: Vec<(String, Option<removal::DryRun>)>,
     requested: &[String],
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<UpdateError> {
@@ -1136,9 +1136,9 @@ fn removal_verdicts(
     requested: &[String],
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<UpdateError> {
-    for host in dry_runs.unchecked {
+    for (host, why) in dry_runs.unchecked {
         diagnostics.push(Diagnostic::degradation(format!(
-            "{host}: no dry run exists for this host, so what the transaction removes was not checked"
+            "{host}: {why}, so what the transaction removes was not checked"
         )));
     }
     let mut refused = Vec::new();
@@ -1537,7 +1537,7 @@ async fn prepare_body(
                 let (release, transactional) = t.workflow_key()?;
                 let probe = registry
                     .dry_run(Role::Prepare, &release, transactional)
-                    .map(|p| p.replace("$packages", &quote_args(list)));
+                    .map(|p| p.with_packages(&quote_args(list)));
                 Some((t.hostname().to_owned(), probe))
             })
             .collect();
@@ -2293,7 +2293,7 @@ async fn downgrade_body(
                     .collect();
                 let probe = registry
                     .dry_run(Role::Downgrade, &release, transactional)
-                    .map(|p| p.replace("$packages", &quote_args(&specs)));
+                    .map(|p| p.with_packages(&quote_args(&specs)));
                 Some((t.hostname().to_owned(), probe))
             })
             .collect();
@@ -16213,36 +16213,219 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_transactional_install_or_uninstall_runs_unchecked_and_says_so() {
+    async fn a_transactional_install_runs_unchecked_and_says_so() {
         for product in TRANSACTIONAL_PRODUCTS {
-            for (role, command) in [
-                (Role::Install, "transactional-update -n pkg install libfoo"),
-                (Role::Uninstall, "transactional-update -n pkg remove libfoo"),
-            ] {
-                let (t, h) = transactional_target("h1", product, "");
-                let mut group = HostsGroup::new(vec![t], false);
-                let mut diagnostics = Vec::new();
-                let packages = ["libfoo".to_owned()];
+            let (t, h) = transactional_target("h1", product, "");
+            let mut group = HostsGroup::new(vec![t], false);
+            let mut diagnostics = Vec::new();
 
-                let res = match role {
-                    Role::Install => {
-                        super::perform_install(&mut group, &packages, false, &mut diagnostics).await
-                    }
-                    _ => {
-                        super::perform_uninstall(&mut group, &packages, false, &mut diagnostics)
-                            .await
-                    }
-                };
+            let res =
+                super::perform_install(&mut group, &["libfoo".to_owned()], false, &mut diagnostics)
+                    .await;
 
-                assert!(res.is_ok(), "{product:?} {role:?}: {res:?}");
-                assert_eq!(h.commands()[0], command, "{product:?}: {:?}", h.commands());
-                assert!(
-                    !h.commands().iter().any(|c| c.contains("--dry-run")),
-                    "{product:?}: {:?}",
-                    h.commands()
-                );
-                assert_eq!(diagnostics, vec![unchecked_note("h1")], "{product:?}");
-            }
+            assert!(res.is_ok(), "{product:?}: {res:?}");
+            assert_eq!(
+                h.commands()[0],
+                "transactional-update -n pkg install libfoo",
+                "{product:?}: {:?}",
+                h.commands()
+            );
+            assert!(
+                !h.commands().iter().any(|c| c.contains("--dry-run")),
+                "{product:?}: {:?}",
+                h.commands()
+            );
+            assert_eq!(diagnostics, vec![unchecked_note("h1")], "{product:?}");
+        }
+    }
+
+    const ROOT_SNAPSHOT_PROBE: &str = removal::ROOT_SNAPSHOT_PROBE;
+    const TRANSACTIONAL_RM_PROBE: &str = "zypper -x -n --no-refresh rm --dry-run libfoo";
+    const TRANSACTIONAL_RM: &str = "transactional-update -n pkg remove libfoo";
+
+    /// The root snapshot probe's output on a host that booted subvolume
+    /// `mounted` while `default` is the btrfs default, laid out as the
+    /// SLES 16.1 capture prints it.
+    fn snapshot_probe_output(mounted: u64, default: u64) -> String {
+        format!(
+            "/dev/vda2 / btrfs ro,relatime,discard=async,space_cache=v2,subvolid={mounted},\
+             subvol=/@/.snapshots/596/snapshot 0 0\n\
+             ID {default} gen 16597 top level 265 path @/.snapshots/596/snapshot\n"
+        )
+    }
+
+    /// A transactional `product` host answering each `(command, stdout, exit)`
+    /// and every other command with an empty success.
+    fn transactional_answering(
+        (product, version): (&str, &str),
+        answers: &[(&str, &str, i16)],
+    ) -> (Target, MockConnection) {
+        let mut conn = MockConnection::new("h1")
+            .with_default(CommandLog::new("", "", "", 0, 0))
+            .with_changing_boot_id();
+        for (command, stdout, exit) in answers {
+            conn = conn.with_response(*command, CommandLog::new(*command, *stdout, "", *exit, 0));
+        }
+        let handle = conn.clone();
+        let mut t = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+        t.set_system(
+            System::new(
+                SystemProduct::new(product, version, "x86_64"),
+                BTreeSet::new(),
+                false,
+            ),
+            true,
+        );
+        (t, handle)
+    }
+
+    async fn uninstall_libfoo(
+        product: (&str, &str),
+        answers: &[(&str, &str, i16)],
+    ) -> (Result<(), UpdateError>, Vec<String>, Vec<Diagnostic>) {
+        let (t, h) = transactional_answering(product, answers);
+        let mut group = HostsGroup::new(vec![t], false);
+        let mut diagnostics = Vec::new();
+        let res =
+            super::perform_uninstall(&mut group, &["libfoo".to_owned()], false, &mut diagnostics)
+                .await;
+        (res, h.commands(), diagnostics)
+    }
+
+    #[tokio::test]
+    async fn a_transactional_uninstall_on_the_default_snapshot_is_refused_by_its_dry_run() {
+        let snapshot = snapshot_probe_output(2494, 2494);
+        let removes = dry_run_removing(&["libfoo", "zypper"]);
+        for product in TRANSACTIONAL_PRODUCTS {
+            let (res, commands, _) = uninstall_libfoo(
+                product,
+                &[
+                    (ROOT_SNAPSHOT_PROBE, &snapshot, 0),
+                    (TRANSACTIONAL_RM_PROBE, &removes, 0),
+                ],
+            )
+            .await;
+
+            let err = res.expect_err("the dry run removes zypper").to_string();
+            assert!(err.contains("protected package(s) zypper ("), "{err}");
+            assert_eq!(
+                commands[..2],
+                [ROOT_SNAPSHOT_PROBE, TRANSACTIONAL_RM_PROBE],
+                "{product:?}"
+            );
+            assert!(
+                !commands.iter().any(|c| c == TRANSACTIONAL_RM),
+                "{commands:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transactional_uninstall_on_the_default_snapshot_reports_its_other_removals() {
+        let snapshot = snapshot_probe_output(2494, 2494);
+        let removes = dry_run_removing(&["libfoo", "libfoo-tools"]);
+        for product in TRANSACTIONAL_PRODUCTS {
+            let (res, commands, diagnostics) = uninstall_libfoo(
+                product,
+                &[
+                    (ROOT_SNAPSHOT_PROBE, &snapshot, 0),
+                    (TRANSACTIONAL_RM_PROBE, &removes, 0),
+                ],
+            )
+            .await;
+
+            assert!(res.is_ok(), "{product:?}: {res:?}");
+            assert_eq!(
+                commands[..3],
+                [
+                    ROOT_SNAPSHOT_PROBE,
+                    TRANSACTIONAL_RM_PROBE,
+                    TRANSACTIONAL_RM
+                ],
+                "{product:?}"
+            );
+            assert_eq!(
+                diagnostics,
+                vec![Diagnostic::plain(
+                    "h1: the transaction also removes libfoo-tools"
+                )],
+                "{product:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transactional_uninstall_off_the_default_snapshot_runs_unchecked_and_says_why() {
+        // Constructed, not captured: no pending-snapshot host was found.
+        let snapshot = snapshot_probe_output(2494, 2600);
+        let removes = dry_run_removing(&["libfoo", "zypper"]);
+        for product in TRANSACTIONAL_PRODUCTS {
+            let (res, commands, diagnostics) = uninstall_libfoo(
+                product,
+                &[
+                    (ROOT_SNAPSHOT_PROBE, &snapshot, 0),
+                    (TRANSACTIONAL_RM_PROBE, &removes, 0),
+                ],
+            )
+            .await;
+
+            assert!(res.is_ok(), "{product:?}: {res:?}");
+            assert_eq!(
+                commands[..2],
+                [ROOT_SNAPSHOT_PROBE, TRANSACTIONAL_RM],
+                "{product:?}"
+            );
+            assert_eq!(
+                diagnostics,
+                vec![Diagnostic::degradation(
+                    "h1: the booted snapshot (subvolume 2494) is not the default one \
+                     (subvolume 2600), and a dry run there is not known to read what the \
+                     transaction starts from, so what the transaction removes was not checked"
+                )],
+                "{product:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transactional_uninstall_whose_snapshot_cannot_be_read_runs_unchecked_and_says_why() {
+        let removes = dry_run_removing(&["libfoo", "zypper"]);
+        let lowercase_id = snapshot_probe_output(2494, 2494).replace("ID 2494", "id 2494");
+        for (stdout, exit, why) in [
+            ("", 1, "the check exited 1"),
+            (
+                "/dev/vda2 / btrfs ro,relatime 0 0\nID 2494 gen 1 top level 265 path x\n",
+                0,
+                "the root mount names no subvolume id",
+            ),
+            (
+                lowercase_id.as_str(),
+                0,
+                "0 default subvolume ids were printed",
+            ),
+        ] {
+            let (res, commands, diagnostics) = uninstall_libfoo(
+                ("SL-Micro", "6.0"),
+                &[
+                    (ROOT_SNAPSHOT_PROBE, stdout, exit),
+                    (TRANSACTIONAL_RM_PROBE, &removes, 0),
+                ],
+            )
+            .await;
+
+            assert!(res.is_ok(), "{why}: {res:?}");
+            assert_eq!(
+                commands[..2],
+                [ROOT_SNAPSHOT_PROBE, TRANSACTIONAL_RM],
+                "{why}"
+            );
+            assert_eq!(
+                diagnostics,
+                vec![Diagnostic::degradation(format!(
+                    "h1: whether the booted snapshot is the default one could not be read \
+                     ({why}), so what the transaction removes was not checked"
+                ))],
+            );
         }
     }
 
