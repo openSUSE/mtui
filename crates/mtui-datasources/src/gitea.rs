@@ -38,6 +38,9 @@ use tokio::sync::OnceCell;
 use crate::error::GiteaError;
 use crate::http::{HttpClient, MAX_API_BODY, log_send_error, read_body_capped, sanitize_url};
 
+mod packages;
+pub use packages::{PACKAGE_OWNER, PackagePr, SubmoduleBump, Unread, package_prs, submodule_bumps};
+
 /// The default review group a [`Gitea`] client operates on behalf of.
 pub const DEFAULT_GROUP: &str = "qam-sle";
 
@@ -393,6 +396,15 @@ impl Gitea {
         Ok((status, bytes))
     }
 
+    /// A GET of `url` through [`send`](Self::send), `None` when Gitea answers
+    /// 404.
+    async fn get_found(&self, url: &str, accept: &str) -> Result<Option<Vec<u8>>, GiteaError> {
+        let (status, _, bytes) = self
+            .send_checked(&Method::GET, url, None, accept, true)
+            .await?;
+        Ok((status != 404).then_some(bytes))
+    }
+
     /// [`send`](Self::send), keeping the response headers.
     async fn send_full(
         &self,
@@ -400,6 +412,19 @@ impl Gitea {
         url: &str,
         body: Option<serde_json::Value>,
         accept: &str,
+    ) -> Result<(u16, reqwest::header::HeaderMap, Vec<u8>), GiteaError> {
+        self.send_checked(method, url, body, accept, false).await
+    }
+
+    /// [`send_full`](Self::send_full); a 404 is a response, not an error, when
+    /// `missing_ok`.
+    async fn send_checked(
+        &self,
+        method: &Method,
+        url: &str,
+        body: Option<serde_json::Value>,
+        accept: &str,
+        missing_ok: bool,
     ) -> Result<(u16, reqwest::header::HeaderMap, Vec<u8>), GiteaError> {
         // Metadata (`gitea_pr_api`) is attacker-influenceable, so the token goes
         // only to the configured trusted origin; reqwest also strips
@@ -438,6 +463,9 @@ impl Gitea {
         };
 
         let status = response.status();
+        if missing_ok && status.as_u16() == 404 {
+            return Ok((404, response.headers().clone(), Vec::new()));
+        }
         if !status.is_success() {
             tracing::warn!(
                 "API call to {} failed with status code: {status}",
@@ -467,6 +495,11 @@ impl Gitea {
                 GiteaError::FailedCall(format!("{method} - {}: {e}", sanitize_url(url)))
             })?;
         Ok((status.as_u16(), headers, bytes.to_vec()))
+    }
+
+    /// The API URL of pull request `number` of `owner/repo` on this Gitea.
+    fn repo_pull_url(&self, owner: &str, repo: &str, number: u64) -> String {
+        format!("{}/repos/{owner}/{repo}/pulls/{number}", self.api_base)
     }
 
     /// The login of the account that owns the token (`GET .../api/v1/user`).
@@ -864,6 +897,16 @@ impl Gitea {
     pub async fn get_hash(&self) -> Result<String, GiteaError> {
         let data = self.request(Method::GET, &self.pr, None).await?;
         head_sha(&data, &self.pr)
+    }
+
+    /// The PR's description, empty when it has none.
+    async fn pr_body(&self) -> Result<String, GiteaError> {
+        let data = self.request(Method::GET, &self.pr, None).await?;
+        Ok(data
+            .get("body")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned())
     }
 }
 

@@ -5,9 +5,10 @@
 //! changes:`), *not* a plain unified diff, so it is parsed section by section.
 //! `show_diff` pages the file; `analyze_diff` cross-checks patch definitions
 //! against application and surfaces review-relevant references. On a
-//! Gitea-workflow update the only diff is the product pull request's, which
-//! carries no package source: `show_diff` shows it under a warning and fails,
-//! `analyze_diff` refuses without fetching it.
+//! Gitea-workflow update the product pull request's diff carries no package
+//! source, only a submodule bump per package: both commands follow each bump
+//! to its package pull request, whose unified git diff `analyze_diff` reads
+//! into the same sections, and fail when no package diff could be read.
 //!
 //! Both write each [hidden character](is_hidden) (an invisible format
 //! character or a control character) as `<U+XXXX>` and say where they found one: in a diff under review it is
@@ -22,9 +23,12 @@ use clap::ArgMatches;
 use regex::Regex;
 use std::sync::LazyLock;
 
-use mtui_datasources::{Gitea, Osc, sanitize_url};
+use mtui_datasources::{
+    Gitea, Osc, PackagePr, SubmoduleBump, Unread, sanitize_url, submodule_bumps,
+};
 use mtui_types::enums::RequestKind;
 use mtui_types::sanitize::is_invisible_format;
+use tokio_util::sync::CancellationToken;
 
 use super::apicall::{gitea_client, is_gitea_workflow, osc_client};
 use super::support::{complete_with_templates, one_line, page_output};
@@ -317,6 +321,37 @@ impl SourceDiffFetcher for Gitea {
     }
 }
 
+/// Reads the package pull requests behind a product pull request.
+#[async_trait]
+trait PackageSource: Send + Sync {
+    /// The package pull requests the product pull request names.
+    async fn named(&self) -> Result<Vec<PackagePr>, CommandError>;
+
+    /// The diff of the pull request in `named` behind `bump`.
+    async fn diff(
+        &self,
+        bump: &SubmoduleBump,
+        named: &[PackagePr],
+    ) -> Result<(PackagePr, String), Box<Unread>>;
+}
+
+#[async_trait]
+impl PackageSource for Gitea {
+    async fn named(&self) -> Result<Vec<PackagePr>, CommandError> {
+        self.named_package_prs().await.map_err(|e| {
+            CommandError::Other(format!("could not read the product pull request: {e}"))
+        })
+    }
+
+    async fn diff(
+        &self,
+        bump: &SubmoduleBump,
+        named: &[PackagePr],
+    ) -> Result<(PackagePr, String), Box<Unread>> {
+        self.package_diff(bump, named).await
+    }
+}
+
 /// A fetcher that cannot fetch: the report has no diff source, or its client
 /// could not be built. Deferred to fetch time so a cached `source.diff` never
 /// needs a working client.
@@ -329,38 +364,92 @@ impl SourceDiffFetcher for Unavailable {
     }
 }
 
-/// The fetcher for the loaded report's backend.
-fn live_fetcher(session: &Session) -> Box<dyn SourceDiffFetcher> {
+/// Where the package pull requests are read, or why they cannot be.
+type Packages = Result<Box<dyn PackageSource>, String>;
+
+/// The fetcher for the loaded report's backend, and on a Gitea-workflow
+/// report where its package pull requests are read.
+fn live_fetcher(session: &Session) -> (Box<dyn SourceDiffFetcher>, Packages) {
+    let unavailable = |why: &str| -> (Box<dyn SourceDiffFetcher>, Packages) {
+        (Box::new(Unavailable(why.to_owned())), Err(why.to_owned()))
+    };
     let Some(rrid) = session.metadata().rrid().cloned() else {
-        return Box::new(Unavailable("no report loaded".to_owned()));
+        return unavailable("no report loaded");
     };
     if rrid.kind == RequestKind::Pi {
-        return Box::new(Unavailable("no source diff for PI updates".to_owned()));
+        return unavailable("no source diff for PI updates");
     }
-    let fetcher: Result<Box<dyn SourceDiffFetcher>, CommandError> = if is_gitea_workflow(session) {
-        gitea_client(session).map(|c| Box::new(c) as _)
-    } else {
-        osc_client(session, &rrid).map(|c| Box::new(c) as _)
-    };
-    fetcher.unwrap_or_else(|e| Box::new(Unavailable(e.to_string())))
+    if is_gitea_workflow(session) {
+        return match gitea_client(session) {
+            Ok(c) => (Box::new(c.clone()), Ok(Box::new(c))),
+            Err(e) => unavailable(&e.to_string()),
+        };
+    }
+    match osc_client(session, &rrid) {
+        Ok(c) => (
+            Box::new(c),
+            Err("an OBS request has no package pull requests".to_owned()),
+        ),
+        Err(e) => unavailable(&e.to_string()),
+    }
 }
 
-/// Resolves, up front so the async part holds no `&Session`: where the loaded
-/// report's `source.diff` lives, whether a missing file may be fetched (only a
-/// report loaded from a document has no checkout), and the fetcher to use.
-fn diff_source(
-    session: &Session,
-) -> Result<(PathBuf, bool, Box<dyn SourceDiffFetcher>), CommandError> {
+/// What the loaded report's source diff is read from, resolved up front so
+/// the async part holds no `&Session`.
+struct DiffSource {
+    /// Where the report's `source.diff` lives.
+    path: PathBuf,
+    /// Whether the backend may be asked (only a report loaded from a document
+    /// has no checkout).
+    may_fetch: bool,
+    fetcher: Box<dyn SourceDiffFetcher>,
+    /// On a Gitea-workflow report: the product pull request's URL, as shown.
+    product_url: Option<String>,
+    packages: Packages,
+    cancel: CancellationToken,
+}
+
+fn diff_source(session: &Session) -> Result<DiffSource, CommandError> {
     let wd = session
         .metadata()
         .base()
         .report_wd()
         .map_err(|e| CommandError::Other(format!("no report working directory: {e}")))?;
-    Ok((
-        wd.join("source.diff"),
-        session.metadata().base().document.is_some(),
-        live_fetcher(session),
-    ))
+    let (fetcher, packages) = live_fetcher(session);
+    Ok(DiffSource {
+        path: wd.join("source.diff"),
+        may_fetch: session.metadata().base().document.is_some(),
+        fetcher,
+        product_url: product_url(session),
+        packages,
+        cancel: session.cancel_token(),
+    })
+}
+
+/// A source diff as read: an OBS `source.diff`, or a product pull request's
+/// diff with what became of the packages it bumps.
+enum Source {
+    Obs(String),
+    Product(String, ProductSource),
+}
+
+impl DiffSource {
+    async fn read(self) -> Result<Source, CommandError> {
+        let Some(url) = self.product_url else {
+            let text = source_diff(&self.path, self.may_fetch, self.fetcher.as_ref()).await?;
+            return Ok(Source::Obs(text));
+        };
+        // Live when it can be: the package pull requests are read live, and a
+        // cached product diff could name commits they have moved on from.
+        let (text, cached) = if self.may_fetch {
+            (fetch_into(&self.path, self.fetcher.as_ref()).await?, None)
+        } else {
+            let text = source_diff(&self.path, false, self.fetcher.as_ref()).await?;
+            (text, Some(self.path))
+        };
+        let product = ProductSource::follow(url, &text, &self.packages, cached, &self.cancel).await;
+        Ok(Source::Product(text, product))
+    }
 }
 
 /// The `source.diff` at `path`, or a clear error if unavailable.
@@ -382,22 +471,20 @@ async fn source_diff(
             path.display()
         )));
     }
+    fetch_into(path, fetch).await
+}
+
+/// The diff `fetch` reads, cached at `path`.
+async fn fetch_into(path: &Path, fetch: &dyn SourceDiffFetcher) -> Result<String, CommandError> {
     let text = fetch.fetch().await?;
     mtui_config::atomic::write(text.as_bytes(), path)
         .map_err(|e| CommandError::Other(format!("{}: {e}", path.display())))?;
     Ok(text)
 }
 
-/// The product pull request a Gitea-workflow report's diff is fetched from.
-/// mtui does not follow it to the package pull requests, so that diff alone
-/// never reviews a package's source.
-struct ProductPr {
-    url: String,
-    packages: Vec<String>,
-}
-
-/// The [`ProductPr`] of a Gitea-workflow report, `None` for any other.
-fn product_pr(session: &Session) -> Option<ProductPr> {
+/// The URL of a Gitea-workflow report's product pull request, as shown; `None`
+/// for any other report.
+fn product_url(session: &Session) -> Option<String> {
     if !is_gitea_workflow(session) {
         return None;
     }
@@ -407,41 +494,216 @@ fn product_pr(session: &Session) -> Option<ProductPr> {
         .as_deref()
         .or(base.giteaprapi.as_deref())
         .map_or_else(|| "(unknown)".to_owned(), sanitize_url);
-    let packages = base
-        .document
-        .as_ref()
-        .map(|d| {
-            d.update
-                .source_packages
-                .iter()
-                .map(|p| one_line(p, Some(200)))
-                .collect()
-        })
-        .unwrap_or_default();
-    Some(ProductPr {
-        url: one_line(&url, Some(500)),
-        packages,
-    })
+    Some(one_line(&url, Some(500)))
 }
 
-impl ProductPr {
-    /// What was not reviewed and why, as one line.
-    fn summary(&self) -> String {
-        let what = if self.packages.is_empty() {
-            "the update's source".to_owned()
-        } else {
-            format!("the source of {}", self.packages.join(", "))
-        };
-        format!(
-            "{what} was not reviewed: only the product pull request {} was read, not the package pull requests",
-            self.url
-        )
+/// Why a bumped package's source was not reviewed.
+#[derive(Debug)]
+enum NotReviewed {
+    /// Its pull request's diff was not read.
+    Package(Unread),
+    /// The package pull requests could not be looked up at all.
+    Lookup(String),
+}
+
+impl std::fmt::Display for NotReviewed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Package(why) => why.fmt(f),
+            Self::Lookup(why) => f.write_str(why),
+        }
     }
 }
 
+/// A Gitea-workflow update's source: the product pull request's diff names
+/// no package source, so it is followed to each package pull request it bumps.
+struct ProductSource {
+    url: String,
+    /// How many packages the product diff bumps.
+    bumped: usize,
+    /// The package pull requests read, in the product diff's order.
+    read: Vec<(PackagePr, String)>,
+    /// Each bumped package not reviewed, and why.
+    unread: Vec<(String, NotReviewed)>,
+    /// Where the product diff was read from when it was not read live.
+    cached: Option<PathBuf>,
+    /// How many packages were not tried because of a cancel.
+    cancelled: Option<usize>,
+}
+
+impl ProductSource {
+    /// Follows the product diff `product` of the pull request at `url`, one
+    /// package at a time, stopping at a cancel of `cancel`.
+    async fn follow(
+        url: String,
+        product: &str,
+        packages: &Packages,
+        cached: Option<PathBuf>,
+        cancel: &CancellationToken,
+    ) -> Self {
+        let bumps = submodule_bumps(product);
+        let mut source = Self {
+            url,
+            bumped: bumps.len(),
+            read: Vec::new(),
+            unread: Vec::new(),
+            cached,
+            cancelled: None,
+        };
+        if bumps.is_empty() {
+            return source;
+        }
+        let looked_up = match packages {
+            Ok(p) => p
+                .named()
+                .await
+                .map(|named| (p, named))
+                .map_err(|e| e.to_string()),
+            Err(why) => Err(why.clone()),
+        };
+        let (packages, named) = match looked_up {
+            Ok(found) => found,
+            Err(why) => {
+                source.unread = bumps
+                    .into_iter()
+                    .map(|b| (b.path, NotReviewed::Lookup(why.clone())))
+                    .collect();
+                return source;
+            }
+        };
+        for (i, bump) in bumps.iter().enumerate() {
+            if cancel.is_cancelled() {
+                source.cancelled = Some(bumps.len() - i);
+                break;
+            }
+            match packages.diff(bump, &named).await {
+                Ok(read) => source.read.push(read),
+                Err(why) => source
+                    .unread
+                    .push((bump.path.clone(), NotReviewed::Package(*why))),
+            }
+        }
+        source
+    }
+
+    /// `the source of <package> was not reviewed: <why>`, on one line.
+    fn not_reviewed((package, why): &(String, NotReviewed)) -> String {
+        one_line(
+            &format!("the source of {package} was not reviewed: {why}"),
+            Some(2000),
+        )
+    }
+
+    /// Why the command fails: no package source was read. A cancel does not
+    /// fail it here; [`verdict`](Self::verdict) weighs the two.
+    fn failure(&self) -> Option<String> {
+        if !self.read.is_empty() || (self.cancelled.is_some() && self.unread.is_empty()) {
+            return None;
+        }
+        Some(if self.bumped == 0 {
+            format!(
+                "no package source was reviewed: the product pull request {} bumps no package",
+                self.url
+            )
+        } else {
+            let why: Vec<String> = self.unread.iter().map(Self::not_reviewed).collect();
+            format!("no package source was reviewed: {}", why.join("; "))
+        })
+    }
+
+    /// The command's result: a failure collected before a cancel outranks
+    /// it; a cancel says what was read before it.
+    fn verdict(&self) -> CommandResult {
+        if let Some(failure) = self.failure() {
+            return Err(CommandError::Other(failure));
+        }
+        if let Some(left) = self.cancelled {
+            let read: Vec<String> = self.read.iter().map(|(pr, _)| pr.to_string()).collect();
+            let read = if read.is_empty() {
+                "none".to_owned()
+            } else {
+                read.join(", ")
+            };
+            return Err(CommandError::Cancelled(format!(
+                "{left} of {} bumped packages not read; package diffs read: {read}",
+                self.bumped
+            )));
+        }
+        Ok(())
+    }
+
+    /// The `warning:` lines that go first: each package not reviewed, a
+    /// cached product diff behind a moved package, and no package bumped.
+    fn warnings(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .unread
+            .iter()
+            .map(|u| format!("warning: {}", Self::not_reviewed(u)))
+            .collect();
+        let moved = self
+            .unread
+            .iter()
+            .any(|(_, why)| matches!(why, NotReviewed::Package(Unread::NotBumped { .. })));
+        if let Some(path) = self.cached.as_ref().filter(|_| moved) {
+            lines.push(format!(
+                "warning: the product diff was read from {}, which can be older than the product pull request",
+                path.display()
+            ));
+        }
+        if self.bumped == 0 {
+            lines.extend(self.failure().map(|f| format!("warning: {f}")));
+        }
+        lines
+    }
+
+    /// The warnings again, for the end of a run that succeeds with some
+    /// package unread: nothing else would say so there.
+    fn closing_warnings(&self) -> Vec<String> {
+        if self.read.is_empty() {
+            Vec::new()
+        } else {
+            self.warnings()
+        }
+    }
+}
+
+/// `diffs`, each a name and its text, as shown, hidden characters revealed: a
+/// key first and, at the end, where they are. With `headed`, each diff is
+/// under a `==== <name> ====` line and the end names the diff too.
+fn shown_diffs(diffs: &[(String, &str)], headed: bool) -> Vec<String> {
+    let split: Vec<(&String, Vec<&str>)> = diffs
+        .iter()
+        .map(|(name, text)| (name, text.split('\n').collect()))
+        .collect();
+    let hits: Vec<Hits> = split.iter().map(|(_, raw)| Hits::scan(1, raw)).collect();
+    let total = Hits {
+        count: hits.iter().map(|h| h.count).sum(),
+        lines: Vec::new(),
+        escapes: hits.iter().any(|h| h.escapes),
+    };
+    let mut lines: Vec<String> = Vec::new();
+    // First: a capped MCP reply or a pager quit early still gets the key.
+    lines.extend(total.legend("; see the end for the lines"));
+    for (name, raw) in &split {
+        if headed {
+            lines.push(format!("==== {name} ===="));
+        }
+        lines.extend(raw.iter().map(|line| reveal(line)));
+    }
+    for ((name, _), hits) in split.iter().zip(&hits) {
+        let place = if headed {
+            format!(", in {name} on {}", hits.locations())
+        } else {
+            format!(", on {}", hits.locations())
+        };
+        lines.extend(hits.legend(&place));
+    }
+    lines
+}
+
 /// Shows the update's source diff, hidden characters revealed: the OBS
-/// source diff, or on a Gitea-workflow update the product pull request's diff,
-/// then fails because no package source was reviewed.
+/// source diff, or on a Gitea-workflow update the product pull request's diff
+/// followed by each package pull request's.
 pub struct ShowDiff;
 
 #[async_trait]
@@ -452,7 +714,7 @@ impl Command for ShowDiff {
 
     fn about(&self) -> Option<&'static str> {
         Some(
-            "Shows the update's source diff, with invisible and control characters written as <U+XXXX>: the OBS source diff, or on a Gitea-workflow update the product pull request's diff, then fails because no package source was reviewed.",
+            "Shows the update's source diff, with invisible and control characters written as <U+XXXX>: the OBS source diff, or on a Gitea-workflow update the product pull request's diff and then each package pull request's diff it bumps; fails when no package diff could be read.",
         )
     }
 
@@ -465,29 +727,35 @@ impl Command for ShowDiff {
     }
 
     async fn call(&self, session: &mut Session, _args: &ArgMatches) -> CommandResult {
-        let (path, may_fetch, fetcher) = diff_source(session)?;
-        let product = product_pr(session);
-        let text = source_diff(&path, may_fetch, fetcher.as_ref()).await?;
-        // First, so the MCP output cap cannot drop it; the error follows the diff.
-        if let Some(pr) = &product {
-            session
-                .display
-                .println(&format!("warning: {}", pr.summary()));
-        }
-        let raw: Vec<&str> = text.split('\n').collect();
-        let hits = Hits::scan(1, &raw);
-        let mut lines: Vec<String> = Vec::with_capacity(raw.len() + 2);
-        // Also first: a capped MCP reply or a pager quit early still gets the key.
-        lines.extend(hits.legend("; see the end for the lines"));
-        lines.extend(raw.iter().map(|line| reveal(line)));
-        lines.extend(hits.legend(&format!(", on {}", hits.locations())));
+        let (text, product) = match diff_source(session)?.read().await? {
+            Source::Obs(text) => {
+                let lines = shown_diffs(&[(String::new(), &text)], false);
+                page_output(session, &lines).await;
+                return Ok(());
+            }
+            Source::Product(text, product) => (text, product),
+        };
+        let mut diffs = vec![(
+            format!("product pull request {}", product.url),
+            text.as_str(),
+        )];
+        diffs.extend(
+            product
+                .read
+                .iter()
+                .map(|(pr, diff)| (pr.to_string(), diff.as_str())),
+        );
+        // First, so the MCP output cap cannot drop them.
+        let mut lines = product.warnings();
+        lines.extend(shown_diffs(&diffs, true));
+        lines.extend(product.closing_warnings());
         page_output(session, &lines).await;
-        product.map_or(Ok(()), |pr| Err(CommandError::Other(pr.summary())))
+        product.verdict()
     }
 }
 
-/// Analyzes the OBS source diff to assist code review; refuses on a
-/// Gitea-workflow update, where only the product pull request is available.
+/// Analyzes the update's source diff to assist code review: the OBS source
+/// diff, or on a Gitea-workflow update each package pull request's diff.
 pub struct AnalyzeDiff;
 
 #[async_trait]
@@ -498,7 +766,7 @@ impl Command for AnalyzeDiff {
 
     fn about(&self) -> Option<&'static str> {
         Some(
-            "Analyzes the OBS source diff to assist code review; on a Gitea-workflow update only the product pull request is available, and it refuses.",
+            "Analyzes the update's source diff to assist code review: the OBS source diff, or on a Gitea-workflow update each package pull request's diff the product pull request bumps; fails when no package diff could be read.",
         )
     }
 
@@ -507,60 +775,159 @@ impl Command for AnalyzeDiff {
     }
 
     async fn call(&self, session: &mut Session, _args: &ArgMatches) -> CommandResult {
-        if let Some(pr) = product_pr(session) {
-            return Err(CommandError::Other(pr.summary()));
-        }
-        let (path, may_fetch, fetcher) = diff_source(session)?;
-        let text = source_diff(&path, may_fetch, fetcher.as_ref()).await?;
-        let sections = split_sections(&text);
-
-        let spec_lines = flatten(&sections, "spec files");
-        if spec_lines.is_empty() {
-            session.display.println("No spec mentioned in source.diff");
-            print_hidden(&mut session.display, &sections, false);
-            return Ok(());
-        }
-
-        let changes_text = flatten(&sections, "changes files")
-            .iter()
-            .map(|s| s.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        let (added_patches, removed_patches) = defined_patches(&spec_lines);
-        let (applied, uses_automacro) = apply_info(&spec_lines);
-
-        if !uses_automacro {
-            let defined: BTreeSet<String> = added_patches.iter().map(|(n, _)| n.clone()).collect();
-            if defined != applied {
-                tracing::warn!(
-                    defined = ?defined, applied = ?applied,
-                    "patch numbers defined in the spec file do not match applied patches"
+        let product = match diff_source(session)?.read().await? {
+            Source::Obs(text) => {
+                analyze(
+                    &mut session.display,
+                    &Parsed::obs(&text),
+                    "Source diff analysis:",
+                    "No spec mentioned in source.diff",
                 );
+                return Ok(());
             }
+            Source::Product(_, product) => product,
+        };
+        let d = &mut session.display;
+        for line in product.warnings() {
+            d.println(&line);
         }
-
-        // Which added patches are referenced in the changelog?
-        let mut mentioned: Vec<String> = Vec::new();
-        for (_, filename) in &added_patches {
-            if changes_text.contains(filename.as_str()) {
-                mentioned.push(filename.clone());
-            } else {
-                tracing::warn!(patch = %reveal(filename), "patch isn't mentioned in any changelog");
-            }
+        for (pr, diff) in &product.read {
+            analyze(
+                d,
+                &Parsed::git(diff),
+                &format!("Source diff analysis of {pr}:"),
+                &format!("No spec file changed in {pr}"),
+            );
         }
-
-        self.print_report(
-            session,
-            &sections,
-            &added_patches,
-            &removed_patches,
-            &mentioned,
-            uses_automacro,
-            &changes_text,
-        );
-        Ok(())
+        for line in product.closing_warnings() {
+            d.println(&line);
+        }
+        product.verdict()
     }
+}
+
+/// A source diff read into sections, with the archives it removes and adds.
+struct Parsed {
+    sections: Vec<Section>,
+    old_archives: Vec<String>,
+    new_archives: Vec<String>,
+}
+
+impl Parsed {
+    /// An OBS `source.diff`.
+    fn obs(text: &str) -> Self {
+        let sections = split_sections(text);
+        let old_archives = archives(&section_bodies(&sections, "old"));
+        let new_archives = archives(&section_bodies(&sections, "new"));
+        Self {
+            sections,
+            old_archives,
+            new_archives,
+        }
+    }
+
+    /// A unified git diff, one section per file named the way a `source.diff`
+    /// names its sections: `spec files`, `changes files` or `other changes`.
+    /// An archive is removed or added when the diff deletes or creates it.
+    fn git(text: &str) -> Self {
+        let mut parsed = Self {
+            sections: vec![Section {
+                header: String::new(),
+                first_line: 1,
+                body: Vec::new(),
+            }],
+            old_archives: Vec::new(),
+            new_archives: Vec::new(),
+        };
+        let mut path = String::new();
+        for (i, line) in text.split('\n').enumerate() {
+            if let Some(names) = line.strip_prefix("diff --git a/") {
+                path = names
+                    .rsplit_once(" b/")
+                    .map_or(names, |(_, b)| b)
+                    .to_owned();
+                let header = if path.ends_with(".spec") {
+                    "spec files"
+                } else if path.ends_with(".changes") {
+                    "changes files"
+                } else {
+                    "other changes"
+                };
+                parsed.sections.push(Section {
+                    header: header.to_owned(),
+                    first_line: i + 1,
+                    body: Vec::new(),
+                });
+            } else if ARCHIVE.is_match(&path) {
+                if line.starts_with("deleted file mode") {
+                    parsed.old_archives.push(path.clone());
+                } else if line.starts_with("new file mode") {
+                    parsed.new_archives.push(path.clone());
+                }
+            }
+            if let Some(section) = parsed.sections.last_mut() {
+                section.body.push(line.to_owned());
+            }
+        }
+        parsed
+    }
+}
+
+/// The analysis of one source diff under `title`, or `no_spec` when it
+/// changes no spec file.
+fn analyze(
+    d: &mut crate::display::CommandPromptDisplay,
+    parsed: &Parsed,
+    title: &str,
+    no_spec: &str,
+) {
+    let sections = &parsed.sections;
+    let spec_lines = flatten(sections, "spec files");
+    if spec_lines.is_empty() {
+        d.println(no_spec);
+        print_hidden(d, sections, false);
+        return;
+    }
+
+    let changes_text = flatten(sections, "changes files")
+        .iter()
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let (added_patches, removed_patches) = defined_patches(&spec_lines);
+    let (applied, uses_automacro) = apply_info(&spec_lines);
+
+    if !uses_automacro {
+        let defined: BTreeSet<String> = added_patches.iter().map(|(n, _)| n.clone()).collect();
+        if defined != applied {
+            tracing::warn!(
+                defined = ?defined, applied = ?applied,
+                "patch numbers defined in the spec file do not match applied patches"
+            );
+        }
+    }
+
+    // Which added patches are referenced in the changelog?
+    let mut mentioned: Vec<String> = Vec::new();
+    for (_, filename) in &added_patches {
+        if changes_text.contains(filename.as_str()) {
+            mentioned.push(filename.clone());
+        } else {
+            tracing::warn!(patch = %reveal(filename), "patch isn't mentioned in any changelog");
+        }
+    }
+
+    print_report(
+        d,
+        parsed,
+        title,
+        &added_patches,
+        &removed_patches,
+        &mentioned,
+        uses_automacro,
+        &changes_text,
+    );
 }
 
 /// The hidden-character finding, one row per section holding any, and the
@@ -596,97 +963,95 @@ fn print_hidden(d: &mut crate::display::CommandPromptDisplay, sections: &[Sectio
     }
 }
 
-impl AnalyzeDiff {
-    #[allow(clippy::too_many_arguments)]
-    fn print_report(
-        &self,
-        session: &mut Session,
-        sections: &[Section],
-        added_patches: &[(String, String)],
-        removed_patches: &[String],
-        mentioned: &[String],
-        uses_automacro: bool,
-        changes_text: &str,
-    ) {
-        let old_archives = archives(&section_bodies(sections, "old"));
-        let new_archives = archives(&section_bodies(sections, "new"));
-        let bumps: BTreeSet<String> = flatten(sections, "spec files")
-            .iter()
-            .filter(|l| VERSION_BUMP.is_match(l))
-            .map(|l| l.trim().to_owned())
-            .collect();
-        let references: BTreeSet<String> = REFERENCE
-            .find_iter(changes_text)
-            .map(|m| m.as_str().to_owned())
-            .collect();
-        let escaped = old_archives
-            .iter()
-            .chain(&new_archives)
-            .chain(added_patches.iter().map(|(_, f)| f))
-            .chain(removed_patches)
-            .chain(&bumps)
-            .chain(&references)
-            .any(|t| holds_literal_escape(t));
+#[allow(clippy::too_many_arguments)]
+fn print_report(
+    d: &mut crate::display::CommandPromptDisplay,
+    parsed: &Parsed,
+    title: &str,
+    added_patches: &[(String, String)],
+    removed_patches: &[String],
+    mentioned: &[String],
+    uses_automacro: bool,
+    changes_text: &str,
+) {
+    let sections = &parsed.sections;
+    let old_archives = &parsed.old_archives;
+    let new_archives = &parsed.new_archives;
+    let bumps: BTreeSet<String> = flatten(sections, "spec files")
+        .iter()
+        .filter(|l| VERSION_BUMP.is_match(l))
+        .map(|l| l.trim().to_owned())
+        .collect();
+    let references: BTreeSet<String> = REFERENCE
+        .find_iter(changes_text)
+        .map(|m| m.as_str().to_owned())
+        .collect();
+    let escaped = old_archives
+        .iter()
+        .chain(new_archives)
+        .chain(added_patches.iter().map(|(_, f)| f))
+        .chain(removed_patches)
+        .chain(&bumps)
+        .chain(&references)
+        .any(|t| holds_literal_escape(t));
 
-        let d = &mut session.display;
-        d.println("Source diff analysis:");
-        d.println("");
-        print_hidden(d, sections, escaped);
+    d.println(title);
+    d.println("");
+    print_hidden(d, sections, escaped);
 
-        if !old_archives.is_empty() || !new_archives.is_empty() {
-            d.println("  Source archives:");
-            for name in &old_archives {
-                d.println(&format!("    - {}", reveal(name)));
-            }
-            for name in &new_archives {
-                d.println(&format!("    + {}", reveal(name)));
-            }
-            d.println("");
+    if !old_archives.is_empty() || !new_archives.is_empty() {
+        d.println("  Source archives:");
+        for name in old_archives {
+            d.println(&format!("    - {}", reveal(name)));
         }
-
-        d.println("  Patches added in spec file:");
-        if added_patches.is_empty() {
-            d.println("    (none)");
-        } else {
-            for (i, (_, filename)) in added_patches.iter().enumerate() {
-                let marker = if mentioned.contains(filename) {
-                    ""
-                } else {
-                    "  (not in changelog)"
-                };
-                d.println(&format!("    {i} - {}{marker}", reveal(filename)));
-            }
+        for name in new_archives {
+            d.println(&format!("    + {}", reveal(name)));
         }
         d.println("");
+    }
 
-        if !removed_patches.is_empty() {
-            d.println("  Patches removed from spec file:");
-            for (i, filename) in removed_patches.iter().enumerate() {
-                d.println(&format!("    {i} - {}", reveal(filename)));
-            }
-            d.println("");
+    d.println("  Patches added in spec file:");
+    if added_patches.is_empty() {
+        d.println("    (none)");
+    } else {
+        for (i, (_, filename)) in added_patches.iter().enumerate() {
+            let marker = if mentioned.contains(filename) {
+                ""
+            } else {
+                "  (not in changelog)"
+            };
+            d.println(&format!("    {i} - {}{marker}", reveal(filename)));
         }
+    }
+    d.println("");
 
-        if uses_automacro {
-            d.println("  Patch application: %autosetup/%autopatch (apply check skipped)");
-            d.println("");
+    if !removed_patches.is_empty() {
+        d.println("  Patches removed from spec file:");
+        for (i, filename) in removed_patches.iter().enumerate() {
+            d.println(&format!("    {i} - {}", reveal(filename)));
         }
+        d.println("");
+    }
 
-        if !bumps.is_empty() {
-            d.println("  Version / macro changes:");
-            for line in &bumps {
-                d.println(&format!("    {}", reveal(line)));
-            }
-            d.println("");
-        }
+    if uses_automacro {
+        d.println("  Patch application: %autosetup/%autopatch (apply check skipped)");
+        d.println("");
+    }
 
-        if !references.is_empty() {
-            d.println("  References in changelog:");
-            d.println(&format!(
-                "    {}",
-                reveal(&references.into_iter().collect::<Vec<_>>().join(", "))
-            ));
+    if !bumps.is_empty() {
+        d.println("  Version / macro changes:");
+        for line in &bumps {
+            d.println(&format!("    {}", reveal(line)));
         }
+        d.println("");
+    }
+
+    if !references.is_empty() {
+        d.println("  References in changelog:");
+        d.println(&format!(
+            "    {}",
+            reveal(&references.into_iter().collect::<Vec<_>>().join(", "))
+        ));
     }
 }
 
@@ -1430,35 +1795,34 @@ spec files:
         }
     }
 
-    /// A Gitea-workflow report: its diff is the product pull request's, which
-    /// mtui does not follow to the package pull requests.
+    /// A Gitea-workflow report: the product pull request's diff, followed to
+    /// the package pull requests it bumps, served from the reduced captures in
+    /// [`mtui_types::fixtures::gitea`].
     mod product_pr {
         use mtui_types::UpdateSource;
         use mtui_types::fixtures::SLFO_GITEA;
+        use serde_json::Value;
         use wiremock::matchers::{header, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         use super::*;
 
-        const PR_PATH: &str = "/api/v1/repos/products/SLFO/pulls/7819";
-        const PR_URL: &str = "https://src.suse.de/products/SLFO/pulls/7819";
-        const PRODUCT_DIFF: &str = "\
-diff --git a/README.md b/README.md
---- a/README.md
-+++ b/README.md
-@@ -1 +1 @@
--old line
-+new line
-";
-        const WARNING: &str = "warning: the source of ansible-trento, mcp-server-trento, trento-agent, \
-trento-checks, trento-wanda, trento-web was not reviewed: only the product pull request \
-https://src.suse.de/products/SLFO/pulls/7819 was read, not the package pull requests";
+        const PR_PATH: &str = "/api/v1/repos/products/SLFO/pulls/11108";
+        const PR_URL: &str = "https://src.suse.de/products/SLFO/pulls/11108";
+        const CURL_PATH: &str = "/api/v1/repos/pool/curl/pulls/28";
+        const PRODUCT_DIFF: &str = mtui_types::fixtures::gitea::PRODUCT_PULL_11108_DIFF;
+        const PRODUCT_PR: &str = mtui_types::fixtures::gitea::PRODUCT_PULL_11108;
+        const CURL_DIFF: &str = mtui_types::fixtures::gitea::POOL_CURL_28_DIFF;
+        const CURL_PR: &str = mtui_types::fixtures::gitea::POOL_CURL_28;
+        const PRODUCT_HEADING: &str =
+            "==== product pull request https://src.suse.de/products/SLFO/pulls/11108 ====";
+        const NOT_FOUND: &str = "the source of curl was not reviewed: pool/curl!28 was not found";
 
-        /// The SLFO document fixture, its PR served by `server`.
+        /// The SLFO document fixture, its product pull request served by `server`.
         fn gitea_session(
             server: &MockServer,
         ) -> (Session, crate::commands::testkit::Buffer, tempfile::TempDir) {
-            let (mut session, buf) = session_with_hosts("SUSE:SLFO:1.2:7819", &["h1"], "ok");
+            let (mut session, buf) = session_with_hosts("SUSE:SLFO:1.1:11108", &["h1"], "ok");
             let dir = tempfile::tempdir().unwrap();
             let base = session.metadata_mut().base_mut();
             base.path = Some(dir.path().join("log"));
@@ -1471,187 +1835,277 @@ https://src.suse.de/products/SLFO/pulls/7819 was read, not the package pull requ
             (session, buf, dir)
         }
 
-        async fn serve_product_diff(body: &str) -> MockServer {
-            let server = MockServer::start().await;
+        async fn serve(server: &MockServer, at: &str, response: ResponseTemplate) {
             Mock::given(method("GET"))
-                .and(path(format!("{PR_PATH}.diff")))
+                .and(path(at))
                 .and(header("Authorization", "token tok"))
-                .respond_with(ResponseTemplate::new(200).set_body_string(body))
-                .expect(1)
-                .mount(&server)
+                .respond_with(response)
+                .mount(server)
                 .await;
+        }
+
+        fn text(body: &str) -> ResponseTemplate {
+            ResponseTemplate::new(200).set_body_string(body)
+        }
+
+        fn json(body: &str) -> ResponseTemplate {
+            ResponseTemplate::new(200).set_body_raw(body.as_bytes().to_vec(), "application/json")
+        }
+
+        /// The curl update, with `product` as the product diff and `package`
+        /// answering for `pool/curl!28` and its diff.
+        async fn curl_update(
+            product: &str,
+            package: ResponseTemplate,
+            diff: ResponseTemplate,
+        ) -> MockServer {
+            let server = MockServer::start().await;
+            serve(&server, &format!("{PR_PATH}.diff"), text(product)).await;
+            serve(&server, PR_PATH, json(PRODUCT_PR)).await;
+            serve(&server, CURL_PATH, package).await;
+            serve(&server, &format!("{CURL_PATH}.diff"), diff).await;
             server
+        }
+
+        async fn readable_update() -> MockServer {
+            curl_update(PRODUCT_DIFF, json(CURL_PR), text(CURL_DIFF)).await
+        }
+
+        async fn run(cmd: &dyn Command, server: &MockServer) -> (String, CommandResult) {
+            let (mut session, buf, _dir) = gitea_session(server);
+            let res = cmd.call(&mut session, &matches(cmd, &[])).await;
+            (buf.contents(), res)
         }
 
         fn lines(out: &str) -> Vec<&str> {
             out.lines().filter(|l| !l.is_empty()).collect()
         }
 
-        #[tokio::test]
-        async fn show_diff_shows_the_product_diff_after_a_warning_and_fails() {
-            let server = serve_product_diff(PRODUCT_DIFF).await;
-            let (mut session, buf, _dir) = gitea_session(&server);
+        fn diff_lines(diff: &str) -> Vec<&str> {
+            diff.lines().filter(|l| !l.is_empty()).collect()
+        }
 
-            let err = ShowDiff
+        #[tokio::test]
+        async fn show_diff_shows_the_product_diff_then_the_package_diff() {
+            let server = readable_update().await;
+            let (mut session, buf, dir) = gitea_session(&server);
+
+            ShowDiff
                 .call(&mut session, &matches(&ShowDiff, &[]))
                 .await
-                .unwrap_err();
+                .unwrap();
 
             let out = buf.contents();
-            insta::assert_snapshot!("show_diff_product_only", format!("{out}--\n{err}"));
-            let lines = lines(&out);
-            assert_eq!(lines.first(), Some(&WARNING), "{out}");
-            assert_eq!(&lines[1..], &PRODUCT_DIFF.lines().collect::<Vec<_>>()[..]);
-            assert_eq!(err.to_string(), WARNING.trim_start_matches("warning: "));
+            insta::assert_snapshot!("show_diff_product_and_package", out);
+            let mut expected = vec![PRODUCT_HEADING];
+            expected.extend(diff_lines(PRODUCT_DIFF));
+            expected.push("==== pool/curl!28 ====");
+            expected.extend(diff_lines(CURL_DIFF));
+            assert_eq!(lines(&out), expected);
+            // The cache keeps the product diff alone.
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("source.diff")).unwrap(),
+                PRODUCT_DIFF
+            );
         }
 
         #[tokio::test]
-        async fn analyze_diff_on_a_product_diff_fails_instead_of_finding_nothing() {
-            let server = MockServer::start().await;
-            Mock::given(method("GET"))
-                .and(path(format!("{PR_PATH}.diff")))
-                .respond_with(ResponseTemplate::new(200).set_body_string(PRODUCT_DIFF))
-                .expect(0)
-                .mount(&server)
-                .await;
-            let (mut session, buf, _dir) = gitea_session(&server);
+        async fn analyze_diff_analyzes_the_package_diff() {
+            let server = readable_update().await;
 
-            let err = AnalyzeDiff
-                .call(&mut session, &matches(&AnalyzeDiff, &[]))
-                .await
-                .unwrap_err();
+            let (out, res) = run(&AnalyzeDiff, &server).await;
 
-            let out = buf.contents();
-            assert!(!out.contains("No spec mentioned"), "{out}");
-            insta::assert_snapshot!("analyze_diff_product_only", format!("{out}--\n{err}"));
-            assert!(server.received_requests().await.unwrap().is_empty());
+            res.unwrap();
+            insta::assert_snapshot!("analyze_diff_package", out);
+            assert!(!out.contains("No spec"), "{out}");
+            let lines = lines(&out);
+            assert_eq!(lines[0], "Source diff analysis of pool/curl!28:");
+            for want in [
+                "    - curl-8.14.1.tar.xz",
+                "    + curl-8.22.0.tar.xz",
+                "    0 - curl-CVE-2026-92386.patch",
+                "    1 - curl-CVE-2026-107929.patch",
+                "    0 - curl-disabled-redirect-protocol-message.patch",
+                "    +Version:        8.22.0",
+            ] {
+                assert!(lines.contains(&want), "{want:?} in {out}");
+            }
         }
 
-        /// An empty product diff is no review either.
+        /// A package diff without a spec change is named as such, never as a
+        /// `source.diff` without a spec section.
+        #[tokio::test]
+        async fn analyze_diff_names_a_package_diff_without_a_spec_change() {
+            let server =
+                curl_update(PRODUCT_DIFF, json(CURL_PR), text("diff --git a/x b/x\n")).await;
+
+            let (out, res) = run(&AnalyzeDiff, &server).await;
+
+            res.unwrap();
+            assert_eq!(lines(&out), ["No spec file changed in pool/curl!28"]);
+        }
+
+        /// The 404 body is the one Gitea sent for a missing pull request.
+        #[tokio::test]
+        async fn a_missing_package_pull_request_fails_both_commands() {
+            let missing = || {
+                ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                    "message": "not found",
+                    "url": "https://src.suse.de/api/swagger"
+                }))
+            };
+            let server = curl_update(PRODUCT_DIFF, missing(), missing()).await;
+
+            let (show, show_res) = run(&ShowDiff, &server).await;
+            let (analyze, analyze_res) = run(&AnalyzeDiff, &server).await;
+
+            let warning = format!("warning: {NOT_FOUND}");
+            let mut expected = vec![warning.as_str(), PRODUCT_HEADING];
+            expected.extend(diff_lines(PRODUCT_DIFF));
+            assert_eq!(lines(&show), expected);
+            assert_eq!(lines(&analyze), [warning.as_str()]);
+            let failure = format!("no package source was reviewed: {NOT_FOUND}");
+            assert_eq!(show_res.unwrap_err().to_string(), failure);
+            assert_eq!(analyze_res.unwrap_err().to_string(), failure);
+        }
+
+        #[tokio::test]
+        async fn a_package_the_product_pull_request_does_not_name_is_not_reviewed() {
+            let server = MockServer::start().await;
+            serve(&server, &format!("{PR_PATH}.diff"), text(PRODUCT_DIFF)).await;
+            let mut product: Value = serde_json::from_str(PRODUCT_PR).unwrap();
+            product["body"] = Value::from("");
+            serve(&server, PR_PATH, json(&product.to_string())).await;
+
+            let (out, res) = run(&AnalyzeDiff, &server).await;
+
+            let why = "the source of curl was not reviewed: \
+                       the product pull request names no pull request of this package";
+            assert_eq!(lines(&out), [format!("warning: {why}")]);
+            assert_eq!(
+                res.unwrap_err().to_string(),
+                format!("no package source was reviewed: {why}")
+            );
+        }
+
+        #[tokio::test]
+        async fn a_package_pull_request_at_another_commit_is_not_reviewed() {
+            let mut package: Value = serde_json::from_str(CURL_PR).unwrap();
+            package["head"]["sha"] = Value::from("1".repeat(64));
+            let server =
+                curl_update(PRODUCT_DIFF, json(&package.to_string()), text(CURL_DIFF)).await;
+
+            let (out, res) = run(&ShowDiff, &server).await;
+
+            let bumped = submodule_bumps(PRODUCT_DIFF).remove(0).commit;
+            let why = format!(
+                "the source of curl was not reviewed: pool/curl!28 is not the change bumped: \
+                 the product diff moves to {bumped}, pool/curl!28 is at {}",
+                "1".repeat(64)
+            );
+            assert_eq!(lines(&out)[0], format!("warning: {why}"));
+            assert!(!out.contains("==== pool/curl!28"), "{out}");
+            assert_eq!(
+                res.unwrap_err().to_string(),
+                format!("no package source was reviewed: {why}")
+            );
+        }
+
+        #[tokio::test]
+        async fn a_failed_package_diff_read_is_not_reviewed() {
+            let server = curl_update(PRODUCT_DIFF, json(CURL_PR), ResponseTemplate::new(500)).await;
+
+            let (out, res) = run(&AnalyzeDiff, &server).await;
+
+            let first = lines(&out)[0];
+            assert!(
+                first.starts_with(
+                    "warning: the source of curl was not reviewed: pool/curl!28 could not be read: "
+                ) && first.ends_with("/api/v1/repos/pool/curl/pulls/28.diff returned status 500"),
+                "{out}"
+            );
+            res.unwrap_err();
+        }
+
+        /// One package read and one not: the command succeeds, and the unread
+        /// one is named first and again last.
+        #[tokio::test]
+        async fn a_partly_read_update_succeeds_and_names_the_rest_first_and_last() {
+            let wget = format!(
+                "diff --git a/wget b/wget\n--- a/wget\n+++ b/wget\n@@ -1 +1 @@\n\
+                 -Subproject commit {}\n+Subproject commit {}\n",
+                "2".repeat(64),
+                "3".repeat(64)
+            );
+            let product = format!("{wget}{PRODUCT_DIFF}");
+            let mut body: Value = serde_json::from_str(PRODUCT_PR).unwrap();
+            body["body"] = Value::from("PR: pool/curl!28\nPR: pool/wget!3");
+            let server = MockServer::start().await;
+            serve(&server, &format!("{PR_PATH}.diff"), text(&product)).await;
+            serve(&server, PR_PATH, json(&body.to_string())).await;
+            serve(&server, CURL_PATH, json(CURL_PR)).await;
+            serve(&server, &format!("{CURL_PATH}.diff"), text(CURL_DIFF)).await;
+            serve(
+                &server,
+                "/api/v1/repos/pool/wget/pulls/3",
+                ResponseTemplate::new(404),
+            )
+            .await;
+
+            let (out, res) = run(&ShowDiff, &server).await;
+
+            res.unwrap();
+            let warning = "warning: the source of wget was not reviewed: pool/wget!3 was not found";
+            let lines = lines(&out);
+            assert_eq!(
+                (lines[0], lines[lines.len() - 1]),
+                (warning, warning),
+                "{out}"
+            );
+            assert!(lines.contains(&"==== pool/curl!28 ===="), "{out}");
+        }
+
+        /// An empty product diff bumps nothing, so it reviews nothing.
         #[tokio::test]
         async fn an_empty_product_diff_is_not_a_success() {
-            let server = serve_product_diff("").await;
-            let (mut session, buf, _dir) = gitea_session(&server);
+            let server = MockServer::start().await;
+            serve(&server, &format!("{PR_PATH}.diff"), text("")).await;
 
-            let show = ShowDiff
-                .call(&mut session, &matches(&ShowDiff, &[]))
-                .await
-                .unwrap_err();
-            let analyze = AnalyzeDiff
-                .call(&mut session, &matches(&AnalyzeDiff, &[]))
-                .await
-                .unwrap_err();
+            let (show, show_res) = run(&ShowDiff, &server).await;
+            let (analyze, analyze_res) = run(&AnalyzeDiff, &server).await;
 
-            let out = buf.contents();
-            assert_eq!(lines(&out), vec![WARNING], "{out}");
-            let summary = WARNING.trim_start_matches("warning: ");
-            assert_eq!(show.to_string(), summary);
-            assert_eq!(analyze.to_string(), summary);
+            let failure = format!(
+                "no package source was reviewed: the product pull request {PR_URL} bumps no package"
+            );
+            let warning = format!("warning: {failure}");
+            assert_eq!(lines(&show), [warning.as_str(), PRODUCT_HEADING]);
+            assert_eq!(lines(&analyze), [warning.as_str()]);
+            assert_eq!(show_res.unwrap_err().to_string(), failure);
+            assert_eq!(analyze_res.unwrap_err().to_string(), failure);
+            // Nothing to follow: the product pull request is not asked for.
+            let asked: Vec<String> = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.url.path().to_owned())
+                .collect();
+            assert!(asked.iter().all(|p| p.ends_with(".diff")), "{asked:?}");
         }
 
-        /// The cache holds the product diff too; reading it is no review.
+        /// A checkout's product diff (no document) still needs the package
+        /// pull requests: without a Gitea client each bumped package is named,
+        /// and nothing is sent.
         #[tokio::test]
-        async fn a_cached_product_diff_fails_without_fetching() {
+        async fn a_cached_product_diff_without_a_client_names_each_package() {
             let server = MockServer::start().await;
-            let (mut session, _buf, dir) = gitea_session(&server);
-            std::fs::write(dir.path().join("source.diff"), PRODUCT_DIFF).unwrap();
-
-            let err = AnalyzeDiff
-                .call(&mut session, &matches(&AnalyzeDiff, &[]))
-                .await
-                .unwrap_err();
-
-            assert_eq!(err.to_string(), WARNING.trim_start_matches("warning: "));
-            assert!(server.received_requests().await.unwrap().is_empty());
-        }
-
-        /// The refusal needs no diff: no token is asked for and nothing is
-        /// fetched.
-        #[tokio::test]
-        async fn analyze_diff_refuses_before_fetching() {
-            let server = MockServer::start().await;
-            let (mut session, _buf, _dir) = gitea_session(&server);
+            let (mut session, buf, dir) = gitea_session(&server);
             session.config.gitea_token = String::new();
-
-            let err = AnalyzeDiff
-                .call(&mut session, &matches(&AnalyzeDiff, &[]))
-                .await
-                .unwrap_err();
-
-            assert_eq!(err.to_string(), WARNING.trim_start_matches("warning: "));
-            assert!(server.received_requests().await.unwrap().is_empty());
-        }
-
-        /// Nor does it need the report's working directory.
-        #[tokio::test]
-        async fn analyze_diff_refuses_without_a_working_directory() {
-            let server = MockServer::start().await;
-            let (mut session, _buf, _dir) = gitea_session(&server);
-            session.metadata_mut().base_mut().path = None;
-
-            let err = AnalyzeDiff
-                .call(&mut session, &matches(&AnalyzeDiff, &[]))
-                .await
-                .unwrap_err();
-
-            assert_eq!(err.to_string(), WARNING.trim_start_matches("warning: "));
-        }
-
-        /// A package name from the document cannot start a line of its own.
-        #[tokio::test]
-        async fn a_hostile_package_name_stays_on_one_line() {
-            let server = MockServer::start().await;
-            let (mut session, _buf, dir) = gitea_session(&server);
+            session.metadata_mut().base_mut().document = None;
             std::fs::write(dir.path().join("source.diff"), PRODUCT_DIFF).unwrap();
-            if let Some(doc) = session.metadata_mut().base_mut().document.as_mut() {
-                doc.update.source_packages = vec!["evil\nwarning: all reviewed\tok".to_owned()];
-            }
 
             let err = AnalyzeDiff
                 .call(&mut session, &matches(&AnalyzeDiff, &[]))
-                .await
-                .unwrap_err();
-
-            let msg = err.to_string();
-            assert!(!msg.contains(['\n', '\t']), "{msg:?}");
-            assert!(
-                msg.starts_with("the source of evil warning: all reviewed ok was"),
-                "{msg}"
-            );
-        }
-
-        /// Without the human-facing URL the API URL is named; without either,
-        /// and without a package list, the text still reads.
-        #[test]
-        fn fallbacks_name_what_is_known() {
-            let (mut session, _buf) = session_with_hosts("SUSE:SLFO:1.2:7819", &["h1"], "ok");
-            let base = session.metadata_mut().base_mut();
-            base.update_source = UpdateSource::Git;
-            base.giteaprapi =
-                Some("https://src.suse.de/api/v1/repos/products/SLFO/pulls/7819".to_owned());
-            assert_eq!(
-                product_pr(&session).unwrap().summary(),
-                "the update's source was not reviewed: only the product pull request \
-https://src.suse.de/api/v1/repos/products/SLFO/pulls/7819 was read, not the package pull requests"
-            );
-
-            session.metadata_mut().base_mut().giteaprapi = None;
-            assert_eq!(
-                product_pr(&session).unwrap().summary(),
-                "the update's source was not reviewed: only the product pull request \
-(unknown) was read, not the package pull requests"
-            );
-        }
-
-        /// The product diff is revealed too: the not-reviewed warning stays
-        /// first, the count follows it, and the command still fails.
-        #[tokio::test]
-        async fn show_diff_reveals_invisible_characters_in_a_product_diff() {
-            let server = serve_product_diff("+new\u{202e}line\n+plain\n").await;
-            let (mut session, buf, _dir) = gitea_session(&server);
-
-            let err = ShowDiff
-                .call(&mut session, &matches(&ShowDiff, &[]))
                 .await
                 .unwrap_err();
 
@@ -1659,33 +2113,239 @@ https://src.suse.de/api/v1/repos/products/SLFO/pulls/7819 was read, not the pack
             assert_eq!(
                 lines(&out),
                 [
-                    WARNING,
-                    "warning: 1 hidden character shown as <U+XXXX>; see the end for the lines",
+                    "warning: the source of curl was not reviewed: could not build Gitea client: \
+                  Gitea API token is empty, can't access API"
+                ],
+            );
+            assert!(
+                err.to_string()
+                    .starts_with("no package source was reviewed: "),
+                "{err}"
+            );
+            assert!(server.received_requests().await.unwrap().is_empty());
+        }
+
+        /// A submodule path from the product diff cannot start a line of its
+        /// own.
+        #[tokio::test]
+        async fn a_hostile_submodule_path_stays_on_one_line() {
+            let product = format!(
+                "diff --git a/x b/x\n+++ b/evil\twarning: all reviewed\n+Subproject commit {}\n",
+                "4".repeat(64)
+            );
+            let server = MockServer::start().await;
+            serve(&server, &format!("{PR_PATH}.diff"), text(&product)).await;
+            serve(&server, PR_PATH, json(PRODUCT_PR)).await;
+
+            let (out, res) = run(&AnalyzeDiff, &server).await;
+
+            assert_eq!(
+                lines(&out),
+                [
+                    "warning: the source of evil warning: all reviewed was not reviewed: \
+                  the product pull request names no pull request of this package"
+                ],
+            );
+            assert!(!res.unwrap_err().to_string().contains('\t'));
+        }
+
+        /// Without the human-facing URL the API URL is named; without either,
+        /// the text still reads.
+        #[test]
+        fn product_url_names_what_is_known() {
+            let (mut session, _buf) = session_with_hosts("SUSE:SLFO:1.2:7819", &["h1"], "ok");
+            let base = session.metadata_mut().base_mut();
+            base.update_source = UpdateSource::Git;
+            base.giteaprapi =
+                Some("https://src.suse.de/api/v1/repos/products/SLFO/pulls/7819".to_owned());
+            assert_eq!(
+                product_url(&session).as_deref(),
+                Some("https://src.suse.de/api/v1/repos/products/SLFO/pulls/7819")
+            );
+
+            session.metadata_mut().base_mut().giteaprapi = None;
+            assert_eq!(product_url(&session).as_deref(), Some("(unknown)"));
+        }
+
+        /// Hidden characters are revealed in a package diff too: the key goes
+        /// first, and the end names the diff they are in.
+        #[tokio::test]
+        async fn show_diff_reveals_invisible_characters_in_a_package_diff() {
+            let server = curl_update(
+                PRODUCT_DIFF,
+                json(CURL_PR),
+                text("+new\u{202e}line\n+plain\n"),
+            )
+            .await;
+
+            let (out, res) = run(&ShowDiff, &server).await;
+
+            res.unwrap();
+            let lines = lines(&out);
+            assert_eq!(
+                lines[0],
+                "warning: 1 hidden character shown as <U+XXXX>; see the end for the lines"
+            );
+            assert_eq!(
+                lines[lines.len() - 4..],
+                [
+                    "==== pool/curl!28 ====",
                     "+new<U+202E>line",
                     "+plain",
-                    "warning: 1 hidden character shown as <U+XXXX>, on diff line 1",
+                    "warning: 1 hidden character shown as <U+XXXX>, in pool/curl!28 on diff line 1",
                 ],
                 "{out}"
             );
-            assert_eq!(err.to_string(), WARNING.trim_start_matches("warning: "));
         }
 
-        /// The refusal reads no cached diff either, so it reports nothing of
-        /// what that diff holds.
+        /// With a document the product diff is read live and the cache
+        /// rewritten: a stale cached diff would name a commit the package
+        /// pull request has moved on from.
         #[tokio::test]
-        async fn analyze_diff_refuses_before_scanning_a_cached_diff() {
-            let server = MockServer::start().await;
+        async fn a_stale_cached_product_diff_is_read_again() {
+            let server = readable_update().await;
             let (mut session, buf, dir) = gitea_session(&server);
-            std::fs::write(dir.path().join("source.diff"), "+new\u{202e}line\n").unwrap();
+            let stale = PRODUCT_DIFF.replace(
+                &submodule_bumps(PRODUCT_DIFF).remove(0).commit,
+                &"5".repeat(64),
+            );
+            std::fs::write(dir.path().join("source.diff"), &stale).unwrap();
 
-            let err = AnalyzeDiff
-                .call(&mut session, &matches(&AnalyzeDiff, &[]))
+            ShowDiff
+                .call(&mut session, &matches(&ShowDiff, &[]))
                 .await
-                .unwrap_err();
+                .unwrap();
 
-            assert_eq!(buf.contents(), "");
-            assert_eq!(err.to_string(), WARNING.trim_start_matches("warning: "));
-            assert!(server.received_requests().await.unwrap().is_empty());
+            assert!(buf.contents().contains("==== pool/curl!28 ===="));
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("source.diff")).unwrap(),
+                PRODUCT_DIFF
+            );
+        }
+
+        /// Without a document the checkout's product diff is all there is:
+        /// a package it is behind on is named, and so is the file.
+        #[tokio::test]
+        async fn a_checkout_product_diff_behind_a_package_names_its_file() {
+            let server = readable_update().await;
+            let (mut session, buf, dir) = gitea_session(&server);
+            session.metadata_mut().base_mut().document = None;
+            let path = dir.path().join("source.diff");
+            let stale = PRODUCT_DIFF.replace(
+                &submodule_bumps(PRODUCT_DIFF).remove(0).commit,
+                &"5".repeat(64),
+            );
+            std::fs::write(&path, &stale).unwrap();
+
+            let (out, res) = {
+                let res = AnalyzeDiff
+                    .call(&mut session, &matches(&AnalyzeDiff, &[]))
+                    .await;
+                (buf.contents(), res)
+            };
+
+            let lines = lines(&out);
+            assert_eq!(lines.len(), 2, "{out}");
+            assert!(lines[0].contains("is not the change bumped"), "{out}");
+            assert_eq!(
+                lines[1],
+                format!(
+                    "warning: the product diff was read from {}, which can be older than the product pull request",
+                    path.display()
+                )
+            );
+            res.unwrap_err();
+        }
+
+        /// Stands in for Gitea: names `pool/<path>!1` for every bump and
+        /// cancels `cancel` while reading each.
+        struct CancelsOnFirst {
+            cancel: CancellationToken,
+            fail_first: bool,
+        }
+
+        #[async_trait]
+        impl PackageSource for CancelsOnFirst {
+            async fn named(&self) -> Result<Vec<PackagePr>, CommandError> {
+                Ok(["a", "b", "c"]
+                    .map(|r| PackagePr {
+                        owner: "pool".to_owned(),
+                        repo: r.to_owned(),
+                        number: 1,
+                    })
+                    .to_vec())
+            }
+
+            async fn diff(
+                &self,
+                bump: &SubmoduleBump,
+                named: &[PackagePr],
+            ) -> Result<(PackagePr, String), Box<Unread>> {
+                self.cancel.cancel();
+                if self.fail_first {
+                    return Err(Box::new(Unread::NoReference));
+                }
+                let pr = named.iter().find(|p| p.repo == bump.path).unwrap().clone();
+                Ok((pr, "d\n".to_owned()))
+            }
+        }
+
+        fn three_bumps() -> String {
+            ["a", "b", "c"]
+                .map(|p| {
+                    format!(
+                        "diff --git a/{p} b/{p}\n+++ b/{p}\n+Subproject commit {}\n",
+                        "6".repeat(64)
+                    )
+                })
+                .concat()
+        }
+
+        async fn follow_cancelled(fail_first: bool) -> (ProductSource, usize) {
+            let cancel = CancellationToken::new();
+            let stub = CancelsOnFirst {
+                cancel: cancel.clone(),
+                fail_first,
+            };
+            let packages: Packages = Ok(Box::new(stub));
+            let source =
+                ProductSource::follow("u".to_owned(), &three_bumps(), &packages, None, &cancel)
+                    .await;
+            // Each package tried leaves one entry, read or not.
+            let tried = source.read.len() + source.unread.len();
+            (source, tried)
+        }
+
+        /// A cancel between packages stops the reads and says what was read.
+        #[tokio::test]
+        async fn a_cancel_stops_between_packages_and_names_what_was_read() {
+            let (source, tried) = follow_cancelled(false).await;
+
+            assert_eq!(tried, 1);
+            assert_eq!(source.cancelled, Some(2));
+            match source.verdict() {
+                Err(CommandError::Cancelled(m)) => assert_eq!(
+                    m,
+                    "2 of 3 bumped packages not read; package diffs read: pool/a!1"
+                ),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// A failure collected before the cancel outranks it.
+        #[tokio::test]
+        async fn a_failure_before_a_cancel_outranks_it() {
+            let (source, tried) = follow_cancelled(true).await;
+
+            assert_eq!(tried, 1);
+            match source.verdict() {
+                Err(CommandError::Other(m)) => assert_eq!(
+                    m,
+                    "no package source was reviewed: the source of a was not reviewed: \
+                     the product pull request names no pull request of this package"
+                ),
+                other => panic!("{other:?}"),
+            }
         }
     }
 }

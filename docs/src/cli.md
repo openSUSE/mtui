@@ -477,7 +477,7 @@ Options:
 
 ## `show_diff`
 
-Shows the update's source diff, with invisible and control characters written as <U+XXXX>: the OBS source diff, or on a Gitea-workflow update the product pull request's diff, then fails because no package source was reviewed.
+Shows the update's source diff, with invisible and control characters written as <U+XXXX>: the OBS source diff, or on a Gitea-workflow update the product pull request's diff and then each package pull request's diff it bumps; fails when no package diff could be read.
 
 ```text
 Usage: show_diff
@@ -489,7 +489,7 @@ Options:
 
 ## `analyze_diff`
 
-Analyzes the OBS source diff to assist code review; on a Gitea-workflow update only the product pull request is available, and it refuses.
+Analyzes the update's source diff to assist code review: the OBS source diff, or on a Gitea-workflow update each package pull request's diff the product pull request bumps; fails when no package diff could be read.
 
 ```text
 Usage: analyze_diff

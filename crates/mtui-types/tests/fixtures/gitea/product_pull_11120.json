@@ -1,0 +1,15 @@
+{
+  "number": 11120,
+  "html_url": "https://src.suse.de/products/SLFO/pulls/11120",
+  "state": "open",
+  "merged": false,
+  "title": "Pull request for security update for nvidia-open-driver-g06-signed",
+  "body": "PR: pool/nvidia-open-driver-G06-signed!15\nNew package: nvidia-open-driver-G06-signed",
+  "head": {
+    "sha": "7c2f86b345477bbac8058c1bc81056ac05e05c07daf4668d91a88c44375a8307"
+  },
+  "base": {
+    "ref": "slfo-1.3"
+  },
+  "merge_commit_sha": null
+}

@@ -40,3 +40,35 @@ pub const SSH_ID_ED25519_PUB: &str = include_str!("../tests/fixtures/ssh/id_ed25
 /// through the file-backed `path` resolver (byte-identical to the
 /// datasources fixture tree's `refhosts.yml`).
 pub const REFHOSTS_YML: &str = include_str!("../tests/fixtures/refhosts.yml");
+/// Gitea pull requests of an SLFO update and the package each one bumps, as
+/// captured and reduced in `tests/fixtures/gitea/` (see its `PROVENANCE.md`).
+pub mod gitea {
+    /// Open product pull request: its body names `pool/curl!28`.
+    pub const PRODUCT_PULL_11108: &str =
+        include_str!("../tests/fixtures/gitea/product_pull_11108.json");
+    /// Its diff: the `curl` submodule bump and a `_patchinfo`.
+    pub const PRODUCT_PULL_11108_DIFF: &str =
+        include_str!("../tests/fixtures/gitea/product_pull_11108.diff");
+    /// Merged product pull request: its body names `pool/389-ds!8`.
+    pub const PRODUCT_PULL_7787: &str =
+        include_str!("../tests/fixtures/gitea/product_pull_7787.json");
+    /// Its diff: the `389-ds` submodule bump and a `_patchinfo`.
+    pub const PRODUCT_PULL_7787_DIFF: &str =
+        include_str!("../tests/fixtures/gitea/product_pull_7787.diff");
+    /// Open package pull request `pool/curl!28`.
+    pub const POOL_CURL_28: &str = include_str!("../tests/fixtures/gitea/pool_curl_28.json");
+    /// Its diff, cut to a few lines of each kind of file.
+    pub const POOL_CURL_28_DIFF: &str = include_str!("../tests/fixtures/gitea/pool_curl_28.diff");
+    /// Merged package pull request `pool/389-ds!8`.
+    pub const POOL_389_DS_8: &str = include_str!("../tests/fixtures/gitea/pool_389-ds_8.json");
+    /// Open product pull request adding a package: its body names
+    /// `pool/nvidia-open-driver-G06-signed!15`.
+    pub const PRODUCT_PULL_11120: &str =
+        include_str!("../tests/fixtures/gitea/product_pull_11120.json");
+    /// Its diff: a `.gitmodules` entry, the new submodule and a `_patchinfo`.
+    pub const PRODUCT_PULL_11120_DIFF: &str =
+        include_str!("../tests/fixtures/gitea/product_pull_11120.diff");
+    /// Open package pull request `pool/nvidia-open-driver-G06-signed!15`.
+    pub const POOL_NVIDIA_15: &str =
+        include_str!("../tests/fixtures/gitea/pool_nvidia-open-driver-G06-signed_15.json");
+}

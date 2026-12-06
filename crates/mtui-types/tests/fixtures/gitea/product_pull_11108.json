@@ -1,0 +1,15 @@
+{
+  "number": 11108,
+  "html_url": "https://src.suse.de/products/SLFO/pulls/11108",
+  "state": "open",
+  "merged": false,
+  "title": "Pull request for security update for curl",
+  "body": "PR: pool/curl!28",
+  "head": {
+    "sha": "5fc739fe3057a5f3b68152906e231b769e864a05f2b848db18201388bda5c6fc"
+  },
+  "base": {
+    "ref": "slfo-1.1"
+  },
+  "merge_commit_sha": null
+}

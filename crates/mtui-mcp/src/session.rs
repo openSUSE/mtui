@@ -4524,9 +4524,13 @@ mod tests {
         assert_eq!(contended, free);
     }
 
-    /// A product-pull-request-only diff on a Gitea-workflow report: `show_diff`
-    /// fails, and its warning is the head of the capped output the error
-    /// result carries, so a cap that drops the diff still delivers it.
+    /// What `show_diff` says of a product diff that bumps no package.
+    const NO_PACKAGE: &str =
+        "no package source was reviewed: the product pull request (unknown) bumps no package";
+
+    /// A product diff that bumps no package on a Gitea-workflow report:
+    /// `show_diff` fails, and its warning is the head of the capped output the
+    /// error result carries, so a cap that drops the diff still delivers it.
     #[tokio::test]
     async fn show_diff_warning_survives_the_output_cap() {
         let mut config = Config::default();
@@ -4550,11 +4554,7 @@ mod tests {
             let mut report = entry.lock().await;
             let base = report.base_mut();
             base.path = Some(dir.path().join("log"));
-            base.document = Some(
-                mtui_types::fixtures::SLFO_GITEA
-                    .parse()
-                    .expect("SLFO fixture parses"),
-            );
+            // No document: the checkout's product diff is read, not fetched.
             base.update_source = mtui_types::UpdateSource::Git;
         }
 
@@ -4565,12 +4565,11 @@ mod tests {
 
         let out = &err.stdout;
         assert!(
-            out.starts_with("warning: the source of ansible-trento, "),
+            out.starts_with(&format!("warning: {NO_PACKAGE}\n")),
             "{out}"
         );
-        assert!(out.contains("was not reviewed"), "{out}");
         assert_eq!(out.matches("truncated").count(), 1, "{out}");
-        assert!(err.stderr.contains("was not reviewed"), "{err}");
+        assert!(err.stderr.contains(NO_PACKAGE), "{err}");
     }
 
     /// On a Gitea-workflow report both warnings head the capped output: the
@@ -4595,11 +4594,7 @@ mod tests {
             let mut report = entry.lock().await;
             let base = report.base_mut();
             base.path = Some(dir.path().join("log"));
-            base.document = Some(
-                mtui_types::fixtures::SLFO_GITEA
-                    .parse()
-                    .expect("SLFO fixture parses"),
-            );
+            // No document: the checkout's product diff is read, not fetched.
             base.update_source = mtui_types::UpdateSource::Git;
         }
 
@@ -4609,20 +4604,18 @@ mod tests {
             .expect_err("show_diff fails on a product-only diff");
 
         let out: Vec<&str> = err.stdout.lines().collect();
-        assert!(
-            out[0].starts_with("warning: the source of ansible-trento, "),
-            "{out:?}"
-        );
+        assert_eq!(out[0], format!("warning: {NO_PACKAGE}"), "{out:?}");
         assert_eq!(
-            out[1..3],
+            out[1..4],
             [
                 "warning: 1 hidden character shown as <U+XXXX>; see the end for the lines",
+                "==== product pull request (unknown) ====",
                 "+a<U+202E>b",
             ],
             "{out:?}"
         );
         assert!(err.stdout.contains("max_output_bytes=600"), "{out:?}");
-        assert!(!err.stdout.contains(", on diff line 1"), "{out:?}");
+        assert!(!err.stdout.contains(" on diff line 1"), "{out:?}");
     }
 
     /// Runs `show_diff` over MCP on `diff`, with output capped at `cap` bytes.

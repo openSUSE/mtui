@@ -1,0 +1,25 @@
+---
+source: crates/mtui-core/src/commands/showdiff.rs
+expression: out
+---
+Source diff analysis of pool/curl!28:
+
+  Source archives:
+    - curl-8.14.1.tar.xz
+    + curl-8.22.0.tar.xz
+
+  Patches added in spec file:
+    0 - curl-CVE-2026-92386.patch
+    1 - curl-CVE-2026-107929.patch
+
+  Patches removed from spec file:
+    0 - curl-disabled-redirect-protocol-message.patch
+
+  Patch application: %autosetup/%autopatch (apply check skipped)
+
+  Version / macro changes:
+    +Version:        8.22.0
+    -Version:        8.14.1
+
+  References in changelog:
+    CVE-2026-107929, CVE-2026-8932, CVE-2026-92386, bsc#1268414, jsc#PED-16984
