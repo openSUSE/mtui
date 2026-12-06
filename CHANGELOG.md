@@ -10,6 +10,25 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `check_hosts` also checks `dependencies` (`zypper verify --dry-run`: `ok`
+  only on zypper's "satisfied" answer, anything else `unknown`, never `fail`),
+  `patches` (`zypper lp`: `warn` with the count of needed patches) and
+  `reboot` (`zypper needs-rebooting`: `warn` on exit `102`, zypper's
+  documented code for a needed reboot, not a captured answer; on a read-only
+  root also `warn` when the default snapshot is not the booted one). A held
+  ZYpp lock (exit `7`), exit `106` and any output it cannot read are
+  `unknown`. On SLE 11, whose zypper has no `needs-rebooting`, `reboot` is
+  listed as not checked for the host instead. These probes run zypper, which
+  holds the ZYpp lock for their duration, so the host's operation lock is read
+  first (never taken or reaped): where another session holds it, the zypper
+  probes are not sent and the three checks are `unknown`, naming the holder.
+  That keeps them off a transaction already under way; a zypper of another
+  tester's `update` or `prepare` that starts within the probe window still
+  exits `7`. The earlier entry's "runs no zypper" and "not checked" no longer
+  hold; `--json` keeps `unchecked` for compatibility, always empty, and the
+  text summary no longer names unchecked checks. The snapper snapshot count is
+  still not read. **MCP schema note:** the `check_hosts` tool description
+  names the new checks and the ZYpp lock; no property changed.
 - `report_check` reads the evidence a report quotes. On the local copy each
   block a log reference wrote is compared with the command protocol entry it
   names: another command, or an edited output, stderr, exit code or runtime,
