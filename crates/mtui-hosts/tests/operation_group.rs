@@ -11,6 +11,7 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
+use mtui_hosts::target::removal::DryRun;
 use mtui_hosts::{
     Check, CheckArgs, CheckFailure, Doer, HostError, HostsGroup, Operation, OperationGroup,
     PlanProvider, RebootFailure, RebootFailureCause, Target,
@@ -359,8 +360,9 @@ struct ProbingProvider;
 impl PlanProvider for ProbingProvider {
     fn doer(&self, _role: &str, _release: &str, _transactional: bool) -> Result<Doer, HostError> {
         Ok(
-            Doer::new("zypper -n in -y -l $packages", "systemctl reboot")
-                .with_probe(Some("zypper -x -n in --dry-run -y -l $packages".into())),
+            Doer::new("zypper -n in -y -l $packages", "systemctl reboot").with_probe(Some(
+                DryRun::new("zypper -x -n in --dry-run -y -l $packages"),
+            )),
         )
     }
 

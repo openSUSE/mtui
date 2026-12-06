@@ -271,7 +271,12 @@ impl WorkflowRegistry {
 
     /// The removal guard's dry run of `role`'s command for
     /// `(release, transactional)`, if it has one.
-    pub(crate) fn dry_run(&self, role: Role, release: &str, transactional: bool) -> Option<String> {
+    pub(crate) fn dry_run(
+        &self,
+        role: Role,
+        release: &str,
+        transactional: bool,
+    ) -> Option<mtui_hosts::target::removal::DryRun> {
         actions::dry_run::dry_run(role, release, transactional, self.force)
     }
 

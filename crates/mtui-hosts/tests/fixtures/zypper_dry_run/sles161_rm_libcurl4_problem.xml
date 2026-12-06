@@ -1,0 +1,24 @@
+<?xml version='1.0'?>
+<stream>
+<message type="info">Reading installed packages...</message>
+<message type="info">Resolving package dependencies...</message>
+<prompt id="1">
+<description>Problem: 1: Detailed information: 
+- the installed transactional-update-6.1.1-160100.2.1.x86_64 requires &apos;zypper&apos;, but this requirement cannot be provided
+- the installed zypper-1.14.101-160100.1.1.x86_64 requires &apos;libzypp.so.1735()(64bit)&apos;, but this requirement cannot be provided
+- the installed libzypp-17.38.16-160100.1.1.x86_64 requires &apos;libcurl.so.4()(64bit)&apos;, but this requirement cannot be provided
+the installed transactional-update-6.1.1-160100.2.1.x86_64 requires &apos;zypper&apos;, but this requirement cannot be provided
+deleted providers: zypper-1.14.101-160100.1.1.x86_64
+
+ Solution 1: keep libcurl4-8.21.0-160100.2.1.x86_64
+ Solution 2: ignore the warning of a broken system (requires:transactional-update)
+ Solution 3: break transactional-update-6.1.1-160100.2.1.x86_64 by ignoring some of its dependencies
+</description>
+<text>Choose from above solutions by number or cancel</text>
+<option value="1" desc="Choose solution 1"/>
+<option value="2" desc="Choose solution 2"/>
+<option value="3" desc="Choose solution 3"/>
+<option default="1" value="c" desc="Choose no solution and cancel."/>
+<option value="d" desc="Toggle show detailed conflict information."/>
+</prompt>
+</stream>

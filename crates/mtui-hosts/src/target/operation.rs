@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mtui_types::shellquote::quote_args;
 
-use super::removal::DryRuns;
+use super::removal::{DryRun, DryRuns};
 
 use super::hostgroup::{LockOutcome, LostHold, RebootReport};
 use crate::error::HostError;
@@ -34,7 +34,7 @@ pub struct Doer {
     reboot_template: String,
     /// The command's dry run, read by the removal guard; `None` where the
     /// package manager has none the guard can read.
-    probe_template: Option<String>,
+    probe_template: Option<DryRun>,
 }
 
 impl Doer {
@@ -50,17 +50,17 @@ impl Doer {
 
     /// Sets the dry-run template, interpolating `$packages` like the command.
     #[must_use]
-    pub fn with_probe(mut self, probe_template: Option<String>) -> Self {
+    pub fn with_probe(mut self, probe_template: Option<DryRun>) -> Self {
         self.probe_template = probe_template;
         self
     }
 
     /// Substitutes `$packages` in the dry-run template, if there is one.
     #[must_use]
-    fn probe(&self, packages: &str) -> Option<String> {
+    fn probe(&self, packages: &str) -> Option<DryRun> {
         self.probe_template
             .as_ref()
-            .map(|t| t.replace("$packages", packages))
+            .map(|t| t.with_packages(packages))
     }
 
     /// Substitutes the shell-quoted, space-joined package list into the command
@@ -623,6 +623,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+    use crate::target::removal::Unchecked;
     use crate::target::{LockOwner, LostHoldKind, LostHoldProof};
 
     /// One recorded interaction with the group, in call order.
@@ -1432,7 +1433,8 @@ mod tests {
     }
 
     fn guarded_doer() -> Doer {
-        Doer::new("rm $packages", "systemctl reboot").with_probe(Some("dry-rm $packages".into()))
+        Doer::new("rm $packages", "systemctl reboot")
+            .with_probe(Some(DryRun::new("dry-rm $packages")))
     }
 
     #[tokio::test]
@@ -1577,7 +1579,10 @@ mod tests {
             report.dry_runs.verdicts.keys().collect::<Vec<_>>(),
             vec!["h3"]
         );
-        assert_eq!(report.dry_runs.unchecked, strs(&["h2"]));
+        assert_eq!(
+            report.dry_runs.unchecked,
+            BTreeMap::from([("h2".to_owned(), Unchecked::NoDryRun)])
+        );
     }
 
     #[tokio::test]
