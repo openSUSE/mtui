@@ -9,13 +9,18 @@ on:
     - cron: '23 3 * * 0'
   workflow_dispatch:
 
+# Least privilege: top-level read-only; the write scope lives on the job
+# that needs it (Scorecard Token-Permissions penalises top-level writes).
 permissions:
-  actions: write
+  contents: read
 
 jobs:
   prune:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      # `gh cache delete` requires actions: write on the GITHUB_TOKEN.
+      actions: write
     steps:
       - name: Delete superseded cache generations
         env:
