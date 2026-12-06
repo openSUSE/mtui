@@ -264,8 +264,8 @@ pub struct UpdateReview {
     pub created: Field<String>,
     /// The pull request head.
     pub head: Field<String>,
-    /// The pull request's base branch, as Gitea names it; mtui does not judge
-    /// it against the RRID.
+    /// The pull request's base branch, as Gitea names it. For an SLFO RRID it
+    /// must be `slfo-<codestream>`, or the row fails.
     pub base: Field<String>,
     /// The template.
     pub template: Template,
@@ -500,10 +500,21 @@ pub async fn read_update(
                                 let head = pulls
                                     .iter()
                                     .find_map(|p| p.as_ref().ok().map(|p| p.head.clone()));
-                                fill_pull(&mut out, pulls);
-                                Commit::Compare {
-                                    commit: doc.update.origin.commit.clone(),
-                                    head,
+                                match off_codestream(&rrid, &pulls) {
+                                    Some(reason) => {
+                                        out.fail(Source::Gitea, &reason);
+                                        for err in pulls.iter().filter_map(|p| p.as_ref().err()) {
+                                            out.fail(Source::Gitea, err);
+                                        }
+                                        Commit::Unknown
+                                    }
+                                    None => {
+                                        fill_pull(&mut out, pulls);
+                                        Commit::Compare {
+                                            commit: doc.update.origin.commit.clone(),
+                                            head,
+                                        }
+                                    }
                                 }
                             }
                             Err(reason) => {
@@ -563,6 +574,22 @@ fn pull_of(doc: &ReportDocument, rrid: &RequestReviewID) -> Result<String, Strin
             rrid.review_id
         )),
         None => Err("the published document's update.origin.api is not a pull request URL".into()),
+    }
+}
+
+/// Why the pull request is not on the SLFO RRID's codestream branch
+/// (`slfo-<codestream>`), when it is not; `None` when nothing was read.
+fn off_codestream(rrid: &RequestReviewID, pulls: &[Result<PullState, String>]) -> Option<String> {
+    // Every entry is one read of the same pull request URL, once per group.
+    let pull = pulls.iter().find_map(|p| p.as_ref().ok())?;
+    let expected = format!("slfo-{}", rrid.maintenance_id);
+    match pull.base.as_deref() {
+        Some(base) if base == expected => None,
+        actual => Some(format!(
+            "pull request {}'s base branch is {}, not {expected}",
+            rrid.review_id,
+            actual.map_or_else(|| "absent".to_owned(), text)
+        )),
     }
 }
 
@@ -955,6 +982,27 @@ mod tests {
             serde_json::to_value(&reviews[0].owner).unwrap(),
             serde_json::json!({"status": "unknown"})
         );
+    }
+
+    /// A pull request with no base branch is off the codestream; one that
+    /// could not be read is not judged.
+    #[test]
+    fn an_absent_base_is_off_the_codestream() {
+        let rrid = RequestReviewID::parse("SUSE:SLFO:1.1:5").unwrap();
+        let pull = |base: Option<&str>| PullState {
+            group: "qam-sle".to_owned(),
+            owner: None,
+            gate: PullReviewGate::None,
+            created: None,
+            base: base.map(str::to_owned),
+            head: "abc".to_owned(),
+        };
+        assert_eq!(
+            off_codestream(&rrid, &[Ok(pull(None))]).as_deref(),
+            Some("pull request 5's base branch is absent, not slfo-1.1")
+        );
+        assert_eq!(off_codestream(&rrid, &[Ok(pull(Some("slfo-1.1")))]), None);
+        assert_eq!(off_codestream(&rrid, &[Err("down".to_owned())]), None);
     }
 
     /// A blank OBS holder is unknown, with no dispute note.
