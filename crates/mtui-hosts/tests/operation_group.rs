@@ -11,6 +11,9 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
+use mtui_hosts::target::removal::{
+    DryRun, DryRuns, ROOT_SNAPSHOT_PROBE, Unchecked, probe_removals,
+};
 use mtui_hosts::{
     Check, CheckArgs, CheckFailure, Doer, HostError, HostsGroup, Operation, OperationGroup,
     PlanProvider, RebootFailure, RebootFailureCause, Target,
@@ -359,8 +362,9 @@ struct ProbingProvider;
 impl PlanProvider for ProbingProvider {
     fn doer(&self, _role: &str, _release: &str, _transactional: bool) -> Result<Doer, HostError> {
         Ok(
-            Doer::new("zypper -n in -y -l $packages", "systemctl reboot")
-                .with_probe(Some("zypper -x -n in --dry-run -y -l $packages".into())),
+            Doer::new("zypper -n in -y -l $packages", "systemctl reboot").with_probe(Some(
+                DryRun::new("zypper -x -n in --dry-run -y -l $packages"),
+            )),
         )
     }
 
@@ -479,5 +483,93 @@ async fn select_preserves_injected_provider() {
     assert_eq!(
         lookups.lock().unwrap().clone(),
         vec![("installer".to_owned(), "15".to_owned(), false)]
+    );
+}
+
+/// A host answering each `(command, stdout)` with exit 0 and anything else
+/// with an empty success.
+fn answering(hostname: &str, answers: &[(&str, &str)]) -> (Target, mtui_hosts::MockConnection) {
+    let mut conn =
+        mtui_hosts::MockConnection::new(hostname).with_default(CommandLog::new("", "", "", 0, 0));
+    for (command, stdout) in answers {
+        conn = conn.with_response(*command, CommandLog::new(*command, *stdout, "", 0, 0));
+    }
+    let handle = conn.clone();
+    (
+        Target::with_connection(hostname, TargetState::Enabled, Box::new(conn)),
+        handle,
+    )
+}
+
+#[tokio::test]
+async fn probe_removals_gates_only_the_snapshot_hosts_and_judges_each_on_its_own() {
+    const T_RM: &str = "zypper -x -n --no-refresh rm --dry-run curl";
+    const RM: &str = "zypper -x -n rm --dry-run curl";
+    // SL Micro 6.1 capture: booted from the default subvolume.
+    let default_snapshot = "/dev/vda3 / btrfs ro,seclabel,relatime,discard=async,\
+        space_cache=v2,subvolid=3840,subvol=/@/.snapshots/189/snapshot 0 0\n\
+        ID 3840 gen 328046 top level 257 path @/.snapshots/189/snapshot\n";
+    // Constructed: the SLES 16.1 capture with another snapshot made default.
+    let pending_snapshot = "/dev/vda2 / btrfs ro,relatime,discard=async,space_cache=v2,\
+        subvolid=2494,subvol=/@/.snapshots/596/snapshot 0 0\n\
+        ID 2600 gen 16597 top level 265 path @/.snapshots/597/snapshot\n";
+    let slmicro_rm = include_str!("fixtures/zypper_dry_run/slmicro61_rm_curl.xml");
+    let leap_rm = include_str!("fixtures/zypper_dry_run/leap156_rm_curl.xml");
+    let (t1, m1) = answering(
+        "h1",
+        &[(ROOT_SNAPSHOT_PROBE, default_snapshot), (T_RM, slmicro_rm)],
+    );
+    let (t2, m2) = answering("h2", &[(RM, leap_rm)]);
+    let (t3, m3) = answering(
+        "h3",
+        &[(ROOT_SNAPSHOT_PROBE, pending_snapshot), (T_RM, slmicro_rm)],
+    );
+    let mut group = HostsGroup::new(vec![t1, t2, t3], false);
+
+    let found = probe_removals(
+        &mut group,
+        vec![
+            ("h1".to_owned(), Some(DryRun::on_default_snapshot(T_RM))),
+            ("h2".to_owned(), Some(DryRun::new(RM))),
+            ("h3".to_owned(), Some(DryRun::on_default_snapshot(T_RM))),
+        ],
+        &["curl".to_owned()],
+    )
+    .await;
+
+    assert_eq!(m1.commands(), [ROOT_SNAPSHOT_PROBE, T_RM]);
+    assert_eq!(m2.commands(), [RM]);
+    assert_eq!(m3.commands(), [ROOT_SNAPSHOT_PROBE]);
+    let slmicro_removes: Vec<String> = [
+        "curl",
+        "dracut-kiwi-lib",
+        "dracut-kiwi-oem-dump",
+        "dracut-kiwi-oem-repart",
+        "guestfs-tools",
+        "patterns-base-base",
+        "patterns-base-kvm_host",
+        "patterns-base-transactional",
+        "patterns-micro-defaults",
+        "qam-refhost-setup",
+    ]
+    .map(str::to_owned)
+    .into();
+    assert_eq!(
+        found,
+        DryRuns {
+            verdicts: [
+                ("h1".to_owned(), Ok(slmicro_removes)),
+                ("h2".to_owned(), Ok(vec!["curl".to_owned()])),
+            ]
+            .into(),
+            unchecked: [(
+                "h3".to_owned(),
+                Unchecked::NotDefaultSnapshot {
+                    mounted: 2494,
+                    default: 2600,
+                },
+            )]
+            .into(),
+        }
     );
 }

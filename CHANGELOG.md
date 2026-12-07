@@ -299,8 +299,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   name; the other hosts carry on. Other removals are reported
   per host. The new `--allow-removal` flag commits the transaction anyway. The
   check is best-effort: the real command resolves the transaction again.
-  Transactional (SL Micro, transactional SLES 16), SLE 11 and YUM hosts are not
-  checked, and the command output names each one as unchecked; `run` and the
+  Transactional (SL Micro, transactional SLES 16) hosts are checked for
+  `uninstall` only; SLE 11 and YUM hosts are not checked, and the command
+  output names each unchecked host; `run` and the
   rollback of a failed `update` are not checked either. The guard's dry runs
   stay out of the exported install logs, and `show_log` omits the XML of
   a successful dry run. See "Removal guard" in the docs (#873). **MCP schema
@@ -308,6 +309,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- `uninstall` now runs the removal guard on transactional hosts (SL Micro,
+  transactional SLES 16) too: a `zypper -x -n --no-refresh rm --dry-run` on
+  the booted root, run only when the booted snapshot is the btrfs default one,
+  so a removal that would take a protected package is refused there as
+  elsewhere.
+  When another snapshot is the default or the check cannot be read, the host
+  runs unchecked and the reply says why, as
+  `<host>: <reason>, so what the transaction removes was not checked`;
+  `install`, `prepare` and `downgrade` stay unchecked on these hosts. That the
+  snapshot's transaction removes exactly what the booted-root dry run lists is
+  not verified. **MCP note:** the `uninstall` result can now fail a
+  transactional host by name, and carries the new unchecked reasons (#877).
 - `mtui-mcp --transport http` advertises protocol revisions up to 2026-07-28
   instead of declining it, and a stateless request (one that carries its own
   `_meta` and no `Mcp-Session-Id`, at any version) that names no session is
