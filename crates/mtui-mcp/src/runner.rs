@@ -111,17 +111,17 @@ async fn probe_audit_sink(config: &mtui_config::Config) -> anyhow::Result<()> {
 }
 
 /// Build the global OTLP exporter from env plus the resolved TLS posture,
-/// install it for sessions to clone, and probe before serving.
+/// install it for sessions to clone, and start the collector probe in the background.
 ///
 /// The CA bundle read rides `spawn_blocking` inside the async constructor; the probe is
-/// async `reqwest`. Both run here at startup, never inline in dispatch.
+/// async `reqwest` and never delays serving.
 async fn init_otel_exporter(
     config: &mtui_config::Config,
 ) -> Option<Arc<crate::otel::OtelExporter>> {
     let otel_config = crate::otel::OtelConfig::from_env()?;
     let exporter = crate::otel::OtelExporter::new(otel_config, &config.ssl_verify).await?;
     crate::otel::OtelExporter::install_global(Arc::clone(&exporter));
-    let _ = exporter.probe().await;
+    exporter.spawn_probe();
     Some(exporter)
 }
 
@@ -190,7 +190,7 @@ async fn wait_for_shutdown(
 async fn serve_http(args: &McpArgs, log_level: Option<LogLevelControl>) -> anyhow::Result<()> {
     let config = args.resolve_config();
     probe_audit_sink(&config).await?;
-    // OTLP probe before serving; sessions minted below clone the global.
+    // Sessions minted below clone the global exporter.
     let otel = init_otel_exporter(&config).await;
     let keep_alive = session_keep_alive(config.mcp_session_idle_timeout);
     // Captured before `config` moves into the registry (usize is Copy).

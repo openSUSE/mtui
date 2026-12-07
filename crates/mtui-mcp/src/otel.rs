@@ -25,7 +25,7 @@
 //! * neither: auditing off, dispatch byte-identical.
 //!
 //! Load-bearing semantics: **export never gates a tool call.** A startup probe
-//! posts one real diagnostics record (`~5x500ms`) before serving and latches
+//! posts one real diagnostics record (`~5x500ms`) in the background and latches
 //! health, but the latch only decides whether to enqueue — a call runs and
 //! answers either way. Lost batches merge into a pending `audit_gap` sent on
 //! recovery; a refused enqueue (unhealthy or full) merges its `seq` the same
@@ -727,6 +727,7 @@ pub(crate) struct OtelExporter {
     rejected_gap: Arc<std::sync::Mutex<GapRange>>,
     shutdown: tokio_util::sync::CancellationToken,
     task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    probe_task: std::sync::Mutex<Option<tokio::task::JoinHandle<bool>>>,
 }
 
 impl std::fmt::Debug for OtelExporter {
@@ -832,6 +833,7 @@ impl OtelExporter {
             rejected_gap: Arc::new(std::sync::Mutex::new(None)),
             shutdown: tokio_util::sync::CancellationToken::new(),
             task: std::sync::Mutex::new(None),
+            probe_task: std::sync::Mutex::new(None),
         });
         // Move the endpoint/headers into the task without logging them.
         let task_config = TaskConfig {
@@ -948,7 +950,32 @@ impl OtelExporter {
     }
 
     // Startup probe: one real diagnostics record, bounded retries.
-    pub(crate) async fn probe(&self) -> bool {
+    // Runs the probe off the startup path; `shutdown` cancels and joins it.
+    pub(crate) fn spawn_probe(self: &Arc<Self>) {
+        self.spawn_probe_with(OTEL_PROBE_RETRIES, OTEL_PROBE_DELAY);
+    }
+
+    fn spawn_probe_with(self: &Arc<Self>, retries: usize, delay: Duration) {
+        let (this, stop) = (Arc::clone(self), self.shutdown.clone());
+        let handle = tokio::spawn(async move {
+            tokio::select! {
+                () = stop.cancelled() => false,
+                ok = this.probe_with(retries, delay) => ok,
+            }
+        });
+        *self.probe_task.lock().expect("exporter probe slot") = Some(handle);
+    }
+
+    #[cfg(test)]
+    fn probe_finished(&self) -> bool {
+        self.probe_task
+            .lock()
+            .expect("exporter probe slot")
+            .as_ref()
+            .is_none_or(tokio::task::JoinHandle::is_finished)
+    }
+
+    async fn probe_with(&self, retries: usize, delay: Duration) -> bool {
         let body = diag_record(&QueuedDiag {
             message: "mtui-mcp otel probe".to_owned(),
             level: "info".to_owned(),
@@ -957,7 +984,7 @@ impl OtelExporter {
         });
         let scope = scope_logs(OTEL_SCOPE_DIAG, &[body]);
         let payload = export_request(&self.config_service, &[scope]);
-        for _ in 0..OTEL_PROBE_RETRIES {
+        for _ in 0..retries {
             if post_logs(
                 &self.client,
                 self.endpoint.expose(),
@@ -969,7 +996,7 @@ impl OtelExporter {
             {
                 return true;
             }
-            tokio::time::sleep(OTEL_PROBE_DELAY).await;
+            tokio::time::sleep(delay).await;
         }
         self.healthy.store(false, Ordering::Relaxed);
         tracing::warn!("otlp probe failed: export unhealthy");
@@ -986,6 +1013,10 @@ impl OtelExporter {
     // 5s shutdown flush: signal the loop, then bound the join.
     pub(crate) async fn shutdown(&self) {
         self.shutdown.cancel();
+        let probe = self.probe_task.lock().expect("exporter probe slot").take();
+        if let Some(probe) = probe {
+            let _ = probe.await;
+        }
         let handle = self.task.lock().expect("exporter task slot").take();
         if let Some(handle) = handle {
             let _ =
@@ -2647,6 +2678,95 @@ mod tests {
             Err(EnqueueError::Unhealthy),
             "unhealthy refuses"
         );
+        exporter.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_an_in_flight_probe() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let holder = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("test client");
+        let exporter = OtelExporter::with_client(
+            OtelConfig::for_tests(&format!("http://127.0.0.1:{port}/v1/logs"), "mtui"),
+            client,
+        );
+        exporter.spawn_probe();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !exporter.probe_finished(),
+            "the probe is waiting on the collector"
+        );
+        tokio::time::timeout(Duration::from_secs(2), exporter.shutdown())
+            .await
+            .expect("shutdown must not wait out the probe");
+        assert!(exporter.probe_finished(), "shutdown owns the probe task");
+        holder.abort();
+    }
+
+    #[tokio::test]
+    async fn spawned_probe_latches_unhealthy_on_refused_endpoint() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("addr")
+            .port();
+        let exporter = OtelExporter::with_client(
+            OtelConfig::for_tests(&format!("http://127.0.0.1:{port}/v1/logs"), "mtui"),
+            reqwest::Client::new(),
+        );
+        assert!(
+            exporter.is_healthy(),
+            "healthy until a probe says otherwise"
+        );
+        exporter.spawn_probe_with(2, Duration::from_millis(1));
+        let handle = exporter
+            .probe_task
+            .lock()
+            .expect("probe slot")
+            .take()
+            .expect("spawn_probe stores its handle");
+        assert!(
+            !handle.await.expect("probe task"),
+            "refused probe reports failure"
+        );
+        assert!(!exporter.is_healthy(), "a failed probe latches unhealthy");
+        exporter.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn spawned_probe_leaves_a_reachable_collector_healthy() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let exporter = OtelExporter::with_client(
+            OtelConfig::for_tests(&format!("{}/v1/logs", server.uri()), "mtui"),
+            reqwest::Client::new(),
+        );
+        exporter.spawn_probe_with(2, Duration::from_millis(1));
+        let handle = exporter
+            .probe_task
+            .lock()
+            .expect("probe slot")
+            .take()
+            .expect("spawn_probe stores its handle");
+        assert!(
+            handle.await.expect("probe task"),
+            "reachable probe succeeds"
+        );
+        assert!(exporter.is_healthy());
         exporter.shutdown().await;
     }
 }
