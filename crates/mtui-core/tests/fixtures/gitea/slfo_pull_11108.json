@@ -1,0 +1,12 @@
+{
+  "number": 11108,
+  "state": "open",
+  "created_at": "2026-12-03T15:00:15+01:00",
+  "base": {
+    "label": "slfo-1.1",
+    "ref": "slfo-1.1"
+  },
+  "head": {
+    "sha": "5fc739fe3057a5f3b68152906e231b769e864a05f2b848db18201388bda5c6fc"
+  }
+}

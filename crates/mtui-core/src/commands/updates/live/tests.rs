@@ -70,10 +70,10 @@ async fn mount_status(server: &MockServer, rrid: &str) {
 /// document naming pull request `n`, the pull request in `state`, its one
 /// page of `reviews` (null: every page answers 503) and its `comments`.
 async fn mount_slfo(server: &MockServer, n: u64, state: &str, reviews: Value, comments: Value) {
-    mount_slfo_at(server, n, state, reviews, comments, HEAD).await;
+    mount_slfo_at(server, n, state, reviews, comments, HEAD, "slfo-1.2").await;
 }
 
-/// [`mount_slfo`] with the pull request head `head`.
+/// [`mount_slfo`] with the pull request head `head` and base branch `base`.
 async fn mount_slfo_at(
     server: &MockServer,
     n: u64,
@@ -81,6 +81,7 @@ async fn mount_slfo_at(
     reviews: Value,
     comments: Value,
     head: &str,
+    base: &str,
 ) {
     let rrid = slfo(n);
     mount_status(server, &rrid).await;
@@ -101,7 +102,7 @@ async fn mount_slfo_at(
         &pr,
         ok(
             json!({"state": state, "created_at": ts(1), "head": {"sha": head},
-                  "base": {"ref": "main"}}),
+                  "base": {"ref": base}}),
         ),
     )
     .await;
@@ -414,6 +415,75 @@ async fn a_failed_read_is_listed_with_unknowns_and_fails() {
         matches!(&err, CommandError::Other(m) if m == "the live read failed for 1 shown row: \
             SUSE:SLFO:1.2:10; listed with ?, neither dropped nor counted as free"),
         "{err:?}"
+    );
+}
+
+/// A pull request off its RRID's codestream branch is a failed read, never
+/// a row in the queue.
+#[tokio::test]
+async fn a_pull_request_off_its_codestream_is_a_failed_read() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(7)])).await;
+    mount_slfo_at(
+        &server,
+        7,
+        "open",
+        review("REQUEST_REVIEW"),
+        json!([]),
+        HEAD,
+        "slfo-main",
+    )
+    .await;
+    let (mut session, buf) = session_at(&server);
+    let err = run(&mut session, &["--live"]).await.unwrap_err();
+    let out = buf.contents();
+    let failed = section(&out, "Live read failed (1):\n");
+    assert!(
+        line_with(&failed, "SUSE:SLFO:1.2:7").contains("owner=? gate=?"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "could not read:\n  SUSE:SLFO:1.2:7: gitea: pull request 7's base branch is \
+             slfo-main, not slfo-1.2\n"
+        ),
+        "{out}"
+    );
+    assert!(
+        matches!(&err, CommandError::Other(m) if m.starts_with("the live read failed for 1 shown row")),
+        "{err:?}"
+    );
+}
+
+/// Read for two groups, one read failing and the other on the wrong base
+/// branch: both are listed, the failed read included.
+#[tokio::test]
+async fn a_failed_group_read_is_listed_beside_a_wrong_base() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row_for(9, &["qam-sle", "qam-cloud"])])).await;
+    // Whichever group asks first gets the 503; the other reads the pull request.
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/products/SLFO/pulls/9"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    mount_slfo_at(&server, 9, "open", json!([]), json!([]), HEAD, "slfo-main").await;
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live", "--json"]).await.unwrap_err();
+    let doc: Value = serde_json::from_str(&buf.contents()).unwrap();
+    let failures = &doc["live_failed"][0]["live"]["failures"];
+    assert_eq!(
+        failures[0],
+        json!({"update": slfo(9), "source": "gitea",
+               "reason": "pull request 9's base branch is slfo-main, not slfo-1.2"})
+    );
+    assert_eq!(failures.as_array().unwrap().len(), 2, "{failures}");
+    assert_eq!(failures[1]["source"], "gitea");
+    assert!(
+        failures[1]["reason"].as_str().unwrap().contains("503"),
+        "{failures}"
     );
 }
 
@@ -2200,6 +2270,7 @@ async fn an_untracked_pull_request_with_a_sha256_head_is_read() {
         review("REQUEST_REVIEW"),
         json!([]),
         HEAD64,
+        "slfo-1.2",
     )
     .await;
     mount_listing(
