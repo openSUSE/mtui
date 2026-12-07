@@ -1716,7 +1716,8 @@ when sized, and allowlisted kwarg keys) and the W3C trace ids when the client su
 `session.id` stays server-minted). A valid `tracestate` rides the verbatim
 JSONL body as the record's `tracestate` field but is never an indexed
 attribute. A startup probe posts one real diagnostics
-record (~5x500 ms) before serving and latches export health; failed batches
+record in the background as serving starts (up to 5 attempts, each bounded by
+the 10 s request timeout) and latches export health; failed batches
 merge into a pending `audit_gap` sent on recovery. Batching: 2048/stream cap,
 512/batch, 500 ms interval, 10 s request timeout, 5 s shutdown flush, redirects
 off, `[mtui] ssl_verify` TLS posture.
