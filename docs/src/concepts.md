@@ -250,14 +250,31 @@ refused.
 Pass `--allow-removal` (the `allow_removal` property of the MCP tools) to
 commit the transaction anyway; it skips the dry run.
 
-Not checked — each such host is named in the command output and the MCP
-result as `<host>: no dry run exists for this host, …`, counted as a
-degradation:
+On a transactional host (SL Micro, transactional SLES 16) only `uninstall` is
+checked, by `zypper -x -n --no-refresh rm --dry-run` on the booted root, and
+only when the booted snapshot is the btrfs default one: mtui first compares
+the `subvolid` `/` is mounted from with `btrfs subvolume get-default /`. Its
+`transactional-update pkg remove` branches its new snapshot off the booted
+one, and the removal dry runs captured on such hosts read the installed
+packages and no repository. Only the default-snapshot state was captured:
+when another snapshot is the default (one is pending), nothing shows the
+booted root holds what the transaction starts from, so, as when the
+comparison cannot be read, no dry run runs and the host is named as
+unchecked with that reason.
+That the transaction in the new snapshot removes exactly what the dry run on
+the booted root lists has not been verified on a real transaction.
 
-- Transactional hosts (SL Micro, transactional SLES 16): the transaction runs
-  in a new snapshot whose repositories and trusted keys can differ from the
-  booted root's, and no dry run on such a host has been verified to resolve the
-  same transaction.
+Not checked — each such host is named in the command output and the MCP
+result as `<host>: <reason>, so what the transaction removes was not
+checked`, counted as a degradation:
+
+- `install`, `prepare` and `downgrade` on transactional hosts (named as `no
+  dry run exists for this host`): an install also resolves against
+  repositories and trusted keys the new snapshot need not share with the
+  booted root, and `prepare` and `downgrade` build on the latest snapshot
+  (`--continue`), not the booted one.
+- A transactional `uninstall` whose booted snapshot is not the default one, or
+  whose snapshot check cannot be read (see above).
 - SLE 11 hosts: their zypper predates the releases whose dry-run output the
   check was verified against.
 - `YUM` hosts: yum/dnf print the transaction only as a human-readable table,
@@ -267,7 +284,8 @@ degradation:
 undoes a half-applied update, so it is never refused.
 
 `show_log` omits the XML of a zypper dry run that succeeded, whoever ran it (the
-guard, or a `run` command with the same `zypper -x -n in|rm --dry-run` prefix);
+guard, or a `run` command with the same `zypper -x -n in|rm --dry-run` or
+`zypper -x -n --no-refresh rm --dry-run` prefix);
 a failed or unreadable dry run's XML is shown, as it holds zypper's reason.
 
 On a non-transactional host `downgrade` downgrades one package per

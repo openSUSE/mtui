@@ -1,0 +1,35 @@
+<?xml version='1.0'?>
+<stream>
+<message type="info">Reading installed packages...</message>
+<message type="info">Resolving package dependencies...</message>
+<install-summary download-size="0" space-usage-diff="-32700912" space-usage-installed="0" space-usage-removed="32700912" packages-to-change="10" need-restart="0" need-reboot="0">
+<to-remove>
+<solvable type="package" name="curl" edition="8.14.1-slfo.1.1_10.1" arch="x86_64" repository="@System" summary="A Tool for Transferring Data from URLs"></solvable>
+<solvable type="package" name="dracut-kiwi-lib" edition="10.2.33-slfo.1.1_4.1" arch="x86_64" repository="@System" summary="KIWI - Dracut kiwi Library"></solvable>
+<solvable type="package" name="dracut-kiwi-oem-dump" edition="10.2.33-slfo.1.1_4.1" arch="x86_64" repository="@System" summary="KIWI - Dracut module for oem(install) image type"></solvable>
+<solvable type="package" name="dracut-kiwi-oem-repart" edition="10.2.33-slfo.1.1_4.1" arch="x86_64" repository="@System" summary="KIWI - Dracut module for oem(repart) image type"></solvable>
+<solvable type="package" name="guestfs-tools" edition="1.52.0-slfo.1.1_1.2" arch="x86_64" repository="@System" summary="Tools to access and modify virtual machine disk images"></solvable>
+<solvable type="package" name="patterns-base-base" edition="6.0-slfo.1.1_4.1" arch="x86_64" repository="@System" summary="SUSE Linux Framework One"></solvable>
+<solvable type="package" name="patterns-base-kvm_host" edition="6.0-slfo.1.1_4.1" arch="x86_64" repository="@System" summary="KVM Virtualization Host"></solvable>
+<solvable type="package" name="patterns-base-transactional" edition="6.0-slfo.1.1_4.1" arch="x86_64" repository="@System" summary="SUSE Linux Framework One using Zypper for transactional systems"></solvable>
+<solvable type="package" name="patterns-micro-defaults" edition="6.0-slfo.1.1_1.2" arch="x86_64" repository="@System" summary="SL Micro defaults"></solvable>
+<solvable type="package" name="qam-refhost-setup" edition="20260701-qa.2.24" arch="noarch" repository="@System" summary="Reference host setup for QAM"></solvable>
+<solvable type="pattern" name="base" edition="6.0-slfo.1.1_4.1" arch="x86_64" repository="@System" summary="SUSE Linux Framework One"></solvable>
+<solvable type="pattern" name="base_transactional" edition="6.0-slfo.1.1_4.1" arch="x86_64" repository="@System" summary="SUSE Linux Framework One using Zypper for transactional systems"></solvable>
+<solvable type="pattern" name="kvm_host" edition="6.0-slfo.1.1_4.1" arch="x86_64" repository="@System" summary="KVM Virtualization Host"></solvable>
+<solvable type="pattern" name="micro_defaults" edition="6.0-slfo.1.1_1.2" arch="x86_64" repository="@System" summary="SL Micro defaults"></solvable>
+</to-remove>
+</install-summary>
+<prompt id="0">
+<text>Backend:  classic_rpmtrans --dry-run
+Continue?</text>
+<option default="1" value="y" desc="Yes, accept the summary and proceed with installation/removal of packages."/>
+<option value="n" desc="No, cancel the operation."/>
+<option value="v" desc="Toggle display of package versions."/>
+<option value="a" desc="Toggle display of package architectures."/>
+<option value="r" desc="Toggle display of repositories from which the packages will be installed."/>
+<option value="m" desc="Toggle display of package vendor names."/>
+<option value="d" desc="Toggle between showing all details and as few details as possible."/>
+<option value="g" desc="View the summary in pager."/>
+</prompt>
+</stream>
