@@ -9,5 +9,7 @@
 mod cli_smoke;
 #[path = "doc_targets.rs"]
 mod doc_targets;
+#[path = "mcp_otel_startup.rs"]
+mod mcp_otel_startup;
 #[path = "mcp_version.rs"]
 mod mcp_version;
