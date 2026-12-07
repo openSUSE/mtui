@@ -709,6 +709,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   or one with no earlier version of some package, no longer gets a row listing
   packages it never downgraded. A host that downgraded every package gets the
   same row as before (#864).
+- `mtui-mcp` no longer delays startup by up to ~50 s when the OTLP collector is
+  unreachable: the export probe runs in the background while the server answers.
 
 ## [26.4.1] - 2026-11-25
 
