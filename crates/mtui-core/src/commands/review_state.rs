@@ -68,7 +68,8 @@ impl Command for ReviewState {
              show the group's review owed again, yet the two can still disagree: a pull request \
              approved with no decision comment is approved here but still open to approve, and \
              assign's review-requested guard reads the requested reviewers. BASE is the pull \
-             request's base branch as Gitea names it; mtui does not check it against the RRID.",
+             request's base branch as Gitea names it; for an SLFO RRID it must be \
+             slfo-<codestream> (slfo-1.2 for SUSE:SLFO:1.2:<n>), or the row fails.",
         )
         .arg(
             Arg::new("update")
@@ -500,7 +501,7 @@ mod tests {
             PR,
             ok(
                 json!({"state": "open", "created_at": ts(1), "head": {"sha": HEAD},
-                      "base": {"ref": "main"}}),
+                      "base": {"ref": "slfo-1.2"}}),
             ),
         )
         .await;
@@ -776,6 +777,114 @@ mod tests {
             seen.iter().all(|(_, p)| !p.starts_with("/api/v1")),
             "{seen:?}"
         );
+    }
+
+    /// Real `products/SLFO` pull request reads, trimmed (see the fixtures'
+    /// `PROVENANCE.md`), each with the RRID whose review id is its number.
+    const CAPTURED: [(&str, &str); 3] = [
+        (
+            "SUSE:SLFO:1.2:7787",
+            include_str!("../../tests/fixtures/gitea/slfo_pull_7787.json"),
+        ),
+        (
+            "SUSE:SLFO:1.1:11108",
+            include_str!("../../tests/fixtures/gitea/slfo_pull_11108.json"),
+        ),
+        (
+            "SUSE:SLFO:1.3:11120",
+            include_str!("../../tests/fixtures/gitea/slfo_pull_11120.json"),
+        ),
+    ];
+    const CAPTURED_RRID: &str = CAPTURED[0].0;
+
+    /// The captured pull request `pull` with its `base.ref` replaced by `base`
+    /// when given, no reviews and no comments, and a current template for
+    /// `rrid` naming it.
+    async fn mount_captured(server: &MockServer, rrid: &str, pull: &str, base: Option<&str>) {
+        let mut pull: Value = serde_json::from_str(pull).unwrap();
+        if let Some(base) = base {
+            pull["base"]["ref"] = json!(base);
+        }
+        let head = pull["head"]["sha"].as_str().unwrap().to_owned();
+        let number = pull["number"].as_u64().unwrap();
+        let pr = format!("/api/v1/repos/products/SLFO/pulls/{number}");
+        get(server, &pr, ok(pull)).await;
+        get(server, &format!("{pr}/reviews"), ok(json!([]))).await;
+        get(
+            server,
+            &format!("/api/v1/repos/products/SLFO/issues/{number}/comments"),
+            ok(json!([])),
+        )
+        .await;
+        mount_template(server, rrid).await;
+        let origin = format!(
+            r#""origin": {{"api": "{}{pr}", "commit": "{head}"}}"#,
+            server.uri()
+        );
+        let doc = document_json(rrid, "slfo").replace(r#""origin": {}"#, &origin);
+        get(
+            server,
+            &format!("/v2/reports/{rrid}"),
+            ResponseTemplate::new(200).set_body_string(doc),
+        )
+        .await;
+    }
+
+    /// Captures of three codestreams, each on `slfo-<codestream>`.
+    #[tokio::test]
+    async fn a_pull_request_on_its_codestreams_branch_passes() {
+        for (rrid, pull) in CAPTURED {
+            let server = MockServer::start().await;
+            mount_captured(&server, rrid, pull, None).await;
+            let (mut session, buf) = session_for(&server);
+            run(&mut session, &[rrid, "--json"]).await.unwrap();
+            let out = json_out(&buf);
+            assert_eq!(out["failed"], json!([]), "{rrid}");
+            let codestream = rrid.split(':').nth(2).unwrap();
+            assert_eq!(
+                out["rows"][0]["base"],
+                json!({"status": "known", "value": format!("slfo-{codestream}")}),
+                "{rrid}"
+            );
+            assert_eq!(
+                out["rows"][0]["template"],
+                json!({"status": "current"}),
+                "{rrid}"
+            );
+        }
+    }
+
+    /// The RRID's codestream is 1.2, so a pull request based on `slfo-main`
+    /// is not its update: the row is `?` and the command fails.
+    #[tokio::test]
+    async fn a_base_branch_off_the_rrids_codestream_fails_the_row() {
+        let server = MockServer::start().await;
+        mount_captured(&server, CAPTURED_RRID, CAPTURED[0].1, Some("slfo-main")).await;
+        let (mut session, buf) = session_for(&server);
+        let err = run(&mut session, &[CAPTURED_RRID]).await.unwrap_err();
+        assert!(
+            matches!(&err, CommandError::Other(m) if m.starts_with("1 lookup(s) failed")),
+            "{err:?}"
+        );
+        insta::assert_snapshot!(buf.contents());
+
+        let (mut session, buf) = session_for(&server);
+        run(&mut session, &[CAPTURED_RRID, "--json"])
+            .await
+            .unwrap_err();
+        let out = json_out(&buf);
+        assert_eq!(
+            out["failed"],
+            json!([{"update": CAPTURED_RRID, "source": "gitea",
+                    "reason": "pull request 7787's base branch is slfo-main, not slfo-1.2"}])
+        );
+        for field in ["reviews", "created", "head", "base", "template"] {
+            assert_eq!(
+                out["rows"][0][field],
+                json!({"status": "unknown"}),
+                "{field}"
+            );
+        }
     }
 
     #[tokio::test]
