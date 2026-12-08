@@ -1,14 +1,15 @@
 //! QE policy over issues, stated gaps, openQA claims, scripts and bug ids.
 
 use super::blocks::{Piece, block_header, commands, is_command_line, pieces, typed_command};
-use super::classify::{basename, simple_commands};
+use super::classify::{basename, parse_commands, sends_stdout};
 use super::slots::{Slot, not_on_host};
 use super::{Field, quote};
 use crate::report_document::check::{Finding, FindingCode};
 use crate::report_document::{IssueStatus, ReportDocument, escape_token};
 use std::collections::BTreeSet;
 
-/// `fixed-without-before-after` and `reproducer-unclaimed`, per issue.
+/// `fixed-without-before-after`, `reproducer-unclaimed` and
+/// `trigger-without-reproducer`, per issue.
 pub(super) fn issue_rules(doc: &ReportDocument, out: &mut Vec<Finding>) {
     let security = doc
         .update
@@ -29,7 +30,26 @@ pub(super) fn issue_rules(doc: &ReportDocument, out: &mut Vec<Finding>) {
                 format!("{base}/reproducer"),
                 format!(
                     "false while the L3 record names a reproducer: {}",
-                    quote(steps)
+                    quote_flat(steps)
+                ),
+            ));
+        } else if issue.reproducer.0 == Some(false)
+            && let Some((what, text)) = [
+                ("title", Some(issue.title.as_str())),
+                (
+                    "L3 summary",
+                    issue.l3.as_ref().and_then(|l3| l3.summary.as_deref()),
+                ),
+            ]
+            .into_iter()
+            .find_map(|(what, text)| text.filter(|t| names_trigger(t)).map(|t| (what, t)))
+        {
+            out.push(Finding::new(
+                FindingCode::TriggerWithoutReproducer,
+                format!("{base}/reproducer"),
+                format!(
+                    "false while the bug's {what} names what triggers it: {}",
+                    quote_flat(text)
                 ),
             ));
         }
@@ -50,6 +70,229 @@ pub(super) fn issue_rules(doc: &ReportDocument, out: &mut Vec<Finding>) {
                 "FIXED on a security update, but no command is quoted twice (on the released \
                  build and on the update) and no `Blocker:` line names what stopped it, with \
                  the steps tried quoted",
+            ));
+        }
+    }
+}
+
+/// [`quote`] on one line, so a multi-line field stays a one-line finding.
+fn quote_flat(text: &str) -> String {
+    quote(text).replace('\n', " ")
+}
+
+/// The words a bug title states its trigger with: `when`, `whenever`,
+/// `upon` or `triggered by`, each a whole word. Only the document's own
+/// title and L3 summary are read; the bug's description is not in it.
+fn names_trigger(text: &str) -> bool {
+    let words = words(text);
+    words
+        .iter()
+        .any(|w| matches!(w.as_str(), "when" | "whenever" | "upon"))
+        || words
+            .windows(2)
+            .any(|p| p[0] == "triggered" && p[1] == "by")
+}
+
+/// `text`'s words, lower-cased: runs of letters, digits, `_`, `-` and `#`.
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !(c.is_alphanumeric() || "_-#".contains(c)))
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// The length of the softfail word at the start of `words`: 1 for
+/// `softfail…` or `soft-fail…`, 2 for `soft` then `fail…`.
+fn softfail_at(words: &[String]) -> Option<usize> {
+    match words {
+        [w, ..] if w.starts_with("softfail") || w.starts_with("soft-fail") => Some(1),
+        [w, n, ..] if w == "soft" && n.starts_with("fail") => Some(2),
+        _ => None,
+    }
+}
+
+/// Whether `text` says something softfailed: a softfail word, in a clause
+/// (up to a `,`, `;`, `.`, `!` or `?`), not denied by `no`, `0`, `zero`,
+/// `not` or `without` within the three words before it, such as `no new
+/// softfails`, nor by `0`, `zero` or `none` within the two after it, such
+/// as `softfailed modules: 0`, nor by a `no` that is all of the clause after
+/// it, as in `softfails: no`; neither window reaches past `and`, `but` or
+/// `also`, so "did not pass and softfailed" claims one, and the one before
+/// it not past a `(`, `:` or standalone `-` either, so "no failures:
+/// softfailed" claims one too.
+fn claims_softfail(text: &str) -> bool {
+    let joins = |w: &String| matches!(w.as_str(), "and" | "but" | "also");
+    let dash = |w: &String| w.bytes().all(|b| b == b'-');
+    text.split([',', ';', '.', '!', '?']).any(|clause| {
+        let words = words(&clause.replace(['(', ':'], " - "));
+        (0..words.len()).any(|i| {
+            softfail_at(&words[i..]).is_some_and(|len| {
+                let before = &words[i.saturating_sub(3)..i];
+                let before = before
+                    .iter()
+                    .rposition(|w| joins(w) || dash(w))
+                    .map_or(before, |at| &before[at + 1..]);
+                let rest: Vec<&String> = words[i + len..].iter().filter(|w| !dash(w)).collect();
+                let after: Vec<&String> = rest
+                    .iter()
+                    .copied()
+                    .take(2)
+                    .take_while(|w| !joins(w))
+                    .collect();
+                !before
+                    .iter()
+                    .any(|p| matches!(p.as_str(), "no" | "0" | "zero" | "not" | "without"))
+                    && !after
+                        .iter()
+                        .any(|p| matches!(p.as_str(), "0" | "zero" | "none"))
+                    && !matches!(rest.as_slice(), [w] if w.as_str() == "no")
+            })
+        })
+    })
+}
+
+/// Whether `word`, stripped of punctuation but not lower-cased, reads as an
+/// openQA module name: only `[a-z0-9_/]`, no part (between `_` and `/`)
+/// starting with a digit, holding `_`, such as `zypper_lr`, or a path whose
+/// last part does, such as `console/zypper_ref`. A one-letter part, as in
+/// `a/b_c`, or parts that are all plain words, as in `pass_fail`, make it
+/// none.
+fn module_like(word: &str) -> bool {
+    // No openQA category list is at hand to check a path's head against.
+    let last = word.rsplit('/').next().unwrap_or(word);
+    let parts: Vec<&str> = word.split(['_', '/']).collect();
+    last.contains('_')
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'/')
+        && !parts
+            .iter()
+            .any(|p| p.as_bytes().first().is_some_and(u8::is_ascii_digit))
+        && !(word.contains('/') && parts.iter().any(|p| p.chars().count() < 2))
+        && !parts
+            .iter()
+            .all(|p| matches!(*p, "and" | "or" | "pass" | "passed" | "fail" | "failed"))
+        && word.chars().any(char::is_alphabetic)
+}
+
+/// `w` as a module name would read inside markdown, brackets or quotes: the
+/// text of a `[x](url)` link, trimmed at both ends of all but ASCII letters,
+/// digits, `_`, `/` and `$` (a shell variable is no module), without a
+/// trailing `'s`.
+fn module_word(w: &str) -> &str {
+    let w = w.split_once("](").map_or(w, |(text, _)| text);
+    // A leading `-` stays, so an option name is never read as a module.
+    fn trim(w: &str) -> &str {
+        let keep = |c: char| c.is_ascii_alphanumeric() || "_/$".contains(c);
+        w.trim_end_matches(|c| !keep(c))
+            .trim_start_matches(|c| !keep(c) && c != '-')
+    }
+    let w = trim(w);
+    w.strip_suffix("'s")
+        .or_else(|| w.strip_suffix("\u{2019}s"))
+        .map_or(w, trim)
+}
+
+/// Whether `text` names a test module: a module-like word anywhere, or a
+/// word beside `module`/`modules` that holds `-` or a digit, or that is
+/// followed by `:` (or follows `module:`).
+fn names_module(text: &str) -> bool {
+    let raw: Vec<&str> = text.split_whitespace().collect();
+    fn trimmed(w: &str) -> &str {
+        w.trim_matches(|c: char| ",.;:()[]'\"`".contains(c))
+    }
+    let bare = |w: &str| -> String { trimmed(w).to_lowercase() };
+    if raw.iter().any(|w| module_like(module_word(w))) {
+        return true;
+    }
+    raw.iter().enumerate().any(|(i, w)| {
+        let neighbour = |n: &str, colon: bool| {
+            let b = bare(n);
+            !b.is_empty()
+                && !b.starts_with("module")
+                && (colon || b.contains('-') || b.chars().any(|c| c.is_ascii_digit()))
+        };
+        matches!(bare(w).as_str(), "module" | "modules")
+            && (raw.get(i + 1).is_some_and(|n| {
+                neighbour(
+                    n,
+                    n.trim_end_matches(['.', ',']).ends_with(':') || w.ends_with(':'),
+                )
+            }) || i
+                .checked_sub(1)
+                .is_some_and(|p| neighbour(raw[p], raw[p].ends_with(':'))))
+    })
+}
+
+/// Whether `id` is a real numeric bug id: digits, not all zero.
+fn real_numeric_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && !id.bytes().all(|b| b == b'0')
+}
+
+/// Whether `words` give a reason: `because`, `reason`, `due to`, `caused
+/// by`, `known issue`, or a `bsc#`, `boo#`, `bnc#`, `bug#` or `poo#` id that
+/// is a non-zero number.
+fn names_reason(words: &[String]) -> bool {
+    let bug = |w: &String| {
+        NUMERIC_TRACKERS
+            .iter()
+            .any(|t| w.strip_prefix(t).is_some_and(real_numeric_id))
+    };
+    words
+        .iter()
+        .any(|w| matches!(w.as_str(), "because" | "reason" | "reasons") || bug(w))
+        || words.windows(2).any(|p| {
+            matches!(
+                (p[0].as_str(), p[1].as_str()),
+                ("due", "to") | ("caused", "by") | ("known", "issue")
+            )
+        })
+}
+
+/// `softfail-unexplained`: a paragraph of an evidence field (its prose lines
+/// up to a blank line or a block) that says something softfailed without
+/// naming the module and the reason.
+pub(super) fn softfail_rules(fields: &[Field], out: &mut Vec<Finding>) {
+    for field in fields.iter().filter(|f| f.evidence) {
+        let mut paragraph: Vec<&str> = Vec::new();
+        let mut unexplained = None;
+        let pieces = pieces(&field.text);
+        for piece in pieces.iter().map(Some).chain([None]) {
+            if let Some(Piece::Line(line)) = piece
+                && !line.trim().is_empty()
+            {
+                paragraph.push(line);
+                continue;
+            }
+            let text = paragraph.join("\n");
+            let said = words(&text);
+            if claims_softfail(&text) {
+                let missing = match (names_module(&text), names_reason(&said)) {
+                    (true, true) => None,
+                    (false, true) => Some("module"),
+                    (true, false) => Some("reason"),
+                    (false, false) => Some("module or reason"),
+                };
+                if let Some(missing) = missing {
+                    // A claim split over lines is in no one line of it.
+                    let line = paragraph
+                        .iter()
+                        .find(|l| claims_softfail(l))
+                        .map_or_else(|| paragraph.join(" "), |l| (*l).to_owned());
+                    unexplained = Some((missing, line));
+                    break;
+                }
+            }
+            paragraph.clear();
+        }
+        if let Some((missing, line)) = unexplained {
+            out.push(Finding::new(
+                FindingCode::SoftfailUnexplained,
+                field.pointer.clone(),
+                format!(
+                    "an openQA softfail that names no {missing}: {}",
+                    quote(&line)
+                ),
             ));
         }
     }
@@ -221,11 +464,27 @@ pub(super) fn script_rules(fields: &[Field], out: &mut Vec<Finding>) {
                             basename(w.trim_matches(|c: char| "`'\":,.()".contains(c))).to_owned()
                         }));
                     }
-                    for words in lines.iter().flat_map(|l| simple_commands(l)) {
+                    for command in lines.iter().flat_map(|l| parse_commands(l)) {
+                        let words = &command.words;
                         if basename(&words[0]) == "cat" {
                             shown.extend(words[1..].iter().map(|w| basename(w).to_owned()));
+                            // A heredoc's lines follow in the quoted block, so
+                            // the file it writes is shown.
+                            if command
+                                .redirections
+                                .iter()
+                                .any(|(op, _)| op.starts_with("<<") && op != "<<<")
+                            {
+                                shown.extend(
+                                    command
+                                        .redirections
+                                        .iter()
+                                        .filter(|(op, _)| sends_stdout(op))
+                                        .map(|(_, target)| basename(target).to_owned()),
+                                );
+                            }
                         }
-                        if let Some(path) = scratch_script(&words)
+                        if let Some(path) = scratch_script(words)
                             && !run.iter().any(|(_, p)| p == path)
                         {
                             run.push((field.pointer.clone(), path.to_owned()));
@@ -270,10 +529,7 @@ pub(super) fn placeholder_ids(text: &str) -> Vec<&str> {
                 .find(|c: char| c.is_whitespace() || ",.;:)]}\"'".contains(c))
                 .unwrap_or(text.len() - from);
             let id = &text[from..from + len];
-            if id.is_empty()
-                || !id.bytes().all(|b| b.is_ascii_digit())
-                || id.bytes().all(|b| b == b'0')
-            {
+            if !real_numeric_id(id) {
                 out.push(&text[at..from + len]);
             }
         }
@@ -364,7 +620,304 @@ mod tests {
             messages(&v),
             ["false while the L3 record names a reproducer: steps to reproduce"]
         );
+        v["issues"]["bsc#1234567"]["l3"]["reproducer"] = json!("step one\nstep two");
+        assert_eq!(
+            messages(&v),
+            ["false while the L3 record names a reproducer: step one step two"]
+        );
         v["issues"]["bsc#1234567"]["l3"]["reproducer"] = json!(" ");
+        assert_eq!(codes(&v), []);
+    }
+
+    /// The fixture's issue answered `reproducer: false` with no L3
+    /// reproducer, under `title`.
+    fn denied(title: &str) -> Value {
+        let mut v = clean();
+        let issue = &mut v["issues"]["bsc#1234567"];
+        issue["reproducer"] = json!(false);
+        issue["title"] = json!(title);
+        issue["l3"].as_object_mut().unwrap().remove("reproducer");
+        v
+    }
+
+    const REPRODUCER: &str = "/issues/bsc#1234567/reproducer";
+
+    #[test]
+    fn no_reproducer_while_the_title_names_a_trigger_is_a_warning() {
+        for title in [
+            "examplepkg crashes when the config file is empty",
+            "Hang upon reload",
+            "examplepkg fails whenever the cache is cold",
+            "Leak triggered by a long header",
+        ] {
+            assert_eq!(
+                codes(&denied(title)),
+                [(FindingCode::TriggerWithoutReproducer, REPRODUCER.to_owned())],
+                "{title}"
+            );
+        }
+        assert_eq!(
+            messages(&denied("examplepkg crashes when the config file is empty")),
+            [
+                "false while the bug's title names what triggers it: examplepkg crashes when the \
+              config file is empty"
+            ]
+        );
+        let mut v = denied("Example bug title");
+        v["issues"]["bsc#1234567"]["l3"]["summary"] = json!("Crash\nwhen the disk is full");
+        assert_eq!(
+            messages(&v),
+            [
+                "false while the bug's L3 summary names what triggers it: Crash when the disk is \
+              full"
+            ],
+            "a finding stays one line"
+        );
+    }
+
+    /// Mutations caught: matching inside a word, judging an answered or
+    /// unanswered `reproducer`, and reporting a bug the L3 rule reports.
+    #[test]
+    fn a_trigger_is_a_whole_word_on_a_denied_reproducer_only() {
+        for title in [
+            "Example bug title",
+            "Fix ifconfig output",
+            "Update the whence handling",
+            "Aftermath of the rename",
+            "use after free in examplepkg",
+            "Regression after update",
+            "examplepkg: segfault if HOME is unset",
+        ] {
+            assert_eq!(codes(&denied(title)), [], "{title}");
+        }
+        let mut v = denied("examplepkg crashes when the config file is empty");
+        v["issues"]["bsc#1234567"]["reproducer"] = json!(true);
+        assert_eq!(codes(&v), []);
+        v["issues"]["bsc#1234567"]["reproducer"] = json!(null);
+        assert!(
+            !codes(&v)
+                .iter()
+                .any(|(c, _)| *c == FindingCode::TriggerWithoutReproducer)
+        );
+        let mut v = denied("examplepkg crashes when the config file is empty");
+        v["issues"]["bsc#1234567"]["l3"]["reproducer"] = json!("steps");
+        assert_eq!(
+            codes(&v),
+            [(FindingCode::ReproducerUnclaimed, REPRODUCER.to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_softfail_needs_its_module_and_reason() {
+        for (line, missing) in [
+            ("openQA job 1234568 softfailed.", "module or reason"),
+            (
+                "openQA job 1234568 softfailed in module zypper_lr.",
+                "reason",
+            ),
+            ("openQA job 1234568 soft-failed: bsc#1234567.", "module"),
+            (
+                "openQA job 1234568 softfailed in module zypper_lr: bsc#TBD.",
+                "reason",
+            ),
+            (
+                "openQA job 1234568 softfailed, the module failed. bsc#1234567.",
+                "module",
+            ),
+            (
+                "openQA job 1234568 softfailed in a module because of bsc#1.",
+                "module",
+            ),
+            (
+                "openQA softfailed on x86_64: https://openqa.suse.de/tests/1234568 bsc#1234567",
+                "module",
+            ),
+            (
+                "openQA job 1234568 softfailed, see openqa.suse.de/tests/1234568 because \
+                 bsc#1234567.",
+                "module",
+            ),
+            (
+                "openQA job 1234568 softfailed and/or warned because of bsc#1234567.",
+                "module",
+            ),
+            (
+                "openQA job 1234568 did not pass, softfailed in zypper_lr.",
+                "reason",
+            ),
+            ("openQA job 1234568 soft failed in zypper_lr.", "reason"),
+            (
+                "openQA job 1234568 did not pass and softfailed in zypper_lr.",
+                "reason",
+            ),
+            (
+                "openQA job 1234568 did not pass but softfailed in zypper_lr.",
+                "reason",
+            ),
+            (
+                "openQA job 1234568 had no failures and softfailed in zypper_lr.",
+                "reason",
+            ),
+            (
+                "openQA job 1234568 (0 failed) and softfailed in zypper_lr.",
+                "reason",
+            ),
+            (
+                "openQA job 1234568 had no failures also softfailed in zypper_lr.",
+                "reason",
+            ),
+            (
+                "openQA job 1234568 softfailed and 0 others in zypper_lr.",
+                "reason",
+            ),
+            (
+                "openQA job 1234568 softfailed in pass/fail because of bsc#1234567.",
+                "module",
+            ),
+            (
+                "openQA job 1234568 softfailed on I/O because of bsc#1234567.",
+                "module",
+            ),
+            (
+                "openQA job 1234568 softfailed, see tests/1234568 because of bsc#1234567.",
+                "module",
+            ),
+            (
+                "openQA job 1234568 softfailed on SLE_15 because of bsc#1234567.",
+                "module",
+            ),
+            ("openQA job 1234568 soft-failed in zypper_lr.", "reason"),
+            (
+                "openQA job 1234568 had no failures (softfailed in zypper_lr).",
+                "reason",
+            ),
+            (
+                "openQA job 1234568: 0 failed - softfailed in zypper_lr.",
+                "reason",
+            ),
+            (
+                "openQA job 1234568 softfailed with no explanation.",
+                "module or reason",
+            ),
+            (
+                "openQA job 1234568 softfailed: no explanation.",
+                "module or reason",
+            ),
+            (
+                "openQA job 1234568 had no hard failures: softfailed in zypper_lr.",
+                "reason",
+            ),
+        ] {
+            let got = codes(&with_regression_line(line));
+            assert!(
+                got.contains(&(FindingCode::SoftfailUnexplained, REGRESSION.to_owned())),
+                "{line}: {got:?}"
+            );
+            assert!(
+                messages(&with_regression_line(line)).contains(&format!(
+                    "an openQA softfail that names no {missing}: {line}"
+                )),
+                "{line}"
+            );
+        }
+    }
+
+    /// Mutations caught: lower-casing before the check, accepting a
+    /// character outside `[a-z0-9_/]` or a part that starts with a digit,
+    /// taking a slash path for a module when its last part is no
+    /// underscored name, dropping the one-letter or plain-words rule, and
+    /// not trimming markdown, brackets, quotes or a possessive off a module.
+    #[test]
+    fn a_platform_name_or_word_pair_is_no_module() {
+        for word in [
+            "SLE_15-SP6",
+            "SLE_15SP6",
+            "SLE_Micro",
+            "openSUSE_Leap",
+            "sle_15sp6",
+            "yes/no",
+            "TCP/IP",
+            "read/write",
+            "client/server",
+            "on/off",
+            "var/log/messages",
+            "$zypper_lr",
+            "zypper_lr/console",
+            "a/b_c",
+            "pass_fail",
+            "--some_option",
+        ] {
+            let line = format!("openQA job 1234568 softfailed on {word} because of bsc#1234567.");
+            assert!(
+                messages(&with_regression_line(&line))
+                    .contains(&format!("an openQA softfail that names no module: {line}")),
+                "{word}"
+            );
+        }
+        for word in [
+            "zypper_lr",
+            "console/zypper_ref",
+            "(zypper_lr)",
+            "**zypper_lr**",
+            "*zypper_lr*",
+            "<zypper_lr>",
+            "{zypper_lr}",
+            "zypper_lr|",
+            "\u{201c}zypper_lr\u{201d}",
+            "zypper_lr\u{2019}s",
+            "zypper_lr's",
+            "zypper_lr\u{2026}",
+            "[zypper_lr](https://openqa.suse.de/tests/1234568#step/zypper_lr/1)",
+        ] {
+            let line = format!("openQA job 1234568 softfailed in {word} because of bsc#1234567.");
+            assert_eq!(codes(&with_regression_line(&line)), [], "{word}");
+        }
+    }
+
+    /// Mutation caught: quoting only a line that claims the softfail alone.
+    #[test]
+    fn a_softfail_split_over_lines_is_quoted_whole() {
+        assert_eq!(
+            messages(&with_regression_line("openQA job 1234568 soft\nfailed.")),
+            ["an openQA softfail that names no module or reason: openQA job 1234568 soft failed."]
+        );
+    }
+
+    /// Mutations caught: reading the claim's line only, matching inside a
+    /// word, reading a denied softfail (before or after the word), and
+    /// judging non-evidence fields.
+    #[test]
+    fn an_explained_or_denied_softfail_is_no_warning() {
+        for line in [
+            "openQA job 1234568 softfailed in module zypper_lr: bsc#1234567.",
+            "openQA job 1234568 softfailed\nin the zypper_lr module, due to a known kernel warning.",
+            "Module zypper_lr: bsc#1234567.\nopenQA job 1234568 softfailed there.",
+            "openQA job 1234568 passed, no softfails.",
+            "openQA job 1234568 softfailed in zypper_lr: bsc#1234567.",
+            "openQA job 1234568 softfailed in console/zypper_ref, due to bsc#1234567.",
+            "openQA job 1234568 softfailed in module boot: bsc#1234567.",
+            "openQA job 1234568 passed, no openQA softfails.",
+            "openQA job 1234568 passed, no new softfails.",
+            "openQA job 1234568 passed without any softfail.",
+            "openQA job 1234568 passed with 0 softfailed modules.",
+            "The nosoftfail flag was set.",
+            "openQA job 1234568 passed, softfailed modules: 0.",
+            "openQA job 1234568 passed, soft failures: none.",
+            "openQA job 1234568 passed, softfails: no.",
+            "openQA job 1234568 soft failed in zypper_lr: bsc#1234567.",
+        ] {
+            assert_eq!(codes(&with_regression_line(line)), [], "{line}");
+        }
+        let v = with_regression_line(
+            "openQA job 1234568 softfailed.\n\nModule zypper_lr: bsc#1234567.",
+        );
+        assert_eq!(
+            codes(&v),
+            [(FindingCode::SoftfailUnexplained, REGRESSION.to_owned())],
+            "another paragraph explains nothing"
+        );
+        let mut v = clean();
+        v["review"]["build_log"]["comment"] = json!("openQA job 1234568 softfailed.");
         assert_eq!(codes(&v), []);
     }
 
@@ -468,6 +1021,38 @@ mod tests {
         );
         let elsewhere = block("h2", 1, "sh ./repro.sh", "ok\n", 0);
         assert_eq!(codes(&with_regression_line(&elsewhere)), []);
+    }
+
+    /// Mutations caught: not reading a heredoc's target as shown, reading
+    /// any file `cat` writes, or its stderr, as shown, and missing `>|`.
+    #[test]
+    fn a_script_a_quoted_heredoc_writes_is_shown() {
+        let ran = block("h2", 2, "sh /tmp/repro.sh", "ok\n", 0);
+        for cmd in [
+            "cat > /tmp/repro.sh <<'EOF'\necho ok\nEOF",
+            "cat <<EOF >/tmp/repro.sh\necho ok\nEOF",
+            "cat >| /tmp/repro.sh <<'EOF'\necho ok\nEOF",
+            "cat >/tmp/repro.sh<<'EOF'\necho ok\nEOF",
+            "cat <<EOF>/tmp/repro.sh\necho ok\nEOF",
+        ] {
+            let wrote = block("h2", 1, cmd, "", 0);
+            assert_eq!(
+                codes(&with_regression_line(&format!("{wrote}\n\n{ran}"))),
+                [],
+                "{cmd}"
+            );
+        }
+        for cmd in [
+            "cat /root/r.sh > /tmp/repro.sh",
+            "cat 2>/tmp/repro.sh <<'EOF'\necho ok\nEOF",
+        ] {
+            let copied = block("h2", 1, cmd, "", 0);
+            assert_eq!(
+                codes(&with_regression_line(&format!("{copied}\n\n{ran}"))),
+                [(FindingCode::UnshownScript, REGRESSION.to_owned())],
+                "{cmd}"
+            );
+        }
     }
 
     /// Mutation caught: reading the job id on the claim's line only.

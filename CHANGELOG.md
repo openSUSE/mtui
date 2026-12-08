@@ -10,6 +10,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `report_check` gains three policy warnings: `softfail-unexplained` (an
+  openQA softfail in an evidence field whose paragraph does not name its
+  module and its reason), `leftover-unchecked` (a package the update added
+  to a host that quotes a package removal, not `zypper rr`, not shown gone
+  by a query or a leftover check after it) and `trigger-without-reproducer`
+  (`reproducer` false while the bug's title or L3 summary says what
+  triggers it; nothing is fetched). An install-only openQA job outside
+  `testing.openqa.install` is still not judged: the document cannot tell
+  one apart. `reproducer-unclaimed` now quotes multi-line L3 steps on one
+  line.
 - `check_hosts` also checks `dependencies` (`zypper verify --dry-run`: `ok`
   only on zypper's "satisfied" answer, anything else `unknown`, never `fail`),
   `patches` (`zypper lp`: `warn` with the count of needed patches) and
@@ -494,6 +504,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- `report_check` reads quoted commands as testers write them: a redirection
+  (`2>&1`, `>&`, `&>`, `> log`, `>|`, `>&-`, or one glued to a word, as in
+  `hi>log`) stays with its command instead of being split off at its `&`
+  or `|`, read as a command of its own or left inside a word, and `zypper
+  --root`/`-R <dir>` is classed by the verb after the directory, so `zypper
+  --root /mnt rm x` is a cleanup and `zypper --root /mnt patch` an update.
+  The commands `teardown-evidence`, `no-final-health-check` and
+  `unshown-script` judge change with it: a quoted `>` or `<` stays a
+  word, and a script `cat` writes counts as shown for `unshown-script`
+  only from a heredoc (`cat > /tmp/x.sh <<EOF`), not when copied from
+  another file.
 - `approve`, `reject` and `assign` refuse a Gitea pull request the review
   group has already decided ("PR was already approved/rejected"), although
   Gitea keeps listing the group as a requested reviewer after its verdict.
