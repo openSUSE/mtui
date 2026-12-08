@@ -36,6 +36,18 @@ use crate::display::CommandPromptDisplay;
 use crate::error::CommandError;
 use crate::template_registry::{ReportEntry, TemplateRegistry, TemplateRow};
 
+/// Why [`Session::load_update`] stopped without registering the report.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LoadStopped {
+    /// The session's cancel token stopped the wait for TeReGen.
+    #[error(transparent)]
+    Cancelled(#[from] LoadCancelled),
+    /// The loaded copy of this RRID stayed held by another call past the close
+    /// budget, so it was kept and the new copy dropped.
+    #[error("template busy: {0}")]
+    Busy(String),
+}
+
 /// Wall-clock budget for a host-close fan-out.
 ///
 /// A wedged teardown (a dead peer whose close never returns) must not block the
@@ -1388,15 +1400,16 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// [`LoadCancelled`] when the session's cancel token stopped the load while
-    /// it waited for TeReGen; the registry is untouched.
+    /// [`LoadStopped`]: the session's cancel token stopped the load while it
+    /// waited for TeReGen, or the loaded copy it would replace stayed held by
+    /// another call; either way the registry is untouched.
     pub async fn load_update(
         &mut self,
         update: &UpdateID,
         autoconnect: bool,
         kind: UpdateKind,
         force_continue: bool,
-    ) -> Result<String, LoadCancelled> {
+    ) -> Result<String, LoadStopped> {
         Ok(self
             .load_update_reported(update, autoconnect, kind, force_continue)
             .await?
@@ -1407,14 +1420,14 @@ impl Session {
     ///
     /// Returns `(rrid, load_error)`: on failure an empty RRID plus the
     /// diagnostic [`make_testreport`] stashed on the substituted null report.
-    /// A cancelled load is the `Err`, as in [`load_update`](Self::load_update).
+    /// A stopped load is the `Err`, as in [`load_update`](Self::load_update).
     pub(crate) async fn load_update_reported(
         &mut self,
         update: &UpdateID,
         autoconnect: bool,
         kind: UpdateKind,
         force_continue: bool,
-    ) -> Result<(String, Option<String>), LoadCancelled> {
+    ) -> Result<(String, Option<String>), LoadStopped> {
         let report = make_testreport(
             update,
             self.config.clone(),
@@ -1437,10 +1450,14 @@ impl Session {
         };
 
         // `add_or_replace` locks the old entry, which would self-deadlock against
-        // a guard still held here (e.g. `regenerate`). Re-installed below.
+        // a guard still held here (e.g. `regenerate`). Re-installed below, or on
+        // a refusal by the dispatch driver once the command returns.
         self.active_guard = None;
 
-        let removed = self.templates.add_or_replace(report).await;
+        let Ok(removed) = self.templates.add_or_replace(report).await else {
+            // The loaded copy is still held elsewhere: keep it, untouched.
+            return Err(LoadStopped::Busy(rrid));
+        };
         for (host, err) in &removed.failed {
             tracing::warn!("failed to disconnect from {host} while reloading: {err}");
         }
@@ -3347,6 +3364,42 @@ mod tests {
             "{}",
             buf.contents()
         );
+    }
+
+    /// A reload whose loaded copy another call holds past the close budget is
+    /// refused as busy and keeps that copy, rather than dropping it with its
+    /// hosts unreleased.
+    #[tokio::test]
+    async fn load_update_reload_of_a_held_template_is_busy_and_keeps_the_loaded_copy() {
+        use crate::template_registry::tests::{CLOSE_TIMEOUT_LOCK, CLOSE_TIMEOUT_MS};
+        use std::sync::atomic::Ordering;
+
+        let _budget = CLOSE_TIMEOUT_LOCK.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let rrid = "SUSE:Maintenance:24993:275518";
+        let (_refhosts_dir, mut config) = config_with_path_refhosts();
+        config.template_dir = tmp.path().to_path_buf();
+        let _teregen = teregen_serving(&mut config, rrid, "maintenance").await;
+        let mut s = Session::new(config, false);
+        seed_active_report(&mut s, rrid, &[], &[]);
+        s.release_active_guard();
+        let loaded = s.templates.handle(rrid).expect("loaded");
+        let held = Arc::clone(&loaded).lock_owned().await;
+
+        CLOSE_TIMEOUT_MS.store(50, Ordering::SeqCst);
+        let update = UpdateID::parse(rrid).unwrap();
+        let got = s
+            .load_update_reported(&update, true, UpdateKind::Auto, false)
+            .await;
+        CLOSE_TIMEOUT_MS.store(u64::MAX, Ordering::SeqCst);
+
+        assert_eq!(got, Err(LoadStopped::Busy(rrid.to_owned())));
+        assert_eq!(s.templates.len(), 1);
+        assert!(
+            Arc::ptr_eq(&loaded, &s.templates.handle(rrid).expect("still loaded")),
+            "the loaded copy was replaced"
+        );
+        drop(held);
     }
 
     /// An unloadable RRID falls back to the null report: nothing registered,

@@ -341,7 +341,7 @@ async fn transfer_session(
     ) {
         drop(guard);
         drop(scope);
-        let exclusive = session.exclusive_lock().await;
+        let exclusive = session.exclusive_lock().await?;
         let guard = Arc::clone(session.session()).lock_owned().await;
         let call_session = nothing_loaded_session(session, guard)?;
         record_scope(ran_under, || call_session.scope());

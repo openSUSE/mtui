@@ -10,6 +10,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `session_info` adds `locks`: each call holding or waiting on the session's
+  registry gate, a template lock or the session itself, with its tool, RRID,
+  job id, gate mode, state, start time and age. It waits for none of them,
+  so it answers while the session is stuck. A wait on any of them past 30
+  seconds is logged at WARN, naming the waiter and the holders. **MCP schema
+  note:** the `session_info` description names the new key; no property
+  changed.
 - `approve` takes `--override <reason>` for a report that `[report]
   approve_check` refuses: when TeReGen's copy owes `report_check` errors
   (and only then), the line `approve --override [via mcp ]by <user> on <UTC
@@ -566,6 +573,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- `mtui-mcp`: one busy template no longer stalls every call on the session.
+  A call waiting for a busy template now holds no session-wide lock, and
+  `load_template`, `unload`, `regenerate`, the setters and multi-template
+  fan-out, which wait for every running call, no longer hold up the calls
+  that arrive after them. They retry for up to 60 seconds and then fail with
+  `session busy: …` naming the calls they waited for, or fail at once,
+  naming the job, while a background job runs: wait for it or stop it with
+  `job_cancel`, then retry. Under steady overlapping traffic such a call may
+  not get its turn within the 60 seconds.
+- `unload`, and a reload of a loaded template, no longer wait forever for a
+  template another call still holds: after 45 seconds they fail with
+  `template busy: <RRID>` and the template stays loaded with its hosts.
+- `unload`, `load_template`, `regenerate`, `checkout`, `approve` and
+  `reject` on a template another call holds fail with `template busy:
+  <RRID>` instead of `cannot check <RRID> for uncommitted document edits;
+  retry`.
 - `report_check` reads quoted commands as testers write them: a redirection
   (`2>&1`, `>&`, `&>`, `> log`, `>|`, `>&-`, or one glued to a word, as in
   `hi>log`) stays with its command instead of being split off at its `&`

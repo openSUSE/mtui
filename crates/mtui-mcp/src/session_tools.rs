@@ -54,7 +54,10 @@ pub fn session_tool_descriptors() -> Vec<ToolDescriptor> {
             name: "session_info".to_owned(),
             description: "Describe the session: `kind` (process, connection, handle), \
                           `transport`, `idle_timeout_s`, `idle_remaining_s` (null when nothing \
-                          sweeps it), loaded `templates`, the `active` one and `jobs_running`."
+                          sweeps it), loaded `templates`, the `active` one, `jobs_running` \
+                          and `locks`: every call holding or waiting on the session's registry \
+                          gate, a template lock or the session itself (`tool`, `rrid`, `job`, \
+                          `gate`, `state`, `started_ms`, `elapsed_s`). Waits for none of them."
                 .to_owned(),
             input_schema: schema(vec![], &[]),
             read_only: true,
@@ -140,6 +143,7 @@ async fn info(session: &Arc<McpSession>) -> Value {
         "templates": templates,
         "active": active,
         "jobs_running": jobs_running,
+        "locks": session.lock_view(),
     })
 }
 
@@ -249,6 +253,7 @@ mod tests {
                 "idle_timeout_s",
                 "jobs_running",
                 "kind",
+                "locks",
                 "templates",
                 "transport",
             ]
@@ -266,6 +271,7 @@ mod tests {
         assert_eq!(info["templates"], json!([]));
         assert_eq!(info["active"], Value::Null);
         assert_eq!(info["jobs_running"], 0);
+        assert_eq!(info["locks"], json!([]));
     }
 
     #[tokio::test]

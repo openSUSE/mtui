@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 use mtui_datasources::TeReGenError;
 use mtui_datasources::teregen::{DocumentFetch, RegenRequest, TeregenV2, TeregenV2Error};
-use mtui_testreport::{LoadCancelled, UpdateKind};
+use mtui_testreport::UpdateKind;
 use mtui_types::report_document::ReportDocument;
 use mtui_types::{UpdateID, Workflow};
 use serde_json::Value;
@@ -16,7 +16,7 @@ use crate::commands::support::{
     document_edits_guard, one_line, require_update, template_completion,
 };
 use crate::error::{CommandError, CommandResult};
-use crate::session::Session;
+use crate::session::{LoadStopped, Session};
 use crate::template_scope::canonical_template_name;
 
 /// Regenerates a test-report template via the TeReGen API.
@@ -356,13 +356,19 @@ async fn reload(session: &mut Session, rrid: &str, kernel_hint: bool) -> Command
     };
 
     // `false`: reloading a template TeReGen just regenerated, not one it refused.
-    session
-        .load_update(&update, false, kind, false)
-        .await
-        .map_err(|e: LoadCancelled| {
-            CommandError::Cancelled(format!("regenerated {rrid}, but reloading it: {e}"))
-        })?;
-    Ok(())
+    match session.load_update(&update, false, kind, false).await {
+        Ok(_) => Ok(()),
+        Err(LoadStopped::Cancelled(e)) => Err(CommandError::Cancelled(format!(
+            "regenerated {rrid}, but reloading it: {e}"
+        ))),
+        Err(LoadStopped::Busy(rrid)) => {
+            session.display.println(&format!(
+                "regenerated {rrid}, but another call holds it, so the session keeps the copy \
+                 loaded before; load it again with load_template once that call ends"
+            ));
+            Err(CommandError::TemplateBusy(rrid))
+        }
+    }
 }
 
 /// Reports the `--no-wait` enqueue outcome.
@@ -938,6 +944,79 @@ mod tests {
             buf.contents().contains("TeReGen unreachable"),
             "{}",
             buf.contents()
+        );
+    }
+
+    /// A reload refused because another call takes the template after the
+    /// regeneration was requested says the regeneration happened: a bare
+    /// `template busy` reads as if nothing did.
+    #[tokio::test]
+    async fn a_reload_of_a_held_template_says_the_regeneration_happened() {
+        use crate::template_registry::tests::{CLOSE_TIMEOUT_LOCK, CLOSE_TIMEOUT_MS};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Posted(Arc<AtomicBool>);
+        impl wiremock::Respond for Posted {
+            fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+                self.0.store(true, Ordering::SeqCst);
+                ResponseTemplate::new(202).set_body_json(serde_json::json!({"job": 5}))
+            }
+        }
+
+        let _budget = CLOSE_TIMEOUT_LOCK.lock().await;
+        let rrid = "SUSE:Maintenance:24993:275518";
+        let server = MockServer::start().await;
+        let posted = Arc::new(AtomicBool::new(false));
+        Mock::given(method("POST"))
+            .and(path(format!("/reports/{rrid}/regenerate")))
+            .respond_with(Posted(Arc::clone(&posted)))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/reports/{rrid}/status")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"minion_state": "finished"}))
+                    .set_delay(std::time::Duration::from_millis(300)),
+            )
+            .mount(&server)
+            .await;
+        {
+            use crate::commands::testkit::teregen::{document_json, mount_document, mount_schema};
+            mount_document(&server, rrid, &document_json(rrid, "maintenance")).await;
+            mount_schema(&server).await;
+        }
+        let (mut session, buf) = session_with_hosts(rrid, &["h1"], "ok");
+        let tmp = tempfile::tempdir().unwrap();
+        session.config = config_for(&server);
+        session.config.template_dir = tmp.path().to_path_buf();
+        session.release_active_guard();
+        let entry = session.templates.handle(rrid).expect("seeded");
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let holder = tokio::spawn(async move {
+            while !posted.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let _held = entry.lock_owned().await;
+            let _ = released.await;
+        });
+
+        CLOSE_TIMEOUT_MS.store(50, Ordering::SeqCst);
+        let args = matches(&Regenerate, &[rrid]);
+        let err = Regenerate.call(&mut session, &args).await;
+        CLOSE_TIMEOUT_MS.store(u64::MAX, Ordering::SeqCst);
+        let _ = release.send(());
+        holder.await.unwrap();
+
+        assert!(
+            matches!(err, Err(CommandError::TemplateBusy(ref r)) if r == rrid),
+            "got: {err:?}"
+        );
+        let out = buf.contents();
+        assert!(
+            out.contains(&format!("regenerated {rrid}, but another call holds it")),
+            "{out}"
         );
     }
 

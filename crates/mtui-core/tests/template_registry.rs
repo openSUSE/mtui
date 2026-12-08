@@ -118,7 +118,7 @@ async fn remove_nonactive_keeps_active() {
     let mut r = registry();
     r.add(FakeReport::new("a").boxed());
     r.add(FakeReport::new("b").boxed());
-    r.remove("b").await;
+    r.remove("b").await.expect("not busy");
     assert_eq!(active_id(&r).as_deref(), Some("a"));
     assert_eq!(r.len(), 1);
 }
@@ -128,7 +128,7 @@ async fn remove_active_advances_pointer() {
     let mut r = registry();
     r.add(FakeReport::new("a").boxed());
     r.add(FakeReport::new("b").boxed());
-    r.remove("a").await;
+    r.remove("a").await.expect("not busy");
     assert_eq!(active_id(&r).as_deref(), Some("b"));
 }
 
@@ -136,7 +136,7 @@ async fn remove_active_advances_pointer() {
 async fn remove_last_empties_and_active_is_null() {
     let mut r = registry();
     r.add(FakeReport::with_hosts("a", &["h1"]).boxed());
-    r.remove("a").await; // teardown releases claims/locks + closes connections
+    r.remove("a").await.expect("not busy"); // teardown releases claims/locks + closes connections
     assert_eq!(r.len(), 0);
     assert!(r.active_handle().is_none());
 }
@@ -145,7 +145,7 @@ async fn remove_last_empties_and_active_is_null() {
 async fn remove_unknown_is_noop() {
     let mut r = registry();
     r.add(FakeReport::new("a").boxed());
-    r.remove("nope").await; // absent → no-op, active unchanged
+    r.remove("nope").await.expect("not busy"); // absent → no-op, active unchanged
     assert_eq!(r.len(), 1);
     assert_eq!(active_id(&r).as_deref(), Some("a"));
 }

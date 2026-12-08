@@ -28,13 +28,34 @@ thread_local! {
     /// capture is active — events from a thread without one are dropped.
     static CAPTURE_SINK: std::cell::RefCell<Option<Vec<String>>> =
         const { std::cell::RefCell::new(None) };
+    /// The least severe level the capture in progress on this thread keeps.
+    static CAPTURE_LEVEL: std::cell::Cell<tracing::Level> =
+        const { std::cell::Cell::new(tracing::Level::TRACE) };
 }
 
 /// Run `fut` with this thread's tracing events collected, returning its output
 /// and the captured lines (`message` first, then the event's own fields as
 /// `name=value`), newline-joined.
 pub(crate) async fn capture_logs<T>(fut: impl std::future::Future<Output = T>) -> (T, String) {
+    capture_logs_at(tracing::Level::TRACE, fut).await
+}
+
+/// [`capture_logs`] keeping only events at `level` or more severe.
+pub(crate) async fn capture_logs_at<T>(
+    level: tracing::Level,
+    fut: impl std::future::Future<Output = T>,
+) -> (T, String) {
+    /// Puts the level back even when `fut` panics.
+    struct ResetLevel;
+    impl Drop for ResetLevel {
+        fn drop(&mut self) {
+            CAPTURE_LEVEL.with(|l| l.set(tracing::Level::TRACE));
+        }
+    }
+
     start();
+    CAPTURE_LEVEL.with(|l| l.set(level));
+    let _reset = ResetLevel;
     let out = fut.await;
     (out, finish())
 }
@@ -87,7 +108,9 @@ fn install_capture_subscriber() {
 
     impl<S: tracing::Subscriber> Layer<S> for CaptureLayer {
         fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
-            if !event.metadata().target().starts_with("mtui") {
+            if !event.metadata().target().starts_with("mtui")
+                || *event.metadata().level() > CAPTURE_LEVEL.with(std::cell::Cell::get)
+            {
                 return;
             }
             CAPTURE_SINK.with(|s| {

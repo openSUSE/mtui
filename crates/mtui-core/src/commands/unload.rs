@@ -90,8 +90,9 @@ impl Command for Unload {
         session.release_active_guard();
         // Removal releases the arbiter claim + remote pool/operation locks and
         // closes the hosts (bounded) before the entry drops. As in `quit`,
-        // teardown failures are logged and unload still succeeds.
-        let removed = session.templates.remove(&rrid).await;
+        // teardown failures are logged and unload still succeeds; an entry
+        // another call holds past the budget is refused and stays loaded.
+        let removed = session.templates.remove(&rrid).await?;
         session.forget_detached_logs(&rrid);
         for (host, err) in &removed.failed {
             tracing::warn!("failed to disconnect from {host}: {err}");
