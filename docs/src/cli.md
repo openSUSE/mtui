@@ -1121,6 +1121,9 @@ Options:
       --accept-head <SHA>
           Approve only if the PR head is exactly SHA; this is also what lets a head that moved since the report was generated through non-interactively (Gitea only)
 
+      --override <REASON>
+          With [report] approve_check on, approve although TeReGen's copy owes report_check errors: REASON and the errors are first appended to the report's top comment and committed, and a failed record approves nothing; refused with approve_check off, and from MCP unless the operator set [report] approve_override_mcp = true
+
   -h, --help
           Print help
 ```

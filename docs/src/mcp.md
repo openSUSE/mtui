@@ -842,6 +842,9 @@ and nothing is written there.
   Without `-t` it rewrites the checks from the connected hosts:
   `testing.install.checks: dropped the rows of the hosts not connected:
   <hosts>`. The rows are ordered by host.
+- `export` prints `report_check: <n> errors, <m> warnings` for the document
+  as exported, as `commit` does, or `report_check: could not run (<why>)`;
+  it succeeds whatever the count. Run `report_check` for the findings.
 - `reload_products` follows `<host>: reloaded products (<base>)`, for a host
   whose products changed, with `<host>: tracked packages: +crmsh, ~smc-tools
   (required 1.0-1 -> 1.2-1), -foo (kept for their recorded checks: bar)` —
@@ -1004,12 +1007,40 @@ and nothing is written there.
   read text: they say a block or line is missing or out of place, never that
   one is true.
 
-  `report_check` exits successfully whenever it ran: findings, errors
-  included, do not change its exit status, and `ok` says whether there was
-  an error. Of the other commands only `commit` prints the count of errors
-  and warnings. `approve`'s `[report] approve_check` gate reads the server
-  copy with its own check and is unchanged by these rules: none of them,
-  `log-mismatch` included, refuses an approval.
+  `report_check` fails when the copy it checked owes an error (`ok` is
+  `false`): it prints the whole report first, then fails with
+  `report_check: the copy checked owes <n> errors`, so the call is an error
+  result holding the report, and with `json` the whole object, followed by
+  that line. Warnings and notes alone keep it successful. `commit` and
+  `export` print the local copy's count as `report_check: <n> errors, <m>
+  warnings` (or `report_check: could not run (<why>)`) and succeed whatever
+  it counts; `export` counts the document as it exported it. `approve`'s
+  `[report] approve_check` gate reads the server copy with its own check and
+  is unchanged by these rules: none of them, `log-mismatch` included,
+  refuses an approval; it refuses exactly the errors `report_check --source
+  server` reports. `approve` with `override: "<reason>"` approves over them,
+  but only where the operator set `[report] approve_override_mcp = true`:
+  with that key off (the default) an MCP session's `override` is refused
+  before anything is sent, with a message naming the key, so a client cannot
+  approve over the content check unattended unless the operator opted in.
+  The REPL needs no key. Only when that check is what refuses, it appends
+  `approve --override via mcp by <user> on <UTC time>: approving over <n>
+  report_check errors (<code> <pointer>, ...): <reason>`, naming the session
+  user (operator configuration, not an authenticated person, hence `via
+  mcp`; the REPL writes `approve --override by <user>`) and the errors of
+  the loaded document it uploads, to the report's top `comment` and commits
+  it, then posts. A failed record, or a cancel after it, posts nothing; a
+  post that fails after it leaves the line. A re-run appends the line again
+  only when the user, the surface, the reason or the errors changed, not for
+  its time; otherwise it reports `approve_check override already recorded:
+  <stored line>` and, when TeReGen still holds the loaded copy and the
+  report directory holds no artifact, uploads nothing; otherwise it uploads
+  the copy and every artifact again, as `commit` does, and approves only
+  once all are stored, so a re-run after a failed artifact upload retries
+  it. `override` is refused before anything is sent with
+  `approve_check` off, with a reason of fewer than 10 non-space characters
+  or over 500 characters, or one holding `{{log:`, and on a Product
+  Increment.
 
   Policy warnings, on either copy: `fixed-without-before-after` (on an
   update whose `category` is `security`, an issue the pipeline filed with

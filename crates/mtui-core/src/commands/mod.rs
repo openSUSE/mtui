@@ -1712,8 +1712,16 @@ mod mcp_nonempty_success_guard {
             }
             "report_check" => {
                 let (mut s, b) = hosts();
-                s.metadata_mut().base_mut().document =
-                    Some(super::testkit::teregen::minimal_document(RRID));
+                // A copy owing an error fails the command; this one owes none.
+                let doc = super::testkit::teregen::decided_document_json(
+                    RRID,
+                    "maintenance",
+                    Some(mtui_types::report_document::Verdict::Passed),
+                    Some("ok"),
+                );
+                let base = s.metadata_mut().base_mut();
+                base.workflow = mtui_types::Workflow::Auto;
+                base.document = Some(doc.parse().expect("fixture parses"));
                 (s, b, argv(&[]))
             }
             // Host & session management.

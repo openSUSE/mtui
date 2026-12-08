@@ -66,6 +66,7 @@ fn attr_value(config: &Config, attr: &str) -> Option<String> {
         "slack_poll_interval" => config.slack_poll_interval.to_string(),
         "slack_watch_timeout" => config.slack_watch_timeout.to_string(),
         "report_approve_check" => config.report_approve_check.to_string(),
+        "report_approve_override_mcp" => config.report_approve_override_mcp.to_string(),
         "lint_accepted_gap_arches" => config.lint_accepted_gap_arches.join(", "),
         "target_tempdir" => config.target_tempdir.display().to_string(),
         "target_protected_packages" => config.target_protected_packages.join(", "),
@@ -206,7 +207,7 @@ fn print_notices(session: &mut Session) {
 
 /// The attribute names `show` lists when given none, in a stable order.
 /// Part of the `attr_value`/`MCP_HIDDEN_ATTRS`/`MCP_URL_ATTRS` single-change unit.
-const ATTRS: [&str; 44] = [
+const ATTRS: [&str; 45] = [
     "template_dir",
     "session_user",
     "install_logs",
@@ -239,6 +240,7 @@ const ATTRS: [&str; 44] = [
     "slack_poll_interval",
     "slack_watch_timeout",
     "report_approve_check",
+    "report_approve_override_mcp",
     "lint_accepted_gap_arches",
     "target_tempdir",
     "target_protected_packages",
@@ -345,6 +347,7 @@ fn set_attr(config: &mut Config, attr: &str, raw: &str) -> Result<(), String> {
         "slack_api_url" => config.slack_api_url = raw.to_owned(),
         "slack_enabled" => config.slack_enabled = parse_bool(raw)?,
         "report_approve_check" => config.report_approve_check = parse_bool(raw)?,
+        "report_approve_override_mcp" => config.report_approve_override_mcp = parse_bool(raw)?,
         "slack_poll_interval" => config.slack_poll_interval = parse_positive_u64(raw)?,
         "slack_watch_timeout" => config.slack_watch_timeout = parse_positive_u64(raw)?,
         // The same coercion as config-file loading, so a runtime `set` cannot

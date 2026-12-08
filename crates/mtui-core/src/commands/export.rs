@@ -10,6 +10,7 @@ use mtui_testreport::{
 use mtui_types::Workflow;
 use mtui_types::package::VersionCheck;
 
+use super::commit::document_check_line;
 use super::openqa_overview::{OverviewOpts, OverviewParams, fetch_overview};
 use super::support::{
     OpenqaCtx, add_hosts_arg, named_hosts, require_document, require_update, select_hosts,
@@ -24,6 +25,8 @@ use crate::session::Session;
 /// Picks the exporter by the report's [`Workflow`], authors the pre/post
 /// package versions and openQA results onto the document in memory (`commit`
 /// uploads it) and writes the install logs. Requires a loaded report document.
+/// Then prints `commit`'s `report_check` count line for the exported
+/// document; it never fails the export.
 ///
 /// ## openQA enrichment
 ///
@@ -303,6 +306,11 @@ impl Export {
             }
         };
 
+        // After the install logs are written, which the check looks for.
+        if let Some(doc) = session.metadata().base().document.as_ref() {
+            let line = document_check_line(session, doc);
+            session.display.println(&line);
+        }
         if hostless {
             session.display.println(
                 "no connected host: wrote the openQA results only; testing.install and \
@@ -1324,6 +1332,49 @@ mod tests {
         let out = buf.contents();
         assert!(out.contains("install logs written to"), "{out:?}");
         assert!(!out.contains("template exported to"), "{out:?}");
+    }
+
+    /// The export prints `commit`'s count line for the document as exported,
+    /// and still succeeds while it owes errors. Mutations caught: no line, or
+    /// counting the document before the export wrote it (4 errors, 0
+    /// warnings).
+    #[tokio::test]
+    async fn export_prints_the_report_check_count_of_the_exported_document() {
+        let (mut session, buf, _dir, _server) = document_manual_fixture().await;
+
+        Export
+            .call(&mut session, &matches(&Export, &[]))
+            .await
+            .unwrap();
+
+        let out = buf.contents();
+        let counts: Vec<&str> = out
+            .lines()
+            .filter(|l| l.starts_with("report_check: "))
+            .collect();
+        assert_eq!(counts, ["report_check: 5 errors, 1 warnings"], "{out}");
+    }
+
+    /// A check that cannot run is reported as `commit` reports it, and the
+    /// export still succeeds.
+    #[tokio::test]
+    async fn export_says_when_the_check_could_not_run_and_still_succeeds() {
+        let (mut session, buf, _dir, _server) = manual_export_fixture(&["h1"]).await;
+        record_versions(&mut session, "h1");
+        session.metadata_mut().base_mut().path = None;
+
+        Export
+            .call(&mut session, &matches(&Export, &[]))
+            .await
+            .unwrap();
+
+        let out = buf.contents();
+        assert!(
+            out.lines().any(|l| l
+                == "report_check: could not run (cannot look for install logs: the report has \
+                    no working directory)"),
+            "{out}"
+        );
     }
 
     /// The Auto workflow downloads the install log and creates no text

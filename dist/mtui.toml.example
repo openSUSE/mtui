@@ -195,6 +195,11 @@
 # Refuse approve while the report copy on TeReGen still has a report_check error.
 # approve_check = false
 
+# Let an MCP session pass `approve`'s `override` (approve over report_check
+# errors with a recorded reason). Off: an MCP override is refused before any
+# request. The REPL's --override does not read this key.
+# approve_override_mcp = false
+
 # [lint]
 # Architectures whose uncovered test-platform slots report_check lists as a
 # note, not a warning.

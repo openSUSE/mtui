@@ -77,6 +77,10 @@ expression: pretty
           },
           "type": "array"
         },
+        "override": {
+          "description": "With [report] approve_check on, approve although TeReGen's copy owes report_check errors: REASON and the errors are first appended to the report's top comment and committed, and a failed record approves nothing; refused with approve_check off, and from MCP unless the operator set [report] approve_override_mcp = true",
+          "type": "string"
+        },
         "reviewer": {
           "description": "Record reviewer on the report document, then approve",
           "type": "string"

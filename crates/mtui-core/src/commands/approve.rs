@@ -4,26 +4,35 @@ use std::sync::LazyLock;
 
 use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
+use mtui_datasources::obs::gates_on_report_document;
 use mtui_datasources::obs::qam::OpenReview;
-use mtui_datasources::teregen::Decision;
+use mtui_datasources::teregen::{Decision, DocumentFetch, TeregenV2, VerdictRefusal, verdict_gate};
 use mtui_datasources::{Gitea, GiteaError, Osc, Slack, is_ack_reaction, is_commit_id};
-use mtui_testreport::HashCheck;
+use mtui_testreport::{HashCheck, collect_artifacts};
+use mtui_types::report_document::check::{Finding, FindingSeverity, check};
+use mtui_types::report_document::{ReportDocument, Req, policy};
 use mtui_types::sanitize::sanitize_log;
+use mtui_types::{RequestReviewID, Workflow};
 
 use crate::command::{Command, Scope};
 use crate::commands::apicall::{
     approve_content_check, gitea_client, is_gitea_workflow, osc_client, require_committed_report,
-    require_gitea_verdict,
+    require_gitea_verdict_checked, teregen_reader, teregen_v2_writer,
 };
-use crate::commands::commit::{ReviewAction, prepare_reviewer};
+use crate::commands::commit::{RecordError, ReviewAction, prepare_reviewer, record_onto_document};
 use crate::commands::support::{
-    CompletionFlags, completion_flags, one_line, require_update, template_completion,
+    CompletionFlags, completion_flags, one_line, require_document, require_update,
+    template_completion,
 };
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
 
-static FLAGS: LazyLock<CompletionFlags> =
-    LazyLock::new(|| completion_flags(&Approve, &["group", "user", "reviewer", "accept_head"]));
+static FLAGS: LazyLock<CompletionFlags> = LazyLock::new(|| {
+    completion_flags(
+        &Approve,
+        &["group", "user", "reviewer", "accept_head", "override"],
+    )
+});
 
 /// The backend client, built before anything is uploaded.
 enum Backend {
@@ -51,6 +60,9 @@ enum Backend {
 /// or a failed call always refuses.
 /// After an OBS approval the request is read again and the reply names the QA
 /// group reviews still open on it; a failed read is reported, not an error.
+/// With `[report] approve_check` on, `--override REASON` approves over the
+/// content check's errors once the reason is committed onto the document's
+/// top comment; a failed record posts nothing.
 pub struct Approve;
 
 #[async_trait]
@@ -103,6 +115,18 @@ impl Command for Approve {
                      (Gitea only)",
                 ),
         )
+        .arg(
+            Arg::new("override")
+                .long("override")
+                .value_name("REASON")
+                .help(
+                    "With [report] approve_check on, approve although TeReGen's copy owes \
+                     report_check errors: REASON and the errors are first appended to the \
+                     report's top comment and committed, and a failed record approves nothing; \
+                     refused with approve_check off, and from MCP unless the operator set \
+                     [report] approve_override_mcp = true",
+                ),
+        )
     }
 
     fn complete(&self, session: &Session, text: &str, _line: &str) -> Vec<String> {
@@ -134,6 +158,10 @@ impl Command for Approve {
             .get_one::<String>("reviewer")
             .map(|name| prepare_reviewer(session, name, ReviewAction::Approve))
             .transpose()?;
+        let override_ = args
+            .get_one::<String>("override")
+            .map(|reason| prepare_override(session, &rrid, reason))
+            .transpose()?;
         if reviewer.is_none() {
             require_committed_report(session, &rrid, "approve")?;
         }
@@ -158,17 +186,34 @@ impl Command for Approve {
             Backend::Obs(Box::new(osc))
         };
 
+        // On Gitea the live hash verdict above replaces the stale flag
+        // recorded at load time.
+        let live_verdict = matches!(backend, Backend::Gitea(..));
         if let Some(reviewer) = reviewer {
-            // On Gitea the live hash verdict above replaces the stale flag
-            // recorded at load time.
-            let live_verdict = matches!(backend, Backend::Gitea(..));
             reviewer.record(session, live_verdict).await?;
             require_committed_report(session, &rrid, "approve")?;
         }
+        let content_check = match override_ {
+            Some(o) => match o.record(session, &rrid, live_verdict).await? {
+                OverrideOutcome::Recorded => {
+                    if session.cancel_requested() {
+                        return Err(CommandError::Cancelled(
+                            "approve stopped after recording the override: the reason is \
+                             stored on teregen, but no approval was posted"
+                                .to_owned(),
+                        ));
+                    }
+                    None
+                }
+                OverrideOutcome::NothingOwed => Some(o.workflow),
+            },
+            None => approve_content_check(session),
+        };
 
         let lines = match backend {
             Backend::Gitea(gitea, head) => {
-                require_gitea_verdict(session, &rrid, Decision::Approve).await?;
+                require_gitea_verdict_checked(session, &rrid, Decision::Approve, content_check)
+                    .await?;
                 let approved = match head.as_deref() {
                     Some(head) => gitea.approve_if_head(user.as_deref(), head).await,
                     None => gitea.approve(user.as_deref()).await,
@@ -186,7 +231,7 @@ impl Command for Approve {
             }
             Backend::Obs(osc) => {
                 tracing::info!("Approving request {}", rrid.review_id);
-                osc.approve(&groups, approve_content_check(session))
+                osc.approve(&groups, content_check)
                     .await
                     .map_err(|e| CommandError::Other(format!("obs approve failed: {e}")))?;
                 // The approval has happened: a failed read must not turn it into a failure.
@@ -205,6 +250,303 @@ impl Command for Approve {
         }
         Ok(())
     }
+}
+
+/// The most findings an override line names.
+const MAX_OVERRIDDEN: usize = 5;
+/// The longest override reason accepted, in characters.
+const REASON_LIMIT: usize = 500;
+/// The fewest non-whitespace characters an override reason must hold.
+const REASON_MIN: usize = 10;
+/// The longest list of overridden findings recorded, in characters.
+const NAMED_LIMIT: usize = 1000;
+
+/// `--override`, checked before anything is sent: a reason, the content check
+/// on, a report document to record it in and a TeReGen writer.
+struct Override {
+    reason: String,
+    workflow: Workflow,
+    client: TeregenV2,
+}
+
+/// What [`Override::record`] did.
+#[derive(Debug, PartialEq, Eq)]
+enum OverrideOutcome {
+    /// The line is stored on TeReGen: post without the content check.
+    Recorded,
+    /// TeReGen's copy owes no error, so nothing was recorded: post as usual.
+    NothingOwed,
+}
+
+fn prepare_override(
+    session: &Session,
+    rrid: &RequestReviewID,
+    reason: &str,
+) -> Result<Override, CommandError> {
+    if !session.is_repl && !session.config.report_approve_override_mcp {
+        return Err(CommandError::Other(
+            "--override from an MCP session needs [report] approve_override_mcp = true in the \
+             operator's configuration; not approving"
+                .to_owned(),
+        ));
+    }
+    let reason = one_line(reason, None);
+    let reason = reason.trim();
+    if reason.chars().filter(|c| !c.is_whitespace()).count() < REASON_MIN {
+        return Err(CommandError::Other(format!(
+            "--override needs a reason of at least {REASON_MIN} non-space characters; not \
+             approving"
+        )));
+    }
+    let length = reason.chars().count();
+    if length > REASON_LIMIT {
+        return Err(CommandError::Other(format!(
+            "--override's reason is {length} characters, over the {REASON_LIMIT} allowed; \
+             shorten it; not approving"
+        )));
+    }
+    if reason.contains(policy::LOG_REF_OPEN) {
+        return Err(CommandError::Other(format!(
+            "--override's reason holds `{}`, which the report would take for a log \
+             reference; reword it; not approving",
+            policy::LOG_REF_OPEN
+        )));
+    }
+    let Some(workflow) = approve_content_check(session) else {
+        return Err(CommandError::Other(
+            "--override has nothing to override: [report] approve_check is off; not approving"
+                .to_owned(),
+        ));
+    };
+    if !gates_on_report_document(rrid) {
+        return Err(CommandError::Other(
+            "--override has nothing to override: a Product Increment's approval reads no \
+             report document; not approving"
+                .to_owned(),
+        ));
+    }
+    require_document(session)?;
+    Ok(Override {
+        reason: reason.to_owned(),
+        workflow,
+        client: teregen_v2_writer(session)?,
+    })
+}
+
+impl Override {
+    /// Reads TeReGen's copy as the gate does and, when only its content check
+    /// refuses, commits the override line onto the top comment. Any other
+    /// refusal is returned, and outranks a cancel during the read.
+    async fn record(
+        &self,
+        session: &mut Session,
+        rrid: &RequestReviewID,
+        allow_stale: bool,
+    ) -> Result<OverrideOutcome, CommandError> {
+        let v2 = teregen_reader(session)?;
+        let owed = match verdict_gate(&v2, rrid, Decision::Approve, Some(self.workflow)).await {
+            Ok(()) => false,
+            Err(VerdictRefusal::Unfinished { .. }) => true,
+            Err(refusal) => {
+                return Err(CommandError::Other(format!(
+                    "approve failed: {}",
+                    one_line(&refusal.to_string(), None)
+                )));
+            }
+        };
+        if session.cancel_requested() {
+            return Err(CommandError::Cancelled(
+                "approve stopped after reading the report document; nothing was recorded or \
+                 posted"
+                    .to_owned(),
+            ));
+        }
+        if !owed {
+            session.display.println(
+                "note: TeReGen's copy owes no report_check error; the override was not recorded",
+            );
+            return Ok(OverrideOutcome::NothingOwed);
+        }
+        // Named from the copy uploaded, which the conditional upload pins to
+        // the one read.
+        let findings = self.errors_of_loaded(session);
+        if findings.is_empty() {
+            return Err(CommandError::Other(
+                "TeReGen's copy owes report_check errors the loaded document does not; it is \
+                 not the copy loaded, so reload the template; nothing was recorded or posted"
+                    .to_owned(),
+            ));
+        }
+        let line = OverrideLine::new(
+            &findings,
+            &self.reason,
+            &session.config.session_user,
+            !session.is_repl,
+            unix_now(),
+        );
+        let loaded = session.metadata().base().document.as_ref();
+        if let Some(stored) = loaded.and_then(|doc| recorded_paragraph(doc, &line)) {
+            let etag = session.metadata().base().document_etag.clone();
+            // A failed run may have left artifacts unsent, which only the upload retries.
+            let unchanged = match etag {
+                Some(etag) if !has_artifacts(session) => matches!(
+                    v2.fetch_document(&rrid.to_string(), Some(&etag)).await,
+                    Ok(DocumentFetch::NotModified)
+                ),
+                _ => false,
+            };
+            if session.cancel_requested() {
+                return Err(CommandError::Cancelled(
+                    "approve stopped after reading the report document; nothing was recorded or \
+                     posted"
+                        .to_owned(),
+                ));
+            }
+            // Otherwise the conditional upload below decides whether it is still stored.
+            if unchanged {
+                session.display.println(&format!(
+                    "approve_check override already recorded: {stored}"
+                ));
+                return Ok(OverrideOutcome::Recorded);
+            }
+        }
+        let mut kept = None;
+        record_onto_document(session, &self.client, &["comment"], allow_stale, |doc| {
+            kept = append_to_comment(doc, &line);
+        })
+        .await
+        .map_err(record_error)?;
+        session.display.println(&match kept {
+            Some(stored) => format!("approve_check override already recorded: {stored}"),
+            None => format!("approve_check override recorded: {}", line.text()),
+        });
+        Ok(OverrideOutcome::Recorded)
+    }
+
+    /// The loaded document's `report_check` errors, as the gate judges them.
+    fn errors_of_loaded(&self, session: &Session) -> Vec<Finding> {
+        session
+            .metadata()
+            .base()
+            .document
+            .as_ref()
+            .map(|doc| {
+                check(doc, self.workflow)
+                    .into_iter()
+                    .filter(|f| f.severity() == FindingSeverity::Error)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// Why recording the override failed, as the refusal of the approval.
+fn record_error(e: RecordError) -> CommandError {
+    match e {
+        RecordError::Refused(e) => e,
+        RecordError::Upload(e) => CommandError::Other(format!(
+            "failed to record the override on teregen, not approving: {e}"
+        )),
+        RecordError::ArtifactsFailed(n) => CommandError::Other(format!(
+            "{n} artifact upload(s) failed, not approving; the override is already stored on \
+             teregen, run commit to retry the artifacts, then re-run approve"
+        )),
+    }
+}
+
+/// Whether the report directory holds an artifact `commit` would upload; one
+/// that cannot be read counts as yes, so the upload reports why.
+fn has_artifacts(session: &Session) -> bool {
+    let base = session.metadata().base();
+    base.report_wd()
+        .ok()
+        .and_then(|wd| collect_artifacts(&wd, &session.config.install_logs).ok())
+        .is_none_or(|collected| !collected.files.is_empty())
+}
+
+/// The current Unix time in seconds; `chrono` is built without its clock.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// How an override line gives its time, as `list_history` shows one.
+const OVERRIDE_TIME: &str = "%A, %d.%m.%Y %H:%M UTC";
+
+/// `approve --override [via mcp ]by <user> on <UTC time>: approving over <n>
+/// report_check errors (<code> <pointer>, ...): <reason>`: who meant what,
+/// not that the post succeeded. `via mcp` marks a session other than the
+/// REPL, whose user is operator configuration, not an authenticated person.
+struct OverrideLine {
+    actor: String,
+    when: String,
+    body: String,
+}
+
+impl OverrideLine {
+    fn new(findings: &[Finding], reason: &str, user: &str, via_mcp: bool, now: i64) -> Self {
+        let mut named: Vec<String> = findings
+            .iter()
+            .take(MAX_OVERRIDDEN)
+            .map(|f| format!("{} {}", f.code, f.pointer))
+            .collect();
+        if findings.len() > MAX_OVERRIDDEN {
+            named.push(format!("and {} more", findings.len() - MAX_OVERRIDDEN));
+        }
+        let named = one_line(&named.join(", "), Some(NAMED_LIMIT));
+        Self {
+            actor: format!(
+                "approve --override {}by {} on ",
+                if via_mcp { "via mcp " } else { "" },
+                one_line(user, Some(100))
+            ),
+            when: chrono::DateTime::from_timestamp(now, 0)
+                .unwrap_or_default()
+                .format(OVERRIDE_TIME)
+                .to_string(),
+            body: format!(
+                ": approving over {} report_check errors ({named}): {reason}",
+                findings.len()
+            ),
+        }
+    }
+
+    fn text(&self) -> String {
+        format!("{}{}{}", self.actor, self.when, self.body)
+    }
+
+    /// Whether paragraph `p` records this override, at whatever time.
+    fn recorded_in(&self, p: &str) -> bool {
+        p.strip_prefix(&self.actor)
+            .and_then(|rest| rest.strip_suffix(&self.body))
+            .is_some_and(|when| chrono::NaiveDateTime::parse_from_str(when, OVERRIDE_TIME).is_ok())
+    }
+}
+
+/// The paragraph of `doc`'s top comment that already records `line`.
+fn recorded_paragraph(doc: &ReportDocument, line: &OverrideLine) -> Option<String> {
+    doc.comment
+        .0
+        .as_deref()?
+        .split("\n\n")
+        .map(str::trim)
+        .find(|p| line.recorded_in(p))
+        .map(str::to_owned)
+}
+
+/// Appends `line` as its own paragraph, unless one already records it: then
+/// the document is left as it is and that paragraph returned.
+fn append_to_comment(doc: &mut ReportDocument, line: &OverrideLine) -> Option<String> {
+    if let Some(stored) = recorded_paragraph(doc, line) {
+        return Some(stored);
+    }
+    let comment = match doc.comment.0.take() {
+        Some(c) if !c.trim().is_empty() => format!("{}\n\n{}", c.trim_end(), line.text()),
+        _ => line.text(),
+    };
+    doc.comment = Req(Some(comment));
+    None
 }
 
 /// The most open reviews named one per line after an approval.
@@ -455,12 +797,19 @@ mod tests {
                 "--user",
                 "-r",
                 "--reviewer",
-                "--accept-head"
+                "--accept-head",
+                "--override"
             ]
         );
         assert_eq!(
             approve_complete("--", "approve --"),
-            ["--group", "--user", "--reviewer", "--accept-head"]
+            [
+                "--group",
+                "--user",
+                "--reviewer",
+                "--accept-head",
+                "--override"
+            ]
         );
         assert_eq!(
             approve_complete("", "approve "),
@@ -472,6 +821,7 @@ mod tests {
                 "-r",
                 "--reviewer",
                 "--accept-head",
+                "--override",
                 "SUSE:Maintenance:1:1",
             ]
         );
@@ -488,7 +838,8 @@ mod tests {
                 "--user",
                 "-r",
                 "--reviewer",
-                "--accept-head"
+                "--accept-head",
+                "--override"
             ]
         );
     }
@@ -1232,9 +1583,9 @@ mod tests {
         use super::*;
         use crate::commands::testkit::NoOscrc;
         use crate::commands::testkit::teregen::{
-            CancelWhileReading, decided_document_json, document_json, document_reads,
-            mount_auth_success, mount_report, set_bare_report_wd, stored, teregen_answering,
-            unknown_verdict_document_json, warnings_only, write_oscrc, writes,
+            CancelWhileReading, decided_document_json, document_json, document_put_body,
+            document_reads, mount_auth_success, mount_report, set_bare_report_wd, stored,
+            teregen_answering, unknown_verdict_document_json, warnings_only, write_oscrc, writes,
         };
 
         const ID: &str = "SUSE:SLFO:1.2:5";
@@ -1279,10 +1630,17 @@ mod tests {
         /// decision exists yet, so the LGTM POST goes through. The PR head is
         /// `head`.
         async fn gitea_approving(head: &str) -> MockServer {
+            let server = MockServer::start().await;
+            gitea_approving_mounts(&server, head, 201).await;
+            server
+        }
+
+        /// [`gitea_approving`]'s mocks on `server`, the LGTM POST answering
+        /// `post`.
+        async fn gitea_approving_mounts(server: &MockServer, head: &str, post: u16) {
             use mtui_datasources::assign_marker;
             use wiremock::matchers::path_regex;
 
-            let server = MockServer::start().await;
             Mock::given(method("GET"))
                 .and(path_regex(r"/comments$"))
                 .respond_with(
@@ -1292,19 +1650,18 @@ mod tests {
                         "updated_at": "2026-01-01T00:00:00Z"
                     }])),
                 )
-                .mount(&server)
+                .mount(server)
                 .await;
             Mock::given(method("GET"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "requested_reviewers": [], "state": "open", "head": {"sha": head}
                 })))
-                .mount(&server)
+                .mount(server)
                 .await;
             Mock::given(method("POST"))
-                .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
-                .mount(&server)
+                .respond_with(ResponseTemplate::new(post).set_body_json(serde_json::json!({})))
+                .mount(server)
                 .await;
-            server
         }
 
         async fn approvals(gitea: &MockServer) -> usize {
@@ -1936,6 +2293,1273 @@ mod tests {
                 );
                 assert_eq!(teregen.received_requests().await.unwrap().len(), 1);
             }
+        }
+
+        /// The line `--override` appends for the manual workflow's two
+        /// missing sections.
+        const OVERRIDDEN: &str = "approve --override by tester on <time>: approving over 2 \
+                                  report_check errors (missing-section /testing/install, \
+                                  missing-section /testing/regression): openQA covers it";
+
+        /// `text` with each override line's time, which must be one, as
+        /// `<time>`.
+        fn untimed(text: &str) -> String {
+            static TIME: LazyLock<regex::Regex> = LazyLock::new(|| {
+                regex::Regex::new(r" on \w+day, \d\d\.\d\d\.\d{4} \d\d:\d\d UTC: ").unwrap()
+            });
+            TIME.replace_all(text, " on <time>: ").into_owned()
+        }
+
+        /// [`gitea_session`] keeping its display buffer, with `approve_check`
+        /// on under the manual workflow, which the `PASSED` fixture fails.
+        fn override_session(
+            gitea: &MockServer,
+            teregen: &MockServer,
+        ) -> (Session, crate::commands::testkit::Buffer, tempfile::TempDir) {
+            let (mut session, buf) = fixed_hash_session(HashCheck::Ok, &gitea.uri());
+            session.config.gitea_url = gitea.uri();
+            session.config.obs_api_url = teregen.uri();
+            session.config.teregen_api_v2 = teregen.uri();
+            session.config.report_approve_check = true;
+            session.config.report_approve_override_mcp = true;
+            session.is_repl = true;
+            let tmp = set_bare_report_wd(&mut session);
+            let base = session.metadata_mut().base_mut();
+            base.workflow = mtui_types::Workflow::Manual;
+            // The copy TeReGen serves, as a committed load holds it.
+            let passed = decided_document_json(ID, "slfo", Some(Verdict::Passed), Some("ok"));
+            base.document = Some(ReportDocument::from_str(&passed).unwrap());
+            base.document_etag = Some("\"stored\"".to_owned());
+            (session, buf, tmp)
+        }
+
+        /// `--override` appends the reason and the errors it overrides to the
+        /// top comment, commits it, then approves the copy the content check
+        /// refuses. Mutations caught: not recording (no PUT), or keeping the
+        /// content check on the post (refused).
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn an_override_records_the_reason_then_approves_an_unfinished_copy() {
+            use mtui_types::report_document::Req;
+
+            let gitea = gitea_approving("abc").await;
+            let teregen = teregen_expecting(1).await;
+            let (mut session, buf, _tmp) = override_session(&gitea, &teregen);
+            if let Some(doc) = session.metadata_mut().base_mut().document.as_mut() {
+                doc.comment = Req(Some("tested on h1".to_owned()));
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+
+            Approve
+                .call(
+                    &mut session,
+                    &matches(&Approve, &["--override", "openQA covers it"]),
+                )
+                .await
+                .unwrap();
+
+            let put = document_put_body(&teregen, ID).await;
+            assert_eq!(
+                untimed(put["comment"].as_str().unwrap()),
+                format!("tested on h1\n\n{OVERRIDDEN}")
+            );
+            assert_eq!(approvals(&gitea).await, 1);
+            let out = untimed(&buf.contents());
+            assert!(
+                out.lines()
+                    .any(|l| l == format!("approve_check override recorded: {OVERRIDDEN}")),
+                "{out}"
+            );
+            teregen.verify().await;
+        }
+
+        /// The record failing approves nothing and leaves the loaded document
+        /// as it was. Mutation caught: posting before, or despite, the record.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn an_override_that_cannot_be_recorded_approves_nothing() {
+            use wiremock::matchers::path as wpath;
+
+            let gitea = gitea_approving("abc").await;
+            let teregen = MockServer::start().await;
+            mount_auth_success(&teregen).await;
+            Mock::given(method("GET"))
+                .and(wpath(format!("/reports/{ID}")))
+                .respond_with(with_verdict(Some(Verdict::Passed)))
+                .mount(&teregen)
+                .await;
+            Mock::given(method("PUT"))
+                .and(wpath(format!("/reports/{ID}")))
+                .respond_with(ResponseTemplate::new(412))
+                .expect(1)
+                .mount(&teregen)
+                .await;
+            let (mut session, _buf, _tmp) = override_session(&gitea, &teregen);
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+
+            let err = Approve
+                .call(
+                    &mut session,
+                    &matches(&Approve, &["--override", "openQA covers it"]),
+                )
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::Other(m)
+                    if m.starts_with("failed to record the override on teregen, not approving: ")),
+                "{err:?}"
+            );
+            assert_eq!(approvals(&gitea).await, 0);
+            let base = session.metadata().base();
+            assert_eq!(
+                base.document.as_ref().unwrap().comment.0.as_deref(),
+                Some("ok")
+            );
+            assert!(!base.document_dirty);
+            teregen.verify().await;
+        }
+
+        /// `--override` is refused before any request with `approve_check`
+        /// off, with a blank reason, and on a Product Increment, whose
+        /// approval reads no report document. Mutation caught: dropping any
+        /// of the three guards (the call goes on to read or approve).
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn an_override_with_nothing_to_override_is_refused_before_any_request() {
+            for (check, reason, wants) in [
+                (false, "openQA covers it", "[report] approve_check is off"),
+                (true, "  ", "--override needs a reason"),
+            ] {
+                let gitea = gitea_approving("abc").await;
+                let teregen = teregen_expecting(0).await;
+                let (mut session, _buf, _tmp) = override_session(&gitea, &teregen);
+                session.config.report_approve_check = check;
+                let dir = tempfile::tempdir().unwrap();
+                let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+
+                let err = Approve
+                    .call(&mut session, &matches(&Approve, &["--override", reason]))
+                    .await
+                    .unwrap_err();
+
+                assert!(
+                    matches!(&err, CommandError::Other(m) if m.contains(wants)),
+                    "{wants}: {err:?}"
+                );
+                assert_eq!(gitea.received_requests().await.unwrap().len(), 0);
+                assert_eq!(teregen.received_requests().await.unwrap().len(), 0);
+            }
+
+            let (mut session, _buf) = session_with_hosts("SUSE:PI:1.1:70000", &["h1"], "ok");
+            session.config.report_approve_check = true;
+            session.config.report_approve_override_mcp = true;
+            session.config.obs_api_url = "http://127.0.0.1:1".to_owned();
+            let err = Approve
+                .call(
+                    &mut session,
+                    &matches(&Approve, &["--override", "the suite is flaky"]),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, CommandError::Other(m)
+                    if m.contains("a Product Increment's approval reads no report document")),
+                "{err:?}"
+            );
+        }
+
+        /// An MCP session (`is_repl` false) may override only with
+        /// `[report] approve_override_mcp` on; the REPL needs no key. A refusal
+        /// names the key and sends nothing. Mutations caught: dropping the
+        /// gate (MCP approves with the key off), or gating the REPL too.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn an_mcp_override_needs_the_operator_opt_in() {
+            for (repl, key, approves) in [
+                (false, false, false),
+                (false, true, true),
+                (true, false, true),
+                (true, true, true),
+            ] {
+                let gitea = gitea_approving("abc").await;
+                let teregen = teregen_expecting(u64::from(approves)).await;
+                let (mut session, _buf, _tmp) = override_session(&gitea, &teregen);
+                session.is_repl = repl;
+                session.config.report_approve_override_mcp = key;
+                let dir = tempfile::tempdir().unwrap();
+                let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+
+                let result = Approve
+                    .call(
+                        &mut session,
+                        &matches(&Approve, &["--override", "the suite is flaky"]),
+                    )
+                    .await;
+
+                if approves {
+                    assert!(result.is_ok(), "repl {repl} key {key}: {result:?}");
+                    assert_eq!(approvals(&gitea).await, 1, "repl {repl} key {key}");
+                } else {
+                    assert!(
+                        matches!(&result, Err(CommandError::Other(m)) if m
+                            == "--override from an MCP session needs [report] \
+                                approve_override_mcp = true in the operator's \
+                                configuration; not approving"),
+                        "{result:?}"
+                    );
+                    assert_eq!(gitea.received_requests().await.unwrap().len(), 0);
+                    assert_eq!(teregen.received_requests().await.unwrap().len(), 0);
+                }
+                teregen.verify().await;
+            }
+        }
+
+        /// A reason holding a log reference's opening is refused before any
+        /// request, naming `--override`, not the `comment` field it would
+        /// land in. Mutation caught: dropping the check (the upload refuses
+        /// later, after the verdict read, with the field's wording).
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_reason_holding_a_log_reference_is_refused_before_any_request() {
+            let gitea = gitea_approving("abc").await;
+            let teregen = teregen_expecting(0).await;
+            let (mut session, _buf, _tmp) = override_session(&gitea, &teregen);
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+
+            let err = Approve
+                .call(
+                    &mut session,
+                    &matches(&Approve, &["--override", "see {{log:h1:2}}"]),
+                )
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::Other(m) if m
+                    == "--override's reason holds `{{log:`, which the report would take for a \
+                        log reference; reword it; not approving"),
+                "{err:?}"
+            );
+            assert_eq!(gitea.received_requests().await.unwrap().len(), 0);
+            assert_eq!(teregen.received_requests().await.unwrap().len(), 0);
+        }
+
+        /// A reason needs ten non-space characters and may hold 500; outside
+        /// that it is refused before any request, and inside it is recorded
+        /// whole. Mutations caught: dropping either bound, an off-by-one at
+        /// either, counting the spaces, or cutting the reason.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_reason_is_refused_outside_ten_to_five_hundred_characters() {
+            let long = "x".repeat(REASON_LIMIT);
+            let too_long = "x".repeat(REASON_LIMIT + 1);
+            for (reason, refusal) in [
+                (
+                    "a b c d e f g h i",
+                    Some(
+                        "--override needs a reason of at least 10 non-space characters; not \
+                         approving",
+                    ),
+                ),
+                ("a b c d e f g h i j", None),
+                (long.as_str(), None),
+                (
+                    too_long.as_str(),
+                    Some(
+                        "--override's reason is 501 characters, over the 500 allowed; shorten \
+                         it; not approving",
+                    ),
+                ),
+            ] {
+                let gitea = gitea_approving("abc").await;
+                let teregen = teregen_expecting(u64::from(refusal.is_none())).await;
+                let (mut session, _buf, _tmp) = override_session(&gitea, &teregen);
+                let dir = tempfile::tempdir().unwrap();
+                let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+
+                let result = Approve
+                    .call(&mut session, &matches(&Approve, &["--override", reason]))
+                    .await;
+
+                match refusal {
+                    Some(refusal) => {
+                        assert!(
+                            matches!(&result, Err(CommandError::Other(m)) if m == refusal),
+                            "{result:?}"
+                        );
+                        assert_eq!(gitea.received_requests().await.unwrap().len(), 0);
+                        assert_eq!(teregen.received_requests().await.unwrap().len(), 0);
+                    }
+                    None => {
+                        assert!(result.is_ok(), "{reason}: {result:?}");
+                        let put = document_put_body(&teregen, ID).await;
+                        let comment = put["comment"].as_str().unwrap();
+                        assert!(comment.ends_with(&format!("): {reason}")), "{comment}");
+                        assert_eq!(approvals(&gitea).await, 1);
+                    }
+                }
+                teregen.verify().await;
+            }
+        }
+
+        /// An MCP session's override says so: the line reads `via mcp by`.
+        /// Mutation caught: recording it as the REPL's.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn an_mcp_override_is_recorded_as_via_mcp() {
+            let gitea = gitea_approving("abc").await;
+            let teregen = teregen_expecting(1).await;
+            let (mut session, buf, _tmp) = override_session(&gitea, &teregen);
+            session.is_repl = false;
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+
+            Approve
+                .call(
+                    &mut session,
+                    &matches(&Approve, &["--override", "openQA covers it"]),
+                )
+                .await
+                .unwrap();
+
+            let via_mcp = OVERRIDDEN.replace("--override by", "--override via mcp by");
+            let put = document_put_body(&teregen, ID).await;
+            assert_eq!(
+                untimed(put["comment"].as_str().unwrap()),
+                format!("ok\n\n{via_mcp}")
+            );
+            assert!(
+                untimed(&buf.contents())
+                    .lines()
+                    .any(|l| l == format!("approve_check override recorded: {via_mcp}")),
+                "{}",
+                buf.contents()
+            );
+            teregen.verify().await;
+        }
+
+        /// The override line a REPL run by `tester` recorded at 1 700 000 000.
+        const STORED_OVERRIDE: &str = "approve --override by tester on Tuesday, 14.11.2023 \
+                                       22:13 UTC: approving over 2 report_check errors \
+                                       (missing-section /testing/install, missing-section \
+                                       /testing/regression): openQA covers it";
+
+        /// [`override_session`] whose loaded comment already holds
+        /// [`STORED_OVERRIDE`], against a TeReGen that answers a read
+        /// conditional on the loaded etag with `conditional` and expects
+        /// `puts` document uploads.
+        async fn rerun_session(
+            gitea: &MockServer,
+            conditional: ResponseTemplate,
+            puts: u64,
+        ) -> (
+            MockServer,
+            Session,
+            crate::commands::testkit::Buffer,
+            tempfile::TempDir,
+        ) {
+            use mtui_types::report_document::Req;
+            use wiremock::matchers::{header, path as wpath};
+
+            let teregen = MockServer::start().await;
+            mount_auth_success(&teregen).await;
+            Mock::given(method("GET"))
+                .and(wpath(format!("/reports/{ID}")))
+                .and(header("if-none-match", "\"stored\""))
+                .respond_with(conditional)
+                .with_priority(1)
+                .mount(&teregen)
+                .await;
+            mount_report(
+                &teregen,
+                ID,
+                "slfo",
+                puts,
+                with_verdict(Some(Verdict::Passed)),
+            )
+            .await;
+            let (mut session, buf, tmp) = override_session(gitea, &teregen);
+            if let Some(doc) = session.metadata_mut().base_mut().document.as_mut() {
+                doc.comment = Req(Some(format!("ok\n\n{STORED_OVERRIDE}")));
+            }
+            (teregen, session, buf, tmp)
+        }
+
+        /// A re-run whose override TeReGen's unchanged copy already holds
+        /// uploads nothing and prints the stored paragraph, with its own
+        /// time, then approves. Mutations caught: uploading anyway, or
+        /// printing the new line as recorded.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_rerun_prints_the_stored_override_and_uploads_nothing() {
+            let gitea = gitea_approving("abc").await;
+            let (teregen, mut session, buf, _tmp) =
+                rerun_session(&gitea, ResponseTemplate::new(304), 0).await;
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+
+            Approve
+                .call(
+                    &mut session,
+                    &matches(&Approve, &["--override", "openQA covers it"]),
+                )
+                .await
+                .unwrap();
+
+            let out = buf.contents();
+            assert!(
+                out.lines()
+                    .any(|l| l
+                        == format!("approve_check override already recorded: {STORED_OVERRIDE}")),
+                "{out}"
+            );
+            assert!(!out.contains("override recorded:"), "{out}");
+            assert_eq!(approvals(&gitea).await, 1);
+            teregen.verify().await;
+        }
+
+        /// When TeReGen's copy may have changed since it was loaded, the
+        /// re-run uploads the unchanged comment, conditional on the loaded
+        /// etag, and still prints the stored paragraph. Mutations caught:
+        /// skipping the upload on a changed copy, appending a second line,
+        /// or printing the new line as recorded.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_rerun_against_a_changed_copy_uploads_it_unchanged() {
+            let gitea = gitea_approving("abc").await;
+            let (teregen, mut session, buf, _tmp) =
+                rerun_session(&gitea, with_verdict(Some(Verdict::Passed)), 1).await;
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+
+            Approve
+                .call(
+                    &mut session,
+                    &matches(&Approve, &["--override", "openQA covers it"]),
+                )
+                .await
+                .unwrap();
+
+            let put = document_put_body(&teregen, ID).await;
+            assert_eq!(
+                put["comment"].as_str(),
+                Some(format!("ok\n\n{STORED_OVERRIDE}").as_str())
+            );
+            let out = buf.contents();
+            assert!(
+                out.lines()
+                    .any(|l| l
+                        == format!("approve_check override already recorded: {STORED_OVERRIDE}")),
+                "{out}"
+            );
+            assert!(!out.contains("override recorded:"), "{out}");
+            assert_eq!(approvals(&gitea).await, 1);
+            teregen.verify().await;
+        }
+
+        /// Answers a document PUT with the document it was sent, as TeReGen
+        /// stores it, under a new etag.
+        struct EchoDocument;
+
+        impl wiremock::Respond for EchoDocument {
+            fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+                ResponseTemplate::new(202)
+                    .set_body_bytes(request.body.clone())
+                    .insert_header("etag", "\"fresh\"")
+            }
+        }
+
+        /// A run whose artifact upload failed stored the override; the
+        /// re-run, though TeReGen still holds the loaded copy, uploads it and
+        /// the artifact again and approves only once the artifact is stored.
+        /// Mutation caught: taking the unchanged-copy shortcut with
+        /// artifacts to upload (approves without retrying the artifact).
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_rerun_after_a_failed_artifact_retries_it_before_approving() {
+            use wiremock::matchers::{header, path as wpath};
+
+            let gitea = gitea_approving("abc").await;
+            let teregen = MockServer::start().await;
+            mount_auth_success(&teregen).await;
+            Mock::given(method("GET"))
+                .and(wpath(format!("/reports/{ID}")))
+                .and(header("if-none-match", "\"fresh\""))
+                .respond_with(ResponseTemplate::new(304))
+                .with_priority(1)
+                .mount(&teregen)
+                .await;
+            Mock::given(method("GET"))
+                .and(wpath(format!("/reports/{ID}")))
+                .respond_with(with_verdict(Some(Verdict::Passed)))
+                .mount(&teregen)
+                .await;
+            Mock::given(method("PUT"))
+                .and(wpath(format!("/reports/{ID}")))
+                .respond_with(EchoDocument)
+                .expect(2)
+                .mount(&teregen)
+                .await;
+            let artifact = format!("/reports/{ID}/artifacts/h1.log");
+            Mock::given(method("PUT"))
+                .and(wpath(artifact.as_str()))
+                .respond_with(ResponseTemplate::new(500))
+                .up_to_n_times(1)
+                .with_priority(1)
+                .mount(&teregen)
+                .await;
+            Mock::given(method("PUT"))
+                .and(wpath(artifact.as_str()))
+                .respond_with(ResponseTemplate::new(201))
+                .mount(&teregen)
+                .await;
+            let (mut session, buf, tmp) = override_session(&gitea, &teregen);
+            std::fs::create_dir_all(tmp.path().join("install_logs")).unwrap();
+            std::fs::write(tmp.path().join("install_logs/h1.log"), b"log").unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+            let args = matches(&Approve, &["--override", "openQA covers it"]);
+
+            let err = Approve.call(&mut session, &args).await.unwrap_err();
+            assert!(
+                matches!(&err, CommandError::Other(m)
+                    if m.starts_with("1 artifact upload(s) failed, not approving")),
+                "{err:?}"
+            );
+            assert_eq!(approvals(&gitea).await, 0);
+
+            Approve.call(&mut session, &args).await.unwrap();
+
+            let requests = teregen.received_requests().await.unwrap();
+            let artifact_puts = requests
+                .iter()
+                .filter(|r| r.method.as_str() == "PUT" && r.url.path() == artifact)
+                .count();
+            assert_eq!(artifact_puts, 2);
+            assert_eq!(approvals(&gitea).await, 1);
+            let recorded = untimed(&buf.contents())
+                .lines()
+                .filter(|l| l.starts_with("approve_check override "))
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                recorded,
+                [format!(
+                    "approve_check override already recorded: {OVERRIDDEN}"
+                )]
+            );
+            teregen.verify().await;
+        }
+
+        /// A cancel during the re-read of a copy that changed stops before
+        /// the upload: nothing is uploaded or posted. Mutation caught:
+        /// dropping the cancel check after the re-read.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_cancel_during_the_override_reread_uploads_and_posts_nothing() {
+            use mtui_types::report_document::Req;
+            use wiremock::matchers::{header, path as wpath};
+
+            let gitea = gitea_approving("abc").await;
+            let teregen = MockServer::start().await;
+            mount_auth_success(&teregen).await;
+            let (mut session, _buf, _tmp) = override_session(&gitea, &teregen);
+            if let Some(doc) = session.metadata_mut().base_mut().document.as_mut() {
+                doc.comment = Req(Some(format!("ok\n\n{STORED_OVERRIDE}")));
+            }
+            Mock::given(method("GET"))
+                .and(wpath(format!("/reports/{ID}")))
+                .and(header("if-none-match", "\"stored\""))
+                .respond_with(CancelWhileReading(
+                    session.cancel_token(),
+                    with_verdict(Some(Verdict::Passed)),
+                ))
+                .expect(1)
+                .with_priority(1)
+                .mount(&teregen)
+                .await;
+            mount_report(&teregen, ID, "slfo", 0, with_verdict(Some(Verdict::Passed))).await;
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+
+            let err = Approve
+                .call(
+                    &mut session,
+                    &matches(&Approve, &["--override", "openQA covers it"]),
+                )
+                .await
+                .unwrap_err();
+
+            assert!(matches!(&err, CommandError::Cancelled(_)), "{err:?}");
+            assert_eq!(approvals(&gitea).await, 0);
+            teregen.verify().await;
+        }
+
+        /// Errors that appear between the override's read and the post's
+        /// are refused: the first read owes nothing, so nothing is recorded,
+        /// and the post's own read owes the manual sections. Mutation caught:
+        /// posting without the content check once nothing was recorded.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn errors_appearing_after_the_override_read_refuse_the_approval() {
+            use wiremock::matchers::path as wpath;
+
+            let gitea = gitea_approving("abc").await;
+            let teregen = MockServer::start().await;
+            mount_auth_success(&teregen).await;
+            let mut clean: serde_json::Value =
+                serde_json::from_str(&warnings_only(ID, "slfo")).unwrap();
+            clean["testing"]["regression"] =
+                serde_json::json!({"verdict": "PASSED", "comment": "ran the suite"});
+            Mock::given(method("GET"))
+                .and(wpath(format!("/reports/{ID}")))
+                .respond_with(stored(&clean.to_string()))
+                .up_to_n_times(1)
+                .with_priority(1)
+                .mount(&teregen)
+                .await;
+            mount_report(&teregen, ID, "slfo", 0, with_verdict(Some(Verdict::Passed))).await;
+            let (mut session, buf, _tmp) = override_session(&gitea, &teregen);
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+
+            let err = Approve
+                .call(
+                    &mut session,
+                    &matches(&Approve, &["--override", "openQA covers it"]),
+                )
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::Other(m)
+                    if m.contains("still owes 2 errors") && m.ends_with("(refusing to approve)")),
+                "{err:?}"
+            );
+            assert!(
+                buf.contents().lines().any(|l| l
+                    == "note: TeReGen's copy owes no report_check error; the override was \
+                        not recorded"),
+                "{}",
+                buf.contents()
+            );
+            assert_eq!(approvals(&gitea).await, 0);
+            assert_eq!(
+                document_reads(&teregen.received_requests().await.unwrap(), ID),
+                2
+            );
+            teregen.verify().await;
+        }
+
+        /// A post that fails after the override was recorded is an error, and
+        /// the line stays both on TeReGen and in the loaded document, which
+        /// is left committed. Mutations caught: swallowing the failed post,
+        /// or rolling the record back on it.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_post_that_fails_after_the_record_leaves_the_line() {
+            use wiremock::matchers::path as wpath;
+
+            let gitea = MockServer::start().await;
+            gitea_approving_mounts(&gitea, "abc", 500).await;
+            let teregen = MockServer::start().await;
+            mount_auth_success(&teregen).await;
+            Mock::given(method("GET"))
+                .and(wpath(format!("/reports/{ID}")))
+                .respond_with(with_verdict(Some(Verdict::Passed)))
+                .mount(&teregen)
+                .await;
+            // Stores what it is sent, so the loaded copy is the uploaded one.
+            Mock::given(method("PUT"))
+                .and(wpath(format!("/reports/{ID}")))
+                .respond_with(|r: &wiremock::Request| {
+                    ResponseTemplate::new(202)
+                        .set_body_bytes(r.body.clone())
+                        .insert_header("etag", "\"fresh\"")
+                })
+                .expect(1)
+                .mount(&teregen)
+                .await;
+            let (mut session, _buf, _tmp) = override_session(&gitea, &teregen);
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+
+            let err = Approve
+                .call(
+                    &mut session,
+                    &matches(&Approve, &["--override", "openQA covers it"]),
+                )
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::Other(m) if m.starts_with("gitea approve failed: ")),
+                "{err:?}"
+            );
+            assert_eq!(approvals(&gitea).await, 1);
+            let put = document_put_body(&teregen, ID).await;
+            assert_eq!(
+                untimed(put["comment"].as_str().unwrap()),
+                format!("ok\n\n{OVERRIDDEN}")
+            );
+            let base = session.metadata().base();
+            assert_eq!(
+                untimed(
+                    base.document
+                        .as_ref()
+                        .unwrap()
+                        .comment
+                        .0
+                        .as_deref()
+                        .unwrap()
+                ),
+                format!("ok\n\n{OVERRIDDEN}")
+            );
+            assert!(!base.document_dirty);
+            teregen.verify().await;
+        }
+
+        /// `--reviewer` with `--override` uploads twice, each PUT pinned to
+        /// the etag the one before it left: the loaded copy's, then the
+        /// reviewer upload's. Both records land, then the approval posts.
+        /// Mutations caught: an unconditional PUT (no `If-Match`), reusing
+        /// the loaded etag for the second PUT, or dropping either record.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_reviewer_and_an_override_are_both_recorded_on_pinned_etags() {
+            let gitea = gitea_approving("abc").await;
+            let teregen = teregen_expecting(2).await;
+            let (mut session, _buf, _tmp) = override_session(&gitea, &teregen);
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+
+            Approve
+                .call(
+                    &mut session,
+                    &matches(
+                        &Approve,
+                        &["--reviewer", "alice", "--override", "the suite is flaky"],
+                    ),
+                )
+                .await
+                .unwrap();
+
+            let path = format!("/reports/{ID}");
+            let puts: Vec<_> = teregen
+                .received_requests()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.method.as_str() == "PUT" && r.url.path() == path)
+                .collect();
+            let if_match: Vec<Option<&str>> = puts
+                .iter()
+                .map(|r| r.headers.get("if-match").and_then(|v| v.to_str().ok()))
+                .collect();
+            assert_eq!(if_match, [Some("\"stored\""), Some("\"fresh\"")]);
+            let first: serde_json::Value = serde_json::from_slice(&puts[0].body).unwrap();
+            assert_eq!(
+                first.pointer("/people/reviewer/name"),
+                Some(&"alice".into())
+            );
+            let second: serde_json::Value = serde_json::from_slice(&puts[1].body).unwrap();
+            let comment = untimed(second["comment"].as_str().unwrap());
+            assert!(
+                comment.split("\n\n").last().is_some_and(|p| p
+                    .starts_with("approve --override by tester on <time>: ")
+                    && p.ends_with("): the suite is flaky")),
+                "{comment}"
+            );
+            assert_eq!(approvals(&gitea).await, 1);
+            teregen.verify().await;
+        }
+
+        /// A copy that owes no error, or that the gate refuses for another
+        /// reason, records nothing: the post's own gate decides. Mutations
+        /// caught: recording an override that overrode nothing, or letting it
+        /// through a wrong verdict.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn an_override_records_nothing_unless_the_content_check_refuses() {
+            let gitea = gitea_approving("abc").await;
+            let teregen = teregen_expecting(0).await;
+            let (mut session, buf, _tmp) = override_session(&gitea, &teregen);
+            session.metadata_mut().base_mut().workflow = mtui_types::Workflow::Auto;
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+            Approve
+                .call(
+                    &mut session,
+                    &matches(&Approve, &["--override", "the suite is flaky"]),
+                )
+                .await
+                .unwrap();
+            assert_eq!(approvals(&gitea).await, 1);
+            assert!(
+                buf.contents().lines().any(|l| l
+                    == "note: TeReGen's copy owes no report_check error; the override was \
+                        not recorded"),
+                "{}",
+                buf.contents()
+            );
+            teregen.verify().await;
+
+            let gitea = gitea_approving("abc").await;
+            let teregen = teregen_answering(ID, "slfo", 0, with_verdict(None)).await;
+            let (mut session, _buf, _tmp) = override_session(&gitea, &teregen);
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+            let err = Approve
+                .call(
+                    &mut session,
+                    &matches(&Approve, &["--override", "the suite is flaky"]),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, CommandError::Other(m) if m.contains("has verdict null, not PASSED")),
+                "{err:?}"
+            );
+            assert_eq!(approvals(&gitea).await, 0);
+            teregen.verify().await;
+        }
+
+        /// A cancel during the read the override decides on records and
+        /// posts nothing. Mutation caught: dropping the cancel check.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_cancel_during_the_override_read_records_and_posts_nothing() {
+            let gitea = gitea_approving("abc").await;
+            // The token exists only once the session does; the URLs move below.
+            let placeholder = MockServer::start().await;
+            let (mut session, _buf, _tmp) = override_session(&gitea, &placeholder);
+            let teregen = teregen_answering(
+                ID,
+                "slfo",
+                0,
+                CancelWhileReading(session.cancel_token(), with_verdict(Some(Verdict::Passed))),
+            )
+            .await;
+            session.config.obs_api_url = teregen.uri();
+            session.config.teregen_api_v2 = teregen.uri();
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+
+            let err = Approve
+                .call(
+                    &mut session,
+                    &matches(&Approve, &["--override", "the suite is flaky"]),
+                )
+                .await
+                .unwrap_err();
+
+            assert!(matches!(&err, CommandError::Cancelled(_)), "{err:?}");
+            assert_eq!(approvals(&gitea).await, 0);
+            teregen.verify().await;
+        }
+
+        /// One server playing OBS and TeReGen for an OBS override: `alice` is
+        /// assigned, the copy is `PASSED` but owes the manual sections, the
+        /// document PUT answers `put` and the accept is expected `accepts`
+        /// times. The session is wired to it.
+        async fn obs_override(
+            put: impl wiremock::Respond + 'static,
+            accepts: u64,
+        ) -> (MockServer, Session, tempfile::TempDir) {
+            use wiremock::matchers::path as wpath;
+
+            let server = MockServer::start().await;
+            mount_auth_success(&server).await;
+            let passed =
+                decided_document_json(OBS_ID, "maintenance", Some(Verdict::Passed), Some("ok"));
+            Mock::given(method("GET"))
+                .and(wpath(format!("/reports/{OBS_ID}")))
+                .respond_with(stored(&passed))
+                .mount(&server)
+                .await;
+            Mock::given(method("PUT"))
+                .and(wpath(format!("/reports/{OBS_ID}")))
+                .respond_with(put)
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(wpath("/request/1"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(
+                    "<request id='1'><state name='review'/>\
+                     <review state='accepted' by_group='qam-sle'>\
+                     <history who='alice' when='2020-01-01T00:00:00'>\
+                     <description>Review got accepted</description></history></review>\
+                     <review state='new' by_user='alice'/></request>",
+                ))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(wpath("/request/1"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("<status code='ok'/>"))
+                .expect(accepts)
+                .mount(&server)
+                .await;
+            let (mut session, _buf) = session_with_hosts(OBS_ID, &["h1"], "ok");
+            session.config.obs_api_url = server.uri();
+            session.config.teregen_api_v2 = server.uri();
+            session.config.report_approve_check = true;
+            session.config.report_approve_override_mcp = true;
+            session.config.session_user = "tester".to_owned();
+            session.is_repl = true;
+            let tmp = set_bare_report_wd(&mut session);
+            let base = session.metadata_mut().base_mut();
+            base.workflow = mtui_types::Workflow::Manual;
+            base.document = Some(ReportDocument::from_str(&passed).unwrap());
+            base.document_etag = Some("\"stored\"".to_owned());
+            (server, session, tmp)
+        }
+
+        const OBS_ID: &str = "SUSE:Maintenance:1:1";
+
+        /// The document PUT's success answer.
+        fn put_ok(id: &str, kind: &str) -> ResponseTemplate {
+            ResponseTemplate::new(202)
+                .set_body_string(document_json(id, kind))
+                .insert_header("etag", "\"fresh\"")
+        }
+
+        /// On OBS too the override is committed, then the review accepted.
+        /// Mutation caught: OBS keeping the content check (refused).
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn an_obs_override_records_the_reason_then_accepts_the_review() {
+            let (server, mut session, _tmp) = obs_override(put_ok(OBS_ID, "maintenance"), 1).await;
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &server));
+
+            Approve
+                .call(
+                    &mut session,
+                    &matches(&Approve, &["--override", "openQA covers it"]),
+                )
+                .await
+                .unwrap();
+
+            let put = document_put_body(&server, OBS_ID).await;
+            assert_eq!(
+                untimed(put["comment"].as_str().unwrap()),
+                format!("ok\n\n{OVERRIDDEN}")
+            );
+            server.verify().await;
+        }
+
+        /// What a cancel between the override's record and the post says.
+        const CANCELLED_AFTER_RECORD: &str = "approve stopped after recording the override: \
+                                              the reason is stored on teregen, but no \
+                                              approval was posted";
+
+        /// A cancel arriving while the override is uploaded posts nothing on
+        /// OBS, and says the reason is stored. Mutation caught: dropping the
+        /// cancel check between the record and the post (OBS accepts).
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_cancel_during_an_obs_override_upload_posts_nothing() {
+            let token = tokio_util::sync::CancellationToken::new();
+            let (server, mut session, _tmp) = obs_override(
+                CancelWhileReading(token.clone(), put_ok(OBS_ID, "maintenance")),
+                0,
+            )
+            .await;
+            session.set_cancel_token(token);
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &server));
+
+            let err = Approve
+                .call(
+                    &mut session,
+                    &matches(&Approve, &["--override", "the suite is flaky"]),
+                )
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::Cancelled(m) if m == CANCELLED_AFTER_RECORD),
+                "{err:?}"
+            );
+            server.verify().await;
+        }
+
+        /// The same on Gitea. Mutation caught: dropping that check (Gitea's
+        /// own answers without saying the reason is stored).
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_cancel_during_a_gitea_override_upload_posts_nothing() {
+            use wiremock::matchers::path as wpath;
+
+            let gitea = gitea_approving("abc").await;
+            let teregen = MockServer::start().await;
+            let (mut session, _buf, _tmp) = override_session(&gitea, &teregen);
+            mount_auth_success(&teregen).await;
+            Mock::given(method("GET"))
+                .and(wpath(format!("/reports/{ID}")))
+                .respond_with(with_verdict(Some(Verdict::Passed)))
+                .mount(&teregen)
+                .await;
+            Mock::given(method("PUT"))
+                .and(wpath(format!("/reports/{ID}")))
+                .respond_with(CancelWhileReading(
+                    session.cancel_token(),
+                    put_ok(ID, "slfo"),
+                ))
+                .expect(1)
+                .mount(&teregen)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+
+            let err = Approve
+                .call(
+                    &mut session,
+                    &matches(&Approve, &["--override", "the suite is flaky"]),
+                )
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::Cancelled(m) if m == CANCELLED_AFTER_RECORD),
+                "{err:?}"
+            );
+            assert_eq!(approvals(&gitea).await, 0);
+            teregen.verify().await;
+        }
+
+        /// A verdict refusal read during a cancel outranks the cancel.
+        /// Mutation caught: checking the cancel before the refusal.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_refusal_outranks_a_cancel_during_the_override_read() {
+            let gitea = gitea_approving("abc").await;
+            let placeholder = MockServer::start().await;
+            let (mut session, _buf, _tmp) = override_session(&gitea, &placeholder);
+            let teregen = teregen_answering(
+                ID,
+                "slfo",
+                0,
+                CancelWhileReading(session.cancel_token(), with_verdict(None)),
+            )
+            .await;
+            session.config.obs_api_url = teregen.uri();
+            session.config.teregen_api_v2 = teregen.uri();
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+
+            let err = Approve
+                .call(
+                    &mut session,
+                    &matches(&Approve, &["--override", "the suite is flaky"]),
+                )
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::Other(m)
+                    if m.contains("has verdict null, not PASSED")),
+                "{err:?}"
+            );
+            assert_eq!(approvals(&gitea).await, 0);
+            teregen.verify().await;
+        }
+
+        /// The `PASSED` copy with `testing` filled as `edit` says.
+        fn loaded_with(edit: impl FnOnce(&mut serde_json::Value)) -> ReportDocument {
+            let mut doc: serde_json::Value =
+                serde_json::from_str(&warnings_only(ID, "slfo")).unwrap();
+            edit(&mut doc);
+            ReportDocument::from_str(&doc.to_string()).unwrap()
+        }
+
+        /// The recorded line names the errors of the document it uploads,
+        /// not those of the copy it read. Mutation caught: naming the read
+        /// copy's two missing sections.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn the_override_names_the_errors_of_the_document_it_uploads() {
+            let gitea = gitea_approving("abc").await;
+            let teregen = teregen_expecting(1).await;
+            let (mut session, _buf, _tmp) = override_session(&gitea, &teregen);
+            session.metadata_mut().base_mut().document = Some(loaded_with(|_| {}));
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+
+            Approve
+                .call(
+                    &mut session,
+                    &matches(&Approve, &["--override", "the suite is flaky"]),
+                )
+                .await
+                .unwrap();
+
+            let put = document_put_body(&teregen, ID).await;
+            assert_eq!(
+                untimed(put["comment"].as_str().unwrap()),
+                "ok\n\napprove --override by tester on <time>: approving over 1 report_check \
+                 errors (missing-section /testing/regression): the suite is flaky"
+            );
+            teregen.verify().await;
+        }
+
+        /// A loaded document owing none of the read copy's errors is not that
+        /// copy: refused before anything is recorded or posted. Mutation
+        /// caught: recording an override of nothing.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn an_override_of_a_copy_other_than_the_loaded_one_records_nothing() {
+            let gitea = gitea_approving("abc").await;
+            let teregen = teregen_expecting(0).await;
+            let (mut session, _buf, _tmp) = override_session(&gitea, &teregen);
+            session.metadata_mut().base_mut().document = Some(loaded_with(|doc| {
+                doc["testing"]["regression"] =
+                    serde_json::json!({"verdict": "PASSED", "comment": "ran the suite"});
+            }));
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+
+            let err = Approve
+                .call(
+                    &mut session,
+                    &matches(&Approve, &["--override", "the suite is flaky"]),
+                )
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::Other(m)
+                    if m.contains("it is not the copy loaded")),
+                "{err:?}"
+            );
+            assert_eq!(approvals(&gitea).await, 0);
+            teregen.verify().await;
+        }
+
+        /// Past five findings the line counts the rest, after the user and
+        /// the UTC time. Mutations caught: naming every finding, miscounting
+        /// the rest, or dropping the actor or the time.
+        #[test]
+        fn an_override_line_names_five_findings_and_counts_the_rest() {
+            let finding = |n: usize| Finding {
+                code: mtui_types::report_document::check::FindingCode::Unanswered,
+                pointer: format!("/issues/bsc#{n}/comment"),
+                message: "not answered".to_owned(),
+            };
+            let findings: Vec<Finding> = (1..=7).map(finding).collect();
+            assert_eq!(
+                OverrideLine::new(&findings, "why", "alice", false, 1_700_000_000).text(),
+                "approve --override by alice on Tuesday, 14.11.2023 22:13 UTC: approving over \
+                 7 report_check errors (unanswered /issues/bsc#1/comment, unanswered \
+                 /issues/bsc#2/comment, unanswered /issues/bsc#3/comment, unanswered \
+                 /issues/bsc#4/comment, unanswered /issues/bsc#5/comment, and 2 more): why"
+            );
+        }
+
+        /// A re-run appends the same override once, whatever its time, and
+        /// hands back the paragraph it kept; a paragraph that merely contains
+        /// the line, another reason that extends this one (`why` after `why
+        /// not`), another user or the other surface (`via mcp`) is a
+        /// paragraph of its own. Mutations caught: dropping the dedupe,
+        /// matching by substring, returning the new line instead of the
+        /// stored one, or ignoring the surface.
+        #[test]
+        fn the_override_line_is_appended_once() {
+            let finding = Finding {
+                code: mtui_types::report_document::check::FindingCode::Unanswered,
+                pointer: "/issues/bsc#1/comment".to_owned(),
+                message: "not answered".to_owned(),
+            };
+            let line = |reason: &str, user: &str, mcp: bool, now: i64| {
+                OverrideLine::new(std::slice::from_ref(&finding), reason, user, mcp, now)
+            };
+            let mut doc = ReportDocument::from_str(&decided_document_json(
+                ID,
+                "slfo",
+                Some(Verdict::Passed),
+                Some("ok\n"),
+            ))
+            .unwrap();
+            let why_not = line("why not", "alice", false, 0);
+            assert_eq!(append_to_comment(&mut doc, &why_not), None);
+            assert_eq!(
+                append_to_comment(&mut doc, &line("why not", "alice", false, 3_600)),
+                Some(why_not.text())
+            );
+            append_to_comment(&mut doc, &line("why", "alice", false, 0));
+            append_to_comment(&mut doc, &line("why", "bob", false, 0));
+            assert_eq!(
+                append_to_comment(&mut doc, &line("why", "bob", true, 0)),
+                None
+            );
+            append_to_comment(&mut doc, &line("why", "bob", true, 60));
+            let quoted = format!("quoted: {}", line("again", "alice", false, 0).text());
+            doc.comment = Req(Some(format!("{}\n\n{quoted}", doc.comment.0.unwrap())));
+            append_to_comment(&mut doc, &line("again", "alice", false, 0));
+            assert_eq!(
+                doc.comment.0.as_deref(),
+                Some(
+                    [
+                        "ok".to_owned(),
+                        why_not.text(),
+                        line("why", "alice", false, 0).text(),
+                        line("why", "bob", false, 0).text(),
+                        line("why", "bob", true, 0).text(),
+                        quoted,
+                        line("again", "alice", false, 0).text(),
+                    ]
+                    .join("\n\n")
+                    .as_str()
+                )
+            );
+            assert!(
+                line("why", "bob", true, 0)
+                    .text()
+                    .starts_with("approve --override via mcp by bob on ")
+            );
+        }
+
+        /// The three ways a record fails, as approve's refusals. Mutation
+        /// caught: losing the "already stored" in the artifacts case.
+        #[test]
+        fn a_failed_record_maps_to_its_refusal() {
+            use crate::commands::commit::RecordError;
+
+            let refused = record_error(RecordError::Refused(CommandError::Other("stale".into())));
+            assert!(matches!(&refused, CommandError::Other(m) if m == "stale"));
+            let upload = record_error(RecordError::Upload(CommandError::Other("412".into())));
+            assert!(matches!(&upload, CommandError::Other(m)
+                if m == "failed to record the override on teregen, not approving: 412"));
+            let artifacts = record_error(RecordError::ArtifactsFailed(2));
+            assert!(matches!(&artifacts, CommandError::Other(m)
+                if m == "2 artifact upload(s) failed, not approving; the override is already \
+                         stored on teregen, run commit to retry the artifacts, then re-run \
+                         approve"));
+        }
+
+        /// Without `approve_check` and `--override`, `approve` is as before:
+        /// one read, no write to TeReGen, one LGTM and one line.
+        #[tokio::test]
+        async fn without_approve_check_approve_is_unchanged() {
+            let gitea = gitea_approving("abc").await;
+            let teregen = teregen_expecting(0).await;
+            let (mut session, buf, _tmp) = override_session(&gitea, &teregen);
+            session.config.report_approve_check = false;
+
+            Approve
+                .call(&mut session, &matches(&Approve, &[]))
+                .await
+                .unwrap();
+
+            assert_eq!(buf.contents(), "approved SUSE:SLFO:1.2:5\n");
+            assert_eq!(approvals(&gitea).await, 1);
+            let requests = teregen.received_requests().await.unwrap();
+            assert_eq!(document_reads(&requests, ID), 1);
+            assert_eq!(requests.len(), 1);
         }
 
         /// Warnings never refuse: a copy whose only finding is an install row

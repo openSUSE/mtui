@@ -82,7 +82,7 @@ async fn commit_document(session: &mut Session, client: &TeregenV2) -> CommandRe
         .document
         .as_ref()
         .ok_or(CommandError::NoDocument)?;
-    let line = check_line(local_findings(session, doc).map(|f| Tally::of(&f)));
+    let line = document_check_line(session, doc);
     let summary = upload_and_report(session, client).await?;
     session.display.println(&line);
     session
@@ -98,10 +98,16 @@ async fn commit_document(session: &mut Session, client: &TeregenV2) -> CommandRe
     Ok(())
 }
 
-/// `report_check: <n> errors, <m> warnings` for the committed document, the
-/// nouns plural whatever the count so the line matches one pattern, or why the
-/// check could not run. Never refuses: committing an unfinished report is
-/// normal.
+/// [`check_line`] for `doc`, the loaded document, checked as `report_check`
+/// checks the local copy.
+pub(crate) fn document_check_line(session: &Session, doc: &ReportDocument) -> String {
+    check_line(local_findings(session, doc).map(|f| Tally::of(&f)))
+}
+
+/// `report_check: <n> errors, <m> warnings` for the committed or exported
+/// document, the nouns plural whatever the count so the line matches one
+/// pattern, or why the check could not run. Never refuses: committing or
+/// exporting an unfinished report is normal.
 fn check_line(tally: Result<Tally, ReportCheckError>) -> String {
     match tally {
         Ok(t) => format!("report_check: {} errors, {} warnings", t.errors, t.warnings),

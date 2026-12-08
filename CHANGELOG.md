@@ -10,6 +10,29 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `approve` takes `--override <reason>` for a report that `[report]
+  approve_check` refuses: when TeReGen's copy owes `report_check` errors
+  (and only then), the line `approve --override [via mcp ]by <user> on <UTC
+  time>: approving over <n> report_check errors (<code> <pointer>, ...):
+  <reason>`, naming the session user (`via mcp` for an MCP session) and the
+  errors of the loaded document it uploads, is appended to the report's top
+  `comment` and committed, then the approval is posted. A failed record, or
+  a cancel after it, posts nothing; a post that fails after it leaves the
+  line. A re-run appends the line again only when the user, the surface, the
+  reason or the errors changed, not for its time; otherwise it prints
+  `approve_check override already recorded: <stored line>` and, when
+  TeReGen still holds the loaded copy and the report directory holds no
+  artifact, uploads nothing; otherwise it uploads the copy and every
+  artifact again, as `commit` does, and approves only once all are stored,
+  so a re-run after a failed artifact upload retries it. The verdict must
+  still be `PASSED`; with `approve_check` off, a reason of fewer than 10
+  non-space characters or over 500 characters or one holding `{{log:`, or
+  on a Product Increment `--override` is refused before anything is sent.
+  An MCP session may pass `override` only with the new opt-in key `[report]
+  approve_override_mcp = true` (off by default; the REPL does not read it);
+  off, it is refused before anything is sent, naming the key. Without
+  `--override`, `approve` is unchanged. **MCP schema note:** the `approve`
+  tool gains an optional string `override`.
 - `report_check` gains three policy warnings: `softfail-unexplained` (an
   openQA softfail in an evidence field whose paragraph does not name its
   module and its reason), `leftover-unchecked` (a package the update added
@@ -371,6 +394,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   checkout's `source.diff` and names that file when a package pull request has
   moved past it. **MCP note:** both tools' descriptions changed with their
   help text; no property changed (#893).
+- `export` prints `commit`'s `report_check: <n> errors, <m> warnings` line
+  for the document as exported (or `report_check: could not run (<why>)`),
+  before its other summary lines, and still succeeds whatever it counts.
+  **MCP note:** the `export` result gains that line.
+- `report_check` fails when the copy it checked owes an error: it still
+  prints the whole report (or the whole `--json` object) first, then fails
+  with `report_check: the copy checked owes <n> errors`. Warnings and notes
+  alone keep it successful. Before, it succeeded whenever it ran. **MCP
+  note:** such a `report_check` call is now an error result whose text is the
+  report followed by that line; with `json` the object comes first, whole,
+  and the line follows it.
 - `uninstall` now runs the removal guard on transactional hosts (SL Micro,
   transactional SLES 16) too: a `zypper -x -n --no-refresh rm --dry-run` on
   the booted root, run only when the booted snapshot is the btrfs default one,
