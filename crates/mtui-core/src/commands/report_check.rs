@@ -34,7 +34,8 @@ const MESSAGE_LIMIT: usize = 300;
 /// Lists what the report document still owes: unanswered fields, missing
 /// sections, contradicting verdicts (errors) and rows only the tester can
 /// explain (warnings). Reads the loaded document, or with `--source server`
-/// TeReGen's stored copy, the one `approve` reads.
+/// TeReGen's stored copy, the one `approve` reads. Fails, after printing the
+/// whole report, when the copy owes an error; warnings and notes alone pass.
 pub struct ReportCheck;
 
 /// Which copy of the document is checked.
@@ -269,7 +270,13 @@ impl Command for ReportCheck {
                 session.display.println(&line);
             }
         }
-        Ok(())
+        // Plural whatever the count, like `commit`'s line: one pattern to match.
+        match outcome.tally.errors {
+            0 => Ok(()),
+            n => Err(CommandError::Other(format!(
+                "report_check: the copy checked owes {n} errors"
+            ))),
+        }
     }
 }
 
@@ -690,10 +697,53 @@ mod tests {
         serde_json::from_str(buf.contents().trim()).unwrap()
     }
 
+    /// Runs a check of a copy that owes `errors` errors: it fails, naming
+    /// them, and only after printing.
+    async fn run_owing(session: &mut Session, argv: &[&str], errors: &str) {
+        let err = run(session, argv).await.unwrap_err();
+        let want = format!("report_check: the copy checked owes {errors}");
+        assert!(
+            matches!(&err, CommandError::Other(m) if *m == want),
+            "{err:?}"
+        );
+    }
+
+    /// An error fails the command, after the whole listing is printed.
+    /// Mutations caught: succeeding on an error (no `Err`), or failing before
+    /// printing (an empty buffer).
+    #[tokio::test]
+    async fn a_report_owing_an_error_fails_after_printing_all_of_it() {
+        let (mut s, buf) = session(Some(parse(MAINTENANCE_OBS)), Workflow::Auto);
+        run_owing(&mut s, &[], "8 errors").await;
+        let out = buf.contents();
+        assert!(
+            out.starts_with("report_check (local copy, auto workflow): 8 errors"),
+            "{out}"
+        );
+        assert_eq!(out.lines().count(), 9, "{out}");
+
+        let (mut s, buf) = session(Some(parse(MAINTENANCE_OBS)), Workflow::Auto);
+        run_owing(&mut s, &["--json"], "8 errors").await;
+        let out = json_out(&buf);
+        assert_eq!(out["ok"], false);
+        assert_eq!(out["listed"], 8);
+        assert_eq!(out["findings"].as_array().unwrap().len(), 8);
+    }
+
+    /// One error fails as many do, in the one plural pattern; warnings and
+    /// notes alone succeed (see `a_local_check_without_an_install_log_warns`).
+    #[tokio::test]
+    async fn one_owed_error_keeps_the_plural_pattern() {
+        let mut v = answered();
+        v["verdict"] = Value::Null;
+        let (mut s, _buf) = session(Some(parse(&v.to_string())), Workflow::Auto);
+        run_owing(&mut s, &[], "1 errors").await;
+    }
+
     #[tokio::test]
     async fn a_generated_report_lists_its_open_answers_summary_first() {
         let (mut s, buf) = session(Some(parse(MAINTENANCE_OBS)), Workflow::Auto);
-        run(&mut s, &[]).await.unwrap();
+        run_owing(&mut s, &[], "8 errors").await;
         let out = buf.contents();
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(
@@ -746,7 +796,7 @@ mod tests {
         let (mut s, buf) = session(Some(parse(MAINTENANCE_OBS)), Workflow::Auto);
         s.metadata_mut().base_mut().document_etag = Some("\"e1\"".to_owned());
         s.metadata_mut().base_mut().document_dirty = true;
-        run(&mut s, &["--json"]).await.unwrap();
+        run(&mut s, &["--json"]).await.unwrap_err();
         let out = json_out(&buf);
         assert_eq!(out["etag"], Value::Null);
         assert_eq!(out["dirty"], true);
@@ -833,7 +883,7 @@ mod tests {
             v["issues"][format!("bsc#{}", n + 1)] = issue.clone();
         }
         let (mut s, buf) = session(Some(parse(&v.to_string())), Workflow::Auto);
-        run(&mut s, &["--json"]).await.unwrap();
+        run(&mut s, &["--json"]).await.unwrap_err();
         let out = json_out(&buf);
         let total = 8 + 30 * 3;
         assert_eq!(out["errors"], total);
@@ -845,7 +895,7 @@ mod tests {
         );
 
         let (mut s, buf) = session(Some(parse(&v.to_string())), Workflow::Auto);
-        run(&mut s, &[]).await.unwrap();
+        run(&mut s, &[]).await.unwrap_err();
         let text = buf.contents();
         assert_eq!(
             text.lines().last(),
@@ -975,9 +1025,13 @@ mod tests {
             .await;
             let (mut s, buf) = server_session(&server.uri()).await;
             s.metadata_mut().base_mut().workflow = workflow;
-            run(&mut s, &["--source", "server", "--json"])
-                .await
-                .unwrap();
+            // The server copy owing an error fails the command too.
+            let argv = ["--source", "server", "--json"];
+            if workflow == Workflow::Manual {
+                run_owing(&mut s, &argv, "2 errors").await;
+            } else {
+                run(&mut s, &argv).await.unwrap();
+            }
             let out = json_out(&buf);
             let missing: Vec<&Value> = out["findings"]
                 .as_array()
@@ -1265,7 +1319,7 @@ mod tests {
         .await;
         let (mut s, buf) = server_session(&server.uri()).await;
         s.metadata_mut().base_mut().document_dirty = true;
-        run(&mut s, &["--source", "server"]).await.unwrap();
+        run(&mut s, &["--source", "server"]).await.unwrap_err();
         let out = buf.contents();
         let lines: Vec<&str> = out.lines().collect();
         assert!(
@@ -1351,7 +1405,7 @@ mod tests {
         ] {
             let v = with_regression(|t| t.replacen(from, to, 1));
             let (mut s, buf, _wd) = session_with_protocol(&v).await;
-            run(&mut s, &["--json"]).await.unwrap();
+            run(&mut s, &["--json"]).await.unwrap_err();
             let out = json_out(&buf);
             assert_eq!(out["ok"], false, "{name}: {out}");
             assert_eq!(
@@ -1410,7 +1464,7 @@ mod tests {
             )
         });
         let (mut s, buf, _wd) = session_with_protocol(&v).await;
-        run(&mut s, &["--json"]).await.unwrap();
+        run(&mut s, &["--json"]).await.unwrap_err();
         let out = json_out(&buf);
         assert_eq!(out["ok"], false, "{out}");
         assert_eq!(

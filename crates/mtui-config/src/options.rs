@@ -394,6 +394,7 @@ pub(crate) struct SlackSection {
 #[serde(default)]
 pub(crate) struct ReportSection {
     pub approve_check: Option<bool>,
+    pub approve_override_mcp: Option<bool>,
 }
 
 /// `[lint]` table — what `report_check` accepts as a stated gap.
@@ -529,6 +530,7 @@ impl RawConfig {
         take!(slack, poll_interval);
         take!(slack, watch_timeout);
         take!(report, approve_check);
+        take!(report, approve_override_mcp);
         take!(lint, accepted_gap_arches);
         take!(lock, reap_stale);
         take!(lock, stale_age);
@@ -685,6 +687,8 @@ pub struct Config {
     /// Whether `approve` refuses while TeReGen's copy of the report document
     /// has a `report_check` error. Opt-in.
     pub report_approve_check: bool,
+    /// Whether an MCP session may pass `approve --override`. Opt-in.
+    pub report_approve_override_mcp: bool,
 
     // [lint]
     /// Architectures whose test-platform slots `report_check` reports as a
@@ -840,6 +844,7 @@ impl Default for Config {
             slack_poll_interval: 120,
             slack_watch_timeout: 3600,
             report_approve_check: false,
+            report_approve_override_mcp: false,
             lint_accepted_gap_arches: Vec::new(),
             target_tempdir: PathBuf::from("/tmp"),
             target_protected_packages: Vec::new(),
@@ -1033,6 +1038,10 @@ impl Config {
                 d.slack_watch_timeout
             ),
             report_approve_check: raw.report.approve_check.unwrap_or(d.report_approve_check),
+            report_approve_override_mcp: raw
+                .report
+                .approve_override_mcp
+                .unwrap_or(d.report_approve_override_mcp),
             lint_accepted_gap_arches: raw
                 .lint
                 .accepted_gap_arches
@@ -1369,6 +1378,15 @@ pub(crate) mod tests {
         let mut merged = RawConfig::default();
         merged.merge(raw);
         assert!(Config::from_raw(merged).report_approve_check);
+    }
+
+    #[test]
+    fn the_mcp_override_is_off_until_explicitly_enabled() {
+        assert!(!Config::default().report_approve_override_mcp);
+        let raw: RawConfig = toml::from_str("[report]\napprove_override_mcp = true\n").unwrap();
+        let mut merged = RawConfig::default();
+        merged.merge(raw);
+        assert!(Config::from_raw(merged).report_approve_override_mcp);
     }
 
     #[test]

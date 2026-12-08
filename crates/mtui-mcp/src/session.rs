@@ -2791,6 +2791,7 @@ mod tests {
             guard.prompter().is_none(),
             "MCP session must have no prompter"
         );
+        assert!(!guard.is_repl, "approve --override's MCP opt-in keys on it");
     }
 
     /// `whoami` returns the same banner the REPL prints, via the shared engine.

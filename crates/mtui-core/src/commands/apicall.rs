@@ -54,6 +54,15 @@ pub(crate) fn approve_content_check(session: &Session) -> Option<mtui_types::Wor
         .then(|| session.metadata().workflow())
 }
 
+/// An unauthenticated TeReGen v2 client on the session's HTTP client, for
+/// reading the report document the verdict gate judges.
+pub(crate) fn teregen_reader(session: &Session) -> Result<TeregenV2, CommandError> {
+    let http = session
+        .http_client()
+        .map_err(|e| CommandError::Other(format!("could not build TeReGen client: {e}")))?;
+    Ok(TeregenV2::with_client(http, &session.config.teregen_api_v2))
+}
+
 /// The report-document verdict gate on a Gitea pull request: TeReGen's copy,
 /// read immediately before posting, must allow `decision`.
 pub(crate) async fn require_gitea_verdict(
@@ -61,17 +70,25 @@ pub(crate) async fn require_gitea_verdict(
     rrid: &RequestReviewID,
     decision: Decision,
 ) -> Result<(), CommandError> {
-    if !gates_on_report_document(rrid) {
-        return Ok(());
-    }
-    let http = session
-        .http_client()
-        .map_err(|e| CommandError::Other(format!("could not build TeReGen client: {e}")))?;
-    let v2 = TeregenV2::with_client(http, &session.config.teregen_api_v2);
     let check = match decision {
         Decision::Approve => approve_content_check(session),
         Decision::Reject => None,
     };
+    require_gitea_verdict_checked(session, rrid, decision, check).await
+}
+
+/// [`require_gitea_verdict`] with the content check given: `approve
+/// --override` posts with none once it has recorded why.
+pub(crate) async fn require_gitea_verdict_checked(
+    session: &mut Session,
+    rrid: &RequestReviewID,
+    decision: Decision,
+    check: Option<mtui_types::Workflow>,
+) -> Result<(), CommandError> {
+    if !gates_on_report_document(rrid) {
+        return Ok(());
+    }
+    let v2 = teregen_reader(session)?;
     verdict_gate(&v2, rrid, decision, check)
         .await
         .map_err(|refusal| {
