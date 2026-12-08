@@ -369,8 +369,8 @@ pub(crate) fn stale_hash_gate(session: &Session, allow_stale: bool) -> Result<()
 /// Refuses, before any I/O, to drop `rrid`'s document edits that no `commit`
 /// has uploaded, unless `discard_authored` is set.
 ///
-/// A report that cannot be read (held by another dispatch) refuses too: a
-/// contended read must never pass as clean.
+/// A report that cannot be read (held by another dispatch) refuses as
+/// [`CommandError::TemplateBusy`]: a contended read must never pass as clean.
 pub(crate) fn document_edits_guard(
     session: &Session,
     rrid: &str,
@@ -385,9 +385,7 @@ pub(crate) fn document_edits_guard(
             "{rrid} has document edits not yet committed; run `commit` first, \
              or pass --discard-authored"
         ))),
-        None => Err(CommandError::Other(format!(
-            "cannot check {rrid} for uncommitted document edits; retry"
-        ))),
+        None => Err(CommandError::TemplateBusy(rrid.to_owned())),
     }
 }
 
@@ -396,7 +394,7 @@ pub(crate) fn document_edits_guard(
 /// Gitea alike, reads the server's copy, so it would act on a verdict nobody
 /// else can see.
 ///
-/// A report that cannot be read refuses too, as in [`document_edits_guard`].
+/// A report that cannot be read refuses as busy, as in [`document_edits_guard`].
 pub(crate) fn uncommitted_report_guard(
     session: &Session,
     rrid: &str,
@@ -409,9 +407,7 @@ pub(crate) fn uncommitted_report_guard(
              run `commit` first, or pass --reviewer NAME (who reviewed this report) to record \
              them and upload"
         ))),
-        None => Err(CommandError::Other(format!(
-            "cannot check {rrid} for uncommitted document edits; retry"
-        ))),
+        None => Err(CommandError::TemplateBusy(rrid.to_owned())),
     }
 }
 
@@ -1465,7 +1461,7 @@ mod tests {
 
         let err = document_edits_guard(&session, "SUSE:Maintenance:2:2", false).unwrap_err();
         assert!(
-            matches!(&err, CommandError::Other(m) if m.contains("retry")),
+            matches!(&err, CommandError::TemplateBusy(r) if r == "SUSE:Maintenance:2:2"),
             "{err:?}"
         );
     }
@@ -1500,7 +1496,7 @@ mod tests {
         let err =
             uncommitted_report_guard(&session, "SUSE:Maintenance:2:2", "approve").unwrap_err();
         assert!(
-            matches!(&err, CommandError::Other(m) if m.contains("retry")),
+            matches!(&err, CommandError::TemplateBusy(r) if r == "SUSE:Maintenance:2:2"),
             "{err:?}"
         );
     }

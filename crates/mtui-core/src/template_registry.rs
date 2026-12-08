@@ -23,6 +23,7 @@ use mtui_hosts::get_arbiter;
 use mtui_testreport::TestReport;
 use tokio::sync::Mutex;
 
+use crate::error::CommandError;
 use crate::session::HOST_CLOSE_TIMEOUT;
 
 /// A loaded report behind its own lock.
@@ -124,21 +125,27 @@ impl TemplateRegistry {
     /// hosts are released before the new one is stored, or both leak. A new RRID
     /// is a plain [`add`](Self::add). Returns the old report's per-host teardown
     /// failures (empty for a new insert).
+    ///
+    /// # Errors
+    ///
+    /// [`CommandError::TemplateBusy`] when the old entry stays locked past the
+    /// close budget: the old report stays loaded, untouched, and `report` is
+    /// dropped.
     pub(crate) async fn add_or_replace(
         &mut self,
         report: Box<dyn TestReport + Send + Sync>,
-    ) -> RemoveReport {
+    ) -> Result<RemoveReport, CommandError> {
         let rrid = report.id();
         if rrid.is_empty() {
-            return RemoveReport::default();
+            return Ok(RemoveReport::default());
         }
         let removed = if self.entries.contains_key(&rrid) {
-            self.teardown(&rrid).await
+            self.teardown(&rrid).await?
         } else {
             RemoveReport::default()
         };
         self.add(report);
-        removed
+        Ok(removed)
     }
 
     /// Releases `rrid`'s async ownership, closes its hosts, then drops it.
@@ -146,25 +153,34 @@ impl TemplateRegistry {
     /// The bounded teardown the REPL `quit` runs:
     /// [`release_pool_claims`](mtui_testreport::TestReport::release_pool_claims)
     /// then [`HostsGroup::close`](mtui_hosts::HostsGroup)`(None)`, each under
-    /// `remove_close_timeout`; the close retries a hung release, so a removal can
-    /// take twice the budget. Only then is the entry dropped and, if active, the
+    /// `remove_close_timeout`, after waiting up to that budget for the entry
+    /// itself; the close retries a hung release, so a removal can take three
+    /// times the budget. Only then is the entry dropped and, if active, the
     /// pointer repointed, so a reader never sees a half-torn-down active report.
     /// A no-op if `rrid` is absent. Returns the hosts whose release did not
     /// finish, per-host failures and stragglers.
-    pub async fn remove(&mut self, rrid: &str) -> RemoveReport {
+    ///
+    /// # Errors
+    ///
+    /// [`CommandError::TemplateBusy`] when another holder keeps the entry
+    /// locked past the close budget. Nothing was released then, so the report
+    /// stays loaded, and the active pointer unchanged, for a later retry.
+    pub async fn remove(&mut self, rrid: &str) -> Result<RemoveReport, CommandError> {
         if !self.entries.contains_key(rrid) {
-            return RemoveReport::default();
+            return Ok(RemoveReport::default());
         }
         self.teardown(rrid).await
     }
 
     /// Shared body of [`remove`](Self::remove) and
     /// [`add_or_replace`](Self::add_or_replace); assumes `rrid` is loaded.
-    async fn teardown(&mut self, rrid: &str) -> RemoveReport {
+    async fn teardown(&mut self, rrid: &str) -> Result<RemoveReport, CommandError> {
         let mut result = RemoveReport::default();
         let timeout = remove_close_timeout();
         if let Some(entry) = self.entries.get(rrid).cloned() {
-            let mut report = entry.lock().await;
+            let Ok(mut report) = tokio::time::timeout(timeout, entry.lock_owned()).await else {
+                return Err(CommandError::TemplateBusy(rrid.to_owned()));
+            };
             // Before disconnecting; a no-op without pooling.
             result.release_unfinished = report.release_pool_claims(timeout).await;
             let secs = timeout.as_secs();
@@ -190,7 +206,7 @@ impl TemplateRegistry {
         if self.active.as_deref() == Some(rrid) {
             self.active = self.entries.keys().next().cloned();
         }
-        result
+        Ok(result)
     }
 
     /// Returns a cloned handle (lockable [`ReportEntry`]) for `rrid`, or `None`
@@ -277,7 +293,7 @@ impl TemplateRegistry {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use mtui_hosts::{MockConnection, Owner, Target};
@@ -291,8 +307,9 @@ mod tests {
     /// `u64::MAX` means the production [`HOST_CLOSE_TIMEOUT`]. Serialised by
     /// [`CLOSE_TIMEOUT_LOCK`] so a shrunk budget never leaks into a concurrent
     /// test (the whole suite shares one process).
-    static CLOSE_TIMEOUT_MS: AtomicU64 = AtomicU64::new(u64::MAX);
-    static CLOSE_TIMEOUT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(crate) static CLOSE_TIMEOUT_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+    pub(crate) static CLOSE_TIMEOUT_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
 
     pub(super) fn close_timeout_override() -> Duration {
         match CLOSE_TIMEOUT_MS.load(Ordering::SeqCst) {
@@ -314,7 +331,7 @@ mod tests {
     #[tokio::test]
     async fn remove_absent_is_a_noop() {
         let mut reg = registry();
-        let removed = reg.remove("SUSE:Maintenance:9:9").await;
+        let removed = reg.remove("SUSE:Maintenance:9:9").await.expect("not busy");
         assert!(removed.failed.is_empty());
         assert!(removed.stragglers.is_empty());
         assert!(reg.is_empty());
@@ -328,13 +345,13 @@ mod tests {
         assert_eq!(reg.active_rrid(), Some("SUSE:Maintenance:1:1"));
 
         // Removing the active template promotes the survivor.
-        let removed = reg.remove("SUSE:Maintenance:1:1").await;
+        let removed = reg.remove("SUSE:Maintenance:1:1").await.expect("not busy");
         assert!(removed.failed.is_empty());
         assert!(!reg.contains("SUSE:Maintenance:1:1"));
         assert_eq!(reg.active_rrid(), Some("SUSE:Maintenance:2:2"));
 
         // Removing the last empties the registry and clears active.
-        reg.remove("SUSE:Maintenance:2:2").await;
+        reg.remove("SUSE:Maintenance:2:2").await.expect("not busy");
         assert!(reg.is_empty());
         assert_eq!(reg.active_rrid(), None);
     }
@@ -367,7 +384,7 @@ mod tests {
         );
         let arbiter = mtui_hosts::get_arbiter();
 
-        reg.remove("SUSE:Maintenance:1:1").await;
+        reg.remove("SUSE:Maintenance:1:1").await.expect("not busy");
 
         assert!(arbiter.owner_of("arb-remove-h1").is_none());
         assert!(arbiter.owner_of("arb-remove-h2").is_none());
@@ -388,7 +405,7 @@ mod tests {
         );
         reg.add(fake_report_from_base(base));
 
-        let removed = reg.remove("SUSE:Maintenance:1:1").await;
+        let removed = reg.remove("SUSE:Maintenance:1:1").await.expect("not busy");
         assert!(!reg.contains("SUSE:Maintenance:1:1"), "removal completes");
         assert_eq!(removed.failed.len(), 1, "the failing host is named");
         assert_eq!(removed.failed[0].0, "bad");
@@ -417,7 +434,8 @@ mod tests {
         let removed =
             tokio::time::timeout(Duration::from_secs(5), reg.remove("SUSE:Maintenance:1:1"))
                 .await
-                .expect("remove must return despite the wedged host");
+                .expect("remove must return despite the wedged host")
+                .expect("not busy");
         assert!(start.elapsed() < Duration::from_secs(5));
         assert!(!reg.contains("SUSE:Maintenance:1:1"), "removal completes");
         assert_eq!(removed.stragglers, vec!["wedged".to_owned()]);
@@ -461,12 +479,80 @@ mod tests {
         let removed =
             tokio::time::timeout(Duration::from_secs(5), reg.remove("SUSE:Maintenance:1:1"))
                 .await
-                .expect("remove must return despite the hung release");
+                .expect("remove must return despite the hung release")
+                .expect("not busy");
         assert!(!reg.contains("SUSE:Maintenance:1:1"), "removal completes");
         // Catches a zero budget: the healthy release is then named unfinished too.
         assert_eq!(removed.release_unfinished, vec!["hung".to_owned()]);
         assert!(good.is_closed(), "good: still closed");
         CLOSE_TIMEOUT_MS.store(u64::MAX, Ordering::SeqCst);
+    }
+
+    /// An entry another holder keeps locked past the budget is refused as
+    /// busy and left loaded, rather than waited on forever or dropped with
+    /// its hosts unreleased.
+    #[tokio::test]
+    async fn remove_and_replace_refuse_an_entry_held_past_the_budget() {
+        let _guard = CLOSE_TIMEOUT_LOCK.lock().await;
+        CLOSE_TIMEOUT_MS.store(50, Ordering::SeqCst);
+        let mut reg = registry();
+        reg.add(fake_report("SUSE:Maintenance:1:1", &["h1"], "ok"));
+        reg.add(fake_report("SUSE:Maintenance:2:2", &["h2"], "ok"));
+        let held = reg
+            .handle("SUSE:Maintenance:1:1")
+            .expect("loaded")
+            .lock_owned()
+            .await;
+
+        let removed =
+            tokio::time::timeout(Duration::from_secs(5), reg.remove("SUSE:Maintenance:1:1"))
+                .await
+                .expect("remove must return despite the held entry");
+        assert!(
+            matches!(removed, Err(CommandError::TemplateBusy(ref r)) if r == "SUSE:Maintenance:1:1")
+        );
+        let replaced = tokio::time::timeout(
+            Duration::from_secs(5),
+            reg.add_or_replace(fake_report("SUSE:Maintenance:1:1", &["h3"], "ok")),
+        )
+        .await
+        .expect("replace must return despite the held entry");
+        assert!(matches!(replaced, Err(CommandError::TemplateBusy(_))));
+        assert_eq!(reg.len(), 2, "the held template stays loaded");
+        assert_eq!(reg.active_rrid(), Some("SUSE:Maintenance:1:1"));
+        assert_eq!(held.base().targets.names(), vec!["h1".to_owned()]);
+        drop(held);
+
+        CLOSE_TIMEOUT_MS.store(u64::MAX, Ordering::SeqCst);
+        assert!(reg.remove("SUSE:Maintenance:1:1").await.is_ok());
+        assert!(!reg.contains("SUSE:Maintenance:1:1"));
+    }
+
+    /// The wait for a held entry is the close budget exactly: refused at it,
+    /// not before and not after.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_entry_is_refused_at_the_close_budget() {
+        let _guard = CLOSE_TIMEOUT_LOCK.lock().await;
+        CLOSE_TIMEOUT_MS.store(u64::MAX, Ordering::SeqCst);
+        let mut reg = registry();
+        reg.add(fake_report("SUSE:Maintenance:1:1", &["h1"], "ok"));
+        let held = reg
+            .handle("SUSE:Maintenance:1:1")
+            .expect("loaded")
+            .lock_owned()
+            .await;
+
+        let start = tokio::time::Instant::now();
+        let removed = reg.remove("SUSE:Maintenance:1:1").await;
+        assert_eq!(start.elapsed(), HOST_CLOSE_TIMEOUT);
+        assert!(matches!(removed, Err(CommandError::TemplateBusy(_))));
+        let start = tokio::time::Instant::now();
+        let replaced = reg
+            .add_or_replace(fake_report("SUSE:Maintenance:1:1", &["h2"], "ok"))
+            .await;
+        assert_eq!(start.elapsed(), HOST_CLOSE_TIMEOUT);
+        assert!(matches!(replaced, Err(CommandError::TemplateBusy(_))));
+        drop(held);
     }
 
     #[tokio::test]
@@ -483,7 +569,8 @@ mod tests {
         // Re-loading the same RRID releases the old claims before storing.
         let removed = reg
             .add_or_replace(fake_report("SUSE:Maintenance:1:1", &["h3"], "ok"))
-            .await;
+            .await
+            .expect("not busy");
         assert!(removed.failed.is_empty());
         assert!(
             arbiter.owner_of("arb-replace-h1").is_none(),
@@ -499,7 +586,8 @@ mod tests {
         let mut reg = registry();
         let removed = reg
             .add_or_replace(fake_report("SUSE:Maintenance:1:1", &["h1"], "ok"))
-            .await;
+            .await
+            .expect("not busy");
         assert!(removed.failed.is_empty());
         assert!(removed.stragglers.is_empty());
         assert!(reg.contains("SUSE:Maintenance:1:1"));
@@ -508,7 +596,10 @@ mod tests {
     #[tokio::test]
     async fn add_or_replace_ignores_null_sentinel() {
         let mut reg = registry();
-        let removed = reg.add_or_replace(fake_report("", &["h1"], "ok")).await;
+        let removed = reg
+            .add_or_replace(fake_report("", &["h1"], "ok"))
+            .await
+            .expect("not busy");
         assert!(removed.failed.is_empty());
         assert!(reg.is_empty());
     }

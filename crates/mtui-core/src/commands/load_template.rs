@@ -8,7 +8,7 @@ use mtui_types::UpdateID;
 use crate::command::{Command, Scope};
 use crate::commands::support::document_edits_guard;
 use crate::error::{CommandError, CommandResult};
-use crate::session::Session;
+use crate::session::{LoadStopped, Session};
 
 /// Loads a maintenance-update template into the session and connects its
 /// reference hosts.
@@ -152,7 +152,10 @@ impl Command for LoadTemplate {
         let (loaded, reason) = session
             .load_update_reported(&update, true, kind, force_continue)
             .await
-            .map_err(|e| load_cancelled(&update, e))?;
+            .map_err(|e| match e {
+                LoadStopped::Cancelled(e) => load_cancelled(&update, e),
+                LoadStopped::Busy(rrid) => CommandError::TemplateBusy(rrid),
+            })?;
         if loaded.is_empty() {
             return Err(CommandError::Other(match reason {
                 Some(why) => format!("could not load template for {update}: {why}"),

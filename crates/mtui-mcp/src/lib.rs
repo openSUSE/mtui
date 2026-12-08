@@ -21,6 +21,8 @@ pub mod deny;
 #[cfg(feature = "mcp")]
 pub mod document_tools;
 #[cfg(feature = "mcp")]
+pub(crate) mod lock_board;
+#[cfg(feature = "mcp")]
 pub(crate) mod otel;
 #[cfg(feature = "mcp")]
 pub mod profiles;

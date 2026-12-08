@@ -9,7 +9,7 @@
 
 use std::ops::ControlFlow;
 
-use mtui_core::{Args, ExitStatus, Registry, Session, dispatch_line};
+use mtui_core::{Args, ExitStatus, LoadStopped, Registry, Session, dispatch_line};
 use mtui_testreport::UpdateKind;
 use mtui_types::Workflow;
 
@@ -45,9 +45,13 @@ pub async fn seed_session(
             Ok(rrid) => rrid,
             // Seeding runs before SIGINT is armed, so only a caller's own token
             // can fire here.
-            Err(cancelled) => {
+            Err(LoadStopped::Cancelled(cancelled)) => {
                 tracing::warn!(update = %update.id, "loading the requested update was cancelled: {cancelled}");
                 return ControlFlow::Break(ExitStatus::Interrupted);
+            }
+            Err(busy @ LoadStopped::Busy(_)) => {
+                tracing::error!(update = %update.id, "requested update could not be loaded: {busy}");
+                return ControlFlow::Break(ExitStatus::Failure);
             }
         };
         if rrid.is_empty() {

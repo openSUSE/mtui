@@ -44,6 +44,7 @@ use rmcp::{ErrorData as McpError, Peer, RoleServer};
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
+use crate::lock_board::Caller;
 use crate::provider::{SessionGuard, SessionRegistry};
 use crate::session::{
     AbortUnlock, CallScope, McpSession, ProgressSink, ScopeSlot, ToolOutcome, forced_abort_note,
@@ -563,8 +564,8 @@ impl McpServer {
         };
         let handed_out = |result: &Result<CallToolResponse, McpError>| matches!(result, Ok(CallToolResponse::Complete(r)) if r.is_error != Some(true));
         session.touch();
-        let result = self
-            .dispatch_audited(
+        let result = Caller::tool(name)
+            .scope(self.dispatch_audited(
                 &session,
                 name,
                 &kwargs,
@@ -572,7 +573,7 @@ impl McpServer {
                 client_ct,
                 traceparent,
                 tracestate,
-            )
+            ))
             .await;
         if let Some(sessions) = self.sessions() {
             if minted && !handed_out(&result) {
@@ -3028,7 +3029,7 @@ mod tests {
 
         let call = audited_call(&server, "list_hosts", json!({}));
         let land = async {
-            session.await_queued_writer().await;
+            session.await_exclusive_waiter().await;
             seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
             drop(busy);
         };
@@ -3060,7 +3061,7 @@ mod tests {
         )
         .await
         .expect("background start answers");
-        session.await_queued_writer().await;
+        session.await_exclusive_waiter().await;
         seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
         drop(busy);
 
@@ -3112,7 +3113,7 @@ mod tests {
             .await
             .expect("start_jobs succeeds")
             .remove(0);
-        session.await_queued_writer().await;
+        session.await_exclusive_waiter().await;
         seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
         drop(busy);
         tokio::time::timeout(std::time::Duration::from_secs(5), entered)
@@ -3147,7 +3148,7 @@ mod tests {
             .await
             .expect("start_jobs succeeds")
             .remove(0);
-        session.await_queued_writer().await;
+        session.await_exclusive_waiter().await;
         session.job_cancel(&job_id).await.expect("cancel answers");
         drop(busy);
 
@@ -3217,7 +3218,7 @@ mod tests {
         let call = audited_call(&server, "put", json!({"filename": "f", "content": "x"}));
         let land = async {
             // Queued: the transfer has left its first hold for the exclusive one.
-            session.await_queued_writer().await;
+            session.await_exclusive_waiter().await;
             seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
             drop(busy);
         };
@@ -3293,7 +3294,7 @@ mod tests {
     #[tokio::test]
     async fn audit_document_tool_queued_behind_a_load_names_the_loaded_template() {
         let (server, session, _dir, path) = audited_server();
-        let load = session.exclusive_lock().await;
+        let load = session.exclusive_lock().await.expect("exclusive hold");
 
         // Read-only, so no intent write: its first poll runs up to the gate.
         let call = audited_call(&server, "report_sections", json!({}));
@@ -3316,7 +3317,7 @@ mod tests {
         let (server, session, _dir, path) = audited_server();
         seed_unloaded_host(&session, AUDIT_HOST).await;
         // A load in flight, which the transfer's first hold waits on.
-        let _load = session.exclusive_lock().await;
+        let _load = session.exclusive_lock().await.expect("exclusive hold");
         let ct = CancellationToken::new();
         ct.cancel();
 

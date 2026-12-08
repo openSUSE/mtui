@@ -1400,6 +1400,25 @@ mod tests {
             }
         }
 
+        /// The pre-flight refuses a template another call holds as busy: a
+        /// contended read must not pass as committed.
+        #[tokio::test]
+        async fn the_pre_flight_refuses_a_held_template_as_busy() {
+            let (mut session, _buf) = session_with_hosts(MAINT, &["h1"], "ok");
+            let rrid = require_update(&session).unwrap();
+            session.release_active_guard();
+            let entry = session.templates.handle(MAINT).expect("loaded");
+            let _held = entry.lock_owned().await;
+
+            for verb in ["approve", "reject"] {
+                let res = require_committed_report(&session, &rrid, verb);
+                assert!(
+                    matches!(&res, Err(CommandError::TemplateBusy(r)) if r == MAINT),
+                    "{verb}: {res:?}"
+                );
+            }
+        }
+
         /// `--reviewer` records and uploads before the pre-flight looks at the
         /// dirty flag: the one-shot path must not refuse itself. The missing
         /// oscrc fails the writer, which is only reached if the record step

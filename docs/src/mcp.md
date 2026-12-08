@@ -220,8 +220,18 @@ The three lifecycle tools are always part of the `core` profile.
 - **`session_info`** (read-only) reports the session's `kind` (`process`,
   `connection` or `handle`), `transport`, `idle_timeout_s`, `idle_remaining_s`
   (`null` on stdio, where nothing sweeps), the loaded `templates`, the
-  `active` one and `jobs_running`. `templates` and `active` are `null` while an
-  exclusive call holds the session.
+  `active` one, `jobs_running` and `locks`. `templates` and `active` are
+  `null` while an exclusive call holds the session. `locks` lists every call
+  holding or waiting on this session's registry gate, a template lock or the
+  session itself, oldest first: its `tool`, `rrid` (`null` for a gate-only
+  request), `job` (a background job's id, else `null`), `gate` (`shared` or
+  `exclusive`), `state` (`waiting_resolve`, `waiting_template`,
+  `waiting_gate`, `waiting_session` or `holding`; a `waiting_resolve` call
+  waits for the session to work out which locks it needs, so its `gate` and
+  `rrid` are still `null`), `started_ms` (Unix milliseconds) and `elapsed_s`.
+  `session_info` waits for none of them, so it answers while the session is
+  stuck. See
+  [Locking](#locking-and-busy-sessions).
 
 Every other tool takes an optional **`session`** argument. A client that cannot
 add a tool argument may send the handle in the request's `_meta` under
@@ -308,6 +318,63 @@ reports an aggregate failure at the end.
 > navigation): over MCP you target a template per call with `template=`.
 > `load_template` and `unload <rrid>` **are** exposed — each names its own RRID.
 > `list_templates` is available as a read-only listing.
+
+## Locking and busy sessions
+
+Each session serialises its calls with two kinds of lock. A call on one
+template takes that template's lock, then the session's registry gate shared:
+calls on different templates run in parallel, calls on the same template run
+one after another. A call that addresses no template takes the gate shared
+only. `load_template`, `unload`, `regenerate`, the setters and a fan-out over
+several templates take the gate exclusively, so they wait for every running
+call on the session to end.
+
+- A call waiting for a busy template holds no gate while it waits.
+- An exclusive call never makes other calls wait for it: while it waits, new
+  calls on the session keep running. It retries for at most 60 seconds and is
+  then refused with `session busy: … held by: …`, naming the calls it waited
+  for. Under a steady stream of overlapping calls it may therefore never get
+  its turn; retry it when the session is quieter.
+- A background `run`, `update` or `downgrade` holds the gate for its whole
+  run, so an exclusive call refuses at once while one runs, naming the job:
+  wait for it (`job_status`) or stop it with `job_cancel`, then retry.
+- `unload`, `load_template`, `regenerate`, `checkout`, `approve` and `reject`
+  on a template another call holds are refused with `template busy: <RRID>`,
+  naming the holder when the lock view knows it. Their check for uncommitted
+  edits refuses at once; with `discard_authored`, or when the template is
+  taken after that check, `unload` and a reload wait at most the host-close
+  budget (45 seconds) for it. Either way a refused template stays loaded
+  with its hosts and locks as they were; a `regenerate` refused this way
+  after TeReGen rebuilt the template says so first (`regenerated <RRID>, but
+  another call holds it, …`). Once they have the template, releasing its pool
+  claims and closing its hosts get 45 seconds each, so their exclusive hold
+  can last up to 135 seconds, and every other call on the session waits with
+  it.
+- Any wait for the gate, a template lock or the session that passes 30
+  seconds is logged at WARN: `lock wait over 30s: <waiter> waits for <lock>,
+  held by: <holders>` (at most five holders, then `and N more`).
+  `session_info`'s `locks` shows the same calls on demand, including the
+  RRID an exclusive call acts on.
+- A wait for a busy template is not bounded: it lasts as long as the call
+  before it on that template.
+
+### Diagnosing a stuck process
+
+`session_info` (`locks`) and the WARN lines above are the supported tools. Two
+deeper aids are not built in:
+
+- **Task dump or `tokio-console`.** Both `tokio::runtime::Handle::dump` and
+  `console-subscriber` need the whole build compiled with
+  `RUSTFLAGS="--cfg tokio_unstable"` (the dump also `--cfg tokio_taskdump`,
+  Linux x86_64, aarch64 and i686 only), so they cannot be switched on by a
+  cargo feature or an environment variable in a release build.
+- **Debug symbols.** `[profile.release]` sets `strip = true`, so the binaries
+  the RPM spec (`%{cargo_build}`), the `Dockerfile` and the release workflow
+  ship carry no symbols and `eu-stack` shows little. Shipping them would mean
+  `strip = false` with `debug = "line-tables-only"` (or `split-debuginfo =
+  "packed"`) in the release profile, letting the RPM build split a
+  `-debuginfo` package, and stripping the tarball and container binaries in
+  `cargo xtask package` and the `Dockerfile` separately.
 
 ## What `approve` reports on OBS
 
