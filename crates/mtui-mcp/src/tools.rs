@@ -45,7 +45,7 @@ use crate::tool_args::{reject_unknown_for, reject_unknown_kwargs};
 /// `background` boolean parameter (see [`dispatch_tool`]). An explicit list.
 const SLOW_COMMANDS: &[&str] = &[
     "run",
-    // Up to four probe bounds per host.
+    // Up to ten 60 s bounds per host: seven probes and three lock reads.
     "check_hosts",
     "update",
     "downgrade",

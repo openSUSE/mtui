@@ -8,7 +8,10 @@ expression: "serde_json::to_string_pretty(&doc).unwrap()"
     "packages",
     "root_space",
     "failed_units",
-    "test_repositories"
+    "test_repositories",
+    "dependencies",
+    "patches",
+    "reboot"
   ],
   "command": "check_hosts",
   "hosts": [
@@ -32,6 +35,21 @@ expression: "serde_json::to_string_pretty(&doc).unwrap()"
         {
           "detail": "no test repository of an earlier session (1 listed)",
           "name": "test_repositories",
+          "status": "ok"
+        },
+        {
+          "detail": "dependencies of all installed packages are satisfied",
+          "name": "dependencies",
+          "status": "ok"
+        },
+        {
+          "detail": "no needed patches",
+          "name": "patches",
+          "status": "ok"
+        },
+        {
+          "detail": "zypper needs-rebooting: reboot is probably not necessary",
+          "name": "reboot",
           "status": "ok"
         }
       ],
@@ -60,6 +78,21 @@ expression: "serde_json::to_string_pretty(&doc).unwrap()"
         {
           "detail": "no test repository of an earlier session (1 listed)",
           "name": "test_repositories",
+          "status": "ok"
+        },
+        {
+          "detail": "dependencies of all installed packages are satisfied",
+          "name": "dependencies",
+          "status": "ok"
+        },
+        {
+          "detail": "no needed patches",
+          "name": "patches",
+          "status": "ok"
+        },
+        {
+          "detail": "zypper needs-rebooting: reboot is probably not necessary",
+          "name": "reboot",
           "status": "ok"
         }
       ],
@@ -91,6 +124,16 @@ expression: "serde_json::to_string_pretty(&doc).unwrap()"
           "detail": "no test repository of an earlier session (1 listed)",
           "name": "test_repositories",
           "status": "ok"
+        },
+        {
+          "detail": "dependencies of all installed packages are satisfied",
+          "name": "dependencies",
+          "status": "ok"
+        },
+        {
+          "detail": "no needed patches",
+          "name": "patches",
+          "status": "ok"
         }
       ],
       "host": "old",
@@ -98,6 +141,10 @@ expression: "serde_json::to_string_pretty(&doc).unwrap()"
         {
           "name": "failed_units",
           "reason": "SLE 11 has no systemd"
+        },
+        {
+          "name": "reboot",
+          "reason": "zypper on this host has no needs-rebooting command"
         }
       ],
       "reason": null,
@@ -113,10 +160,6 @@ expression: "serde_json::to_string_pretty(&doc).unwrap()"
     "warn": 0
   },
   "template": "SUSE:Maintenance:1:1",
-  "unchecked": [
-    "dependencies",
-    "patches",
-    "reboot"
-  ],
+  "unchecked": [],
   "verdict": "fail"
 }

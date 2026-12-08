@@ -10,6 +10,31 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `check_hosts` also checks `dependencies` (`zypper verify --dry-run`: `ok`
+  only on zypper's "satisfied" answer, anything else `unknown`, never `fail`),
+  `patches` (`zypper lp`: `warn` with the count of needed patches) and
+  `reboot` (`zypper needs-rebooting`: `warn` on exit `102`, zypper's
+  documented code for a needed reboot, not a captured answer; on a read-only
+  root also `warn` when the default snapshot is not the booted one). A held
+  ZYpp lock (exit `7`), exit `106` and any output it cannot read are
+  `unknown`. On SLE 11, whose zypper has no `needs-rebooting`, `reboot` is
+  listed as not checked for the host instead, and not sent. These probes run
+  zypper, which holds the ZYpp lock for their duration, so the host's
+  operation lock is read before each of them (never taken or reaped): where
+  another session holds it, that probe is not sent and its check is
+  `unknown`, naming the holder and its lock time and saying that, if no other
+  mtui is claiming it, `unlock --force` removes it, or it is reaped once older
+  than `[lock] stale_age`. Each runs under the host's
+  `timeout --kill-after=5 50` where it has one (SLES 11-SP4's coreutils 8.12
+  does), which sends zypper SIGTERM
+  after 50 s and SIGKILL 5 s later, before mtui stops waiting at 60 s; that
+  the ZYpp lock is free afterwards is not verified on a host.
+  That keeps them off a transaction already under way; a zypper of another
+  tester's `update` or `prepare` that starts within one probe's window still
+  exits `7`. `--json` keeps `unchecked` for compatibility, always empty, and
+  the text summary no longer names unchecked checks. The snapper snapshot
+  count is still not read. **MCP schema note:** the `check_hosts` tool
+  description names the new checks and the ZYpp lock; no property changed.
 - `report_check` reads the evidence a report quotes. On the local copy each
   block a log reference wrote is compared with the command protocol entry it
   names: another command, or an edited output, stderr, exit code or runtime,
@@ -164,15 +189,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `unknown` and named. `failed_units` does not apply to SLE 11 and is listed
   as not checked there. The command takes neither the operation lock nor a
   pool claim, writes no history row, keeps its probes out of `show_log` and
-  `export`, changes no package or repository, and runs no zypper, so it
-  cannot make another tester's update on the same host fail on a held ZYpp
-  lock. It fails when any host is `fail` or `unknown`. After a cancel it still
+  `export`, changes no package or repository, and sends its zypper probes
+  only to a host whose operation lock no other session holds.
+  It fails when any host is `fail` or `unknown`. After a cancel it still
   fails, naming the hosts, when any host could not be checked or any check
   that ran ended `fail` or `unknown`; only the checks the cancel stopped are
-  left out. Dependencies, needed patches
-  and a pending reboot are not checked. The probe outputs are verified on
-  SLES 15-SP6, 12-SP5 and 16.0 x86_64 hosts; SLE 11, transactional hosts and
-  other architectures are not yet. `--json` prints one
+  left out. The first four probes' outputs are verified on
+  SLES 15-SP6, 12-SP5 and 16.0 x86_64 hosts; other architectures are not
+  yet. `--json` prints one
   document for one template: the one `-T` names, else the only one loaded
   (in the REPL, the active one); with several loaded and no `-T` it is
   refused as ambiguous over MCP, and `--all-templates` is refused. **MCP
