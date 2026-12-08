@@ -24,6 +24,9 @@ use crate::testreport::TestReportBase;
 /// The checkers' log: uploaded beside the install logs, but not one of them.
 pub const CHECKERS_LOG: &str = "checkers.log";
 
+/// The report directory's folder of other files `commit` uploads.
+pub const RESULTS_DIR: &str = "results";
+
 /// Whether an artifact named `name` is an install log: a `.log` file other
 /// than [`CHECKERS_LOG`], as `export` names them (`<host>.log`).
 #[must_use]
@@ -171,7 +174,7 @@ pub fn collect_artifacts(report_wd: &Path, install_logs: &Path) -> Result<Collec
     let mut by_name: BTreeMap<String, PathBuf> = BTreeMap::new();
 
     collect_dir(&report_wd.join(install_logs), &mut by_name, &mut skipped)?;
-    collect_dir(&report_wd.join("results"), &mut by_name, &mut skipped)?;
+    collect_dir(&report_wd.join(RESULTS_DIR), &mut by_name, &mut skipped)?;
 
     let checkers_log = report_wd.join(CHECKERS_LOG);
     match std::fs::symlink_metadata(&checkers_log) {

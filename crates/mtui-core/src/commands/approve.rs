@@ -3580,6 +3580,45 @@ mod tests {
             assert_eq!(approvals(&gitea).await, 1);
         }
 
+        /// The gate runs `check`, not the text rules: a copy whose only error
+        /// is an unshown reproducer, which `report_check` lists as one,
+        /// approves with the key on. Mutation caught: gating on the lint too.
+        #[tokio::test]
+        async fn an_unshown_reproducer_does_not_refuse_the_approval() {
+            use mtui_types::report_document::check::{FindingCode, FindingSeverity};
+            use mtui_types::report_document::lint::{LintPolicy, lint};
+            let mut doc: serde_json::Value = serde_json::from_str(&decided_document_json(
+                ID,
+                "slfo",
+                Some(Verdict::Passed),
+                Some("ok"),
+            ))
+            .unwrap();
+            doc["issues"]["bsc#1234567"] = serde_json::json!({
+                "title": "t", "new": true, "reproducer": true, "status": "FIXED",
+                "comment": "```\n$ gcc-7 /tmp/chain.c -o /tmp/chain\n```",
+            });
+            let parsed: ReportDocument = doc.to_string().parse().unwrap();
+            let errors: Vec<FindingCode> = lint(&parsed, &LintPolicy::default())
+                .into_iter()
+                .filter(|f| f.severity() == FindingSeverity::Error)
+                .map(|f| f.code)
+                .collect();
+            assert_eq!(errors, [FindingCode::ReproducerUnshown], "anti-vacuity");
+
+            let gitea = gitea_approving("abc").await;
+            let teregen = teregen_answering(ID, "slfo", 0, stored(&doc.to_string())).await;
+            let (mut session, _tmp) = gitea_session(HashCheck::Ok, &gitea.uri(), &teregen);
+            session.config.report_approve_check = true;
+            session.metadata_mut().base_mut().workflow = mtui_types::Workflow::Auto;
+
+            Approve
+                .call(&mut session, &matches(&Approve, &[]))
+                .await
+                .unwrap();
+            assert_eq!(approvals(&gitea).await, 1);
+        }
+
         #[tokio::test]
         async fn gitea_approve_posts_the_lgtm_on_a_passed_server_verdict() {
             let gitea = gitea_approving("abc").await;

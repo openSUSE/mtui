@@ -26,6 +26,7 @@ openqa_overview
 openqa_summary
 prepare
 reject
+report_artifact_put
 report_check
 report_field_write
 report_file_read

@@ -1227,6 +1227,20 @@ mod tests {
         }
     }
 
+    /// An attachment belongs to one report, so the tool offers no fan-out.
+    /// Mutation caught: dropping its deny entry.
+    #[test]
+    fn report_artifact_put_offers_no_all_templates() {
+        let props = prop_names(&build_tools(&register_all()), "report_artifact_put");
+        assert!(!props.contains(&"all_templates".to_owned()), "{props:?}");
+        for kept in ["name", "host", "path", "content", "template"] {
+            assert!(
+                props.contains(&kept.to_owned()),
+                "{kept} missing: {props:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn dispatch_refuses_unknown_property_instead_of_dropping_it() {
         // Silently discarding it would run `config show` with no filter.

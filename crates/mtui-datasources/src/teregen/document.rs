@@ -416,6 +416,18 @@ impl TeregenV2 {
             .map_err(|e| TeregenV2Error::Transport(format!("malformed artifact list: {e}")))
     }
 
+    /// The URL [`read_artifact`](Self::read_artifact) reads `name` in `dir`
+    /// from, which serves it anonymously.
+    #[must_use]
+    pub fn artifact_url(&self, rrid: &str, dir: &str, name: &str) -> String {
+        format!(
+            "{}/reports/{rrid}/artifacts/{}/{}",
+            self.base,
+            urlencoding::encode(dir),
+            urlencoding::encode(name)
+        )
+    }
+
     /// `GET /reports/{rrid}/artifacts/{dir}/{name}`: the bytes of one server
     /// file, at most `max_bytes + 1` of them (`0` means no limit). The extra
     /// byte lets the caller tell "longer than the cap" from "exactly the cap".
@@ -434,12 +446,7 @@ impl TeregenV2 {
         name: &str,
         max_bytes: usize,
     ) -> Result<Vec<u8>, TeregenV2Error> {
-        let url = format!(
-            "{}/reports/{rrid}/artifacts/{}/{}",
-            self.base,
-            urlencoding::encode(dir),
-            urlencoding::encode(name)
-        );
+        let url = self.artifact_url(rrid, dir, name);
         // Identity keeps the read bounded by wire bytes, and a ranged slice decodable.
         let mut request = self
             .http
@@ -638,6 +645,9 @@ impl TeregenV2 {
         }
     }
 }
+
+/// The server directory a tester's uploads land in.
+pub const UPLOADS_DIR: &str = "uploads";
 
 /// One file in a [`TeregenV2::list_artifacts`] listing.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

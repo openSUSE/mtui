@@ -42,6 +42,7 @@ Config {
     target_min_root_free: 512,
     report_approve_check: false,
     report_approve_override_mcp: false,
+    report_artifact_put_host_mcp: false,
     lint_accepted_gap_arches: [
         "s390x",
         "aarch64",

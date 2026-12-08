@@ -566,4 +566,33 @@ mod tests {
             assert_eq!(parsed(line), one(words, redirections), "{line}");
         }
     }
+
+    /// A compile's redirection target reaches no compiler as a source, given
+    /// apart or joined. Mutation caught: keeping any target as a word.
+    #[test]
+    fn a_compiles_redirection_target_is_no_source() {
+        for cmd in [
+            "gcc /tmp/probe.c -o /tmp/probe > /tmp/build.log 2>&1",
+            "gcc -E /tmp/probe.c > /tmp/probe.i",
+            "gcc /tmp/probe.c 2> /tmp/err",
+            "gcc /tmp/probe.c >> /tmp/build.log",
+            "gcc /tmp/probe.c 2>> /tmp/err",
+            "gcc /tmp/probe.c &> /tmp/all",
+            "gcc - < /tmp/in.c /tmp/probe.c",
+            "gcc /tmp/probe.c >/tmp/build.log",
+            "gcc /tmp/probe.c 2>/tmp/err",
+            "gcc /tmp/probe.c &>/tmp/all",
+            "gcc /tmp/probe.c </tmp/in.c",
+            "gcc /tmp/probe.c>/tmp/build.log",
+            "gcc /tmp/probe.c>>/tmp/build.log",
+            "gcc /tmp/probe.c>&2",
+            "gcc /tmp/probe.c</tmp/in.c",
+            "gcc /tmp/probe.c> /tmp/build.log",
+        ] {
+            let commands = parse_commands(cmd);
+            assert_eq!(commands.len(), 1, "{cmd}");
+            let runs = super::super::policy::scratch_runs(&commands[0].words);
+            assert_eq!(runs.paths, ["/tmp/probe.c"], "{cmd}");
+        }
+    }
 }

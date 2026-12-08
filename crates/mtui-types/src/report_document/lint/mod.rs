@@ -25,12 +25,16 @@ use evidence::{evidence_rules, host_rules};
 use policy::{gap_rules, issue_rules, placeholder_rules, script_rules, softfail_rules};
 use secrets::{masked_secrets, secret_rules};
 use slots::{Slot, slot_rules};
+use std::collections::BTreeSet;
 
 /// What the configuration lets [`lint`] accept.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LintPolicy {
     /// Architectures whose uncovered slots are a note, not a warning.
     pub accepted_gap_arches: Vec<String>,
+    /// Basenames of the report's attached reproducers: a scratch-directory
+    /// run of one counts as shown.
+    pub attached: BTreeSet<String>,
 }
 
 /// A string field the tester writes.
@@ -145,7 +149,7 @@ pub fn lint(doc: &ReportDocument, policy: &LintPolicy) -> Vec<Finding> {
     issue_rules(doc, &mut out);
     gap_rules(doc, &fields, &tested, &mut out);
     softfail_rules(&fields, &mut out);
-    script_rules(&fields, &mut out);
+    script_rules(doc, &fields, policy, &mut out);
     secret_rules(&fields, &mut out);
     placeholder_rules(doc, &fields, &mut out);
     out

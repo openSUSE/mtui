@@ -43,6 +43,7 @@ mod openqa_overview;
 mod openqa_summary;
 mod regenerate;
 mod reload_openqa;
+mod report_artifact_put;
 mod report_check;
 mod request_review;
 mod review_state;
@@ -112,6 +113,7 @@ pub use openqa_overview::OpenQAOverview;
 pub use openqa_summary::OpenQASummary;
 pub use regenerate::Regenerate;
 pub use reload_openqa::ReloadOpenQA;
+pub use report_artifact_put::{ReportArtifactPut, ReproducerNameError};
 pub use report_check::{ReportCheck, ReportCheckError};
 pub use request_review::RequestReview;
 pub use review_state::ReviewState;
@@ -1615,6 +1617,8 @@ mod mcp_nonempty_success_guard {
         // tests mock per case.
         "checkout",
         "commit",
+        // why: success needs a teregen artifact upload; its own tests mock it.
+        "report_artifact_put",
         // why: the QAM review workflow needs a live OBS/IBS or Gitea call.
         "approve",
         "assign",
@@ -2068,6 +2072,7 @@ mod explicit_and_fanout_scope_guard {
         "unassign",
         "request_review",
         "commit",
+        "report_artifact_put",
     ];
 
     /// Left `Fanout` deliberately: per-template output is the point, none

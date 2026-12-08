@@ -105,6 +105,9 @@ pub enum FindingCode {
     LeftoverUnchecked,
     /// A script run from a scratch directory whose source is not shown.
     UnshownScript,
+    /// [`UnshownScript`](Self::UnshownScript) in a bug's reproducer: an issue
+    /// comment whose `reproducer` is true or that the tester filed.
+    ReproducerUnshown,
     /// A literal password, token or key in the report.
     SecretInText,
     /// A bug id that is a placeholder, such as `bsc#TBD`.
@@ -114,12 +117,13 @@ pub enum FindingCode {
 impl FindingCode {
     /// Every code, errors first.
     #[cfg(test)]
-    const ALL: [Self; 30] = [
+    const ALL: [Self; 31] = [
         Self::Unanswered,
         Self::MissingSection,
         Self::Contradiction,
         Self::RejectReason,
         Self::LogMismatch,
+        Self::ReproducerUnshown,
         Self::InstallRow,
         Self::ExportOnly,
         Self::OpenqaRunning,
@@ -155,7 +159,8 @@ impl FindingCode {
             | Self::MissingSection
             | Self::Contradiction
             | Self::RejectReason
-            | Self::LogMismatch => FindingSeverity::Error,
+            | Self::LogMismatch
+            | Self::ReproducerUnshown => FindingSeverity::Error,
             Self::InstallRow
             | Self::ExportOnly
             | Self::OpenqaRunning
@@ -216,6 +221,7 @@ impl FindingCode {
             Self::SoftfailUnexplained => "softfail-unexplained",
             Self::LeftoverUnchecked => "leftover-unchecked",
             Self::UnshownScript => "unshown-script",
+            Self::ReproducerUnshown => "reproducer-unshown",
             Self::SecretInText => "secret-in-text",
             Self::PlaceholderBugId => "placeholder-bug-id",
         }
@@ -1259,7 +1265,8 @@ mod tests {
                 "missing-section",
                 "contradiction",
                 "reject-reason",
-                "log-mismatch"
+                "log-mismatch",
+                "reproducer-unshown"
             ]
         );
         let notes: Vec<&str> = FindingCode::ALL

@@ -43,7 +43,7 @@ use mtui_types::sanitize::sanitize_log;
 pub use auth::{AuthHint, AuthStage, DEFAULT_NAMESPACE, TeregenAuth, TeregenAuthError};
 pub use document::{
     ArtifactEntry, ArtifactOrigin, ArtifactStored, ArtifactUploadError, DocumentFetch,
-    Precondition, TeregenV2, TeregenV2Error, TeregenV2WriteError, UploadOutcome,
+    Precondition, TeregenV2, TeregenV2Error, TeregenV2WriteError, UPLOADS_DIR, UploadOutcome,
     is_valid_artifact_name,
 };
 pub use tokens::{CachedToken, TokenStore, describe_age};

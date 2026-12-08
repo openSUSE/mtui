@@ -395,6 +395,7 @@ pub(crate) struct SlackSection {
 pub(crate) struct ReportSection {
     pub approve_check: Option<bool>,
     pub approve_override_mcp: Option<bool>,
+    pub artifact_put_host_mcp: Option<bool>,
 }
 
 /// `[lint]` table — what `report_check` accepts as a stated gap.
@@ -531,6 +532,7 @@ impl RawConfig {
         take!(slack, watch_timeout);
         take!(report, approve_check);
         take!(report, approve_override_mcp);
+        take!(report, artifact_put_host_mcp);
         take!(lint, accepted_gap_arches);
         take!(lock, reap_stale);
         take!(lock, stale_age);
@@ -689,6 +691,9 @@ pub struct Config {
     pub report_approve_check: bool,
     /// Whether an MCP session may pass `approve --override`. Opt-in.
     pub report_approve_override_mcp: bool,
+    /// Whether an MCP session may attach a reference host's file with
+    /// `report_artifact_put`. Opt-in.
+    pub report_artifact_put_host_mcp: bool,
 
     // [lint]
     /// Architectures whose test-platform slots `report_check` reports as a
@@ -845,6 +850,7 @@ impl Default for Config {
             slack_watch_timeout: 3600,
             report_approve_check: false,
             report_approve_override_mcp: false,
+            report_artifact_put_host_mcp: false,
             lint_accepted_gap_arches: Vec::new(),
             target_tempdir: PathBuf::from("/tmp"),
             target_protected_packages: Vec::new(),
@@ -1042,6 +1048,10 @@ impl Config {
                 .report
                 .approve_override_mcp
                 .unwrap_or(d.report_approve_override_mcp),
+            report_artifact_put_host_mcp: raw
+                .report
+                .artifact_put_host_mcp
+                .unwrap_or(d.report_artifact_put_host_mcp),
             lint_accepted_gap_arches: raw
                 .lint
                 .accepted_gap_arches
@@ -1387,6 +1397,15 @@ pub(crate) mod tests {
         let mut merged = RawConfig::default();
         merged.merge(raw);
         assert!(Config::from_raw(merged).report_approve_override_mcp);
+    }
+
+    #[test]
+    fn the_mcp_host_attachment_is_off_until_explicitly_enabled() {
+        assert!(!Config::default().report_artifact_put_host_mcp);
+        let raw: RawConfig = toml::from_str("[report]\nartifact_put_host_mcp = true\n").unwrap();
+        let mut merged = RawConfig::default();
+        merged.merge(raw);
+        assert!(Config::from_raw(merged).report_artifact_put_host_mcp);
     }
 
     #[test]

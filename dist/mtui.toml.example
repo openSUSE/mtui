@@ -200,6 +200,11 @@
 # request. The REPL's --override does not read this key.
 # approve_override_mcp = false
 
+# Let an MCP session give report_artifact_put a host and path: that host's
+# file is published at a TeReGen URL anyone can read without credentials.
+# The REPL does not read this key.
+# artifact_put_host_mcp = false
+
 # [lint]
 # Architectures whose uncovered test-platform slots report_check lists as a
 # note, not a warning.

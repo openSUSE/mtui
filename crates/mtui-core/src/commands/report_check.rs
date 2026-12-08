@@ -7,7 +7,7 @@ use std::path::Path;
 use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 use mtui_datasources::teregen::{
-    ArtifactEntry, ArtifactOrigin, DocumentFetch, TeregenV2, TeregenV2Error,
+    ArtifactEntry, ArtifactOrigin, DocumentFetch, TeregenV2, TeregenV2Error, UPLOADS_DIR,
 };
 use mtui_testreport::{CollectError, has_install_log, is_install_log_name};
 use mtui_types::Workflow;
@@ -18,6 +18,7 @@ use serde::Serialize;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
+use super::report_artifact_put::{REPRODUCER_PREFIX, local_reproducers, reproducer_basename};
 use super::support::{
     complete_with_templates, one_line, require_update, session_http, single_json_scope,
 };
@@ -79,6 +80,9 @@ pub enum ReportCheckError {
     /// The loaded template's command protocol could not be read.
     #[error("cannot read the command protocol: the template is {0}")]
     Protocol(ReportAccess),
+    /// The local `results/` directory could not be read for reproducers.
+    #[error("cannot look for attached reproducers: {}", clean(.0))]
+    Reproducers(#[source] std::io::Error),
 }
 
 /// Why quoted blocks were not compared with the command protocol.
@@ -247,10 +251,14 @@ impl Command for ReportCheck {
             Source::Server => {
                 let v2 =
                     TeregenV2::with_client(session_http(session)?, &session.config.teregen_api_v2);
-                let (doc, etag, mut findings) =
-                    server_findings(&session.cancel_token(), &v2, &rrid.to_string(), workflow)
-                        .await?;
-                findings.extend(lint(&doc, &lint_policy(session)));
+                let (doc, etag, findings) = server_findings(
+                    &session.cancel_token(),
+                    &v2,
+                    &rrid.to_string(),
+                    workflow,
+                    lint_policy(session),
+                )
+                .await?;
                 let quoted = quoted_blocks(&doc).len();
                 let mut blocks = LogBlocks {
                     quoted,
@@ -288,14 +296,13 @@ fn needs_install_log(doc: &ReportDocument) -> bool {
         .is_some_and(|i| !i.checks.is_empty())
 }
 
-/// Reads TeReGen's copy and, when it records install checks, its artifact
-/// list. A cancel is observed before each request, never during one, so a
-/// failure read before it outranks it.
+/// Reads TeReGen's copy, and its artifact list once if install logs or attached sources are owed.
 async fn server_findings(
     cancel: &CancellationToken,
     v2: &TeregenV2,
     rrid: &str,
     workflow: Workflow,
+    mut policy: LintPolicy,
 ) -> Result<(ReportDocument, Option<String>, Vec<Finding>), CommandError> {
     if cancel.is_cancelled() {
         return Err(CommandError::Cancelled(
@@ -310,35 +317,71 @@ async fn server_findings(
         DocumentFetch::Fresh { document, etag, .. } => (*document, etag),
         DocumentFetch::NotModified => return Err(ReportCheckError::NotModified.into()),
     };
-    let mut findings = check(&doc, workflow);
-    if needs_install_log(&doc) {
+    let list = || async {
         if cancel.is_cancelled() {
             return Err(CommandError::Cancelled(
                 "report_check stopped before the artifacts were listed; nothing was reported"
                     .to_owned(),
             ));
         }
-        let listed = v2
-            .list_artifacts(rrid)
+        v2.list_artifacts(rrid)
             .await
-            .map_err(ReportCheckError::Artifacts)?;
-        findings.extend(install_log_finding(&doc, server_has_install_log(&listed)));
+            .map_err(|e| ReportCheckError::Artifacts(e).into())
+    };
+    let mut findings = check(&doc, workflow);
+    let mut listed = None;
+    if needs_install_log(&doc) {
+        let entries = list().await?;
+        findings.extend(install_log_finding(&doc, server_has_install_log(&entries)));
+        listed = Some(entries);
     }
+    let mut linted = lint(&doc, &policy);
+    if linted.iter().any(owes_source) {
+        let entries = match listed {
+            Some(entries) => entries,
+            None => list().await?,
+        };
+        policy.attached = server_reproducers(&entries);
+        linted = lint(&doc, &policy);
+    }
+    findings.extend(linted);
     Ok((doc, etag, findings))
+}
+
+/// Whether `finding` is a run whose source an attached reproducer can show.
+fn owes_source(finding: &Finding) -> bool {
+    matches!(
+        finding.code,
+        FindingCode::UnshownScript | FindingCode::ReproducerUnshown
+    )
+}
+
+/// The basenames of the reproducers TeReGen's listing holds among the
+/// tester's uploads.
+fn server_reproducers(listed: &[ArtifactEntry]) -> BTreeSet<String> {
+    listed
+        .iter()
+        .filter(|a| match a.dir.as_deref() {
+            Some(dir) => dir == UPLOADS_DIR,
+            None => a.origin == ArtifactOrigin::Uploaded,
+        })
+        .filter_map(|a| reproducer_basename(&a.name))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Whether TeReGen's listing holds an install log: an install-log name in
 /// `install_logs/` (the pipeline's) or in `uploads/` (where `commit` sends
 /// `install_logs/<host>.log`, flattened beside the `results/` files, so a
 /// `.log` among those counts too). From a server that names no directory,
-/// an uploaded install-log name.
+/// an uploaded install-log name. An attached reproducer is never one.
 fn server_has_install_log(listed: &[ArtifactEntry]) -> bool {
     listed.iter().any(|a| {
         let in_place = match a.dir.as_deref() {
-            Some(dir) => dir == "install_logs" || dir == "uploads",
+            Some(dir) => dir == "install_logs" || dir == UPLOADS_DIR,
             None => a.origin == ArtifactOrigin::Uploaded,
         };
-        in_place && is_install_log_name(&a.name)
+        in_place && is_install_log_name(&a.name) && !a.name.starts_with(REPRODUCER_PREFIX)
     })
 }
 
@@ -359,8 +402,38 @@ pub(crate) fn local_findings(
 fn lint_policy(session: &Session) -> LintPolicy {
     LintPolicy {
         accepted_gap_arches: session.config.lint_accepted_gap_arches.clone(),
+        ..LintPolicy::default()
     }
 }
+
+/// The loaded report's working directory, as `report_wd()` names it but never created: a check only reads.
+fn report_dir(session: &Session) -> Option<&Path> {
+    session
+        .metadata()
+        .base()
+        .path
+        .as_deref()
+        .and_then(Path::parent)
+}
+
+/// [`lint`] of the loaded document, the copies kept in `results/` counted as attached.
+fn local_lint(session: &Session, doc: &ReportDocument) -> Result<Vec<Finding>, ReportCheckError> {
+    let mut policy = lint_policy(session);
+    let mut found = lint(doc, &policy);
+    // Read `results/` only when a run owes its source, as the server path lists.
+    if let (true, Some(wd)) = (found.iter().any(owes_source), report_dir(session)) {
+        policy.attached = local_reproducers(wd).map_err(ReportCheckError::Reproducers)?;
+        found = lint(doc, &policy);
+    }
+    for finding in found.iter_mut().filter(|f| owes_source(f)) {
+        finding.message.push_str(OTHER_MACHINE);
+    }
+    Ok(found)
+}
+
+/// What a local `unshown-script` or `reproducer-unshown` finding adds: the local check is offline.
+const OTHER_MACHINE: &str =
+    "; an attachment stored from another machine is seen only with --source server";
 
 /// [`local_findings`], with how the quoted blocks were compared.
 fn local_check(
@@ -368,14 +441,11 @@ fn local_check(
     doc: &ReportDocument,
 ) -> Result<(Vec<Finding>, LogBlocks), ReportCheckError> {
     let mut findings = check(doc, session.metadata().workflow());
-    findings.extend(lint(doc, &lint_policy(session)));
+    findings.extend(local_lint(session, doc)?);
     let (protocol, blocks) = protocol_findings(session, doc)?;
     findings.extend(protocol);
     if needs_install_log(doc) {
-        let report_path = session.metadata().base().path.as_deref();
-        let wd = report_path
-            .and_then(Path::parent)
-            .ok_or(ReportCheckError::NoWorkingDirectory)?;
+        let wd = report_dir(session).ok_or(ReportCheckError::NoWorkingDirectory)?;
         let present = has_install_log(wd, &session.config.install_logs)
             .map_err(ReportCheckError::InstallLogs)?;
         findings.extend(install_log_finding(doc, present));
@@ -1119,6 +1189,11 @@ mod tests {
         };
         for (want, e) in [
             (true, entry("h1.log", "uploaded", Some("uploads"))),
+            (
+                false,
+                entry("reproducers__x.log", "uploaded", Some("uploads")),
+            ),
+            (false, entry("reproducers__x.log", "uploaded", None)),
             (true, entry("h1.log", "pipeline", Some("install_logs"))),
             (true, entry("h1.log", "uploaded", None)),
             (false, entry("checkers.log", "uploaded", Some("uploads"))),
@@ -1739,5 +1814,229 @@ mod tests {
         let (mut s, _buf) = crate::commands::testkit::empty_session();
         let err = run(&mut s, &[]).await.unwrap_err();
         assert!(matches!(err, CommandError::Other(m) if m.contains("load_template")));
+    }
+
+    const REPRO: &str = "/issues/bsc#1234567/comment";
+
+    /// The finished manual report, its filed bug's comment compiling a
+    /// scratch source it does not show.
+    fn with_unshown_reproducer() -> Value {
+        let mut v = finished_manual();
+        v["issues"]["bsc#1234567"]["comment"] =
+            json!("Reproduced:\n\n```\n$ gcc-7 /tmp/chain.c -o /tmp/chain\n```");
+        v
+    }
+
+    /// Each finding as `(code, pointer)`.
+    fn found(out: &Value) -> Vec<(String, String)> {
+        out["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| (f["code"].to_string(), f["pointer"].to_string()))
+            .collect()
+    }
+
+    fn unshown(code: &str, pointer: &str) -> Vec<(String, String)> {
+        vec![(json!(code).to_string(), json!(pointer).to_string())]
+    }
+
+    /// Runs a check that fails exactly when it owes the errors `want` lists.
+    async fn run_wanting(session: &mut Session, argv: &[&str], want: &[(String, String)]) {
+        if want.is_empty() {
+            run(session, argv).await.unwrap();
+        } else {
+            run_owing(session, argv, &format!("{} errors", want.len())).await;
+        }
+    }
+
+    /// Locally, the copy `report_artifact_put` keeps in `results/` shows the
+    /// source, an error before it. Mutations caught: ignoring the local
+    /// copies, or counting a file that is not one.
+    #[tokio::test]
+    async fn a_local_reproducer_copy_shows_the_source() {
+        for (files, want) in [
+            (&[][..], unshown("reproducer-unshown", REPRO)),
+            (&["chain.c"][..], unshown("reproducer-unshown", REPRO)),
+            (
+                &["reproducers__bsc1234567__chain"][..],
+                unshown("reproducer-unshown", REPRO),
+            ),
+            (&["reproducers__bsc1234567__chain.c"][..], vec![]),
+        ] {
+            let (mut s, buf, wd) = session_with_protocol(&with_unshown_reproducer()).await;
+            std::fs::create_dir_all(wd.path().join("results")).unwrap();
+            for f in files {
+                std::fs::write(wd.path().join("results").join(f), "x").unwrap();
+            }
+            run_wanting(&mut s, &["--json"], &want).await;
+            let out = json_out(&buf);
+            assert_eq!(out["ok"], json!(want.is_empty()), "an error until shown");
+            assert_eq!(found(&out), want, "{files:?}: {out}");
+        }
+    }
+
+    /// The local check cannot see an attachment stored from another machine,
+    /// so its finding says where it would be seen; the server's does not.
+    /// Mutation caught: dropping the note, or adding it on the server copy.
+    #[tokio::test]
+    async fn a_local_finding_says_the_server_check_sees_other_uploads() {
+        let note = "; an attachment stored from another machine is seen only with --source \
+                    server";
+        let (mut s, buf, _wd) = session_with_protocol(&with_unshown_reproducer()).await;
+        run_owing(&mut s, &["--json"], "1 errors").await;
+        let out = json_out(&buf);
+        let message = out["findings"][0]["message"].as_str().unwrap();
+        assert!(message.ends_with(note), "{message}");
+        assert!(
+            message.starts_with("compiles /tmp/chain.c, a reproducer"),
+            "{message}"
+        );
+
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            ResponseTemplate::new(200).set_body_string(with_unshown_reproducer().to_string()),
+        )
+        .await;
+        let log = entry("h1.log", "pipeline", Some("install_logs"));
+        artifacts(json!([log])).mount(&server).await;
+        let (mut s, buf) = server_session(&server.uri()).await;
+        run_owing(&mut s, &["--source", "server", "--json"], "1 errors").await;
+        let out = json_out(&buf);
+        let message = out["findings"][0]["message"].as_str().unwrap();
+        assert!(!message.contains("another machine"), "{message}");
+        assert!(
+            message.starts_with("compiles /tmp/chain.c, a reproducer"),
+            "{message}"
+        );
+    }
+
+    /// An attached `.log` reproducer is no install log: a server copy with
+    /// install checks still owes one. Mutation caught: counting it.
+    #[tokio::test]
+    async fn an_attached_log_is_no_install_log() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            ResponseTemplate::new(200).set_body_string(finished_manual().to_string()),
+        )
+        .await;
+        let upload = entry("reproducers__x.log", "uploaded", Some("uploads"));
+        artifacts(json!([upload])).mount(&server).await;
+        let (mut s, buf) = server_session(&server.uri()).await;
+        run(&mut s, &["--source", "server", "--json"])
+            .await
+            .unwrap();
+        let out = json_out(&buf);
+        assert_eq!(out["findings"][0]["code"], "no-install-log", "{out}");
+    }
+
+    /// `results/` is read only when a run owes its source, so an unreadable
+    /// one fails nothing else. Mutation caught: reading it on every check.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_results_directory_matters_only_when_a_source_is_owed() {
+        let (mut s, buf, wd) = session_with_protocol(&finished_manual()).await;
+        std::fs::write(wd.path().join("results"), "not a directory").unwrap();
+        run(&mut s, &["--json"]).await.unwrap();
+        assert_eq!(json_out(&buf)["ok"], true);
+    }
+
+    /// An unreadable `results/` is a typed failure, not a silent pass.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_results_directory_is_an_error() {
+        let (mut s, _buf, wd) = session_with_protocol(&with_unshown_reproducer()).await;
+        std::fs::write(wd.path().join("results"), "not a directory").unwrap();
+        let err = run(&mut s, &["--json"]).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CommandError::ReportCheck(ReportCheckError::Reproducers(_))
+            ),
+            "{err:?}"
+        );
+    }
+
+    fn entry(name: &str, origin: &str, dir: Option<&str>) -> Value {
+        json!({"name": name, "size": 1, "at": 1, "origin": origin, "dir": dir})
+    }
+
+    fn artifact_reads(requests: &[wiremock::Request]) -> usize {
+        requests
+            .iter()
+            .filter(|r| r.url.path() == format!("/reports/{RRID}/artifacts"))
+            .count()
+    }
+
+    /// On the server copy, a reproducer among the tester's uploads shows the
+    /// source; the one listing serves the install log too. Mutations caught:
+    /// counting a pipeline file or an unprefixed name, or listing twice.
+    #[tokio::test]
+    async fn a_reproducer_upload_on_the_server_shows_the_source() {
+        let stored = "reproducers__bsc1234567__chain.c";
+        let log = entry("h1.log", "pipeline", Some("install_logs"));
+        for (name, upload, want) in [
+            (
+                "uploaded",
+                entry(stored, "uploaded", Some("uploads")),
+                vec![],
+            ),
+            ("dir-less upload", entry(stored, "uploaded", None), vec![]),
+            (
+                "pipeline file",
+                entry(stored, "pipeline", Some("build_checks")),
+                unshown("reproducer-unshown", REPRO),
+            ),
+            (
+                "unprefixed",
+                entry("chain.c", "uploaded", Some("uploads")),
+                unshown("reproducer-unshown", REPRO),
+            ),
+        ] {
+            let server = MockServer::start().await;
+            serve(
+                &server,
+                ResponseTemplate::new(200).set_body_string(with_unshown_reproducer().to_string()),
+            )
+            .await;
+            artifacts(json!([log, upload])).mount(&server).await;
+            let (mut s, buf) = server_session(&server.uri()).await;
+            run_wanting(&mut s, &["--source", "server", "--json"], &want).await;
+            let out = json_out(&buf);
+            assert_eq!(out["ok"], json!(want.is_empty()), "{name}: {out}");
+            assert_eq!(found(&out), want, "{name}: {out}");
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(artifact_reads(&requests), 1, "{name}");
+        }
+    }
+
+    /// The listing is read for an unshown run even with no install check,
+    /// and not at all with neither. Mutations caught: listing only for the
+    /// install log, or always.
+    #[tokio::test]
+    async fn the_listing_is_read_only_when_a_run_owes_its_source() {
+        let mut ran = answered();
+        ran["issues"]["bnc#1276308"]["comment"] = json!("```\n$ sh /tmp/repro.sh\n```");
+        let upload = entry("reproducers__repro.sh", "uploaded", Some("uploads"));
+        for (name, doc, reads) in [("a run", ran, 1), ("no run", answered(), 0)] {
+            let server = MockServer::start().await;
+            serve(
+                &server,
+                ResponseTemplate::new(200).set_body_string(doc.to_string()),
+            )
+            .await;
+            artifacts(json!([upload])).mount(&server).await;
+            let (mut s, buf) = server_session(&server.uri()).await;
+            s.metadata_mut().base_mut().workflow = Workflow::Auto;
+            run(&mut s, &["--source", "server", "--json"])
+                .await
+                .unwrap();
+            let out = json_out(&buf);
+            assert_eq!(found(&out), vec![], "{name}: {out}");
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(artifact_reads(&requests), reads, "{name}");
+        }
     }
 }
