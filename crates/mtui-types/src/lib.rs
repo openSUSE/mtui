@@ -28,6 +28,7 @@ pub mod updateid;
 pub mod url_redaction;
 pub mod urls;
 pub mod version;
+pub mod zypper;
 
 pub use enums::{Assignment, RequestKind, TargetState, Workflow};
 pub use error::{

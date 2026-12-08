@@ -637,24 +637,51 @@ and nothing is written there.
   unchecked host comes back once as `<host>: <reason>, so what the
   transaction removes was not checked`. `allow_removal: true` skips the
   check. `run` and the rollback of a failed `update` are not checked.
-- `check_hosts` runs up to four root commands per host (`rpm -q`, `df -Pk /`,
-  `systemctl --failed`, and a `grep` of the section headers of
-  `/etc/zypp/repos.d/*.repo`), so it is **not** advertised `readOnlyHint` and
+- `check_hosts` runs up to seven root commands per host (`rpm -q`, `df -Pk /`,
+  `systemctl --failed`, a `grep` of the section headers of
+  `/etc/zypp/repos.d/*.repo`, then `zypper -n --no-refresh verify --dry-run`,
+  `zypper -n --no-refresh lp` and `zypper -n needs-rebooting`, on a read-only
+  root together with `/`'s `subvolid=` from `/proc/self/mounts` and `btrfs
+  subvolume get-default /`), so it is **not** advertised `readOnlyHint` and
   writes an audit `intent` record. It takes neither the operation lock nor a
   pool claim, writes no history row, keeps its probes out of the host log
-  (`show_log` and `export` never see them), changes no package or repository,
-  and runs no zypper: zypper takes the ZYpp lock while it runs, and mtui's
-  update script does not wait for that lock, so a zypper probe overlapping
-  another tester's `update` or `prepare` would make their zypper exit `7` and
-  fail their run. The probes run in parallel across hosts and one after
+  (`show_log` and `export` never see them) and changes no package or
+  repository. The three zypper probes take the ZYpp lock while they run, and
+  mtui's update script does not wait for that lock. Before each of them it
+  reads the operation lock `/var/lock/mtui.lock` (never taking, writing or
+  reaping it): on a host where another session holds it, or the file is
+  unreadable, that probe is not sent and its check is `unknown`, naming the
+  holder and the time the lock was taken and saying that, if no other mtui is
+  claiming it, `unlock --force` removes it, or it is reaped once older than
+  `[lock] stale_age`. Each zypper probe runs under the host's
+  `timeout --kill-after=5 50`, which sends zypper SIGTERM after 50 s and
+  SIGKILL 5 s later, before
+  mtui stops waiting at 60 s; that the ZYpp lock is free afterwards is not
+  verified on a host. GNU `timeout` was captured on SLES 11-SP4 (coreutils
+  8.12) as well; on a host without one the probe falls back to plain,
+  unbounded zypper. A lock read that gives no answer within 60 s stops the
+  host; one that fails is tried again before the next zypper probe.
+  That keeps them off a transaction already under way; a zypper of another
+  tester's `update` or `prepare` that starts within one probe's window still
+  exits `7` and fails their run. A ZYpp lock held by anything else makes
+  those checks `unknown` too. On SLE 11, whose zypper has no
+  `needs-rebooting`, `reboot` is not sent and is listed in the host's
+  `not_checked`. `dependencies` is `ok` only on zypper's "satisfied" answer;
+  any other answer is `unknown`, not `fail`, since no broken-dependency output
+  has been captured. `patches` warns with the count of needed patches; exit
+  `106` (a repository skipped) is `unknown`. `reboot` warns on
+  `needs-rebooting` exit `102`, zypper's documented code for a needed reboot
+  (no host needing one was captured), and on a read-only root when the default
+  snapshot is not the booted one; it does not compare the running kernel with
+  the installed ones. The probes run in parallel across hosts and one after
   another on each host, each bounded to 60 s. It fails when any host's verdict
   is `fail` or `unknown`, after printing every host. After a cancel it still
   fails, naming the hosts, rather than reporting a cancel, when any host could
   not be checked (disabled, unconnected, YUM) or any check that ran ended
   `fail` or `unknown`; only the checks the cancel stopped are left out. In text
   output the first line is the overall verdict, so it survives truncation;
-  `--json` is one document (`summary`, the `checks` it ran, the ones it leaves
-  `unchecked`: `dependencies`, `patches`, `reboot`), and a truncated JSON
+  `--json` is one document (`summary`, the `checks` it ran, and `unchecked`,
+  kept for JSON compatibility and always empty), and a truncated JSON
   reply is not valid JSON — raise `mcp_max_output_bytes` or narrow with
   `hosts`. With `json` the tool never fans out: it covers the `template`
   named, or the only template loaded; with several loaded and no `template`
@@ -663,9 +690,12 @@ and nothing is written there.
   and is listed in that host's `not_checked` with a reason, without making it
   `unknown`; a YUM-family, disabled or unconnected host is `unknown` with a
   `reason`. With a report loaded, its own test repositories are not reported
-  as left over. The probe outputs are verified on SLES 15-SP6, 12-SP5 and
-  16.0 x86_64 hosts; SLE 11, transactional hosts and other architectures are
-  not yet.
+  as left over. The first four probes' outputs are verified on SLES 15-SP6,
+  12-SP5 and 16.0 x86_64 hosts; the zypper and snapshot probes' on SLES
+  15-SP6, 16.0, 16.1 with a read-only root and SL Micro 6.1; `verify` and
+  `needs-rebooting` also on 12-SP5, `verify` and the `lp` table on 11-SP4,
+  where `needs-rebooting` was captured as an unknown command (exit `2`); all
+  x86_64. Other architectures are not yet.
 - The `prepare` tool fails — instead of reporting success — when the loaded
   report's metadata names no package versions, and when no prepare command
   could be built for a connected host (#396), so automation keying on

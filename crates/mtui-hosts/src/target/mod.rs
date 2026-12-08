@@ -704,6 +704,14 @@ impl Target {
         self.try_lock_status(pool).await.unwrap_or_default()
     }
 
+    /// The user this target's operation lock claims as; empty when not connected.
+    pub(crate) fn lock_user(&self) -> String {
+        self.lock
+            .as_ref()
+            .map(|l| l.user().to_owned())
+            .unwrap_or_default()
+    }
+
     /// [`lock_status`](Self::lock_status) that propagates the read error.
     ///
     /// # Errors

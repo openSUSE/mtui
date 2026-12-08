@@ -1,0 +1,11 @@
+Loading repository data...
+Reading installed packages...
+
+Repository               | Name                                        | Category | Severity  | Interactive | Status | Since | Summary
+-------------------------+---------------------------------------------+----------+-----------+-------------+--------+-------+-------------------------------------
+SLES-LTSS:15-SP6::update | SUSE-SLE-Product-SLES-15-SP6-LTSS-2026-5327 | security | important | reboot      | needed | -     | Security update for xen
+SLES-LTSS:15-SP6::update | SUSE-SLE-Product-SLES-15-SP6-LTSS-2026-5369 | security | important | reboot      | needed | -     | Security update for the Linux Kernel
+SLES-LTSS:15-SP6::update | SUSE-SLE-Product-SLES-15-SP6-LTSS-2026-5382 | security | important | reboot      | needed | -     | Security update for xen
+
+Found 3 applicable patches:
+3 patches needed (3 security patches)

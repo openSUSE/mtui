@@ -2,21 +2,20 @@
 //!
 //! Every probe is a query: the check takes neither the operation lock nor a
 //! pool claim, writes no history row, records nothing in the host log, and
-//! changes no package or repository. It runs no zypper at all: zypper takes
-//! the ZYpp lock while it runs, and mtui's own update script does not wait
-//! for that lock, so a probe overlapping another tester's `update` or
-//! `prepare` on the same host would make their zypper exit `7` and fail
-//! their run.
+//! changes no package or repository. The zypper probes run last and hold the
+//! ZYpp lock, which mtui's update script does not wait for, so each is sent
+//! only after a fresh read of the host's operation lock finds no other
+//! session's, and runs under the host's `timeout` where it has one; a
+//! transaction starting within one probe's window can still collide.
 //!
 //! A check that does not apply to a host (no systemd on SLE 11) is not sent
 //! and is listed as not checked; it does not make the host unknown.
 //!
 //! A probe is read only where the repository holds evidence for its result: a
-//! parser already relied on elsewhere, or a documented format. Anything else,
-//! and any probe that failed, timed out or gave output that is not one of the
-//! shapes below, is [`Status::Unknown`], never [`Status::Ok`]. Dependencies,
-//! needed patches and a pending reboot are not checked: no capture shows how
-//! to read them without zypper (see `tests/fixtures/check_hosts/PROVENANCE.md`).
+//! parser already relied on elsewhere, a documented format, or a capture in
+//! `tests/fixtures/check_hosts/PROVENANCE.md`. Anything else, and any probe
+//! that failed, timed out or gave output that is not one of the shapes below,
+//! is [`Status::Unknown`], never [`Status::Ok`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -26,20 +25,37 @@ use mtui_types::enums::TargetState;
 use mtui_types::hostlog::CommandLog;
 use mtui_types::rrid::RequestReviewID;
 use mtui_types::shellquote::quote_args;
+use mtui_types::zypper::{ZYPPER_EXIT_INF_REBOOT_NEEDED, ZYPPER_EXIT_ZYPP_LOCKED};
 use tokio_util::sync::CancellationToken;
 
 use super::actions::boxed;
 use super::hostgroup::HostsGroup;
+use super::locks::{LockOwner, LockRow, lock_holder_phrase};
 use super::package_querier::{RPM_QUERY, not_installed_name};
 use super::repo_manager::is_issue_alias;
 use super::{Target, removal};
 use crate::connection::NO_EXIT_CODE;
 
-/// Wall-clock bound on one probe on one host. A host that hits it is sent no
-/// further probe, so the worst case per host is four probes each just under
-/// the bound (about four minutes). A probe cut off at the bound may still be
-/// running on the host.
+/// Wall-clock bound on one probe, or one operation lock read, on one host. A
+/// host that hits it is sent no further probe, so the worst case per host is
+/// seven probes and three lock reads each just under the bound (about ten
+/// minutes). A probe cut off at the bound may still be running on the host,
+/// unless it is a zypper probe on a host with `timeout`, which kills it first.
 pub const PROBE_LIMIT: Duration = Duration::from_secs(60);
+
+/// When `timeout` sends a zypper probe SIGTERM on a host that has it. It
+/// sends SIGKILL [`REMOTE_KILL_AFTER`] later, both short of [`PROBE_LIMIT`],
+/// so zypper does not outlive mtui's wait; that the ZYpp lock is then free is
+/// not verified on a host.
+const REMOTE_LIMIT: Duration = Duration::from_secs(50);
+
+/// The grace between `timeout`'s SIGTERM and its SIGKILL. The long
+/// `--kill-after` form is the one coreutils' NEWS documents (since 8.5; SLE
+/// 11-SP4 has 8.12).
+const REMOTE_KILL_AFTER: Duration = Duration::from_secs(5);
+
+/// GNU `timeout`'s exit code when it stopped the command.
+const TIMEOUT_EXIT: i32 = 124;
 
 /// The packages every zypper host needs, all of them protected by the
 /// removal guard.
@@ -58,6 +74,54 @@ const SLE11_KERNEL_FLAVOURS: &[&str] = &[
 
 /// The directory libzypp keeps its `.repo` files in.
 const REPOS_DIR: &str = "/etc/zypp/repos.d";
+
+/// The `dependencies` probe's zypper arguments.
+const VERIFY: &str = "-n --no-refresh verify --dry-run";
+
+/// The `patches` probe's zypper arguments.
+const LIST_PATCHES: &str = "-n --no-refresh lp";
+
+/// The `reboot` probe's zypper arguments.
+const NEEDS_REBOOTING: &str = "-n needs-rebooting";
+
+/// Sets `$t` so that `$t zypper …` runs under [`REMOTE_LIMIT`] where the host
+/// has `timeout`, and as plain zypper where it has not.
+fn remote_bound() -> String {
+    format!(
+        "t=; if command -v timeout >/dev/null 2>&1; then t=\"timeout --kill-after={} {}\"; fi",
+        REMOTE_KILL_AFTER.as_secs(),
+        REMOTE_LIMIT.as_secs()
+    )
+}
+
+/// A zypper probe, bounded on the host by [`remote_bound`].
+fn zypper_probe(args: &str) -> String {
+    // zypper is not the last command, so no shell execs it: the shell outlives
+    // a SIGKILLed `timeout` and reports 137.
+    format!(
+        "LC_ALL=C sh -c '{}; $t zypper {args}; exit $?'",
+        remote_bound()
+    )
+}
+
+/// The `reboot` probe on a read-only root, in three [`SECTION_END`]-closed parts.
+fn needs_rebooting_snapshot() -> String {
+    format!(
+        "LC_ALL=C sh -c '{}; $t zypper {NEEDS_REBOOTING} 2>&1; echo \"mtui: exit $?\"; \
+         grep -E \" / \" /proc/self/mounts 2>&1; echo \"mtui: exit $?\"; \
+         btrfs subvolume get-default / 2>&1; echo \"mtui: exit $?\"'",
+        remote_bound()
+    )
+}
+
+/// Closes each part of [`needs_rebooting_snapshot`]'s output, before its exit code.
+const SECTION_END: &str = "mtui: exit ";
+
+/// The progress lines zypper prints before its answer.
+const ZYPPER_PROGRESS: &[&str] = &[
+    "Loading repository data...",
+    "Reading installed packages...",
+];
 
 /// The marker lines the `test_repositories` probe prints instead of a
 /// listing; a section header starts with `[`, so neither can be forged by one.
@@ -129,15 +193,24 @@ pub enum CheckName {
     FailedUnits,
     /// No test repository is left configured.
     TestRepositories,
+    /// zypper finds the installed packages' dependencies satisfied.
+    Dependencies,
+    /// No released patch is needed.
+    Patches,
+    /// No reboot, and on a read-only root no snapshot, is pending.
+    Reboot,
 }
 
 impl CheckName {
     /// Every check, in run order.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 7] = [
         Self::Packages,
         Self::RootSpace,
         Self::FailedUnits,
         Self::TestRepositories,
+        Self::Dependencies,
+        Self::Patches,
+        Self::Reboot,
     ];
 
     /// The snake-case name printed and serialised.
@@ -148,7 +221,15 @@ impl CheckName {
             Self::RootSpace => "root_space",
             Self::FailedUnits => "failed_units",
             Self::TestRepositories => "test_repositories",
+            Self::Dependencies => "dependencies",
+            Self::Patches => "patches",
+            Self::Reboot => "reboot",
         }
+    }
+
+    /// The checks whose probe runs zypper; they run last.
+    const fn is_zypper(self) -> bool {
+        matches!(self, Self::Dependencies | Self::Patches | Self::Reboot)
     }
 }
 
@@ -200,7 +281,7 @@ impl fmt::Display for NotChecked {
     }
 }
 
-/// A check that does not apply to a host, and was not sent to it.
+/// A check that does not apply to a host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotApplicable {
     /// Which check.
@@ -259,11 +340,16 @@ pub struct HealthOptions<'a> {
     pub loaded: Option<&'a RequestReviewID>,
 }
 
+/// Why `reboot` does not apply on a zypper without `needs-rebooting` (SLE 11's 1.6).
+const NO_NEEDS_REBOOTING: &str = "zypper on this host has no needs-rebooting command";
+
 /// What decides a host's probes and how their results read.
 #[derive(Debug, Clone, Copy)]
 struct ProbePlan {
     /// SLE 11, which has no systemd.
     sle11: bool,
+    /// A read-only root, whose pending snapshot `reboot` also reads.
+    transactional: bool,
 }
 
 impl ProbePlan {
@@ -271,6 +357,7 @@ impl ProbePlan {
     fn not_applicable(self, check: CheckName) -> Option<&'static str> {
         match check {
             CheckName::FailedUnits if self.sle11 => Some("SLE 11 has no systemd"),
+            CheckName::Reboot if self.sle11 => Some(NO_NEEDS_REBOOTING),
             _ => None,
         }
     }
@@ -330,7 +417,7 @@ impl HostsGroup {
         let mut cancelled = false;
         for check in CheckName::ALL {
             cancelled = cancelled || cancel.is_cancelled();
-            let commands: BTreeMap<String, String> = if cancelled {
+            let due: BTreeMap<&String, ProbePlan> = if cancelled {
                 BTreeMap::new()
             } else {
                 plans
@@ -338,15 +425,40 @@ impl HostsGroup {
                     .filter(|(name, plan)| {
                         !stopped.contains(*name) && plan.not_applicable(check).is_none()
                     })
-                    .map(|(name, plan)| (name.clone(), command(check, *plan, options)))
+                    .map(|(name, plan)| (name, *plan))
                     .collect()
             };
+            // Re-read before each zypper probe, so a transaction that started
+            // since the last one is seen.
+            let gates = if check.is_zypper() {
+                self.operation_lock_gates(&due.keys().map(|n| (*n).clone()).collect())
+                    .await
+            } else {
+                BTreeMap::new()
+            };
+            let commands: BTreeMap<String, String> = due
+                .iter()
+                .filter(|(name, _)| !gates.contains_key(**name))
+                .map(|(name, plan)| ((*name).clone(), command(check, *plan, options)))
+                .collect();
             let mut probes = self.probe(&commands).await;
             for health in &mut results {
                 let Some(plan) = plans.get(&health.host) else {
                     continue;
                 };
                 if plan.not_applicable(check).is_some() {
+                    continue;
+                }
+                if let Some(gate) = gates.get(&health.host) {
+                    if *gate == LockGate::NoAnswer {
+                        stopped.insert(health.host.clone());
+                    }
+                    health.checks.push(CheckResult {
+                        name: check,
+                        status: Status::Unknown,
+                        detail: gate.detail(),
+                        stopped_by_cancel: false,
+                    });
                     continue;
                 }
                 let probe = probes.remove(&health.host);
@@ -360,7 +472,16 @@ impl HostsGroup {
                         Status::Unknown,
                         "the output was cut off, so it is not read".to_owned(),
                     ),
-                    Some(Probe::Ran(log)) => judge(check, &log, *plan, options),
+                    Some(Probe::Ran(log)) => match judge(check, &log, *plan, options) {
+                        Judged::Checked(status, detail) => (status, detail),
+                        Judged::NotApplicable(reason) => {
+                            health.not_checked.push(NotApplicable {
+                                name: check,
+                                reason,
+                            });
+                            continue;
+                        }
+                    },
                     Some(Probe::NoAnswer) => {
                         stopped.insert(health.host.clone());
                         (
@@ -388,6 +509,38 @@ impl HostsGroup {
         }
     }
 
+    /// Why each of `hosts` must not get a zypper probe, for the hosts where its
+    /// operation lock says so; the lock file is only read, bounded by
+    /// [`PROBE_LIMIT`].
+    async fn operation_lock_gates(
+        &mut self,
+        hosts: &BTreeSet<String>,
+    ) -> BTreeMap<String, LockGate> {
+        if hosts.is_empty() {
+            return BTreeMap::new();
+        }
+        let read = self
+            .collect_fanout(
+                "check_hosts",
+                |t| hosts.contains(t.hostname()),
+                |t| {
+                    boxed(async move {
+                        let user = t.lock_user();
+                        Some(
+                            match tokio::time::timeout(PROBE_LIMIT, t.try_lock_status(false)).await
+                            {
+                                Ok(Ok(row)) => lock_holder(&row, &user),
+                                Ok(Err(e)) => Some(LockGate::Unread(e.to_string())),
+                                Err(_) => Some(LockGate::NoAnswer),
+                            },
+                        )
+                    })
+                },
+            )
+            .await;
+        gates_for(hosts, read)
+    }
+
     /// Runs each host's command, bounded by [`PROBE_LIMIT`]; a host absent
     /// from `commands` is not touched.
     async fn probe(&mut self, commands: &BTreeMap<String, String>) -> BTreeMap<String, Probe> {
@@ -412,6 +565,100 @@ impl HostsGroup {
     }
 }
 
+/// Each of `hosts`' gate from `read`, its lock read per host (`None` inside
+/// for a lock that lets the probe through); a host with no read is gated too.
+fn gates_for(
+    hosts: &BTreeSet<String>,
+    mut read: BTreeMap<String, Option<LockGate>>,
+) -> BTreeMap<String, LockGate> {
+    hosts
+        .iter()
+        .filter_map(|host| match read.remove(host) {
+            Some(None) => None,
+            Some(Some(gate)) => Some((host.clone(), gate)),
+            None => Some((host.clone(), LockGate::NotRead)),
+        })
+        .collect()
+}
+
+/// Why a host's operation lock keeps the zypper probes off it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LockGate {
+    /// Held by someone other than this session, or present but unparseable.
+    Held {
+        /// Who holds it, as a sentence's subject.
+        holder: String,
+        /// Whether it may be a stale lock that `unlock --force` removes; a template
+        /// of this very process holds a live one.
+        may_be_stale: bool,
+    },
+    /// The lock file could not be read.
+    Unread(String),
+    /// The lock file gave no answer within [`PROBE_LIMIT`].
+    NoAnswer,
+    /// The lock read left no result for the host.
+    NotRead,
+}
+
+impl LockGate {
+    /// The skipped check's detail.
+    fn detail(&self) -> String {
+        let why = match self {
+            Self::Held { holder, .. } => holder.clone(),
+            Self::Unread(e) => format!("the operation lock could not be read ({e})"),
+            Self::NoAnswer => format!(
+                "the operation lock could not be read within {} s",
+                PROBE_LIMIT.as_secs()
+            ),
+            Self::NotRead => "the operation lock was not read".to_owned(),
+        };
+        // The remedy precedes the rationale, so the detail cap cuts the latter.
+        let (hint, joint) = match self {
+            Self::Held {
+                may_be_stale: true, ..
+            } => (
+                "; if no other mtui is claiming it, `unlock --force` removes it, or \
+                 `[lock] stale_age` reaps it",
+                "; meanwhile",
+            ),
+            _ => ("", ", and"),
+        };
+        format!(
+            "not run: {why}{hint}{joint} a zypper probe could make its transaction exit \
+             {ZYPPER_EXIT_ZYPP_LOCKED}"
+        )
+    }
+}
+
+/// Why the operation lock keeps the zypper probes off, unless it is free or
+/// this session's own.
+fn lock_holder(row: &LockRow, session_user: &str) -> Option<LockGate> {
+    if !row.is_locked {
+        return None;
+    }
+    if row.invalid {
+        return Some(LockGate::Held {
+            holder: "the operation lock file is present but unreadable".to_owned(),
+            may_be_stale: true,
+        });
+    }
+    if row.is_mine && row.sibling.is_none() {
+        return None;
+    }
+    let owner = LockOwner {
+        by: row.locked_by.clone(),
+        since: row.time.clone(),
+        sibling: row.sibling.clone(),
+    };
+    Some(LockGate::Held {
+        holder: format!(
+            "the operation lock is {}",
+            lock_holder_phrase(&owner, session_user)
+        ),
+        may_be_stale: row.sibling.is_none(),
+    })
+}
+
 /// Whether `target` can be probed, and how.
 fn classify(target: &Target) -> Result<ProbePlan, NotChecked> {
     if target.state() == TargetState::Disabled {
@@ -429,6 +676,7 @@ fn classify(target: &Target) -> Result<ProbePlan, NotChecked> {
     }
     Ok(ProbePlan {
         sle11: release == "11",
+        transactional: target.transactional(),
     })
 }
 
@@ -472,6 +720,22 @@ fn command(check: CheckName, plan: ProbePlan, options: &HealthOptions<'_>) -> St
              exit 0; fi; set -- \"$d\"/*.repo; if [ ! -e \"$1\" ] && [ ! -L \"$1\" ]; then echo \"{NO_REPO_FILE}\"; \
              exit 0; fi; exec grep -h -e \"^\\[\" -- \"$@\"'"
         ),
+        CheckName::Dependencies => zypper_probe(VERIFY),
+        CheckName::Patches => zypper_probe(LIST_PATCHES),
+        CheckName::Reboot if plan.transactional => needs_rebooting_snapshot(),
+        CheckName::Reboot => zypper_probe(NEEDS_REBOOTING),
+    }
+}
+
+/// A probe's reading: a result, or that the check does not apply to the host.
+enum Judged {
+    Checked(Status, String),
+    NotApplicable(&'static str),
+}
+
+impl From<(Status, String)> for Judged {
+    fn from((status, detail): (Status, String)) -> Self {
+        Self::Checked(status, detail)
     }
 }
 
@@ -481,12 +745,15 @@ fn judge(
     log: &CommandLog,
     plan: ProbePlan,
     options: &HealthOptions<'_>,
-) -> (Status, String) {
+) -> Judged {
     match check {
-        CheckName::Packages => judge_packages(log, plan, options),
-        CheckName::RootSpace => judge_root_space(log, options.min_root_free_mib),
-        CheckName::FailedUnits => judge_failed_units(log),
-        CheckName::TestRepositories => judge_test_repositories(log, options.loaded),
+        CheckName::Packages => judge_packages(log, plan, options).into(),
+        CheckName::RootSpace => judge_root_space(log, options.min_root_free_mib).into(),
+        CheckName::FailedUnits => judge_failed_units(log).into(),
+        CheckName::TestRepositories => judge_test_repositories(log, options.loaded).into(),
+        CheckName::Dependencies => judge_dependencies(log).into(),
+        CheckName::Patches => judge_patches(log).into(),
+        CheckName::Reboot => judge_reboot(log, plan),
     }
 }
 
@@ -728,6 +995,288 @@ fn judge_test_repositories(log: &CommandLog, loaded: Option<&RequestReviewID>) -
     )
 }
 
+/// `dependencies`: exit `0` and zypper's closing "satisfied" line, as
+/// captured on read-write and read-only roots. No broken-dependency answer has
+/// been captured, so any other output is unknown rather than `fail`.
+fn judge_dependencies(log: &CommandLog) -> (Status, String) {
+    if log.exitcode != 0 {
+        return zypper_unknown("zypper verify", log.exitcode, &log.stdout, &log.stderr);
+    }
+    let last = log.stdout.lines().map(str::trim).rfind(|l| !l.is_empty());
+    if last == Some("Dependencies of all installed packages are satisfied.") {
+        (
+            Status::Ok,
+            "dependencies of all installed packages are satisfied".to_owned(),
+        )
+    } else {
+        (
+            Status::Unknown,
+            format!(
+                "unrecognised zypper verify output: {}",
+                zypper_answer(&log.stdout).map_or_else(|| "(none)".to_owned(), quote)
+            ),
+        )
+    }
+}
+
+/// `patches`: `No updates found.`, or a table of `needed` rows; exit `0` either
+/// way, as captured. Any other exit (`106` too) is unknown.
+fn judge_patches(log: &CommandLog) -> (Status, String) {
+    if log.exitcode != 0 {
+        return zypper_unknown("zypper lp", log.exitcode, &log.stdout, &log.stderr);
+    }
+    fn cells(line: &str) -> Vec<&str> {
+        line.split('|').map(str::trim).collect()
+    }
+    let lines: Vec<&str> = log.stdout.lines().collect();
+    let none_found = lines.iter().any(|l| l.trim() == "No updates found.");
+    let header = lines.iter().position(|l| {
+        let head = cells(l);
+        head.len() > 1 && head.contains(&"Status")
+    });
+    let unrecognised = || {
+        (
+            Status::Unknown,
+            format!(
+                "unrecognised zypper lp output: {}",
+                zypper_answer(&log.stdout).map_or_else(|| "(none)".to_owned(), quote)
+            ),
+        )
+    };
+    let at = match (none_found, header) {
+        (true, None) => return (Status::Ok, "no needed patches".to_owned()),
+        (false, Some(at)) => at,
+        _ => return unrecognised(),
+    };
+    let head = cells(lines[at]);
+    let Some(status_column) = head.iter().position(|c| *c == "Status") else {
+        return unrecognised();
+    };
+    let ruled = lines
+        .get(at + 1)
+        .is_some_and(|l| !l.trim().is_empty() && l.trim().chars().all(|c| c == '-' || c == '+'));
+    if !ruled {
+        return unrecognised();
+    }
+    let rows: Vec<&str> = lines[at + 2..]
+        .iter()
+        .copied()
+        .take_while(|l| !l.trim().is_empty())
+        .collect();
+    if rows.is_empty() {
+        return (
+            Status::Unknown,
+            "unrecognised zypper lp output: a table with no row".to_owned(),
+        );
+    }
+    if let Some(row) = rows.iter().find(|row| {
+        let row = cells(row);
+        row.len() != head.len() || row[status_column] != "needed"
+    }) {
+        return (
+            Status::Unknown,
+            format!("unrecognised zypper lp row: {}", quote(row)),
+        );
+    }
+    let plural = if rows.len() == 1 { "" } else { "es" };
+    (Status::Warn, format!("{} needed patch{plural}", rows.len()))
+}
+
+/// `reboot`: zypper's `needs-rebooting` and, on a read-only root, whether the
+/// default snapshot is the booted one. The worse part's detail comes first.
+fn judge_reboot(log: &CommandLog, plan: ProbePlan) -> Judged {
+    if !plan.transactional {
+        if lacks_needs_rebooting(log) {
+            return Judged::NotApplicable(NO_NEEDS_REBOOTING);
+        }
+        return judge_needs_rebooting(log.exitcode, &log.stdout, &log.stderr).into();
+    }
+    if log.exitcode != 0 {
+        return unknown_exit("the reboot probe", log).into();
+    }
+    let Some([needs, mounts, default]) = sections(&log.stdout) else {
+        return (
+            Status::Unknown,
+            "unrecognised reboot probe output".to_owned(),
+        )
+            .into();
+    };
+    let zypper = judge_needs_rebooting(needs.1, &needs.0, "");
+    let snapshot = judge_pending_snapshot(&mounts, &default);
+    let (worse, better) = if snapshot.0 > zypper.0 {
+        (snapshot, zypper)
+    } else {
+        (zypper, snapshot)
+    };
+    (worse.0, format!("{}; {}", worse.1, better.1)).into()
+}
+
+/// `zypper -n needs-rebooting`: exit `0` with the captured closing line, or
+/// `102`, whose text is not captured.
+fn judge_needs_rebooting(exit: i16, stdout: &str, stderr: &str) -> (Status, String) {
+    let last = stdout.lines().map(str::trim).rfind(|l| !l.is_empty());
+    match i32::from(exit) {
+        0 if last == Some("Reboot is probably not necessary.") => (
+            Status::Ok,
+            "zypper needs-rebooting: reboot is probably not necessary".to_owned(),
+        ),
+        0 => (
+            Status::Unknown,
+            format!(
+                "unrecognised zypper needs-rebooting output: {}",
+                zypper_answer(stdout).map_or_else(|| "(none)".to_owned(), quote)
+            ),
+        ),
+        ZYPPER_EXIT_INF_REBOOT_NEEDED => (
+            Status::Warn,
+            format!(
+                "a reboot is needed: zypper needs-rebooting exited {exit}{}",
+                answer_suffix(stdout, stderr)
+            ),
+        ),
+        _ => zypper_unknown("zypper needs-rebooting", exit, stdout, stderr),
+    }
+}
+
+/// Whether `/`'s mounted subvolume (`subvolid=` in `/proc/self/mounts`, the
+/// last `/` entry winning) is `btrfs subvolume get-default /`'s `ID`.
+fn judge_pending_snapshot(mounts: &(String, i16), default: &(String, i16)) -> (Status, String) {
+    if mounts.1 != 0 {
+        return (
+            Status::Unknown,
+            format!(
+                "grep of /proc/self/mounts exited {}{}",
+                mounts.1,
+                answer_suffix(&mounts.0, "")
+            ),
+        );
+    }
+    let booted = mounts
+        .0
+        .lines()
+        .rfind(|l| l.split_whitespace().nth(1) == Some("/"))
+        .and_then(|l| l.split_whitespace().nth(3))
+        .and_then(|options| options.split(',').find_map(|o| o.strip_prefix("subvolid=")))
+        .and_then(|id| id.parse::<u64>().ok());
+    let Some(booted) = booted else {
+        return (
+            Status::Unknown,
+            "no subvolid for / in /proc/self/mounts".to_owned(),
+        );
+    };
+    if default.1 != 0 {
+        return (
+            Status::Unknown,
+            format!(
+                "btrfs subvolume get-default exited {}{}",
+                default.1,
+                answer_suffix(&default.0, "")
+            ),
+        );
+    }
+    let lines: Vec<&str> = default.0.lines().filter(|l| !l.trim().is_empty()).collect();
+    let id = match lines.as_slice() {
+        [line] => match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["ID", id, "gen", ..] => id.parse::<u64>().ok(),
+            _ => None,
+        },
+        _ => None,
+    };
+    match id {
+        None => (
+            Status::Unknown,
+            format!(
+                "unrecognised btrfs subvolume get-default output: {}",
+                lines
+                    .first()
+                    .map_or_else(|| "(none)".to_owned(), |l| quote(l))
+            ),
+        ),
+        Some(id) if id == booted => (
+            Status::Ok,
+            format!("the booted snapshot is the default (subvolume {id})"),
+        ),
+        Some(id) => (
+            Status::Warn,
+            format!("a snapshot is pending: the default subvolume {id} is not the booted {booted}"),
+        ),
+    }
+}
+
+/// [`needs_rebooting_snapshot`]'s three parts, each its text and exit code;
+/// `None` unless the output is exactly three closed parts.
+fn sections(stdout: &str) -> Option<[(String, i16); 3]> {
+    let mut parts = Vec::new();
+    let mut text = String::new();
+    for line in stdout.lines() {
+        match line.strip_prefix(SECTION_END).map(str::parse::<i16>) {
+            Some(Ok(exit)) => parts.push((std::mem::take(&mut text), exit)),
+            _ => {
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+    }
+    if !text.trim().is_empty() {
+        return None;
+    }
+    parts.try_into().ok()
+}
+
+/// Whether zypper answered `needs-rebooting` with exactly the "unknown
+/// command" exit and text captured from zypper 1.6 on SLE 11 SP4.
+fn lacks_needs_rebooting(log: &CommandLog) -> bool {
+    let lines: Vec<&str> = log
+        .stdout
+        .lines()
+        .chain(log.stderr.lines())
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    log.exitcode == 2
+        && lines
+            == [
+                "Unknown command 'needs-rebooting'",
+                "Type 'zypper help' to get a list of global options and commands.",
+            ]
+}
+
+/// An unknown for a zypper probe that exited with a status it gives no
+/// verdict on; `7` is named as the held lock.
+fn zypper_unknown(what: &str, exit: i16, stdout: &str, stderr: &str) -> (Status, String) {
+    let lock = match i32::from(exit) {
+        ZYPPER_EXIT_ZYPP_LOCKED => ", the ZYpp lock is held".to_owned(),
+        TIMEOUT_EXIT => format!(", stopped by timeout after {} s", REMOTE_LIMIT.as_secs()),
+        _ => String::new(),
+    };
+    (
+        Status::Unknown,
+        format!(
+            "{what} exited {exit}{lock}{}",
+            answer_suffix(stdout, stderr)
+        ),
+    )
+}
+
+/// `": <line>"` of stderr's first line, else of [`zypper_answer`], or nothing.
+fn answer_suffix(stdout: &str, stderr: &str) -> String {
+    stderr
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .or_else(|| zypper_answer(stdout))
+        .map(|line| format!(": {}", quote(line)))
+        .unwrap_or_default()
+}
+
+/// The first line of zypper's answer, past its progress lines.
+fn zypper_answer(stdout: &str) -> Option<&str> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !ZYPPER_PROGRESS.contains(l))
+}
+
 /// The detail for a probe that ended on mtui's [`NO_EXIT_CODE`] sentinel.
 fn not_run_detail(log: &CommandLog) -> String {
     if log.timed_out {
@@ -776,18 +1325,29 @@ fn names(list: &[&str]) -> String {
 mod tests {
     use std::collections::BTreeSet;
     use std::num::NonZeroU64;
+    use std::path::Path;
 
     use mtui_types::system::{System, SystemProduct};
 
     use super::*;
-    use crate::connection::{MockConnection, MockSftpOp};
+    use crate::connection::{Connection, MockConnection, MockSftpOp};
     use crate::target::{POOL_LOCK_PATH, TARGET_LOCK_PATH, Transactional};
 
     // Outputs up to the "captures from reference hosts" section are
     // hand-written to the shape PROVENANCE.md names for their probe.
 
-    const SLES: ProbePlan = ProbePlan { sle11: false };
-    const SLE11: ProbePlan = ProbePlan { sle11: true };
+    const SLES: ProbePlan = ProbePlan {
+        sle11: false,
+        transactional: false,
+    };
+    const SLE11: ProbePlan = ProbePlan {
+        sle11: true,
+        transactional: false,
+    };
+    const MICRO: ProbePlan = ProbePlan {
+        sle11: false,
+        transactional: true,
+    };
 
     fn opts(required: &[String]) -> HealthOptions<'_> {
         HealthOptions {
@@ -801,9 +1361,229 @@ mod tests {
         CommandLog::new("probe", stdout, stderr, exit, 0)
     }
 
+    /// [`judge_reboot`]'s result where the check applies.
+    fn reboot(log: &CommandLog, plan: ProbePlan) -> (Status, String) {
+        match judge_reboot(log, plan) {
+            Judged::Checked(status, detail) => (status, detail),
+            Judged::NotApplicable(reason) => panic!("not applicable: {reason}"),
+        }
+    }
+
+    /// The lazily read operation lock covers the zypper checks only because
+    /// they come last.
+    #[test]
+    fn the_zypper_checks_run_last() {
+        let first = CheckName::ALL
+            .iter()
+            .position(|c| c.is_zypper())
+            .expect("a zypper check");
+        assert!(CheckName::ALL[first..].iter().all(|c| c.is_zypper()));
+        assert!(CheckName::ALL[..first].iter().all(|c| !c.is_zypper()));
+    }
+
+    #[test]
+    fn the_lock_holder_is_named_unless_the_lock_is_this_sessions_own() {
+        let row = |is_mine: bool, sibling: Option<&str>| LockRow {
+            is_locked: true,
+            is_mine,
+            locked_by: "alice".to_owned(),
+            time: "Tuesday, 14.11.2023 22:13 UTC".to_owned(),
+            sibling: sibling.map(str::to_owned),
+            ..LockRow::default()
+        };
+        let detail = |row: &LockRow, user: &str| lock_holder(row, user).map(|g| g.detail());
+        assert_eq!(lock_holder(&row(true, None), "alice"), None);
+        assert_eq!(lock_holder(&LockRow::default(), "alice"), None);
+        assert_eq!(
+            detail(&row(true, Some("SUSE:Maintenance:1:1")), "alice").as_deref(),
+            Some(
+                "not run: the operation lock is held by this mtui process \
+                 (SUSE:Maintenance:1:1), another template or session, and a zypper probe \
+                 could make its transaction exit 7"
+            )
+        );
+        assert_eq!(
+            detail(&row(false, None), "alice").as_deref(),
+            Some(
+                "not run: the operation lock is held by alice (you) since Tuesday, \
+                 14.11.2023 22:13 UTC; if no other mtui is claiming it, `unlock --force` \
+                 removes it, or `[lock] stale_age` reaps it; meanwhile a zypper probe could \
+                 make its transaction exit 7"
+            )
+        );
+        assert_eq!(
+            detail(&row(false, None), "bob").as_deref(),
+            Some(
+                "not run: the operation lock is held by alice since Tuesday, 14.11.2023 \
+                 22:13 UTC; if no other mtui is claiming it, `unlock --force` removes it, or \
+                 `[lock] stale_age` reaps it; meanwhile a zypper probe could make its \
+                 transaction exit 7"
+            )
+        );
+    }
+
+    /// A due host the lock read left no result for is gated, not let through.
+    #[test]
+    fn a_host_without_a_lock_read_result_is_not_probed() {
+        let hosts: BTreeSet<String> = ["free", "held", "lost"].map(str::to_owned).into();
+        let read = BTreeMap::from([
+            ("free".to_owned(), None),
+            ("held".to_owned(), Some(LockGate::NoAnswer)),
+        ]);
+        let gates = gates_for(&hosts, read);
+        assert_eq!(
+            gates,
+            BTreeMap::from([
+                ("held".to_owned(), LockGate::NoAnswer),
+                ("lost".to_owned(), LockGate::NotRead),
+            ])
+        );
+        assert_eq!(
+            gates["lost"].detail(),
+            "not run: the operation lock was not read, and a zypper probe could make its \
+             transaction exit 7"
+        );
+    }
+
+    #[test]
+    fn a_zypper_probe_stopped_by_the_remote_timeout_says_so() {
+        assert_eq!(
+            judge_dependencies(&log("", "", 124)),
+            (
+                Status::Unknown,
+                "zypper verify exited 124, stopped by timeout after 50 s".to_owned()
+            )
+        );
+    }
+
+    /// Runs `cmd` as the ssh server's shell would, with only `tools` on
+    /// `PATH` and a `zypper` that answers `answer` with `exit`.
+    #[cfg(unix)]
+    fn run_locally(cmd: &str, tools: &[(&str, &str)], answer: &str, exit: i16) -> (String, i32) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/bin/sh", dir.path().join("sh")).unwrap();
+        std::fs::write(dir.path().join("answer"), answer).unwrap();
+        // Only builtins: `PATH` holds nothing but these tools.
+        let zypper = format!(
+            "#!/bin/sh\nwhile IFS= read -r l; do printf '%s\\n' \"$l\"; done <\"${{0%/*}}/answer\"\n\
+             exit {exit}\n"
+        );
+        for (name, body) in [("zypper", zypper.as_str())]
+            .into_iter()
+            .chain(tools.iter().copied())
+        {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(cmd)
+            .env_clear()
+            .env("PATH", dir.path())
+            .output()
+            .unwrap();
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap_or_default();
+        (
+            format!("{}{calls}", String::from_utf8(out.stdout).unwrap()),
+            // A shell killed by a signal has no exit code; ssh reports none either.
+            out.status.code().unwrap_or(NO_EXIT_CODE.into()),
+        )
+    }
+
+    /// A `timeout` that records its arguments and runs the rest.
+    #[cfg(unix)]
+    const RECORDING_TIMEOUT: &str =
+        "#!/bin/sh\necho \"timeout $*\" >\"${0%/*}/calls\"\nshift 2\nexec \"$@\"\n";
+
+    /// Without `timeout` zypper runs as before; with it, zypper runs under it.
+    /// Either way the answer and exit code are zypper's.
+    #[cfg(unix)]
+    #[test]
+    fn the_zypper_probes_run_bounded_where_the_host_has_timeout_and_plain_where_not() {
+        let verify = include_str!("../../tests/fixtures/check_hosts/sles15sp6_verify.txt");
+        let cmd = command(CheckName::Dependencies, SLES, &opts(&[]));
+        let (out, exit) = run_locally(&cmd, &[], verify, 0);
+        assert_eq!((out.as_str(), exit), (verify, 0));
+        assert_eq!(
+            judge_dependencies(&log(&out, "", 0)).0,
+            Status::Ok,
+            "read without timeout"
+        );
+        let (out, exit) = run_locally(&cmd, &[("timeout", RECORDING_TIMEOUT)], verify, 7);
+        assert_eq!(
+            (out.as_str(), exit),
+            (
+                format!(
+                    "{verify}timeout --kill-after=5 50 zypper -n --no-refresh verify --dry-run\n"
+                )
+                .as_str(),
+                7
+            )
+        );
+
+        let needs = include_str!("../../tests/fixtures/check_hosts/slmicro61_needs_rebooting.txt");
+        let snapshot = command(CheckName::Reboot, MICRO, &opts(&[]));
+        for tools in [&[][..], &[("timeout", RECORDING_TIMEOUT)][..]] {
+            let (out, exit) = run_locally(&snapshot, tools, needs, 0);
+            assert_eq!(exit, 0);
+            let zypper_part = out
+                .split_once("mtui: exit ")
+                .map(|(z, rest)| (z, &rest[..1]));
+            assert_eq!(zypper_part, Some((needs, "0")), "{tools:?}: {out}");
+            assert_eq!(
+                out.ends_with("timeout --kill-after=5 50 zypper -n needs-rebooting\n"),
+                !tools.is_empty(),
+                "{out}"
+            );
+        }
+    }
+
+    /// A `timeout` killed by SIGKILL itself, as coreutils 8.12's
+    /// `--kill-after` signals its whole process group.
+    #[cfg(unix)]
+    const KILLED_TIMEOUT: &str = "#!/bin/sh\nkill -9 $$\n";
+
+    /// The shell outlives a killed `timeout` and reports 137, which reads as
+    /// unknown with the code rather than as a probe that could not run.
+    #[cfg(unix)]
+    #[test]
+    fn a_zypper_probe_whose_timeout_is_killed_exits_137() {
+        for check in [
+            CheckName::Dependencies,
+            CheckName::Patches,
+            CheckName::Reboot,
+        ] {
+            let cmd = command(check, SLES, &opts(&[]));
+            let (out, exit) = run_locally(&cmd, &[("timeout", KILLED_TIMEOUT)], "", 0);
+            assert_eq!((out.as_str(), exit), ("", 137), "{check:?}");
+        }
+        assert_eq!(
+            judge_dependencies(&log("", "", 137)),
+            (Status::Unknown, "zypper verify exited 137".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_reboot_judge_says_reboot_does_not_apply_without_needs_rebooting() {
+        let captured =
+            include_str!("../../tests/fixtures/check_hosts/sles11sp4_needs_rebooting.txt");
+        assert!(matches!(
+            judge_reboot(&log(captured, "", 2), SLE11),
+            Judged::NotApplicable(NO_NEEDS_REBOOTING)
+        ));
+        assert!(matches!(
+            judge_reboot(&log(captured, "", 1), SLE11),
+            Judged::Checked(Status::Unknown, _)
+        ));
+    }
+
     /// Exit codes other than the ones a probe reads, to show any of them is
     /// unknown rather than one chosen value.
-    const OTHER_EXITS: &[i16] = &[1, 2, 4, 5, 7, 8, 100, 101, 103, 104, 106, 107, 127, 255];
+    const OTHER_EXITS: &[i16] = &[
+        1, 2, 4, 5, 7, 8, 100, 101, 103, 104, 106, 107, 127, 137, 255,
+    ];
 
     /// `rpm -q` stdout for `plan`'s query with `absent` not installed.
     fn rpm_out(plan: ProbePlan, required: &[String], absent: &[&str]) -> String {
@@ -1055,7 +1835,10 @@ mod tests {
                 .collect()
         };
         assert_eq!(applicable(SLES), vec![]);
-        assert_eq!(applicable(SLE11), vec![CheckName::FailedUnits]);
+        assert_eq!(
+            applicable(SLE11),
+            vec![CheckName::FailedUnits, CheckName::Reboot]
+        );
     }
 
     // --- test_repositories ----------------------------------------------------
@@ -1312,6 +2095,441 @@ mod tests {
         );
     }
 
+    // --- dependencies, patches, reboot (captures) ------------------------------
+
+    const LOCKED: &str = include_str!("../../tests/fixtures/check_hosts/sles15sp6_lp_locked.txt");
+
+    #[test]
+    fn captured_satisfied_dependencies_are_ok() {
+        for captured in [
+            include_str!("../../tests/fixtures/check_hosts/sles15sp6_verify.txt"),
+            include_str!("../../tests/fixtures/check_hosts/slmicro61_verify.txt"),
+        ] {
+            assert_eq!(
+                judge_dependencies(&log(captured, "", 0)),
+                (
+                    Status::Ok,
+                    "dependencies of all installed packages are satisfied".to_owned()
+                )
+            );
+        }
+    }
+
+    /// The satisfied text is no verdict without exit 0, and a held lock is
+    /// named.
+    #[test]
+    fn dependencies_on_a_held_lock_or_any_other_exit_are_unknown() {
+        assert_eq!(
+            judge_dependencies(&log(LOCKED, "", 7)),
+            (
+                Status::Unknown,
+                "zypper verify exited 7, the ZYpp lock is held: System management is locked by \
+                 the application with pid 31715 (zypper)."
+                    .to_owned()
+            )
+        );
+        let satisfied = include_str!("../../tests/fixtures/check_hosts/sles15sp6_verify.txt");
+        for &exit in OTHER_EXITS.iter().filter(|&&e| e != 7) {
+            assert_eq!(
+                judge_dependencies(&log(satisfied, "", exit)),
+                (
+                    Status::Unknown,
+                    format!(
+                        "zypper verify exited {exit}: Dependencies of all installed packages are \
+                         satisfied."
+                    )
+                )
+            );
+        }
+    }
+
+    /// No broken-dependency output has been captured, so exit 0 without the
+    /// satisfied line is no answer either way.
+    #[test]
+    fn dependencies_without_the_satisfied_line_are_unknown() {
+        for (out, first) in [
+            ("", "(none)"),
+            (
+                "Loading repository data...\nReading installed packages...\n",
+                "(none)",
+            ),
+            (
+                "Loading repository data...\nReading installed packages...\n1 Problem:\n",
+                "1 Problem:",
+            ),
+        ] {
+            assert_eq!(
+                judge_dependencies(&log(out, "", 0)),
+                (
+                    Status::Unknown,
+                    format!("unrecognised zypper verify output: {first}")
+                ),
+                "{out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn captured_patch_lists_read_as_none_or_a_count() {
+        assert_eq!(
+            judge_patches(&log(
+                include_str!("../../tests/fixtures/check_hosts/slmicro61_lp.txt"),
+                "",
+                0
+            )),
+            (Status::Ok, "no needed patches".to_owned())
+        );
+        assert_eq!(
+            judge_patches(&log(
+                include_str!("../../tests/fixtures/check_hosts/sles15sp6_lp.txt"),
+                "",
+                0
+            )),
+            (Status::Warn, "3 needed patches".to_owned())
+        );
+    }
+
+    /// SLE 11's five-column table, which runs to the end of the output with
+    /// no summary line.
+    #[test]
+    fn the_captured_sle11_patch_table_is_counted() {
+        assert_eq!(
+            judge_patches(&log(
+                include_str!("../../tests/fixtures/check_hosts/sles11sp4_lp.txt"),
+                "",
+                0
+            )),
+            (Status::Warn, "5 needed patches".to_owned())
+        );
+    }
+
+    /// SLE 12's (and SLE 11's) answer has an empty line before the verdict.
+    #[test]
+    fn captured_sle12_satisfied_dependencies_are_ok() {
+        assert_eq!(
+            judge_dependencies(&log(
+                include_str!("../../tests/fixtures/check_hosts/sles12sp5_verify.txt"),
+                "",
+                0
+            ))
+            .0,
+            Status::Ok
+        );
+    }
+
+    #[test]
+    fn only_the_captured_unknown_command_answer_means_no_needs_rebooting() {
+        let captured =
+            include_str!("../../tests/fixtures/check_hosts/sles11sp4_needs_rebooting.txt");
+        assert!(lacks_needs_rebooting(&log(captured, "", 2)));
+        assert!(lacks_needs_rebooting(&log("", captured, 2)));
+        assert!(!lacks_needs_rebooting(&log(captured, "", 1)));
+        assert!(!lacks_needs_rebooting(&log(
+            "Unknown command 'needs-rebooting'\n",
+            "",
+            2
+        )));
+        assert!(!lacks_needs_rebooting(&log(
+            &format!("{captured}Something else\n"),
+            "",
+            2
+        )));
+    }
+
+    /// One row of the captured table, the others dropped.
+    #[test]
+    fn one_needed_patch_is_counted_in_the_singular() {
+        let captured = include_str!("../../tests/fixtures/check_hosts/sles15sp6_lp.txt");
+        let one: String = captured
+            .lines()
+            .filter(|l| !l.contains("-5369 ") && !l.contains("-5382 "))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(
+            judge_patches(&log(&one, "", 0)),
+            (Status::Warn, "1 needed patch".to_owned())
+        );
+    }
+
+    #[test]
+    fn patches_on_a_held_lock_or_any_other_exit_are_unknown() {
+        assert_eq!(
+            judge_patches(&log(LOCKED, "", 7)),
+            (
+                Status::Unknown,
+                "zypper lp exited 7, the ZYpp lock is held: System management is locked by the \
+                 application with pid 31715 (zypper)."
+                    .to_owned()
+            )
+        );
+        let none = include_str!("../../tests/fixtures/check_hosts/slmicro61_lp.txt");
+        for &exit in OTHER_EXITS.iter().filter(|&&e| e != 7) {
+            assert_eq!(
+                judge_patches(&log(none, "", exit)),
+                (
+                    Status::Unknown,
+                    format!("zypper lp exited {exit}: No updates found.")
+                )
+            );
+        }
+    }
+
+    /// Shapes beside the captured two: a row whose status is not `needed`, a
+    /// row with a cell too few, a table with no row, both answers at once,
+    /// and neither.
+    #[test]
+    fn unrecognised_patch_lists_are_unknown() {
+        let captured = include_str!("../../tests/fixtures/check_hosts/sles15sp6_lp.txt");
+        let no_rows: String = captured
+            .lines()
+            .filter(|l| !l.starts_with("SLES-LTSS"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        for (out, want) in [
+            (
+                captured.replacen("| needed |", "| applied |", 1),
+                "unrecognised zypper lp row: SLES-LTSS:15-SP6::update | \
+                 SUSE-SLE-Product-SLES-15-SP6-LTSS-2026-5327 | security | important | reboot      \
+                 | applied |",
+            ),
+            (
+                captured.replacen("| -     | Security update for xen", "", 1),
+                "unrecognised zypper lp row: SLES-LTSS:15-SP6::update | \
+                 SUSE-SLE-Product-SLES-15-SP6-LTSS-2026-5327 | security | important | reboot      \
+                 | needed",
+            ),
+            (
+                no_rows,
+                "unrecognised zypper lp output: a table with no row",
+            ),
+            (
+                format!("{captured}No updates found.\n"),
+                "unrecognised zypper lp output: Repository               | Name",
+            ),
+            (
+                "Loading repository data...\nReading installed packages...\n".to_owned(),
+                "unrecognised zypper lp output: (none)",
+            ),
+        ] {
+            let (status, detail) = judge_patches(&log(&out, "", 0));
+            assert_eq!(status, Status::Unknown, "{out}");
+            assert!(detail.starts_with(want), "{detail:?} / {want:?}");
+        }
+    }
+
+    #[test]
+    fn captured_needs_rebooting_is_ok_on_a_read_write_root() {
+        assert_eq!(
+            reboot(
+                &log(
+                    include_str!("../../tests/fixtures/check_hosts/sles15sp6_needs_rebooting.txt"),
+                    "",
+                    0
+                ),
+                SLES
+            ),
+            (
+                Status::Ok,
+                "zypper needs-rebooting: reboot is probably not necessary".to_owned()
+            )
+        );
+    }
+
+    /// `102` is zypper's documented "reboot needed"; its text is not
+    /// captured, so only the exit code is read.
+    #[test]
+    fn needs_rebooting_exit_102_warns_and_others_are_unknown() {
+        assert_eq!(
+            reboot(&log("Reboot is suggested.\n", "", 102), SLES),
+            (
+                Status::Warn,
+                "a reboot is needed: zypper needs-rebooting exited 102: Reboot is suggested."
+                    .to_owned()
+            )
+        );
+        assert_eq!(reboot(&log(LOCKED, "", 7), SLES).0, Status::Unknown);
+        let fine = include_str!("../../tests/fixtures/check_hosts/sles15sp6_needs_rebooting.txt");
+        for &exit in OTHER_EXITS {
+            assert_eq!(
+                reboot(&log(fine, "", exit), SLES).0,
+                Status::Unknown,
+                "{exit}"
+            );
+        }
+        assert_eq!(
+            reboot(&log("", "", 0), SLES),
+            (
+                Status::Unknown,
+                "unrecognised zypper needs-rebooting output: (none)".to_owned()
+            )
+        );
+    }
+
+    /// The read-only root probe's stdout, built from captured parts.
+    fn snapshot_out(needs: &str, needs_exit: i16, mount: &str, default: &str) -> String {
+        format!("{needs}mtui: exit {needs_exit}\n{mount}mtui: exit 0\n{default}mtui: exit 0\n")
+    }
+
+    const MICRO_NEEDS: &str =
+        include_str!("../../tests/fixtures/check_hosts/slmicro61_needs_rebooting.txt");
+
+    #[test]
+    fn captured_read_only_roots_boot_their_default_snapshot() {
+        for (mount, default, id) in [
+            (
+                include_str!("../../tests/fixtures/check_hosts/slmicro61_root_mount.txt"),
+                include_str!("../../tests/fixtures/check_hosts/slmicro61_get_default.txt"),
+                3840,
+            ),
+            (
+                include_str!("../../tests/fixtures/check_hosts/sles161_root_mount.txt"),
+                include_str!("../../tests/fixtures/check_hosts/sles161_get_default.txt"),
+                2494,
+            ),
+        ] {
+            let want = (
+                Status::Ok,
+                format!(
+                    "zypper needs-rebooting: reboot is probably not necessary; the booted \
+                     snapshot is the default (subvolume {id})"
+                ),
+            );
+            assert_eq!(
+                reboot(
+                    &log(&snapshot_out(MICRO_NEEDS, 0, mount, default), "", 0),
+                    MICRO
+                ),
+                want
+            );
+            // The last `/` entry is the one mounted on top.
+            let stacked = format!("rootfs / rootfs rw,subvolid=5 0 0\n{mount}");
+            assert_eq!(
+                reboot(
+                    &log(&snapshot_out(MICRO_NEEDS, 0, &stacked, default), "", 0),
+                    MICRO
+                ),
+                want
+            );
+        }
+    }
+
+    /// Constructed from the captured lines: no pending snapshot was found on
+    /// any host, so the default ID is changed by hand.
+    #[test]
+    fn a_default_snapshot_other_than_the_booted_one_warns_first() {
+        let mount = include_str!("../../tests/fixtures/check_hosts/slmicro61_root_mount.txt");
+        let default = include_str!("../../tests/fixtures/check_hosts/slmicro61_get_default.txt")
+            .replace("ID 3840 ", "ID 3841 ")
+            .replace("/189/", "/190/");
+        assert_eq!(
+            reboot(
+                &log(&snapshot_out(MICRO_NEEDS, 0, mount, &default), "", 0),
+                MICRO
+            ),
+            (
+                Status::Warn,
+                "a snapshot is pending: the default subvolume 3841 is not the booted 3840; \
+                 zypper needs-rebooting: reboot is probably not necessary"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn an_unreadable_snapshot_part_is_unknown() {
+        let mount = include_str!("../../tests/fixtures/check_hosts/slmicro61_root_mount.txt");
+        let default = include_str!("../../tests/fixtures/check_hosts/slmicro61_get_default.txt");
+        let no_subvolid = mount.replace("subvolid=3840,", "");
+        let other_mount = mount.replace(" / ", " /home ");
+        for (out, want) in [
+            (
+                snapshot_out(MICRO_NEEDS, 0, &no_subvolid, default),
+                "no subvolid for / in /proc/self/mounts",
+            ),
+            (
+                snapshot_out(MICRO_NEEDS, 0, &other_mount, default),
+                "no subvolid for / in /proc/self/mounts",
+            ),
+            (
+                snapshot_out(MICRO_NEEDS, 0, mount, "ERROR: not a btrfs filesystem\n"),
+                "unrecognised btrfs subvolume get-default output: ERROR: not a btrfs filesystem",
+            ),
+            (
+                format!(
+                    "{MICRO_NEEDS}mtui: exit 0\n{mount}mtui: exit 0\n\
+                     sh: btrfs: command not found\nmtui: exit 127\n"
+                ),
+                "btrfs subvolume get-default exited 127: sh: btrfs: command not found",
+            ),
+            (
+                format!("{MICRO_NEEDS}mtui: exit 0\n{mount}mtui: exit 1\n{default}mtui: exit 0\n"),
+                "grep of /proc/self/mounts exited 1",
+            ),
+        ] {
+            let (status, detail) = reboot(&log(&out, "", 0), MICRO);
+            assert_eq!(status, Status::Unknown, "{out}");
+            assert!(detail.starts_with(want), "{detail:?} / {want:?}");
+            assert!(
+                detail.ends_with("; zypper needs-rebooting: reboot is probably not necessary"),
+                "{detail}"
+            );
+        }
+    }
+
+    /// A pending snapshot is not hidden by a lock that makes zypper's part
+    /// unknown, and the probe's output must be exactly its three parts.
+    #[test]
+    fn the_read_only_root_probe_reads_each_part_and_nothing_else() {
+        let mount = include_str!("../../tests/fixtures/check_hosts/slmicro61_root_mount.txt");
+        let default = include_str!("../../tests/fixtures/check_hosts/slmicro61_get_default.txt")
+            .replace("ID 3840 ", "ID 3841 ");
+        let (status, detail) = reboot(
+            &log(&snapshot_out(LOCKED, 7, mount, &default), "", 0),
+            MICRO,
+        );
+        assert_eq!(status, Status::Unknown);
+        assert_eq!(
+            detail,
+            "zypper needs-rebooting exited 7, the ZYpp lock is held: System management is \
+             locked by the application with pid 31715 (zypper).; a snapshot is pending: the \
+             default subvolume 3841 is not the booted 3840"
+        );
+        let whole = snapshot_out(MICRO_NEEDS, 0, mount, &default);
+        for bad in [
+            format!("{whole}trailing\n"),
+            whole.replacen("mtui: exit 0\n", "", 1),
+            format!("{whole}mtui: exit 0\n"),
+        ] {
+            assert_eq!(
+                reboot(&log(&bad, "", 0), MICRO),
+                (
+                    Status::Unknown,
+                    "unrecognised reboot probe output".to_owned()
+                ),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            reboot(&log(&whole, "sh: fork failed\n", 2), MICRO),
+            (
+                Status::Unknown,
+                "the reboot probe exited 2: sh: fork failed".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn the_reboot_probe_depends_on_the_root_mode() {
+        assert_eq!(command(CheckName::Reboot, SLES, &opts(&[])), REBOOT_PROBE);
+        assert_eq!(
+            command(CheckName::Reboot, MICRO, &opts(&[])),
+            "LC_ALL=C sh -c 't=; if command -v timeout >/dev/null 2>&1; then t=\"timeout --kill-after=5 50\"; \
+             fi; $t zypper -n needs-rebooting 2>&1; echo \"mtui: exit $?\"; grep -E \" / \" \
+             /proc/self/mounts 2>&1; echo \"mtui: exit $?\"; btrfs subvolume get-default / \
+             2>&1; echo \"mtui: exit $?\"'"
+        );
+    }
+
     // --- the group driver ------------------------------------------------------
 
     const DF: &str = "LC_ALL=C df -Pk /";
@@ -1324,6 +2542,47 @@ mod tests {
     const KERNELS: &str = "kernel-64kb kernel-azure kernel-default kernel-default-base \
                            kernel-kvmsmall kernel-preempt kernel-rt kernel-zfcpdump kernel-pae kernel-ppc64 \
                            kernel-xen kernel-bigsmp kernel-trace kernel-ec2";
+
+    const VERIFY_PROBE: &str = "LC_ALL=C sh -c 't=; if command -v timeout >/dev/null 2>&1; \
+                                then t=\"timeout --kill-after=5 50\"; fi; $t zypper -n --no-refresh verify \
+                                --dry-run; exit $?'";
+    const LP_PROBE: &str = "LC_ALL=C sh -c 't=; if command -v timeout >/dev/null 2>&1; then \
+                            t=\"timeout --kill-after=5 50\"; fi; $t zypper -n --no-refresh lp; exit $?'";
+    const REBOOT_PROBE: &str = "LC_ALL=C sh -c 't=; if command -v timeout >/dev/null 2>&1; then \
+                                t=\"timeout --kill-after=5 50\"; fi; $t zypper -n needs-rebooting; exit $?'";
+
+    /// The zypper probes' commands on a read-write root.
+    fn zypper_probes() -> [String; 3] {
+        [VERIFY_PROBE, LP_PROBE, REBOOT_PROBE].map(str::to_owned)
+    }
+
+    /// The zypper probes' captured healthy answers (SLES 15-SP6).
+    fn with_healthy_zypper(conn: MockConnection) -> MockConnection {
+        conn.with_response(
+            VERIFY_PROBE,
+            log(
+                include_str!("../../tests/fixtures/check_hosts/sles15sp6_verify.txt"),
+                "",
+                0,
+            ),
+        )
+        .with_response(
+            LP_PROBE,
+            log(
+                include_str!("../../tests/fixtures/check_hosts/slmicro61_lp.txt"),
+                "",
+                0,
+            ),
+        )
+        .with_response(
+            REBOOT_PROBE,
+            log(
+                include_str!("../../tests/fixtures/check_hosts/sles15sp6_needs_rebooting.txt"),
+                "",
+                0,
+            ),
+        )
+    }
 
     fn rpm_command(core: &str) -> String {
         format!(
@@ -1348,14 +2607,16 @@ mod tests {
 
     /// A SLES 15 host answering every probe healthily.
     fn healthy(name: &str) -> MockConnection {
-        mock(name)
-            .with_response(
-                sles_rpm(),
-                log(&rpm_out(SLES, &[], &other_kernels()), "", 7),
-            )
-            .with_response(DF, healthy_df())
-            .with_response(SYSTEMCTL, log("", "", 0))
-            .with_response(REPOS, log(REPO_HEADERS, "", 0))
+        with_healthy_zypper(
+            mock(name)
+                .with_response(
+                    sles_rpm(),
+                    log(&rpm_out(SLES, &[], &other_kernels()), "", 7),
+                )
+                .with_response(DF, healthy_df())
+                .with_response(SYSTEMCTL, log("", "", 0))
+                .with_response(REPOS, log(REPO_HEADERS, "", 0)),
+        )
     }
 
     fn target(name: &str, conn: MockConnection, product: &str, version: &str) -> Target {
@@ -1395,11 +2656,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_healthy_host_sends_exactly_the_read_only_probes_and_leaves_no_trace() {
-        let lock = b"1:alice:42:theirs\n".to_vec();
         let pool = b"1:alice:42:mtui pool SUSE:Maintenance:9:9\n".to_vec();
-        let conn = healthy("h1")
-            .with_file(TARGET_LOCK_PATH, lock.clone())
-            .with_file(POOL_LOCK_PATH, pool.clone());
+        let conn = healthy("h1").with_file(POOL_LOCK_PATH, pool.clone());
         let handle = conn.clone();
         let mut group = HostsGroup::new(vec![sles("h1", conn)], false);
 
@@ -1413,6 +2671,37 @@ mod tests {
             CheckName::ALL.map(|c| (c, Status::Ok)).to_vec()
         );
         assert!(health.not_checked.is_empty());
+        let mut probes = vec![
+            sles_rpm(),
+            DF.to_owned(),
+            SYSTEMCTL.to_owned(),
+            REPOS.to_owned(),
+        ];
+        probes.extend(zypper_probes());
+        assert_eq!(handle.commands(), probes);
+        assert_eq!(
+            handle.sftp_ops(),
+            vec![MockSftpOp::Open(TARGET_LOCK_PATH.into()); 3]
+        );
+        assert_eq!(handle.file_contents(TARGET_LOCK_PATH), None);
+        assert_eq!(handle.file_contents(POOL_LOCK_PATH), Some(pool));
+        assert!(
+            group.get("h1").unwrap().out().is_empty(),
+            "probes reached the host log"
+        );
+    }
+
+    const FOREIGN_LOCK: &[u8] = b"1700000000:alice:4242:their update\n";
+
+    #[tokio::test]
+    async fn another_sessions_operation_lock_keeps_the_zypper_probes_off_the_host() {
+        let conn = healthy("h1").with_file(TARGET_LOCK_PATH, FOREIGN_LOCK.to_vec());
+        let handle = conn.clone();
+        let mut group = HostsGroup::new(vec![sles("h1", conn)], false);
+
+        let report = check(&mut group, &["h1"]).await;
+
+        let h = &report.hosts[0];
         assert_eq!(
             handle.commands(),
             vec![
@@ -1422,12 +2711,288 @@ mod tests {
                 REPOS.to_owned()
             ]
         );
-        assert_eq!(handle.sftp_ops(), Vec::<MockSftpOp>::new());
-        assert_eq!(handle.file_contents(TARGET_LOCK_PATH), Some(lock));
-        assert_eq!(handle.file_contents(POOL_LOCK_PATH), Some(pool));
         assert!(
-            group.get("h1").unwrap().out().is_empty(),
-            "probes reached the host log"
+            h.checks[..4].iter().all(|c| c.status == Status::Ok),
+            "{h:?}"
+        );
+        let held = "not run: the operation lock is held by alice since Tuesday, 14.11.2023 \
+                    22:13 UTC; if no other mtui is claiming it, `unlock --force` removes it, or \
+                    `[lock] stale_age` reaps it; meanwhile a zypper probe could make its \
+                    transaction exit 7";
+        assert_eq!(
+            h.checks[4..]
+                .iter()
+                .map(|c| (c.name, c.status, c.detail.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (CheckName::Dependencies, Status::Unknown, held),
+                (CheckName::Patches, Status::Unknown, held),
+                (CheckName::Reboot, Status::Unknown, held),
+            ]
+        );
+        assert_eq!(
+            handle.sftp_ops(),
+            vec![MockSftpOp::Open(TARGET_LOCK_PATH.into()); 3]
+        );
+        assert_eq!(
+            handle.file_contents(TARGET_LOCK_PATH),
+            Some(FOREIGN_LOCK.to_vec())
+        );
+    }
+
+    /// A lock file that cannot be parsed may be a claim being written.
+    #[tokio::test]
+    async fn an_unreadable_operation_lock_also_keeps_the_zypper_probes_off() {
+        let conn = healthy("h1").with_file(TARGET_LOCK_PATH, b"garbage".to_vec());
+        let handle = conn.clone();
+        let mut group = HostsGroup::new(vec![sles("h1", conn)], false);
+
+        let report = check(&mut group, &["h1"]).await;
+
+        assert_eq!(handle.commands().len(), 4);
+        assert_eq!(
+            report.hosts[0].checks[4].detail,
+            "not run: the operation lock file is present but unreadable; if no other mtui is \
+             claiming it, `unlock --force` removes it, or `[lock] stale_age` reaps it; \
+             meanwhile a zypper probe could make its transaction exit 7"
+        );
+        assert_eq!(
+            handle.file_contents(TARGET_LOCK_PATH),
+            Some(b"garbage".to_vec())
+        );
+    }
+
+    /// zypper 1.6 has no `needs-rebooting`: listed as not checked, not
+    /// unknown, and not sent, so a held lock cannot make it unknown either.
+    #[tokio::test]
+    async fn an_sle11_host_lists_reboot_as_not_checked() {
+        let rpm = rpm_command("rpm zypper glibc bash");
+        for lock in [None, Some(FOREIGN_LOCK)] {
+            let mut conn = with_healthy_zypper(
+                mock("old")
+                    .with_response(
+                        rpm.clone(),
+                        log(&rpm_out(SLE11, &[], &other_kernels()), "", 7),
+                    )
+                    .with_response(DF, healthy_df())
+                    .with_response(REPOS, log(REPO_HEADERS, "", 0)),
+            );
+            if let Some(lock) = lock {
+                conn = conn.with_file(TARGET_LOCK_PATH, lock.to_vec());
+            }
+            let handle = conn.clone();
+            let mut group = HostsGroup::new(vec![target("old", conn, "SLES", "11-SP4")], false);
+
+            let report = check(&mut group, &["old"]).await;
+
+            let h = &report.hosts[0];
+            let want = if lock.is_some() {
+                Status::Unknown
+            } else {
+                Status::Ok
+            };
+            assert_eq!(h.verdict(), want, "{h:?}");
+            assert_eq!(
+                h.checks.iter().map(|c| c.name).collect::<Vec<_>>(),
+                vec![
+                    CheckName::Packages,
+                    CheckName::RootSpace,
+                    CheckName::TestRepositories,
+                    CheckName::Dependencies,
+                    CheckName::Patches
+                ]
+            );
+            assert_eq!(
+                h.not_checked,
+                vec![
+                    NotApplicable {
+                        name: CheckName::FailedUnits,
+                        reason: "SLE 11 has no systemd"
+                    },
+                    NotApplicable {
+                        name: CheckName::Reboot,
+                        reason: "zypper on this host has no needs-rebooting command"
+                    }
+                ]
+            );
+            assert!(!handle.commands().contains(&REBOOT_PROBE.to_owned()));
+        }
+    }
+
+    /// The operation lock is re-read before each zypper probe, so one taken
+    /// after `dependencies` ran keeps `patches` and `reboot` off the host.
+    #[tokio::test(start_paused = true)]
+    async fn a_lock_taken_between_zypper_probes_keeps_the_later_ones_off() {
+        let conn = healthy("h1").with_run_delay(Duration::from_secs(1));
+        let mut writer = conn.clone();
+        let handle = conn.clone();
+        let mut group = HostsGroup::new(vec![sles("h1", conn)], false);
+
+        let (report, ()) = tokio::join!(check(&mut group, &["h1"]), async {
+            // The four other probes take a second each; `dependencies` is in flight.
+            tokio::time::sleep(Duration::from_millis(4500)).await;
+            assert_eq!(
+                handle.commands().last().map(String::as_str),
+                Some(VERIFY_PROBE)
+            );
+            writer
+                .sftp_write(Path::new(TARGET_LOCK_PATH), FOREIGN_LOCK, false)
+                .await
+                .unwrap();
+        });
+
+        let h = &report.hosts[0];
+        assert_eq!(
+            statuses(h)[4..],
+            [
+                (CheckName::Dependencies, Status::Ok),
+                (CheckName::Patches, Status::Unknown),
+                (CheckName::Reboot, Status::Unknown),
+            ]
+        );
+        assert_eq!(
+            handle.commands().last().map(String::as_str),
+            Some(VERIFY_PROBE)
+        );
+    }
+
+    /// A lock file the SFTP server refuses to open is not a free lock.
+    #[tokio::test]
+    async fn an_operation_lock_that_cannot_be_opened_keeps_the_zypper_probes_off() {
+        let conn = healthy("h1").with_open_error(TARGET_LOCK_PATH);
+        let handle = conn.clone();
+        let mut group = HostsGroup::new(vec![sles("h1", conn)], false);
+
+        let report = check(&mut group, &["h1"]).await;
+
+        assert_eq!(handle.commands().len(), 4, "{:?}", handle.commands());
+        let h = &report.hosts[0];
+        for c in &h.checks[4..] {
+            assert_eq!(c.status, Status::Unknown);
+            assert!(
+                c.detail
+                    .starts_with("not run: the operation lock could not be read ("),
+                "{}",
+                c.detail
+            );
+            assert!(
+                c.detail
+                    .ends_with("), and a zypper probe could make its transaction exit 7"),
+                "{}",
+                c.detail
+            );
+        }
+        assert_eq!(h.checks.len(), 7);
+    }
+
+    /// The session's own operation lock (same user and PID) does not keep its
+    /// own zypper probes off the host.
+    #[tokio::test]
+    async fn this_sessions_own_operation_lock_still_sends_the_zypper_probes() {
+        let user = sles("probe", mock("probe")).lock_user();
+        let own = format!("1700000000:{user}:{}:testing\n", std::process::id());
+        let conn = healthy("h1").with_file(TARGET_LOCK_PATH, own.into_bytes());
+        let handle = conn.clone();
+        let mut group = HostsGroup::new(vec![sles("h1", conn)], false);
+
+        let report = check(&mut group, &["h1"]).await;
+
+        let h = &report.hosts[0];
+        assert_eq!(h.verdict(), Status::Ok, "{h:?}");
+        assert!(handle.commands().ends_with(&zypper_probes()));
+    }
+
+    /// A lock read that gives no answer stops the host like a probe that
+    /// gives none.
+    #[tokio::test(start_paused = true)]
+    async fn an_operation_lock_read_without_an_answer_stops_the_host() {
+        let conn = healthy("h1").with_sftp_session_delay(PROBE_LIMIT + Duration::from_secs(1));
+        let handle = conn.clone();
+        let mut group = HostsGroup::new(vec![sles("h1", conn)], false);
+
+        let report = check(&mut group, &["h1"]).await;
+
+        assert_eq!(handle.commands().len(), 4);
+        let h = &report.hosts[0];
+        assert_eq!(
+            h.checks[4..]
+                .iter()
+                .map(|c| (c.status, c.detail.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    Status::Unknown,
+                    "not run: the operation lock could not be read within 60 s, and a zypper \
+                     probe could make its transaction exit 7"
+                ),
+                (
+                    Status::Unknown,
+                    "not run: an earlier probe on this host gave no answer"
+                ),
+                (
+                    Status::Unknown,
+                    "not run: an earlier probe on this host gave no answer"
+                ),
+            ]
+        );
+    }
+
+    /// One lock read fans out over every due host and gates each on its own
+    /// answer: a free host is probed, a held one and one without an answer are not.
+    #[tokio::test(start_paused = true)]
+    async fn the_lock_read_gates_each_host_on_its_own_answer() {
+        let free = healthy("free");
+        let held = healthy("held").with_file(TARGET_LOCK_PATH, FOREIGN_LOCK.to_vec());
+        let hung = healthy("hung").with_sftp_session_delay(PROBE_LIMIT + Duration::from_secs(1));
+        let handles = [free.clone(), held.clone(), hung.clone()];
+        let mut group = HostsGroup::new(
+            vec![sles("free", free), sles("held", held), sles("hung", hung)],
+            false,
+        );
+
+        let report = check(&mut group, &["free", "held", "hung"]).await;
+
+        let base = vec![
+            sles_rpm(),
+            DF.to_owned(),
+            SYSTEMCTL.to_owned(),
+            REPOS.to_owned(),
+        ];
+        let mut probed = base.clone();
+        probed.extend(zypper_probes());
+        assert_eq!(handles[0].commands(), probed);
+        assert_eq!(handles[1].commands(), base);
+        assert_eq!(handles[2].commands(), base);
+        let zypper_details = |h: &HostHealth| {
+            h.checks[4..]
+                .iter()
+                .map(|c| (c.status, c.detail.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            report.hosts[0].verdict(),
+            Status::Ok,
+            "{:?}",
+            report.hosts[0]
+        );
+        let held_detail = LockGate::Held {
+            holder: "the operation lock is held by alice since Tuesday, 14.11.2023 22:13 UTC"
+                .to_owned(),
+            may_be_stale: true,
+        }
+        .detail();
+        assert_eq!(
+            zypper_details(&report.hosts[1]),
+            vec![(Status::Unknown, held_detail); 3]
+        );
+        let earlier = "not run: an earlier probe on this host gave no answer".to_owned();
+        assert_eq!(
+            zypper_details(&report.hosts[2]),
+            vec![
+                (Status::Unknown, LockGate::NoAnswer.detail()),
+                (Status::Unknown, earlier.clone()),
+                (Status::Unknown, earlier),
+            ]
         );
     }
 
@@ -1450,8 +3015,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_healthy_read_only_root_host_is_probed_like_any_other() {
-        let conn = healthy("m1");
+    async fn a_healthy_read_only_root_host_also_reads_its_default_snapshot() {
+        let snapshot_probe = command(CheckName::Reboot, MICRO, &opts(&[]));
+        let answer = snapshot_out(
+            MICRO_NEEDS,
+            0,
+            include_str!("../../tests/fixtures/check_hosts/slmicro61_root_mount.txt"),
+            include_str!("../../tests/fixtures/check_hosts/slmicro61_get_default.txt"),
+        );
+        let conn = healthy("m1").with_response(snapshot_probe.clone(), log(&answer, "", 0));
         let handle = conn.clone();
         let mut micro = target("m1", conn, "SL-Micro", "6.1");
         micro.set_system(micro.system().clone(), Transactional::Yes);
@@ -1462,19 +3034,28 @@ mod tests {
         let h = &report.hosts[0];
         assert_eq!(h.verdict(), Status::Ok, "{h:?}");
         assert!(h.not_checked.is_empty());
-        assert_eq!(handle.commands().len(), 4);
+        assert_eq!(handle.commands().len(), 7);
+        assert_eq!(handle.commands()[6], snapshot_probe);
+        assert_eq!(
+            h.checks[6].detail,
+            "zypper needs-rebooting: reboot is probably not necessary; the booted snapshot is \
+             the default (subvolume 3840)"
+        );
     }
 
     #[tokio::test]
     async fn a_healthy_sle11_host_is_ok_without_systemd() {
         let rpm = rpm_command("rpm zypper glibc bash");
-        let conn = mock("old")
-            .with_response(
-                rpm.clone(),
-                log(&rpm_out(SLE11, &[], &other_kernels()), "", 7),
-            )
-            .with_response(DF, healthy_df())
-            .with_response(REPOS, log(REPO_HEADERS, "", 0));
+        // The zypper answers are 15-SP6's: none is captured on SLE 11.
+        let conn = with_healthy_zypper(
+            mock("old")
+                .with_response(
+                    rpm.clone(),
+                    log(&rpm_out(SLE11, &[], &other_kernels()), "", 7),
+                )
+                .with_response(DF, healthy_df())
+                .with_response(REPOS, log(REPO_HEADERS, "", 0)),
+        );
         let handle = conn.clone();
         let mut group = HostsGroup::new(vec![target("old", conn, "SLES", "11-SP3")], false);
 
@@ -1482,11 +3063,13 @@ mod tests {
 
         let h = &report.hosts[0];
         assert_eq!(h.verdict(), Status::Ok, "{h:?}");
-        assert_eq!(not_checked(h), vec![CheckName::FailedUnits]);
         assert_eq!(
-            handle.commands(),
-            vec![rpm, DF.to_owned(), REPOS.to_owned()]
+            not_checked(h),
+            vec![CheckName::FailedUnits, CheckName::Reboot]
         );
+        let mut probes = vec![rpm, DF.to_owned(), REPOS.to_owned()];
+        probes.extend(zypper_probes().into_iter().take(2));
+        assert_eq!(handle.commands(), probes);
     }
 
     #[tokio::test]
@@ -1579,7 +3162,7 @@ mod tests {
                     Some(NotChecked::UnknownSystem("unknown".to_owned())),
                     0
                 ),
-                ("h1", Status::Ok, None, 4),
+                ("h1", Status::Ok, None, 7),
                 ("ghost", Status::Unknown, Some(NotChecked::NotConnected), 0),
             ]
         );
