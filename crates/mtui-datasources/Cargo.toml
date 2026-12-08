@@ -60,6 +60,7 @@ serde_json.workspace = true
 ssh-key = { version = "=0.7.0-rc.12", features = ["crypto", "encryption", "std"] }
 thiserror.workspace = true
 tokio = { workspace = true }
+tokio-util.workspace = true
 tracing.workspace = true
 urlencoding.workspace = true
 

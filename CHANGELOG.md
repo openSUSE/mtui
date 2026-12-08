@@ -343,6 +343,34 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- On a Gitea-workflow (SLFO) update `show_diff` and `analyze_diff` follow the
+  product pull request to the package pull requests it bumps or adds: each
+  submodule the product diff moves is matched to the `PR: pool/<repo>!<n>`
+  line of the product pull request's description (of several such lines, the
+  first that passes; a repeated line counts once and at most 4 per package are
+  asked for, the next 10 named and the rest counted), and that pull request's
+  diff is read when its
+  head (or merge commit) is the commit the submodule moves to and its
+  `merge_base` the commit it moves from. A `PR:` line outside `pool/` is not
+  followed, and at most 32 packages and 64 MiB of package diffs are read (a
+  diff larger than what is left is named, not read; the text shown is built
+  from them and can be larger). `show_diff` shows the product diff, then each
+  package diff under a `==== pool/<repo>!<n> ====` line; `analyze_diff`
+  reports on each package diff as on an OBS `source.diff` (archives, patches,
+  version changes, changelog references) under `Source diff analysis of
+  pool/<repo>!<n>:`. A package with no such line, at or based on another
+  commit, not found, not readable or past those bounds, and a submodule the
+  product diff changes in another shape, is named first on a `warning: the
+  source of <package> was not reviewed: <why>` line. Both commands fail when
+  no package diff was read (`no package source was reviewed: …`), and succeed,
+  repeating those warnings last, when some were. A cancel stops between
+  package pull requests and names the diffs read. With a report document the
+  product diff is read live on every run (and still written to `source.diff`,
+  with a warning when it cannot be), falling back to that file with a `may be
+  stale` warning when the live read fails; a report without one reads its
+  checkout's `source.diff` and names that file when a package pull request has
+  moved past it. **MCP note:** both tools' descriptions changed with their
+  help text; no property changed (#893).
 - `uninstall` now runs the removal guard on transactional hosts (SL Micro,
   transactional SLES 16) too: a `zypper -x -n --no-refresh rm --dry-run` on
   the booted root, run only when the booted snapshot is the btrfs default one,

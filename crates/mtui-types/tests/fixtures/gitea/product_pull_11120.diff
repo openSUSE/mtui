@@ -1,0 +1,33 @@
+diff --git a/.gitmodules b/.gitmodules
+index 3d9fb0462..b8d97eae2 100644
+--- a/.gitmodules
++++ b/.gitmodules
+@@ -5922,6 +5922,10 @@
+ 	path = nut
+ 	url = ../../pool/nut
+ 	branch = slfo-1.3
++[submodule "nvidia-open-driver-G06-signed"]
++	path = nvidia-open-driver-G06-signed
++	url = ../../pool/nvidia-open-driver-G06-signed
++	branch = slfo-1.3
+ [submodule "nvidia-open-driver-G07-signed"]
+ 	path = nvidia-open-driver-G07-signed
+ 	url = ../../pool/nvidia-open-driver-G07-signed
+diff --git a/nvidia-open-driver-G06-signed b/nvidia-open-driver-G06-signed
+new file mode 160000
+index 000000000..cfbbd2466
+--- /dev/null
++++ b/nvidia-open-driver-G06-signed
+@@ -0,0 +1 @@
++Subproject commit cfbbd2466bda5dca12b73f9021bfa1086f79ed9058a01ad56325fedbd5302ab3
+diff --git a/patchinfo.20261204181258621607.187004354831441/_patchinfo b/patchinfo.20261204181258621607.187004354831441/_patchinfo
+new file mode 100644
+index 000000000..39f6b70c6
+--- /dev/null
++++ b/patchinfo.20261204181258621607.187004354831441/_patchinfo
+@@ -0,0 +1,5 @@
++<patchinfo>
++  <category>security</category>
++  <package>nvidia-open-driver-G06-signed</package>
++  <package>nvidia-open-driver-G06-signed:cuda</package>
++</patchinfo>
