@@ -412,6 +412,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   note:** such a `report_check` call is now an error result whose text is the
   report followed by that line; with `json` the object comes first, whole,
   and the line follows it.
+- `regenerate` and template loads notice a finished TeReGen job sooner: they
+  poll after 1 s, 2 s and 4 s, then every 5 s as before. The 600 s limit is
+  unchanged.
 - `uninstall` now runs the removal guard on transactional hosts (SL Micro,
   transactional SLES 16) too: a `zypper -x -n --no-refresh rm --dry-run` on
   the booted root, run only when the booted snapshot is the btrfs default one,

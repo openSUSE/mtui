@@ -14,8 +14,8 @@
 //! hand: the request fails with a spurious read-timeout `Transport` error
 //! well before the mocked body is ever read), so a fast, reliable version of
 //! that exact scenario isn't practical. The bounded-retry test below proves
-//! the same retry loop is reachable from `make_testreport`, at the same ~5s
-//! real cost the colocated retry test already pays.
+//! the same retry loop is reachable from `make_testreport`, at a real cost of
+//! one first backoff wait (1s).
 
 use std::path::PathBuf;
 
@@ -371,8 +371,8 @@ async fn make_testreport_ingest_400_yields_null_report_with_p3_d5_text() {
 
 /// A transient `503` is retried (not refused immediately) even through the
 /// public `make_testreport` entry point, not just the colocated
-/// `load_via_document` unit test. Real-time bound by one `POLL_INTERVAL`
-/// sleep (~5s) — see the module doc for why the full 600s budget isn't
+/// `load_via_document` unit test. Real-time bound by the first backoff
+/// sleep (1s) — see the module doc for why the full 600s budget isn't
 /// exercised literally.
 #[tokio::test]
 async fn make_testreport_ingest_503_then_404_retries_before_failing() {

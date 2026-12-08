@@ -502,6 +502,8 @@ impl TeReGen {
     /// Poll [`status`](Self::status) until the latest generate job finishes or
     /// fails, or `timeout` elapses / `should_stop` returns `true`.
     ///
+    /// The wait between polls follows [`poll_waits`], with `interval` as its cap.
+    ///
     /// Returns the final status dict once `minion_state` is `finished` or
     /// `failed`, else the last-seen status (or `None`) on timeout; the caller
     /// inspects `minion_state` / `minion_error`. `should_stop` is polled before
@@ -517,6 +519,7 @@ impl TeReGen {
         F: FnMut() -> bool,
     {
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut waits = poll_waits(interval);
         loop {
             let last = self.status(rrid).await;
             if let Some(v) = &last
@@ -531,10 +534,11 @@ impl TeReGen {
                 return last;
             }
             // Small steps so a stop request is honoured promptly.
+            let wait = waits.next().unwrap_or(interval);
             let step = Duration::from_millis(100);
             let mut waited = Duration::ZERO;
-            while waited < interval && !should_stop() {
-                let this_step = step.min(interval - waited);
+            while waited < wait && !should_stop() {
+                let this_step = step.min(wait - waited);
                 tokio::time::sleep(this_step).await;
                 waited += step;
             }
@@ -664,7 +668,17 @@ fn json_keys(v: &Value) -> String {
 /// 40 s of inactivity, so anything shorter than that cuts its 504 off.
 const SMELT_BACKED_TIMEOUT: Duration = PATIENT_READ_TIMEOUT;
 
-/// Default poll interval for [`TeReGen::wait_for_template`].
+/// The waits between polls of a TeReGen job: 1 s, doubling, never above `cap`.
+///
+/// A job that finishes quickly is noticed within a second or two, while a long
+/// one settles to one request per `cap`.
+pub fn poll_waits(cap: Duration) -> impl Iterator<Item = Duration> {
+    std::iter::successors(Some(Duration::from_secs(1).min(cap)), move |d| {
+        Some(d.saturating_mul(2).min(cap))
+    })
+}
+
+/// Longest poll interval for [`TeReGen::wait_for_template`].
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
 /// Default overall wait for [`TeReGen::wait_for_template`].
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -1699,7 +1713,51 @@ mod tests {
         );
     }
 
+    // --- poll_waits ---
+
+    #[test]
+    fn poll_waits_doubles_to_the_cap() {
+        let secs = |w: Vec<Duration>| w.iter().map(Duration::as_secs).collect::<Vec<_>>();
+        assert_eq!(
+            secs(poll_waits(Duration::from_secs(5)).take(6).collect()),
+            [1, 2, 4, 5, 5, 5]
+        );
+        assert!(
+            poll_waits(Duration::from_millis(1))
+                .take(4)
+                .all(|w| w == Duration::from_millis(1))
+        );
+        // Doubling past the cap's range saturates rather than panicking.
+        assert_eq!(poll_waits(Duration::MAX).nth(80), Some(Duration::MAX));
+    }
+
     // --- wait_for_template ---
+
+    #[tokio::test]
+    async fn wait_for_template_backs_off() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/reports/{RRID}/status")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"minion_state": "running"})),
+            )
+            .mount(&server)
+            .await;
+        let start = std::time::Instant::now();
+        client(&server)
+            .wait_for_template(
+                RRID,
+                Duration::from_secs(4),
+                Duration::from_secs(999),
+                || start.elapsed() >= Duration::from_millis(3500),
+            )
+            .await;
+        // Polls at ~0 s, 1 s, 3 s and, when the stop lands mid-wait, ~3.5 s: a
+        // slow runner that loses the 3 s poll still shows 3. A constant 1 s
+        // wait makes 5, a constant 4 s wait 2.
+        let requests = server.received_requests().await.unwrap();
+        assert!((3..=4).contains(&requests.len()), "{}", requests.len());
+    }
 
     #[tokio::test]
     async fn wait_for_template_returns_on_finished() {
@@ -1803,12 +1861,13 @@ mod tests {
             .mount(&server)
             .await;
         // Stay False for the post-poll check, then flip True so the small-step
-        // sleep loop exits on its first iteration instead of waiting 10s.
+        // sleep loop exits on its first iteration instead of waiting out the wait.
         let mut n = 0;
         let should_stop = move || {
             n += 1;
             n > 1
         };
+        let start = std::time::Instant::now();
         let status = client(&server)
             .wait_for_template(
                 RRID,
@@ -1818,6 +1877,12 @@ mod tests {
             )
             .await;
         assert_eq!(status, Some(json!({"minion_state": "running"})));
+        // A sleep that ignored the stop would run out the 1 s first wait.
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            start.elapsed()
+        );
     }
 
     // --- regenerate_and_wait ---
