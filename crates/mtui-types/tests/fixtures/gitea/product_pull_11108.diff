@@ -1,0 +1,18 @@
+diff --git a/curl b/curl
+index 6a98db541..304028c75 160000
+--- a/curl
++++ b/curl
+@@ -1 +1 @@
+-Subproject commit 6a98db541ca33f3722fd27cbc5788e2d14d2aa3e42c0cdde5dff0ef9d9ec3442
++Subproject commit 304028c7581e2c3e64d3ff611ca0fd82b17f1a18e94d991b085b5961e14b652e
+diff --git a/patchinfo.20261203140011845042.187004354831441/_patchinfo b/patchinfo.20261203140011845042.187004354831441/_patchinfo
+new file mode 100644
+index 000000000..2777a04e5
+--- /dev/null
++++ b/patchinfo.20261203140011845042.187004354831441/_patchinfo
+@@ -0,0 +1,5 @@
++<patchinfo>
++  <category>security</category>
++  <package>curl</package>
++  <package>curl:mini</package>
++</patchinfo>

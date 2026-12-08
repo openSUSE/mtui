@@ -189,6 +189,11 @@ pub enum GiteaError {
     #[error("Gitea API call failed: {0}")]
     FailedCall(String),
 
+    /// A response body was over the bytes the caller would read. The payload
+    /// is a `"{method} - {url}: {why}"` context, like [`Self::FailedCall`]'s.
+    #[error("Gitea API call failed: {0}")]
+    TooLarge(String),
+
     /// The pull request's `head.sha` is missing or not a commit id. The
     /// payload is `"{url} - missing head.sha"` or `"{url} - malformed
     /// head.sha"`, with the URL sanitised and the field never quoted.

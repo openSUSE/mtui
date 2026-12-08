@@ -159,17 +159,50 @@ When a host action completes on some hosts and fails on others, the command prin
 `<verb> completed on <hosts>` for the hosts it completed on before it reports the
 failure.
 
-## Why do `show_diff` and `analyze_diff` fail on an SLFO update?
+## How do `show_diff` and `analyze_diff` read an SLFO update?
 
-On a Gitea-workflow update the only diff mtui fetches is the product pull
-request's (cached as `source.diff` in the report directory). It names no
-package's spec, changelog or patches, and mtui does not follow it to the
-package pull requests, so it is no source review: `analyze_diff` fails at once
-naming the source packages whose source was not reviewed, and `show_diff`
-shows the product diff under a `warning:` line saying the same, then fails
-with that message. Review each
-package's own pull request in Gitea. This applies to Gitea-workflow updates
-only: on an OBS update, `analyze_diff` on a `source.diff` without a spec
+On a Gitea-workflow update the product pull request's diff names no
+package's spec, changelog or patches: it moves (or adds) one submodule per
+package. mtui follows each moved submodule to its package pull request, which
+the product pull request's description names on a `PR: pool/<repo>!<n>` line
+(a line outside `pool/` is not followed), and reads that pull request's diff
+from the same Gitea only when its head (or, once merged, its merge commit) is
+the commit the submodule moves to and its `merge_base` is the commit the
+submodule moves from, so the diff read is the whole move. A package pull
+request merged by squash or rebase may have another `merge_base`; its diff is
+then named as not starting where the product diff moves from, and not
+reviewed. When the description names several pull requests of one package,
+the first that passes both checks is read; a repeated line counts once, and at
+most 4 are asked for, the next 10 named and the rest counted. At most 32
+packages and 64 MiB of
+package diffs are read for one product pull request: each read is capped at
+what is left of the 64 MiB, and a package past either bound, or whose diff is
+larger than what is left, is named as not reviewed. The text `show_diff`
+prints is built from the diffs read and can be larger than they are.
+
+With a report document the product diff is read live on every run and written
+to `source.diff` in the report directory; the package diffs are not cached.
+When the live read fails and that file exists, it is read instead under a
+warning that it may be stale; with no file the command fails. A live read that
+cannot be written there is still used, under a warning. A
+report without a document reads the product diff from its checkout's
+`source.diff`, and when a package pull request has moved past it, a warning
+names that file.
+
+`show_diff` shows the product diff, then each package diff under a
+`==== pool/<repo>!<n> ====` line. `analyze_diff` reports on each package
+diff as on an OBS `source.diff`: source archives deleted and added, patches
+added and removed in the spec file, version changes and changelog references.
+
+A submodule the product diff changes other than by moving or adding one
+`Subproject commit`, a package with no `PR:` line, a pull request at another
+commit or based on another commit, one Gitea does not find, and one that
+cannot be read are each named on a `warning:` line first, saying that package's source was not reviewed. When no package diff
+was read, or the product diff moves no submodule, both commands fail; when
+some were read, they succeed and repeat those warnings at the end. A cancel
+stops between package pull requests and names the package diffs read before
+it. On an
+OBS update nothing changes: `analyze_diff` on a `source.diff` without a spec
 section still prints `No spec mentioned in source.diff` and succeeds.
 
 ## How do I control what `prepare` installs?

@@ -28,8 +28,9 @@ pub use error::{
     SlackError, TeReGenError,
 };
 pub use gitea::{
-    Gitea, OpenPull, PullGate, PullPage, PullReviewGate, PullState, PullVerdict, assign_marker,
-    is_commit_id, open_pulls_page,
+    Gitea, Gitlink, MAX_CANDIDATES, MAX_UNTRIED, Named, OpenPull, PackagePr, PullGate, PullPage,
+    PullReviewGate, PullState, PullVerdict, SubmoduleBump, Unread, assign_marker, diff_new_path,
+    gitlinks, is_commit_id, open_pulls_page, package_prs, submodule_bumps,
 };
 pub use http::{HttpClient, MAX_API_BODY, VerifyPolicy, sanitize_url};
 pub use obs::{NoAuth, ObsAuth, ObsClient, ObsError, Osc};

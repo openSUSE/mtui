@@ -1,0 +1,18 @@
+diff --git a/389-ds b/389-ds
+index c842cc884..c24940625 160000
+--- a/389-ds
++++ b/389-ds
+@@ -1 +1 @@
+-Subproject commit c842cc88484d9465042a984c6eda917fe078dae663e3e500f6331731b7ca6db9
++Subproject commit c249406256534d2bb426a7896c64ad2b7c1ff9ed1d1b3bca0fcba7f3fbb22aa9
+diff --git a/patchinfo.20260910075517057553.26139247670205/_patchinfo b/patchinfo.20260910075517057553.26139247670205/_patchinfo
+new file mode 100644
+index 000000000..86e1132df
+--- /dev/null
++++ b/patchinfo.20260910075517057553.26139247670205/_patchinfo
+@@ -0,0 +1,5 @@
++<patchinfo>
++  <!--generated with prepare-update from request pool/389-ds#8-->
++  <category>security</category>
++  <package>389-ds</package>
++</patchinfo>

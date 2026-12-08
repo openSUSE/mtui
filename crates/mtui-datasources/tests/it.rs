@@ -11,6 +11,8 @@
 
 #[path = "gitea.rs"]
 mod gitea;
+#[path = "gitea_packages.rs"]
+mod gitea_packages;
 #[path = "gitea_pulls.rs"]
 mod gitea_pulls;
 #[path = "gzip_util.rs"]

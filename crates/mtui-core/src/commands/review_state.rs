@@ -779,20 +779,21 @@ mod tests {
         );
     }
 
-    /// Real `products/SLFO` pull request reads, trimmed (see the fixtures'
-    /// `PROVENANCE.md`), each with the RRID whose review id is its number.
+    /// Real `products/SLFO` pull request reads, trimmed (see
+    /// [`mtui_types::fixtures::gitea`]), each with the RRID whose review id is
+    /// its number.
     const CAPTURED: [(&str, &str); 3] = [
         (
             "SUSE:SLFO:1.2:7787",
-            include_str!("../../tests/fixtures/gitea/slfo_pull_7787.json"),
+            mtui_types::fixtures::gitea::PRODUCT_PULL_7787,
         ),
         (
             "SUSE:SLFO:1.1:11108",
-            include_str!("../../tests/fixtures/gitea/slfo_pull_11108.json"),
+            mtui_types::fixtures::gitea::PRODUCT_PULL_11108,
         ),
         (
             "SUSE:SLFO:1.3:11120",
-            include_str!("../../tests/fixtures/gitea/slfo_pull_11120.json"),
+            mtui_types::fixtures::gitea::PRODUCT_PULL_11120,
         ),
     ];
     const CAPTURED_RRID: &str = CAPTURED[0].0;
