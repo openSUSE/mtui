@@ -4,7 +4,7 @@
 use std::io::{BufRead, BufReader, Cursor};
 use std::path::{Path, PathBuf};
 
-use mtui_datasources::teregen::ArtifactEntry;
+use mtui_datasources::teregen::{ArtifactEntry, UPLOADS_DIR};
 
 use crate::session::McpCommandError;
 use crate::tool_args::refuse;
@@ -233,7 +233,7 @@ fn stream_read_from<R: BufRead>(
 /// The loose file readable and listed beside the directory roots.
 pub(crate) use mtui_testreport::CHECKERS_LOG;
 const BUILD_CHECKS: &str = "build_checks";
-const RESULTS: &str = "results";
+use mtui_testreport::RESULTS_DIR as RESULTS;
 
 /// The report-dir subdirectories the file tools cover, in listing order.
 fn dir_roots(install_logs: &Path) -> [String; 3] {
@@ -296,10 +296,10 @@ pub(crate) fn list_local(dir: &Path, install_logs: &Path) -> Vec<LocalFile> {
 /// pipeline's `install_logs` file of the same name. Empty for any other path.
 pub(crate) fn server_dirs(rel: &str, install_logs: &Path) -> &'static [&'static str] {
     match rel.split_once('/') {
-        None if rel == CHECKERS_LOG => &["uploads"],
+        None if rel == CHECKERS_LOG => &[UPLOADS_DIR],
         Some((BUILD_CHECKS, _)) => &["build_checks"],
-        Some((RESULTS, _)) => &["uploads"],
-        Some((root, _)) if Path::new(root) == install_logs => &["uploads", "install_logs"],
+        Some((RESULTS, _)) => &[UPLOADS_DIR],
+        Some((root, _)) if Path::new(root) == install_logs => &[UPLOADS_DIR, "install_logs"],
         _ => &[],
     }
 }

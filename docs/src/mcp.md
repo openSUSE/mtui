@@ -1083,9 +1083,9 @@ and nothing is written there.
   warnings` (or `report_check: could not run (<why>)`) and succeed whatever
   it counts; `export` counts the document as it exported it. `approve`'s
   `[report] approve_check` gate reads the server copy with its own check and
-  is unchanged by these rules: none of them, `log-mismatch` included,
-  refuses an approval; it refuses exactly the errors `report_check --source
-  server` reports. `approve` with `override: "<reason>"` approves over them,
+  is unchanged by these rules: none of them, `log-mismatch` and
+  `reproducer-unshown` included, refuses an approval; it refuses exactly the
+  errors `report_check --source server` reports. `approve` with `override: "<reason>"` approves over them,
   but only where the operator set `[report] approve_override_mcp = true`:
   with that key off (the default) an MCP session's `override` is refused
   before anything is sent, with a message naming the key, so a client cannot
@@ -1179,12 +1179,24 @@ and nothing is written there.
   other query, such as `zypper info` or `rpm -q --whatprovides`),
   `unshown-script` (a quoted
   command that runs a file under `/tmp/` or `/var/tmp/`, directly or
-  through `sh`, `bash`, `python*`, `perl`, `ruby` or `source`, with no
-  quoted `cat` of a file of that name, no quoted `cat` heredoc writing a
-  file of that name on its stdout (`cat > /tmp/x.sh <<EOF`, `>|` or glued
-  operators too) and no fenced listing under
-  a line naming it), `secret-in-text` (best effort, so a secret in
-  another form
+  through `sh`, `bash`, `python*`, `perl`, `ruby` or `source`, or gives one
+  as a source to `cc`, `gcc`, `g++`, `c++`, `clang`, `clang++`, `gfortran`
+  or `gccgo`, each also with a `-<n>` version suffix such as `gcc-7` but not
+  a tool such as `gcc-ar` (never the `-o` or `--output` output, nor the
+  value of `-I`, `-isystem`, `-iquote`, `-idirafter`, `-L`, `-MF`, `-MT`,
+  `-MQ`, `-imacros`, `-x`, `-D`, `-U`, `-Xlinker`, `-isysroot`, `--sysroot`,
+  `-Xassembler`, `-Xpreprocessor`, `-T`, `-B`, `-iprefix`, `-iwithprefix`,
+  `-iwithprefixbefore`, `-imultilib`, `-aux-info`, `-MJ`, `-rpath` or
+  `-Xclang`, given apart or joined, nor a redirection's target, while a header
+  `-include` pulls in is owed; a program a quoted compile built owes only its
+  sources; a compiler run through a wrapper such as `time` or `ccache`
+  (`sudo` and `env` are skipped), or named with a cross prefix such as
+  `aarch64-linux-gnu-gcc`, is not recognised), with no quoted `cat` of a
+  file of that name, no quoted `cat` heredoc writing a file of that name on
+  its stdout (`cat > /tmp/x.sh <<EOF`, `>|` or glued operators too), no
+  fenced listing under a line naming it and no reproducer of that basename
+  attached with `report_artifact_put`), `secret-in-text` (best effort, so a
+  secret in another form
   goes unseen: a `password`, `passwd`, `secret`, `token`, `api_key`,
   `apikey` or `api-key` (so `X-Api-Key:` too) followed by `:` or `=`, or
   as a `--<key>` option followed by a space, and a value of four or more
@@ -1201,6 +1213,18 @@ and nothing is written there.
   or a `bsc#`, `boo#`, `bnc#`, `bug#` or `poo#` id in the tester's text
   that is not a non-zero number, such as `bsc#TBD`). Every finding that
   quotes a line of the report masks such values the same way.
+  One policy finding is an **error**: `reproducer-unshown`, an
+  `unshown-script` run quoted in a reproducer, the `comment` of an issue
+  whose `reproducer` is true or that the tester filed (a `new_issues`
+  entry). A file is one finding, the error when any of its runs is in a
+  reproducer, never a warning beside it. An attached reproducer is, on the
+  `server` copy, a `reproducers__` upload of that basename in TeReGen's
+  listing and, on the `local` copy, the copy `report_artifact_put` keeps in
+  the report's `results/`; the local check reads nothing from the server,
+  so an upload made from another machine counts on the `server` copy only,
+  and each such finding on the `local` copy says so. Files are matched by
+  basename only, so a shown or attached file of the same name counts for
+  another one.
 
   The workflow is the loaded template's, set at load: auto for `load_template
   -a`, switched to manual when the QEM Dashboard has no install results (or
@@ -1247,11 +1271,49 @@ and nothing is written there.
   all. `etag` is the server copy's, or for `local` the one the loaded copy
   was read or committed at, and `null` while the loaded copy has uncommitted
   edits. A server read that fails (a 404, an error status, a transport error,
-  a body that does not parse, or a failed artifact listing) fails the tool
+  a body that does not parse, or a failed artifact listing, read when the
+  copy records install checks or a run owes its source) fails the tool
   naming the cause; it never answers `ok`. Without `json` the reply is the
   same as text, the summary first, as for `show_update_repos`. `json` never
   fans out, as for `show_update_repos`. With no document loaded it refuses
   like the report tools.
+
+- `report_artifact_put` attaches a file to the report on TeReGen as a
+  reproducer, such as a crafted input or the source of a probe compiled on a
+  reference host. `name` is the file's path under `reproducers/`, which it may
+  begin with: `bsc1234567/probe.c` and `reproducers/bsc1234567/probe.c` are
+  one file. TeReGen keeps a report's uploads in one flat directory of
+  `[A-Za-z0-9_.-]` names, so the file is stored as
+  `reproducers__bsc1234567__probe.c`; each component holds only those
+  characters, is not empty, `.` or `..`, and neither begins nor ends with `_`
+  nor holds `__`, so two names share a stored one only through the optional
+  prefix (`reproducers` and `reproducers/reproducers` are one file). An
+  absolute name is refused. The source is exactly one of `content` (the file's
+  text) or `host` with `path` (an absolute path on that reference host, read
+  over SFTP as `get` reads it, as the SSH user, often root; an unknown or
+  disabled host is refused). From an MCP session the `host` source is refused
+  before anything is read unless the operator set `[report]
+  artifact_put_host_mcp = true`; either source is also capped by `[mcp]
+  max_input_bytes`, and `content` needs no key. The key closes only this
+  route: a client with `run` (in the `core` and `full` profiles) or `get` can
+  still read a text file from a host with `run cat` or `get` and publish it as
+  `content`. A file above TeReGen's 16 MiB
+  artifact cap (or the smaller MCP read cap) is refused before anything is
+  sent, without a size when the host cannot report one, and nothing is sent
+  after a cancel. The command uploads the file, keeps a copy in the report's
+  `results/`, which `commit` uploads again and the local `report_check` reads,
+  then prints the artifact's URL as its first line,
+  `<teregen_api_v2>/reports/<RRID>/artifacts/uploads/<stored-name>`, which
+  TeReGen serves to anyone without credentials, for the issue comment and the
+  bug; the second line says what was stored and whether it was `new` or
+  `replaced`. `report_files` and `report_file_read` list and read it as
+  `results/<stored-name>` like the other files. The copy is staged beside
+  `results/` and moved in only after the upload, so a refused upload keeps no
+  new copy and leaves an earlier one as it was. `report_file_read` reads text,
+  so a binary attachment is listed but not usefully read there; fetch it from
+  its URL. It is a remote write to one report: with several templates loaded
+  pass `template`, and `--all-templates` is refused (the tool has no
+  `all_templates`); it is in the `core` profile.
 
 ## Report document tools
 

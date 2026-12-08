@@ -49,6 +49,8 @@ pub(crate) fn is_denied(name: &str) -> bool {
 /// keeps every flag — this is enforced here, never with `clap .hide(true)`,
 /// which would also drop them from REPL `--help`.
 ///
+/// `report_artifact_put` drops `all_templates`, which it always refuses.
+///
 /// Each tool lists exactly the overrides its own command declares, so a
 /// renamed flag fails the `denied_args_name_live_tool_args` pin instead of
 /// silently re-exposing.
@@ -64,6 +66,7 @@ pub const MCP_DENIED_ARGS: &[(&str, &[&str])] = &[
         ],
     ),
     ("openqa_jobs", &["url_openqa", "url_dashboard_qam"]),
+    ("report_artifact_put", &["all_templates"]),
 ];
 
 /// The denied args of `tool` (empty for every other tool).

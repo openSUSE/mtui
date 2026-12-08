@@ -42,6 +42,7 @@ reject read_only=false
 reload_openqa read_only=false
 reload_products read_only=false
 remove_host read_only=false
+report_artifact_put read_only=false
 report_check read_only=true
 request_review read_only=false
 review_state read_only=true

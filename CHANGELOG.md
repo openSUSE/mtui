@@ -10,6 +10,25 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `report_artifact_put` attaches a file to the report on TeReGen as a
+  reproducer, such as a crafted input or the source of a probe compiled on a
+  reference host: `--host <h> --path <p>` reads it from a host over SFTP, as
+  `get` does (from an MCP session only with the new opt-in `[report]
+  artifact_put_host_mcp = true`), and `--content <text>` takes it as text;
+  from an MCP session either is capped by `[mcp] max_input_bytes` too. The
+  name is a path under `reproducers/`, which it may begin with; TeReGen keeps
+  uploads in one flat directory, so `bsc1234567/probe.c` is stored as
+  `reproducers__bsc1234567__probe.c`, and a name that could not be kept apart
+  that way is refused (a leading `reproducers/` is optional, so `reproducers`
+  and `reproducers/reproducers` are one file). A file above TeReGen's 16 MiB
+  artifact cap is refused before anything is sent. The command uploads the
+  file, keeps a copy in the report's `results/`, which `commit` uploads again,
+  then prints the artifact's URL first: TeReGen serves the stored file there
+  to anyone, without credentials; `report_files` and `report_file_read` list
+  and read it under `results/`. It attaches to one report, so
+  `--all-templates` is refused. It is also an MCP tool, without
+  `all_templates`, which the `core` profile keeps. **MCP schema note:** the
+  new tool `report_artifact_put`; no other tool changed.
 - `session_info` adds `locks`: each call holding or waiting on the session's
   registry gate, a template lock or the session itself, with its tool, RRID,
   job id, gate mode, state, start time and age. It waits for none of them,
@@ -373,6 +392,25 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- `report_check`'s `unshown-script` covers compiled sources: a file under
+  `/tmp/` or `/var/tmp/` given to `cc`, `gcc`, `g++`, `c++`, `clang`,
+  `clang++`, `gfortran` or `gccgo`, each also with a `-<n>` version suffix
+  such as `gcc-7` (not a tool such as `gcc-ar`), is a source the report owes,
+  never the `-o`/`--output` output, a redirection's target, nor the value of
+  an option such as `-I`, `-L`, `-D`, `--sysroot` or `-T` (a header `-include`
+  pulls in is owed), and a program a quoted compile built owes only its
+  sources; a wrapped (`time`, `ccache`) or cross-prefixed compiler is
+  not recognised. Such a run in a reproducer, the comment of an issue whose
+  `reproducer` is true or that the tester filed, is the new
+  `reproducer-unshown` **error** instead, one finding per file. A reproducer
+  attached with `report_artifact_put` shows a source: on the server copy a
+  `reproducers__` upload of that basename, on the local copy the copy the
+  command keeps in `results/`, so an upload made from another machine counts
+  on the server copy only. Both messages name `report_artifact_put`, and on
+  the local copy say that an attachment stored from another machine is seen
+  only with `--source server`. `commit` never refuses on the error and counts
+  it in its line; `approve`'s `[report] approve_check` gate does not run these
+  rules.
 - On a Gitea-workflow (SLFO) update `show_diff` and `analyze_diff` follow the
   product pull request to the package pull requests it bumps or adds: each
   submodule the product diff moves is matched to the `PR: pool/<repo>!<n>`

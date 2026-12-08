@@ -475,6 +475,31 @@ Options:
           Print help
 ```
 
+## `report_artifact_put`
+
+Attaches a reproducer file to the report on TeReGen, under reproducers/, at a URL anyone can read without credentials.
+
+```text
+Usage: report_artifact_put [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>
+          path under reproducers/, such as bsc1234567/probe.c (a leading reproducers/ is optional); stored as reproducers__bsc1234567__probe.c, since TeReGen's uploads are one flat directory. Components: letters, digits, `.`, `_` and `-`; none empty, `.` or `..`, none beginning or ending with `_` or holding `__`
+
+Options:
+      --host <HOST>
+          reference host to read the file from, with --path, over SFTP as `get` reads; from an MCP session only with [report] artifact_put_host_mcp = true
+
+      --path <PATH>
+          absolute path of the file on --host
+
+      --content <TEXT>
+          the file's text, instead of --host and --path
+
+  -h, --help
+          Print help
+```
+
 ## `show_diff`
 
 Shows the update's source diff, with invisible and control characters written as <U+XXXX>: the OBS source diff, or on a Gitea-workflow update the product pull request's diff and then each package pull request's diff it bumps; fails when no package diff could be read.

@@ -3,7 +3,7 @@
 use super::blocks::{Piece, block_header, commands, is_command_line, pieces, typed_command};
 use super::classify::{basename, parse_commands, sends_stdout};
 use super::slots::{Slot, not_on_host};
-use super::{Field, quote};
+use super::{Field, LintPolicy, quote};
 use crate::report_document::check::{Finding, FindingCode};
 use crate::report_document::{IssueStatus, ReportDocument, escape_token};
 use std::collections::BTreeSet;
@@ -420,28 +420,151 @@ pub(super) fn has_job_id(line: &str) -> bool {
     })
 }
 
-/// The path a command runs from a scratch directory, if it runs one.
-pub(super) fn scratch_script(words: &[String]) -> Option<&str> {
-    let first = words.first()?;
-    let script = match basename(first) {
-        "sh" | "bash" | "source" | "." | "perl" | "ruby" => {
-            words[1..].iter().find(|a| !a.starts_with('-'))?
-        }
-        name if name.starts_with("python") => words[1..].iter().find(|a| !a.starts_with('-'))?,
-        _ => first,
+/// Compilers whose scratch-directory arguments are sources, each also with a
+/// `-<n>` version suffix.
+const COMPILERS: [&str; 8] = [
+    "cc", "gcc", "g++", "c++", "clang", "clang++", "gfortran", "gccgo",
+];
+
+/// Whether `name` is one of [`COMPILERS`], such as `gcc-7`, and not a tool
+/// named after one, such as `gcc-ar`.
+fn is_compiler(name: &str) -> bool {
+    let bare = match name.rsplit_once('-') {
+        Some((stem, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => stem,
+        _ => name,
     };
-    ["/tmp/", "/var/tmp/"]
-        .iter()
-        .any(|dir| script.starts_with(dir))
-        .then_some(script.as_str())
+    COMPILERS.contains(&bare)
 }
 
-/// `unshown-script`: a script run from a scratch directory, whose source no
-/// `cat` of it and no listing under a line naming it shows.
-pub(super) fn script_rules(fields: &[Field], out: &mut Vec<Finding>) {
-    let mut run: Vec<(String, String)> = Vec::new();
+/// Compiler options whose value is the next word and no source. `-include`
+/// is left out: the header it pulls in is source the maintainer needs.
+const VALUED_OPTIONS: [&str; 27] = [
+    "-I",
+    "-isystem",
+    "-iquote",
+    "-idirafter",
+    "-L",
+    "-MF",
+    "-MT",
+    "-MQ",
+    "-imacros",
+    "-x",
+    "-D",
+    "-U",
+    "-Xlinker",
+    "-isysroot",
+    "--sysroot",
+    "-Xassembler",
+    "-Xpreprocessor",
+    "-T",
+    "-B",
+    "-iprefix",
+    "-iwithprefix",
+    "-iwithprefixbefore",
+    "-imultilib",
+    "-aux-info",
+    "-MJ",
+    // Usually given as `-Wl,-rpath,<dir>`; clang also takes it bare.
+    "-rpath",
+    "-Xclang",
+];
+
+fn in_scratch(path: &str) -> bool {
+    ["/tmp/", "/var/tmp/"]
+        .iter()
+        .any(|dir| path.starts_with(dir))
+}
+
+/// What a command runs from a scratch directory.
+#[derive(Default)]
+pub(super) struct ScratchRuns<'a> {
+    /// The script it runs, or each source a compiler is given.
+    pub(super) paths: Vec<&'a str>,
+    /// Whether `paths` are compiled.
+    pub(super) compiled: bool,
+    /// A compiler's `-o` or `--output` output, wherever it is.
+    pub(super) output: Option<&'a str>,
+}
+
+/// The files `words`, a simple command's words with its redirections split
+/// off, runs from a scratch directory.
+pub(super) fn scratch_runs(words: &[String]) -> ScratchRuns<'_> {
+    let Some(first) = words.first() else {
+        return ScratchRuns::default();
+    };
+    let name = basename(first);
+    if is_compiler(name) {
+        let mut runs = ScratchRuns {
+            compiled: true,
+            ..ScratchRuns::default()
+        };
+        let mut args = words[1..].iter();
+        while let Some(arg) = args.next() {
+            let arg = arg.as_str();
+            if arg == "-o" || arg == "--output" {
+                runs.output = args.next().map(String::as_str);
+            } else if let Some(output) = arg
+                .strip_prefix("--output=")
+                .or_else(|| arg.strip_prefix("-o"))
+            {
+                runs.output = Some(output);
+            } else if VALUED_OPTIONS.contains(&arg) {
+                args.next();
+            } else if !arg.starts_with('-') && in_scratch(arg) {
+                runs.paths.push(arg);
+            }
+        }
+        return runs;
+    }
+    let script = match name {
+        "sh" | "bash" | "source" | "." | "perl" | "ruby" => {
+            words[1..].iter().find(|a| !a.starts_with('-'))
+        }
+        name if name.starts_with("python") => words[1..].iter().find(|a| !a.starts_with('-')),
+        _ => Some(first),
+    };
+    ScratchRuns {
+        paths: script
+            .map(String::as_str)
+            .filter(|s| in_scratch(s))
+            .into_iter()
+            .collect(),
+        ..ScratchRuns::default()
+    }
+}
+
+/// A file run from a scratch directory, where it was first quoted.
+struct ScratchRun {
+    pointer: String,
+    path: String,
+    compiled: bool,
+    reproducer: bool,
+}
+
+/// `unshown-script`: a script run, or a source compiled, from a scratch
+/// directory, whose source no `cat` of it, no listing under a line naming it
+/// and no attached file of its name shows (a program a quoted compile built
+/// owes nothing itself); `reproducer-unshown` when one run
+/// of it is in a reproducer, an issue comment whose `reproducer` is true or
+/// that the tester filed.
+pub(super) fn script_rules(
+    doc: &ReportDocument,
+    fields: &[Field],
+    policy: &LintPolicy,
+    out: &mut Vec<Finding>,
+) {
+    let reproducers: BTreeSet<String> = doc
+        .issues
+        .iter()
+        .filter(|(_, i)| i.reproducer.0 == Some(true) || i.new == Some(true))
+        .map(|(key, _)| format!("/issues/{}/comment", escape_token(key.as_str())))
+        .collect();
+    let mut runs: Vec<ScratchRun> = Vec::new();
     let mut shown: BTreeSet<String> = BTreeSet::new();
+    // A program built from a quoted compile owes its sources, not itself.
+    let mut built: BTreeSet<String> = BTreeSet::new();
     for field in fields {
+        let reproducer = reproducers.contains(&field.pointer);
         let mut lead = "";
         for piece in pieces(&field.text) {
             match piece {
@@ -484,27 +607,50 @@ pub(super) fn script_rules(fields: &[Field], out: &mut Vec<Finding>) {
                                 );
                             }
                         }
-                        if let Some(path) = scratch_script(words)
-                            && !run.iter().any(|(_, p)| p == path)
-                        {
-                            run.push((field.pointer.clone(), path.to_owned()));
+                        let found = scratch_runs(words);
+                        built.extend(found.output.map(str::to_owned));
+                        let compiled = found.compiled;
+                        for path in found.paths {
+                            match runs.iter_mut().find(|r| r.path == path) {
+                                // One run is one finding, a reproducer's if any.
+                                Some(seen) if reproducer && !seen.reproducer => {
+                                    seen.pointer.clone_from(&field.pointer);
+                                    seen.reproducer = true;
+                                }
+                                Some(_) => {}
+                                None => runs.push(ScratchRun {
+                                    pointer: field.pointer.clone(),
+                                    path: path.to_owned(),
+                                    compiled,
+                                    reproducer,
+                                }),
+                            }
                         }
                     }
                 }
             }
         }
     }
-    for (pointer, path) in run {
-        if !shown.contains(basename(&path)) {
-            out.push(Finding::new(
-                FindingCode::UnshownScript,
-                pointer,
-                format!(
-                    "runs {path}, whose source the report does not show: quote a `cat` of it, \
-                     or list it under a line naming it"
-                ),
-            ));
+    for run in runs {
+        let name = basename(&run.path);
+        if built.contains(&run.path) || shown.contains(name) || policy.attached.contains(name) {
+            continue;
         }
+        let (code, what) = if run.reproducer {
+            (FindingCode::ReproducerUnshown, "a reproducer whose")
+        } else {
+            (FindingCode::UnshownScript, "whose")
+        };
+        let verb = if run.compiled { "compiles" } else { "runs" };
+        out.push(Finding::new(
+            code,
+            run.pointer,
+            format!(
+                "{verb} {}, {what} source the report does not show: quote a `cat` of it, list \
+                 it under a line naming it, or attach it with report_artifact_put",
+                run.path
+            ),
+        ));
     }
 }
 
@@ -1009,7 +1155,7 @@ mod tests {
             messages(&v),
             [
                 "runs /tmp/repro.sh, whose source the report does not show: quote a `cat` of it, \
-              or list it under a line naming it"
+                 list it under a line naming it, or attach it with report_artifact_put"
             ]
         );
         let cat = block("h2", 2, "cat /tmp/repro.sh", "echo ok\n", 0);
@@ -1053,6 +1199,299 @@ mod tests {
                 "{cmd}"
             );
         }
+    }
+
+    /// Mutations caught: dropping a compiler, its version suffix, or the
+    /// `-o` skip in either spelling.
+    #[test]
+    fn a_source_compiled_from_a_scratch_directory_needs_its_source_shown() {
+        for cmd in [
+            "cc /tmp/probe.c",
+            "gcc /tmp/probe.c",
+            "gcc-7 /tmp/probe.c -o /tmp/probe",
+            "g++-13 -O2 -o /tmp/probe /tmp/probe.c",
+            "c++ /var/tmp/probe.c",
+            "clang -o/tmp/probe /tmp/probe.c",
+            "clang++ /tmp/probe.c",
+            "gfortran /tmp/probe.c",
+            "gccgo /tmp/probe.c",
+            "/usr/bin/gcc-13 /tmp/probe.c",
+        ] {
+            let v = with_regression_line(&block("h2", 1, cmd, "", 0));
+            assert_eq!(
+                codes(&v),
+                [(FindingCode::UnshownScript, REGRESSION.to_owned())],
+                "{cmd}"
+            );
+            let dir = if cmd.contains("/var/tmp/") {
+                "/var/tmp"
+            } else {
+                "/tmp"
+            };
+            assert_eq!(
+                messages(&v),
+                [format!(
+                    "compiles {dir}/probe.c, whose source the report does not show: quote a \
+                     `cat` of it, list it under a line naming it, or attach it with \
+                     report_artifact_put"
+                )],
+                "{cmd}: the output is no source"
+            );
+        }
+        let ran = block("h2", 1, "gcc-7 /tmp/probe.c -o /tmp/probe", "", 0);
+        let cat = block("h2", 2, "cat /tmp/probe.c", "int main(void){}\n", 0);
+        assert_eq!(codes(&with_regression_line(&format!("{ran}\n\n{cat}"))), []);
+    }
+
+    /// A program a quoted compile built owes its sources, not itself.
+    /// Mutation caught: dropping the built set, or reading only one `-o`
+    /// spelling into it.
+    #[test]
+    fn a_program_built_from_a_quoted_compile_owes_only_its_source() {
+        let cat = block("h2", 1, "cat /tmp/probe.c", "int main(void){}\n", 0);
+        let exec = block("h2", 2, "/tmp/probe", "ok\n", 0);
+        for compile in [
+            "gcc /tmp/probe.c -o /tmp/probe",
+            "gcc -o/tmp/probe /tmp/probe.c",
+        ] {
+            let built = block("h2", 3, compile, "", 0);
+            let v = with_regression_line(&format!("{cat}\n\n{exec}\n\n{built}"));
+            assert_eq!(codes(&v), [], "{compile}");
+        }
+        assert_eq!(
+            messages(&with_regression_line(&format!("{cat}\n\n{exec}"))),
+            [
+                "runs /tmp/probe, whose source the report does not show: quote a `cat` of it, \
+                 list it under a line naming it, or attach it with report_artifact_put"
+            ],
+            "with no compile quoted, the program is a script"
+        );
+    }
+
+    /// Mutation caught: taking any name that starts like a compiler, such as
+    /// binutils' `gcc-ar`, or any suffix for a version.
+    #[test]
+    fn a_compiler_tool_or_a_non_numeric_suffix_compiles_nothing() {
+        for cmd in [
+            "gcc-ar rcs /tmp/libx.a /tmp/x.o",
+            "gcc-nm /tmp/x.o",
+            "gcc-ranlib /tmp/libx.a",
+            "gcc-x /tmp/probe.c",
+            "gcc- /tmp/probe.c",
+            "gcc /home/probe.c -o /tmp/probe",
+        ] {
+            let v = with_regression_line(&block("h2", 1, cmd, "", 0));
+            assert_eq!(codes(&v), [], "{cmd}");
+        }
+    }
+
+    fn compiles_only(source: &str) -> Vec<String> {
+        vec![format!(
+            "compiles {source}, whose source the report does not show: quote a `cat` of it, \
+             list it under a line naming it, or attach it with report_artifact_put"
+        )]
+    }
+
+    /// The value of an option that takes one is no source, whether it is
+    /// given apart or joined. Mutation caught: dropping any one option.
+    #[test]
+    fn an_option_value_is_no_compiled_source() {
+        for opt in [
+            "-I",
+            "-isystem",
+            "-iquote",
+            "-idirafter",
+            "-L",
+            "-MF",
+            "-MT",
+            "-MQ",
+            "-imacros",
+            "-x",
+            "-D",
+            "-U",
+            "-Xlinker",
+            "-isysroot",
+            "--sysroot",
+            "-Xassembler",
+            "-Xpreprocessor",
+            "-T",
+            "-B",
+            "-iprefix",
+            "-iwithprefix",
+            "-iwithprefixbefore",
+            "-imultilib",
+            "-aux-info",
+            "-MJ",
+            "-rpath",
+            "-Xclang",
+        ] {
+            let cmd = format!("gcc {opt} /tmp/value /tmp/probe.c -o /tmp/probe");
+            let v = with_regression_line(&block("h2", 1, &cmd, "", 0));
+            assert_eq!(messages(&v), compiles_only("/tmp/probe.c"), "{cmd}");
+        }
+        for joined in [
+            "-I/tmp/inc",
+            "-L/tmp/lib",
+            "-Wl,-rpath,/tmp/lib",
+            "-DDIR=/tmp/x",
+            "--sysroot=/tmp/sr",
+        ] {
+            let cmd = format!("gcc {joined} /tmp/probe.c");
+            let v = with_regression_line(&block("h2", 1, &cmd, "", 0));
+            assert_eq!(messages(&v), compiles_only("/tmp/probe.c"), "{cmd}");
+        }
+    }
+
+    /// `sudo`, `env` and its assignments before a compiler are skipped.
+    /// Mutation caught: reading the compiler only as the first word typed.
+    #[test]
+    fn a_compiler_after_sudo_or_env_is_recognised() {
+        for cmd in [
+            "sudo gcc /tmp/probe.c",
+            "env gcc /tmp/probe.c",
+            "env CFLAGS=-O2 gcc /tmp/probe.c",
+        ] {
+            let v = with_regression_line(&block("h2", 1, cmd, "", 0));
+            assert_eq!(messages(&v), compiles_only("/tmp/probe.c"), "{cmd}");
+        }
+    }
+
+    /// A header `-include` pulls in is part of the source the maintainer
+    /// needs. Mutation caught: skipping its value as an option's.
+    #[test]
+    fn an_included_header_is_owed() {
+        let cmd = "gcc -include /tmp/defs.h /tmp/probe.c";
+        let cat = block("h2", 2, "cat /tmp/probe.c", "x\n", 0);
+        let v = with_regression_line(&format!("{}\n\n{cat}", block("h2", 1, cmd, "", 0)));
+        assert_eq!(messages(&v), compiles_only("/tmp/defs.h"));
+    }
+
+    /// `--output` is the output in both spellings: no source, and a built
+    /// program. Mutation caught: reading either spelling as anything else.
+    #[test]
+    fn a_long_output_option_names_the_built_program() {
+        let cat = block("h2", 1, "cat /tmp/probe.c", "x\n", 0);
+        let exec = block("h2", 2, "/tmp/probe", "ok\n", 0);
+        for compile in [
+            "gcc /tmp/probe.c --output /tmp/probe",
+            "gcc --output=/tmp/probe /tmp/probe.c",
+        ] {
+            let built = block("h2", 3, compile, "", 0);
+            let v = with_regression_line(&format!("{cat}\n\n{exec}\n\n{built}"));
+            assert_eq!(codes(&v), [], "{compile}");
+        }
+    }
+
+    /// Mutation caught: stopping at the first source.
+    #[test]
+    fn each_compiled_source_is_owed() {
+        let ran = block("h2", 1, "gcc /tmp/a.c /tmp/b.c -o /tmp/ab", "", 0);
+        let cat = block("h2", 2, "cat /tmp/a.c", "x\n", 0);
+        let v = with_regression_line(&format!("{ran}\n\n{cat}"));
+        assert_eq!(
+            messages(&v),
+            [
+                "compiles /tmp/b.c, whose source the report does not show: quote a `cat` of it, \
+                 list it under a line naming it, or attach it with report_artifact_put"
+            ]
+        );
+    }
+
+    /// The fixture's issue with `reproducer` and `new` set, its comment
+    /// `comment` and no L3 record, on an update that owes no run before and
+    /// after.
+    fn with_issue(reproducer: &Value, new: bool, comment: &str) -> Value {
+        let mut v = pipeline_issue(comment);
+        let issue = &mut v["issues"]["bsc#1234567"];
+        issue["reproducer"] = reproducer.clone();
+        issue.as_object_mut().unwrap().remove("l3");
+        if new {
+            issue["new"] = json!(true);
+        }
+        v["update"]["category"] = json!("recommended");
+        v
+    }
+
+    const ISSUE: &str = "/issues/bsc#1234567/comment";
+
+    /// Mutations caught: keeping the warning for a reproducer, reading
+    /// `reproducer` but not `new` (or the reverse), and judging every issue.
+    #[test]
+    fn an_unshown_reproducer_is_an_error() {
+        let ran = block("h2", 1, "gcc-7 /tmp/chain.c -o /tmp/chain", "", 0);
+        for (reproducer, new) in [
+            (json!(true), false),
+            (json!(false), true),
+            (json!(null), true),
+        ] {
+            let v = with_issue(&reproducer, new, &ran);
+            assert_eq!(
+                codes(&v),
+                [(FindingCode::ReproducerUnshown, ISSUE.to_owned())],
+                "reproducer {reproducer}, new {new}"
+            );
+            assert_eq!(
+                messages(&v),
+                [
+                    "compiles /tmp/chain.c, a reproducer whose source the report does not show: \
+                     quote a `cat` of it, list it under a line naming it, or attach it with \
+                     report_artifact_put"
+                ]
+            );
+        }
+        for reproducer in [json!(false), json!(null)] {
+            let v = with_issue(&reproducer, false, &ran);
+            assert_eq!(
+                codes(&v),
+                [(FindingCode::UnshownScript, ISSUE.to_owned())],
+                "reproducer {reproducer} of a pipeline issue"
+            );
+        }
+    }
+
+    /// One run is one finding: quoted in another field too, before or after
+    /// the reproducer, it is the reproducer's error, never a warning beside
+    /// it. Mutation caught: keeping the first field's warning.
+    #[test]
+    fn a_run_in_a_reproducer_and_elsewhere_is_one_error() {
+        let ran = block("h2", 1, "sh /tmp/repro.sh", "ok\n", 0);
+        let mut v = with_issue(&json!(true), false, &ran);
+        let text = v["testing"]["regression"]["comment"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        v["testing"]["regression"]["comment"] = json!(format!("{text}\n{ran}\n"));
+        assert_eq!(
+            codes(&v),
+            [(FindingCode::ReproducerUnshown, ISSUE.to_owned())]
+        );
+        let mut earlier = v["issues"]["bsc#1234567"].clone();
+        earlier["reproducer"] = json!(false);
+        v["issues"]["bsc#1000001"] = earlier;
+        assert_eq!(
+            codes(&v),
+            [(FindingCode::ReproducerUnshown, ISSUE.to_owned())],
+            "an issue sorted before the reproducer quotes it first"
+        );
+    }
+
+    /// Mutation caught: ignoring the attached files.
+    #[test]
+    fn an_attached_file_counts_as_shown() {
+        let ran = block("h2", 1, "gcc-7 /tmp/chain.c -o /tmp/chain", "", 0);
+        let v = with_issue(&json!(true), false, &ran);
+        let attached = |names: &[&str]| LintPolicy {
+            attached: names.iter().map(|n| (*n).to_owned()).collect(),
+            ..LintPolicy::default()
+        };
+        assert_eq!(run(&v, &attached(&["chain.c"])), []);
+        assert_eq!(
+            run(&v, &attached(&["chain", "other.c"])),
+            [(FindingCode::ReproducerUnshown, ISSUE.to_owned())],
+            "the binary, or another file, is not the source"
+        );
+        let script = with_regression_line(&block("h2", 1, "sh /tmp/repro.sh", "ok\n", 0));
+        assert_eq!(run(&script, &attached(&["repro.sh"])), []);
     }
 
     /// Mutation caught: reading the job id on the claim's line only.

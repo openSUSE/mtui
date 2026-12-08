@@ -183,6 +183,7 @@ mod tests {
         );
         let accepted = LintPolicy {
             accepted_gap_arches: vec!["aarch64".to_owned()],
+            ..LintPolicy::default()
         };
         assert_eq!(
             run(&v, &accepted),
@@ -190,6 +191,7 @@ mod tests {
         );
         let upper = LintPolicy {
             accepted_gap_arches: vec!["AARCH64".to_owned()],
+            ..LintPolicy::default()
         };
         assert_eq!(
             run(&v, &upper),
@@ -198,6 +200,7 @@ mod tests {
         );
         let other = LintPolicy {
             accepted_gap_arches: vec!["s390x".to_owned()],
+            ..LintPolicy::default()
         };
         assert_eq!(run(&v, &other), [(FindingCode::SlotOwed, pointer)]);
         v["verdict"] = json!("FAILED");
@@ -247,6 +250,7 @@ mod tests {
             .push(row);
         let accepted = LintPolicy {
             accepted_gap_arches: vec!["aarch64".to_owned()],
+            ..LintPolicy::default()
         };
         let slots: Vec<_> = run(&v, &accepted)
             .into_iter()
