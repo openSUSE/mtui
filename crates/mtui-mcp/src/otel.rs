@@ -25,7 +25,7 @@
 //! * neither: auditing off, dispatch byte-identical.
 //!
 //! Load-bearing semantics: **export never gates a tool call.** A startup probe
-//! posts one real diagnostics record (`~5x500ms`) in the background and latches
+//! posts one real diagnostics record (bounded retries) in the background and latches
 //! health, but the latch only decides whether to enqueue — a call runs and
 //! answers either way. Lost batches merge into a pending `audit_gap` sent on
 //! recovery; a refused enqueue (unhealthy or full) merges its `seq` the same
@@ -949,7 +949,6 @@ impl OtelExporter {
         }
     }
 
-    // Startup probe: one real diagnostics record, bounded retries.
     // Runs the probe off the startup path; `shutdown` cancels and joins it.
     pub(crate) fn spawn_probe(self: &Arc<Self>) {
         self.spawn_probe_with(OTEL_PROBE_RETRIES, OTEL_PROBE_DELAY);
@@ -975,6 +974,7 @@ impl OtelExporter {
             .is_none_or(tokio::task::JoinHandle::is_finished)
     }
 
+    // Startup probe: one real diagnostics record, bounded retries.
     async fn probe_with(&self, retries: usize, delay: Duration) -> bool {
         let body = diag_record(&QueuedDiag {
             message: "mtui-mcp otel probe".to_owned(),
@@ -984,7 +984,7 @@ impl OtelExporter {
         });
         let scope = scope_logs(OTEL_SCOPE_DIAG, &[body]);
         let payload = export_request(&self.config_service, &[scope]);
-        for _ in 0..retries {
+        for attempt in 0..retries {
             if post_logs(
                 &self.client,
                 self.endpoint.expose(),
@@ -996,7 +996,9 @@ impl OtelExporter {
             {
                 return true;
             }
-            tokio::time::sleep(delay).await;
+            if attempt + 1 < retries {
+                tokio::time::sleep(delay).await;
+            }
         }
         self.healthy.store(false, Ordering::Relaxed);
         tracing::warn!("otlp probe failed: export unhealthy");
@@ -2741,6 +2743,28 @@ mod tests {
             "refused probe reports failure"
         );
         assert!(!exporter.is_healthy(), "a failed probe latches unhealthy");
+        exporter.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn failed_probe_latches_without_a_trailing_delay() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("addr")
+            .port();
+        let exporter = OtelExporter::with_client(
+            OtelConfig::for_tests(&format!("http://127.0.0.1:{port}/v1/logs"), "mtui"),
+            reqwest::Client::new(),
+        );
+        let ok = tokio::time::timeout(
+            Duration::from_secs(5),
+            exporter.probe_with(1, Duration::from_secs(60)),
+        )
+        .await
+        .expect("no sleep after the final attempt");
+        assert!(!ok);
+        assert!(!exporter.is_healthy());
         exporter.shutdown().await;
     }
 

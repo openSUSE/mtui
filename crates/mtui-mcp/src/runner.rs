@@ -91,8 +91,8 @@ async fn serve_stdio(args: &McpArgs, log_level: Option<LogLevelControl>) -> anyh
 /// A sink that cannot take a record refuses every call it is asked to record,
 /// so a broken path is a start-up error, not a first-tool-call surprise. This
 /// runs before [`init_otel_exporter`] so a local misconfiguration is reported
-/// without waiting out a network probe, and the error goes to stderr only —
-/// naming the path there is what makes it actionable.
+/// before the exporter starts probing the collector, and the error goes to
+/// stderr only — naming the path there is what makes it actionable.
 ///
 /// The open itself rides `spawn_blocking` inside `check_writable_async`.
 async fn probe_audit_sink(config: &mtui_config::Config) -> anyhow::Result<()> {
