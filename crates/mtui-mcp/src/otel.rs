@@ -728,8 +728,8 @@ impl OtelExporter {
     }
 
     // Spawned exporter; the background task owns the receivers. Async so the
-    // blocking CA bundle read rides `spawn_blocking`; `probe` still runs after
-    // in `runner`.
+    // blocking CA bundle read rides `spawn_blocking`; `runner` starts the probe
+    // afterwards via `spawn_probe`.
     pub(crate) async fn new(config: OtelConfig, verify: &SslVerify) -> Option<Arc<Self>> {
         let client = match Self::build_client(verify).await {
             Ok(client) => client,
