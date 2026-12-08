@@ -1,7 +1,10 @@
 //! Rules over the evidence blocks a report quotes and the hosts they name.
 
 use super::blocks::{Piece, QuotedBlock, block_header, is_command_line, pieces, quoted_blocks};
-use super::classify::{Class, classify};
+use super::classify::{
+    ARCHES, Class, Simple, basename, classify, parse_commands, removes_packages, short_flag,
+    simple_commands, verb,
+};
 use super::{Field, quote};
 use crate::report_document::ReportDocument;
 use crate::report_document::check::{Finding, FindingCode};
@@ -146,8 +149,8 @@ pub fn same_host(a: &str, b: &str) -> bool {
     short_of(a, b) || short_of(b, a)
 }
 
-/// `teardown-evidence` and `no-final-health-check`, a host's short and full
-/// names taken as one host.
+/// `teardown-evidence`, `no-final-health-check` and `leftover-unchecked`, a
+/// host's short and full names taken as one host.
 pub(super) fn host_rules(doc: &ReportDocument, out: &mut Vec<Finding>) {
     let quoted: Vec<(QuotedBlock, Option<Class>)> = quoted_blocks(doc)
         .into_iter()
@@ -156,6 +159,7 @@ pub(super) fn host_rules(doc: &ReportDocument, out: &mut Vec<Finding>) {
             (b, class)
         })
         .collect();
+    leftover_rules(doc, &quoted, out);
     if let Some(install) = &doc.testing.install {
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         for (index, row) in install.checks.iter().enumerate() {
@@ -214,6 +218,229 @@ pub(super) fn host_rules(doc: &ReportDocument, out: &mut Vec<Finding>) {
             ));
         }
     }
+}
+
+/// `leftover-unchecked`: a host that got the update and quotes a package
+/// removal (a cleanup other than `zypper rr`), where a package the update
+/// added (one in an install check row's `after` and not its `before`) is not
+/// shown gone by a block after its last removal. A block shows a package
+/// gone when it is an `rpm` command naming it (or `<name>.<arch>`, or
+/// `<name>-<version>[-<release>]` of the version the update installed) that
+/// prints `package <name> is not installed`, a `zypper search
+/// --installed-only` of it that prints `No matching items found`, an `rpm
+/// -qa | grep <name>` whose grep printed nothing, or any run of a script
+/// whose name holds `leftover` or `baseline`.
+fn leftover_rules(
+    doc: &ReportDocument,
+    quoted: &[(QuotedBlock, Option<Class>)],
+    out: &mut Vec<Finding>,
+) {
+    let Some(install) = &doc.testing.install else {
+        return;
+    };
+    let removes = |b: &QuotedBlock| {
+        simple_commands(b.command())
+            .iter()
+            .any(|w| removes_packages(w))
+    };
+    if !quoted.iter().any(|(b, _)| removes(b)) {
+        return;
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    for (index, row) in install.checks.iter().enumerate() {
+        let host = row.refhost.as_str();
+        if seen.iter().any(|h| same_host(h, host)) {
+            continue;
+        }
+        seen.push(host);
+        let mut added: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for r in install
+            .checks
+            .iter()
+            .filter(|r| same_host(&r.refhost, host))
+        {
+            for (name, version) in r.after.iter().filter(|(p, _)| !r.before.contains_key(*p)) {
+                added.entry(name).or_default().push(version);
+            }
+        }
+        if added.is_empty() {
+            continue;
+        }
+        let mine: Vec<&(QuotedBlock, Option<Class>)> = quoted
+            .iter()
+            .filter(|(b, _)| same_host(&b.host, host))
+            .collect();
+        let Some(cleanup) = mine
+            .iter()
+            .filter(|(b, _)| removes(b))
+            .map(|(b, _)| b.entry)
+            .max()
+        else {
+            continue;
+        };
+        let mut gone: BTreeSet<&str> = BTreeSet::new();
+        let mut checked = false;
+        for (block, _) in mine.iter().filter(|(b, _)| b.entry > cleanup) {
+            let commands = parse_commands(block.command());
+            checked |= commands.iter().any(|c| leftover_script(&c.words));
+            gone.extend(
+                shown_gone(block, &commands)
+                    .iter()
+                    .filter_map(|shown| added_name(&added, shown)),
+            );
+        }
+        let left: Vec<&str> = added
+            .keys()
+            .filter(|p| !gone.contains(*p))
+            .copied()
+            .collect();
+        if checked || left.is_empty() {
+            continue;
+        }
+        out.push(Finding::new(
+            FindingCode::LeftoverUnchecked,
+            format!("/testing/install/checks/{index}"),
+            format!(
+                "{host}: no block after its cleanup (entry {cleanup}) shows what the update \
+                 added gone; quote `rpm -q` of it, or a leftover check, after the cleanup: {}",
+                quote(&left.join(", "))
+            ),
+        ));
+    }
+}
+
+/// The package of `added` that `shown` names: the name itself, or the name
+/// followed by `-<version>` or `-<version>-<release>` of one it was
+/// installed at, as `rpm -q` takes it.
+fn added_name<'a>(added: &BTreeMap<&'a str, Vec<&str>>, shown: &str) -> Option<&'a str> {
+    let named = |name: &str| added.get_key_value(name).map(|(n, v)| (*n, v));
+    if let Some((name, _)) = named(shown) {
+        return Some(name);
+    }
+    shown.match_indices('-').find_map(|(at, _)| {
+        let (name, versions) = named(&shown[..at])?;
+        let v = &shown[at + 1..];
+        versions
+            .iter()
+            .any(|installed| {
+                let evr = without_arch(installed);
+                v == evr || evr.split_once('-').is_some_and(|(version, _)| v == version)
+            })
+            .then_some(name)
+    })
+}
+
+/// A block's stdout lines and recorded exit code, as a log reference writes
+/// them: stdout, then `[stderr]` and its lines, then the `[exit code …]` or
+/// `[no exit code recorded …]` footer.
+fn block_output(block: &QuotedBlock) -> (Vec<&str>, Option<i64>) {
+    let rest: Vec<&str> = block.body.lines().skip(2).collect();
+    let Some((footer, rest)) = rest.split_last() else {
+        return (Vec::new(), None);
+    };
+    let code = footer
+        .strip_prefix("[exit code ")
+        .and_then(|f| f.split_once(','))
+        .and_then(|(n, _)| n.parse().ok());
+    let stdout = rest.iter().take_while(|l| **l != "[stderr]").copied();
+    (stdout.collect(), code)
+}
+
+/// `name` without a trailing `.<arch>`.
+fn without_arch(name: &str) -> &str {
+    name.rsplit_once('.')
+        .filter(|(_, arch)| ARCHES.contains(arch))
+        .map_or(name, |(base, _)| base)
+}
+
+/// The packages `block`, whose simple commands are `commands`, shows are
+/// not installed.
+fn shown_gone(block: &QuotedBlock, commands: &[Simple]) -> Vec<String> {
+    let (stdout, code) = block_output(block);
+    let operands = |args: &[String]| -> Vec<String> {
+        args.iter()
+            .filter(|a| !a.starts_with('-'))
+            .cloned()
+            .collect()
+    };
+    let mut out = Vec::new();
+    for command in commands {
+        let words = &command.words;
+        // What it prints elsewhere is not the output quoted.
+        if command.redirects_stdout() {
+            continue;
+        }
+        match basename(&words[0]) {
+            "rpm" => {
+                let args: BTreeSet<&str> = words[1..].iter().map(String::as_str).collect();
+                out.extend(stdout.iter().filter_map(|l| {
+                    let name = l
+                        .strip_prefix("package ")?
+                        .strip_suffix(" is not installed")?;
+                    args.contains(name).then(|| without_arch(name).to_owned())
+                }));
+            }
+            "zypper"
+                if matches!(verb(&words[1..]), "se" | "search")
+                    && words[1..]
+                        .iter()
+                        .any(|a| a == "--installed-only" || short_flag(a, 'i'))
+                    && stdout
+                        .iter()
+                        .any(|l| l.trim_start().starts_with("No matching items found")) =>
+            {
+                // The verb and a `--root` directory are operands too; only added
+                // packages are kept.
+                out.extend(operands(&words[1..]));
+            }
+            _ => {}
+        }
+    }
+    // `rpm -qa | grep <name>`, neither redirecting its stdout, perhaps
+    // followed by `echo`s grep does not feed:
+    // stdout holding nothing but what they echo, and some of it, says grep
+    // matched nothing.
+    if let [rpm, grep, rest @ ..] = commands
+        && rpm.piped
+        && !grep.piped
+        && basename(&rpm.words[0]) == "rpm"
+        && rpm.words[1..].iter().any(|a| short_flag(a, 'q'))
+        && rpm.words[1..]
+            .iter()
+            .any(|a| a == "--all" || short_flag(a, 'a'))
+        && !rpm.redirects_stdout()
+        && basename(&grep.words[0]) == "grep"
+        && !grep.redirects_stdout()
+        && !grep.words[1..].iter().any(|a| {
+            ["--invert-match", "--count", "--quiet", "--silent"].contains(&a.as_str())
+                || ['v', 'c', 'q'].iter().any(|f| short_flag(a, *f))
+        })
+        && rest.iter().all(|c| basename(&c.words[0]) == "echo")
+        && if rest.is_empty() {
+            code == Some(1)
+        } else {
+            !stdout.is_empty()
+        }
+        && stdout
+            .iter()
+            .all(|l| rest.iter().any(|c| c.words[1..].join(" ") == *l))
+        && let Some(pattern) = operands(&grep.words[1..]).into_iter().next()
+    {
+        out.push(pattern);
+    }
+    out
+}
+
+/// Whether a command runs a leftover or baseline check script.
+fn leftover_script(words: &[String]) -> bool {
+    let script = match basename(&words[0]) {
+        "sh" | "bash" => words[1..].iter().find(|a| !a.starts_with('-')),
+        _ => words.first(),
+    };
+    script.is_some_and(|s| {
+        let name = basename(s).to_ascii_lowercase();
+        name.contains("leftover") || name.contains("baseline")
+    })
 }
 
 #[cfg(test)]
@@ -348,6 +575,489 @@ mod tests {
                 .iter()
                 .any(|(c, _)| *c == FindingCode::NoFinalHealthCheck),
             "a host nobody tore down owes no health check"
+        );
+    }
+
+    /// The clean report whose update also installed `examplepkg-extra`, its
+    /// regression quoting `blocks`.
+    fn added(blocks: &[String]) -> Value {
+        let mut v = clean();
+        v["testing"]["install"]["checks"][0]["after"]["examplepkg-extra"] =
+            json!("1.2.3-1.1.x86_64");
+        v["testing"]["regression"]["comment"] = json!(regression(blocks));
+        v
+    }
+
+    fn rpm_q(n: usize, out: &str) -> String {
+        block(HOST, n, "rpm -q examplepkg-extra", out, 1)
+    }
+
+    const GONE: &str = "package examplepkg-extra is not installed\n";
+    const ROW: &str = "/testing/install/checks/0";
+
+    #[test]
+    fn a_package_the_update_added_must_be_shown_gone_after_the_cleanup() {
+        let v = added(&[rollback(3), cleanup(4), health(5)]);
+        assert_eq!(
+            codes(&v),
+            [(FindingCode::LeftoverUnchecked, ROW.to_owned())]
+        );
+        assert_eq!(
+            messages(&v),
+            [format!(
+                "{HOST}: no block after its cleanup (entry 4) shows what the update added \
+                 gone; quote `rpm -q` of it, or a leftover check, after the cleanup: \
+                 examplepkg-extra"
+            )]
+        );
+        let v = added(&[rollback(3), rpm_q(4, GONE), cleanup(5), health(6)]);
+        assert_eq!(
+            codes(&v),
+            [(FindingCode::LeftoverUnchecked, ROW.to_owned())],
+            "a query before the cleanup shows nothing"
+        );
+        let grep = |cmd: &str, out: &str, code: i16| block(HOST, 5, cmd, out, code);
+        let found = "examplepkg-extra-1.2.3-1.1.x86_64\n";
+        let not_installed = |name: &str| format!("package {name} is not installed\n");
+        // Each check that shows nothing, then the nearest one that shows the
+        // package gone, so a rule that never sees a package gone fails too.
+        for (miss, hit) in [
+            (rpm_q(5, found), rpm_q(5, GONE)),
+            (grep("rpm -q examplepkg", GONE, 1), rpm_q(5, GONE)),
+            (grep("cat examplepkg-extra", GONE, 1), rpm_q(5, GONE)),
+            (
+                grep("rpm -qa | grep examplepkg-extra", found, 0),
+                grep("rpm -qa | grep examplepkg-extra", "", 1),
+            ),
+            (
+                grep("rpm -qa | grep -v examplepkg-extra", "", 1),
+                grep("rpm -qa | grep examplepkg-extra", "", 1),
+            ),
+            (
+                grep("rpm -qa | grep -q examplepkg-extra", "", 0),
+                grep("rpm -qa | grep examplepkg-extra", "", 1),
+            ),
+            (
+                grep("rpm -qa | grep examplepkg-extra", "", 2),
+                grep("rpm -qa | grep examplepkg-extra", "", 1),
+            ),
+            (
+                grep("rpm -qa | grep examplepkg-extra", found, 1),
+                grep("rpm -qa | grep examplepkg-extra", "", 1),
+            ),
+            (
+                grep("rpm -qa 2>&1 | grep examplepkg-extra", found, 0),
+                grep("rpm -qa 2>&1 | grep examplepkg-extra", "", 1),
+            ),
+            (
+                grep("rpm -qa | grep examplepkg-extra | echo none", "none\n", 0),
+                grep("rpm -qa | grep examplepkg-extra || echo none", "none\n", 0),
+            ),
+            (
+                grep(
+                    "rpm -qa | grep examplepkg-extra; echo none",
+                    &format!("{found}none\n"),
+                    0,
+                ),
+                grep("rpm -qa | grep examplepkg-extra; echo none", "none\n", 0),
+            ),
+            (
+                grep(
+                    "rpm -qa | grep examplepkg-extra && echo found",
+                    &format!("{found}found\n"),
+                    0,
+                ),
+                grep("rpm -qa | grep examplepkg-extra || echo none", "none\n", 0),
+            ),
+            (
+                grep("rpm -qa | grep examplepkg-extra && echo found", "", 1),
+                grep("rpm -qa | grep examplepkg-extra || echo none", "none\n", 0),
+            ),
+            (
+                grep("rpm -qa | grep -q examplepkg-extra || echo none", "", 0),
+                grep("rpm -qa | grep examplepkg-extra || echo none", "none\n", 0),
+            ),
+            (
+                grep(
+                    "rpm -qa | grep -q examplepkg-extra && echo still-installed",
+                    "still-installed\n",
+                    0,
+                ),
+                grep("rpm -qa | grep examplepkg-extra || echo none", "none\n", 0),
+            ),
+            (
+                grep(
+                    "rpm -qa | grep examplepkg-extra >/dev/null && echo still-installed || echo none",
+                    "still-installed\n",
+                    0,
+                ),
+                grep(
+                    "rpm -qa | grep examplepkg-extra && echo still-installed || echo none",
+                    "none\n",
+                    0,
+                ),
+            ),
+            (
+                grep(
+                    "rpm -qa | grep examplepkg-extra >/dev/null; echo done",
+                    "done\n",
+                    0,
+                ),
+                grep("rpm -qa | grep examplepkg-extra; echo done", "done\n", 0),
+            ),
+            (
+                grep(
+                    "rpm -qa | grep examplepkg-extra &>/dev/null; echo done",
+                    "done\n",
+                    0,
+                ),
+                grep(
+                    "rpm -qa | grep examplepkg-extra 2>/dev/null; echo done",
+                    "done\n",
+                    0,
+                ),
+            ),
+            (
+                grep(
+                    "rpm -qa | grep examplepkg-extra > /tmp/o; echo ok",
+                    "ok\n",
+                    0,
+                ),
+                grep("rpm -qa | grep examplepkg-extra; echo ok", "ok\n", 0),
+            ),
+            (
+                grep(
+                    "rpm -qa | grep examplepkg-extra>>/tmp/o; echo ok",
+                    "ok\n",
+                    0,
+                ),
+                grep("rpm -qa | grep examplepkg-extra; echo ok", "ok\n", 0),
+            ),
+            (
+                grep("rpm -qa | grep examplepkg-extra 1>/tmp/o", "", 1),
+                grep("rpm -qa | grep examplepkg-extra 2>/tmp/e", "", 1),
+            ),
+            (
+                grep("rpm -qa | grep examplepkg-extra >|/tmp/o", "", 1),
+                grep("rpm -qa | grep examplepkg-extra 2>>/tmp/e", "", 1),
+            ),
+            (
+                grep(
+                    "rpm -qa | grep examplepkg-extra 2>&1>/dev/null; echo done",
+                    "done\n",
+                    0,
+                ),
+                grep(
+                    "rpm -qa | grep examplepkg-extra 2>&1; echo done",
+                    "done\n",
+                    0,
+                ),
+            ),
+            (
+                grep(
+                    "rpm -q examplepkg-extra >/dev/null; echo 'package examplepkg-extra is not \
+                     installed'",
+                    GONE,
+                    0,
+                ),
+                grep("rpm -q examplepkg-extra 2>/dev/null", GONE, 1),
+            ),
+            (
+                grep(
+                    "zypper -n se -i examplepkg-extra >/dev/null; echo 'No matching items found.'",
+                    "No matching items found.\n",
+                    0,
+                ),
+                grep(
+                    "zypper -n se -i examplepkg-extra 2>/dev/null",
+                    "No matching items found.\n",
+                    104,
+                ),
+            ),
+            (
+                grep("rpm -qa >/tmp/all | grep examplepkg-extra", "", 1),
+                grep("rpm -qa 2>/dev/null | grep examplepkg-extra", "", 1),
+            ),
+            (
+                grep("rpm -qa | grep --quiet examplepkg-extra", "", 1),
+                grep("rpm -qa | grep examplepkg-extra", "", 1),
+            ),
+            (
+                grep("rpm -qa | grep --silent examplepkg-extra", "", 1),
+                grep("rpm -qa | grep examplepkg-extra", "", 1),
+            ),
+            (
+                grep(
+                    "rpm -q examplepkg-extra-1.2.2",
+                    &not_installed("examplepkg-extra-1.2.2"),
+                    1,
+                ),
+                grep(
+                    "rpm -q examplepkg-extra-1.2.3",
+                    &not_installed("examplepkg-extra-1.2.3"),
+                    1,
+                ),
+            ),
+            (
+                grep(
+                    "rpm -q examplepkg-extra-devel",
+                    &not_installed("examplepkg-extra-devel"),
+                    1,
+                ),
+                grep(
+                    "rpm -q examplepkg-extra-1.2.3-1.1",
+                    &not_installed("examplepkg-extra-1.2.3-1.1"),
+                    1,
+                ),
+            ),
+            (
+                grep(
+                    "zypper -n se examplepkg-extra",
+                    "No matching items found.\n",
+                    104,
+                ),
+                grep(
+                    "zypper -n se -i examplepkg-extra",
+                    "No matching items found.\n",
+                    104,
+                ),
+            ),
+            (
+                grep(
+                    "zypper --root /mnt se examplepkg-extra",
+                    "No matching items found.\n",
+                    104,
+                ),
+                grep(
+                    "zypper --root /mnt se -i examplepkg-extra",
+                    "No matching items found.\n",
+                    104,
+                ),
+            ),
+        ] {
+            let blocks = |b: &String| vec![rollback(3), cleanup(4), b.clone(), health(6)];
+            assert_eq!(
+                codes(&added(&blocks(&miss))),
+                [(FindingCode::LeftoverUnchecked, ROW.to_owned())],
+                "{miss}"
+            );
+            assert_eq!(codes(&added(&blocks(&hit))), [], "{hit}");
+        }
+    }
+
+    /// Mutations caught: trying only the last `-` of the shown name, or
+    /// only its first, as the end of the package name.
+    #[test]
+    fn a_shown_name_is_the_package_and_perhaps_its_version() {
+        let added: BTreeMap<&str, Vec<&str>> = BTreeMap::from([
+            ("foo", vec!["1.0-1.1.x86_64"]),
+            ("foo-bar", vec!["2.0-3.noarch"]),
+        ]);
+        for (shown, want) in [
+            ("foo", Some("foo")),
+            ("foo-bar", Some("foo-bar")),
+            ("foo-1.0", Some("foo")),
+            ("foo-1.0-1.1", Some("foo")),
+            ("foo-bar-2.0", Some("foo-bar")),
+            ("foo-bar-2.0-3", Some("foo-bar")),
+            ("foo-2.0", None),
+            ("foo-bar-1.0", None),
+            ("foo-baz", None),
+        ] {
+            assert_eq!(added_name(&added, shown), want, "{shown}");
+        }
+    }
+
+    /// Mutation caught: an architecture list without the Arm or RISC-V names.
+    #[test]
+    fn an_architecture_suffix_is_no_part_of_the_name() {
+        for arch in ["x86_64", "armv7l", "armv6l", "riscv64"] {
+            assert_eq!(without_arch(&format!("examplepkg.{arch}")), "examplepkg");
+        }
+        assert_eq!(without_arch("libexample.so"), "libexample.so");
+    }
+
+    /// Mutation caught: judging from the first cleanup, not the last.
+    #[test]
+    fn a_check_before_the_last_cleanup_does_not_count() {
+        let v = added(&[
+            rollback(3),
+            cleanup(4),
+            rpm_q(5, GONE),
+            cleanup(6),
+            health(7),
+        ]);
+        assert_eq!(
+            codes(&v),
+            [(FindingCode::LeftoverUnchecked, ROW.to_owned())]
+        );
+        assert!(messages(&v)[0].contains("(entry 6)"), "{:?}", messages(&v));
+    }
+
+    /// Mutations caught: owing a check for a repository removal, and taking
+    /// one for the last cleanup.
+    #[test]
+    fn a_repository_removal_owes_no_leftover_check() {
+        let rr = |n| block(HOST, n, "zypper -n rr update-repo", "", 0);
+        assert_eq!(codes(&added(&[rollback(3), rr(4), health(5)])), []);
+        assert_eq!(
+            codes(&added(&[
+                rollback(3),
+                cleanup(4),
+                rpm_q(5, GONE),
+                rr(6),
+                health(7)
+            ])),
+            []
+        );
+    }
+
+    /// Mutations caught: judging a host once per row, and reading only its
+    /// first row's packages.
+    #[test]
+    fn a_host_is_judged_once_on_every_row_of_its_own() {
+        let mut v = added(&[]);
+        let rows = v["testing"]["install"]["checks"].as_array_mut().unwrap();
+        let mut second = rows[0].clone();
+        second["after"] =
+            json!({"examplepkg": "1.2.3-1.1.x86_64", "examplepkg-other": "1.0-1.1.x86_64"});
+        let mut other = rows[0].clone();
+        other["refhost"] = json!("h2.suse.de");
+        rows.push(second);
+        rows.push(other);
+        let h2 = |b: String| b.replace(HOST, "h2.suse.de");
+        v["testing"]["regression"]["comment"] = json!(regression(&[
+            rollback(3),
+            cleanup(4),
+            rpm_q(5, GONE),
+            health(6),
+            h2(rollback(3)),
+            h2(cleanup(4)),
+            h2(rpm_q(5, GONE)),
+            h2(health(6)),
+        ]));
+        let leftovers: Vec<_> = codes(&v)
+            .into_iter()
+            .filter(|(c, _)| *c == FindingCode::LeftoverUnchecked)
+            .collect();
+        assert_eq!(
+            leftovers,
+            [(FindingCode::LeftoverUnchecked, ROW.to_owned())]
+        );
+        assert!(
+            messages(&v)
+                .iter()
+                .any(|m| m.starts_with(&format!("{HOST}:")) && m.ends_with(": examplepkg-other")),
+            "{:?}",
+            messages(&v)
+        );
+    }
+
+    /// Mutations caught: owing a check for an upgraded package, for a host
+    /// with no cleanup, or for another host's query; and not reading a short
+    /// host name, a query among several commands, or a leftover script.
+    #[test]
+    fn a_query_or_leftover_check_after_the_cleanup_shows_it_gone() {
+        for blocks in [
+            vec![rollback(3), cleanup(4), rpm_q(5, GONE), health(6)],
+            vec![
+                rollback(3),
+                cleanup(4),
+                rpm_q(5, GONE).replace(HOST, "HOST-x86-1"),
+                health(6),
+            ],
+            vec![
+                rollback(3),
+                cleanup(4),
+                block(
+                    HOST,
+                    5,
+                    "uname -r; rpm -q examplepkg examplepkg-extra",
+                    &format!("6.4\nexamplepkg-1.2.2-1.1.x86_64\n{GONE}"),
+                    1,
+                ),
+                health(6),
+            ],
+            vec![
+                rollback(3),
+                cleanup(4),
+                block(HOST, 5, "bash ./leftover_check.sh", "clean\n", 0),
+                health(6),
+            ],
+            vec![
+                rollback(3),
+                cleanup(4),
+                block(
+                    HOST,
+                    5,
+                    "rpm -q examplepkg-extra.x86_64",
+                    "package examplepkg-extra.x86_64 is not installed\n",
+                    1,
+                ),
+                health(6),
+            ],
+            vec![
+                rollback(3),
+                cleanup(4),
+                block(
+                    HOST,
+                    5,
+                    "zypper -n se -i examplepkg-extra",
+                    "Loading repository data...\nReading installed packages...\nNo matching items found.\n",
+                    104,
+                ),
+                health(6),
+            ],
+            vec![
+                rollback(3),
+                cleanup(4),
+                block(
+                    HOST,
+                    5,
+                    "zypper --non-interactive search examplepkg-extra --installed-only",
+                    "No matching items found.\n",
+                    104,
+                ),
+                health(6),
+            ],
+            vec![
+                rollback(3),
+                cleanup(4),
+                block(
+                    HOST,
+                    5,
+                    "zypper -R /mnt se -i examplepkg-extra",
+                    "No matching items found.\n",
+                    104,
+                ),
+                health(6),
+            ],
+            vec![
+                rollback(3),
+                cleanup(4),
+                block(HOST, 5, "rpm -qa | grep examplepkg-extra", "", 1),
+                health(6),
+            ],
+            vec![
+                rollback(3),
+                cleanup(4),
+                block(HOST, 5, "rpm -qa | grep -w examplepkg-extra", "", 1),
+                health(6),
+            ],
+        ] {
+            assert_eq!(codes(&added(&blocks)), [], "{blocks:?}");
+        }
+        let v = added(&[rollback(3), health(5)]);
+        assert_eq!(
+            codes(&v),
+            [(FindingCode::TeardownEvidence, ROW.to_owned())],
+            "no cleanup, nothing after it to owe"
+        );
+        let other = block("h2", 6, "rpm -q examplepkg-extra", GONE, 1);
+        let v = added(&[rollback(3), cleanup(4), health(5), other]);
+        assert_eq!(
+            codes(&v),
+            [(FindingCode::LeftoverUnchecked, ROW.to_owned())]
         );
     }
 

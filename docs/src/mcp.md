@@ -1018,20 +1018,75 @@ and nothing is written there.
   beside at least one quoted command), `reproducer-unclaimed` (an issue's
   `reproducer` `false` while its L3 record names a reproducer; nothing is
   fetched, so a trigger described only in the bug tracker goes unseen),
+  `trigger-without-reproducer` (an issue's `reproducer` `false`, where
+  `reproducer-unclaimed` does not apply, while its title or L3 summary
+  holds the word `when`, `whenever` or `upon`, or `triggered by`; the
+  document holds no bug description, so only those two are read),
   `not-on-host-form` (a line starting `Not on host` that is not the fixed
   form above), `not-on-host-ran` (a gap line on a version and architecture
   an install check row ran on), `install-only-cover` (a gap line whose
   cover is one of the jobs in `testing.openqa.install`, which install and
-  test nothing), `openqa-claim-without-job` (a prose line in an evidence
+  test nothing; any other job is not judged, since the document records no
+  test name that would tell an install-only job apart),
+  `openqa-claim-without-job` (a prose line in an evidence
   field that says openQA `passed`, `green`, `covered`, `covers` or
   `succeeded` while neither it nor another line of its paragraph, up to a
   blank line, names a job: a `/tests/<n>` URL, a `t<n>` word, or `job`,
   `jobs`, `job id` or `openQA` followed by `<n>` or `#<n>`; a bare number,
-  such as a date, a build or a `bsc#` id, is none), `unshown-script` (a quoted
+  such as a date, a build or a `bsc#` id, is none), `softfail-unexplained`
+  (a paragraph of an evidence field, its prose lines up to a blank line or
+  a block, with a word starting `softfail` or `soft-fail`, or `soft`
+  followed by a word starting `fail`, that in its clause (up to a `,`,
+  `;`, `.`, `!` or `?`) none of `no`, `0`, `zero`, `not` or `without`
+  precedes within three words, none of `0`, `zero` or `none` follows
+  within two and no `no` is all that follows (`softfails: no`), neither
+  window reaching past `and`, `but` or `also`, nor the one before past
+  a `(`, `:` or standalone `-`, that does not name both
+  the module, as a word (once trimmed at both ends of all but ASCII
+  letters, digits, `_`, `/` and `$`, a leading `-` kept, and of a
+  trailing `'s`, so `**x**`,
+  `<x>`, `“x”` and `x’s` read as `x`; of a `[x](url)` link, its text) of
+  only lower-case letters, digits, `_` and `/` holding `_` such as
+  `zypper_lr`, or with `/` whose last part holds `_` such as
+  `console/zypper_ref` (the part before a `/` is not checked
+  against openQA's test categories; not an absolute path or architecture,
+  nor a word with a part starting with a digit such as `x86_64` or
+  `tests/1234568`, so platform names such as `SLE_15-SP6` or `SLE_Micro`
+  and pairs such as `yes/no` are none, though an all-lower-case name such
+  as `http_proxy` still reads as one), or
+  as `module` or `modules` next to a word holding `-` or a digit or next to
+  a `:`, and the reason, as `because`,
+  `reason`, `due to`, `caused by`, `known issue` or a `bsc#`, `boo#`,
+  `bnc#`, `bug#` or `poo#` id that is a non-zero number),
+  `leftover-unchecked` (a host with an install check row that quotes a
+  package removal, any cleanup but `zypper rr`, where a package in one of
+  the host's rows' `after` and not that row's `before`, one the update
+  added, is not shown gone by a block of that host after its last removal:
+  an `rpm` command, such as `rpm -q`, not redirecting its stdout, naming
+  it, or it with an architecture suffix such as `.x86_64`, or with
+  `-<version>` or
+  `-<version>-<release>` of the version the row recorded, that prints
+  `package <name> is not installed`; a `zypper search` (or `se`) with `-i`
+  or `--installed-only`, not redirecting its stdout, naming it, a
+  `--root`/`-R` directory before the verb allowed, that prints
+  `No matching items found`; an `rpm -qa | grep
+  <name>`, not `-q`, `--quiet` or `--silent` and neither command
+  redirecting its stdout (`>`, `>>`, `1>`, `&>`, `>|`), that exited 1 with
+  no output,
+  or that is followed by `echo` commands (not piped from it) and printed
+  only what they echo, and some of it; or a
+  script whose name holds `leftover` or `baseline`, which counts for every
+  package; not read: other zypper global options that take a value, such
+  as `--config <file>`, a grep pattern that is no package name, and any
+  other query, such as `zypper info` or `rpm -q --whatprovides`),
+  `unshown-script` (a quoted
   command that runs a file under `/tmp/` or `/var/tmp/`, directly or
   through `sh`, `bash`, `python*`, `perl`, `ruby` or `source`, with no
-  quoted `cat` of a file of that name and no fenced listing under a line
-  naming it), `secret-in-text` (best effort, so a secret in another form
+  quoted `cat` of a file of that name, no quoted `cat` heredoc writing a
+  file of that name on its stdout (`cat > /tmp/x.sh <<EOF`, `>|` or glued
+  operators too) and no fenced listing under
+  a line naming it), `secret-in-text` (best effort, so a secret in
+  another form
   goes unseen: a `password`, `passwd`, `secret`, `token`, `api_key`,
   `apikey` or `api-key` (so `X-Api-Key:` too) followed by `:` or `=`, or
   as a `--<key>` option followed by a space, and a value of four or more
@@ -1046,9 +1101,8 @@ and nothing is written there.
   flag such as `curl -u user:pass`, `sshpass -p pass` or `mysql -ppass` is
   not read) and `placeholder-bug-id` (an issue key
   or a `bsc#`, `boo#`, `bnc#`, `bug#` or `poo#` id in the tester's text
-  that is not a non-zero number, such as `bsc#TBD`). A softfail's module
-  and reason, and a leftover check after the cleanup, are not judged. Every
-  finding that quotes a line of the report masks such values the same way.
+  that is not a non-zero number, such as `bsc#TBD`). Every finding that
+  quotes a line of the report masks such values the same way.
 
   The workflow is the loaded template's, set at load: auto for `load_template
   -a`, switched to manual when the QEM Dashboard has no install results (or
