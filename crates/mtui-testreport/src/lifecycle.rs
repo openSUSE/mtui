@@ -497,8 +497,8 @@ fn unfinished_message(outcome: &RegenOutcome) -> String {
     )
 }
 
-// Mirrors `TeReGen::wait_for_template`'s poll budget: a `generating`
-// refusal is bounded, not immediate.
+// Mirrors `TeReGen::wait_for_template`'s poll budget (`POLL_INTERVAL` is the
+// cap of its backoff): a `generating` refusal is bounded, not immediate.
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 const POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
@@ -517,8 +517,10 @@ fn poll_interval() -> std::time::Duration {
     POLL_INTERVAL
 }
 
-/// Calls `fetch` again every [`POLL_INTERVAL`] while TeReGen answers that it is
-/// generating or busy, until [`POLL_TIMEOUT`] has passed or `cancel` fires.
+/// Calls `fetch` again, waiting per [`mtui_datasources::teregen::poll_waits`]
+/// capped at [`POLL_INTERVAL`], while TeReGen answers that it is generating or
+/// busy, until [`POLL_TIMEOUT`] has passed or `cancel` fires. The last wait is
+/// cut to the deadline.
 async fn fetch_while_busy<T, F, Fut>(
     cancel: &CancellationToken,
     mut fetch: F,
@@ -527,18 +529,24 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, mtui_datasources::teregen::TeregenV2Error>>,
 {
-    use mtui_datasources::teregen::TeregenV2Error;
+    use mtui_datasources::teregen::{TeregenV2Error, poll_waits};
 
     let deadline = tokio::time::Instant::now() + POLL_TIMEOUT;
+    let cap = poll_interval();
+    let mut waits = poll_waits(cap);
     loop {
         match fetch().await {
             Err(TeregenV2Error::Generating | TeregenV2Error::Busy)
                 if tokio::time::Instant::now() < deadline =>
             {
+                let wait = waits
+                    .next()
+                    .unwrap_or(cap)
+                    .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => return Err(LoadCancelled::Document),
-                    () = tokio::time::sleep(poll_interval()) => {}
+                    () = tokio::time::sleep(wait) => {}
                 }
             }
             other => return Ok(other),
@@ -759,7 +767,7 @@ mod ingest_tests {
                 std::mem::discriminant(&busy)
             );
             assert_eq!(start.elapsed(), std::time::Duration::from_secs(600));
-            assert_eq!(calls.get(), 121);
+            assert_eq!(calls.get(), 123);
         }
     }
 
@@ -775,15 +783,36 @@ mod ingest_tests {
             async { Err::<(), _>(TeregenV2Error::Generating) }
         };
         let canceller = async {
-            tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             cancel.cancel();
         };
 
         let (out, ()) = tokio::join!(fetch_while_busy(&cancel, fetch), canceller);
 
         assert_eq!(out.unwrap_err(), LoadCancelled::Document);
-        assert_eq!(start.elapsed(), std::time::Duration::from_secs(7));
-        assert_eq!(calls.get(), 2);
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(5));
+        assert_eq!(calls.get(), 3);
+    }
+
+    /// The busy poll backs off 1 s, 2 s, 4 s, then settles at the 5 s cap.
+    #[tokio::test(start_paused = true)]
+    async fn busy_poll_schedule() {
+        let cancel = CancellationToken::new();
+        let times = std::cell::RefCell::new(Vec::new());
+        let start = tokio::time::Instant::now();
+        let fetch = || {
+            times.borrow_mut().push(start.elapsed().as_secs());
+            async { Err::<(), _>(TeregenV2Error::Busy) }
+        };
+        let canceller = async {
+            tokio::time::sleep(std::time::Duration::from_secs(18)).await;
+            cancel.cancel();
+        };
+
+        let (out, ()) = tokio::join!(fetch_while_busy(&cancel, fetch), canceller);
+
+        assert_eq!(out.unwrap_err(), LoadCancelled::Document);
+        assert_eq!(*times.borrow(), [0, 1, 3, 7, 12, 17]);
     }
 
     /// An answer already fetched is returned as it is, cancel or not.

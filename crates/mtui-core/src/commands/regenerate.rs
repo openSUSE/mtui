@@ -830,8 +830,8 @@ mod tests {
     /// token once at closure-build time would pass that way and still leave a
     /// live Ctrl-C waiting out the poll interval. So the cancel fires only after
     /// one TeReGen poll, with the wait inside its inter-poll sleep. The timeout
-    /// is the assertion: the job never finishes, so a wait that stops observing
-    /// the seam sleeps the full 5s poll interval, repeatedly.
+    /// is the assertion, set below the 1 s first wait: the job never finishes, so
+    /// a sleep that stops observing the seam wakes only after that wait.
     #[tokio::test]
     async fn a_cancel_mid_wait_abandons_it_promptly() {
         let rrid = "SUSE:Maintenance:1:1";
@@ -859,12 +859,14 @@ mod tests {
             hit_rx
                 .await
                 .expect("the wait must poll TeReGen at least once");
+            // Past the response, so the wait is inside its sleep, not at the check after the poll.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             cancel.cancel();
         });
 
         let args = matches(&Regenerate, &[]);
         tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(800),
             Regenerate.call(&mut session, &args),
         )
         .await
