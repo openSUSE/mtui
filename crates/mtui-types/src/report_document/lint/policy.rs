@@ -2,7 +2,7 @@
 
 use super::blocks::{Piece, block_header, commands, is_command_line, pieces, typed_command};
 use super::classify::{basename, parse_commands, sends_stdout};
-use super::slots::{Slot, not_on_host};
+use super::slots::{Slot, not_on_host, scenario_parts};
 use super::{Field, LintPolicy, quote};
 use crate::report_document::check::{Finding, FindingCode};
 use crate::report_document::{IssueStatus, ReportDocument, escape_token};
@@ -298,7 +298,8 @@ pub(super) fn softfail_rules(fields: &[Field], out: &mut Vec<Finding>) {
     }
 }
 
-/// `not-on-host-form`, `not-on-host-ran`, `install-only-cover` and
+/// `not-on-host-form`, `not-on-host-ran`, `install-only-cover`,
+/// `install-only-unlisted`, `cover-unnamed-install-job` and
 /// `openqa-claim-without-job`.
 pub(super) fn gap_rules(
     doc: &ReportDocument,
@@ -306,14 +307,22 @@ pub(super) fn gap_rules(
     tested: &BTreeSet<Slot>,
     out: &mut Vec<Finding>,
 ) {
-    let install_jobs: BTreeSet<i64> = doc
+    let install: Vec<(&str, i64)> = doc
         .testing
         .openqa
         .iter()
         .flat_map(|o| &o.install)
         .flat_map(|i| &i.jobs)
-        .filter_map(|j| j.job)
+        .filter_map(|j| Some((j.scenario.as_str(), j.job?)))
         .collect();
+    let install_jobs: BTreeSet<i64> = install.iter().map(|&(_, job)| job).collect();
+    // A job no scenario places on a slot cannot be said to be on another one.
+    let placed: BTreeSet<i64> = install
+        .iter()
+        .filter(|(scenario, _)| scenario_parts(scenario).is_some())
+        .map(|&(_, job)| job)
+        .collect();
+    let unplaced: BTreeSet<i64> = install_jobs.difference(&placed).copied().collect();
     for field in fields {
         let mut claims = Vec::new();
         let pieces = pieces(&field.text);
@@ -329,13 +338,15 @@ pub(super) fn gap_rules(
                         field.pointer.clone(),
                         format!(
                             "not the form `Not on host: <product> <version> <arch> — <why>; \
-                             cover: <none | openQA <job id>>`: {}",
+                             cover: <none | openQA <job id> | install-only <job id>>`: {}",
                             quote(line)
                         ),
                     ));
                     continue;
                 };
-                if tested.contains(&Slot::new(&gap.version, &gap.arch)) {
+                let slot = Slot::new(&gap.version, &gap.arch);
+                let ran = tested.contains(&slot);
+                if ran {
                     out.push(Finding::new(
                         FindingCode::NotOnHostRan,
                         field.pointer.clone(),
@@ -354,6 +365,56 @@ pub(super) fn gap_rules(
                         format!(
                             "openQA job {job} is one of testing.openqa's install jobs, which \
                              cover no function: {}",
+                            quote(line)
+                        ),
+                    ));
+                }
+                let slot_jobs: Vec<i64> = install
+                    .iter()
+                    .filter(|(scenario, _)| slot.has_scenario(scenario))
+                    .map(|&(_, job)| job)
+                    .collect();
+                for job in gap
+                    .install_only
+                    .iter()
+                    .filter(|j| !slot_jobs.contains(j) && !unplaced.contains(j))
+                {
+                    let what = if install_jobs.contains(job) {
+                        format!(
+                            "is an install job of testing.openqa, but not one on {} {}",
+                            gap.version, gap.arch
+                        )
+                    } else {
+                        "is not one of testing.openqa's install jobs".to_owned()
+                    };
+                    out.push(Finding::new(
+                        FindingCode::InstallOnlyUnlisted,
+                        field.pointer.clone(),
+                        format!("openQA job {job} {what}: {}", quote(line)),
+                    ));
+                }
+                let named = gap
+                    .why
+                    .split(|c: char| !c.is_ascii_digit())
+                    .filter_map(|n| n.parse::<i64>().ok())
+                    .any(|n| slot_jobs.contains(&n));
+                if gap.cover.is_empty()
+                    && gap.install_only.is_empty()
+                    && !slot_jobs.is_empty()
+                    && !named
+                    && !ran
+                {
+                    let jobs: Vec<String> = slot_jobs.iter().map(i64::to_string).collect();
+                    let s = if jobs.len() == 1 { "" } else { "s" };
+                    out.push(Finding::new(
+                        FindingCode::CoverUnnamedInstallJob,
+                        field.pointer.clone(),
+                        format!(
+                            "openQA install job{s} {} ran on {} {}; name it as `cover: \
+                             install-only <job id>` or in the reason: {}",
+                            jobs.join(", "),
+                            gap.version,
+                            gap.arch,
                             quote(line)
                         ),
                     ));
@@ -1104,6 +1165,180 @@ mod tests {
         let v =
             with_gap("Not on host: SLES 15-SP6 aarch64 — no reference host; cover: openQA 1234568");
         assert_eq!(codes(&v), []);
+    }
+
+    /// `with_gap(line)` whose `testing.openqa.install` also lists job `id`
+    /// on `scenario`.
+    fn with_install_job(line: &str, scenario: &str, id: i64) -> Value {
+        let mut v = with_gap(line);
+        v["testing"]["openqa"]["install"]["jobs"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"scenario": scenario, "result": "passed", "job": id}));
+        v
+    }
+
+    const AARCH64_JOB: &str = "sles_15-SP6_aarch64";
+
+    /// Mutations caught: still raising `install-only-cover` on a tagged
+    /// cover, or not parsing the tag.
+    #[test]
+    fn a_tagged_install_job_is_named_without_a_warning() {
+        let line =
+            "Not on host: SLES 15-SP6 aarch64 — no reference host; cover: install-only 1234569";
+        assert_eq!(codes(&with_install_job(line, AARCH64_JOB, 1234569)), []);
+        let untagged =
+            "Not on host: SLES 15-SP6 aarch64 — no reference host; cover: openQA 1234569";
+        assert_eq!(
+            codes(&with_install_job(untagged, AARCH64_JOB, 1234569)),
+            [(FindingCode::InstallOnlyCover, INSTALL.to_owned())],
+            "an install job claimed as test cover still warns"
+        );
+    }
+
+    /// Mutations caught: dropping the check, or taking any install job of
+    /// the report for the slot's.
+    #[test]
+    fn a_tagged_job_must_be_an_install_job_of_its_slot() {
+        let unknown =
+            "Not on host: SLES 15-SP6 aarch64 — no reference host; cover: install-only 7654321";
+        let v = with_install_job(unknown, AARCH64_JOB, 1234569);
+        assert_eq!(
+            codes(&v),
+            [(FindingCode::InstallOnlyUnlisted, INSTALL.to_owned())]
+        );
+        assert_eq!(
+            messages(&v),
+            [format!(
+                "openQA job 7654321 is not one of testing.openqa's install jobs: {}",
+                quote(unknown)
+            )]
+        );
+        let other_slot =
+            "Not on host: SLES 15-SP6 aarch64 — no reference host; cover: install-only 1234567";
+        let v = with_install_job(other_slot, AARCH64_JOB, 1234569);
+        assert_eq!(
+            codes(&v),
+            [(FindingCode::InstallOnlyUnlisted, INSTALL.to_owned())],
+            "the fixture's x86_64 install job is not the aarch64 slot's"
+        );
+        assert_eq!(
+            messages(&v),
+            [format!(
+                "openQA job 1234567 is an install job of testing.openqa, but not one on 15-SP6 \
+                 aarch64: {}",
+                quote(other_slot)
+            )]
+        );
+    }
+
+    /// Mutations caught: raising the slot mismatch on a job whose scenario
+    /// places it on no slot, or on one whose version has no digits, or
+    /// silencing it when another of the job's scenarios places it.
+    #[test]
+    fn a_tagged_job_on_an_unparseable_scenario_is_not_misplaced() {
+        let line =
+            "Not on host: SLES 15-SP6 aarch64 — no reference host; cover: install-only 1234569";
+        for scenario in ["sles-15-SP6-aarch64", "sles_unknown_aarch64"] {
+            assert_eq!(
+                codes(&with_install_job(line, scenario, 1234569)),
+                [],
+                "{scenario}"
+            );
+        }
+        let placed =
+            "Not on host: SLES 15-SP6 aarch64 — no reference host; cover: install-only 1234567";
+        assert_eq!(
+            messages(&with_install_job(placed, "sles-15-SP6-aarch64", 1234567)),
+            [format!(
+                "openQA job 1234567 is an install job of testing.openqa, but not one on 15-SP6 \
+                 aarch64: {}",
+                quote(placed)
+            )],
+            "the fixture's x86_64 scenario still places the job"
+        );
+    }
+
+    /// Mutations caught: the plural's condition, or its job list's separator.
+    #[test]
+    fn cover_none_names_every_install_job_of_its_slot() {
+        let none = "Not on host: SLES 15-SP6 aarch64 — no reference host; cover: none";
+        let mut v = with_install_job(
+            none,
+            "SLES_15-SP6_aarch64_Server-DVD-Incidents-Install",
+            1234569,
+        );
+        v["testing"]["openqa"]["install"]["jobs"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "scenario": "SLES_15-SP6_aarch64_Server-DVD-HA-Incidents-Install",
+                "result": "passed",
+                "job": 1234570,
+            }));
+        assert_eq!(
+            messages(&v),
+            [format!(
+                "openQA install jobs 1234569, 1234570 ran on 15-SP6 aarch64; name it as `cover: \
+                 install-only <job id>` or in the reason: {}",
+                quote(none)
+            )]
+        );
+    }
+
+    /// Mutations caught: dropping the rule, or ignoring the reason.
+    #[test]
+    fn cover_none_must_name_the_slots_install_job() {
+        let none = "Not on host: SLES 15-SP6 aarch64 — no reference host; cover: none";
+        let v = with_install_job(none, AARCH64_JOB, 1234569);
+        assert_eq!(
+            codes(&v),
+            [(FindingCode::CoverUnnamedInstallJob, INSTALL.to_owned())]
+        );
+        assert_eq!(
+            messages(&v),
+            [format!(
+                "openQA install job 1234569 ran on 15-SP6 aarch64; name it as `cover: \
+                 install-only <job id>` or in the reason: {}",
+                quote(none)
+            )]
+        );
+        let flavored = "SLES_15-SP6_aarch64_Server-DVD-Incidents-Install";
+        assert_eq!(
+            codes(&with_install_job(none, flavored, 1234569)),
+            [(FindingCode::CoverUnnamedInstallJob, INSTALL.to_owned())],
+            "the scenario's flavor follows its architecture"
+        );
+        let named = "Not on host: SLES 15-SP6 aarch64 — no reference host, install job \
+                     https://openqa.suse.de/tests/1234569 passed; cover: none";
+        assert_eq!(codes(&with_install_job(named, AARCH64_JOB, 1234569)), []);
+        let another = "Not on host: SLES 15-SP6 aarch64 — no reference host, see job 1234567; \
+                       cover: none";
+        assert_eq!(
+            codes(&with_install_job(another, AARCH64_JOB, 1234569)),
+            [(FindingCode::CoverUnnamedInstallJob, INSTALL.to_owned())],
+            "another slot's install job does not name this one's"
+        );
+    }
+
+    /// Mutation caught: matching an install job on its version or its
+    /// architecture alone, or on an architecture's prefix.
+    #[test]
+    fn cover_none_is_silent_without_an_install_job_on_its_slot() {
+        let none = "Not on host: SLES 15-SP6 aarch64 — no reference host; cover: none";
+        assert_eq!(codes(&with_gap(none)), [], "only an x86_64 install job");
+        for scenario in [
+            "sles_15-SP5_aarch64",
+            "sles_15-SP6_ppc64le",
+            "sles_15-SP6_aarch6",
+            "sles_15-SP6_aarch64x",
+        ] {
+            assert_eq!(
+                codes(&with_install_job(none, scenario, 1234569)),
+                [],
+                "{scenario}"
+            );
+        }
     }
 
     #[test]

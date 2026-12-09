@@ -405,6 +405,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   package such as the kernel is one too, as `downgrade` reports it). It
   refuses no approval. **MCP note:** `report_check` findings may carry the
   two new codes; no schema changed.
+- `report_check` lets a `Not on host:` line name the openQA install job that
+  ran on its slot: `cover: install-only <job id>[, <job id>…]`, or the job's
+  id in the line's reason, raises no `install-only-cover`, which a bare
+  `cover: openQA <install job id>` still does. Two new warnings:
+  `install-only-unlisted`, an `install-only` job that is not one of
+  `testing.openqa.install`'s on the line's version and architecture, and
+  `cover-unnamed-install-job`, `cover: none` on a slot a
+  `testing.openqa.install` job ran on (read from its
+  `<distri>_<version>_<arch>[_<flavor>]` scenario) while the reason names
+  none of its ids, so a report that was clean may now count a warning
+  (a warning still does not fail `report_check`).
+  The MCP tool's schema is unchanged; its findings may carry the new codes.
 - `report_check`'s `unshown-script` covers compiled sources: a file under
   `/tmp/` or `/var/tmp/` given to `cc`, `gcc`, `g++`, `c++`, `clang`,
   `clang++`, `gfortran` or `gccgo`, each also with a `-<n>` version suffix
