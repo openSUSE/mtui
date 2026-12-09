@@ -580,7 +580,16 @@ async fn load_via_document(
         .map_err(|e| format!("building the teregen v2 client failed: {e}"))?;
     let rrid_str = rrid.to_string();
 
-    let fetch = fetch_while_busy(cancel, || client.fetch_document(&rrid_str, prev_etag)).await?;
+    // The reload after a regenerate keeps the document first: a 304 needs no schema.
+    let (fetch, early_schema) = tokio::try_join!(
+        fetch_while_busy(cancel, || client.fetch_document(&rrid_str, prev_etag)),
+        async {
+            Ok::<_, LoadCancelled>(match prev_etag {
+                None => Some(client.fetch_schema().await),
+                Some(_) => None,
+            })
+        },
+    )?;
 
     let document = match fetch {
         Ok(DocumentFetch::Fresh { document, etag, .. }) => {
@@ -595,7 +604,11 @@ async fn load_via_document(
         Err(e) => return Err(document_fetch_message(e).into()),
     };
 
-    report.base_mut().schema_drift = match client.fetch_schema().await {
+    let schema = match early_schema {
+        Some(schema) => schema,
+        None => client.fetch_schema().await,
+    };
+    report.base_mut().schema_drift = match schema {
         Ok(live) => {
             let drift = mtui_types::report_document::schema_drift(&live);
             if let Some(drift) = &drift {
@@ -1034,6 +1047,64 @@ mod ingest_tests {
     #[tokio::test]
     async fn an_unreadable_schema_does_not_fail_the_load() {
         assert_eq!(drift_after_loading(ResponseTemplate::new(500)).await, None);
+    }
+
+    /// Records when a request arrived, then answers with `template`.
+    struct Arrival {
+        at: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+        template: ResponseTemplate,
+    }
+
+    impl wiremock::Respond for Arrival {
+        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+            *self.at.lock().unwrap() = Some(std::time::Instant::now());
+            self.template.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn document_and_schema_overlap() {
+        let server = MockServer::start().await;
+        let doc_at = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let schema_at = std::sync::Arc::new(std::sync::Mutex::new(None));
+        Mock::given(method("GET"))
+            .and(path(format!("/reports/{RRID_STR}")))
+            .respond_with(Arrival {
+                at: doc_at.clone(),
+                template: ResponseTemplate::new(200)
+                    .set_body_string(minimal_document(RRID_STR))
+                    .set_delay(std::time::Duration::from_secs(1)),
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/schema"))
+            .respond_with(Arrival {
+                at: schema_at.clone(),
+                template: ResponseTemplate::new(200)
+                    .set_body_string(mtui_types::report_document::SCHEMA_JSON),
+            })
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_for(&server);
+        let mut report = obs_report(&config);
+
+        load_via_document(
+            &mut report,
+            &rrid(),
+            &config,
+            &dir.path().join("log"),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let doc_at = doc_at.lock().unwrap().expect("the document was fetched");
+        let schema_at = schema_at.lock().unwrap().expect("the schema was fetched");
+        let gap = schema_at.saturating_duration_since(doc_at);
+        assert!(gap < std::time::Duration::from_millis(500), "{gap:?}");
     }
 
     #[tokio::test]
