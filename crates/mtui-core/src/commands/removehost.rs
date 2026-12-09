@@ -330,6 +330,24 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn names_an_update_left_applied() {
+        let mut t = target_with("h1", MockConnection::new("h1"));
+        t.note_update_applied(
+            Some("SUSE:Maintenance:1:1"),
+            &["pkg-a".to_owned()],
+            mtui_hosts::Applied::Confirmed,
+        );
+        let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", vec![t]);
+        remove_all(&mut session).await;
+        assert!(
+            buf.contents()
+                .contains("warning: h1: SUSE:Maintenance:1:1 applied (pkg-a) and not rolled back"),
+            "{:?}",
+            buf.contents()
+        );
+    }
+
     /// `remove_host` passes `enabled = false` to `split_targets` precisely so a
     /// disabled host is still torn down. Nothing else pins that argument: flipping
     /// it to `true` leaves the rest of the crate's suite green.

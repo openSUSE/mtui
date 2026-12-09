@@ -414,6 +414,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- `remove_host`, `unload`, `quit` and a reload of a loaded update also warn
+  about an `update` this session applied to a host and did not roll back,
+  first among that host's lines: `warning: <host>: <RRID> applied (<packages>)
+  and not rolled back`, or `may be partly applied` where the patch failed its
+  check or its result is unknown. Only a `downgrade` (or the failed update's
+  own rollback) that completed on that host clears it. Packages a `prepare`
+  ran for, with no `update` recorded, get their own line until a completed
+  `downgrade` or an `uninstall` of them follows. The record is in the
+  session's memory only, and the teardown is never refused. **MCP note:** the
+  `remove_host` and `unload` tool results can carry these new lines.
 - `report_check` judges what a host's rollback left. For a host of
   `testing.install.checks` that quotes both a rollback and a cleanup, every
   package its rows changed (new, or above its `before`) is owed by a quoted

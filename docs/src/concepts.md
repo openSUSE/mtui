@@ -385,7 +385,26 @@ item, in the command's reply (so an MCP client sees it too):
   the update loaded, reconnect the host and run `set_repo --remove`;
 - packages this session's `install` put there that no later `uninstall`
   removed. mtui does not check beforehand which of them were already
-  installed, so the line says some may have been.
+  installed, so the line says some may have been;
+- an `update` this session patched onto the host that no completed
+  `downgrade` has rolled back since, named first, with its RRID and packages:
+  `<RRID> applied (<packages>) and not rolled back`. A host whose patch failed
+  its check, or whose result is unknown, reads `may be partly applied`; a host
+  whose update could not work out what to patch (its patch probe failed) is
+  not named. Only a `downgrade`
+  (or the failed update's own rollback) that completed on that host clears
+  it: a failed, cancelled or unverified one does not. The packages listed
+  include those the update's `prepare` ran for;
+- packages a `prepare` ran for (outside `prepare --installed`) when no
+  `update` is recorded, until a completed `downgrade` or an `uninstall` of
+  them follows. As with `install`, some may have been installed before. A
+  completed `downgrade` settles them although it removes nothing, so a
+  package the `prepare` added and the downgrade could not go back on stays
+  installed unnamed.
+
+The record lives in the session's memory only: a later session cannot see what
+an earlier one left (one that was killed, say), and an MCP session that ends
+with its connection closes its hosts without reporting any of this.
 
 The check reads only what the session recorded; it runs nothing on the host.
 

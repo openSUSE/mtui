@@ -880,6 +880,35 @@ pub(crate) fn leftover_notices(
     let mut lines = Vec::new();
     for (host, left) in leftovers {
         let host = clean(host);
+        if let Some(update) = &left.applied {
+            let packages: std::collections::BTreeSet<String> = update
+                .packages
+                .iter()
+                .chain(&left.prepared)
+                .map(|p| clean(p))
+                .collect();
+            let rrid = update
+                .rrid
+                .as_deref()
+                .map_or_else(|| "the update".to_owned(), clean);
+            let how = match update.applied {
+                mtui_hosts::Applied::Confirmed => "applied",
+                mtui_hosts::Applied::Partly => "may be partly applied",
+            };
+            lines.push(format!(
+                "warning: {host}: {rrid} {how} ({}) and not rolled back",
+                packages.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        } else if !left.prepared.is_empty() {
+            let packages: std::collections::BTreeSet<String> =
+                left.prepared.iter().map(|p| clean(p)).collect();
+            let some = if packages.len() == 1 { "it" } else { "some" };
+            lines.push(format!(
+                "warning: {host}: `prepare` ran for {} and neither a `downgrade` nor an \
+                 `uninstall` followed ({some} may have been installed before)",
+                packages.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
         let holds = [
             (
                 left.operation_lock,
@@ -1032,6 +1061,91 @@ mod tests {
         assert!(leftover_notices(&removed).is_empty());
         let clean = std::collections::BTreeMap::from([("h2".to_owned(), HostLeftovers::default())]);
         assert!(leftover_notices(&clean).is_empty());
+    }
+
+    #[test]
+    fn leftover_notices_name_an_applied_update_first() {
+        use mtui_hosts::{Applied, AppliedUpdate, CloseRelease, HostLeftovers};
+
+        let update = |applied| AppliedUpdate {
+            rrid: Some("SUSE:Maintenance:47454:435491".to_owned()),
+            packages: vec!["libnfs8".to_owned(), "libnfs-devel".to_owned()],
+            applied,
+        };
+        let leftovers = std::collections::BTreeMap::from([
+            (
+                "riguel".to_owned(),
+                HostLeftovers {
+                    operation_lock: Some(CloseRelease::LinkDown),
+                    applied: Some(update(Applied::Confirmed)),
+                    prepared: vec!["libnfs-devel".to_owned(), "libnfs-utils".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "tyr".to_owned(),
+                HostLeftovers {
+                    applied: Some(update(Applied::Partly)),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let notices = leftover_notices(&leftovers);
+        assert_eq!(
+            notices[0],
+            "warning: riguel: SUSE:Maintenance:47454:435491 applied (libnfs-devel, \
+             libnfs-utils, libnfs8) and not rolled back"
+        );
+        assert!(
+            notices[1].starts_with("warning: riguel: operation lock not released"),
+            "{notices:?}"
+        );
+        assert_eq!(
+            notices[2..],
+            [
+                "warning: tyr: SUSE:Maintenance:47454:435491 may be partly applied (libnfs-devel, \
+              libnfs8) and not rolled back"
+            ]
+        );
+
+        let unnamed = std::collections::BTreeMap::from([(
+            "h1".to_owned(),
+            HostLeftovers {
+                applied: Some(AppliedUpdate {
+                    rrid: None,
+                    ..update(Applied::Confirmed)
+                }),
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(
+            leftover_notices(&unnamed),
+            ["warning: h1: the update applied (libnfs-devel, libnfs8) and not rolled back"]
+        );
+
+        let prepared = |names: &[&str]| {
+            std::collections::BTreeMap::from([(
+                "h1".to_owned(),
+                HostLeftovers {
+                    prepared: names.iter().map(|&n| n.to_owned()).collect(),
+                    ..Default::default()
+                },
+            )])
+        };
+        assert_eq!(
+            leftover_notices(&prepared(&["pkg-a"])),
+            [
+                "warning: h1: `prepare` ran for pkg-a and neither a `downgrade` nor an \
+              `uninstall` followed (it may have been installed before)"
+            ]
+        );
+        assert_eq!(
+            leftover_notices(&prepared(&["pkg-b", "pkg-a"])),
+            [
+                "warning: h1: `prepare` ran for pkg-a, pkg-b and neither a `downgrade` nor an \
+              `uninstall` followed (some may have been installed before)"
+            ]
+        );
     }
 
     #[test]
