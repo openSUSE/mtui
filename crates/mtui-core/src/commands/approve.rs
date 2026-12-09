@@ -11,7 +11,8 @@ use mtui_types::sanitize::sanitize_log;
 
 use crate::command::{Command, Scope};
 use crate::commands::apicall::{
-    gitea_client, is_gitea_workflow, osc_client, require_committed_report, require_gitea_verdict,
+    gitea_client, is_gitea_workflow, obs_failure, osc_client, require_committed_report,
+    require_gitea_verdict, slow_answer_note,
 };
 use crate::commands::commit::{ReviewAction, prepare_reviewer};
 use crate::commands::support::{
@@ -181,9 +182,13 @@ impl Command for Approve {
             }
             Backend::Obs(osc) => {
                 tracing::info!("Approving request {}", rrid.review_id);
-                osc.approve(&groups)
+                let change = osc
+                    .approve_change(&groups)
                     .await
-                    .map_err(|e| CommandError::Other(format!("obs approve failed: {e}")))?;
+                    .map_err(|e| obs_failure("approve", e))?;
+                if let Some(note) = slow_answer_note(change, "accept") {
+                    session.display.println(&note);
+                }
             }
         }
 

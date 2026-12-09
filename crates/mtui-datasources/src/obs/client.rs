@@ -20,9 +20,11 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::future::BoxFuture;
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
 use reqwest::{Method, RequestBuilder};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::HttpError;
 use crate::http::{
@@ -117,7 +119,16 @@ pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
 enum Hop {
     Read,
     Write,
+    /// A read that learns whether a timed-out write landed: outside the
+    /// budget, since without it a spent budget would leave the state unknown.
+    ReadBack,
 }
+
+/// Waits out a retry backoff; tests inject one that returns at once.
+pub type Wait = Arc<dyn Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// Reads the time the budget is measured against; tests inject a skewed one.
+pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 /// A thin OBS API client over one shared, authenticated HTTP transport.
 ///
@@ -132,6 +143,9 @@ pub struct ObsClient {
     auth: Arc<dyn ObsAuth>,
     deadline: Instant,
     write_timeout: Duration,
+    cancel: CancellationToken,
+    wait: Wait,
+    clock: Clock,
 }
 
 impl ObsClient {
@@ -155,6 +169,49 @@ impl ObsClient {
             auth,
             deadline: Instant::now() + request_timeout,
             write_timeout: DEFAULT_WRITE_TIMEOUT,
+            cancel: CancellationToken::new(),
+            wait: Arc::new(|d| Box::pin(tokio::time::sleep(d))),
+            clock: Arc::new(Instant::now),
+        }
+    }
+
+    /// The token whose cancel stops a write retry: no write is sent after it.
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    /// How a retry backoff is waited out (default: `tokio::time::sleep`).
+    #[must_use]
+    pub fn with_wait(mut self, wait: Wait) -> Self {
+        self.wait = wait;
+        self
+    }
+
+    /// How the budget reads the time (default: [`Instant::now`]). The
+    /// deadline was fixed at build time from the real clock.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    /// Whether a wait of `backoff` still ends inside the budget.
+    pub(crate) fn fits(&self, backoff: Duration) -> bool {
+        (self.clock)() + backoff <= self.deadline
+    }
+
+    /// Wait out `backoff`; `false` when cancelled first.
+    pub(crate) async fn pause(&self, backoff: Duration) -> bool {
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => false,
+            () = (self.wait)(backoff) => !self.cancel.is_cancelled(),
         }
     }
 
@@ -169,7 +226,7 @@ impl ObsClient {
     /// write client for writes.
     fn client_for(&self, hop: Hop) -> Result<reqwest::Client, ObsError> {
         match hop {
-            Hop::Read => Ok(self.http.inner().clone()),
+            Hop::Read | Hop::ReadBack => Ok(self.http.inner().clone()),
             Hop::Write => Ok(self.http.writer(self.write_timeout)?),
         }
     }
@@ -197,7 +254,7 @@ impl ObsClient {
 
     /// Abort with [`ObsError::Timeout`] if the between-calls budget is spent.
     fn check_budget(&self, url: &str) -> Result<(), ObsError> {
-        if Instant::now() > self.deadline {
+        if (self.clock)() > self.deadline {
             return Err(ObsError::Timeout(format!(
                 "OBS operation exceeded its between-calls time budget before {}",
                 sanitize_url(url)
@@ -263,7 +320,9 @@ impl ObsClient {
         hop: Hop,
     ) -> Result<String, ObsError> {
         let url = self.url(path, params);
-        self.check_budget(&url)?;
+        if !matches!(hop, Hop::ReadBack) {
+            self.check_budget(&url)?;
+        }
         let client = self.client_for(hop)?;
 
         tracing::debug!("OBS {method} {}", sanitize_url(&url));
@@ -385,6 +444,17 @@ impl ObsClient {
         body: &str,
     ) -> Result<String, ObsError> {
         self.request(Method::POST, path, params, Some(body), Hop::Read)
+            .await
+    }
+
+    /// [`get`](Self::get) without the budget check, to read back the result of
+    /// a write that timed out.
+    pub(crate) async fn read_back(
+        &self,
+        path: &str,
+        params: &[(&str, String)],
+    ) -> Result<String, ObsError> {
+        self.request(Method::GET, path, params, None, Hop::ReadBack)
             .await
     }
 

@@ -6,6 +6,7 @@
 //! it into a logged `false`, as it does for [`crate::error::GiteaError`].
 //! `#[non_exhaustive]` keeps further additions additive.
 
+use mtui_types::sanitize::sanitize_external;
 use thiserror::Error;
 
 use crate::error::HttpError;
@@ -72,6 +73,62 @@ pub enum ObsError {
     #[error("{0}")]
     Op(String),
 
+    /// A review accept/decline timed out and re-reading the request shows it
+    /// was not applied, with no time left in the budget to send it again.
+    #[error(
+        "{what} was not applied: OBS did not answer within the write timeout \
+         ({attempts} attempt(s)) and the review still reads {state:?}; it is safe to retry"
+    )]
+    WriteNotApplied {
+        /// The change, e.g. `declining qamuser's review on request 1`.
+        what: String,
+        /// How many times it was sent.
+        attempts: u32,
+        /// The review state the last read-back saw.
+        state: String,
+    },
+
+    /// A review accept/decline timed out and re-reading the request failed, so
+    /// whether OBS applied it is unknown. Nothing was resent.
+    #[error(
+        "{what} timed out and whether OBS applied it is unknown ({reason}); \
+         check the request before retrying"
+    )]
+    WriteUnknown {
+        /// The change, e.g. `declining qamuser's review on request 1`.
+        what: String,
+        /// Why the read-back gave no answer.
+        reason: String,
+    },
+
+    /// The session was cancelled before a write was sent.
+    #[error("{0}")]
+    Cancelled(String),
+
+    /// A maintenance `reject` failed after it had appended its reason to the
+    /// source project's `MAINT:RejectReason`, which a re-run appends again.
+    #[error("{}", after_reject_reason(source, project, value))]
+    AfterRejectReason {
+        /// Why the decline failed.
+        source: Box<ObsError>,
+        /// The source project whose attribute holds the reason.
+        project: String,
+        /// The appended `<reqid>:<reason>`.
+        value: String,
+    },
+
+    /// Appending the reject reason to the source project's
+    /// `MAINT:RejectReason` timed out: OBS may still have appended it.
+    #[error("{}", reject_reason_unknown(source, project, value))]
+    RejectReasonUnknown {
+        /// The timed-out write.
+        source: Box<ObsError>,
+        /// The source project whose attribute may hold the reason.
+        project: String,
+        /// The `<reqid>:<reason>` that may have been appended.
+        value: String,
+    },
+
     /// The report document's verdict does not allow the approve or reject.
     #[error(transparent)]
     Verdict(#[from] VerdictRefusal),
@@ -90,6 +147,63 @@ impl From<SshSigError> for ObsError {
     fn from(e: SshSigError) -> Self {
         Self::Config(e.to_string())
     }
+}
+
+impl ObsError {
+    /// Whether the operation stopped on a cancel rather than failing.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        match self {
+            Self::Cancelled(_) => true,
+            Self::AfterRejectReason { source, .. } => source.is_cancelled(),
+            _ => false,
+        }
+    }
+
+    /// A read timeout of a sent request: OBS may still apply it. A connect
+    /// timeout never reached OBS, and an error status is OBS's own answer.
+    #[must_use]
+    pub fn is_read_timeout(&self) -> bool {
+        matches!(self, Self::Http(HttpError::Request(e)) if e.is_timeout() && !e.is_connect())
+    }
+}
+
+/// The decline's own error, then the reason a re-run would append again. A
+/// not-applied decline is safe to retry only as a review change, so its
+/// unqualified "safe to retry" is replaced.
+fn after_reject_reason(source: &ObsError, project: &str, value: &str) -> String {
+    let note = sanitize_external(
+        &format!(
+            "the reject reason {value} was already added to {project}'s MAINT:RejectReason, \
+             so running reject again would add it a second time"
+        ),
+        Some(500),
+    )
+    .replace(['\n', '\t'], " ");
+    match source {
+        ObsError::WriteNotApplied {
+            what,
+            attempts,
+            state,
+        } => format!(
+            "{what} was not applied: OBS did not answer within the write timeout \
+             ({attempts} attempt(s)) and the review still reads {state:?}; the review change \
+             is safe to retry, but {note}"
+        ),
+        other => format!("{other}; {note}"),
+    }
+}
+
+fn reject_reason_unknown(source: &ObsError, project: &str, value: &str) -> String {
+    let note = sanitize_external(
+        &format!(
+            "the reject reason {value} may already be in {project}'s MAINT:RejectReason: \
+             check it before running reject again"
+        ),
+        Some(500),
+    )
+    .replace(['\n', '\t'], " ");
+    format!("{source}; {note}")
 }
 
 /// Render the `": {summary}"` suffix for [`ObsError::Api`], empty when the

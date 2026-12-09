@@ -17,6 +17,8 @@
 //! binds them from a resolved `Config`. The TLS posture travels with the
 //! injected client.
 
+use std::time::Duration;
+
 use mtui_types::{RequestKind, RequestReviewID};
 
 use futures::stream::{self, StreamExt};
@@ -94,26 +96,145 @@ async fn get_request_bare(
     parse_request(&response)
 }
 
+/// How a review accept/decline went through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewChange {
+    /// OBS answered the first request.
+    Applied,
+    /// A request timed out, and re-reading the request shows OBS applied it.
+    AppliedAfterSlowAnswer,
+    /// Earlier requests timed out unapplied; this attempt was answered.
+    AppliedOnRetry {
+        /// How many times the change was sent.
+        attempts: u32,
+    },
+}
+
+/// The first wait before resending a timed-out review change; it doubles up to
+/// [`MAX_BACKOFF`].
+const FIRST_BACKOFF: Duration = Duration::from_secs(30);
+const MAX_BACKOFF: Duration = Duration::from_secs(120);
+
+/// What re-reading the request says about a review change.
+enum ReadBack {
+    Applied,
+    NotApplied(String),
+}
+
+/// Re-read `user`'s review on the request. A missing review or a failed read
+/// is [`ObsError::WriteUnknown`]: it says nothing about whether OBS applied it.
+async fn read_back_review(
+    client: &ObsClient,
+    rrid: &RequestReviewID,
+    user: &str,
+    newstate: &str,
+    what: &str,
+) -> Result<ReadBack, ObsError> {
+    let unknown = |reason: String| ObsError::WriteUnknown {
+        what: what.to_owned(),
+        reason,
+    };
+    let body = client
+        .read_back(&format!("request/{}", reqid(rrid)), &[])
+        .await
+        .map_err(|e| unknown(format!("re-reading the request failed: {e}")))?;
+    let request =
+        parse_request(&body).map_err(|e| unknown(format!("re-reading the request failed: {e}")))?;
+    let mut own = request
+        .reviews
+        .iter()
+        .filter(|r| r.by_group.is_none() && r.by_user.as_deref() == Some(user));
+    let Some(first) = own.clone().next() else {
+        return Err(unknown(format!("the request shows no review by {user}")));
+    };
+    if own.any(|r| r.state == newstate) {
+        Ok(ReadBack::Applied)
+    } else {
+        Ok(ReadBack::NotApplied(first.state.clone()))
+    }
+}
+
 /// POST a `changereviewstate` (accept/decline) `by_user`.
+///
+/// A read timeout is ambiguous, so the review is re-read: applied ends it,
+/// still pending waits a growing backoff within the budget, re-reads, and
+/// resends. Nothing is sent after a cancel or once a read-back has failed,
+/// except that a `committed` change is sent once whatever the cancel.
 async fn changereviewstate(
     client: &ObsClient,
     rrid: &RequestReviewID,
     newstate: &str,
     user: &str,
     comment: &str,
-) -> Result<(), ObsError> {
-    client
-        .post_write(
-            &format!("request/{}", reqid(rrid)),
-            &[
-                ("cmd", "changereviewstate".to_owned()),
-                ("newstate", newstate.to_owned()),
-                ("by_user", user.to_owned()),
-            ],
-            comment,
-        )
-        .await?;
-    Ok(())
+    committed: bool,
+) -> Result<ReviewChange, ObsError> {
+    let verb = if newstate == "accepted" {
+        "accepting"
+    } else {
+        "declining"
+    };
+    let what = format!("{verb} {user}'s review on request {}", reqid(rrid));
+    let mut backoff = FIRST_BACKOFF;
+    let mut attempts = 0;
+    let mut state = None;
+    loop {
+        if client.cancelled() && (attempts > 0 || !committed) {
+            return Err(ObsError::Cancelled(if attempts == 0 {
+                format!("cancelled before {what} was sent; the review was not changed")
+            } else {
+                format!("cancelled while retrying {what}; it had not been applied when last read")
+            }));
+        }
+        attempts += 1;
+        let sent = client
+            .post_write(
+                &format!("request/{}", reqid(rrid)),
+                &[
+                    ("cmd", "changereviewstate".to_owned()),
+                    ("newstate", newstate.to_owned()),
+                    ("by_user", user.to_owned()),
+                ],
+                comment,
+            )
+            .await;
+        match sent {
+            Ok(_) if attempts == 1 => return Ok(ReviewChange::Applied),
+            Ok(_) => return Ok(ReviewChange::AppliedOnRetry { attempts }),
+            Err(e) if e.is_read_timeout() => {
+                tracing::warn!("{what} timed out (attempt {attempts}); reading the review back");
+            }
+            // The budget refused the resend before it went out.
+            Err(ObsError::Timeout(_)) if state.is_some() => {
+                return Err(ObsError::WriteNotApplied {
+                    what,
+                    attempts: attempts - 1,
+                    state: state.unwrap_or_default(),
+                });
+            }
+            Err(e) => return Err(e),
+        }
+        let now = match read_back_review(client, rrid, user, newstate, &what).await? {
+            ReadBack::Applied => return Ok(ReviewChange::AppliedAfterSlowAnswer),
+            ReadBack::NotApplied(state) => state,
+        };
+        if !client.fits(backoff) {
+            return Err(ObsError::WriteNotApplied {
+                what,
+                attempts,
+                state: now,
+            });
+        }
+        if !client.pause(backoff).await {
+            return Err(ObsError::Cancelled(format!(
+                "cancelled while retrying {what}; it had not been applied when last read"
+            )));
+        }
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+        match read_back_review(client, rrid, user, newstate, &what).await? {
+            ReadBack::Applied => return Ok(ReviewChange::AppliedAfterSlowAnswer),
+            ReadBack::NotApplied(now) => state = Some(now),
+        }
+    }
 }
 
 // --------------------------------------------------------------------------- //
@@ -539,6 +660,26 @@ pub async fn approve(
     user: &str,
     groups: &[String],
 ) -> Result<(), ObsError> {
+    approve_change(client, v2, fancy_reports_url, rrid, user, groups)
+        .await
+        .map(|_| ())
+}
+
+/// [`approve`], reporting whether OBS answered slowly and the accept was found
+/// applied by re-reading the request.
+///
+/// # Errors
+///
+/// As [`approve`], plus [`ObsError::WriteNotApplied`], [`ObsError::WriteUnknown`]
+/// and [`ObsError::Cancelled`] when the accept timed out.
+pub async fn approve_change(
+    client: &ObsClient,
+    v2: &TeregenV2,
+    fancy_reports_url: &str,
+    rrid: &RequestReviewID,
+    user: &str,
+    groups: &[String],
+) -> Result<ReviewChange, ObsError> {
     approve_preflight(client, rrid, user, groups).await?;
     if gates_on_report_document(rrid) {
         verdict_gate(v2, rrid, Decision::Approve).await?;
@@ -547,32 +688,55 @@ pub async fn approve(
         "{PREFIX}Approving {rrid} for {user}. Testreport: {}",
         fancy_url(fancy_reports_url, rrid)
     );
-    changereviewstate(client, rrid, "accepted", user, &comment).await
+    changereviewstate(client, rrid, "accepted", user, &comment, false).await
 }
 
 // --------------------------------------------------------------------------- //
 // reject (always by_user)                                                      //
 // --------------------------------------------------------------------------- //
 
-/// Append `<reqid>:<reason>` to the source project's `MAINT:RejectReason`.
+/// Append `<reqid>:<reason>` to the source project's `MAINT:RejectReason`,
+/// returning what was appended and where.
 async fn write_reject_reason(
     client: &ObsClient,
     request: &models::Request,
     rrid: &RequestReviewID,
     reason: &str,
-) -> Result<(), ObsError> {
+) -> Result<Option<(String, String)>, ObsError> {
     let Some(src_project) = request.src_project.as_deref() else {
-        return Ok(());
+        return Ok(None);
     };
     let path =
         format!("source/{src_project}/_attribute/{REJECT_REASON_NAMESPACE}:{REJECT_REASON_NAME}");
     let existing_body = client.get(&path, &[]).await?;
     let mut merged = parse_reject_reason_values(&existing_body)?;
-    merged.push(format!("{}:{reason}", reqid(rrid)));
-    client
+    let value = format!("{}:{reason}", reqid(rrid));
+    merged.push(value.clone());
+    match client
         .post_write(&path, &[], &build_reject_reason_body(&merged))
-        .await?;
-    Ok(())
+        .await
+    {
+        Ok(_) => Ok(Some((src_project.to_owned(), value))),
+        Err(e) if e.is_read_timeout() => Err(ObsError::RejectReasonUnknown {
+            source: Box::new(e),
+            project: src_project.to_owned(),
+            value,
+        }),
+        Err(e) => Err(e),
+    }
+}
+
+/// Carry the reason `write_reject_reason` already appended on a failed
+/// decline: it appends unconditionally, so a re-run adds it again.
+fn with_written_reason(e: ObsError, written: Option<(String, String)>) -> ObsError {
+    match written {
+        Some((project, value)) => ObsError::AfterRejectReason {
+            source: Box::new(e),
+            project,
+            value,
+        },
+        None => e,
+    }
 }
 
 /// Decline the review by user, recording the reject reason attribute.
@@ -596,22 +760,65 @@ pub async fn reject(
     user: &str,
     groups: &[String],
     reason: &str,
-    _message: &str,
+    message: &str,
 ) -> Result<(), ObsError> {
+    reject_change(
+        client,
+        v2,
+        fancy_reports_url,
+        rrid,
+        user,
+        groups,
+        reason,
+        message,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// [`reject`], reporting whether OBS answered slowly and the decline was found
+/// applied by re-reading the request.
+///
+/// # Errors
+///
+/// As [`reject`], plus [`ObsError::WriteNotApplied`], [`ObsError::WriteUnknown`],
+/// [`ObsError::RejectReasonUnknown`], [`ObsError::AfterRejectReason`] and
+/// [`ObsError::Cancelled`] when the write timed out or the session was cancelled.
+#[allow(clippy::too_many_arguments)]
+pub async fn reject_change(
+    client: &ObsClient,
+    v2: &TeregenV2,
+    fancy_reports_url: &str,
+    rrid: &RequestReviewID,
+    user: &str,
+    groups: &[String],
+    reason: &str,
+    _message: &str,
+) -> Result<ReviewChange, ObsError> {
     if !groups.is_empty() {
         tracing::info!("reject ignores -g/--group (native reject is always by_user)");
     }
     let request = get_request(client, rrid).await?;
+    let mut written = None;
     if gates_on_report_document(rrid) {
         verdict_gate(v2, rrid, Decision::Reject).await?;
-        write_reject_reason(client, &request, rrid, reason).await?;
+        if client.cancelled() {
+            return Err(ObsError::Cancelled(format!(
+                "cancelled before rejecting request {}; nothing was changed",
+                reqid(rrid)
+            )));
+        }
+        written = write_reject_reason(client, &request, rrid, reason).await?;
     }
     // Parity: the reviewer's -M message is not recorded in the decline comment.
     let comment = format!(
         "{PREFIX}Declining request {rrid} for {user}. See Testreport: {}",
         fancy_url(fancy_reports_url, rrid)
     );
-    changereviewstate(client, rrid, "declined", user, &comment).await
+    // Once the reason is written, the decline must follow it even on a cancel.
+    changereviewstate(client, rrid, "declined", user, &comment, written.is_some())
+        .await
+        .map_err(|e| with_written_reason(e, written))
 }
 
 #[cfg(test)]
@@ -633,6 +840,33 @@ mod tests {
     fn maintenance_still_requires_the_testreport() {
         let rrid = RequestReviewID::parse("SUSE:Maintenance:1:56789").unwrap();
         assert!(!skips_maintenance_testreport(&rrid));
+    }
+
+    /// A transport failure after the reason was written names it too.
+    #[tokio::test]
+    async fn a_transport_failure_after_the_reason_names_it() {
+        let refused = reqwest::Client::new()
+            .get("http://127.0.0.1:1/")
+            .send()
+            .await
+            .unwrap_err();
+        let written = Some((
+            "SUSE:Maintenance:1".to_owned(),
+            "56789:not_fixed".to_owned(),
+        ));
+        let err = with_written_reason(ObsError::Http(refused.into()), written);
+        assert!(
+            matches!(&err, ObsError::AfterRejectReason { source, .. }
+                if matches!(**source, ObsError::Http(_))),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string().ends_with(
+                "the reject reason 56789:not_fixed was already added to SUSE:Maintenance:1's \
+                 MAINT:RejectReason, so running reject again would add it a second time"
+            ),
+            "{err}"
+        );
     }
 
     #[test]

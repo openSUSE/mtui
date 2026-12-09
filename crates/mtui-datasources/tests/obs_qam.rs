@@ -6,11 +6,12 @@
 //! Pinned query params and bodies are asserted from `received_requests()`.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use mtui_datasources::http::{HttpClient, VerifyPolicy};
 use mtui_datasources::obs::ObsError;
-use mtui_datasources::obs::client::{NoAuth, ObsClient};
+use mtui_datasources::obs::client::{Clock, NoAuth, ObsClient, Wait};
 use mtui_datasources::obs::qam;
 use mtui_datasources::teregen::TeregenV2;
 use mtui_types::RequestReviewID;
@@ -1128,7 +1129,7 @@ async fn mount_assigned_request(api: &MockServer) {
 }
 
 async fn approve_with(api: &MockServer, teregen: &MockServer) -> Result<(), ObsError> {
-    qam::approve(
+    qam::approve_change(
         &client_for(api),
         &v2_for(teregen),
         "https://qam.suse.de/reports",
@@ -1137,10 +1138,11 @@ async fn approve_with(api: &MockServer, teregen: &MockServer) -> Result<(), ObsE
         &[],
     )
     .await
+    .map(|_| ())
 }
 
 async fn reject_with(api: &MockServer, teregen: &MockServer) -> Result<(), ObsError> {
-    qam::reject(
+    qam::reject_change(
         &client_for(api),
         &v2_for(teregen),
         "http://unused",
@@ -1151,6 +1153,7 @@ async fn reject_with(api: &MockServer, teregen: &MockServer) -> Result<(), ObsEr
         "some message",
     )
     .await
+    .map(|_| ())
 }
 
 // --------------------------------------------------------------------------- //
@@ -1217,7 +1220,7 @@ async fn approve_reassigned_reviewer_after_prior_approval() {
 async fn approve_group_refused() {
     let api = MockServer::start().await;
     let teregen = MockServer::start().await;
-    let err = qam::approve(
+    let err = qam::approve_change(
         &client_for(&api),
         &v2_for(&teregen),
         "http://unused",
@@ -1316,7 +1319,7 @@ async fn approve_refused_when_the_document_host_is_unreachable() {
         "http://127.0.0.1:1",
     );
 
-    let err = qam::approve(&client_for(&api), &v2, "http://unused", &rrid(), USER, &[])
+    let err = qam::approve_change(&client_for(&api), &v2, "http://unused", &rrid(), USER, &[])
         .await
         .unwrap_err();
 
@@ -1346,7 +1349,7 @@ async fn approve_skips_the_document_for_pi() {
         .await;
     mount_post_request(&api, "70000").await;
 
-    qam::approve(
+    qam::approve_change(
         &client_for(&api),
         &v2_for(&teregen),
         "http://unused",
@@ -1585,7 +1588,7 @@ async fn reject_pi_skips_attribute_and_document() {
         .await;
     mount_post_request(&api, "70000").await;
 
-    qam::reject(
+    qam::reject_change(
         &client_for(&api),
         &v2_for(&teregen),
         "http://unused",
@@ -1615,7 +1618,7 @@ async fn reject_ignores_group() {
         .await;
     mount_post_request(&api, "70000").await;
 
-    qam::reject(
+    qam::reject_change(
         &client_for(&api),
         &v2_for(&teregen),
         "http://unused",
@@ -1911,19 +1914,64 @@ async fn reject_reason_write_reads_with_the_write_timeout() {
         .mount(&api)
         .await;
     mount_slow_post(&api, attr_path).await;
-    assert_write_timed_out(
-        qam::reject(
-            &write_timeout_client(&api),
-            &v2_for(&teregen),
-            "http://unused",
-            &rrid(),
-            USER,
-            &[],
-            "not_fixed",
-            "",
-        )
-        .await,
+    let result = qam::reject_change(
+        &write_timeout_client(&api),
+        &v2_for(&teregen),
+        "http://unused",
+        &rrid(),
+        USER,
+        &[],
+        "not_fixed",
+        "",
+    )
+    .await;
+    // OBS may still append it, so a re-run could add it twice.
+    let msg = result.as_ref().map_err(ToString::to_string).unwrap_err();
+    assert!(
+        msg.ends_with(
+            "; the reject reason 56789:not_fixed may already be in SUSE:Maintenance:1's \
+             MAINT:RejectReason: check it before running reject again"
+        ),
+        "{msg}"
     );
+    assert_write_timed_out(result);
+    assert_eq!(posts_to(&api, "/request/56789").await, 0);
+}
+
+/// An error status on the reason write is OBS's answer: it was not added.
+/// Mutation caught: calling every reason-write failure ambiguous.
+#[tokio::test]
+async fn a_refused_reject_reason_is_not_called_ambiguous() {
+    let api = MockServer::start().await;
+    let teregen = MockServer::start().await;
+    mount_get_request(&api, request_xml("review", "")).await;
+    mount_document(&teregen, document(Some("FAILED"), Some("broken"))).await;
+    let attr_path = "/source/SUSE:Maintenance:1/_attribute/MAINT:RejectReason";
+    Mock::given(method("GET"))
+        .and(path(attr_path))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<attributes/>"))
+        .mount(&api)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(attr_path))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&api)
+        .await;
+
+    let err = qam::reject_change(
+        &write_timeout_client(&api),
+        &v2_for(&teregen),
+        "http://unused",
+        &rrid(),
+        USER,
+        &[],
+        "not_fixed",
+        "",
+    )
+    .await
+    .unwrap_err();
+
+    assert!(matches!(err, ObsError::Api { status: 403, .. }), "{err:?}");
 }
 
 /// Reads keep the shared timeout: a GET slower than the write timeout still
@@ -1957,19 +2005,21 @@ async fn decline_reads_with_the_write_timeout() {
         .mount(&api)
         .await;
     mount_slow_post(&api, "/request/70000").await;
-    assert_write_timed_out(
-        qam::reject(
-            &write_timeout_client(&api),
-            &v2_for(&teregen),
-            "http://unused",
-            &pi_rrid(),
-            USER,
-            &[],
-            "not_fixed",
-            "",
-        )
-        .await,
-    );
+    // The write timed out, and the request shows no review by the user to
+    // read back.
+    let err = qam::reject_change(
+        &write_timeout_client(&api),
+        &v2_for(&teregen),
+        "http://unused",
+        &pi_rrid(),
+        USER,
+        &[],
+        "not_fixed",
+        "",
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, ObsError::WriteUnknown { .. }), "{err:?}");
 }
 
 #[tokio::test]
@@ -1979,15 +2029,654 @@ async fn accept_reads_with_the_write_timeout() {
     mount_assigned_request(&api).await;
     mount_document(&teregen, document(Some("PASSED"), None)).await;
     mount_slow_post(&api, "/request/56789").await;
-    assert_write_timed_out(
-        qam::approve(
-            &write_timeout_client(&api),
-            &v2_for(&teregen),
-            "http://unused",
-            &rrid(),
-            USER,
-            &[],
+    // The write timed out, and the request shows no review by the user to
+    // read back.
+    let err = qam::approve_change(
+        &write_timeout_client(&api),
+        &v2_for(&teregen),
+        "http://unused",
+        &rrid(),
+        USER,
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, ObsError::WriteUnknown { .. }), "{err:?}");
+}
+
+// --------------------------------------------------------------------------- //
+// read-back before retry                                                       //
+// --------------------------------------------------------------------------- //
+
+type Waits = Arc<std::sync::Mutex<Vec<Duration>>>;
+
+/// A wait that records each backoff and returns at once, so no test sleeps.
+fn recording_wait() -> (Wait, Waits) {
+    let waits: Waits = Arc::default();
+    let seen = Arc::clone(&waits);
+    let wait: Wait = Arc::new(move |d| {
+        seen.lock().unwrap().push(d);
+        Box::pin(async {})
+    });
+    (wait, waits)
+}
+
+fn retry_client(api: &MockServer, budget: Duration, wait: Wait) -> ObsClient {
+    ObsClient::with_http(
+        HttpClient::new(VerifyPolicy::Default(true)).unwrap(),
+        &api.uri(),
+        budget,
+        Arc::new(NoAuth),
+    )
+    .with_write_timeout(WRITE_TIMEOUT)
+    .with_wait(wait)
+}
+
+const RETRY_BUDGET: Duration = Duration::from_secs(600);
+const PI_REQUEST: &str = "/request/70000";
+
+/// The PI request as each GET in turn sees it: `reject`'s own read, then the
+/// read-backs. The last state answers every later GET.
+async fn mount_review_states(api: &MockServer, states: &[&str]) {
+    for (i, state) in states.iter().enumerate() {
+        let body = request_xml("review", &user_review(USER, state, &[]));
+        let mock = Mock::given(method("GET"))
+            .and(path(PI_REQUEST))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body));
+        let mock = if i + 1 < states.len() {
+            mock.up_to_n_times(1)
+        } else {
+            mock
+        };
+        mock.mount(api).await;
+    }
+}
+
+/// The first `slow` decline POSTs outlast the write timeout; later ones answer.
+async fn mount_declines(api: &MockServer, slow: u64) {
+    if slow > 0 {
+        Mock::given(method("POST"))
+            .and(path(PI_REQUEST))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("<ok/>")
+                    .set_delay(SLOW_ANSWER),
+            )
+            .up_to_n_times(slow)
+            .mount(api)
+            .await;
+    }
+    mount_post_request(api, "70000").await;
+}
+
+async fn decline(client: &ObsClient) -> Result<qam::ReviewChange, ObsError> {
+    let teregen = MockServer::start().await;
+    qam::reject_change(
+        client,
+        &v2_for(&teregen),
+        "http://unused",
+        &pi_rrid(),
+        USER,
+        &[],
+        "not_fixed",
+        "",
+    )
+    .await
+}
+
+async fn count(api: &MockServer, verb: wiremock::http::Method) -> usize {
+    api.received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == verb)
+        .count()
+}
+
+/// OBS applied the decline after the client gave up: success, never resent.
+/// Mutation caught: resending without reading back.
+#[tokio::test]
+async fn a_timed_out_decline_read_back_as_declined_is_not_resent() {
+    let api = MockServer::start().await;
+    mount_review_states(&api, &["new", "declined"]).await;
+    mount_declines(&api, u64::MAX).await;
+    let (wait, waits) = recording_wait();
+
+    let change = decline(&retry_client(&api, RETRY_BUDGET, wait))
+        .await
+        .unwrap();
+
+    assert_eq!(change, qam::ReviewChange::AppliedAfterSlowAnswer);
+    assert_eq!(count(&api, wiremock::http::Method::POST).await, 1);
+    assert!(waits.lock().unwrap().is_empty());
+}
+
+/// Not applied: wait 30 s, then 60 s, reading back before each resend.
+/// Mutations caught: no retry, a fixed backoff, no read-back before resend.
+#[tokio::test]
+async fn a_timed_out_decline_still_new_is_resent_after_a_growing_backoff() {
+    let api = MockServer::start().await;
+    mount_review_states(&api, &["new"]).await;
+    mount_declines(&api, 2).await;
+    let (wait, waits) = recording_wait();
+
+    let change = decline(&retry_client(&api, RETRY_BUDGET, wait))
+        .await
+        .unwrap();
+
+    assert_eq!(change, qam::ReviewChange::AppliedOnRetry { attempts: 3 });
+    assert_eq!(count(&api, wiremock::http::Method::POST).await, 3);
+    assert_eq!(
+        *waits.lock().unwrap(),
+        [Duration::from_secs(30), Duration::from_secs(60)]
+    );
+    // reject's own read, then a read-back after each timeout and before each resend.
+    assert_eq!(count(&api, wiremock::http::Method::GET).await, 1 + 2 * 2);
+}
+
+/// The read-back after the backoff finds it applied: no resend.
+#[tokio::test]
+async fn a_decline_applied_during_the_backoff_is_not_resent() {
+    let api = MockServer::start().await;
+    mount_review_states(&api, &["new", "new", "declined"]).await;
+    mount_declines(&api, u64::MAX).await;
+    let (wait, waits) = recording_wait();
+
+    let change = decline(&retry_client(&api, RETRY_BUDGET, wait))
+        .await
+        .unwrap();
+
+    assert_eq!(change, qam::ReviewChange::AppliedAfterSlowAnswer);
+    assert_eq!(count(&api, wiremock::http::Method::POST).await, 1);
+    assert_eq!(waits.lock().unwrap().len(), 1);
+}
+
+/// The budget's clock: real time plus a skew a test moves forward.
+fn skewed_clock() -> (Clock, Arc<AtomicU64>) {
+    let skew = Arc::new(AtomicU64::new(0));
+    let read = Arc::clone(&skew);
+    let clock: Clock =
+        Arc::new(move || Instant::now() + Duration::from_secs(read.load(Ordering::SeqCst)));
+    (clock, skew)
+}
+
+/// Far past any budget a test gives.
+const SPEND_BUDGET: u64 = 24 * 3600;
+
+/// A slow decline that spends the budget as it arrives.
+struct SpendBudgetOnArrival(Arc<AtomicU64>);
+
+impl wiremock::Respond for SpendBudgetOnArrival {
+    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+        self.0.store(SPEND_BUDGET, Ordering::SeqCst);
+        ResponseTemplate::new(200)
+            .set_body_string("<ok/>")
+            .set_delay(SLOW_ANSWER)
+    }
+}
+
+/// The budget ran out during the write: the read-back still runs, and the
+/// failure says the change was not applied. Mutation caught: a budget check
+/// on the read-back.
+#[tokio::test]
+async fn a_spent_budget_fails_as_not_applied_and_safe_to_retry() {
+    let api = MockServer::start().await;
+    mount_review_states(&api, &["new"]).await;
+    let (clock, skew) = skewed_clock();
+    Mock::given(method("POST"))
+        .and(path(PI_REQUEST))
+        .respond_with(SpendBudgetOnArrival(skew))
+        .mount(&api)
+        .await;
+    let (wait, waits) = recording_wait();
+
+    let err = decline(&retry_client(&api, RETRY_BUDGET, wait).with_clock(clock))
+        .await
+        .unwrap_err();
+
+    match &err {
+        ObsError::WriteNotApplied {
+            attempts, state, ..
+        } => {
+            assert_eq!(*attempts, 1);
+            assert_eq!(state, "new");
+        }
+        other => panic!("expected WriteNotApplied, got {other:?}"),
+    }
+    assert!(err.to_string().ends_with("it is safe to retry"), "{err}");
+    assert_eq!(count(&api, wiremock::http::Method::POST).await, 1);
+    assert!(waits.lock().unwrap().is_empty());
+}
+
+/// The budget ran out during the backoff: the resend is refused before it is
+/// sent, so the failure still says not applied and safe to retry.
+/// Mutations caught: the bare budget error at the resend; counting the
+/// refused resend as an attempt.
+#[tokio::test]
+async fn a_budget_spent_during_the_backoff_fails_as_not_applied() {
+    let api = MockServer::start().await;
+    mount_review_states(&api, &["new"]).await;
+    mount_declines(&api, u64::MAX).await;
+    let (clock, skew) = skewed_clock();
+    let wait: Wait = Arc::new(move |_| {
+        skew.store(SPEND_BUDGET, Ordering::SeqCst);
+        Box::pin(async {})
+    });
+
+    let err = decline(&retry_client(&api, RETRY_BUDGET, wait).with_clock(clock))
+        .await
+        .unwrap_err();
+
+    match &err {
+        ObsError::WriteNotApplied {
+            attempts, state, ..
+        } => {
+            assert_eq!(*attempts, 1);
+            assert_eq!(state, "new");
+        }
+        other => panic!("expected WriteNotApplied, got {other:?}"),
+    }
+    assert!(err.to_string().ends_with("it is safe to retry"), "{err}");
+    assert_eq!(count(&api, wiremock::http::Method::POST).await, 1);
+    // reject's own read, the read-back after the timeout and after the backoff.
+    assert_eq!(count(&api, wiremock::http::Method::GET).await, 3);
+}
+
+/// A failed read-back leaves the state unknown: fail, and never resend.
+#[tokio::test]
+async fn a_failed_read_back_fails_as_unknown_without_resending() {
+    let api = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(PI_REQUEST))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(request_xml("review", &user_review(USER, "new", &[]))),
         )
-        .await,
+        .up_to_n_times(1)
+        .mount(&api)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(PI_REQUEST))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&api)
+        .await;
+    mount_declines(&api, u64::MAX).await;
+    let (wait, waits) = recording_wait();
+
+    let err = decline(&retry_client(&api, RETRY_BUDGET, wait))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, ObsError::WriteUnknown { .. }), "{err:?}");
+    assert_eq!(count(&api, wiremock::http::Method::POST).await, 1);
+    assert!(waits.lock().unwrap().is_empty());
+}
+
+/// A cancel during the backoff stops the retry: nothing is resent.
+#[tokio::test]
+async fn a_cancel_during_the_backoff_sends_nothing_more() {
+    let api = MockServer::start().await;
+    mount_review_states(&api, &["new"]).await;
+    mount_declines(&api, 1).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let trip = cancel.clone();
+    // The wait never ends on its own: only the cancel can stop it.
+    let wait: Wait = Arc::new(move |_| {
+        trip.cancel();
+        Box::pin(std::future::pending())
+    });
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        decline(&retry_client(&api, RETRY_BUDGET, wait).with_cancel(cancel)),
+    )
+    .await
+    .expect("the cancel ends the wait")
+    .unwrap_err();
+
+    assert!(matches!(err, ObsError::Cancelled(_)), "{err:?}");
+    assert_eq!(count(&api, wiremock::http::Method::POST).await, 1);
+}
+
+/// An already cancelled session sends no decline at all.
+#[tokio::test]
+async fn a_cancelled_session_sends_no_decline() {
+    let api = MockServer::start().await;
+    mount_review_states(&api, &["new"]).await;
+    mount_declines(&api, 0).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    let (wait, _) = recording_wait();
+
+    let err = decline(&retry_client(&api, RETRY_BUDGET, wait).with_cancel(cancel))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, ObsError::Cancelled(_)), "{err:?}");
+    assert_eq!(count(&api, wiremock::http::Method::POST).await, 0);
+}
+
+/// An error status is OBS's answer, not a lost one: no read-back, no resend.
+#[tokio::test]
+async fn an_error_status_is_neither_read_back_nor_resent() {
+    let api = MockServer::start().await;
+    mount_review_states(&api, &["new"]).await;
+    Mock::given(method("POST"))
+        .and(path(PI_REQUEST))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&api)
+        .await;
+    let (wait, waits) = recording_wait();
+
+    let err = decline(&retry_client(&api, RETRY_BUDGET, wait))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, ObsError::Api { status: 500, .. }), "{err:?}");
+    assert_eq!(count(&api, wiremock::http::Method::POST).await, 1);
+    assert_eq!(count(&api, wiremock::http::Method::GET).await, 1);
+    assert!(waits.lock().unwrap().is_empty());
+}
+
+// --------------------------------------------------------------------------- //
+// cancel around the reject reason                                              //
+// --------------------------------------------------------------------------- //
+
+const ATTR_PATH: &str = "/source/SUSE:Maintenance:1/_attribute/MAINT:RejectReason";
+
+/// Answers the reject-reason POST, cancelling the session as it does.
+struct CancelOnAnswer(tokio_util::sync::CancellationToken);
+
+impl wiremock::Respond for CancelOnAnswer {
+    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+        self.0.cancel();
+        ResponseTemplate::new(200).set_body_string("<ok/>")
+    }
+}
+
+/// A maintenance reject up to the decline: the request, a `FAILED` document,
+/// an empty `MAINT:RejectReason` and a decline that would answer.
+async fn mount_maintenance_reject(api: &MockServer, teregen: &MockServer) {
+    mount_reason_write(api, teregen).await;
+    mount_post_request(api, "56789").await;
+}
+
+/// [`mount_maintenance_reject`] up to the decline: the request reads as
+/// still `new` (mounted last, so a test's earlier GET mocks win).
+async fn mount_reason_write(api: &MockServer, teregen: &MockServer) {
+    mount_document(teregen, document(Some("FAILED"), Some("broken"))).await;
+    Mock::given(method("GET"))
+        .and(path(ATTR_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<attributes/>"))
+        .mount(api)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(ATTR_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<ok/>"))
+        .mount(api)
+        .await;
+    mount_get_request(api, request_xml("review", &user_review(USER, "new", &[]))).await;
+}
+
+async fn posts_to(api: &MockServer, url_path: &str) -> usize {
+    api.received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == wiremock::http::Method::POST && r.url.path() == url_path)
+        .count()
+}
+
+async fn cancellable_reject(
+    client: ObsClient,
+    teregen: &MockServer,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<qam::ReviewChange, ObsError> {
+    qam::reject_change(
+        &client.with_cancel(cancel),
+        &v2_for(teregen),
+        "http://unused",
+        &rrid(),
+        USER,
+        &[],
+        "not_fixed",
+        "",
+    )
+    .await
+}
+
+/// The written reason is the point of no return: a cancel arriving while it
+/// is written still sends the decline, so the reason never stands alone.
+/// Mutation caught: the first-attempt cancel check after the reason.
+#[tokio::test]
+async fn a_cancel_during_the_reject_reason_still_sends_the_decline() {
+    let (api, teregen) = (MockServer::start().await, MockServer::start().await);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    Mock::given(method("POST"))
+        .and(path(ATTR_PATH))
+        .respond_with(CancelOnAnswer(cancel.clone()))
+        .mount(&api)
+        .await;
+    mount_maintenance_reject(&api, &teregen).await;
+
+    let change = cancellable_reject(client_for(&api), &teregen, cancel)
+        .await
+        .unwrap();
+
+    assert_eq!(change, qam::ReviewChange::Applied);
+    assert_eq!(posts_to(&api, ATTR_PATH).await, 1);
+    assert_eq!(posts_to(&api, "/request/56789").await, 1);
+}
+
+/// A cancel during a retry after the reason was written stops the retry and
+/// names the reason: a re-run would add it again. Mutation caught: the plain
+/// cancel message.
+#[tokio::test]
+async fn a_cancel_while_retrying_after_the_reject_reason_names_it() {
+    let (api, teregen) = (MockServer::start().await, MockServer::start().await);
+    mount_reason_write(&api, &teregen).await;
+    mount_slow_post(&api, "/request/56789").await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let trip = cancel.clone();
+    let wait: Wait = Arc::new(move |_| {
+        trip.cancel();
+        Box::pin(std::future::pending())
+    });
+
+    let err = cancellable_reject(retry_client(&api, RETRY_BUDGET, wait), &teregen, cancel)
+        .await
+        .unwrap_err();
+
+    assert!(err.is_cancelled(), "{err:?}");
+    let msg = err.to_string();
+    assert!(
+        msg.ends_with(
+            "the reject reason 56789:not_fixed was already added to SUSE:Maintenance:1's \
+             MAINT:RejectReason, so running reject again would add it a second time"
+        ),
+        "{msg}"
+    );
+    assert_eq!(posts_to(&api, ATTR_PATH).await, 1);
+    assert_eq!(posts_to(&api, "/request/56789").await, 1);
+}
+
+/// Answers the read-back after the backoff with the review still `new`,
+/// cancelling the session as it does.
+struct CancelOnReadBack(tokio_util::sync::CancellationToken);
+
+impl wiremock::Respond for CancelOnReadBack {
+    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+        self.0.cancel();
+        ResponseTemplate::new(200)
+            .set_body_string(request_xml("review", &user_review(USER, "new", &[])))
+    }
+}
+
+/// After the reason, only the first decline ignores a cancel: one landing
+/// before a resend stops it. Mutation caught: skipping the cancel check on
+/// every attempt once the reason is written.
+#[tokio::test]
+async fn a_cancel_before_a_resend_after_the_reject_reason_stops_it() {
+    let (api, teregen) = (MockServer::start().await, MockServer::start().await);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    // reject's own read and the first read-back, then the one after the backoff.
+    Mock::given(method("GET"))
+        .and(path("/request/56789"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(request_xml("review", &user_review(USER, "new", &[]))),
+        )
+        .up_to_n_times(2)
+        .mount(&api)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/request/56789"))
+        .respond_with(CancelOnReadBack(cancel.clone()))
+        .mount(&api)
+        .await;
+    mount_reason_write(&api, &teregen).await;
+    mount_slow_post(&api, "/request/56789").await;
+    let (wait, _) = recording_wait();
+
+    let err = cancellable_reject(retry_client(&api, RETRY_BUDGET, wait), &teregen, cancel)
+        .await
+        .unwrap_err();
+
+    assert!(err.is_cancelled(), "{err:?}");
+    assert!(err.to_string().ends_with(REASON_NOTE), "{err}");
+    assert_eq!(posts_to(&api, "/request/56789").await, 1);
+}
+
+/// A cancel before the reject reason writes nothing at all.
+/// Mutation caught: dropping the cancel check before the reason write.
+#[tokio::test]
+async fn a_cancel_before_the_reject_reason_changes_nothing() {
+    let (api, teregen) = (MockServer::start().await, MockServer::start().await);
+    mount_maintenance_reject(&api, &teregen).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+
+    let err = cancellable_reject(client_for(&api), &teregen, cancel)
+        .await
+        .unwrap_err();
+
+    let ObsError::Cancelled(msg) = &err else {
+        panic!("expected Cancelled, got {err:?}");
+    };
+    assert!(msg.ends_with("nothing was changed"), "{msg}");
+    assert_eq!(posts_to(&api, ATTR_PATH).await, 0);
+    assert_eq!(posts_to(&api, "/request/56789").await, 0);
+}
+
+// --------------------------------------------------------------------------- //
+// a failed decline after the reject reason                                     //
+// --------------------------------------------------------------------------- //
+
+const REASON_NOTE: &str = "the reject reason 56789:not_fixed was already added to \
+     SUSE:Maintenance:1's MAINT:RejectReason, so running reject again would add it a second time";
+
+async fn maintenance_reject(api: &MockServer, teregen: &MockServer, budget: Duration) -> ObsError {
+    let (wait, _) = recording_wait();
+    qam::reject_change(
+        &retry_client(api, budget, wait),
+        &v2_for(teregen),
+        "http://unused",
+        &rrid(),
+        USER,
+        &[],
+        "not_fixed",
+        "",
+    )
+    .await
+    .unwrap_err()
+}
+
+/// The written reason travels with the decline's own error.
+fn assert_after_reason(err: &ObsError) -> &ObsError {
+    let ObsError::AfterRejectReason {
+        source,
+        project,
+        value,
+    } = err
+    else {
+        panic!("expected AfterRejectReason, got {err:?}");
+    };
+    assert_eq!(project, "SUSE:Maintenance:1");
+    assert_eq!(value, "56789:not_fixed");
+    assert!(err.to_string().ends_with(REASON_NOTE), "{err}");
+    source
+}
+
+/// Not applied after the reason was written: the review change is safe to
+/// retry, `reject` is not. Mutation caught: the unqualified "safe to retry".
+#[tokio::test]
+async fn a_not_applied_decline_after_the_reason_qualifies_safe_to_retry() {
+    let (api, teregen) = (MockServer::start().await, MockServer::start().await);
+    mount_reason_write(&api, &teregen).await;
+    mount_slow_post(&api, "/request/56789").await;
+
+    let err = maintenance_reject(&api, &teregen, Duration::from_secs(5)).await;
+
+    let source = assert_after_reason(&err);
+    assert!(
+        matches!(source, ObsError::WriteNotApplied { .. }),
+        "{source:?}"
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains("; the review change is safe to retry, but the reject reason"),
+        "{msg}"
+    );
+    assert!(!msg.contains("it is safe to retry"), "{msg}");
+}
+
+/// An error status after the reason was written names it.
+#[tokio::test]
+async fn an_error_status_after_the_reason_names_it() {
+    let (api, teregen) = (MockServer::start().await, MockServer::start().await);
+    mount_reason_write(&api, &teregen).await;
+    Mock::given(method("POST"))
+        .and(path("/request/56789"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&api)
+        .await;
+
+    let err = maintenance_reject(&api, &teregen, RETRY_BUDGET).await;
+
+    let source = assert_after_reason(&err);
+    assert!(
+        matches!(source, ObsError::Api { status: 500, .. }),
+        "{source:?}"
+    );
+}
+
+/// An unknown outcome after the reason was written names it.
+#[tokio::test]
+async fn an_unknown_decline_after_the_reason_names_it() {
+    let (api, teregen) = (MockServer::start().await, MockServer::start().await);
+    Mock::given(method("GET"))
+        .and(path("/request/56789"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(request_xml("review", &user_review(USER, "new", &[]))),
+        )
+        .up_to_n_times(1)
+        .mount(&api)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/request/56789"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .mount(&api)
+        .await;
+    mount_reason_write(&api, &teregen).await;
+    mount_slow_post(&api, "/request/56789").await;
+
+    let err = maintenance_reject(&api, &teregen, RETRY_BUDGET).await;
+
+    let source = assert_after_reason(&err);
+    assert!(
+        matches!(source, ObsError::WriteUnknown { .. }),
+        "{source:?}"
     );
 }
