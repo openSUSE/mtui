@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 use crate::connection::SftpRead;
 use crate::error::{HostError, LockRefusal, Result};
 
+use mtui_types::hostlog::Build;
 use mtui_types::package::VersionCheck;
 use mtui_types::system::System;
 
@@ -999,6 +1000,16 @@ impl HostsGroup {
             boxed(async move { t.add_history(&fields).await })
         })
         .await;
+    }
+
+    /// Records in the log of each of `hosts` that its later entries run on
+    /// `build`. Names not in the group are ignored.
+    pub fn mark_build<'a>(&mut self, hosts: impl IntoIterator<Item = &'a String>, build: Build) {
+        for host in hosts {
+            if let Some(t) = self.data.get_mut(host) {
+                t.out.mark(build);
+            }
+        }
     }
 
     /// Queries the installed package versions of every host in `scope` concurrently:
