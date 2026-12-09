@@ -673,6 +673,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- `report_check`'s `secret-in-text` no longer panics on an `=` that follows
+  a multibyte character, such as the U+FFFD that lossily decoded host output
+  carries. The panic aborted the whole `mtui-mcp` process, ending every
+  session it served. **MCP schema note:** no tool schema changed.
 - Answering a tester-filed bug's reproducer or status with
   `report_issue_write`, or rewriting `issues` with `report_section_write`,
   no longer drops its `new: true` when the value leaves `new` out. The bug
