@@ -1150,33 +1150,7 @@ impl Target {
     /// the last [`parse_system`] error when the system
     /// cannot be parsed after the retry budget is exhausted.
     pub async fn connect(&mut self) -> Result<()> {
-        if self.connection.is_none() {
-            tracing::info!(host = %self.hostname, "connecting");
-            let port = self.port.parse::<u16>().unwrap_or(0);
-            let conn = SshConnection::connect(
-                self.host.clone(),
-                port,
-                self.policy,
-                self.connect_timeout,
-                self.timeout,
-                None,
-            )
-            .await
-            .inspect_err(|e| {
-                tracing::error!(host = %self.hostname, error = %e, "connecting to target failed");
-            })?;
-            // Wire the interactive command-timeout prompt when supplied (REPL); headless
-            // targets leave it unset.
-            let conn = match &self.timeout_prompt {
-                Some(prompt) => conn.with_timeout_prompt(prompt.clone()),
-                None => conn,
-            };
-            let conn =
-                conn.with_reboot_budget(std::time::Duration::from_secs(self.config.reboot_timeout));
-            self.attach(Box::new(conn));
-        } else {
-            tracing::debug!(host = %self.hostname, "already connected; skipping re-dial");
-        }
+        self.dial().await?;
 
         // Check the operation lock and reap it if stale, otherwise warn who holds it;
         // runs whether the connection was just dialed or already attached.
@@ -1220,6 +1194,48 @@ impl Target {
         }
         self.query_versions().await;
 
+        Ok(())
+    }
+
+    /// Establishes the SSH transport and builds the two remote locks over it,
+    /// with one connect attempt and nothing else: no lock check, no system
+    /// parse, no version query. A no-op when a connection is already attached.
+    ///
+    /// For callers that only read the locks (the `list_refhosts --free`
+    /// survey); a session member needs [`connect`](Self::connect).
+    ///
+    /// # Errors
+    ///
+    /// [`HostError::Connect`] / [`HostError::Auth`] from
+    /// [`SshConnection::connect`] when the host is unreachable or auth fails.
+    pub async fn dial(&mut self) -> Result<()> {
+        if self.connection.is_none() {
+            tracing::info!(host = %self.hostname, "connecting");
+            let port = self.port.parse::<u16>().unwrap_or(0);
+            let conn = SshConnection::connect(
+                self.host.clone(),
+                port,
+                self.policy,
+                self.connect_timeout,
+                self.timeout,
+                None,
+            )
+            .await
+            .inspect_err(|e| {
+                tracing::error!(host = %self.hostname, error = %e, "connecting to target failed");
+            })?;
+            // Wire the interactive command-timeout prompt when supplied (REPL); headless
+            // targets leave it unset.
+            let conn = match &self.timeout_prompt {
+                Some(prompt) => conn.with_timeout_prompt(prompt.clone()),
+                None => conn,
+            };
+            let conn =
+                conn.with_reboot_budget(std::time::Duration::from_secs(self.config.reboot_timeout));
+            self.attach(Box::new(conn));
+        } else {
+            tracing::debug!(host = %self.hostname, "already connected; skipping re-dial");
+        }
         Ok(())
     }
 

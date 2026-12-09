@@ -11,6 +11,7 @@ Config {
     reboot_retries: 12,
     max_parallel: 13,
     max_oqa_parallel: 14,
+    probe_timeout: 32,
     ssh_strict_host_key_checking: "warn",
     refhosts_resolvers: "path",
     refhosts_https_uri: "https://a.example.com/refhosts.yml",

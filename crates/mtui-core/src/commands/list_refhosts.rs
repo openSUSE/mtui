@@ -21,6 +21,7 @@ use mtui_types::Host;
 use mtui_types::enums::TargetState;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
@@ -580,27 +581,34 @@ pub fn render_slot_json(rows: &[SlotRow], free: bool) -> String {
 }
 
 /// Probes every host of every row in one bounded fan-out, as [`probe_locks`].
-async fn probe_slots(config: &ProbeConfig, rows: &mut [SlotRow], connect: Connector) {
+async fn probe_slots(
+    config: &ProbeConfig,
+    rows: &mut [SlotRow],
+    connect: Connector,
+    cancel: &CancellationToken,
+) -> Option<Cutoff> {
     let lens: Vec<usize> = rows.iter().map(|r| r.hosts.len()).collect();
     let mut flat: Vec<Record> = rows
         .iter_mut()
         .flat_map(|r| std::mem::take(&mut r.hosts))
         .collect();
-    probe_locks(config, &mut flat, connect).await;
+    let cutoff = probe_locks(config, &mut flat, connect, cancel).await;
     let mut flat = flat.into_iter();
     for (row, n) in rows.iter_mut().zip(lens) {
         row.hosts = flat.by_ref().take(n).collect();
     }
+    cutoff
 }
 
-/// What a `--summary` run reads: the parsed flags, the inventory, and how a
-/// `--free` probe reaches a host.
+/// What a run reads: the parsed flags, the inventory, how a `--free` probe
+/// reaches a host, and the session's cancel token it stops on.
 struct Survey<'a> {
     args: &'a ArgMatches,
     config: &'a mtui_config::Config,
     store: &'a Refhosts,
     filters: &'a Filters<'a>,
     connect: Connector,
+    cancel: CancellationToken,
 }
 
 /// The windowed rows of a `--summary` run, before the row budget.
@@ -611,6 +619,8 @@ struct SummaryRows {
     total: usize,
     /// Hosts matched before the window.
     total_hosts: usize,
+    /// Set when the `--free` probe stopped before every host answered.
+    cutoff: Option<Cutoff>,
 }
 
 /// The `--summary` slot rows windowed by `--offset`/`--limit`, with every host
@@ -620,26 +630,30 @@ async fn summary_rows(survey: &Survey<'_>) -> SummaryRows {
     let total = rows.len();
     let total_hosts = rows.iter().map(|r| r.hosts.len()).sum();
     let mut rows = window(survey.args, rows);
+    let mut cutoff = None;
     if survey.args.get_flag("free") && !rows.is_empty() {
-        probe_slots(&ProbeConfig::new(survey.config), &mut rows, survey.connect).await;
+        let config = ProbeConfig::new(survey.config);
+        cutoff = probe_slots(&config, &mut rows, survey.connect, &survey.cancel).await;
     }
     SummaryRows {
         rows,
         total,
         total_hosts,
+        cutoff,
     }
 }
 
 /// `--summary`: [`summary_rows`] under the row budget, as a table or JSON.
 ///
-/// JSON is a plain array unless rows were cut, by the window or the row
-/// budget: then `{"rows", "window"?, "truncation"?, "probe"?}`.
-async fn summarize(session: &mut Session, survey: &Survey<'_>) {
+/// JSON is a plain array unless rows were cut, by the window, the row budget
+/// or the probe's deadline: then `{"rows", "window"?, "truncation"?, "probe"?}`.
+async fn summarize(session: &mut Session, survey: &Survey<'_>) -> Option<Cutoff> {
     let free = survey.args.get_flag("free");
     let SummaryRows {
         rows,
         total,
         total_hosts,
+        cutoff,
     } = summary_rows(survey).await;
     let windowed = rows.len();
     let probed: usize = rows.iter().map(|r| r.hosts.len()).sum();
@@ -651,11 +665,11 @@ async fn summarize(session: &mut Session, survey: &Survey<'_>) {
     );
     if survey.args.get_flag("json") {
         let truncation = crushed.meta(REFHOSTS_HINT);
-        if windowed == total && truncation.is_none() {
+        if windowed == total && truncation.is_none() && cutoff.is_none() {
             session
                 .display
                 .println(&render_slot_json(&crushed.kept, free));
-            return;
+            return cutoff;
         }
         let mut obj = serde_json::Map::new();
         let rows = crushed.kept.iter().map(|r| r.to_json(free)).collect();
@@ -669,17 +683,20 @@ async fn summarize(session: &mut Session, survey: &Survey<'_>) {
         if let Some(t) = truncation {
             obj.insert("truncation".to_owned(), t);
         }
-        if probe_cut {
-            obj.insert("probe".to_owned(), probe_meta(probed, total_hosts));
+        if let Some(probe) = probe_json(probe_cut, cutoff, probed, total_hosts) {
+            obj.insert("probe".to_owned(), probe);
         }
         session.display.println(
             &serde_json::to_string_pretty(&Value::Object(obj)).expect("envelope serializes"),
         );
-        return;
+        return cutoff;
     }
     if total == 0 {
         session.display.println("no refhosts match");
-        return;
+        return cutoff;
+    }
+    if let Some(c) = cutoff {
+        session.display.println(&c.notice());
     }
     session
         .display
@@ -690,6 +707,112 @@ async fn summarize(session: &mut Session, survey: &Survey<'_>) {
     if probe_cut {
         session.display.println(&probe_notice(probed, total_hosts));
     }
+    cutoff
+}
+
+/// The `--json` `probe` object: the window's `probed`/`total` when it cut the
+/// probe, plus the cutoff's keys when the probe stopped early.
+fn probe_json(
+    window_cut: bool,
+    cutoff: Option<Cutoff>,
+    probed: usize,
+    total: usize,
+) -> Option<Value> {
+    if !window_cut && cutoff.is_none() {
+        return None;
+    }
+    let mut probe = probe_meta(probed, total);
+    if let Some(c) = cutoff {
+        c.add_meta(&mut probe);
+    }
+    Some(probe)
+}
+
+/// The per-host listing (no `--summary`): the windowed rows, each probed under
+/// `--free`, under the row budget as a table or JSON.
+async fn list(session: &mut Session, survey: &Survey<'_>) -> Option<Cutoff> {
+    let args = survey.args;
+    let pool = args.get_flag("pool");
+    let free = args.get_flag("free");
+    let verbose = args.get_flag("verbose");
+    let as_json = args.get_flag("json");
+
+    let records = gather(survey.store, survey.filters);
+    let matched_total = records.len();
+
+    // Windowing BEFORE the --free probes so paging reduces SSH cost: only
+    // the windowed subset is probed. Order is the deterministic matched
+    // inventory order (refhosts.yml file order after filters); the
+    // notice/footer below still report pre-window totals.
+    let mut windowed = window(args, records);
+    let window_dropped = matched_total.saturating_sub(windowed.len());
+
+    let mut cutoff = None;
+    if free && !windowed.is_empty() {
+        let config = ProbeConfig::new(survey.config);
+        cutoff = probe_locks(&config, &mut windowed, survey.connect, &survey.cancel).await;
+    }
+
+    // Row budget backstops the whole-inventory dump: head+tail+anomalies, exact-deduped.
+    // Row-cap is not byte-cap: MCP max_output_bytes can still cut mid-array on huge rows.
+    let probed_len = windowed.len();
+    let crushed = crush(
+        windowed,
+        |r| {
+            (
+                r.name.clone(),
+                r.arch.clone(),
+                r.product.clone(),
+                r.version.clone(),
+                r.addons.clone(),
+                r.slot.clone(),
+                r.lock.clone(),
+                r.pool.clone(),
+                r.lock_holder.clone(),
+                r.pool_holder.clone(),
+            )
+        },
+        anomaly_severity,
+    );
+    // Truncation notices only a real row-budget cut; --free windowing gets
+    // its own probe note so anomaly counts never cover unprobed hosts.
+    let trunc_notice = crushed.notice(REFHOSTS_HINT);
+    let probe_needed = free && window_dropped > 0;
+    let probe_note = probe_needed.then(|| probe_notice(probed_len, matched_total));
+    if as_json {
+        let trunc_meta = crushed.meta(REFHOSTS_HINT);
+        let probe_meta_opt = probe_json(probe_needed, cutoff, probed_len, matched_total);
+        if trunc_meta.is_some() || probe_meta_opt.is_some() {
+            let rows: Vec<Value> = crushed.kept.iter().map(Record::to_json).collect();
+            session
+                .display
+                .println(&json_envelope(rows, trunc_meta, probe_meta_opt));
+        } else {
+            session.display.println(&render_json(&crushed.kept));
+        }
+        return cutoff;
+    }
+    if crushed.kept.is_empty() {
+        session.display.println("no refhosts match");
+        return cutoff;
+    }
+    if let Some(c) = cutoff {
+        session.display.println(&c.notice());
+    }
+    session.display.println(&render_table(
+        &crushed.kept,
+        pool,
+        free,
+        verbose,
+        matched_total,
+    ));
+    if let Some(notice) = trunc_notice {
+        session.display.println(&notice);
+    }
+    if let Some(note) = probe_note {
+        session.display.println(&note);
+    }
+    cutoff
 }
 
 #[async_trait]
@@ -857,11 +980,6 @@ impl Command for ListRefhosts {
             .get_many::<String>("addon")
             .map(|it| it.cloned().collect())
             .unwrap_or_default();
-        let pool = args.get_flag("pool");
-        let free = args.get_flag("free");
-        let verbose = args.get_flag("verbose");
-        let as_json = args.get_flag("json");
-
         let filters = Filters {
             testplatform: args.get_one::<String>("testplatform").map(String::as_str),
             name: args.get_one::<String>("name").map(String::as_str),
@@ -869,98 +987,42 @@ impl Command for ListRefhosts {
             product: args.get_one::<String>("product").map(String::as_str),
             version: args.get_one::<String>("version").map(String::as_str),
             addon: &addon,
-            pool,
+            pool: args.get_flag("pool"),
         };
 
-        if args.get_flag("summary") {
-            let survey = Survey {
-                args,
-                config: &config,
-                store: &store,
-                filters: &filters,
-                connect: ssh_target,
-            };
-            summarize(session, &survey).await;
-            return Ok(());
-        }
+        let survey = Survey {
+            args,
+            config: &config,
+            store: &store,
+            filters: &filters,
+            connect: ssh_target,
+            cancel: session.cancel_token(),
+        };
+        let cutoff = if args.get_flag("summary") {
+            summarize(session, &survey).await
+        } else {
+            list(session, &survey).await
+        };
+        outcome(cutoff)
+    }
+}
 
-        let records = gather(&store, &filters);
-        let matched_total = records.len();
-
-        // Windowing BEFORE the --free probes so paging reduces SSH cost: only
-        // the windowed subset is probed. Order is the deterministic matched
-        // inventory order (refhosts.yml file order after filters); the
-        // notice/footer below still report pre-window totals.
-        let mut windowed = window(args, records);
-        let window_dropped = matched_total.saturating_sub(windowed.len());
-
-        if free && !windowed.is_empty() {
-            probe_locks(&ProbeConfig::new(&config), &mut windowed, ssh_target).await;
-        }
-
-        // Row budget backstops the whole-inventory dump: head+tail+anomalies, exact-deduped.
-        // Row-cap is not byte-cap: MCP max_output_bytes can still cut mid-array on huge rows.
-        let probed_len = windowed.len();
-        let crushed = crush(
-            windowed,
-            |r| {
-                (
-                    r.name.clone(),
-                    r.arch.clone(),
-                    r.product.clone(),
-                    r.version.clone(),
-                    r.addons.clone(),
-                    r.slot.clone(),
-                    r.lock.clone(),
-                    r.pool.clone(),
-                    r.lock_holder.clone(),
-                    r.pool_holder.clone(),
-                )
-            },
-            anomaly_severity,
-        );
-        // Truncation notices only a real row-budget cut; --free windowing gets
-        // its own probe note so anomaly counts never cover unprobed hosts.
-        let trunc_notice = crushed.notice(REFHOSTS_HINT);
-        let probe_needed = free && window_dropped > 0;
-        let probe_note = probe_needed.then(|| probe_notice(probed_len, matched_total));
-        if as_json {
-            let trunc_meta = crushed.meta(REFHOSTS_HINT);
-            let probe_meta_opt = probe_needed.then(|| probe_meta(probed_len, matched_total));
-            if trunc_meta.is_some() || probe_meta_opt.is_some() {
-                let rows: Vec<Value> = crushed.kept.iter().map(Record::to_json).collect();
-                session
-                    .display
-                    .println(&json_envelope(rows, trunc_meta, probe_meta_opt));
-            } else {
-                session.display.println(&render_json(&crushed.kept));
-            }
-            return Ok(());
-        }
-        if crushed.kept.is_empty() {
-            session.display.println("no refhosts match");
-            return Ok(());
-        }
-        session.display.println(&render_table(
-            &crushed.kept,
-            pool,
-            free,
-            verbose,
-            matched_total,
-        ));
-        if let Some(notice) = trunc_notice {
-            session.display.println(&notice);
-        }
-        if let Some(note) = probe_note {
-            session.display.println(&note);
-        }
-        Ok(())
+/// A cancelled probe fails the call, after its rows were printed; a deadline
+/// cut still lists.
+fn outcome(cutoff: Option<Cutoff>) -> CommandResult {
+    match cutoff {
+        Some(c) if c.stop == ProbeStop::Cancelled => Err(CommandError::Cancelled(format!(
+            "list_refhosts --free stopped with {} of {} hosts unresolved",
+            c.unresolved, c.probed
+        ))),
+        _ => Ok(()),
     }
 }
 
 /// A `Config` that provably cannot reap: the only constructor clears both reap
 /// flags, so a `--free` survey cannot force-remove another tester's operation
-/// lock or pool claim just for listing the host.
+/// lock or pool claim just for listing the host. It also caps the connect
+/// budget at [`PROBE_CONNECT_SECS`].
 mod probe_config {
     pub(super) struct ProbeConfig(mtui_config::Config);
 
@@ -969,15 +1031,73 @@ mod probe_config {
             let mut config = config.clone();
             config.lock_reap_stale = false;
             config.pool_reap_stale = false;
+            config.connect_timeout = config.connect_timeout.min(super::PROBE_CONNECT_SECS);
             Self(config)
         }
 
         pub(super) fn get(&self) -> &mtui_config::Config {
             &self.0
         }
+
+        /// The whole probe's budget, `[connection] probe_timeout`.
+        pub(super) fn deadline(&self) -> std::time::Duration {
+            std::time::Duration::from_secs(self.0.probe_timeout)
+        }
     }
 }
 use probe_config::ProbeConfig;
+
+/// A `--free` probe's per-host connect budget, in seconds, when below
+/// `[connection] connect_timeout`: a survey reports a slow host, it does not wait on it.
+const PROBE_CONNECT_SECS: u64 = 10;
+
+/// Why a `--free` probe stopped before every host answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeStop {
+    /// `[connection] probe_timeout` (seconds) ran out.
+    Deadline(u64),
+    /// The session's cancel token fired.
+    Cancelled,
+}
+
+/// A `--free` probe that stopped early: why, and how many of its `probed`
+/// hosts it left `unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cutoff {
+    stop: ProbeStop,
+    unresolved: usize,
+    probed: usize,
+}
+
+impl Cutoff {
+    /// The warning printed above the table.
+    fn notice(self) -> String {
+        let why = match self.stop {
+            ProbeStop::Deadline(secs) => {
+                format!("hit its {secs}s deadline ([connection] probe_timeout)")
+            }
+            ProbeStop::Cancelled => "was cancelled".to_owned(),
+        };
+        format!(
+            "warning: the --free probe {why}: {} of {} hosts unresolved, shown as unknown",
+            self.unresolved, self.probed
+        )
+    }
+
+    /// Adds `stopped`, `unresolved` and, for a deadline, `deadline_secs` to
+    /// the `--json` `probe` object.
+    fn add_meta(self, probe: &mut Value) {
+        let stopped = match self.stop {
+            ProbeStop::Deadline(secs) => {
+                probe["deadline_secs"] = json!(secs);
+                "deadline"
+            }
+            ProbeStop::Cancelled => "cancelled",
+        };
+        probe["stopped"] = json!(stopped);
+        probe["unresolved"] = json!(self.unresolved);
+    }
+}
 
 /// Builds the not-yet-connected [`Target`] a `--free` probe reads one host
 /// through; a seam so tests probe mock connections.
@@ -1025,8 +1145,16 @@ async fn probe_state(target: &mut Target, host: &str) -> Probe {
 /// another tester's lock just for being listed.
 ///
 /// The only on-wire part of the command; failures are swallowed per host so one
-/// dead host never aborts the listing.
-async fn probe_locks(config: &ProbeConfig, records: &mut [Record], connect: Connector) {
+/// dead host never aborts the listing. Each host gets one connect attempt
+/// ([`Target::dial`]), and the whole fan-out stops at [`ProbeConfig::deadline`]
+/// or on `cancel`: hosts not read by then are `unknown`, and the returned
+/// [`Cutoff`] says so.
+async fn probe_locks(
+    config: &ProbeConfig,
+    records: &mut [Record],
+    connect: Connector,
+    cancel: &CancellationToken,
+) -> Option<Cutoff> {
     // Caps peak concurrent connections on large inventories: one task per
     // record, but at most `[connection] max_parallel` connecting at once.
     let bound = (config.get().max_parallel as usize).max(1);
@@ -1040,25 +1168,48 @@ async fn probe_locks(config: &ProbeConfig, records: &mut [Record], connect: Conn
             // Held for the task's lifetime, so at most `bound` probes run.
             let _permit = sem.acquire_owned().await.expect("semaphore is not closed");
             let mut target = connect(&config, &name);
-            let probe = match target.connect().await {
+            let probe = match target.dial().await {
                 Ok(()) => probe_state(&mut target, &name).await,
                 Err(_) => ("unreachable".to_owned(), None, None),
             };
             (name, probe)
         });
     }
+    let deadline = tokio::time::sleep(config.deadline());
+    tokio::pin!(deadline);
     let mut states = std::collections::HashMap::new();
-    while let Some(res) = set.join_next().await {
-        if let Ok((name, probe)) = res {
-            states.insert(name, probe);
+    let stop = loop {
+        tokio::select! {
+            biased;
+            res = set.join_next() => match res {
+                Some(Ok((name, probe))) => {
+                    states.insert(name, probe);
+                }
+                Some(Err(_)) => {}
+                None => break None,
+            },
+            () = &mut deadline => break Some(ProbeStop::Deadline(config.get().probe_timeout)),
+            () = cancel.cancelled() => break Some(ProbeStop::Cancelled),
         }
-    }
+    };
+    // Aborting a straggler drops its target and with it the connection; a
+    // probe takes no lock, so there is nothing to release.
+    set.abort_all();
+    let mut unresolved = 0;
     for r in records.iter_mut() {
         match states.get(&r.name).cloned() {
             Some(probe) => apply_probe(r, probe),
-            None => r.lock = Some("unknown".to_owned()),
+            None => {
+                r.lock = Some("unknown".to_owned());
+                unresolved += 1;
+            }
         }
     }
+    stop.filter(|_| unresolved > 0).map(|stop| Cutoff {
+        stop,
+        unresolved,
+        probed: records.len(),
+    })
 }
 
 /// Records a [`probe_state`] result on its row; the pool RRID is the claim's
@@ -2349,12 +2500,37 @@ default:
     static READ_ONLY_HANDLES: std::sync::Mutex<Vec<(String, mtui_hosts::MockConnection)>> =
         std::sync::Mutex::new(Vec::new());
 
+    /// Every mock connection [`mock_target`] built for a host named `seen-*`,
+    /// with the connect budget its config carried.
+    static SEEN_HANDLES: std::sync::Mutex<Vec<(String, u64, mtui_hosts::MockConnection)>> =
+        std::sync::Mutex::new(Vec::new());
+
     /// A [`Connector`] over mock connections, by host-name marker: `down`
     /// cannot read its operation lock, `locked` holds one, `claimed` is
-    /// pool-claimed, anything else is free.
+    /// pool-claimed, `hang` never answers, `badprod` has a product file no
+    /// system parse can read, anything else is free.
     fn mock_target(config: &mtui_config::Config, name: &str) -> Target {
         use mtui_hosts::{MockConnection, POOL_LOCK_PATH, TARGET_LOCK_PATH};
         let mut conn = MockConnection::new(name);
+        if name.contains("hang") {
+            conn = conn.with_sftp_session_delay(std::time::Duration::from_secs(86_400));
+        }
+        if name.contains("badprod") {
+            conn = conn
+                .with_listing("/etc/products.d", ["SLES.prod"])
+                .with_link("/etc/products.d/baseproduct", "SLES.prod")
+                .with_file(
+                    "/etc/products.d/SLES.prod",
+                    b"<product><name>x</product>".to_vec(),
+                );
+        }
+        if name.starts_with("seen-") {
+            SEEN_HANDLES.lock().unwrap().push((
+                name.to_owned(),
+                config.connect_timeout,
+                conn.clone(),
+            ));
+        }
         if name.contains("down") {
             conn = conn.with_open_error(TARGET_LOCK_PATH);
         } else if name.contains("locked") {
@@ -2400,8 +2576,9 @@ default:
             store,
             filters: &filters,
             connect: mock_target,
+            cancel: CancellationToken::new(),
         };
-        summarize(&mut session, &survey).await;
+        let _ = summarize(&mut session, &survey).await;
         buf.contents()
     }
 
@@ -2424,6 +2601,7 @@ default:
             store: &four_hosts(),
             filters: &Filters::default(),
             connect: mock_target,
+            cancel: CancellationToken::new(),
         };
         let out = summary_rows(&survey).await;
         assert_eq!((out.total, out.total_hosts), (3, 4));
@@ -2570,6 +2748,227 @@ default:
             serde_json::from_str(summary_output(&four_hosts(), &argv).await.trim()).unwrap();
         assert_eq!(env["probe"], json!({"probed": 2, "total": 4}));
         assert_eq!(env["window"], json!({"kept": 1, "total": 3}));
+    }
+
+    fn survey_args(argv: &[&str]) -> ArgMatches {
+        crate::commands::testkit::matches(&ListRefhosts, argv)
+    }
+
+    /// The probed `(name, state)` of every host of `rows`, in order.
+    fn host_states(rows: &[SlotRow]) -> Vec<(String, HostState)> {
+        rows.iter()
+            .flat_map(|r| r.hosts.iter().map(|h| (h.name.clone(), h.state())))
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_host_is_unknown_once_the_deadline_passes() {
+        let args = survey_args(&["--summary", "--free"]);
+        let mut config = mtui_config::Config::default();
+        config.probe_timeout = 5;
+        let survey = Survey {
+            args: &args,
+            config: &config,
+            store: &fleet(&[
+                ("free-a", "x86_64"),
+                ("hang-b", "aarch64"),
+                ("locked-c", "s390x"),
+            ]),
+            filters: &Filters::default(),
+            connect: mock_target,
+            cancel: CancellationToken::new(),
+        };
+        let start = tokio::time::Instant::now();
+        let out = summary_rows(&survey).await;
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(5));
+        assert_eq!(
+            host_states(&out.rows),
+            vec![
+                ("free-a".to_owned(), HostState::Free),
+                ("hang-b".to_owned(), HostState::Unknown),
+                ("locked-c".to_owned(), HostState::Locked),
+            ]
+        );
+        assert_eq!(
+            out.cutoff,
+            Some(Cutoff {
+                stop: ProbeStop::Deadline(5),
+                unresolved: 1,
+                probed: 3,
+            })
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_stops_the_probe_before_its_deadline() {
+        let args = survey_args(&["--summary", "--free"]);
+        let config = mtui_config::Config::default();
+        let cancel = CancellationToken::new();
+        let survey = Survey {
+            args: &args,
+            config: &config,
+            store: &fleet(&[("free-a", "x86_64"), ("hang-b", "aarch64")]),
+            filters: &Filters::default(),
+            connect: mock_target,
+            cancel: cancel.clone(),
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            cancel.cancel();
+        });
+        let start = tokio::time::Instant::now();
+        let out = summary_rows(&survey).await;
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(1));
+        assert_eq!(
+            host_states(&out.rows),
+            vec![
+                ("free-a".to_owned(), HostState::Free),
+                ("hang-b".to_owned(), HostState::Unknown),
+            ]
+        );
+        let cutoff = out.cutoff.expect("cancelled with a host unresolved");
+        assert_eq!(cutoff.stop, ProbeStop::Cancelled);
+        let err = outcome(Some(cutoff)).expect_err("a cancel is not a success");
+        assert_eq!(
+            err.to_string(),
+            "cancelled: list_refhosts --free stopped with 1 of 2 hosts unresolved"
+        );
+        let deadline = Cutoff {
+            stop: ProbeStop::Deadline(30),
+            ..cutoff
+        };
+        assert!(outcome(Some(deadline)).is_ok(), "a deadline still lists");
+        assert!(outcome(None).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn summary_names_a_deadline_cut_first_and_in_json() {
+        let store = fleet(&[
+            ("free-a", "x86_64"),
+            ("hang-b", "aarch64"),
+            ("locked-c", "s390x"),
+        ]);
+        let text = summary_output(&store, &["--summary", "--free"]).await;
+        assert_eq!(
+            text.lines().next(),
+            Some(
+                "warning: the --free probe hit its 30s deadline ([connection] probe_timeout): \
+                 1 of 3 hosts unresolved, shown as unknown"
+            ),
+            "{text}"
+        );
+        let json = summary_output(&store, &["--summary", "--free", "--json"]).await;
+        let env: Value = serde_json::from_str(json.trim()).unwrap();
+        assert_eq!(
+            env["probe"],
+            json!({"probed": 3, "total": 3, "stopped": "deadline", "deadline_secs": 30,
+                   "unresolved": 1})
+        );
+        assert_eq!(env["rows"][1]["verdict"], "unknown", "{json}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn host_listing_names_a_deadline_cut_first_and_in_json() {
+        let (mut session, buf, _dir) = session_with_refhosts_file(YAML);
+        let store = fleet(&[("free-a", "x86_64"), ("hang-b", "aarch64")]);
+        let config = session.config.clone();
+        for argv in [&["--free"][..], &["--free", "--json"][..]] {
+            let args = survey_args(argv);
+            let survey = Survey {
+                args: &args,
+                config: &config,
+                store: &store,
+                filters: &Filters::default(),
+                connect: mock_target,
+                cancel: CancellationToken::new(),
+            };
+            let cutoff = list(&mut session, &survey).await;
+            assert_eq!(cutoff.map(|c| c.unresolved), Some(1));
+        }
+        let out = buf.contents();
+        assert!(
+            out.starts_with(
+                "warning: the --free probe hit its 30s deadline ([connection] probe_timeout): \
+                 1 of 2 hosts unresolved, shown as unknown\n"
+            ),
+            "{out}"
+        );
+        let json = &out[out.find("\n{").expect("a JSON envelope follows the table") + 1..];
+        let env: Value = serde_json::from_str(json.trim()).unwrap();
+        assert_eq!(
+            env["probe"],
+            json!({"probed": 2, "total": 2, "stopped": "deadline", "deadline_secs": 30,
+                   "unresolved": 1})
+        );
+        assert_eq!(env["rows"][1]["lock"], "unknown", "{json}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_dials_once_and_skips_the_session_setup_parse() {
+        use mtui_hosts::MockSftpOp;
+        let args = survey_args(&["--summary", "--free"]);
+        let config = mtui_config::Config::default();
+        let survey = Survey {
+            args: &args,
+            config: &config,
+            store: &fleet(&[("seen-badprod-1", "x86_64")]),
+            filters: &Filters::default(),
+            connect: mock_target,
+            cancel: CancellationToken::new(),
+        };
+        let out = summary_rows(&survey).await;
+        assert_eq!(
+            host_states(&out.rows),
+            vec![("seen-badprod-1".to_owned(), HostState::Free)]
+        );
+        let seen: Vec<_> = SEEN_HANDLES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, ..)| name == "seen-badprod-1")
+            .cloned()
+            .collect();
+        assert_eq!(seen.len(), 1, "one target per host");
+        let parses = seen[0]
+            .2
+            .sftp_ops()
+            .into_iter()
+            .filter(|op| *op == MockSftpOp::Listdir("/etc/products.d".into()))
+            .count();
+        assert_eq!(
+            parses, 0,
+            "a survey runs no system parse, so no parse retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_caps_the_connect_budget_below_the_session_one() {
+        let args = survey_args(&["--summary", "--free"]);
+        let mut config = mtui_config::Config::default();
+        config.connect_timeout = 60;
+        let survey = Survey {
+            args: &args,
+            config: &config,
+            store: &fleet(&[("seen-budget-1", "x86_64")]),
+            filters: &Filters::default(),
+            connect: mock_target,
+            cancel: CancellationToken::new(),
+        };
+        summary_rows(&survey).await;
+        let budgets: Vec<u64> = SEEN_HANDLES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, ..)| name == "seen-budget-1")
+            .map(|(_, secs, _)| *secs)
+            .collect();
+        assert_eq!(budgets, vec![PROBE_CONNECT_SECS]);
+        config.connect_timeout = 3;
+        assert_eq!(ProbeConfig::new(&config).get().connect_timeout, 3);
+        assert_eq!(
+            config.connect_timeout, 3,
+            "the session's config is untouched"
+        );
     }
 
     /// 150 one-host slots (distinct arches), `locked-075` and `down-080` mid-list.

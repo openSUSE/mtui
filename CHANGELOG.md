@@ -718,6 +718,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- `list_refhosts --free` no longer runs for minutes over dead or slow
+  hosts. The whole probe now stops after `[connection] probe_timeout`
+  (seconds, default 30), each host gets one connect attempt of at most 10 s
+  (or `connect_timeout`, if lower), and the probe no longer parses each
+  host's system, which it retried. A host not read in time shows as
+  `unknown`; a first-line warning names how many, and `--json` returns the
+  envelope with `stopped`, `unresolved` and `deadline_secs` in `probe`. A
+  cancel now stops the probe too, and the call ends `cancelled: …`.
+  **MCP note:** the `list_refhosts` result gains that warning and envelope
+  only after a cut probe; no schema changed.
 - `report_check`'s `secret-in-text` no longer panics on an `=` that follows
   a multibyte character, such as the U+FFFD that lossily decoded host output
   carries. The panic aborted the whole `mtui-mcp` process, ending every
