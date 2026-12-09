@@ -14,8 +14,8 @@ use serde_json::Value;
 use thiserror::Error;
 
 use super::{
-    DocumentError, Issue, IssueKey, IssueKeyParseError, NewIssue, ReportDocument, Req,
-    dropped_pointers, policy, project_new_issues,
+    DocumentError, Issue, IssueKey, IssueKeyParseError, NewIssue, NotAFiledBugId, ReportDocument,
+    Req, dropped_pointers, policy, project_new_issues,
 };
 
 /// A top-level section of the report document.
@@ -156,6 +156,8 @@ pub enum SectionWriteError {
     NewIssueConflict { pointers: Vec<String> },
     #[error(transparent)]
     BadIssueKey(#[from] IssueKeyParseError),
+    #[error(transparent)]
+    NotAFiledBugId(#[from] NotAFiledBugId),
     #[error("{pointer}: {reason}")]
     Field {
         pointer: String,
@@ -344,7 +346,9 @@ impl ReportDocument {
     ///
     /// # Errors
     ///
-    /// Refused when `issue_id` is malformed or names a pipeline issue.
+    /// Refused when `issue_id` is malformed or names a pipeline issue, or when
+    /// it would file a new bug under an id that fails
+    /// [`IssueKey::check_filable`].
     pub fn with_new_issue(
         &self,
         issue_id: &str,
@@ -363,6 +367,7 @@ impl ReportDocument {
                 issue.comment = comment;
             }
             None => {
+                key.check_filable()?;
                 document.issues.insert(
                     key,
                     Issue {
@@ -478,7 +483,7 @@ impl ReportDocument {
     /// Replaces the `new: true` issues with `items`, as the server does when
     /// `items` differs from its stored view: an entry already there keeps its
     /// reproducer, status, severity and L3 record, and only title and comment
-    /// come from the item.
+    /// come from the item. A new entry's id must pass [`IssueKey::check_filable`].
     fn fold_new_issues(&mut self, items: &[NewIssue]) -> Result<(), SectionWriteError> {
         if items == project_new_issues(&self.issues) {
             return Ok(());
@@ -497,7 +502,11 @@ impl ReportDocument {
                 pointers.push(format!("/new_issues/{i}/id"));
                 continue;
             }
-            let mut issue = old.iter().find(|(key, _)| *key == item.id).map_or_else(
+            let filed = old.iter().find(|(key, _)| *key == item.id);
+            if filed.is_none() {
+                item.id.check_filable()?;
+            }
+            let mut issue = filed.map_or_else(
                 || Issue {
                     title: String::new(),
                     severity: None,
@@ -1195,6 +1204,71 @@ mod tests {
         assert!(matches!(err, SectionWriteError::NotNewIssue(_)), "{err}");
         let err = with_new().with_new_issue("cve#1", "t", None).unwrap_err();
         assert!(matches!(err, SectionWriteError::BadIssueKey(_)), "{err}");
+    }
+
+    #[test]
+    fn filing_a_bug_refuses_a_placeholder_id_and_names_it() {
+        for id in [
+            "bsc#pending",
+            "bsc#TBD",
+            "bsc#0",
+            "bnc#0123",
+            "boo#12a",
+            "jsc#PED",
+            "jsc#ped-1",
+            "jsc#Ped-1",
+            "jsc#PED-0",
+            "ijsc#PED-",
+            "ijsc#-12",
+            "jsc#1-2",
+        ] {
+            let err = with_new().with_new_issue(id, "t", None).unwrap_err();
+            assert!(
+                matches!(&err, SectionWriteError::NotAFiledBugId(e) if e.id() == id),
+                "{id}: {err}"
+            );
+            assert!(err.to_string().starts_with(&format!("{id:?} ")), "{err}");
+
+            let err = with_new()
+                .with_section(Section::NewIssues, json!([{"id": id, "title": "t"}]))
+                .unwrap_err();
+            assert!(
+                matches!(&err, SectionWriteError::NotAFiledBugId(e) if e.id() == id),
+                "{id}: {err}"
+            );
+        }
+        for id in [
+            "bsc#1",
+            "bnc#1276309",
+            "boo#90",
+            "jsc#PED-1234",
+            "ijsc#SLE2-1",
+        ] {
+            with_new().with_new_issue(id, "t", None).unwrap();
+        }
+    }
+
+    /// The rule is for filing: a placeholder the server already holds stays
+    /// readable, editable and deletable.
+    #[test]
+    fn a_placeholder_already_filed_can_still_be_retitled_and_deleted() {
+        let mut raw: Value = serde_json::from_str(MAINTENANCE_NEW_ISSUES).unwrap();
+        let issues = raw["issues"].as_object_mut().unwrap();
+        let entry = issues.remove("bsc#999").unwrap();
+        issues.insert("bsc#pending".to_owned(), entry);
+        let held: ReportDocument = raw.to_string().parse().unwrap();
+
+        let retitled = held.with_new_issue("bsc#pending", "renamed", None).unwrap();
+        assert_eq!(
+            retitled.issues[&"bsc#pending".parse().unwrap()].title,
+            "renamed"
+        );
+        held.with_section(
+            Section::NewIssues,
+            json!([{"id": "bsc#pending", "title": "renamed"}]),
+        )
+        .unwrap();
+        held.without_new_issue("bsc#pending").unwrap();
     }
 
     #[test]
