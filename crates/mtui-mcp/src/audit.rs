@@ -1532,6 +1532,16 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_of_non_string_hashes_compact_encoding() {
+        use sha2::{Digest as _, Sha256};
+
+        let out = fingerprint_value(&json!({"a": 1}));
+        assert_eq!(out["bytes"], json!(7));
+        let expected = crate::util::hex_encode(&Sha256::digest(b"{\"a\":1}"));
+        assert_eq!(out["sha256"], json!(expected));
+    }
+
+    #[test]
     fn sanitize_put_never_records_payload_verbatim() {
         let secret = "-----BEGIN OPENSSH PRIVATE KEY----\nSECRET-KEY-MATERIAL\n-----END OPENSSH PRIVATE KEY-----";
         for kwargs in [
