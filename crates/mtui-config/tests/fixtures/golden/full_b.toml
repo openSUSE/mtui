@@ -85,6 +85,7 @@ put_dirs = ["/srv/b/put1"]
 [obs]
 api_url = "https://obs.b.example.com"
 request_timeout = 40
+write_timeout = 41
 
 [lint]
 accepted_gap_arches = ["s390x", "aarch64"]

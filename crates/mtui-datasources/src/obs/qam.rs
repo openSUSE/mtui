@@ -102,7 +102,7 @@ async fn changereviewstate(
     comment: &str,
 ) -> Result<(), ObsError> {
     client
-        .post(
+        .post_write(
             &format!("request/{}", reqid(rrid)),
             &[
                 ("cmd", "changereviewstate".to_owned()),
@@ -234,7 +234,7 @@ pub async fn comment(
         return Err(ObsError::Op("refusing to post an empty comment".to_owned()));
     }
     client
-        .post(&format!("comments/request/{}", reqid(rrid)), &[], text)
+        .post_write(&format!("comments/request/{}", reqid(rrid)), &[], text)
         .await?;
     Ok(())
 }
@@ -421,7 +421,7 @@ pub async fn assign(
     }
     for group in resolved {
         client
-            .post(
+            .post_write(
                 &format!("request/{}", reqid(rrid)),
                 &[
                     ("cmd", "assignreview".to_owned()),
@@ -469,7 +469,7 @@ pub async fn unassign(
     };
     for group in resolved {
         client
-            .post(
+            .post_write(
                 &format!("request/{}", reqid(rrid)),
                 &[
                     ("cmd", "assignreview".to_owned()),
@@ -629,7 +629,7 @@ async fn write_reject_reason(
     let mut merged = parse_reject_reason_values(&existing_body)?;
     merged.push(format!("{}:{reason}", reqid(rrid)));
     client
-        .post(&path, &[], &build_reject_reason_body(&merged))
+        .post_write(&path, &[], &build_reject_reason_body(&merged))
         .await?;
     Ok(())
 }

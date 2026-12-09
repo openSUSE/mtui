@@ -66,6 +66,7 @@ Config {
     ],
     obs_api_url: "https://api.suse.de",
     obs_request_timeout: 180,
+    obs_write_timeout: 120,
     notices: [],
     source: ConfigSource {
         explicit: None,
