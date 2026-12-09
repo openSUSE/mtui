@@ -9,7 +9,8 @@
 
 use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
-use mtui_datasources::obs::{gates_on_report_document, oscrc};
+use mtui_datasources::obs::qam::ReviewChange;
+use mtui_datasources::obs::{ObsError, gates_on_report_document, oscrc};
 use mtui_datasources::teregen::{Decision, TeregenAuth, TeregenV2, verdict_gate};
 use mtui_datasources::{Gitea, GiteaError, Osc, TeReGen, TeReGenError};
 use mtui_types::{RequestReviewID, UpdateSource};
@@ -157,7 +158,30 @@ pub(crate) fn osc_client(session: &Session, rrid: &RequestReviewID) -> Result<Os
     let http = session
         .http_client()
         .map_err(|e| CommandError::Other(format!("could not build OBS client: {e}")))?;
-    Ok(Osc::new(session.config.clone(), rrid.clone(), http))
+    Ok(Osc::new(session.config.clone(), rrid.clone(), http).with_cancel(session.cancel_token()))
+}
+
+/// `obs <verb> failed: …`, or a cancellation when the OBS flow stopped on one.
+pub(crate) fn obs_failure(verb: &str, e: ObsError) -> CommandError {
+    if e.is_cancelled() {
+        CommandError::Cancelled(format!("obs {verb} stopped: {e}"))
+    } else {
+        CommandError::Other(format!("obs {verb} failed: {e}"))
+    }
+}
+
+/// The line saying OBS was slow to apply a review change, if it was.
+pub(crate) fn slow_answer_note(change: ReviewChange, what: &str) -> Option<String> {
+    match change {
+        ReviewChange::Applied => None,
+        ReviewChange::AppliedAfterSlowAnswer => Some(format!(
+            "OBS answered slowly: the {what} timed out, but re-reading the request shows it applied"
+        )),
+        ReviewChange::AppliedOnRetry { attempts } => Some(format!(
+            "OBS answered slowly: the {what} was applied on attempt {attempts}, after re-reading \
+             the request showed the earlier attempts had not been"
+        )),
+    }
 }
 
 /// Builds a TeReGen client for the loaded report, reusing the session-scoped
@@ -547,9 +571,13 @@ impl Command for Reject {
             }
             Backend::Obs(osc) => {
                 tracing::info!("Reject request {}", rrid.review_id);
-                osc.reject(&groups(args), &reason, &message)
+                let change = osc
+                    .reject(&groups(args), &reason, &message)
                     .await
-                    .map_err(|e| CommandError::Other(format!("obs reject failed: {e}")))?;
+                    .map_err(|e| obs_failure("reject", e))?;
+                if let Some(note) = slow_answer_note(change, "decline") {
+                    session.display.println(&note);
+                }
             }
         }
         session.display.println(&format!("rejected {rrid}"));
@@ -1953,5 +1981,180 @@ mod content_check_tests {
         require_gitea_verdict(&mut session, &rrid, Decision::Reject)
             .await
             .unwrap();
+    }
+
+    /// The OBS review write as the commands drive it: the session's cancel
+    /// token reaches the retry, and a slow answer is said first.
+    mod obs_review_write {
+        use std::time::Duration;
+
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        use super::*;
+        use crate::commands::testkit::teregen::write_oscrc;
+        use crate::commands::testkit::{NoOscrc, matches, session_with_hosts};
+
+        const PI: &str = "SUSE:PI:1.1:70000";
+
+        /// The PI request with the oscrc principal's review in `state`.
+        fn request(state: &str) -> ResponseTemplate {
+            ResponseTemplate::new(200).set_body_string(format!(
+                "<request id='70000'><state name='review'/>\
+                 <review state='{state}' by_user='alice'/></request>"
+            ))
+        }
+
+        async fn obs_session(obs: &MockServer) -> Session {
+            let (mut session, _buf) = session_with_hosts(PI, &["h1"], "ok");
+            session.config.obs_api_url = obs.uri();
+            session
+        }
+
+        fn posts(requests: &[wiremock::Request]) -> usize {
+            requests
+                .iter()
+                .filter(|r| r.method == wiremock::http::Method::POST)
+                .count()
+        }
+
+        /// A cancel after the reject reason was written is still a cancellation.
+        #[test]
+        fn a_cancel_after_the_reject_reason_is_a_cancellation() {
+            let err = ObsError::AfterRejectReason {
+                source: Box::new(ObsError::Cancelled("cancelled".to_owned())),
+                project: "SUSE:Maintenance:1".to_owned(),
+                value: "1:not_fixed".to_owned(),
+            };
+            assert!(
+                matches!(obs_failure("reject", err), CommandError::Cancelled(m)
+                    if m.starts_with("obs reject stopped: cancelled; the reject reason 1:not_fixed")),
+            );
+        }
+
+        /// A cancelled session sends no decline and reports a cancellation.
+        /// Mutation caught: `osc_client` not passing the session token on.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_cancelled_session_rejects_nothing() {
+            let obs = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/request/70000"))
+                .respond_with(request("new"))
+                .mount(&obs)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200))
+                .mount(&obs)
+                .await;
+            let mut session = obs_session(&obs).await;
+            session.cancel_token().cancel();
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &obs));
+
+            let err = Reject
+                .call(&mut session, &matches(&Reject, &["-r", "regression"]))
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::Cancelled(m) if m.starts_with("obs reject stopped: ")),
+                "{err:?}"
+            );
+            assert_eq!(posts(&obs.received_requests().await.unwrap()), 0);
+        }
+
+        /// A decline OBS applied after the write timed out succeeds, and says
+        /// so before the usual line.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_slow_decline_found_applied_says_so_first() {
+            let obs = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/request/70000"))
+                .respond_with(request("new"))
+                .up_to_n_times(1)
+                .mount(&obs)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/request/70000"))
+                .respond_with(request("declined"))
+                .mount(&obs)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(4)))
+                .mount(&obs)
+                .await;
+            let (mut session, buf) = session_with_hosts(PI, &["h1"], "ok");
+            session.config.obs_api_url = obs.uri();
+            session.config.obs_write_timeout = 1;
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &obs));
+
+            Reject
+                .call(&mut session, &matches(&Reject, &["-r", "regression"]))
+                .await
+                .unwrap();
+
+            assert_eq!(
+                buf.contents(),
+                format!(
+                    "OBS answered slowly: the decline timed out, but re-reading the request \
+                     shows it applied\nrejected {PI}\n"
+                )
+            );
+            assert_eq!(posts(&obs.received_requests().await.unwrap()), 1);
+        }
+
+        /// `approve` says so too, before the open-review lines.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_slow_accept_found_applied_says_so_first() {
+            let assigned = "<review state='accepted' by_group='qam-sle'>\
+                <history who='alice' when='2020-01-01T00:00:00'>\
+                <description>Review got accepted</description></history></review>";
+            let obs = MockServer::start().await;
+            // `approve` reads the request twice before it posts: its own
+            // pre-flight, then the one `Osc::approve` repeats.
+            for (state, times) in [("new", Some(2)), ("accepted", None)] {
+                let mock = Mock::given(method("GET"))
+                    .and(path("/request/70000"))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                        "<request id='70000'><state name='review'/>{assigned}\
+                         <review state='{state}' by_user='alice'/></request>"
+                    )));
+                match times {
+                    Some(n) => mock.up_to_n_times(n).mount(&obs).await,
+                    None => mock.mount(&obs).await,
+                }
+            }
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(4)))
+                .mount(&obs)
+                .await;
+            let (mut session, buf) = session_with_hosts(PI, &["h1"], "ok");
+            session.config.obs_api_url = obs.uri();
+            session.config.obs_write_timeout = 1;
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &obs));
+
+            crate::commands::approve::Approve
+                .call(
+                    &mut session,
+                    &matches(&crate::commands::approve::Approve, &[]),
+                )
+                .await
+                .unwrap();
+
+            let out = buf.contents();
+            assert!(
+                out.starts_with(
+                    "OBS answered slowly: the accept timed out, but re-reading the request \
+                     shows it applied\n"
+                ),
+                "{out}"
+            );
+            assert_eq!(posts(&obs.received_requests().await.unwrap()), 1);
+        }
     }
 }

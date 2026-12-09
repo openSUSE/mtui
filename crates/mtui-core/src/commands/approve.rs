@@ -16,8 +16,9 @@ use mtui_types::{RequestReviewID, Workflow};
 
 use crate::command::{Command, Scope};
 use crate::commands::apicall::{
-    approve_content_check, gitea_client, is_gitea_workflow, osc_client, require_committed_report,
-    require_gitea_verdict_checked, teregen_reader, teregen_v2_writer,
+    approve_content_check, gitea_client, is_gitea_workflow, obs_failure, osc_client,
+    require_committed_report, require_gitea_verdict_checked, slow_answer_note, teregen_reader,
+    teregen_v2_writer,
 };
 use crate::commands::commit::{RecordError, ReviewAction, prepare_reviewer, record_onto_document};
 use crate::commands::support::{
@@ -231,17 +232,21 @@ impl Command for Approve {
             }
             Backend::Obs(osc) => {
                 tracing::info!("Approving request {}", rrid.review_id);
-                osc.approve(&groups, content_check)
+                let change = osc
+                    .approve(&groups, content_check)
                     .await
-                    .map_err(|e| CommandError::Other(format!("obs approve failed: {e}")))?;
+                    .map_err(|e| obs_failure("approve", e))?;
                 // The approval has happened: a failed read must not turn it into a failure.
-                match osc.open_reviews().await {
+                let mut lines: Vec<String> =
+                    slow_answer_note(change, "accept").into_iter().collect();
+                lines.extend(match osc.open_reviews().await {
                     Ok(open) => open_review_lines(&rrid, &open),
                     Err(e) => vec![format!(
                         "approved {rrid}; could not re-read its reviews ({}), check them",
                         one_line(&e.to_string(), Some(500))
                     )],
-                }
+                });
+                lines
             }
         };
 

@@ -61,7 +61,7 @@ Config {
     mcp_audit_log_max_bytes: 268435456,
     mcp_put_dirs: [],
     obs_api_url: "https://api.suse.de",
-    obs_request_timeout: 180,
+    obs_request_timeout: 600,
     obs_write_timeout: 120,
     notices: [],
     source: ConfigSource {
