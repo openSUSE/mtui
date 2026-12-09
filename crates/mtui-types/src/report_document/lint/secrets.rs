@@ -98,8 +98,10 @@ pub(super) fn masked_secret(line: &str) -> Option<String> {
     }
     for (eq, _) in line.match_indices('=') {
         let name_start = line[..eq]
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .map_or(0, |i| i + 1);
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map_or(0, |(i, c)| i + c.len_utf8());
         let name = &line[name_start..eq];
         if !name.is_empty()
             && !name.chars().any(|c| c.is_ascii_lowercase())
@@ -180,6 +182,36 @@ pub(super) fn secret_rules(fields: &[Field], out: &mut Vec<Finding>) {
 mod tests {
     use super::*;
     use crate::report_document::lint::testkit::*;
+
+    #[test]
+    fn a_multibyte_character_before_an_equals_sign_is_read_whole() {
+        assert_eq!(masked_secrets("\u{FFFD}=x"), None);
+        assert_eq!(masked_secrets("ä=x é=y"), None);
+        assert_eq!(
+            masked_secrets("\u{FFFD}AWS_SECRET_ACCESS_KEY=abcd1234"),
+            Some("\u{FFFD}AWS_SECRET_ACCESS_KEY=***".to_owned())
+        );
+    }
+
+    #[test]
+    fn no_multibyte_character_anywhere_breaks_the_masking() {
+        let lines = [
+            "db password: hunter2x",
+            "--token \"ab\\\"cd1234\" next",
+            "export AWS_SECRET_ACCESS_KEY=abcd1234",
+            "Authorization: Bearer abcd1234",
+            "curl https://user:s3cretpw@host/x",
+            "-----BEGIN RSA PRIVATE KEY-----",
+        ];
+        for line in lines {
+            for (at, _) in line.char_indices().chain([(line.len(), ' ')]) {
+                for wide in ['é', '\u{FFFD}', '日', '🙂'] {
+                    let probe = format!("{}{wide}{}", &line[..at], &line[at..]);
+                    let _ = masked_secrets(&probe);
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_literal_secret_is_a_warning_with_the_value_masked() {
