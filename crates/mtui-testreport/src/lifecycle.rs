@@ -1036,6 +1036,74 @@ mod ingest_tests {
         assert_eq!(drift_after_loading(ResponseTemplate::new(500)).await, None);
     }
 
+    #[tokio::test]
+    async fn a_changed_document_on_reload_still_checks_the_schema() {
+        let server = MockServer::start().await;
+        mount_document(&server).await;
+        let mut live: serde_json::Value =
+            serde_json::from_str(mtui_types::report_document::SCHEMA_JSON).unwrap();
+        live["title"] = serde_json::json!("changed upstream");
+        Mock::given(method("GET"))
+            .and(path("/schema"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(live))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_for(&server);
+        let mut report = obs_report(&config);
+
+        load_via_document(
+            &mut report,
+            &rrid(),
+            &config,
+            &dir.path().join("log"),
+            Some("\"prev\""),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert!(report.base().schema_drift.is_some());
+    }
+
+    /// The reload after a regenerate keeps the document first, so a `304`
+    /// costs no schema request.
+    #[tokio::test]
+    async fn not_modified_reload_does_not_fetch_the_schema() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/reports/{RRID_STR}")))
+            .respond_with(ResponseTemplate::new(304))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/schema"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(mtui_types::report_document::SCHEMA_JSON),
+            )
+            .expect(0)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_for(&server);
+        let mut report = obs_report(&config);
+
+        let err = load_via_document(
+            &mut report,
+            &rrid(),
+            &config,
+            &dir.path().join("log"),
+            Some("\"prev\""),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, LoadError::Failed(m) if m.contains("unchanged")));
+    }
+
     /// Mounts the v1 regenerate write path: `POST .../regenerate` accepted,
     /// `GET .../status` immediately `finished`.
     async fn mount_v1_regenerate_finished(server: &MockServer) {
