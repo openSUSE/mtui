@@ -66,6 +66,7 @@ pool_stale_age = 19
 pi_autolock = false
 wait = 20
 wait_poll = 21
+lease_age = 1210
 
 [mcp]
 max_output_bytes = 22

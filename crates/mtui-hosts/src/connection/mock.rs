@@ -102,6 +102,21 @@ pub enum MockEvent {
     Sftp(MockSftpOp),
 }
 
+/// A change another actor makes to a file just before an SFTP op, see
+/// [`MockConnection::with_plant_before`]: `None` contents deletes the file.
+#[derive(Debug, Clone)]
+struct Plant {
+    trigger: MockSftpOp,
+    /// Matching ops still to let through before this one fires.
+    skip: usize,
+    path: PathBuf,
+    contents: Option<Vec<u8>>,
+    mtime: Option<u64>,
+}
+
+/// Source of [`MockConnection::conn_id`]s.
+static NEXT_CONN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// A scriptable, in-memory [`Connection`] implementation for tests.
 ///
 /// Construct with [`MockConnection::new`], script responses with the `with_*`
@@ -182,8 +197,24 @@ pub struct MockConnection {
     files: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
     /// Canned symlink targets keyed by remote path (for `readlink`).
     links: HashMap<PathBuf, String>,
-    /// See [`with_mtime`](Self::with_mtime).
-    mtimes: HashMap<PathBuf, u64>,
+    /// See [`with_mtime`](Self::with_mtime). Shared, so a `touch` or a
+    /// rename on one clone is seen by every other.
+    mtimes: Arc<Mutex<HashMap<PathBuf, u64>>>,
+    /// See [`with_host_time`](Self::with_host_time).
+    host_time: Option<Arc<Mutex<u64>>>,
+    /// See [`with_failing_touch`](Self::with_failing_touch).
+    touch_fails: bool,
+    /// See [`with_blocking_command`](Self::with_blocking_command).
+    block_command: Option<(String, Arc<tokio::sync::Notify>)>,
+    /// See [`with_plant_before`](Self::with_plant_before).
+    plants: Arc<Mutex<Vec<Plant>>>,
+    /// This handle's identity: plain `Clone` keeps it, `clone_box` mints a new
+    /// one, as a real clone opens its own transport.
+    conn_id: u64,
+    /// Every command run, with the id of the handle that ran it.
+    issued_on: Arc<Mutex<Vec<(u64, String)>>>,
+    /// See [`with_panic_on_run`](Self::with_panic_on_run).
+    panic_on_run: Option<(String, usize)>,
     /// Size attribute the server reports for `sftp_read_capped`, overriding the
     /// stored length; `None` models a server that omits it.
     size_attrs: HashMap<PathBuf, Option<u64>>,
@@ -260,7 +291,14 @@ impl MockConnection {
             listings: HashMap::new(),
             files: Arc::new(Mutex::new(HashMap::new())),
             links: HashMap::new(),
-            mtimes: HashMap::new(),
+            mtimes: Arc::new(Mutex::new(HashMap::new())),
+            host_time: None,
+            touch_fails: false,
+            block_command: None,
+            plants: Arc::new(Mutex::new(Vec::new())),
+            conn_id: NEXT_CONN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            issued_on: Arc::new(Mutex::new(Vec::new())),
+            panic_on_run: None,
             size_attrs: HashMap::new(),
             sftp_remove_fails: false,
             sftp_remove_not_found: false,
@@ -625,9 +663,158 @@ impl MockConnection {
     /// Scripts the modification time (Unix seconds) `sftp_mtime` reports for
     /// `path`. An existing file without one reports no modification time.
     #[must_use]
-    pub fn with_mtime(mut self, path: impl Into<PathBuf>, secs: u64) -> Self {
-        self.mtimes.insert(path.into(), secs);
+    pub fn with_mtime(self, path: impl Into<PathBuf>, secs: u64) -> Self {
+        self.set_mtime(path, secs);
         self
+    }
+
+    /// Sets `path`'s modification time on every clone of this mock.
+    pub fn set_mtime(&self, path: impl Into<PathBuf>, secs: u64) {
+        self.mtimes
+            .lock()
+            .expect("mock mtimes lock")
+            .insert(path.into(), secs);
+    }
+
+    /// The modification time `path` currently reports, if any.
+    #[must_use]
+    pub fn mtime_of(&self, path: impl AsRef<Path>) -> Option<u64> {
+        self.mtimes
+            .lock()
+            .expect("mock mtimes lock")
+            .get(path.as_ref())
+            .copied()
+    }
+
+    /// Gives the host a clock reading `secs`: `date +%s` answers it, and
+    /// `touch -c -m -- <paths>` stamps it on each existing path.
+    #[must_use]
+    pub fn with_host_time(mut self, secs: u64) -> Self {
+        self.host_time = Some(Arc::new(Mutex::new(secs)));
+        self
+    }
+
+    /// Moves the host clock of [`with_host_time`](Self::with_host_time).
+    ///
+    /// # Panics
+    /// When the mock has no host clock.
+    pub fn set_host_time(&self, secs: u64) {
+        *self
+            .host_time
+            .as_ref()
+            .expect("mock has a host clock")
+            .lock()
+            .expect("mock host time lock") = secs;
+    }
+
+    /// Makes `touch` exit 1 without stamping anything: a host whose `touch`
+    /// cannot set a modification time.
+    #[must_use]
+    pub fn with_failing_touch(mut self) -> Self {
+        self.touch_fails = true;
+        self
+    }
+
+    /// Makes `command` block until `gate` is notified: a long operation in
+    /// flight on this connection.
+    #[must_use]
+    pub fn with_blocking_command(
+        mut self,
+        command: impl Into<String>,
+        gate: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        self.block_command = Some((command.into(), gate));
+        self
+    }
+
+    /// Changes `path` once, just before the first SFTP op equal to `trigger`:
+    /// another actor's write (`Some` contents, and `mtime` when given) or
+    /// removal (`None`) landing between two of the caller's steps.
+    #[must_use]
+    pub fn with_plant_before(
+        self,
+        trigger: MockSftpOp,
+        path: impl Into<PathBuf>,
+        contents: Option<Vec<u8>>,
+        mtime: Option<u64>,
+    ) -> Self {
+        self.with_plant_before_nth(trigger, 1, path, contents, mtime)
+    }
+
+    /// [`with_plant_before`](Self::with_plant_before), firing just before the
+    /// `nth` (1-based) SFTP op equal to `trigger` instead of the first.
+    #[must_use]
+    pub fn with_plant_before_nth(
+        self,
+        trigger: MockSftpOp,
+        nth: usize,
+        path: impl Into<PathBuf>,
+        contents: Option<Vec<u8>>,
+        mtime: Option<u64>,
+    ) -> Self {
+        self.plants.lock().expect("mock plants lock").push(Plant {
+            trigger,
+            skip: nth.saturating_sub(1),
+            path: path.into(),
+            contents,
+            mtime,
+        });
+        self
+    }
+
+    /// Panics on the `nth` (1-based) run of `command`, outside every mock
+    /// lock: a renewal that blows up.
+    #[must_use]
+    pub fn with_panic_on_run(mut self, command: impl Into<String>, nth: usize) -> Self {
+        self.panic_on_run = Some((command.into(), nth));
+        self
+    }
+
+    /// This handle's identity; see [`commands_on`](Self::commands_on).
+    #[must_use]
+    pub fn conn_id(&self) -> u64 {
+        self.conn_id
+    }
+
+    /// The commands run through the handle with id `id`, in order.
+    #[must_use]
+    pub fn commands_on(&self, id: u64) -> Vec<String> {
+        self.issued_on
+            .lock()
+            .expect("mock issued_on lock")
+            .iter()
+            .filter(|(on, _)| *on == id)
+            .map(|(_, c)| c.clone())
+            .collect()
+    }
+
+    /// Answers the host-clock commands of [`with_host_time`](Self::with_host_time).
+    fn host_clock_command(&self, command: &str) -> Option<CommandLog> {
+        let now = *self
+            .host_time
+            .as_ref()?
+            .lock()
+            .expect("mock host time lock");
+        if command == "date +%s" {
+            return Some(CommandLog::new(command, format!("{now}\n"), "", 0, 0));
+        }
+        let paths = command.strip_prefix("touch -c -m -- ")?;
+        if self.touch_fails {
+            return Some(CommandLog::new(
+                command,
+                "",
+                "touch: setting times: Operation not permitted\n",
+                1,
+                0,
+            ));
+        }
+        let files = self.files.lock().expect("mock files lock");
+        for path in paths.split(' ').map(PathBuf::from) {
+            if files.contains_key(&path) {
+                self.set_mtime(path, now);
+            }
+        }
+        Some(CommandLog::new(command, "", "", 0, 0))
     }
 
     /// Scripts a directory `path` to raise [`HostError::SftpNotFound`] from
@@ -718,6 +905,35 @@ impl MockConnection {
     }
 
     fn record_sftp(&self, op: MockSftpOp) {
+        let fired: Vec<Plant> = {
+            let mut plants = self.plants.lock().expect("mock plants lock");
+            let (fired, kept) = plants
+                .drain(..)
+                .partition(|p| p.trigger == op && p.skip == 0);
+            *plants = kept;
+            for p in plants.iter_mut().filter(|p| p.trigger == op) {
+                p.skip -= 1;
+            }
+            fired
+        };
+        for plant in fired {
+            let mut files = self.files.lock().expect("mock files lock");
+            match plant.contents {
+                Some(contents) => {
+                    files.insert(plant.path.clone(), contents);
+                    if let Some(secs) = plant.mtime {
+                        self.set_mtime(plant.path, secs);
+                    }
+                }
+                None => {
+                    files.remove(&plant.path);
+                    self.mtimes
+                        .lock()
+                        .expect("mock mtimes lock")
+                        .remove(&plant.path);
+                }
+            }
+        }
         self.events
             .lock()
             .expect("mock events lock")
@@ -936,8 +1152,10 @@ impl Connection for MockConnection {
 
     fn clone_box(&self) -> Box<dyn Connection> {
         // The clone shares scripted state via `Arc`, so a lock built from it
-        // force-unlocks against the same mock.
-        Box::new(self.clone())
+        // force-unlocks against the same mock; only its identity is new.
+        let mut clone = self.clone();
+        clone.conn_id = NEXT_CONN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::new(clone)
     }
 
     async fn run(&mut self, command: &str) -> Result<CommandLog> {
@@ -947,12 +1165,23 @@ impl Connection for MockConnection {
             let mut issued = self.issued.lock().expect("mock issued lock");
             let runs = issued.iter().filter(|c| *c == command).count();
             issued.push(command.to_owned());
+            self.issued_on
+                .lock()
+                .expect("mock issued_on lock")
+                .push((self.conn_id, command.to_owned()));
             self.events
                 .lock()
                 .expect("mock events lock")
                 .push(MockEvent::Command(command.to_owned()));
             runs + 1
         };
+
+        if let Some((on, nth)) = &self.panic_on_run
+            && on == command
+            && runs == *nth
+        {
+            panic!("mock: scripted panic on run {runs} of {command}");
+        }
 
         if !self.run_delay.is_zero() {
             tokio::time::sleep(self.run_delay).await;
@@ -962,6 +1191,16 @@ impl Connection for MockConnection {
             && on == command
         {
             token.cancel();
+        }
+
+        if let Some((on, gate)) = &self.block_command
+            && on == command
+        {
+            gate.notified().await;
+        }
+
+        if let Some(log) = self.host_clock_command(command) {
+            return Ok(log);
         }
 
         // A fresh value per probe models a host that actually rebooted.
@@ -1296,7 +1535,7 @@ impl Connection for MockConnection {
                 path: path.display().to_string(),
             });
         }
-        Ok(self.mtimes.get(path).copied())
+        Ok(self.mtime_of(path))
     }
 
     async fn sftp_session(&mut self) -> Result<Box<dyn SftpSession + '_>> {

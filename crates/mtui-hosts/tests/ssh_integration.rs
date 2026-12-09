@@ -1982,6 +1982,44 @@ async fn lock_reaps_stale_foreign_lock_over_sftp() {
     )
     .unwrap();
     assert!(line.contains(":alice:"), "now owned by alice: {line}");
+    let reap_mutex = format!("{TARGET_LOCK_PATH}.reap");
+    assert!(
+        !fs.lock().await.files.contains_key(&reap_mutex),
+        "the reap mutex is released"
+    );
+}
+
+#[tokio::test]
+async fn a_fresh_reap_mutex_makes_the_reaper_back_off_over_sftp() {
+    let fs = SharedFs::default();
+    let reap_mutex = format!("{TARGET_LOCK_PATH}.reap");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    {
+        let mut fs = fs.lock().await;
+        fs.files
+            .insert(TARGET_LOCK_PATH.to_owned(), b"1:bob:4242".to_vec());
+        fs.files
+            .insert(reap_mutex.clone(), b"reap carol x-1-1\n".to_vec());
+        fs.mtimes
+            .insert(reap_mutex.clone(), u32::try_from(now - 10).unwrap());
+    }
+    let port = start_server(fs.clone()).await;
+    let conn = connect(port, CommandTimeout::from_secs(5)).await;
+    let mut lock = TargetLock::new(Box::new(conn), &lock_config("alice"));
+
+    assert!(
+        !lock.try_claim("mtui operation").await.expect("try_claim"),
+        "another reaper is at work"
+    );
+    let fs = fs.lock().await;
+    assert_eq!(
+        fs.files.get(TARGET_LOCK_PATH).map(Vec::as_slice),
+        Some(&b"1:bob:4242"[..])
+    );
+    assert!(fs.files.contains_key(&reap_mutex));
 }
 
 #[tokio::test]

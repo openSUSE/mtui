@@ -665,6 +665,11 @@ expression: pretty
           "description": "cap the number of rows after --offset (0 = all)",
           "type": "integer"
         },
+        "mine": {
+          "default": false,
+          "description": "only the hosts whose operation lock or pool claim your user holds, with each lease's state; implies --free",
+          "type": "boolean"
+        },
         "name": {
           "description": "hostname glob, e.g. 'whale-*' or '*.qam.suse.cz'",
           "type": "string"
@@ -1797,6 +1802,11 @@ expression: pretty
       "properties": {
         "all_templates": {
           "description": "Act on every loaded template; omitted, this command never implicitly fans out; refused headlessly with several",
+          "type": "boolean"
+        },
+        "expired": {
+          "default": false,
+          "description": "Remove your user's expired leases (operation locks and pool claims) on the -t hosts, or on every refhost when none is given",
           "type": "boolean"
         },
         "force": {

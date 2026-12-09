@@ -10,6 +10,21 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- Operation locks and pool claims carry a lease, `lease=<instance>` as the
+  comment's last word, renewed every `[lock] lease_age / 5` seconds by a
+  `touch` on the host (new key, default 900; `0` turns leasing off). A lease
+  unrenewed for longer, by the host's clock, is expired: your user's expired
+  leases are reaped when met, while another user's is only reported, until
+  its timestamp passes `stale_age`. A live lease is never reaped by a
+  release that reads leases; older releases still reap by timestamp past
+  `stale_age`. A reap runs under a `<lockfile>.reap` mutex file and removes
+  the lock in place. A leased operation lock belongs to its process, not
+  its PID. New `list_refhosts --mine` and `unlock --expired`; `whoami` says
+  whether leases are on, and `config show` lists `lock_lease_age`
+  (read-only). MCP: `list_refhosts` gains `mine`, `unlock` gains `expired`,
+  and each `lock_holder` / `pool_holder` gains `lease`, `renewed_secs_ago`,
+  `instance`, `mine` and `this_process`.
+
 - `report_check` warns `host-unaccounted` on the manual workflow when the
   report directory holds an install log `<host>.log`, which `commit`
   uploads, for a host that no `testing.install.checks` row and no

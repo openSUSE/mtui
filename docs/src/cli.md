@@ -279,6 +279,9 @@ Options:
   -p, --pool
           Remove the pool claim instead of the zypper/operation lock
 
+      --expired
+          Remove your user's expired leases (operation locks and pool claims) on the -t hosts, or on every refhost when none is given
+
   -h, --help
           Print help
 ```
@@ -1279,6 +1282,9 @@ Options:
 
       --free
           also probe live operation-lock and pool-claim state (connects to each shown host; --offset/--limit window first)
+
+      --mine
+          only the hosts whose operation lock or pool claim your user holds, with each lease's state; implies --free
 
   -v, --verbose
           include addons in the output

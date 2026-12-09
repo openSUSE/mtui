@@ -287,6 +287,14 @@ where
 /// is gone. `0` ("unbounded") is not floored.
 const MIN_MCP_AUDIT_LOG_MAX_BYTES: u64 = 4096;
 
+/// The default `[lock] lease_age`, in seconds; also the lease length a process
+/// with leasing off assumes when it judges another process's lease.
+pub const DEFAULT_LOCK_LEASE_AGE: u64 = 900;
+
+/// Floor under a non-zero `[lock] lease_age`, so the renewal cadence (a fifth
+/// of it) stays above a few seconds.
+const MIN_LEASE_AGE: u64 = 60;
+
 // -- Serde section structs (mirror the TOML tables) --------------------------
 
 /// `[mtui]` table.
@@ -419,6 +427,7 @@ pub(crate) struct LockSection {
     pub pi_autolock: Option<bool>,
     pub wait: Option<u64>,
     pub wait_poll: Option<u64>,
+    pub lease_age: Option<u64>,
 }
 
 /// `[mcp]` table — `mtui-mcp` server behaviour.
@@ -545,6 +554,7 @@ impl RawConfig {
         take!(lock, pi_autolock);
         take!(lock, wait);
         take!(lock, wait_poll);
+        take!(lock, lease_age);
         take!(mcp, max_output_bytes);
         take!(mcp, max_input_bytes);
         take!(mcp, max_request_bytes);
@@ -732,6 +742,11 @@ pub struct Config {
     pub lock_wait: u64,
     /// Poll interval (seconds) while waiting for a busy pool lock to free.
     pub lock_wait_poll: u64,
+    /// Lease length (seconds) of the remote locks this process holds: renewed
+    /// every fifth of it, and expired once the lockfile has not been renewed
+    /// for longer, by the host's clock. `0` disables leasing; `1`–`59` read as
+    /// `60`.
+    pub lock_lease_age: u64,
 
     // [mcp]
     /// Upper bound (bytes) on a single `mtui-mcp` tool result, truncated at the
@@ -876,6 +891,7 @@ impl Default for Config {
             lock_pi_autolock: true,
             lock_wait: 0,
             lock_wait_poll: 15,
+            lock_lease_age: DEFAULT_LOCK_LEASE_AGE,
             mcp_max_output_bytes: 100_000,
             mcp_max_input_bytes: 10_000_000,
             mcp_max_request_bytes: 10_000_000,
@@ -1099,6 +1115,10 @@ impl Config {
                 "lock_wait_poll",
                 d.lock_wait_poll
             ),
+            lock_lease_age: match raw.lock.lease_age.unwrap_or(d.lock_lease_age) {
+                0 => 0,
+                secs => secs.max(MIN_LEASE_AGE),
+            },
             mcp_max_output_bytes: raw.mcp.max_output_bytes.unwrap_or(d.mcp_max_output_bytes),
             mcp_max_input_bytes: raw.mcp.max_input_bytes.unwrap_or(d.mcp_max_input_bytes),
             mcp_max_request_bytes: raw.mcp.max_request_bytes.unwrap_or(d.mcp_max_request_bytes),
@@ -1531,6 +1551,20 @@ pub(crate) mod tests {
         assert!(!c.lock_pi_autolock);
         assert_eq!(c.lock_wait, 30);
         assert_eq!(c.lock_wait_poll, 5);
+    }
+
+    #[test]
+    fn lock_lease_age_defaults_disables_and_floors() {
+        assert_eq!(Config::default().lock_lease_age, 900);
+        let read = |toml_text: &str| {
+            Config::from_raw(toml::from_str::<RawConfig>(toml_text).unwrap()).lock_lease_age
+        };
+        assert_eq!(read(""), 900);
+        assert_eq!(read("[lock]\nlease_age = 0\n"), 0);
+        assert_eq!(read("[lock]\nlease_age = 1\n"), 60);
+        assert_eq!(read("[lock]\nlease_age = 59\n"), 60);
+        assert_eq!(read("[lock]\nlease_age = 60\n"), 60);
+        assert_eq!(read("[lock]\nlease_age = 1200\n"), 1200);
     }
 
     #[test]

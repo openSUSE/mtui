@@ -78,6 +78,7 @@ impl Command for ListLocks {
                 comment: row.comment,
                 sibling: row.sibling,
                 invalid: row.invalid,
+                lease: row.lease,
             };
             rows.push((name.clone(), target.system().clone(), status));
         }

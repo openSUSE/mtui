@@ -432,6 +432,62 @@ be read (missing, a timeout) names nothing and never fails the connect.
 The leftover warnings at teardown read only what the session recorded and run
 nothing on the host; the history check at attach runs that one `tail`.
 
+### Leases
+
+Every operation lock and pool claim mtui writes carries a lease: the comment's
+last word is `lease=<instance>`, the per-process id `whoami` prints, so the
+line still reads as `timestamp:user:pid[:comment]` to every older release. One
+task per process renews all of them every `[lock] lease_age / 5` seconds (three
+minutes by default) by running `touch -c -m` on the host, so the host stamps its
+own clock and the line's bytes never change. It runs on its own connection,
+outside every session and update, so a two-hour update keeps its lock. A host
+where `touch` fails gets unleased lines instead.
+
+A leased line is **live** while its file was modified within `[lock]
+lease_age` by the host's clock (`date +%s` on the host minus the file's
+modification time; the local clock is never used), **expired** after that, and
+**unknown** when either cannot be read. Every mtui that reads leases judges a
+leased line this way, also one run with `lease_age = 0`, which assumes the
+default 900 s length. A live lease is never reaped, whatever its timestamp. An
+unknown one falls to the timestamp rule below, and when the file's
+modification time is known it must also be older than `stale_age` /
+`pool_stale_age` by the local clock. An expired lease of your user's, from any
+of your other processes, is reaped at the usual points (connect, `lock` waits,
+pool claims) when `reap_stale` / `pool_reap_stale` is on, by a process that
+leases itself; one with `lease_age = 0` never reaps a lease early. Another user's
+expired lease is only reported: `lease expired` in `list_refhosts --free` and
+`list_locks`, and the contention message points at `unlock --force`, because a
+suspended laptop or a dropped VPN looks the same; it is reaped only once its
+timestamp is past `stale_age` / `pool_stale_age`. An unleased line (an older
+release's, or one written with `lease_age = 0`) keeps that timestamp rule alone.
+
+**The lease protects a hold only from processes that judge leases.** Renewal
+touches the file's modification time and never rewrites the line, so the
+timestamp inside stays the time the lock was taken. A release without leasing
+judges every line by that timestamp and reaps it once it is past its own
+`stale_age` / `pool_stale_age` (one day by
+default), however recently it was renewed. On a fleet that still has such
+processes, an operation or claim held longer than that stale age can be reaped
+under you, exactly as before leases existed. For such a long hold, raise
+`stale_age` / `pool_stale_age` on every process that shares the fleet; a lease
+alone does not cover it.
+
+A leased operation lock belongs to its user and instance, not its PID, so equal
+PIDs in two containers no longer collide. Reapers take turns under the
+exclusive mutex file `<lockfile>.reap`: a reap re-reads the lock under it and
+removes it in place only if its bytes and modification time are still those it
+judged, so the lock's path is never free while a reaper works on it. A mutex
+left by a reaper that died, or by a reap cut short (an `unlock --expired` sweep
+past its deadline or cancelled, or an MCP job hard-aborted mid-reap), holds off
+every other reaper on that host until it is cleared after 300 seconds by the
+host's clock, and that reap is retried later. Older releases and `unlock --force` ignore the
+mutex.
+
+`list_refhosts --mine` lists the refhosts whose lock or claim your user holds,
+with each lease's state, without attaching anything. `unlock --expired`
+removes your user's expired leases on the `-t` hosts, or on every refhost, and
+prints each line it removed.
+
 By default, `lock`/`unlock` act on the whole active template's hosts; pass
 `-t <host>` (repeatable) to scope either to a subset. Plain `unlock` releases
 only the operation lock **this session took**: a lock it never took — another

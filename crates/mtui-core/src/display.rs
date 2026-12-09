@@ -56,6 +56,8 @@ pub struct LockStatus {
     /// The lock file exists but is empty or unparseable; renders instead of an
     /// owner.
     pub(crate) invalid: bool,
+    /// The line's lease state; `None` for an unleased line.
+    pub(crate) lease: Option<mtui_hosts::LeaseState>,
 }
 
 /// Whether ANSI color escapes are emitted (`auto`/`always`/`never`); the active
@@ -325,6 +327,9 @@ impl CommandPromptDisplay {
             let mut line = format!("{hostname:20} {sys:20}: {since}");
             if !lock.comment.is_empty() {
                 line.push_str(&format!(" : {}", lock.comment));
+            }
+            if let Some(lease) = lock.lease {
+                line.push_str(&format!(" (lease {lease})"));
             }
             self.println(&line);
         } else {
@@ -867,6 +872,24 @@ mod tests {
         let out = rendered(&buf);
         assert!(out.contains("since now by me"));
         assert!(out.contains(": test comment"));
+    }
+
+    #[test]
+    fn list_locks_names_the_lease_state() {
+        let (mut d, buf) = buffered(ColorMode::Never);
+        let lock = LockStatus {
+            is_locked: true,
+            locked_by: "alice".to_owned(),
+            time: "then".to_owned(),
+            lease: Some(mtui_hosts::LeaseState::Expired),
+            ..Default::default()
+        };
+        d.list_locks("h", &system("SLES"), &lock);
+        assert!(
+            rendered(&buf).contains("since then by alice (lease expired)"),
+            "{}",
+            rendered(&buf)
+        );
     }
 
     #[test]

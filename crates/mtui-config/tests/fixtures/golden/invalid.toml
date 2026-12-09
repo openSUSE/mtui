@@ -46,6 +46,7 @@ watch_timeout = 0
 wait_poll = 0
 stale_age = 0
 wait = 0
+lease_age = 1
 
 [mcp]
 session_cap = 0

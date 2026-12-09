@@ -56,3 +56,52 @@ pub(crate) fn enabled_with(conn: MockConnection) -> Target {
         Box::new(conn),
     )
 }
+
+thread_local! {
+    static SINK: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+struct CaptureLayer;
+
+struct FieldVisitor(String);
+
+impl tracing::field::Visit for FieldVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, " {}={value:?}", field.name());
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureLayer {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        SINK.with(|s| {
+            if let Some(buf) = s.borrow_mut().as_mut() {
+                let mut v = FieldVisitor(String::new());
+                event.record(&mut v);
+                buf.push(v.0);
+            }
+        });
+    }
+}
+
+/// Every event emitted by `f` on this thread, all fields included. The
+/// subscriber is global and only the sink is thread-local, so a callsite first
+/// reached from another thread cannot be cached as disabled.
+pub(crate) async fn capture_events(f: impl std::future::Future<Output = ()>) -> String {
+    use tracing_subscriber::layer::SubscriberExt;
+    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| {
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::registry::Registry::default().with(CaptureLayer),
+        );
+    });
+    SINK.with(|s| *s.borrow_mut() = Some(Vec::new()));
+    f.await;
+    SINK.with(|s| s.borrow_mut().take())
+        .unwrap_or_default()
+        .join("\n")
+}
