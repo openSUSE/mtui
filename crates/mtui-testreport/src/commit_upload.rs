@@ -34,16 +34,22 @@ pub fn is_install_log_name(name: &str) -> bool {
     name.ends_with(".log") && name != CHECKERS_LOG
 }
 
-/// Whether `<report_wd>/<install_logs>/` holds an install log, read as
-/// [`collect_artifacts`] reads it: absent or not a directory holds none.
+/// The install logs [`collect_artifacts`] finds in `<report_wd>/<install_logs>/`,
+/// by name, sorted.
 ///
 /// # Errors
 ///
 /// The [`CollectError`] [`collect_artifacts`] would stop on in that directory.
-pub fn has_install_log(report_wd: &Path, install_logs: &Path) -> Result<bool, CollectError> {
+pub fn install_log_names(
+    report_wd: &Path,
+    install_logs: &Path,
+) -> Result<Vec<String>, CollectError> {
     let mut by_name = BTreeMap::new();
     collect_dir(&report_wd.join(install_logs), &mut by_name, &mut Vec::new())?;
-    Ok(by_name.keys().any(|name| is_install_log_name(name)))
+    Ok(by_name
+        .into_keys()
+        .filter(|name| is_install_log_name(name))
+        .collect())
 }
 
 /// The artifacts [`collect_artifacts`] found: `files` in upload order (sorted
@@ -305,16 +311,27 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let wd = tmp.path();
         let logs = Path::new("install_logs");
-        assert!(!has_install_log(wd, logs).unwrap(), "absent");
+        assert!(install_log_names(wd, logs).unwrap().is_empty(), "absent");
         write(wd, "install_logs", b"not a directory");
-        assert!(!has_install_log(wd, logs).unwrap(), "not a directory");
+        assert!(
+            install_log_names(wd, logs).unwrap().is_empty(),
+            "not a directory"
+        );
         std::fs::remove_file(wd.join("install_logs")).unwrap();
         write(wd, "install_logs/checkers.log", b"c");
         write(wd, "install_logs/notes.txt", b"n");
         write(wd, "results/h2.log", b"r");
-        assert!(!has_install_log(wd, logs).unwrap(), "no install log name");
+        assert!(
+            install_log_names(wd, logs).unwrap().is_empty(),
+            "no install log name"
+        );
         write(wd, "install_logs/h1.log", b"a");
-        assert!(has_install_log(wd, logs).unwrap());
+        assert_eq!(install_log_names(wd, logs).unwrap(), ["h1.log"]);
+        write(wd, "install_logs/h0.suse.de.log", b"a");
+        assert_eq!(
+            install_log_names(wd, logs).unwrap(),
+            ["h0.suse.de.log", "h1.log"]
+        );
     }
 
     #[test]

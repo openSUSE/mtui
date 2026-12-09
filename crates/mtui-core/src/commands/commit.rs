@@ -437,10 +437,10 @@ mod tests {
         );
         assert!(out.contains("artifact h1.log: new"), "{out}");
         assert!(out.contains("legacy log view may lag"), "{out}");
-        // The verdict and the manual workflow's two sections.
+        // The verdict and the manual workflow's two sections; nothing names h1.
         assert!(
             out.lines()
-                .any(|l| l == "report_check: 3 errors, 0 warnings"),
+                .any(|l| l == "report_check: 3 errors, 1 warnings"),
             "{out}"
         );
     }

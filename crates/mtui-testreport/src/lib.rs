@@ -25,7 +25,7 @@ pub use authoring::overview::openqa_extra_from_overview;
 pub use authoring::{ChecksScope, author_document};
 pub use commit_upload::{
     CHECKERS_LOG, CollectError, Collected, CommitReport, CommitUploadError, RESULTS_DIR,
-    collect_artifacts, has_install_log, is_install_log_name, upload_current,
+    collect_artifacts, install_log_names, is_install_log_name, upload_current,
 };
 pub use document_refresh::{RefreshError, Refreshed, refresh_document};
 pub use export::{

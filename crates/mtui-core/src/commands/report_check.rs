@@ -9,10 +9,12 @@ use clap::{Arg, ArgAction, ArgMatches};
 use mtui_datasources::teregen::{
     ArtifactEntry, ArtifactOrigin, DocumentFetch, TeregenV2, TeregenV2Error, UPLOADS_DIR,
 };
-use mtui_testreport::{CollectError, has_install_log, is_install_log_name};
+use mtui_testreport::{CollectError, install_log_names, is_install_log_name};
 use mtui_types::Workflow;
 use mtui_types::hostlog::Build;
-use mtui_types::report_document::check::{Finding, FindingCode, Tally, check, install_log_finding};
+use mtui_types::report_document::check::{
+    Finding, FindingCode, Tally, check, host_unaccounted_findings, install_log_finding,
+};
 use mtui_types::report_document::lint::{LintPolicy, QuotedBlock, lint, quoted_blocks, same_host};
 use mtui_types::report_document::{IssueStatus, ReportDocument, Verdict};
 use serde::Serialize;
@@ -170,6 +172,7 @@ struct Outcome {
     etag: Option<String>,
     dirty: bool,
     log_blocks: LogBlocks,
+    not_evaluated: Vec<FindingCode>,
     listed: usize,
     omitted: Tally,
     findings: Vec<Finding>,
@@ -213,7 +216,7 @@ impl Command for ReportCheck {
                 .help(
                     "print one JSON object {ok, errors, warnings, notes, id, source, workflow, \
                      verdict, etag, dirty, log_blocks: {quoted, compared, not_compared, \
-                     reasons}, listed, omitted: {errors, warnings, notes}, findings: [{code, \
+                     reasons}, not_evaluated: [code], listed, omitted: {errors, warnings, notes}, findings: [{code, \
                      severity, pointer, message}]} for one template, at most 50 findings \
                      listed, errors first: with --json the command never fans out, so \
                      --all-templates is refused and, with several templates loaded, -T picks \
@@ -268,7 +271,12 @@ impl Command for ReportCheck {
                 if quoted > 0 {
                     blocks.skip(quoted, NotCompared::ServerCopy);
                 }
-                outcome(&doc, source, workflow, (etag, dirty), blocks, findings)
+                let mut checked = outcome(&doc, source, workflow, (etag, dirty), blocks, findings);
+                // The host logs `commit` uploads are only on this machine.
+                if workflow == Workflow::Manual {
+                    checked.not_evaluated.push(FindingCode::HostUnaccounted);
+                }
+                checked
             }
         };
         if args.get_flag("json") {
@@ -391,8 +399,9 @@ fn server_has_install_log(listed: &[ArtifactEntry]) -> bool {
 ///
 /// # Errors
 ///
-/// [`ReportCheckError`] when it records install checks and the directory
-/// cannot be read the way `commit` reads it.
+/// [`ReportCheckError`] when it records install checks and has no working
+/// directory, or when it records install checks or the workflow is manual
+/// and the directory cannot be read the way `commit` reads it.
 pub(crate) fn local_findings(
     session: &Session,
     doc: &ReportDocument,
@@ -445,11 +454,22 @@ fn local_check(
     findings.extend(local_lint(session, doc)?);
     let (protocol, blocks) = protocol_findings(session, doc)?;
     findings.extend(protocol);
-    if needs_install_log(doc) {
-        let wd = report_dir(session).ok_or(ReportCheckError::NoWorkingDirectory)?;
-        let present = has_install_log(wd, &session.config.install_logs)
-            .map_err(ReportCheckError::InstallLogs)?;
-        findings.extend(install_log_finding(doc, present));
+    let manual = session.metadata().workflow() == Workflow::Manual;
+    if needs_install_log(doc) || manual {
+        let logs = match report_dir(session) {
+            Some(wd) => install_log_names(wd, &session.config.install_logs)
+                .map_err(ReportCheckError::InstallLogs)?,
+            None if needs_install_log(doc) => return Err(ReportCheckError::NoWorkingDirectory),
+            None => Vec::new(),
+        };
+        if needs_install_log(doc) {
+            findings.extend(install_log_finding(doc, !logs.is_empty()));
+        }
+        // Only the manual export names an install log `<host>.log`.
+        if manual {
+            let hosts: Vec<&str> = logs.iter().filter_map(|n| n.strip_suffix(".log")).collect();
+            findings.extend(host_unaccounted_findings(doc, &hosts));
+        }
     }
     Ok((findings, blocks))
 }
@@ -660,6 +680,7 @@ fn outcome(
         etag: etag.map(|e| one_line(&e, Some(MESSAGE_LIMIT))),
         dirty,
         log_blocks,
+        not_evaluated: Vec::new(),
         listed: findings.len(),
         omitted: Tally {
             errors: tally.errors - shown.errors,
@@ -693,6 +714,12 @@ fn text_lines(o: &Outcome) -> Vec<String> {
              here lacks them"
                 .to_owned(),
         );
+    }
+    for code in &o.not_evaluated {
+        lines.push(format!(
+            "note: {code} not evaluated: the install logs commit uploads are read from the local \
+             report directory only; run report_check without --source server"
+        ));
     }
     for f in &o.findings {
         lines.push(format!(
@@ -907,6 +934,7 @@ mod tests {
         assert_eq!(out["workflow"], "manual");
         assert_eq!(out["verdict"], "PASSED");
         assert_eq!(out["etag"], "\"e1\"");
+        assert_eq!(out["not_evaluated"], json!([]));
         assert_eq!(out["findings"], json!([]));
     }
 
@@ -988,7 +1016,7 @@ mod tests {
     #[tokio::test]
     async fn a_local_check_without_an_install_log_warns() {
         let (mut s, buf, wd) = session_with_protocol(&finished_manual()).await;
-        std::fs::remove_file(wd.path().join("install_logs/h1.log")).unwrap();
+        std::fs::remove_file(wd.path().join(host_log(HOST))).unwrap();
         run(&mut s, &["--json"]).await.unwrap();
         let out = json_out(&buf);
         assert_eq!(out["ok"], true);
@@ -1471,6 +1499,167 @@ mod tests {
         assert!(lines[1].starts_with("note: the loaded document has edits not yet committed"));
     }
 
+    /// Where the manual export writes `host`'s install log.
+    fn host_log(host: &str) -> String {
+        format!("install_logs/{host}.log")
+    }
+
+    const STAND_IN: &str = "stand-in.suse.de";
+
+    /// The `host-unaccounted` messages of a `--json` reply.
+    fn unaccounted(out: &Value) -> Vec<&str> {
+        out["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["code"] == "host-unaccounted")
+            .map(|f| f["message"].as_str().unwrap())
+            .collect()
+    }
+
+    /// A manual install log of a host neither a check row nor a tester field
+    /// names is a warning; naming the host in a comment clears it. Mutation
+    /// caught: not reading the install logs, or not judging them.
+    #[tokio::test]
+    async fn an_install_log_of_a_host_the_report_never_names_warns() {
+        let (mut s, buf, wd) = session_with_protocol(&finished_manual()).await;
+        std::fs::write(wd.path().join(host_log(STAND_IN)), "log").unwrap();
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = json_out(&buf);
+        assert_eq!((&out["ok"], &out["warnings"]), (&json!(true), &json!(1)));
+        let found = unaccounted(&out);
+        assert_eq!(found.len(), 1, "{out}");
+        assert!(
+            found[0].starts_with("stand-in.suse.de: commit uploads"),
+            "{out}"
+        );
+
+        let mut v = finished_manual();
+        let comment = v["testing"]["regression"]["comment"].as_str().unwrap();
+        v["testing"]["regression"]["comment"] =
+            json!(format!("stand-in: re-ran the rollback\n\n{comment}"));
+        let (mut s, buf, wd) = session_with_protocol(&v).await;
+        std::fs::write(wd.path().join(host_log(STAND_IN)), "log").unwrap();
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = json_out(&buf);
+        assert_eq!(unaccounted(&out), Vec::<&str>::new(), "{out}");
+    }
+
+    /// [`finished_manual`] without install-check rows, so no install log is
+    /// owed, its x86_64 slot a stated gap instead.
+    fn manual_without_install_checks() -> Value {
+        let mut v = finished_manual();
+        v["testing"]["install"]["checks"] = json!([]);
+        v["testing"]["install"]["comment"] = json!(
+            "Not on host: SLES 15-SP6 x86_64 — no install check row, openQA install job \
+             1234567 ran; cover: none\n\
+             Not on host: SLES 15-SP6 aarch64 — no reference host; cover: none"
+        );
+        v
+    }
+
+    fn codes(out: &Value) -> Vec<&str> {
+        out["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["code"].as_str().unwrap())
+            .collect()
+    }
+
+    /// A manual report with no install-check rows still has its install logs
+    /// judged, and owes none. Mutations caught: judging them only when checks
+    /// are recorded, or not reading the directory without checks.
+    #[tokio::test]
+    async fn a_manual_report_without_install_checks_still_judges_its_logs() {
+        let (mut s, buf, wd) = session_with_protocol(&manual_without_install_checks()).await;
+        std::fs::write(wd.path().join(host_log(STAND_IN)), "log").unwrap();
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = json_out(&buf);
+        let found = unaccounted(&out);
+        assert_eq!(found.len(), 1, "{out}");
+        assert!(found[0].starts_with("stand-in.suse.de: "), "{out}");
+        assert!(!codes(&out).contains(&"no-install-log"), "{out}");
+    }
+
+    /// Without install checks a report with no working directory owes no log,
+    /// so there is nothing to read and the check runs. Mutation caught:
+    /// failing with `NoWorkingDirectory` whenever the directory is missing.
+    #[tokio::test]
+    async fn a_manual_report_without_install_checks_needs_no_working_directory() {
+        let (mut s, buf, _wd) = session_with_protocol(&manual_without_install_checks()).await;
+        s.metadata_mut().base_mut().path = None;
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = json_out(&buf);
+        assert_eq!(out["findings"], json!([]), "{out}");
+    }
+
+    /// Without install checks an install log `commit` could not collect still
+    /// fails the check. Mutation caught: skipping the read without checks.
+    #[tokio::test]
+    async fn a_manual_report_without_install_checks_fails_on_a_bad_log_name() {
+        let (mut s, buf, wd) = session_with_protocol(&manual_without_install_checks()).await;
+        std::fs::write(wd.path().join("install_logs/bad name!.log"), "x").unwrap();
+        let err = run(&mut s, &[]).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CommandError::ReportCheck(ReportCheckError::InstallLogs(
+                    CollectError::InvalidName { .. }
+                ))
+            ),
+            "{err:?}"
+        );
+        assert_eq!(buf.contents(), "");
+    }
+
+    /// The kernel export's install logs are named for openQA jobs, not hosts.
+    /// Mutation caught: judging install logs under every workflow.
+    #[tokio::test]
+    async fn a_kernel_install_log_is_no_host() {
+        let (mut s, buf, wd) = session_with_protocol(&finished_kernel()).await;
+        s.metadata_mut().base_mut().workflow = Workflow::Kernel;
+        std::fs::write(wd.path().join(host_log(STAND_IN)), "log").unwrap();
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = json_out(&buf);
+        assert_eq!(unaccounted(&out), Vec::<&str>::new(), "{out}");
+        assert_eq!(out["not_evaluated"], json!([]));
+    }
+
+    /// The server copy cannot see the local install logs, so it says it did
+    /// not judge them rather than reading silence as accounted. Mutation
+    /// caught: no `not_evaluated` entry, or no note line.
+    #[tokio::test]
+    async fn the_server_copy_says_it_did_not_judge_the_host_logs() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            ResponseTemplate::new(200).set_body_string(finished_auto().to_string()),
+        )
+        .await;
+        for (workflow, want) in [
+            (Workflow::Manual, json!(["host-unaccounted"])),
+            (Workflow::Auto, json!([])),
+        ] {
+            let (mut s, buf) = server_session(&server.uri()).await;
+            s.metadata_mut().base_mut().workflow = workflow;
+            let _ = run(&mut s, &["--source", "server", "--json"]).await;
+            assert_eq!(json_out(&buf)["not_evaluated"], want, "{workflow}");
+            let (mut s, buf) = server_session(&server.uri()).await;
+            s.metadata_mut().base_mut().workflow = workflow;
+            let _ = run(&mut s, &["--source", "server"]).await;
+            let note = "note: host-unaccounted not evaluated: the install logs commit uploads are \
+                        read from the local report directory only; run report_check without \
+                        --source server";
+            let out = buf.contents();
+            assert_eq!(
+                out.lines().any(|l| l == note),
+                workflow == Workflow::Manual,
+                "{workflow}: {out}"
+            );
+        }
+    }
+
     /// A manual session whose host ran [`protocol`], with `doc` loaded and an
     /// install log in place.
     async fn session_with_protocol(doc: &Value) -> (Session, Buffer, tempfile::TempDir) {
@@ -1522,7 +1711,7 @@ mod tests {
         base.workflow = Workflow::Manual;
         let wd = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(wd.path().join("install_logs")).unwrap();
-        std::fs::write(wd.path().join("install_logs/h1.log"), "log").unwrap();
+        std::fs::write(wd.path().join(host_log(HOST)), "log").unwrap();
         s.config.install_logs = "install_logs".into();
         s.metadata_mut().base_mut().path = Some(wd.path().join("log"));
         (s, buf, wd)

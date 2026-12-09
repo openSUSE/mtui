@@ -10,11 +10,12 @@ use std::fmt;
 use serde::ser::{Serialize, SerializeStruct, Serializer};
 use serde_json::Value;
 
+use super::lint::same_host;
 use super::testing::{
     KERNEL_BLOCK_BEGIN, KERNEL_BLOCK_END, OPENQA_AGGREGATED_UPDATES, OPENQA_ROW_RUNNING,
     OPENQA_SINGLE_INCIDENTS,
 };
-use super::{DocumentKind, InstallCheck, ReportDocument, Req, Verdict};
+use super::{DocumentKind, InstallCheck, ReportDocument, Req, Verdict, policy};
 use crate::enums::Workflow;
 
 /// How much a [`Finding`] weighs.
@@ -128,12 +129,14 @@ pub enum FindingCode {
     SecretInText,
     /// A bug id that is a placeholder, such as `bsc#TBD`.
     PlaceholderBugId,
+    /// A host with an install log that no check row and no tester-written field names.
+    HostUnaccounted,
 }
 
 impl FindingCode {
     /// Every code, errors first.
     #[cfg(test)]
-    const ALL: [Self; 36] = [
+    const ALL: [Self; 37] = [
         Self::Unanswered,
         Self::MissingSection,
         Self::Contradiction,
@@ -170,6 +173,7 @@ impl FindingCode {
         Self::UnshownScript,
         Self::SecretInText,
         Self::PlaceholderBugId,
+        Self::HostUnaccounted,
     ];
 
     /// The code's severity.
@@ -210,7 +214,8 @@ impl FindingCode {
             | Self::RollbackUnshown
             | Self::UnshownScript
             | Self::SecretInText
-            | Self::PlaceholderBugId => FindingSeverity::Warning,
+            | Self::PlaceholderBugId
+            | Self::HostUnaccounted => FindingSeverity::Warning,
             Self::SlotGapAccepted => FindingSeverity::Note,
         }
     }
@@ -255,6 +260,7 @@ impl FindingCode {
             Self::ReproducerUnshown => "reproducer-unshown",
             Self::SecretInText => "secret-in-text",
             Self::PlaceholderBugId => "placeholder-bug-id",
+            Self::HostUnaccounted => "host-unaccounted",
         }
     }
 }
@@ -592,6 +598,74 @@ pub fn install_log_finding(doc: &ReportDocument, has_install_log: bool) -> Optio
             "install checks are recorded but no install log was found",
         )
     })
+}
+
+/// The `host-unaccounted` warnings: one per host of `logged`, the hosts
+/// whose install log `commit` uploads, that neither a `testing.install.checks`
+/// row nor a tester-written field names.
+#[must_use]
+pub fn host_unaccounted_findings(doc: &ReportDocument, logged: &[&str]) -> Vec<Finding> {
+    let rows: Vec<&str> = doc
+        .testing
+        .install
+        .as_ref()
+        .map(|i| i.checks.iter().map(|c| c.refhost.as_str()).collect())
+        .unwrap_or_default();
+    let mut text = Vec::new();
+    if let Ok(value) = serde_json::to_value(doc) {
+        tester_text(&value, "", &mut text);
+    }
+    text.extend(
+        doc.issues
+            .values()
+            .filter(|i| i.new == Some(true))
+            .map(|i| i.title.clone()),
+    );
+    let words: Vec<&str> = text.iter().flat_map(|t| host_words(t)).collect();
+    logged
+        .iter()
+        .filter(|host| {
+            !rows.iter().any(|r| same_host(r, host)) && !words.iter().any(|w| same_host(w, host))
+        })
+        .map(|host| {
+            Finding::new(
+                FindingCode::HostUnaccounted,
+                "/testing/install/checks",
+                format!(
+                    "{host}: commit uploads its install log, but no testing.install.checks row \
+                     and no tester-written field names the host; add its row, or say in a \
+                     comment what it was used for"
+                ),
+            )
+        })
+        .collect()
+}
+
+/// Every string under `value`, at `pointer`, that a tester may edit.
+fn tester_text(value: &Value, pointer: &str, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) if policy::is_editable(pointer) => out.push(s.clone()),
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                tester_text(item, &format!("{pointer}/{i}"), out);
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map {
+                let key = key.replace('~', "~0").replace('/', "~1");
+                tester_text(item, &format!("{pointer}/{key}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The words of `text` that could be a host name: runs of letters, digits,
+/// `-`, `_` and `.`, without the dots that end or open a sentence.
+fn host_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        .map(|w| w.trim_matches('.'))
+        .filter(|w| !w.is_empty())
 }
 
 /// An `unanswered` finding for an owed field that is `null`.
@@ -1222,6 +1296,117 @@ mod tests {
         v["testing"]["install"]["checks"] = json!([]);
         assert_eq!(install_log_finding(&doc(&v), false), None);
         assert_eq!(install_log_finding(&doc(&finished_kernel()), false), None);
+    }
+
+    const STAND_IN: &str = "stand-in.suse.de";
+
+    /// The hosts `host_unaccounted_findings` warns about among `logged`.
+    fn unaccounted(v: &Value, logged: &[&str]) -> Vec<String> {
+        host_unaccounted_findings(&doc(v), logged)
+            .into_iter()
+            .map(|f| {
+                assert_eq!(
+                    (f.code, f.pointer.as_str()),
+                    (FindingCode::HostUnaccounted, "/testing/install/checks")
+                );
+                f.message
+            })
+            .collect()
+    }
+
+    fn warns_about(host: &str) -> String {
+        format!(
+            "{host}: commit uploads its install log, but no testing.install.checks row and no \
+             tester-written field names the host; add its row, or say in a comment what it was \
+             used for"
+        )
+    }
+
+    /// Mutation caught: no finding at all (the stub), or one per row-less
+    /// host whatever the fields say.
+    #[test]
+    fn a_logged_host_nothing_names_is_unaccounted() {
+        let v = value(MAXIMAL);
+        assert_eq!(unaccounted(&v, &[STAND_IN]), [warns_about(STAND_IN)]);
+    }
+
+    /// A row names its host in full or short, in any case. Mutation caught:
+    /// ignoring the rows, or comparing them byte for byte.
+    #[test]
+    fn a_host_with_a_check_row_is_accounted() {
+        let mut v = value(MAXIMAL);
+        v["testing"]["install"]["comment"] = json!("all fine");
+        for logged in ["host-x86-1.suse.de", "host-x86-1", "HOST-X86-1.suse.de"] {
+            assert_eq!(unaccounted(&v, &[logged]), Vec::<String>::new(), "{logged}");
+        }
+    }
+
+    /// Each kind of tester-written text accounts for the host, by its full
+    /// or its short name. Mutation caught: reading no field, or only some.
+    #[test]
+    fn a_host_named_only_in_a_tester_field_is_accounted() {
+        type Place = fn(&mut Value, &str);
+        let places: [(&str, Place); 5] = [
+            ("top comment", |v, t| v["comment"] = json!(t)),
+            ("install comment", |v, t| {
+                v["testing"]["install"]["comment"] = json!(t);
+            }),
+            ("regression comment", |v, t| {
+                v["testing"]["regression"]["comment"] = json!(t);
+            }),
+            ("issue comment", |v, t| {
+                v["issues"]["bsc#1234567"]["comment"] = json!(t);
+            }),
+            ("filed issue title", |v, t| {
+                v["issues"]["bsc#1234567"]["title"] = json!(t);
+            }),
+        ];
+        for (name, place) in places {
+            for text in [
+                "re-tested on stand-in.suse.de.",
+                "stand-in: used for the rollback",
+                "(STAND-IN.suse.de) ok",
+            ] {
+                let mut v = value(MAXIMAL);
+                place(&mut v, text);
+                assert_eq!(
+                    unaccounted(&v, &[STAND_IN]),
+                    Vec::<String>::new(),
+                    "{name}: {text}"
+                );
+            }
+        }
+    }
+
+    /// Text the pipeline writes is not the tester's account of the host.
+    /// Mutation caught: reading every string of the document.
+    #[test]
+    fn a_host_named_only_in_a_pipeline_field_is_unaccounted() {
+        let mut v = value(MAXIMAL);
+        let issue = v["issues"]["bsc#1234567"].as_object_mut().unwrap();
+        issue.remove("new");
+        issue.insert("title".to_owned(), json!("crash on stand-in.suse.de"));
+        assert_eq!(unaccounted(&v, &[STAND_IN]), [warns_about(STAND_IN)]);
+    }
+
+    /// A host name inside a longer word is not the host. Mutation caught: a
+    /// substring match.
+    #[test]
+    fn a_host_inside_another_word_is_not_named() {
+        for text in [
+            "re-tested on stand-in-2.suse.de",
+            "xstand-in.suse.de",
+            "stand-in_old",
+            "stand-ins",
+        ] {
+            let mut v = value(MAXIMAL);
+            v["comment"] = json!(text);
+            assert_eq!(
+                unaccounted(&v, &[STAND_IN]),
+                [warns_about(STAND_IN)],
+                "{text}"
+            );
+        }
     }
 
     #[test]
