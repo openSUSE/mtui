@@ -302,6 +302,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unload_names_an_update_left_applied() {
+        use mtui_hosts::{Applied, MockConnection, Target};
+        use mtui_types::enums::TargetState;
+
+        let mut t = Target::with_connection(
+            "h1",
+            TargetState::Enabled,
+            Box::new(MockConnection::new("h1")),
+        );
+        t.note_update_applied(
+            Some("SUSE:Maintenance:1:1"),
+            &["pkg-a".to_owned()],
+            Applied::Partly,
+        );
+        let (mut session, buf) =
+            crate::commands::testkit::session_with_targets("SUSE:Maintenance:1:1", vec![t]);
+
+        let args = matches(&Unload, &["SUSE:Maintenance:1:1"]);
+        Unload.call(&mut session, &args).await.unwrap();
+
+        let out = buf.contents();
+        assert!(
+            out.contains(
+                "warning: h1: SUSE:Maintenance:1:1 may be partly applied (pkg-a) and not rolled \
+                 back"
+            ),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
     async fn unload_missing_template_errors() {
         let (mut session, _buf) = empty_session();
         let args = matches(&Unload, &["SUSE:Maintenance:9:9"]);

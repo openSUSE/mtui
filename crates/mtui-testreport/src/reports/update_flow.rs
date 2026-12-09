@@ -1599,6 +1599,17 @@ async fn prepare_body(
     for (list, hosts) in by_list {
         add_op_history_for(targets, &hosts, "prepare", None, &list).await;
     }
+    // `--installed` narrows each list to what the host already had.
+    if !installed_only {
+        for host in dispatched
+            .iter()
+            .filter(|h| !inert.contains(*h) && !check_failed.contains(*h))
+        {
+            if let (Some(list), Some(t)) = (lists.get(host), targets.get_mut(host)) {
+                t.note_prepared(list);
+            }
+        }
+    }
 
     // Surface per-host command failures from the install fan-out; the prepare
     // check's own failures were collected above. Dropped from this scan:
@@ -2501,6 +2512,11 @@ async fn downgrade_body(
             && (cancelled_at.is_none() || transactional_hosts.contains(*h))
     });
     let completed = completed_hosts(targets, verified, &failures);
+    for host in &completed {
+        if let Some(t) = targets.get_mut(host) {
+            t.note_downgraded();
+        }
+    }
 
     // A per-host check failure aborts first.
     aggregate_failures("downgrade", failures).map_err(|e| e.with_completed(completed.clone()))?;
@@ -3490,6 +3506,7 @@ async fn update_run_phase(
     });
     let failed_hosts: std::collections::HashSet<String> =
         failures.iter().filter_map(|e| e.host.clone()).collect();
+    note_applied(targets, &dispatched, &failures, id, packages);
     let ok_hosts: Vec<String> = targets
         .names()
         .into_iter()
@@ -3592,6 +3609,31 @@ async fn update_run_phase(
 
     warn_on_unlock_failures("update", &targets.unlock(Some(locked)).await);
     result
+}
+
+/// Records the patch on each enabled host in `dispatched`: confirmed where it
+/// passed its check, partly where it failed it, and not at all where the
+/// patch probe failed, so nothing was patched.
+fn note_applied(
+    targets: &mut HostsGroup,
+    dispatched: &BTreeSet<String>,
+    failures: &[UpdateError],
+    id: Option<&str>,
+    packages: &[String],
+) {
+    for host in dispatched {
+        let failure = failures.iter().find(|e| e.host.as_ref() == Some(host));
+        let applied = match failure {
+            Some(e) if e.probe_failed => continue,
+            Some(_) => mtui_hosts::Applied::Partly,
+            None => mtui_hosts::Applied::Confirmed,
+        };
+        if is_enabled(targets, host)
+            && let Some(t) = targets.get_mut(host)
+        {
+            t.note_update_applied(id, packages, applied);
+        }
+    }
 }
 
 /// When `failures` are reboots that did not take on hosts still reachable,
@@ -3728,8 +3770,8 @@ mod tests {
 
     use mtui_config::options::Config;
     use mtui_hosts::{
-        Check, CheckArgs, CheckFailure, CleanupReport, Doer, HostsGroup, MockConnection, MockEvent,
-        MockSftpOp, TARGET_LOCK_PATH, Target,
+        Applied, AppliedUpdate, Check, CheckArgs, CheckFailure, CleanupReport, Doer, HostsGroup,
+        MockConnection, MockEvent, MockSftpOp, TARGET_LOCK_PATH, Target,
     };
     use mtui_types::enums::TargetState;
     use mtui_types::hostlog::CommandLog;
@@ -8333,6 +8375,268 @@ mod tests {
             .await
             .expect("a clean uninstall");
         assert_eq!(group.get("h1").unwrap().leftovers().installed, ["pkg-b"]);
+    }
+
+    fn applied(rrid: &str, packages: &[String], applied: Applied) -> Option<AppliedUpdate> {
+        Some(AppliedUpdate {
+            rrid: Some(rrid.to_owned()),
+            packages: packages.to_vec(),
+            applied,
+        })
+    }
+
+    #[tokio::test]
+    async fn an_update_is_recorded_as_applied_until_a_downgrade_completes() {
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        let (t, _h, _) = sles_target_with_patch_exit("h1", &packages, 0);
+        let mut group = HostsGroup::new(vec![t], false);
+
+        perform_update(
+            &mut group,
+            &report,
+            &packages,
+            "42",
+            "7",
+            Some("SUSE:Maintenance:42:7"),
+            UpdateOptions::default().noprepare().allow_removal(),
+            &mut Vec::new(),
+        )
+        .await
+        .expect("a clean update");
+        assert_eq!(
+            group.get("h1").unwrap().leftovers().applied,
+            applied("SUSE:Maintenance:42:7", &packages, Applied::Confirmed)
+        );
+
+        perform_downgrade(&mut group, &report, &packages, None, &mut Vec::new())
+            .await
+            .expect("a clean downgrade");
+        assert!(group.get("h1").unwrap().leftovers().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_patch_is_recorded_as_partly_applied_and_a_probe_failure_not_at_all() {
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        let (t1, _, _) = sles_target_with_patch_exit("h1", &packages, 0);
+        let (t2, _, _) = sles_target_with_patch_exit("h2", &packages, 104);
+        let (t3, _, _) = sles_target_with_probe_failure("h3", &packages);
+        let mut group = HostsGroup::new(vec![t1, t2, t3], false);
+
+        perform_update(
+            &mut group,
+            &report,
+            &packages,
+            "42",
+            "7",
+            Some("SUSE:Maintenance:42:7"),
+            UpdateOptions::default().noprepare().allow_removal(),
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("h2's patch failed");
+
+        let left = |h: &str| group.get(h).unwrap().leftovers().applied;
+        let id = "SUSE:Maintenance:42:7";
+        assert_eq!(left("h1"), applied(id, &packages, Applied::Confirmed));
+        assert_eq!(left("h2"), applied(id, &packages, Applied::Partly));
+        assert_eq!(left("h3"), None);
+    }
+
+    /// A disabled host runs nothing, yet its exit-0 snapshot passes the check.
+    #[tokio::test]
+    async fn an_update_is_not_recorded_as_applied_on_a_disabled_host() {
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        let (t1, _, _) = sles_target_with_patch_exit("h1", &packages, 0);
+        let (mut off, h2, _) = sles_target_with_patch_exit("h2", &packages, 0);
+        off.set_state(TargetState::Disabled);
+        let mut group = HostsGroup::new(vec![t1, off], false);
+
+        perform_update(
+            &mut group,
+            &report,
+            &packages,
+            "42",
+            "7",
+            Some("SUSE:Maintenance:42:7"),
+            UpdateOptions::default().noprepare().allow_removal(),
+            &mut Vec::new(),
+        )
+        .await
+        .expect("a clean update on the enabled host");
+
+        assert!(h2.commands().is_empty(), "{:?}", h2.commands());
+        let left = |h: &str| group.get(h).unwrap().leftovers().applied;
+        let id = "SUSE:Maintenance:42:7";
+        assert_eq!(left("h1"), applied(id, &packages, Applied::Confirmed));
+        assert_eq!(left("h2"), None);
+    }
+
+    #[tokio::test]
+    async fn a_completed_rollback_clears_the_applied_update() {
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        let (t1, h1, _) = sles_target_with_patch_exit("h1", &packages, 0);
+        let (t2, _, _) = sles_target_with_patch_exit("h2", &packages, 104);
+        let mut group = HostsGroup::new(vec![t1, t2], false);
+
+        report
+            .perform_update(
+                &mut group,
+                UpdateOptions::default().noprepare().allow_removal(),
+                &mut Vec::new(),
+            )
+            .await
+            .expect_err("h2's patch failed");
+
+        assert!(
+            h1.commands().iter().any(|c| c.contains("--oldpackage")),
+            "the rollback ran: {:?}",
+            h1.commands()
+        );
+        assert_eq!(group.leftovers().len(), 0, "{:?}", group.leftovers());
+    }
+
+    #[tokio::test]
+    async fn a_downgrade_not_completed_keeps_the_update_on_that_host() {
+        let packages = vec!["pkg-a".to_owned()];
+        let query = format!(
+            "rpm -q --queryformat \"%{{Name}} %{{Version}}-%{{Release}}\n\" {}",
+            quote_args(&packages)
+        );
+        let host = |name: &str, current: &str| {
+            let conn = MockConnection::new(name)
+                .with_default(CommandLog::new("", "pkg-a = 1.0-1\n", "", 0, 0))
+                .with_response(
+                    query.clone(),
+                    CommandLog::new(&query, format!("pkg-a {current}\n"), "", 0, 0),
+                );
+            let mut t = Target::with_connection(name, TargetState::Enabled, Box::new(conn));
+            t.set_system(
+                System::new(
+                    SystemProduct::new("SLES", "15.5", "x86_64"),
+                    BTreeSet::new(),
+                    false,
+                ),
+                false,
+            );
+            let mut pkg = mtui_types::package::Package::new("pkg-a");
+            pkg.set_required(Some("2.0-1")).unwrap();
+            t.set_packages(vec![pkg]);
+            t.note_update_applied(Some("S:M:1:2"), &packages, Applied::Confirmed);
+            t
+        };
+        let (t3, _) = slmicro_target_failing_its_downgrade("h3");
+        let mut group = HostsGroup::new(vec![host("h1", "1.0-1"), host("h2", "2.0-1"), t3], false);
+        group.get_mut("h3").unwrap().note_update_applied(
+            Some("S:M:1:2"),
+            &packages,
+            Applied::Confirmed,
+        );
+
+        perform_downgrade(&mut group, &NoopRepo, &packages, None, &mut Vec::new())
+            .await
+            .expect_err("h2 is still at the update's version and h3's downgrade failed");
+
+        let left = |h: &str| group.get(h).unwrap().leftovers().applied;
+        assert_eq!(left("h1"), None);
+        assert_eq!(
+            left("h2"),
+            applied("S:M:1:2", &packages, Applied::Confirmed)
+        );
+        assert_eq!(
+            left("h3"),
+            applied("S:M:1:2", &packages, Applied::Confirmed)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_prepare_is_recorded_until_an_uninstall_removes_it() {
+        let pkgs = ["pkg-a".to_owned(), "pkg-b".to_owned()];
+        let (t1, _h1) = sles_target("h1", "");
+        let (t2, _h2) = sles_target_with_exit("h2", "", 104);
+        let mut group = HostsGroup::new(vec![t1, t2], false);
+
+        perform_prepare(
+            &mut group,
+            &NoopRepo,
+            &pkgs,
+            false,
+            false,
+            false,
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("h2's prepare failed");
+        assert_eq!(group.get("h1").unwrap().leftovers().prepared, pkgs);
+        assert!(group.get("h2").unwrap().leftovers().is_empty());
+
+        perform_uninstall(&mut group, &pkgs[..1], &mut Vec::new())
+            .await
+            .expect_err("h2's uninstall fails too");
+        assert_eq!(group.get("h1").unwrap().leftovers().prepared, ["pkg-b"]);
+    }
+
+    /// A clean exit is not enough: a locked update stack installed nothing.
+    #[tokio::test]
+    async fn a_prepare_that_exited_zero_but_failed_its_check_is_not_recorded() {
+        let (t, _h) = transactional_prepare_target(
+            "h1",
+            TRANSACTIONAL_PRODUCTS[0],
+            CommandLog::new(
+                TU_PREPARE_PKG_A,
+                TU48_NOOP_STDOUT,
+                "System management is locked by the application with pid 4242 (zypper).\n",
+                0,
+                0,
+            ),
+        );
+        let mut group = HostsGroup::new(vec![t], false);
+
+        let err = perform_prepare(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            false,
+            false,
+            false,
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("a locked update stack fails the prepare");
+
+        assert_eq!(err.reason, "update stack locked");
+        assert!(group.get("h1").unwrap().leftovers().prepared.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_installed_only_prepare_is_not_recorded() {
+        let (t, handle) = slmicro_target_with_probe("h1", "pkg-a\n", 0);
+        let mut group = HostsGroup::new(vec![t], false);
+
+        perform_prepare(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            false,
+            false,
+            true,
+            &mut Vec::new(),
+        )
+        .await
+        .expect("a clean --installed prepare");
+
+        assert!(
+            handle
+                .commands()
+                .iter()
+                .any(|c| c.starts_with("transactional-update --continue -n pkg in -l")),
+            "the prepare was dispatched: {:?}",
+            handle.commands()
+        );
+        assert!(group.get("h1").unwrap().leftovers().prepared.is_empty());
     }
 
     /// A disabled host runs nothing, yet its exit-0 snapshot passes the check.

@@ -151,6 +151,12 @@ pub struct Target {
     /// Packages this session's `install` put here that no later `uninstall`
     /// removed.
     installed: std::collections::BTreeSet<String>,
+    /// The update this session's `update` patched onto the host that no
+    /// completed downgrade has rolled back since.
+    applied: Option<AppliedUpdate>,
+    /// Packages this session's `prepare` installed here that no completed
+    /// downgrade or `uninstall` has followed.
+    prepared: std::collections::BTreeSet<String>,
     /// How far the last [`close`](Target::close) got with releasing the
     /// operation lock.
     lock_release: CloseRelease,
@@ -222,6 +228,27 @@ pub enum CleanupReport {
     Unknown,
 }
 
+/// How far an update this session patched onto a host is known to have landed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Applied {
+    /// The patch passed its check.
+    Confirmed,
+    /// The patch failed its check, or its result is unknown.
+    Partly,
+}
+
+/// An update this session patched onto a host and no completed downgrade has
+/// rolled back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedUpdate {
+    /// The update's RRID, when the run carried one.
+    pub rrid: Option<String>,
+    /// The packages the patch ran for.
+    pub packages: Vec<String>,
+    /// Whether the patch passed its check.
+    pub applied: Applied,
+}
+
 /// What this session left on a host, read from its in-memory records after a
 /// [`close`](Target::close) — no remote I/O.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -235,6 +262,11 @@ pub struct HostLeftovers {
     /// Packages the session's `install` put on the host and no later
     /// `uninstall` removed.
     pub installed: Vec<String>,
+    /// The update the session patched onto the host and did not roll back.
+    pub applied: Option<AppliedUpdate>,
+    /// Packages the session's `prepare` installed on the host that neither a
+    /// completed downgrade nor an `uninstall` has followed.
+    pub prepared: Vec<String>,
 }
 
 impl HostLeftovers {
@@ -245,6 +277,8 @@ impl HostLeftovers {
             && self.pool_claim.is_none()
             && !self.test_repos.is_left()
             && self.installed.is_empty()
+            && self.applied.is_none()
+            && self.prepared.is_empty()
     }
 }
 
@@ -291,6 +325,8 @@ impl Target {
             last_repo: None,
             test_repos: TestRepos::NotAdded,
             installed: std::collections::BTreeSet::new(),
+            applied: None,
+            prepared: std::collections::BTreeSet::new(),
             lock_release: CloseRelease::Unfinished,
             pool_release: CloseRelease::Unfinished,
         }
@@ -911,7 +947,49 @@ impl Target {
     pub fn note_uninstalled(&mut self, packages: &[String]) {
         for p in packages {
             self.installed.remove(p);
+            self.prepared.remove(p);
         }
+    }
+
+    /// Records that this session's `prepare` installed `packages` on the host.
+    pub fn note_prepared(&mut self, packages: &[String]) {
+        self.prepared.extend(packages.iter().cloned());
+    }
+
+    /// Records that this session's `update` patched `rrid` onto the host for
+    /// `packages`. A later run of the same update (an equal RRID, or either one
+    /// unknown) merges into the record, keeping a confirmed patch confirmed; a
+    /// different update replaces it.
+    pub fn note_update_applied(
+        &mut self,
+        rrid: Option<&str>,
+        packages: &[String],
+        applied: Applied,
+    ) {
+        let mut names: std::collections::BTreeSet<String> = packages.iter().cloned().collect();
+        let mut applied = applied;
+        let mut rrid = rrid.map(str::to_owned);
+        if let Some(prior) = self.applied.take()
+            && (rrid.is_none() || prior.rrid.is_none() || rrid == prior.rrid)
+        {
+            names.extend(prior.packages);
+            if prior.applied == Applied::Confirmed {
+                applied = Applied::Confirmed;
+            }
+            rrid = rrid.or(prior.rrid);
+        }
+        self.applied = Some(AppliedUpdate {
+            rrid,
+            packages: names.into_iter().collect(),
+            applied,
+        });
+    }
+
+    /// Records that a downgrade completed on the host, rolling back the update
+    /// and settling what its `prepare` installed.
+    pub fn note_downgraded(&mut self) {
+        self.applied = None;
+        self.prepared.clear();
     }
 
     /// Records what an update script's own repository cleanup did, unless
@@ -940,6 +1018,8 @@ impl Target {
                 .then_some(self.pool_release),
             test_repos: self.test_repos,
             installed: self.installed.iter().cloned().collect(),
+            applied: self.applied.clone(),
+            prepared: self.prepared.iter().cloned().collect(),
         }
     }
 
@@ -2878,6 +2958,59 @@ mod tests {
         // left in place.
         t.pool_unlock(false).await;
         assert!(handle.file_contents(crate::POOL_LOCK_PATH).is_some());
+    }
+
+    #[test]
+    fn an_applied_update_stays_confirmed_until_a_downgrade_clears_it() {
+        let mut t = Target::new(&cfg(), "h1", TargetState::Enabled);
+        let a = ["pkg-a".to_owned()];
+        let b = ["pkg-b".to_owned()];
+        t.note_update_applied(Some("S:M:1:2"), &a, Applied::Confirmed);
+        t.note_update_applied(Some("S:M:1:2"), &b, Applied::Partly);
+        t.note_update_applied(None, &b, Applied::Partly);
+        assert_eq!(
+            t.leftovers().applied,
+            Some(AppliedUpdate {
+                rrid: Some("S:M:1:2".to_owned()),
+                packages: vec!["pkg-a".to_owned(), "pkg-b".to_owned()],
+                applied: Applied::Confirmed,
+            })
+        );
+        t.note_prepared(&[a[0].clone(), b[0].clone()]);
+        t.note_uninstalled(&a);
+        assert_eq!(t.leftovers().prepared, b);
+        t.note_downgraded();
+        assert!(t.leftovers().is_empty(), "{:?}", t.leftovers());
+    }
+
+    #[test]
+    fn a_different_update_replaces_the_record() {
+        let mut t = Target::new(&cfg(), "h1", TargetState::Enabled);
+        t.note_update_applied(Some("S:M:1:2"), &["pkg-a".to_owned()], Applied::Confirmed);
+        t.note_update_applied(Some("S:M:3:4"), &["pkg-b".to_owned()], Applied::Partly);
+        assert_eq!(
+            t.leftovers().applied,
+            Some(AppliedUpdate {
+                rrid: Some("S:M:3:4".to_owned()),
+                packages: vec!["pkg-b".to_owned()],
+                applied: Applied::Partly,
+            })
+        );
+    }
+
+    #[test]
+    fn an_update_of_unknown_rrid_merges_with_a_later_named_one() {
+        let mut t = Target::new(&cfg(), "h1", TargetState::Enabled);
+        t.note_update_applied(None, &["pkg-a".to_owned()], Applied::Confirmed);
+        t.note_update_applied(Some("S:M:3:4"), &["pkg-b".to_owned()], Applied::Partly);
+        assert_eq!(
+            t.leftovers().applied,
+            Some(AppliedUpdate {
+                rrid: Some("S:M:3:4".to_owned()),
+                packages: vec!["pkg-a".to_owned(), "pkg-b".to_owned()],
+                applied: Applied::Confirmed,
+            })
+        );
     }
 
     #[test]
