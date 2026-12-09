@@ -9,6 +9,7 @@ Config {
     reboot_retries: 10,
     max_parallel: 50,
     max_oqa_parallel: 8,
+    probe_timeout: 30,
     ssh_strict_host_key_checking: "auto_add",
     refhosts_resolvers: "https,path",
     refhosts_https_uri: "https://qam.suse.de/refhosts/refhosts.yml",

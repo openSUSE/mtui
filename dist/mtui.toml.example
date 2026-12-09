@@ -42,6 +42,10 @@
 # max_parallel = 50
 # Max concurrent openQA/QAM HTTP requests in the overview search.
 # max_oqa_parallel = 8
+# Wall-clock budget, in seconds, for one whole `list_refhosts --free` probe.
+# Hosts not read by then are reported `unknown`. Each host gets one connect
+# attempt, bounded by connect_timeout but at most 10 s.
+# probe_timeout = 30
 # SSH host-key checking policy: auto_add, warn or reject.
 # ssh_strict_host_key_checking = "auto_add"
 

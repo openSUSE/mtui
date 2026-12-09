@@ -309,6 +309,7 @@ pub(crate) struct ConnectionSection {
     pub reboot_retries: Option<u64>,
     pub max_parallel: Option<u64>,
     pub max_oqa_parallel: Option<u64>,
+    pub probe_timeout: Option<u64>,
     pub ssh_strict_host_key_checking: Option<String>,
 }
 
@@ -506,6 +507,7 @@ impl RawConfig {
         take!(connection, reboot_retries);
         take!(connection, max_parallel);
         take!(connection, max_oqa_parallel);
+        take!(connection, probe_timeout);
         take!(connection, ssh_strict_host_key_checking);
         take!(refhosts, resolvers);
         take!(refhosts, https_uri);
@@ -601,6 +603,9 @@ pub struct Config {
     /// (per-version, group×version and per-log fan-out). Kept below
     /// [`Self::max_parallel`] to stay polite toward the shared hosts.
     pub max_oqa_parallel: u64,
+    /// Wall-clock budget, in seconds, for a whole `list_refhosts --free`
+    /// probe; hosts not read by then are reported `unknown`.
+    pub probe_timeout: u64,
     /// SSH host-key checking policy (`auto_add`, `warn`, `reject`).
     pub ssh_strict_host_key_checking: String,
 
@@ -833,6 +838,7 @@ impl Default for Config {
             reboot_retries: 10,
             max_parallel: 50,
             max_oqa_parallel: 8,
+            probe_timeout: 30,
             ssh_strict_host_key_checking: "auto_add".to_owned(),
             refhosts_resolvers: "https,path".to_owned(),
             refhosts_https_uri: "https://qam.suse.de/refhosts/refhosts.yml".to_owned(),
@@ -982,6 +988,11 @@ impl Config {
                 raw.connection.max_oqa_parallel,
                 "max_oqa_parallel",
                 d.max_oqa_parallel
+            ),
+            probe_timeout: validated_positive!(
+                raw.connection.probe_timeout,
+                "probe_timeout",
+                d.probe_timeout
             ),
             ssh_strict_host_key_checking: raw
                 .connection
