@@ -30,7 +30,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use mtui_config::SslVerify;
@@ -176,6 +176,7 @@ pub struct HttpClient {
     verify: VerifyPolicy,
     patient_read_timeout: Duration,
     patient: Arc<OnceLock<reqwest::Client>>,
+    writer: Arc<Mutex<Option<(Duration, reqwest::Client)>>>,
 }
 
 impl HttpClient {
@@ -201,6 +202,7 @@ impl HttpClient {
             verify,
             patient_read_timeout,
             patient: Arc::new(OnceLock::new()),
+            writer: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -219,6 +221,28 @@ impl HttpClient {
         }
         let built = base_builder(self.verify.clone(), self.patient_read_timeout)?.build()?;
         Ok(self.patient.get_or_init(|| built))
+    }
+
+    /// The same posture with a read timeout taken from config, for a write a
+    /// slow server may still apply after the shared 30 s. Shared by every clone
+    /// and rebuilt only when `read_timeout` changes.
+    ///
+    /// # Errors
+    ///
+    /// As [`patient`](Self::patient).
+    pub(crate) fn writer(&self, read_timeout: Duration) -> Result<reqwest::Client> {
+        let mut slot = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((timeout, client)) = slot.as_ref()
+            && *timeout == read_timeout
+        {
+            return Ok(client.clone());
+        }
+        let built = base_builder(self.verify.clone(), read_timeout)?.build()?;
+        *slot = Some((read_timeout, built.clone()));
+        Ok(built)
     }
 
     /// Builds a dedicated `reqwest::Client` for injection into
@@ -765,6 +789,21 @@ mod tests {
     fn new_gives_the_patient_client_the_patient_read_timeout() {
         let client = HttpClient::new(VerifyPolicy::Default(true)).unwrap();
         assert_eq!(client.patient_read_timeout, PATIENT_READ_TIMEOUT);
+    }
+
+    /// The write client takes the transport's own TLS posture: an unreadable
+    /// CA bundle fails it, where a hard-coded posture would build.
+    #[test]
+    fn writer_takes_the_transports_posture() {
+        let client = HttpClient {
+            inner: reqwest::Client::new(),
+            verify: VerifyPolicy::CaBundle(PathBuf::from("/nonexistent/mtui-ca.pem")),
+            patient_read_timeout: PATIENT_READ_TIMEOUT,
+            patient: Arc::new(OnceLock::new()),
+            writer: Arc::new(Mutex::new(None)),
+        };
+        let err = client.writer(Duration::from_secs(1)).unwrap_err();
+        assert!(matches!(err, HttpError::CaBundle { .. }), "{err:?}");
     }
 
     /// The patient client is built with its own read timeout, not the shared

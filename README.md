@@ -126,7 +126,7 @@ mtui needs no external programs beyond its own binaries.
 The QAM review workflow talks to the OBS/IBS API natively (no `osc` subprocess);
 it reads credentials from the user's oscrc — located exactly like `osc` itself
 (`$OSC_CONFIG`, then `$XDG_CONFIG_HOME/osc/oscrc`, then `~/.oscrc`) — and is
-configured via the `[obs]` table (`api_url`, `request_timeout`).
+configured via the `[obs]` table (`api_url`, `request_timeout`, `write_timeout`).
 
 ## Documentation
 
