@@ -19,6 +19,7 @@ pub mod arbiter;
 pub mod health;
 pub mod history;
 pub mod hostgroup;
+pub mod lease;
 pub mod locks;
 pub mod operation;
 pub mod package_querier;
@@ -34,8 +35,8 @@ pub use arbiter::{HostArbiter, Owner, get_arbiter};
 pub use history::EarlierUpdate;
 pub use hostgroup::{HostsGroup, LockOutcome, LostHold, LostHoldKind, LostHoldProof, RebootReport};
 pub use locks::{
-    Clock, ContendedSurface, LockKind, LockOwner, LockRow, OpLockHolders, POOL_LOCK_PATH,
-    RemoteLock, SystemClock, TARGET_LOCK_PATH, TargetLock, contended_lock_reason,
+    Clock, ContendedSurface, LeaseState, LockKind, LockOwner, LockRow, OpLockHolders,
+    POOL_LOCK_PATH, RemoteLock, SystemClock, TARGET_LOCK_PATH, TargetLock, contended_lock_reason,
     sibling_holder_name,
 };
 pub use operation::{
@@ -115,6 +116,9 @@ pub struct Target {
     /// and seeded with [`rrid`](Self::rrid); `None` until connected. Drives
     /// [`pool_unlock`](Target::pool_unlock).
     pool_lock: Option<TargetLock>,
+    /// The lease keeper both locks write leased lines through: the process's,
+    /// unless [`set_lease`](Self::set_lease) replaced it.
+    lease: Option<lease::LeaseKeeper>,
     /// The owning template's RRID, the pool claim's ownership identity; empty for
     /// reports that never use pool selection. Pushed down via
     /// [`set_rrid`](Self::set_rrid).
@@ -321,6 +325,7 @@ impl Target {
             lock: None,
             op_lock_holders: OpLockHolders::default(),
             pool_lock: None,
+            lease: lease::current(),
             rrid: String::new(),
             packages: Vec::new(),
             timeout_prompt: None,
@@ -373,12 +378,11 @@ impl Target {
         let mut lock = TargetLock::new(conn.clone_box(), &self.config);
         lock.set_holders(self.op_lock_holders.clone());
         lock.set_label(self.rrid.clone());
+        lock.set_lease(self.lease.clone());
         self.lock = Some(lock);
-        self.pool_lock = Some(TargetLock::pool(
-            conn.clone_box(),
-            &self.config,
-            self.rrid.clone(),
-        ));
+        let mut pool = TargetLock::pool(conn.clone_box(), &self.config, self.rrid.clone());
+        pool.set_lease(self.lease.clone());
+        self.pool_lock = Some(pool);
         self.connection = Some(conn);
     }
 
@@ -751,6 +755,38 @@ impl Target {
             .as_ref()
             .map(|l| l.user().to_owned())
             .unwrap_or_default()
+    }
+
+    /// Replaces the lease keeper both locks lease through; `None` writes
+    /// unleased lines and judges every line by its timestamp.
+    pub fn set_lease(&mut self, keeper: Option<lease::LeaseKeeper>) {
+        for lock in [self.lock.as_mut(), self.pool_lock.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            lock.set_lease(keeper.clone());
+        }
+        self.lease = keeper;
+    }
+
+    /// Whether this target leases its locks (and so can judge a lease).
+    #[must_use]
+    pub fn leases(&self) -> bool {
+        self.lease.is_some()
+    }
+
+    /// Removes this host's `kind` lockfile when it is a lease of this user's
+    /// that expired, and nothing else, returning the line removed. A no-op
+    /// when not connected or leasing is off.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a transport error from the read or the removal.
+    pub async fn reap_expired_mine(&mut self, kind: LockKind) -> Result<Option<RemoteLock>> {
+        match self.slot_mut(kind) {
+            Some(lock) => lock.reap_expired_mine().await,
+            None => Ok(None),
+        }
     }
 
     /// [`lock_status`](Self::lock_status) that propagates the read error.
@@ -1722,60 +1758,10 @@ mod tests {
     }
 
     mod credential_masking {
-        use std::cell::RefCell;
-        use std::fmt::Write as _;
-        use std::sync::OnceLock;
-
-        use tracing::field::{Field, Visit};
-        use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
-        use tracing_subscriber::registry::Registry;
-
         use super::*;
+        use crate::target::test_support::capture_events;
 
         const URL: &str = "https://audituser:MTUI_SECRET_CANARY@repo.example/r/";
-
-        thread_local! {
-            static SINK: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
-        }
-
-        struct CaptureLayer;
-
-        struct FieldVisitor(String);
-
-        impl Visit for FieldVisitor {
-            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-                let _ = write!(self.0, " {}={value:?}", field.name());
-            }
-        }
-
-        impl<S: tracing::Subscriber> Layer<S> for CaptureLayer {
-            fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
-                SINK.with(|s| {
-                    if let Some(buf) = s.borrow_mut().as_mut() {
-                        let mut v = FieldVisitor(String::new());
-                        event.record(&mut v);
-                        buf.push(v.0);
-                    }
-                });
-            }
-        }
-
-        /// Every event emitted by `f` on this thread, all fields included. The
-        /// subscriber is global and only the sink is thread-local, so a
-        /// callsite first reached from another thread cannot be cached as
-        /// disabled.
-        async fn capture_events(f: impl std::future::Future<Output = ()>) -> String {
-            static ONCE: OnceLock<()> = OnceLock::new();
-            ONCE.get_or_init(|| {
-                let _ =
-                    tracing::subscriber::set_global_default(Registry::default().with(CaptureLayer));
-            });
-            SINK.with(|s| *s.borrow_mut() = Some(Vec::new()));
-            f.await;
-            SINK.with(|s| s.borrow_mut().take())
-                .unwrap_or_default()
-                .join("\n")
-        }
 
         fn assert_masked(what: &str, text: &str) {
             assert!(
@@ -2352,7 +2338,12 @@ mod tests {
             handle
                 .sftp_ops()
                 .contains(&MockSftpOp::Remove(PathBuf::from(TARGET_LOCK_PATH))),
-            "stale lock should have been force-removed"
+            "stale lock should have been reaped"
+        );
+        assert!(
+            handle.file_paths().is_empty(),
+            "nothing left behind: {:?}",
+            handle.file_paths()
         );
         assert!(
             !t.is_locked().await.expect("is_locked ok"),

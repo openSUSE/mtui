@@ -4,9 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
-use mtui_hosts::{ContendedSurface, LockOutcome, LockOwner, contended_lock_reason};
+use mtui_hosts::{
+    ContendedSurface, LockKind, LockOutcome, LockOwner, RemoteLock, contended_lock_reason,
+};
 
-use super::support::{add_hosts_arg, host_completion, host_op_budget, select_hosts};
+use super::support::{
+    Connector, ProbeConfig, add_hosts_arg, host_completion, host_op_budget, hosts_arg,
+    resolve_inventory, select_hosts, ssh_target,
+};
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
@@ -27,6 +32,10 @@ use crate::session::Session;
 /// `-p`/`--pool` removes the host *pool* claim (RRID-based ownership) instead
 /// ([`HostsGroup::pool_unlock_collecting`](mtui_hosts::HostsGroup::pool_unlock_collecting));
 /// with `--force` a claim owned by another template goes too.
+///
+/// `--expired` sweeps both lockfiles of the `-t` hosts, or of the whole
+/// inventory, connecting to each on its own: it removes only a lease of this
+/// user's that expired, and reports what it removed.
 pub struct HostsUnlock;
 
 #[async_trait]
@@ -59,6 +68,16 @@ impl Command for HostsUnlock {
                     .action(ArgAction::SetTrue)
                     .help("Remove the pool claim instead of the zypper/operation lock"),
             )
+            .arg(
+                Arg::new("expired")
+                    .long("expired")
+                    .action(ArgAction::SetTrue)
+                    .conflicts_with_all(["force", "pool"])
+                    .help(
+                        "Remove your user's expired leases (operation locks and pool claims) \
+                         on the -t hosts, or on every refhost when none is given",
+                    ),
+            )
     }
 
     fn complete(&self, session: &Session, text: &str, _line: &str) -> Vec<String> {
@@ -66,6 +85,9 @@ impl Command for HostsUnlock {
     }
 
     async fn call(&self, session: &mut Session, args: &ArgMatches) -> CommandResult {
+        if args.get_flag("expired") {
+            return reap_expired(session, args, ssh_target).await;
+        }
         let force = args.get_flag("force");
         let targets = session.targets_mut();
         let names = select_hosts(targets, args, true)?;
@@ -133,6 +155,171 @@ impl Command for HostsUnlock {
             &UnlockKind::Force,
             report_outcomes(session, &UnlockKind::Force, &outcomes),
         )
+    }
+}
+
+/// Why an `--expired` sweep stopped before every host answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SweepStop {
+    Deadline,
+    Cancelled,
+}
+
+/// What `--expired` found on one host.
+enum Sweep {
+    /// The lines removed, by lock kind.
+    Reaped(Vec<(LockKind, RemoteLock)>),
+    /// Connected, but this process has leasing off, so nothing was judged.
+    LeasesOff,
+    /// The host could not be connected to or read.
+    Failed(String),
+}
+
+/// One host's `--expired` sweep: one dial, then only the two lock reads and
+/// removals, with a config that reaps nothing else.
+async fn sweep_host(config: &mtui_config::Config, name: &str, connect: Connector) -> Sweep {
+    let mut target = connect(config, name);
+    if let Err(e) = target.dial().await {
+        return Sweep::Failed(e.to_string());
+    }
+    if !target.leases() {
+        return Sweep::LeasesOff;
+    }
+    let mut reaped = Vec::new();
+    for kind in [LockKind::Op, LockKind::Pool] {
+        match target.reap_expired_mine(kind).await {
+            Ok(Some(line)) => reaped.push((kind, line)),
+            Ok(None) => {}
+            Err(e) => return Sweep::Failed(e.to_string()),
+        }
+    }
+    Sweep::Reaped(reaped)
+}
+
+/// `unlock --expired`: sweeps the named hosts, or the whole inventory, for
+/// leases of this user's that expired, at most `max_parallel` at a time, within
+/// `[connection] probe_timeout` and until the session is cancelled.
+async fn reap_expired(
+    session: &mut Session,
+    args: &ArgMatches,
+    connect: Connector,
+) -> CommandResult {
+    let probe = ProbeConfig::new(&session.config);
+    let config = probe.get().clone();
+    let cancel = session.cancel_token();
+    let names = match hosts_arg(args) {
+        Some(names) => names,
+        None => {
+            let mut names: Vec<String> = resolve_inventory(&config)
+                .await?
+                .query(None, None, &[], None, None, &[])
+                .into_iter()
+                .map(|h| h.name)
+                .collect();
+            names.sort();
+            names.dedup();
+            names
+        }
+    };
+    if names.is_empty() {
+        return Err(CommandError::NoRefhostsDefined);
+    }
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(
+        usize::try_from(config.max_parallel)
+            .unwrap_or(usize::MAX)
+            .max(1),
+    ));
+    let mut set = tokio::task::JoinSet::new();
+    for name in names.iter().cloned() {
+        let (config, sem) = (config.clone(), std::sync::Arc::clone(&sem));
+        set.spawn(async move {
+            let _permit = sem.acquire_owned().await.expect("semaphore is not closed");
+            let sweep = sweep_host(&config, &name, connect).await;
+            (name, sweep)
+        });
+    }
+    let deadline = tokio::time::sleep(probe.deadline());
+    tokio::pin!(deadline);
+    let mut sweeps = BTreeMap::new();
+    let stopped = loop {
+        tokio::select! {
+            biased;
+            joined = set.join_next() => match joined {
+                Some(Ok((name, sweep))) => {
+                    sweeps.insert(name, sweep);
+                }
+                Some(Err(_)) => {}
+                None => break None,
+            },
+            () = &mut deadline => break Some(SweepStop::Deadline),
+            () = cancel.cancelled() => break Some(SweepStop::Cancelled),
+        }
+    };
+    // A sweep cut mid-reap can leave `<lockfile>.reap`, holding off other reapers until its TTL.
+    set.abort_all();
+
+    let reaped: usize = sweeps
+        .values()
+        .map(|s| match s {
+            Sweep::Reaped(lines) => lines.len(),
+            _ => 0,
+        })
+        .sum();
+    let failed: Vec<&String> = names
+        .iter()
+        .filter(|n| !matches!(sweeps.get(*n), Some(Sweep::Reaped(_))))
+        .collect();
+    let user = session.config.session_user.clone();
+    if let Some(stop) = stopped {
+        let why = match stop {
+            SweepStop::Deadline => "hit its deadline ([connection] probe_timeout)",
+            SweepStop::Cancelled => "was cancelled",
+        };
+        session.display.println(&format!(
+            "warning: the sweep {why}: hosts it did not finish are not checked"
+        ));
+    }
+    session.display.println(&format!(
+        "removed {reaped} expired lease(s) of {user} on {} host(s); {} not checked",
+        names.len() - failed.len(),
+        failed.len()
+    ));
+    for name in &names {
+        let line = match sweeps.get(name) {
+            Some(Sweep::Reaped(lines)) if lines.is_empty() => {
+                "no expired lease of yours".to_owned()
+            }
+            Some(Sweep::Reaped(lines)) => lines
+                .iter()
+                .map(|(kind, line)| {
+                    format!("removed expired {}: {}", kind.label(), line.to_lockfile())
+                })
+                .collect::<Vec<_>>()
+                .join("; "),
+            Some(Sweep::LeasesOff) => {
+                "not checked: leases are off here ([lock] lease_age = 0)".to_owned()
+            }
+            Some(Sweep::Failed(reason)) => format!("not checked: {reason}"),
+            None => "not checked: the sweep did not finish".to_owned(),
+        };
+        session.display.println(&format!("{name}: {line}"));
+    }
+    if stopped == Some(SweepStop::Cancelled) {
+        Err(CommandError::Cancelled(format!(
+            "unlock --expired stopped with {} host(s) not checked",
+            failed.len()
+        )))
+    } else if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(CommandError::Other(format!(
+            "expired-lease sweep not checked on: {}",
+            failed
+                .iter()
+                .map(|n| n.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )))
     }
 }
 
@@ -306,6 +493,185 @@ mod tests {
 
     fn target(host: &str, conn: MockConnection) -> Target {
         Target::with_connection(host, TargetState::Enabled, Box::new(conn))
+    }
+
+    const NOW: u64 = 1_700_000_000;
+
+    /// Every mock connection [`expiry_target`] built, by host.
+    static EXPIRY_HANDLES: std::sync::Mutex<Vec<(String, MockConnection)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// A connector leasing as `inst01` (except on `off-*`), at host time
+    /// [`NOW`]. `mine-*` holds an expired lease of `testuser`'s on both files,
+    /// `live-*` a live one, `alice-*` alice's expired one, `old-*` an unleased
+    /// day-old line of `testuser`'s.
+    fn expiry_target(config: &mtui_config::Config, name: &str) -> Target {
+        let pool = "mtui pool SUSE:Maintenance:9:9 [x]";
+        let (op, claim, mtime) = match name.split('-').next().unwrap() {
+            "mine" | "off" => (
+                "1699999000:testuser:4242:lease=dead01".to_owned(),
+                Some(format!("1699999000:testuser:4242:{pool} lease=dead01")),
+                NOW - 1000,
+            ),
+            "live" => (
+                "1699999000:testuser:4242:lease=live01".to_owned(),
+                None,
+                NOW - 10,
+            ),
+            "alice" => (
+                "1699999000:alice:4242:lease=dead01".to_owned(),
+                None,
+                NOW - 1000,
+            ),
+            _ => ("1600000000:testuser:4242".to_owned(), None, NOW - 1000),
+        };
+        let mut conn = MockConnection::new(name)
+            .with_host_time(NOW)
+            .with_file(TARGET_LOCK_PATH, op.into_bytes())
+            .with_mtime(TARGET_LOCK_PATH, mtime);
+        if let Some(claim) = claim {
+            conn = conn
+                .with_file(POOL_LOCK_PATH, claim.into_bytes())
+                .with_mtime(POOL_LOCK_PATH, mtime);
+        }
+        EXPIRY_HANDLES
+            .lock()
+            .unwrap()
+            .push((name.to_owned(), conn.clone()));
+        let mut target =
+            Target::with_connection_and_config(config, name, TargetState::Enabled, Box::new(conn));
+        if !name.starts_with("off") {
+            target.set_lease(mtui_hosts::lease::LeaseKeeper::new("inst01", config));
+        }
+        target
+    }
+
+    fn expiry_handle(name: &str) -> MockConnection {
+        EXPIRY_HANDLES
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(n, _)| n == name)
+            .unwrap()
+            .1
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn expired_removes_only_my_expired_leases_and_says_so() {
+        let (mut session, buf) = crate::commands::testkit::empty_session();
+        session.config.session_user = "testuser".to_owned();
+        let hosts = ["mine-1", "live-1", "alice-1", "old-1"];
+        let mut argv = vec!["--expired"];
+        for h in &hosts {
+            argv.extend(["-t", h]);
+        }
+        let args = matches(&HostsUnlock, &argv);
+        reap_expired(&mut session, &args, expiry_target)
+            .await
+            .unwrap();
+        let out = buf.contents();
+
+        assert_eq!(
+            out.lines().next(),
+            Some("removed 2 expired lease(s) of testuser on 4 host(s); 0 not checked"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "mine-1: removed expired operation lock: 1699999000:testuser:4242:lease=dead01; \
+                 removed expired pool claim: 1699999000:testuser:4242:mtui pool \
+                 SUSE:Maintenance:9:9 [x] lease=dead01"
+            ),
+            "{out}"
+        );
+        assert!(expiry_handle("mine-1").file_paths().is_empty());
+        for kept in ["live-1", "alice-1", "old-1"] {
+            assert!(
+                out.contains(&format!("{kept}: no expired lease of yours")),
+                "{out}"
+            );
+            assert_eq!(
+                expiry_handle(kept).file_paths(),
+                vec![std::path::PathBuf::from(TARGET_LOCK_PATH)],
+                "{kept}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_with_leases_off_checks_nothing_and_fails() {
+        let (mut session, buf) = crate::commands::testkit::empty_session();
+        session.config.session_user = "testuser".to_owned();
+        let args = matches(&HostsUnlock, &["--expired", "-t", "off-1"]);
+        let err = reap_expired(&mut session, &args, expiry_target)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("off-1"), "{err}");
+        assert!(
+            buf.contents()
+                .contains("off-1: not checked: leases are off here ([lock] lease_age = 0)"),
+            "{}",
+            buf.contents()
+        );
+        assert_eq!(expiry_handle("off-1").file_paths().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_stops_at_the_probe_deadline_and_says_so() {
+        fn hung(config: &mtui_config::Config, name: &str) -> Target {
+            let conn = MockConnection::new(name)
+                .with_host_time(NOW)
+                .with_sftp_session_delay(Duration::from_secs(86_400))
+                .with_file(
+                    TARGET_LOCK_PATH,
+                    b"1699999000:testuser:4242:lease=dead01".to_vec(),
+                )
+                .with_mtime(TARGET_LOCK_PATH, NOW - 1000);
+            let mut target = Target::with_connection_and_config(
+                config,
+                name,
+                TargetState::Enabled,
+                Box::new(conn),
+            );
+            target.set_lease(mtui_hosts::lease::LeaseKeeper::new("inst01", config));
+            target
+        }
+        let (mut session, buf) = crate::commands::testkit::empty_session();
+        session.config.session_user = "testuser".to_owned();
+        let args = matches(&HostsUnlock, &["--expired", "-t", "hung-1"]);
+        let started = tokio::time::Instant::now();
+        let err = reap_expired(&mut session, &args, hung).await.unwrap_err();
+        assert!(
+            started.elapsed() <= Duration::from_secs(session.config.probe_timeout + 1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(err.to_string().contains("hung-1"), "{err}");
+        let out = buf.contents();
+        assert_eq!(
+            out.lines().next(),
+            Some(
+                "warning: the sweep hit its deadline ([connection] probe_timeout): hosts it did not finish are not checked"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("hung-1: not checked: the sweep did not finish"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn expired_conflicts_with_force_and_pool() {
+        for flag in ["--force", "--pool"] {
+            let parser = crate::engine::command_parser(&HostsUnlock);
+            assert!(
+                parser.try_get_matches_from(["--expired", flag]).is_err(),
+                "{flag}"
+            );
+        }
     }
 
     #[test]

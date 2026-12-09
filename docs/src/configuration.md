@@ -107,7 +107,7 @@ Defaults below are the built-in values.
 | `reboot_retries` | int (>0) | `10` | Number of post-reboot reconnect attempts beyond the first. With the defaults this gives a rebooting host up to ~12.7 minutes to come back. |
 | `max_parallel` | int (>0) | `50` | Max hosts to fan out to concurrently (SSH/SFTP/lock/connect batches). |
 | `max_oqa_parallel` | int (>0) | `8` | Max concurrent openQA/QAM HTTP requests in the overview search (kept low to be polite to shared hosts). |
-| `probe_timeout` | seconds (>0) | `30` | Wall-clock budget for one whole `list_refhosts --free` probe. Hosts not read by then are reported `unknown` (counted as unreachable in `--summary`), and the output says how many. Each host gets one connect attempt, with a budget of `connect_timeout` but at most 10 s. |
+| `probe_timeout` | seconds (>0) | `30` | Wall-clock budget for one whole `list_refhosts --free` probe, and for one `unlock --expired` sweep. Hosts not read by then are reported `unknown` (counted as unreachable in `--summary`; `not checked` by the sweep), and the output says how many. Each host gets one connect attempt, with a budget of `connect_timeout` but at most 10 s. |
 | `ssh_strict_host_key_checking` | string | `auto_add` | SSH host-key checking policy: `auto_add`, `warn` or `reject`. An unknown value falls back to `auto_add` with a warning. |
 
 > **SSH is pubkey-only by design.** mtui authenticates from the SSH agent or
@@ -269,6 +269,7 @@ Remote-lock behaviour on target hosts, so concurrent testers can share a fleet.
 | `pi_autolock` | bool | `true` | When testing a Product Increment (PI), lock each refhost as it connects while the report is loaded, released on unload/quit. |
 | `wait` | seconds | `0` | Queueing budget for pool arbitration: `0` fails fast on a busy host. It also applies when an operation-lock create loses a race to another tester; a host already held by someone else when `install`/`update` probe it is refused at once. |
 | `wait_poll` | seconds (>0) | `15` | Poll interval while waiting for a busy lock to free. |
+| `lease_age` | seconds | `900` | Lease on the operation locks and pool claims this process writes: renewed every fifth of it by a `touch` on the host, and expired once the lockfile has gone unrenewed for longer, by the host's clock. `0` turns leasing off: this process writes unleased lines, and still honours other processes' leases at the default 900 s length; it never reaps a lease early. `1`–`59` read as `60`. The reader's value judges every leased line, so all of one user's mtui processes should share it. Renewal never changes the line's timestamp, so a release without leasing still reaps a leased line once that timestamp is past its `stale_age` / `pool_stale_age`, however recently it was renewed: the lease protects a hold only from releases that read leases. See [Concepts](concepts.md#leases). |
 
 ### `[mcp]`
 

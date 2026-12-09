@@ -649,6 +649,7 @@ fn lock_holder(row: &LockRow, session_user: &str) -> Option<LockGate> {
         by: row.locked_by.clone(),
         since: row.time.clone(),
         sibling: row.sibling.clone(),
+        lease_expired: row.lease == Some(super::locks::LeaseState::Expired),
     };
     Some(LockGate::Held {
         holder: format!(

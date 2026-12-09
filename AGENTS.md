@@ -275,7 +275,15 @@ next actionable task before working on a subsystem.
   `/var/lock/mtui-pool.lock` (RRID-based ownership; the comment carries
   `mtui pool <RRID> [<owner>]`). Every mtui sharing the fleet parses this layout,
   including older releases — snapshot-test it
-  (`crates/mtui-hosts/tests/lock_format.rs`).
+  (`crates/mtui-hosts/tests/lock_format.rs`). A lease rides as the comment's last
+  word, `lease=<instance>` (1–32 of `[a-z0-9]`), inside that layout: older parsers
+  read it as comment text and `pool_rrid_of` still reads the third word. Renewal
+  only touches the file's mtime on the host; a leased line's age is host `date
+  +%s` minus mtime, never the local clock. A live lease is never reaped by a
+  release that reads leases; older releases still reap by timestamp past
+  `stale_age`. Reapers take turns under the exclusive mutex file
+  `<lockfile>.reap` (self-clearing after 300 s by host clock) and remove the lock
+  in place.
 - **Remote history format** — one `timestamp:user:field1[:field2…]` line appended
   to `/var/log/mtui.log` on each enabled host, written with `sftp_append`
   (`O_APPEND|O_CREAT`, never read-modify-write) so concurrent testers on one host

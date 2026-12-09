@@ -55,6 +55,7 @@ Config {
     lock_pi_autolock: true,
     lock_wait: 30,
     lock_wait_poll: 31,
+    lock_lease_age: 1310,
     mcp_max_output_bytes: 32,
     mcp_max_input_bytes: 33,
     mcp_max_request_bytes: 34,

@@ -70,6 +70,9 @@ impl Whoami {
             instance.id(),
             instance.started_utc()
         ));
+        session
+            .display
+            .println(&lease_line(mtui_hosts::lease::current().as_ref()));
         match oscrc::read_credentials(&session.config.obs_api_url) {
             Ok(creds) => {
                 print_identity(session, &creds);
@@ -127,6 +130,18 @@ impl Whoami {
     }
 }
 
+/// Whether this process leases its remote locks, and on what terms.
+fn lease_line(keeper: Option<&mtui_hosts::lease::LeaseKeeper>) -> String {
+    match keeper {
+        Some(k) => format!(
+            "leases: on, expire after {}s unrenewed, renewed every {}s",
+            k.lease_age(),
+            k.cadence().as_secs()
+        ),
+        None => "leases: off ([lock] lease_age = 0); this process writes unleased locks and still honours others' leases".to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +152,19 @@ mod tests {
     #[test]
     fn name_is_whoami() {
         assert_eq!(Whoami.name(), "whoami");
+    }
+
+    #[test]
+    fn the_lease_line_says_whether_leases_are_on() {
+        let keeper = mtui_hosts::lease::LeaseKeeper::new("inst01", &mtui_config::Config::default());
+        assert_eq!(
+            lease_line(keeper.as_ref()),
+            "leases: on, expire after 900s unrenewed, renewed every 180s"
+        );
+        assert_eq!(
+            lease_line(None),
+            "leases: off ([lock] lease_age = 0); this process writes unleased locks and still honours others' leases"
+        );
     }
 
     #[tokio::test]
@@ -167,6 +195,11 @@ mod tests {
                 )
                 .as_str()
             ),
+            "output: {out}"
+        );
+        assert_eq!(
+            out.lines().nth(2),
+            Some(lease_line(mtui_hosts::lease::current().as_ref()).as_str()),
             "output: {out}"
         );
     }

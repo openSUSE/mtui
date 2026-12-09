@@ -60,6 +60,7 @@ pub async fn run() -> anyhow::Result<()> {
 /// stdout is the JSON-RPC transport — logging goes to stderr only.
 async fn serve_stdio(args: &McpArgs, log_level: Option<LogLevelControl>) -> anyhow::Result<()> {
     let config = args.resolve_config();
+    mtui_hosts::lease::init(mtui_core::Instance::current().id(), &config);
     probe_audit_sink(&config).await?;
     let otel = init_otel_exporter(&config).await;
     let (server, session) = build_stdio_server(config, log_level);
@@ -187,6 +188,7 @@ async fn wait_for_shutdown(
 /// server loop fails for a reason other than Ctrl-C.
 async fn serve_http(args: &McpArgs, log_level: Option<LogLevelControl>) -> anyhow::Result<()> {
     let config = args.resolve_config();
+    mtui_hosts::lease::init(mtui_core::Instance::current().id(), &config);
     probe_audit_sink(&config).await?;
     // Sessions minted below clone the global exporter.
     let otel = init_otel_exporter(&config).await;

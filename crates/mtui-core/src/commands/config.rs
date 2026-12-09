@@ -80,6 +80,7 @@ fn attr_value(config: &Config, attr: &str) -> Option<String> {
         "lock_pi_autolock" => config.lock_pi_autolock.to_string(),
         "lock_wait" => config.lock_wait.to_string(),
         "lock_wait_poll" => config.lock_wait_poll.to_string(),
+        "lock_lease_age" => config.lock_lease_age.to_string(),
         _ => return None,
     };
     Some(v)
@@ -208,7 +209,7 @@ fn print_notices(session: &mut Session) {
 
 /// The attribute names `show` lists when given none, in a stable order.
 /// Part of the `attr_value`/`MCP_HIDDEN_ATTRS`/`MCP_URL_ATTRS` single-change unit.
-const ATTRS: [&str; 46] = [
+const ATTRS: [&str; 47] = [
     "template_dir",
     "session_user",
     "install_logs",
@@ -255,6 +256,7 @@ const ATTRS: [&str; 46] = [
     "lock_pi_autolock",
     "lock_wait",
     "lock_wait_poll",
+    "lock_lease_age",
 ];
 
 const fn str_eq(a: &str, b: &str) -> bool {
@@ -674,6 +676,29 @@ mod tests {
             assert!(err.to_string().contains("read-only"), "{attr}: {err}");
         }
         assert_eq!(session.config.target_min_root_free, 1024);
+    }
+
+    /// The keeper is built once per process, so a live change could not reach it.
+    #[tokio::test]
+    async fn lock_lease_age_is_shown_and_read_only() {
+        let (mut session, buf) = empty_session();
+        ConfigCmd
+            .call(
+                &mut session,
+                &matches(&ConfigCmd, &["show", "lock_lease_age"]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(buf.contents().trim_end(), "lock_lease_age = \"900\"");
+        let err = ConfigCmd
+            .call(
+                &mut session,
+                &matches(&ConfigCmd, &["set", "lock_lease_age", "60"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unknown or read-only"), "{err}");
+        assert_eq!(session.config.lock_lease_age, 900);
     }
 
     #[tokio::test]

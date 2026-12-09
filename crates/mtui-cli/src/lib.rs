@@ -61,7 +61,9 @@ pub fn run() -> anyhow::Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
 
     let registry = Arc::new(register_all());
-    let mut session = Session::new(args.resolve_config(), true);
+    let config = args.resolve_config();
+    mtui_hosts::lease::init(mtui_core::Instance::current().id(), &config);
+    let mut session = Session::new(config, true);
 
     // `Session::new` defaults the display to `ColorMode::Never`; without this the color
     // helpers never emit ANSI in the live REPL (`Auto` re-checks TTY / `NO_COLOR` /

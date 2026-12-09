@@ -1,7 +1,7 @@
 //! The `list_refhosts` command: query/search the refhost inventory offline.
 //!
 //! Reads the refhost inventory (the source `add_host` resolves through
-//! [`RefhostsFactory`]) and prints matching hosts **without connecting**: no
+//! [`RefhostsFactory`](mtui_datasources::refhost::RefhostsFactory)) and prints matching hosts **without connecting**: no
 //! SSH, no lock, no loaded template. Results are de-duplicated by name.
 //! `--free` additionally connects to report live operation-lock and pool-claim
 //! state, without reaping: it is a survey, so a stale operation lock is left
@@ -13,12 +13,10 @@
 use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 use mtui_datasources::Refhosts;
-use mtui_datasources::http::VerifyPolicy;
-use mtui_datasources::refhost::{Attributes, RefhostsFactory, ResolveConfig, Slot};
+use mtui_datasources::refhost::{Attributes, Slot};
 use mtui_hosts::Target;
 use mtui_hosts::target::LockRow;
 use mtui_types::Host;
-use mtui_types::enums::TargetState;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -28,6 +26,7 @@ use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
 
 use super::row_budget::{add_window_args, crush, json_envelope, probe_meta, probe_notice, window};
+use super::support::{Connector, ProbeConfig, resolve_inventory, ssh_target};
 
 /// Narrowing flags named in the row-budget notice.
 const REFHOSTS_HINT: &str = "--limit/--offset/--name/--arch/--product/--version/--addon";
@@ -72,8 +71,9 @@ impl Record {
         HostState::of(self.lock.as_deref(), self.pool.as_deref())
     }
 
-    /// Omits the `--free` fields when unset (only set under `--free`).
-    fn to_json(&self) -> Value {
+    /// Omits the `--free` fields when unset (only set under `--free`); `user`
+    /// is the session user a holder is `mine` against.
+    fn to_json(&self, user: &str) -> Value {
         let mut obj = json!({
             "name": self.name,
             "arch": self.arch,
@@ -85,18 +85,35 @@ impl Record {
         if let Some(lock) = &self.lock {
             obj["lock"] = json!(lock);
             obj["pool"] = json!(self.pool);
-            obj["lock_holder"] = holder_json(self.lock_holder.as_ref(), true);
-            obj["pool_holder"] = holder_json(self.pool_holder.as_ref(), false);
+            obj["lock_holder"] = holder_json(self.lock_holder.as_ref(), true, user);
+            obj["pool_holder"] = holder_json(self.pool_holder.as_ref(), false, user);
         }
         obj
     }
+
+    /// Whether `user` holds this row's operation lock or pool claim.
+    fn held_by(&self, user: &str) -> bool {
+        [&self.lock_holder, &self.pool_holder]
+            .into_iter()
+            .flatten()
+            .any(|row| !row.invalid && row.locked_by == user)
+    }
 }
 
-/// A held lock's owner and start time, or `null` when free or unparseable.
-fn holder_json(row: Option<&LockRow>, with_comment: bool) -> Value {
+/// A held lock's owner, start time and lease, or `null` when free or
+/// unparseable. `lease` is `null` for an unleased line.
+fn holder_json(row: Option<&LockRow>, with_comment: bool, user: &str) -> Value {
     match row {
         Some(row) if !row.invalid => {
-            let mut obj = json!({"user": row.locked_by, "since": row.time});
+            let mut obj = json!({
+                "user": row.locked_by,
+                "since": row.time,
+                "lease": row.lease.map(mtui_hosts::LeaseState::as_str),
+                "renewed_secs_ago": row.lease_age_secs,
+                "instance": row.instance,
+                "mine": row.locked_by == user,
+                "this_process": row.this_process,
+            });
             if with_comment {
                 obj["comment"] = json!(row.comment);
             }
@@ -195,14 +212,24 @@ fn holder_label(r: &Record) -> String {
         None if row.is_mine => "me".to_owned(),
         None => row.locked_by.clone(),
     };
+    let lease = |row: &LockRow| {
+        row.lease
+            .map_or_else(String::new, |state| format!(" lease {state}"))
+    };
     let mut parts = Vec::new();
     if let Some(op) = &r.lock_holder {
         parts.push(if op.invalid {
             "invalid lock file".to_owned()
         } else if op.comment.is_empty() {
-            format!("since {} by {}", op.time, by(op))
+            format!("since {} by {}{}", op.time, by(op), lease(op))
         } else {
-            format!("since {} by {} : {}", op.time, by(op), op.comment)
+            format!(
+                "since {} by {} : {}{}",
+                op.time,
+                by(op),
+                op.comment,
+                lease(op)
+            )
         });
     }
     // A claim belongs to an RRID, which the probe does not have: never "me".
@@ -210,11 +237,19 @@ fn holder_label(r: &Record) -> String {
         parts.push(if claim.invalid {
             "invalid pool claim file".to_owned()
         } else if claim.comment.is_empty() {
-            format!("pool since {} by {}", claim.time, claim.locked_by)
+            format!(
+                "pool since {} by {}{}",
+                claim.time,
+                claim.locked_by,
+                lease(claim)
+            )
         } else {
             format!(
-                "pool {} since {} by {}",
-                claim.comment, claim.time, claim.locked_by
+                "pool {} since {} by {}{}",
+                claim.comment,
+                claim.time,
+                claim.locked_by,
+                lease(claim)
             )
         });
     }
@@ -286,13 +321,14 @@ pub fn render_table(
     out
 }
 
-/// Serialize `records` as pretty JSON.
+/// Serialize `records` as pretty JSON; `user` is the session user a holder is
+/// `mine` against.
 ///
 /// # Panics
 /// Never in practice: the value is a plain array of objects.
 #[must_use]
-pub fn render_json(records: &[Record]) -> String {
-    let arr = Value::Array(records.iter().map(Record::to_json).collect());
+pub fn render_json(records: &[Record], user: &str) -> String {
+    let arr = Value::Array(records.iter().map(|r| r.to_json(user)).collect());
     serde_json::to_string_pretty(&arr).expect("records serialize")
 }
 
@@ -733,9 +769,11 @@ fn probe_json(
 async fn list(session: &mut Session, survey: &Survey<'_>) -> Option<Cutoff> {
     let args = survey.args;
     let pool = args.get_flag("pool");
-    let free = args.get_flag("free");
+    let mine = args.get_flag("mine");
+    let free = args.get_flag("free") || mine;
     let verbose = args.get_flag("verbose");
     let as_json = args.get_flag("json");
+    let user = survey.config.session_user.as_str();
 
     let records = gather(survey.store, survey.filters);
     let matched_total = records.len();
@@ -752,10 +790,13 @@ async fn list(session: &mut Session, survey: &Survey<'_>) -> Option<Cutoff> {
         let config = ProbeConfig::new(survey.config);
         cutoff = probe_locks(&config, &mut windowed, survey.connect, &survey.cancel).await;
     }
+    let probed_len = windowed.len();
+    if mine {
+        windowed.retain(|r| r.held_by(user));
+    }
 
     // Row budget backstops the whole-inventory dump: head+tail+anomalies, exact-deduped.
     // Row-cap is not byte-cap: MCP max_output_bytes can still cut mid-array on huge rows.
-    let probed_len = windowed.len();
     let crushed = crush(
         windowed,
         |r| {
@@ -783,13 +824,23 @@ async fn list(session: &mut Session, survey: &Survey<'_>) -> Option<Cutoff> {
         let trunc_meta = crushed.meta(REFHOSTS_HINT);
         let probe_meta_opt = probe_json(probe_needed, cutoff, probed_len, matched_total);
         if trunc_meta.is_some() || probe_meta_opt.is_some() {
-            let rows: Vec<Value> = crushed.kept.iter().map(Record::to_json).collect();
+            let rows: Vec<Value> = crushed.kept.iter().map(|r| r.to_json(user)).collect();
             session
                 .display
                 .println(&json_envelope(rows, trunc_meta, probe_meta_opt));
         } else {
-            session.display.println(&render_json(&crushed.kept));
+            session.display.println(&render_json(&crushed.kept, user));
         }
+        return cutoff;
+    }
+    if crushed.kept.is_empty() && mine {
+        if let Some(c) = cutoff {
+            session.display.println(&c.notice());
+        }
+        session.display.println(&format!(
+            "none of the {probed_len} probed refhost(s) holds an operation lock or pool \
+             claim of {user}"
+        ));
         return cutoff;
     }
     if crushed.kept.is_empty() {
@@ -919,6 +970,16 @@ impl Command for ListRefhosts {
                     ),
             )
             .arg(
+                Arg::new("mine")
+                    .long("mine")
+                    .action(ArgAction::SetTrue)
+                    .conflicts_with("summary")
+                    .help(
+                        "only the hosts whose operation lock or pool claim your user holds, \
+                   with each lease's state; implies --free",
+                    ),
+            )
+            .arg(
                 Arg::new("verbose")
                     .short('v')
                     .long("verbose")
@@ -942,6 +1003,7 @@ impl Command for ListRefhosts {
                 &["--limit"],
                 &["--offset"],
                 &["--free"],
+                &["--mine"],
                 &["-v", "--verbose"],
             ],
             Vec::new(),
@@ -951,26 +1013,24 @@ impl Command for ListRefhosts {
     }
 
     async fn call(&self, session: &mut Session, args: &ArgMatches) -> CommandResult {
+        self.call_with(session, args, ssh_target).await
+    }
+}
+
+impl ListRefhosts {
+    /// [`Command::call`] with the probe's [`Connector`] injected.
+    async fn call_with(
+        &self,
+        session: &mut Session,
+        args: &ArgMatches,
+        connect: Connector,
+    ) -> CommandResult {
         if let Some(tp) = args.get_one::<String>("testplatform") {
             Attributes::try_from_testplatform(tp)
                 .map_err(|e| CommandError::Other(e.to_string()))?;
         }
         let config = session.config.clone();
-
-        let factory = RefhostsFactory::production(
-            config.refhosts_path.clone(),
-            VerifyPolicy::from_config(&config.ssl_verify),
-        )
-        .map_err(|e| CommandError::Other(format!("refhosts resolver init failed: {e}")))?;
-        let store = factory
-            .resolve(ResolveConfig {
-                refhosts_resolvers: &config.refhosts_resolvers,
-                refhosts_path: &config.refhosts_path,
-                refhosts_https_uri: &config.refhosts_https_uri,
-                refhosts_https_expiration: config.refhosts_https_expiration,
-            })
-            .await
-            .map_err(|e| CommandError::Other(format!("refhosts resolve failed: {e}")))?;
+        let store = resolve_inventory(&config).await?;
 
         let arch: Vec<String> = args
             .get_many::<String>("arch")
@@ -995,7 +1055,7 @@ impl Command for ListRefhosts {
             config: &config,
             store: &store,
             filters: &filters,
-            connect: ssh_target,
+            connect,
             cancel: session.cancel_token(),
         };
         let cutoff = if args.get_flag("summary") {
@@ -1018,38 +1078,6 @@ fn outcome(cutoff: Option<Cutoff>) -> CommandResult {
         _ => Ok(()),
     }
 }
-
-/// A `Config` that provably cannot reap: the only constructor clears both reap
-/// flags, so a `--free` survey cannot force-remove another tester's operation
-/// lock or pool claim just for listing the host. It also caps the connect
-/// budget at [`PROBE_CONNECT_SECS`].
-mod probe_config {
-    pub(super) struct ProbeConfig(mtui_config::Config);
-
-    impl ProbeConfig {
-        pub(super) fn new(config: &mtui_config::Config) -> Self {
-            let mut config = config.clone();
-            config.lock_reap_stale = false;
-            config.pool_reap_stale = false;
-            config.connect_timeout = config.connect_timeout.min(super::PROBE_CONNECT_SECS);
-            Self(config)
-        }
-
-        pub(super) fn get(&self) -> &mtui_config::Config {
-            &self.0
-        }
-
-        /// The whole probe's budget, `[connection] probe_timeout`.
-        pub(super) fn deadline(&self) -> std::time::Duration {
-            std::time::Duration::from_secs(self.0.probe_timeout)
-        }
-    }
-}
-use probe_config::ProbeConfig;
-
-/// A `--free` probe's per-host connect budget, in seconds, when below
-/// `[connection] connect_timeout`: a survey reports a slow host, it does not wait on it.
-const PROBE_CONNECT_SECS: u64 = 10;
 
 /// Why a `--free` probe stopped before every host answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1097,20 +1125,6 @@ impl Cutoff {
         probe["stopped"] = json!(stopped);
         probe["unresolved"] = json!(self.unresolved);
     }
-}
-
-/// Builds the not-yet-connected [`Target`] a `--free` probe reads one host
-/// through; a seam so tests probe mock connections.
-type Connector = fn(&mtui_config::Config, &str) -> Target;
-
-/// The production [`Connector`]: a real SSH target.
-fn ssh_target(config: &mtui_config::Config, name: &str) -> Target {
-    #[cfg(test)]
-    assert!(
-        name.ends_with(".invalid") || name.starts_with("127.0.0.1:"),
-        "test dialled real host {name}: inject a mock or use a .invalid name"
-    );
-    Target::new(config, name.to_owned(), TargetState::Enabled)
 }
 
 /// What a `--free` probe learned about one host: the lock label and the held
@@ -1223,7 +1237,9 @@ fn apply_probe(r: &mut Record, (state, op, claim): Probe) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::support::PROBE_CONNECT_SECS;
     use super::*;
+    use mtui_types::enums::TargetState;
     use mtui_types::version::VersionField;
     use mtui_types::{Addon, Product, Version};
 
@@ -1457,7 +1473,7 @@ mod tests {
     #[test]
     fn render_json_shape() {
         let recs = gather(&store(), &Filters::default());
-        let json = render_json(&recs);
+        let json = render_json(&recs, "me");
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed[0]["name"], "whale-01");
         assert_eq!(parsed[0]["version"], "15-6");
@@ -1470,7 +1486,7 @@ mod tests {
     fn render_json_includes_lock_when_probed() {
         let mut recs = gather(&store(), &Filters::default());
         recs[0].lock = Some("free".to_owned());
-        let json = render_json(&recs);
+        let json = render_json(&recs, "me");
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed[0]["lock"], "free");
         assert!(parsed[0]["pool"].is_null());
@@ -1481,7 +1497,7 @@ mod tests {
         let mut recs = gather(&store(), &Filters::default());
         recs[0].lock = Some("free".to_owned());
         recs[0].pool = Some("SUSE:Maintenance:9:9".to_owned());
-        let json = render_json(&recs);
+        let json = render_json(&recs, "me");
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed[0]["lock"], "free");
         assert_eq!(parsed[0]["pool"], "SUSE:Maintenance:9:9");
@@ -1496,7 +1512,7 @@ mod tests {
         let mut recs = gather(&store(), &Filters::default());
         recs[0].lock = Some("free".to_owned());
         recs[0].pool = Some(String::new());
-        let json = render_json(&recs);
+        let json = render_json(&recs, "me");
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed[0]["pool"], "");
     }
@@ -1662,17 +1678,21 @@ mod tests {
             ),
             "{table}"
         );
-        let json: Value = serde_json::from_str(&render_json(&recs)).unwrap();
+        let json: Value = serde_json::from_str(&render_json(&recs, "me")).unwrap();
         assert_eq!(json[0]["lock"], "locked");
         assert_eq!(json[0]["pool"], "SUSE:Maintenance:9:9");
         assert_eq!(
             json[0]["lock_holder"],
             json!({"user": "alice", "since": "Tuesday, 14.11.2023 22:13 UTC",
-                   "comment": "kernel bisect, < 2h"})
+                   "comment": "kernel bisect, < 2h", "lease": null,
+                   "renewed_secs_ago": null, "instance": null, "mine": false,
+                   "this_process": false})
         );
         assert_eq!(
             json[0]["pool_holder"],
-            json!({"user": "bob", "since": "Sunday, 13.09.2020 12:26 UTC"})
+            json!({"user": "bob", "since": "Sunday, 13.09.2020 12:26 UTC", "lease": null,
+                   "renewed_secs_ago": null, "instance": null, "mine": false,
+                   "this_process": false})
         );
 
         let writes: Vec<_> = handle
@@ -1711,7 +1731,7 @@ mod tests {
                 None,
             ),
         );
-        let json: Value = serde_json::from_str(&render_json(&recs)).unwrap();
+        let json: Value = serde_json::from_str(&render_json(&recs, "me")).unwrap();
         assert!(json[0]["lock_holder"].is_null(), "{json}");
         assert!(json[0]["pool_holder"].is_null(), "{json}");
         let table = render_table(&recs, false, true, false, 1);
@@ -1854,6 +1874,96 @@ default:
         major: 15
         minor: 5
 ";
+
+    /// Every mock connection [`lease_target`] built, by host.
+    static LEASE_HANDLES: std::sync::Mutex<Vec<(String, mtui_hosts::MockConnection)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// A [`Connector`] leasing as `inst01` at host time `1_700_000_000`:
+    /// `whale-*` holds an expired lease of `testuser`'s, anything else
+    /// `alice`'s live one.
+    fn lease_target(config: &mtui_config::Config, name: &str) -> Target {
+        use mtui_hosts::{MockConnection, TARGET_LOCK_PATH};
+        let now = 1_700_000_000;
+        let (line, mtime) = if name.starts_with("whale") {
+            ("1699999000:testuser:4242:lease=dead01", now - 1000)
+        } else {
+            ("1699999000:alice:4242:lease=live01", now - 10)
+        };
+        let conn = MockConnection::new(name)
+            .with_host_time(now)
+            .with_file(TARGET_LOCK_PATH, line.as_bytes().to_vec())
+            .with_mtime(TARGET_LOCK_PATH, mtime);
+        LEASE_HANDLES
+            .lock()
+            .unwrap()
+            .push((name.to_owned(), conn.clone()));
+        let mut target =
+            Target::with_connection_and_config(config, name, TargetState::Enabled, Box::new(conn));
+        target.set_lease(mtui_hosts::lease::LeaseKeeper::new("inst01", config));
+        target
+    }
+
+    #[tokio::test]
+    async fn mine_lists_only_my_holds_with_their_lease_and_reaps_nothing() {
+        use crate::commands::testkit::matches;
+        let (mut session, buf, _dir) = session_with_refhosts_file(YAML);
+        session.config.session_user = "testuser".to_owned();
+        let args = matches(&ListRefhosts, &["--mine", "--json"]);
+        ListRefhosts
+            .call_with(&mut session, &args, lease_target)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_str(&buf.contents()).unwrap();
+        let rows = json.as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{json}");
+        assert_eq!(rows[0]["name"], "whale-01");
+        let holder = &rows[0]["lock_holder"];
+        assert_eq!(holder["lease"], "expired", "{json}");
+        assert_eq!(holder["renewed_secs_ago"], 1000);
+        assert_eq!(holder["instance"], "dead01");
+        assert_eq!(holder["mine"], true);
+        assert_eq!(holder["this_process"], false);
+
+        let handles = LEASE_HANDLES.lock().unwrap().clone();
+        let (_, whale) = handles.iter().find(|(n, _)| n == "whale-01").unwrap();
+        assert_eq!(
+            whale.file_contents(mtui_hosts::TARGET_LOCK_PATH).unwrap(),
+            b"1699999000:testuser:4242:lease=dead01".to_vec(),
+            "a probe reaps nothing, not even my expired lease"
+        );
+
+        let (mut session, buf, _dir) = session_with_refhosts_file(YAML);
+        session.config.session_user = "testuser".to_owned();
+        let args = matches(&ListRefhosts, &["--mine"]);
+        ListRefhosts
+            .call_with(&mut session, &args, lease_target)
+            .await
+            .unwrap();
+        let out = buf.contents();
+        assert!(
+            out.contains("whale-01") && !out.contains("shark-01"),
+            "{out}"
+        );
+        assert!(out.contains("by testuser lease expired"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn free_shows_another_users_live_lease() {
+        use crate::commands::testkit::matches;
+        let (mut session, buf, _dir) = session_with_refhosts_file(YAML);
+        session.config.session_user = "testuser".to_owned();
+        let args = matches(&ListRefhosts, &["--free", "-n", "shark-*"]);
+        ListRefhosts
+            .call_with(&mut session, &args, lease_target)
+            .await
+            .unwrap();
+        assert!(
+            buf.contents().contains("by alice lease live"),
+            "{}",
+            buf.contents()
+        );
+    }
 
     #[tokio::test]
     async fn call_offline_renders_table() {

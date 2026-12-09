@@ -140,6 +140,10 @@
 # wait = 0
 # Poll interval (seconds) while waiting for a busy lock to free.
 # wait_poll = 15
+# Lease (seconds) on the locks and pool claims this process writes: renewed
+# every fifth of it by a `touch` on the host, expired once unrenewed for longer
+# by the host's clock. 0 turns leasing off; 1-59 read as 60.
+# lease_age = 900
 
 [mcp]
 # Upper bound (bytes) on a single mtui-mcp tool result. 0 disables the cap.

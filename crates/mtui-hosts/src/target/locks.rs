@@ -4,8 +4,9 @@
 //!
 //! * [`TargetLock`] — the *operation* lock at `/var/lock/mtui.lock`, guarding
 //!   serialized `zypper` transactions (zypper holds a system-wide lock). Ownership is
-//!   **PID-based**: the lock is "mine" only when this exact process took it, so
-//!   several `mtui` instances of one user do not collide with themselves.
+//!   **process-based**: the lock is "mine" only when this exact process took it
+//!   (by its lease instance, or its PID for an unleased line), so several `mtui`
+//!   instances of one user do not collide with themselves.
 //! * the *pool claim* — a [`TargetLock`] over [`POOL_LOCK_PATH`]
 //!   (`/var/lock/mtui-pool.lock`), marking a reference host as claimed by a template
 //!   (RRID) during host arbitration. Ownership is **RRID-based** and ignores the PID,
@@ -19,10 +20,20 @@
 //! must not change. The `comment` keeps embedded colons (3-way split); a pool claim
 //! stores `mtui pool <RRID> [<owner>]` there.
 //!
+//!
+//! A lease is the comment's last word, `lease=<instance>` (see
+//! [`leased_comment`] and [`super::lease`]): it stays inside the layout, so older
+//! parsers read it as comment text. A leased operation lock belongs to its user
+//! and instance rather than its PID. Every process judges a leased line by the
+//! host's clock against the file's modification time, with or without leasing of
+//! its own, and never reaps it while live.
+//!
 //! A missing file is a free host; a present file that is not such a line (empty,
 //! malformed, not UTF-8) is **invalid**, never free: claims refuse it with
 //! [`HostError::InvalidLockFile`], a forced unlock removes it, and the stale reap
-//! ages it by the file's modification time.
+//! ages it by the file's modification time. Every reap runs under the exclusive
+//! mutex file `<lockfile>.reap` and removes the lock in place, only if its bytes
+//! and modification time are still the ones it judged.
 //!
 //! ## Atomicity
 //!
@@ -40,13 +51,14 @@
 //!   error type.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mtui_config::Config;
 
+use super::lease::{Leasable, LeaseKeeper, LeaseOwner, ReaderTiming, Registration, reader_timing};
 use crate::connection::Connection;
 use crate::error::{HostError, Result};
 
@@ -135,6 +147,62 @@ pub struct LockRow {
     /// The lock file exists but is empty or unparseable. It is not free:
     /// `is_locked` is set too, and no owner fields are filled.
     pub invalid: bool,
+    /// The line's lease state, or `None` for an unleased line.
+    pub lease: Option<LeaseState>,
+    /// Seconds since a leased line was last renewed, by the host's clock, when
+    /// known.
+    pub lease_age_secs: Option<u64>,
+    /// The instance named by the line's lease token.
+    pub instance: Option<String>,
+    /// Whether this process holds the lease.
+    pub this_process: bool,
+}
+
+/// Whether a leased line is still being renewed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LeaseState {
+    /// Renewed within `[lock] lease_age`.
+    Live,
+    /// Not renewed for longer than `[lock] lease_age`: its holder is gone, or
+    /// cut off from the host.
+    Expired,
+    /// The host's clock or the file's modification time could not be read;
+    /// treated as live.
+    Unknown,
+}
+
+impl LeaseState {
+    /// The wire spelling, shared by the table and JSON.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Expired => "expired",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl std::fmt::Display for LeaseState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A leased line's state as judged, with what the judgement read.
+#[derive(Debug, Clone, Copy)]
+struct LeaseJudgement {
+    state: LeaseState,
+    age: Option<u64>,
+    mtime: Option<u64>,
+}
+
+impl LeaseJudgement {
+    const UNKNOWN: Self = Self {
+        state: LeaseState::Unknown,
+        age: None,
+        mtime: None,
+    };
 }
 
 impl LockRow {
@@ -162,7 +230,9 @@ impl LockKind {
         if pool { Self::Pool } else { Self::Op }
     }
 
-    pub(crate) fn label(self) -> &'static str {
+    /// How the lock is named to the operator.
+    #[must_use]
+    pub fn label(self) -> &'static str {
         match self {
             Self::Op => "operation lock",
             Self::Pool => "pool claim",
@@ -185,6 +255,8 @@ pub struct LockOwner {
     /// lock, when it is one: another template or MCP session, not another
     /// process (see [`OpLockHolders`]).
     pub sibling: Option<String>,
+    /// Whether the holder's lease was judged expired.
+    pub lease_expired: bool,
 }
 
 /// How a sibling holder is named to the operator: `label` is the template's
@@ -298,6 +370,10 @@ pub fn contended_lock_reason(
     let held = lock_holder_phrase(owner, session_user);
     if owner.sibling.is_some() {
         format!("{held}; retry once its operation finishes")
+    } else if owner.lease_expired {
+        format!(
+            "{held}, whose lease expired: its mtui is likely gone or cut off; {check}{scope_note}"
+        )
     } else if owner.by.is_empty() {
         format!("{held}, possibly a live mtui; {check}{scope_note}")
     } else if owner.by == session_user {
@@ -395,10 +471,11 @@ impl RemoteLock {
     /// Human-readable "locked by `<user>` (`<comment>`)." string.
     #[must_use]
     fn describe(&self) -> String {
-        if self.comment.is_empty() {
+        let comment = self.comment_text();
+        if comment.is_empty() {
             format!("locked by {}.", self.user)
         } else {
-            format!("locked by {} ({}).", self.user, self.comment)
+            format!("locked by {} ({comment}).", self.user)
         }
     }
 }
@@ -406,6 +483,49 @@ impl RemoteLock {
 impl std::fmt::Display for RemoteLock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.describe())
+    }
+}
+
+/// The comment token that marks a leased line: `lease=<instance>`.
+const LEASE_KEY: &str = "lease=";
+
+/// The longest instance id a lease token may carry.
+const LEASE_ID_MAX: usize = 32;
+
+/// Whether `id` is a valid lease instance: 1–[`LEASE_ID_MAX`] of `[a-z0-9]`.
+fn is_lease_id(id: &str) -> bool {
+    (1..=LEASE_ID_MAX).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+/// `comment` with the lease token of `instance` appended as its last word.
+#[must_use]
+pub fn leased_comment(comment: &str, instance: &str) -> String {
+    if comment.is_empty() {
+        format!("{LEASE_KEY}{instance}")
+    } else {
+        format!("{comment} {LEASE_KEY}{instance}")
+    }
+}
+
+impl RemoteLock {
+    /// The instance named by the comment's trailing `lease=<instance>` token,
+    /// or `None` for an unleased line.
+    #[must_use]
+    pub fn lease_instance(&self) -> Option<&str> {
+        let token = self.comment.rsplit(' ').next()?;
+        token.strip_prefix(LEASE_KEY).filter(|id| is_lease_id(id))
+    }
+
+    /// The comment without its lease token and the space before it.
+    #[must_use]
+    pub fn comment_text(&self) -> &str {
+        if self.lease_instance().is_none() {
+            return &self.comment;
+        }
+        self.comment.rsplit_once(' ').map_or("", |(text, _)| text)
     }
 }
 
@@ -465,12 +585,40 @@ pub struct TargetLock<C: Clock = SystemClock> {
     /// How this instance names itself to a sibling that finds it holding the
     /// lock.
     label: String,
+    /// The process's lease keeper; without one, lines are written unleased
+    /// and every line is judged by its timestamp.
+    lease: Option<LeaseKeeper>,
+    /// The bytes the last [`load`](Self::load) read, for
+    /// [`remove_judged`](Self::remove_judged).
+    loaded: Vec<u8>,
+    /// The lease state judged since the last [`load`](Self::load).
+    judged: Option<LeaseState>,
+    /// The lease length and host-clock budget this lock judges leased lines
+    /// by: its keeper's, or the defaults with leasing off.
+    reader: ReaderTiming,
+    /// [`reader`](Self::reader) without a keeper.
+    reader_default: ReaderTiming,
 }
 
 impl<C: Clock> Drop for TargetLock<C> {
     fn drop(&mut self) {
         self.release();
+        self.release_lease();
     }
+}
+
+/// Source of the unique part of a reap mutex's token.
+static NEXT_REAP: AtomicU64 = AtomicU64::new(1);
+
+/// How long a reap mutex may stand, by the host's clock, before the next
+/// reaper takes it for a dead one.
+pub const REAP_MUTEX_TTL_SECS: u64 = 300;
+
+/// The reap mutex of the lockfile at `path`: `<path>.reap`.
+fn reap_mutex_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".reap");
+    PathBuf::from(name)
 }
 
 /// How one exclusive-create attempt ended.
@@ -560,7 +708,7 @@ impl<C: Clock> TargetLock<C> {
         path: PathBuf,
         ownership: Ownership,
     ) -> Self {
-        Self {
+        let mut lock = Self {
             connection,
             clock,
             i_am_user: config.session_user.clone(),
@@ -577,6 +725,38 @@ impl<C: Clock> TargetLock<C> {
             holders: OpLockHolders::default(),
             id: NEXT_LOCK_ID.fetch_add(1, Ordering::Relaxed),
             label: String::new(),
+            lease: None,
+            loaded: Vec::new(),
+            judged: None,
+            reader: reader_timing(config),
+            reader_default: reader_timing(config),
+        };
+        lock.set_lease(super::lease::current());
+        lock
+    }
+
+    /// Leases this lock's lines through `keeper`, or writes them unleased
+    /// with `None`.
+    pub(crate) fn set_lease(&mut self, keeper: Option<LeaseKeeper>) {
+        self.release_lease();
+        self.reader = keeper
+            .as_ref()
+            .map_or(self.reader_default, LeaseKeeper::reader_timing);
+        self.connection
+            .set_command_timeout(self.reader.command_timeout());
+        self.lease = keeper;
+    }
+
+    fn release_lease(&self) {
+        if let Some(keeper) = &self.lease {
+            keeper.deregister(self.connection.hostname(), self.id);
+        }
+    }
+
+    fn kind(&self) -> LockKind {
+        match self.ownership {
+            Ownership::Pid => LockKind::Op,
+            Ownership::Pool { .. } => LockKind::Pool,
         }
     }
 
@@ -624,6 +804,7 @@ impl<C: Clock> TargetLock<C> {
     pub(crate) fn mark_released(&mut self) {
         self.held = None;
         self.release();
+        self.release_lease();
     }
 
     /// The label of the other [`TargetLock`] sharing this registry that holds
@@ -753,6 +934,8 @@ impl<C: Clock> TargetLock<C> {
     async fn load(&mut self) -> Result<()> {
         self.lock = RemoteLock::default();
         self.invalid = false;
+        self.loaded.clear();
+        self.judged = None;
         let path = self.filename();
         match self.connection.sftp_open(&path).await {
             Ok(bytes) => {
@@ -766,6 +949,7 @@ impl<C: Clock> TargetLock<C> {
                         self.invalid = true;
                     }
                 }
+                self.loaded = bytes;
                 Ok(())
             }
             Err(HostError::SftpNotFound { .. }) => {
@@ -858,16 +1042,24 @@ impl<C: Clock> TargetLock<C> {
         }
     }
 
-    /// Force-removes the lock if it is older than the configured stale age:
-    /// `lock_reap_stale` / `lock_stale_age` (default 86400s), or `pool_reap_stale` /
-    /// `pool_stale_age` for a pool claim, which a foreign owner's vanished PID never
-    /// frees (an orphan from an uncatchable exit would otherwise block arbitration until
-    /// a manual `unlock -f -p`). A zero age disables reaping. Applies to any lock,
-    /// including exclusive (commented) and foreign ones, since a sufficiently old lock is
-    /// almost always abandoned.
+    /// Force-removes the lock when it is abandoned, through
+    /// [`remove_judged`](Self::remove_judged).
+    ///
+    /// A leased line (judged only with a lease keeper) is never reaped while
+    /// live or unknown, whatever its timestamp; an expired lease of this user's
+    /// is reaped when the kind's reap flag is on, while another user's falls to
+    /// the timestamp rule, since a suspended laptop looks dead too. Every other
+    /// line is reaped once older than the configured stale age:
+    /// `lock_reap_stale` / `lock_stale_age` (default 86400s), or
+    /// `pool_reap_stale` / `pool_stale_age` for a pool claim, which a foreign
+    /// owner's vanished PID never frees (an orphan from an uncatchable exit would
+    /// otherwise block arbitration until a manual `unlock -f -p`). A zero age
+    /// disables that rule. It applies to any lock, including exclusive
+    /// (commented) and foreign ones, since a sufficiently old lock is almost
+    /// always abandoned.
     ///
     /// # Errors
-    /// Propagates an SFTP error from the load/unlock path.
+    /// Propagates an SFTP error from the load/remove path.
     pub(crate) async fn reap_if_stale(&mut self) -> Result<bool> {
         let (enabled, stale_age, pool) = match self.ownership {
             Ownership::Pid => (self.lock_reap_stale, self.lock_stale_age, false),
@@ -877,7 +1069,35 @@ impl<C: Clock> TargetLock<C> {
                 ..
             } => (reap_stale, stale_age, true),
         };
-        if !enabled || stale_age == 0 {
+        if !enabled {
+            return Ok(false);
+        }
+        self.load().await?;
+        // Set when the host clock is unreadable: the file must also look old.
+        let mut unrenewed_since = None;
+        let mut judged_snapshot = None;
+        if !self.invalid && self.lock.lease_instance().is_some() {
+            let judged = self.judge_lease().await?;
+            judged_snapshot = Some((self.loaded.clone(), judged.mtime));
+            match judged.state {
+                LeaseState::Live => return Ok(false),
+                // Its keeper only lost the host for a while; the hold is still live here.
+                LeaseState::Expired if self.leased_here() => return Ok(false),
+                // A guessed lease length must never hasten a reap, so only a keeper's counts.
+                LeaseState::Expired if self.lease.is_some() && self.lock.user == self.i_am_user => {
+                    tracing::warn!(
+                        host = %self.hostname(), line = %self.lock.to_lockfile(),
+                        renewed_secs_ago = judged.age,
+                        "removing an expired lease of yours ({})", self.kind().label()
+                    );
+                    let bytes = self.loaded.clone();
+                    return self.remove_judged(&bytes, judged.mtime).await;
+                }
+                LeaseState::Expired => {}
+                LeaseState::Unknown => unrenewed_since = judged.mtime,
+            }
+        }
+        if stale_age == 0 {
             return Ok(false);
         }
         let Some(age) = self.age_seconds().await? else {
@@ -886,6 +1106,16 @@ impl<C: Clock> TargetLock<C> {
         if age <= stale_age {
             return Ok(false);
         }
+        if let Some(mtime) = unrenewed_since
+            && self.clock.now_unix().saturating_sub(mtime) <= stale_age
+        {
+            return Ok(false);
+        }
+        let (bytes, mtime) = match judged_snapshot {
+            Some((bytes, _)) if bytes != self.loaded => return Ok(false),
+            Some(snapshot) => snapshot,
+            None => (self.loaded.clone(), self.file_mtime().await?),
+        };
         if self.invalid {
             if pool {
                 tracing::warn!(
@@ -898,9 +1128,7 @@ impl<C: Clock> TargetLock<C> {
                     "removing stale invalid lockfile"
                 );
             }
-            return self.remove_invalid().await;
-        }
-        if pool {
+        } else if pool {
             tracing::warn!(
                 host = %self.hostname(), user = %self.lock.user, hours = age / 3600,
                 "removing stale pool claim"
@@ -911,30 +1139,217 @@ impl<C: Clock> TargetLock<C> {
                 "removing stale lock"
             );
         }
-        self.unlock(true).await?;
+        self.remove_judged(&bytes, mtime).await
+    }
+
+    /// Removes a leased line of this user's whose lease expired, and nothing
+    /// else, returning the line removed.
+    ///
+    /// # Errors
+    /// Propagates an SFTP error from the load/remove path.
+    pub(crate) async fn reap_expired_mine(&mut self) -> Result<Option<RemoteLock>> {
+        if self.lease.is_none() {
+            return Ok(None);
+        }
+        self.load().await?;
+        if self.invalid
+            || self.lock.user != self.i_am_user
+            || self.lock.lease_instance().is_none()
+            || self.leased_here()
+        {
+            return Ok(None);
+        }
+        let judged = self.judge_lease().await?;
+        if judged.state != LeaseState::Expired {
+            return Ok(None);
+        }
+        let line = self.lock.clone();
+        let bytes = self.loaded.clone();
+        Ok(self
+            .remove_judged(&bytes, judged.mtime)
+            .await?
+            .then_some(line))
+    }
+
+    /// Whether the loaded line is leased by this process.
+    fn leased_here(&self) -> bool {
+        self.lock
+            .lease_instance()
+            .is_some_and(|i| self.lease.as_ref().is_some_and(|k| k.instance() == i))
+    }
+
+    /// The lockfile's modification time, `None` when unreported or the file
+    /// is gone.
+    async fn file_mtime(&mut self) -> Result<Option<u64>> {
+        match self.connection.sftp_mtime(&self.path).await {
+            Ok(mtime) => Ok(mtime),
+            Err(HostError::SftpNotFound { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The host's clock, read with a bounded `date +%s`, or `None` when it does
+    /// not answer in time or with a number.
+    async fn host_now(&mut self) -> Option<u64> {
+        let budget = self.reader.budget;
+        match tokio::time::timeout(budget, self.connection.run("date +%s")).await {
+            Ok(Ok(log)) if log.exitcode == 0 => log.stdout.trim().parse().ok(),
+            _ => None,
+        }
+    }
+
+    /// Judges the loaded leased line: its age is the host's clock minus the
+    /// file's modification time, never the local clock, so neither clock skew
+    /// nor a slow link can expire it.
+    ///
+    /// # Errors
+    /// Propagates an SFTP error from the modification-time read.
+    async fn judge_lease(&mut self) -> Result<LeaseJudgement> {
+        let lease_age = self.reader.lease_age;
+        let Some(mtime) = self.file_mtime().await? else {
+            return Ok(LeaseJudgement::UNKNOWN);
+        };
+        let Some(now) = self.host_now().await else {
+            return Ok(LeaseJudgement {
+                mtime: Some(mtime),
+                ..LeaseJudgement::UNKNOWN
+            });
+        };
+        let age = now.saturating_sub(mtime);
+        let state = if age > lease_age {
+            LeaseState::Expired
+        } else {
+            LeaseState::Live
+        };
+        self.judged = Some(state);
+        Ok(LeaseJudgement {
+            state,
+            age: Some(age),
+            mtime: Some(mtime),
+        })
+    }
+
+    /// Removes the lockfile only if it still holds exactly the `bytes` and
+    /// `mtime` that were judged.
+    ///
+    /// Reapers take turns under an exclusive mutex file, `<lockfile>.reap`, and
+    /// remove the lock in place, so its path is never free while a reaper works
+    /// on it. A mutex held elsewhere is contention, and one older than
+    /// [`REAP_MUTEX_TTL_SECS`] by the host's clock is cleared for the next try.
+    ///
+    /// Returns whether the host is now free of the judged line (an
+    /// already-missing file counts).
+    ///
+    /// # Errors
+    /// Propagates an SFTP error from taking the mutex, the re-read or the remove.
+    async fn remove_judged(&mut self, bytes: &[u8], mtime: Option<u64>) -> Result<bool> {
+        let path = self.filename();
+        let mutex = reap_mutex_path(&path);
+        let tag = self.lease.as_ref().map_or_else(
+            || format!("p{}", self.i_am_pid),
+            |k| k.instance().to_owned(),
+        );
+        let token = format!(
+            "reap {} {tag}-{}-{}\n",
+            self.i_am_user,
+            NEXT_REAP.fetch_add(1, Ordering::Relaxed),
+            self.clock.now_unix()
+        );
+        match self
+            .connection
+            .sftp_write(&mutex, token.as_bytes(), true)
+            .await
+        {
+            Ok(()) => {}
+            Err(HostError::AlreadyExists { .. }) => {
+                self.clear_stale_mutex(&mutex).await;
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        }
+        let reread = async {
+            let now_bytes = self.connection.sftp_open(&path).await?;
+            let now_mtime = self.connection.sftp_mtime(&path).await?;
+            Ok::<_, HostError>((now_bytes, now_mtime))
+        }
+        .await;
+        let (now_bytes, now_mtime) = match reread {
+            Ok(read) => read,
+            Err(HostError::SftpNotFound { .. }) => {
+                self.release_mutex(&mutex).await;
+                self.forget_loaded();
+                return Ok(true);
+            }
+            Err(e) => {
+                self.release_mutex(&mutex).await;
+                return Err(e);
+            }
+        };
+        if now_bytes != bytes || now_mtime != mtime {
+            tracing::warn!(
+                host = %self.hostname(), path = %path.display(),
+                "the lock changed after it was judged; leaving it"
+            );
+            self.release_mutex(&mutex).await;
+            return Ok(false);
+        }
+        // A reaper stalled past the TTL may have lost the mutex to another.
+        if !matches!(self.connection.sftp_open(&mutex).await, Ok(held) if held == token.as_bytes())
+        {
+            tracing::error!(
+                host = %self.hostname(), path = %mutex.display(),
+                "lost the reap mutex while judging; removing nothing"
+            );
+            return Ok(false);
+        }
+        match self.connection.sftp_remove(&path).await {
+            Ok(()) | Err(HostError::SftpNotFound { .. }) => {}
+            Err(e) => {
+                self.release_mutex(&mutex).await;
+                return Err(e);
+            }
+        }
+        self.release_mutex(&mutex).await;
+        self.forget_loaded();
         Ok(true)
     }
 
-    /// Removes the lockfile only if it is still invalid on a fresh read, so a
-    /// claimant that finished writing its line in the meantime keeps it.
-    ///
-    /// Returns whether the file was removed (an already-missing one counts).
-    ///
-    /// # Errors
-    /// Propagates an SFTP error from the read or the remove.
-    async fn remove_invalid(&mut self) -> Result<bool> {
-        self.load().await?;
-        if !self.invalid {
-            return Ok(false);
-        }
-        let path = self.filename();
-        match self.connection.sftp_remove(&path).await {
+    /// Removes this reaper's mutex; a failure only warns, since the mutex
+    /// clears itself after [`REAP_MUTEX_TTL_SECS`].
+    async fn release_mutex(&mut self, mutex: &Path) {
+        match self.connection.sftp_remove(mutex).await {
             Ok(()) | Err(HostError::SftpNotFound { .. }) => {}
-            Err(e) => return Err(e),
+            Err(e) => tracing::warn!(
+                host = %self.hostname(), path = %mutex.display(), error = %e,
+                "could not release the reap mutex; it clears after {REAP_MUTEX_TTL_SECS}s"
+            ),
         }
+    }
+
+    /// Removes a reap mutex left by a reaper that died, once it is older than
+    /// [`REAP_MUTEX_TTL_SECS`] by the host's clock; one of unknown age is busy.
+    async fn clear_stale_mutex(&mut self, mutex: &Path) {
+        let mtime = self.connection.sftp_mtime(mutex).await.ok().flatten();
+        let Some(mtime) = mtime else {
+            return;
+        };
+        let Some(now) = self.host_now().await else {
+            return;
+        };
+        if now.saturating_sub(mtime) > REAP_MUTEX_TTL_SECS {
+            tracing::warn!(
+                host = %self.hostname(), path = %mutex.display(),
+                "removing a reap mutex left over {REAP_MUTEX_TTL_SECS}s; the reap retries later"
+            );
+            let _ = self.connection.sftp_remove(mutex).await;
+        }
+    }
+
+    /// Resets the loaded state after the judged line was removed.
+    fn forget_loaded(&mut self) {
+        self.lock = RemoteLock::default();
         self.invalid = false;
         self.mark_released();
-        Ok(true)
     }
 
     /// Claim the lock without raising when it is busy.
@@ -1022,11 +1437,64 @@ impl<C: Clock> TargetLock<C> {
     /// reservation would otherwise be overwritten, or an SFTP error from the
     /// read/write path.
     pub async fn lock(&mut self, comment: &str) -> Result<()> {
+        self.acquire(comment).await?;
+        self.sync_lease().await
+    }
+
+    /// Registers the held line with the lease keeper when it is leased, and
+    /// deregisters it otherwise. On a host whose `touch` cannot renew, a line
+    /// this process leased is re-stamped without its token.
+    ///
+    /// # Errors
+    /// Propagates an SFTP error from the unleased re-stamp.
+    async fn sync_lease(&mut self) -> Result<()> {
+        let Some(keeper) = self.lease.clone() else {
+            return Ok(());
+        };
+        let Some(instance) = self.lock.lease_instance().map(str::to_owned) else {
+            self.release_lease();
+            return Ok(());
+        };
+        let owner = match &self.ownership {
+            Ownership::Pid => LeaseOwner::Instance(instance.clone()),
+            Ownership::Pool { rrid, .. } => LeaseOwner::Rrid(rrid.clone()),
+        };
+        let reg = Registration {
+            path: self.filename(),
+            kind: self.kind(),
+            user: self.i_am_user.clone(),
+            owner,
+        };
+        let leasable = keeper
+            .register(self.connection.as_ref(), self.id, reg)
+            .await;
+        if leasable != Leasable::No || instance != keeper.instance() {
+            return Ok(());
+        }
+        let unleased = RemoteLock {
+            comment: self.lock.comment_text().to_owned(),
+            ..self.lock.clone()
+        };
+        self.connection
+            .sftp_write(&self.filename(), unleased.to_lockfile().as_bytes(), false)
+            .await?;
+        self.lock = unleased;
+        Ok(())
+    }
+
+    /// [`lock`](Self::lock) short of the lease registration.
+    async fn acquire(&mut self, comment: &str) -> Result<()> {
+        let comment = match &self.lease {
+            Some(keeper) if !keeper.unleasable(self.connection.hostname()) => {
+                leased_comment(comment, keeper.instance())
+            }
+            _ => comment.to_owned(),
+        };
         let rl = RemoteLock {
             user: self.i_am_user.clone(),
             timestamp: self.clock.now_unix().to_string(),
             pid: self.i_am_pid,
-            comment: comment.to_owned(),
+            comment,
         };
         let path = self.filename();
         let line = rl.to_lockfile();
@@ -1046,7 +1514,7 @@ impl<C: Clock> TargetLock<C> {
                 // timestamp); a stale foreign one is reaped and the create retried; a fresh one is
                 // refused untouched. Pool acquisition never waits.
                 if self.is_mine()? {
-                    self.mark_held(self.lock.comment.clone());
+                    self.mark_held(self.lock.comment_text().to_owned());
                     return Ok(());
                 }
                 if self.reap_if_stale().await? {
@@ -1062,30 +1530,30 @@ impl<C: Clock> TargetLock<C> {
                 // `""`, so a plain re-lock is never blocked) and it differs from ours (a
                 // same-comment re-apply is not a clobber).
                 if self.held.is_none()
-                    && !self.lock.comment.is_empty()
-                    && self.lock.comment != rl.comment
+                    && !self.lock.comment_text().is_empty()
+                    && self.lock.comment_text() != rl.comment_text()
                 {
                     return Err(HostError::TargetLocked(self.locked_by_msg().await?));
                 }
                 // An operation re-lock over our own reservation changes
                 // nothing: rewriting it would strip the comment.
-                if rl.comment.is_empty()
+                if rl.comment_text().is_empty()
                     && self.held.as_ref().is_some_and(|c| !c.is_empty())
-                    && self.held.as_deref() == Some(self.lock.comment.as_str())
+                    && self.held.as_deref() == Some(self.lock.comment_text())
                 {
                     return Ok(());
                 }
                 if timeout_reconciled {
                     // Adopt the line our timed-out create just wrote rather than risking a second
                     // timeout on a redundant re-stamp; the loaded `self.lock` is authoritative.
-                    self.mark_held(self.lock.comment.clone());
+                    self.mark_held(self.lock.comment_text().to_owned());
                     return Ok(());
                 }
                 // Legitimate re-stamp of our own lock (possibly a new comment).
                 self.connection
                     .sftp_write(&path, line.as_bytes(), false)
                     .await?;
-                self.mark_held(rl.comment.clone());
+                self.mark_held(rl.comment_text().to_owned());
                 self.lock = rl;
                 return Ok(());
             }
@@ -1122,7 +1590,7 @@ impl<C: Clock> TargetLock<C> {
             .await
         {
             Ok(()) => {
-                self.mark_held(rl.comment.clone());
+                self.mark_held(rl.comment_text().to_owned());
                 self.lock = rl.clone();
                 return Ok(Create::Won);
             }
@@ -1151,6 +1619,9 @@ impl<C: Clock> TargetLock<C> {
         let msg = self.locked_by_msg().await?;
         if self.invalid {
             return self.invalid_error().await;
+        }
+        if self.lock.lease_instance().is_some() {
+            let _ = self.judge_lease().await;
         }
         Ok(HostError::TargetLocked(msg))
     }
@@ -1230,7 +1701,14 @@ impl<C: Clock> TargetLock<C> {
             return Ok(false);
         }
         Ok(match &self.ownership {
-            Ownership::Pid => self.lock.pid == self.i_am_pid,
+            // A lease names its process; a bare PID can repeat across containers.
+            Ownership::Pid => match self.lock.lease_instance() {
+                Some(instance) => self
+                    .lease
+                    .as_ref()
+                    .is_some_and(|k| k.instance() == instance),
+                None => self.lock.pid == self.i_am_pid,
+            },
             Ownership::Pool { rrid, .. } => {
                 rrid.is_empty() || pool_rrid_of(&self.lock.comment) == *rrid
             }
@@ -1258,6 +1736,7 @@ impl<C: Clock> TargetLock<C> {
             by: self.lock.user.clone(),
             since: self.lock.display_time(),
             sibling: self.loaded_sibling(),
+            lease_expired: self.judged == Some(LeaseState::Expired),
         }
     }
 
@@ -1279,8 +1758,13 @@ impl<C: Clock> TargetLock<C> {
             return Ok(LockRow::default());
         }
         let (comment, sibling) = match self.ownership {
-            Ownership::Pid => (self.lock.comment.clone(), self.loaded_sibling()),
+            Ownership::Pid => (self.lock.comment_text().to_owned(), self.loaded_sibling()),
             Ownership::Pool { .. } => (pool_rrid_of(&self.lock.comment), None),
+        };
+        let instance = self.lock.lease_instance().map(str::to_owned);
+        let judged = match instance {
+            None => None,
+            Some(_) => Some(self.judge_lease().await.unwrap_or(LeaseJudgement::UNKNOWN)),
         };
         Ok(LockRow {
             is_locked: true,
@@ -1290,6 +1774,10 @@ impl<C: Clock> TargetLock<C> {
             comment,
             sibling,
             invalid: false,
+            lease: judged.map(|j| j.state),
+            lease_age_secs: judged.and_then(|j| j.age),
+            this_process: self.leased_here(),
+            instance,
         })
     }
 
@@ -1305,7 +1793,7 @@ impl<C: Clock> TargetLock<C> {
 
 /// Extracts the RRID from a `mtui pool <RRID> [<owner>]` comment, or `""` when
 /// the comment is not a pool comment.
-fn pool_rrid_of(comment: &str) -> String {
+pub(crate) fn pool_rrid_of(comment: &str) -> String {
     let parts: Vec<&str> = comment.split_whitespace().collect();
     if parts.len() >= 3 && parts[0] == "mtui" && parts[1] == "pool" {
         parts[2].to_owned()
@@ -1479,6 +1967,7 @@ mod tests {
             by: "alice".to_owned(),
             since: "Tuesday, 14.11.2023 22:13 UTC".to_owned(),
             sibling: Some("SUSE:Maintenance:1:1".to_owned()),
+            lease_expired: false,
         };
         let unlabelled = LockOwner {
             sibling: Some(String::new()),
@@ -2730,11 +3219,7 @@ mod tests {
     }
 
     fn pool_removes(handle: &MockConnection) -> usize {
-        handle
-            .sftp_ops()
-            .into_iter()
-            .filter(|op| matches!(op, crate::connection::MockSftpOp::Remove(_)))
-            .count()
+        removes(handle, POOL_LOCK_PATH)
     }
 
     #[tokio::test]
@@ -2982,7 +3467,10 @@ mod tests {
             self.inner.sftp_append(path, data).await
         }
         async fn sftp_remove(&mut self, path: &std::path::Path) -> Result<()> {
-            *self.forwarded_removes.lock().unwrap() += 1;
+            // The reap mutex's release is not a lock removal.
+            if path.extension().is_none_or(|ext| ext != "reap") {
+                *self.forwarded_removes.lock().unwrap() += 1;
+            }
             self.inner.sftp_remove(path).await
         }
         async fn sftp_mtime(&mut self, path: &std::path::Path) -> Result<Option<u64>> {
@@ -3136,6 +3624,33 @@ mod tests {
                     if p == std::path::Path::new(path))
             })
             .count()
+    }
+
+    /// How many times `path` was removed under its reap mutex: a reap through
+    /// `remove_judged`.
+    fn reaps(handle: &MockConnection, path: &str) -> usize {
+        let mutex = PathBuf::from(format!("{path}.reap"));
+        let ops = handle.sftp_ops();
+        let mut held = false;
+        let mut reaps = 0;
+        for op in &ops {
+            match op {
+                crate::connection::MockSftpOp::Write {
+                    path: p,
+                    exclusive: true,
+                } if *p == mutex => {
+                    held = true;
+                }
+                crate::connection::MockSftpOp::Remove(p) if *p == mutex => held = false,
+                crate::connection::MockSftpOp::Remove(p)
+                    if held && p == std::path::Path::new(path) =>
+                {
+                    reaps += 1;
+                }
+                _ => {}
+            }
+        }
+        reaps
     }
 
     fn removes(handle: &MockConnection, path: &str) -> usize {
@@ -3635,7 +4150,7 @@ mod tests {
             handle.file_contents(POOL_LOCK_PATH).unwrap(),
             format!("{}:testuser:{}:{POOL_COMMENT}", now(), std::process::id()).into_bytes()
         );
-        assert_eq!(removes(&handle, POOL_LOCK_PATH), 1);
+        assert_eq!(reaps(&handle, POOL_LOCK_PATH), 1);
     }
 
     #[tokio::test]
@@ -3921,5 +4436,617 @@ mod tests {
     #[test]
     fn format_utc_epoch() {
         assert_eq!(format_utc(0), "Thursday, 01.01.1970 00:00 UTC");
+    }
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+    use crate::connection::{MockConnection, MockSftpOp};
+    use crate::target::test_support::{FakeClock, capture_events, cfg};
+
+    const NOW: u64 = 1_700_000_000;
+    const ME: &str = "inst01";
+    const RRID: &str = "SUSE:Maintenance:1:2";
+
+    fn keeper(instance: &str) -> LeaseKeeper {
+        LeaseKeeper::new(instance, &cfg()).expect("leasing on by default")
+    }
+
+    fn op_at(conn: MockConnection, config: &Config, local_now: u64) -> TargetLock<FakeClock> {
+        let mut lock = TargetLock::with_clock(Box::new(conn), config, FakeClock::new(local_now));
+        lock.set_lease(Some(keeper(ME)));
+        lock
+    }
+
+    fn op(conn: MockConnection) -> TargetLock<FakeClock> {
+        op_at(conn, &cfg(), NOW)
+    }
+
+    fn pool(conn: MockConnection, rrid: &str) -> TargetLock<FakeClock> {
+        let mut lock =
+            TargetLock::pool_with_clock(Box::new(conn), &cfg(), rrid, FakeClock::new(NOW));
+        lock.set_lease(Some(keeper(ME)));
+        lock
+    }
+
+    /// A host at `NOW` whose `path` holds `line`, last modified at `mtime`.
+    fn host_with(path: &str, line: &str, mtime: u64) -> MockConnection {
+        MockConnection::new("h1")
+            .with_host_time(NOW)
+            .with_file(path, line.as_bytes().to_vec())
+            .with_mtime(path, mtime)
+    }
+
+    fn contents(handle: &MockConnection, path: &str) -> Option<String> {
+        handle
+            .file_contents(path)
+            .map(|b| String::from_utf8(b).unwrap())
+    }
+
+    fn pid() -> u32 {
+        std::process::id()
+    }
+
+    #[tokio::test]
+    async fn a_leased_operation_lock_belongs_to_its_instance_not_its_pid() {
+        let same_pid_other_instance = format!("{NOW}:testuser:{}:lease=other1", pid());
+        let mut lock = op(host_with(TARGET_LOCK_PATH, &same_pid_other_instance, NOW));
+        assert!(lock.is_locked().await.unwrap());
+        assert!(!lock.is_mine().unwrap(), "equal PIDs must not match");
+
+        let mut lock = op(host_with(
+            TARGET_LOCK_PATH,
+            &format!("{NOW}:testuser:99999:lease={ME}"),
+            NOW,
+        ));
+        assert!(lock.is_locked().await.unwrap());
+        assert!(lock.is_mine().unwrap(), "same instance, another PID");
+    }
+
+    #[tokio::test]
+    async fn lock_reaps_an_expired_lease_of_mine_and_names_it() {
+        let stale = format!("{}:testuser:4242:lease=dead01", NOW - 100);
+        let conn = host_with(TARGET_LOCK_PATH, &stale, NOW - 901);
+        let handle = conn.clone();
+        let mut config = cfg();
+        config.lock_wait = 1;
+        let mut lock = op_at(conn, &config, NOW);
+
+        let events = capture_events(async { lock.lock("").await.unwrap() }).await;
+
+        assert_eq!(
+            contents(&handle, TARGET_LOCK_PATH).unwrap(),
+            format!("{NOW}:testuser:{}:lease={ME}", pid())
+        );
+        assert!(
+            events.contains("removing an expired lease of yours") && events.contains(&stale),
+            "{events}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pool_claim_reaps_an_expired_lease_of_mine_on_another_rrid() {
+        let stale = format!(
+            "{}:testuser:4242:mtui pool SUSE:Maintenance:9:9 [x] lease=dead01",
+            NOW - 100
+        );
+        let conn = host_with(POOL_LOCK_PATH, &stale, NOW - 1000);
+        let handle = conn.clone();
+        let mut lock = pool(conn, RRID);
+
+        let comment = format!("mtui pool {RRID} [testuser]");
+        assert!(lock.try_claim(&comment).await.unwrap());
+        assert_eq!(
+            contents(&handle, POOL_LOCK_PATH).unwrap(),
+            format!("{NOW}:testuser:{}:{comment} lease={ME}", pid())
+        );
+    }
+
+    #[tokio::test]
+    async fn this_process_never_reaps_its_own_lapsed_lease() {
+        let line = format!("{}:testuser:4242:lease={ME}", NOW - 100);
+        let conn = host_with(TARGET_LOCK_PATH, &line, NOW - 5000);
+        let handle = conn.clone();
+        let mut lock = op(conn);
+        assert!(!lock.reap_if_stale().await.unwrap());
+        assert_eq!(lock.reap_expired_mine().await.unwrap(), None);
+        assert_eq!(contents(&handle, TARGET_LOCK_PATH).unwrap(), line);
+    }
+
+    #[tokio::test]
+    async fn a_lease_exactly_lease_age_old_is_live() {
+        let line = format!("{}:testuser:4242:lease=dead01", NOW - 100);
+        let conn = host_with(TARGET_LOCK_PATH, &line, NOW - 900);
+        let handle = conn.clone();
+        let mut lock = op(conn);
+        assert!(!lock.reap_if_stale().await.unwrap());
+        assert_eq!(contents(&handle, TARGET_LOCK_PATH).unwrap(), line);
+    }
+
+    #[tokio::test]
+    async fn a_live_lease_is_never_reaped_whatever_its_timestamp() {
+        let ten_days_ago = NOW - 10 * 86_400;
+        for user in ["testuser", "alice"] {
+            let line = format!("{ten_days_ago}:{user}:4242:lease=dead01");
+            let conn = host_with(TARGET_LOCK_PATH, &line, NOW - 10);
+            let handle = conn.clone();
+            let mut lock = op(conn);
+            assert!(!lock.try_claim("").await.unwrap(), "{user}");
+            assert_eq!(contents(&handle, TARGET_LOCK_PATH).unwrap(), line);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unleased_line_keeps_the_timestamp_rule() {
+        let young = format!("{}:alice:4242", NOW - 3600);
+        let conn = host_with(TARGET_LOCK_PATH, &young, NOW - 100_000);
+        let handle = conn.clone();
+        assert!(!op(conn).reap_if_stale().await.unwrap());
+        assert_eq!(contents(&handle, TARGET_LOCK_PATH).unwrap(), young);
+
+        let old = format!("{}:alice:4242", NOW - 90_000);
+        let conn = host_with(TARGET_LOCK_PATH, &old, NOW);
+        let handle = conn.clone();
+        assert!(op(conn).reap_if_stale().await.unwrap());
+        assert!(handle.file_paths().is_empty(), "{:?}", handle.file_paths());
+    }
+
+    #[tokio::test]
+    async fn a_contended_expired_lease_points_at_unlock_force() {
+        let line = format!("{}:alice:4242:lease=dead01", NOW - 3600);
+        let mut lock = op(host_with(TARGET_LOCK_PATH, &line, NOW - 10_000));
+        assert!(matches!(
+            lock.lock("").await,
+            Err(HostError::TargetLocked(_))
+        ));
+        let owner = lock.loaded_owner();
+        assert!(owner.lease_expired);
+        let reason = contended_lock_reason(&owner, "testuser", ContendedSurface::Repl);
+        assert!(
+            reason.contains("whose lease expired") && reason.contains("unlock --force"),
+            "{reason}"
+        );
+
+        let live = format!("{}:alice:4242:lease=dead01", NOW - 3600);
+        let mut lock = op(host_with(TARGET_LOCK_PATH, &live, NOW - 10));
+        assert!(lock.lock("").await.is_err());
+        assert!(!lock.loaded_owner().lease_expired);
+    }
+
+    #[tokio::test]
+    async fn another_users_expired_lease_is_reported_and_left_under_the_stale_age() {
+        let line = format!("{}:alice:4242:lease=dead01", NOW - 3600);
+        let conn = host_with(TARGET_LOCK_PATH, &line, NOW - 10_000);
+        let handle = conn.clone();
+        let mut lock = op(conn);
+        assert!(!lock.reap_if_stale().await.unwrap());
+        assert_eq!(contents(&handle, TARGET_LOCK_PATH).unwrap(), line);
+        let row = lock.snapshot().await.unwrap();
+        assert_eq!(row.lease, Some(LeaseState::Expired));
+        assert_eq!(row.lease_age_secs, Some(10_000));
+        assert_eq!(row.instance.as_deref(), Some("dead01"));
+        assert!(!row.this_process);
+        assert_eq!(row.comment, "", "the token is not comment text");
+
+        let old = format!("{}:alice:4242:lease=dead01", NOW - 90_000);
+        let conn = host_with(TARGET_LOCK_PATH, &old, NOW - 10_000);
+        let handle = conn.clone();
+        assert!(op(conn).reap_if_stale().await.unwrap());
+        assert!(handle.file_paths().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_local_clock_never_judges_a_lease() {
+        for skew in [NOW + 86_400, NOW - 86_400] {
+            let line = format!("{NOW}:testuser:4242:lease=dead01");
+            let conn = host_with(TARGET_LOCK_PATH, &line, NOW - 10);
+            let handle = conn.clone();
+            assert!(!op_at(conn, &cfg(), skew).reap_if_stale().await.unwrap());
+            assert_eq!(contents(&handle, TARGET_LOCK_PATH).unwrap(), line, "{skew}");
+
+            let conn = host_with(TARGET_LOCK_PATH, &line, NOW - 1000);
+            let handle = conn.clone();
+            assert!(op_at(conn, &cfg(), skew).reap_if_stale().await.unwrap());
+            assert!(handle.file_paths().is_empty(), "{skew}");
+        }
+    }
+
+    /// The reap mutex of the operation lock.
+    fn mutex() -> PathBuf {
+        PathBuf::from(format!("{TARGET_LOCK_PATH}.reap"))
+    }
+
+    /// The exclusive write that takes the reap mutex.
+    fn take_mutex() -> MockSftpOp {
+        MockSftpOp::Write {
+            path: mutex(),
+            exclusive: true,
+        }
+    }
+
+    /// With no host clock, a line still renewed within a day is kept whatever
+    /// its timestamp; past a day by both, or with no mtime at all, the
+    /// timestamp rule decides.
+    #[tokio::test]
+    async fn an_unknown_host_clock_falls_back_to_the_timestamp_and_the_mtime() {
+        let old = format!("{}:testuser:4242:lease=dead01", NOW - 2 * 86_400);
+        let unclocked = |line: &str| {
+            MockConnection::new("h1").with_file(TARGET_LOCK_PATH, line.as_bytes().to_vec())
+        };
+
+        let conn = unclocked(&old).with_mtime(TARGET_LOCK_PATH, NOW - 10);
+        let handle = conn.clone();
+        let mut lock = op(conn);
+        assert!(!lock.reap_if_stale().await.unwrap(), "renewed 10s ago");
+        assert_eq!(contents(&handle, TARGET_LOCK_PATH).unwrap(), old);
+        assert_eq!(
+            lock.snapshot().await.unwrap().lease,
+            Some(LeaseState::Unknown)
+        );
+
+        let conn = unclocked(&old).with_mtime(TARGET_LOCK_PATH, NOW - 5000);
+        let handle = conn.clone();
+        assert!(
+            !op(conn).reap_if_stale().await.unwrap(),
+            "renewed past the lease but within a day"
+        );
+        assert_eq!(contents(&handle, TARGET_LOCK_PATH).unwrap(), old);
+
+        let conn = unclocked(&old).with_mtime(TARGET_LOCK_PATH, NOW - 86_401);
+        let handle = conn.clone();
+        assert!(op(conn).reap_if_stale().await.unwrap(), "both over a day");
+        assert!(handle.file_paths().is_empty());
+
+        let young = format!("{}:testuser:4242:lease=dead01", NOW - 3600);
+        let conn = unclocked(&young);
+        let handle = conn.clone();
+        assert!(
+            !op(conn).reap_if_stale().await.unwrap(),
+            "no mtime, timestamp young"
+        );
+        assert_eq!(contents(&handle, TARGET_LOCK_PATH).unwrap(), young);
+        let conn = unclocked(&old);
+        let handle = conn.clone();
+        assert!(
+            op(conn).reap_if_stale().await.unwrap(),
+            "no mtime, timestamp old"
+        );
+        assert!(handle.file_paths().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_line_swapped_after_the_judgement_survives_the_reap() {
+        let stale = format!("{}:testuser:4242:lease=dead01", NOW - 100);
+        let fresh = format!("{NOW}:alice:77:lease=new001");
+        let conn = host_with(TARGET_LOCK_PATH, &stale, NOW - 1000).with_plant_before(
+            take_mutex(),
+            TARGET_LOCK_PATH,
+            Some(fresh.as_bytes().to_vec()),
+            None,
+        );
+        let handle = conn.clone();
+        assert!(!op(conn).reap_if_stale().await.unwrap());
+        assert_eq!(contents(&handle, TARGET_LOCK_PATH).unwrap(), fresh);
+        assert_eq!(handle.file_paths(), vec![PathBuf::from(TARGET_LOCK_PATH)]);
+    }
+
+    #[tokio::test]
+    async fn a_line_renewed_after_the_judgement_survives_the_reap() {
+        let stale = format!("{}:testuser:4242:lease=dead01", NOW - 100);
+        let conn = host_with(TARGET_LOCK_PATH, &stale, NOW - 1000).with_plant_before(
+            take_mutex(),
+            TARGET_LOCK_PATH,
+            Some(stale.as_bytes().to_vec()),
+            Some(NOW),
+        );
+        let handle = conn.clone();
+        assert!(!op(conn).reap_if_stale().await.unwrap());
+        assert_eq!(contents(&handle, TARGET_LOCK_PATH).unwrap(), stale);
+        assert_eq!(handle.mtime_of(TARGET_LOCK_PATH), Some(NOW));
+        assert_eq!(handle.file_paths(), vec![PathBuf::from(TARGET_LOCK_PATH)]);
+    }
+
+    /// A line falling to the timestamp rule is renewed after its lease was
+    /// judged, before the reap re-reads it: the reap compares against the judged mtime.
+    #[tokio::test]
+    async fn a_line_renewed_before_the_timestamp_rule_survives_the_reap() {
+        let theirs = format!("{}:alice:4242:lease=dead01", NOW - 2 * 86_400);
+        let renewed_after_judging = |conn: MockConnection| {
+            conn.with_plant_before_nth(
+                MockSftpOp::Open(PathBuf::from(TARGET_LOCK_PATH)),
+                2,
+                TARGET_LOCK_PATH,
+                Some(theirs.as_bytes().to_vec()),
+                Some(NOW - 5),
+            )
+        };
+        let expired = renewed_after_judging(host_with(TARGET_LOCK_PATH, &theirs, NOW - 1000));
+        let unknown = renewed_after_judging(
+            MockConnection::new("h1")
+                .with_file(TARGET_LOCK_PATH, theirs.as_bytes().to_vec())
+                .with_mtime(TARGET_LOCK_PATH, NOW - 2 * 86_400),
+        );
+        for (case, conn) in [("expired", expired), ("unknown", unknown)] {
+            let handle = conn.clone();
+            assert!(!op(conn).reap_if_stale().await.unwrap(), "{case}");
+            assert_eq!(
+                contents(&handle, TARGET_LOCK_PATH).unwrap(),
+                theirs,
+                "{case}"
+            );
+            assert_eq!(handle.mtime_of(TARGET_LOCK_PATH), Some(NOW - 5), "{case}");
+        }
+
+        let swapped = format!("{}:bob:77:lease=new001", NOW - 2 * 86_400);
+        let conn = host_with(TARGET_LOCK_PATH, &theirs, NOW - 1000).with_plant_before_nth(
+            MockSftpOp::Open(PathBuf::from(TARGET_LOCK_PATH)),
+            2,
+            TARGET_LOCK_PATH,
+            Some(swapped.as_bytes().to_vec()),
+            None,
+        );
+        let handle = conn.clone();
+        assert!(!op(conn).reap_if_stale().await.unwrap());
+        assert_eq!(contents(&handle, TARGET_LOCK_PATH).unwrap(), swapped);
+        assert!(!handle.sftp_ops().contains(&take_mutex()), "not judged");
+    }
+
+    /// An expired lease of mine under a reap mutex aged `mutex_age`.
+    fn with_mutex(mutex_age: Option<u64>) -> MockConnection {
+        let stale = format!("{}:testuser:4242:lease=dead01", NOW - 100);
+        let conn = host_with(TARGET_LOCK_PATH, &stale, NOW - 1000)
+            .with_file(mutex(), b"reap alice x-1-1\n".to_vec());
+        match mutex_age {
+            Some(age) => conn.with_mtime(mutex(), NOW - age),
+            None => conn,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reap_in_progress_elsewhere_leaves_the_lock_alone() {
+        let conn = with_mutex(Some(10));
+        let handle = conn.clone();
+        assert!(!op(conn).reap_if_stale().await.unwrap());
+        assert!(contents(&handle, TARGET_LOCK_PATH).is_some());
+        assert!(handle.file_contents(mutex()).is_some(), "not ours to clear");
+        assert!(
+            !handle
+                .sftp_ops()
+                .contains(&MockSftpOp::Remove(PathBuf::from(TARGET_LOCK_PATH)))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reap_mutex_past_its_ttl_is_removed_and_the_reap_deferred() {
+        let conn = with_mutex(Some(REAP_MUTEX_TTL_SECS));
+        let handle = conn.clone();
+        assert!(!op(conn).reap_if_stale().await.unwrap());
+        assert!(
+            handle.file_contents(mutex()).is_some(),
+            "exactly the TTL: busy"
+        );
+
+        let conn = with_mutex(Some(REAP_MUTEX_TTL_SECS + 1));
+        let handle = conn.clone();
+        let mut lock = op(conn);
+        assert!(!lock.reap_if_stale().await.unwrap(), "deferred");
+        assert!(contents(&handle, TARGET_LOCK_PATH).is_some());
+        assert!(
+            handle.file_contents(mutex()).is_none(),
+            "the dead mutex is gone"
+        );
+        assert!(lock.reap_if_stale().await.unwrap(), "the next try reaps");
+        assert!(handle.file_paths().is_empty(), "{:?}", handle.file_paths());
+    }
+
+    #[tokio::test]
+    async fn a_reap_mutex_of_unknown_age_is_busy() {
+        let no_mtime = with_mutex(None);
+        let no_clock = MockConnection::new("h1")
+            .with_file(
+                TARGET_LOCK_PATH,
+                format!("{}:testuser:4242", NOW - 90_000).into_bytes(),
+            )
+            .with_file(mutex(), b"reap alice x-1-1\n".to_vec())
+            .with_mtime(mutex(), 1);
+        for conn in [no_mtime, no_clock] {
+            let handle = conn.clone();
+            assert!(!op(conn).reap_if_stale().await.unwrap());
+            assert!(handle.file_contents(mutex()).is_some());
+            assert!(contents(&handle, TARGET_LOCK_PATH).is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reaper_that_lost_its_mutex_removes_nothing() {
+        let stale = format!("{}:testuser:4242:lease=dead01", NOW - 100);
+        let foreign = b"reap alice other-9-9\n".to_vec();
+        let conn = host_with(TARGET_LOCK_PATH, &stale, NOW - 1000).with_plant_before(
+            MockSftpOp::Open(mutex()),
+            mutex(),
+            Some(foreign.clone()),
+            None,
+        );
+        let handle = conn.clone();
+        assert!(!op(conn).reap_if_stale().await.unwrap());
+        assert_eq!(contents(&handle, TARGET_LOCK_PATH).unwrap(), stale);
+        assert_eq!(handle.file_contents(mutex()), Some(foreign));
+    }
+
+    #[tokio::test]
+    async fn a_lock_gone_under_the_mutex_counts_as_reaped() {
+        let stale = format!("{}:testuser:4242:lease=dead01", NOW - 100);
+        let conn = host_with(TARGET_LOCK_PATH, &stale, NOW - 1000).with_plant_before(
+            take_mutex(),
+            TARGET_LOCK_PATH,
+            None,
+            None,
+        );
+        let handle = conn.clone();
+        assert!(op(conn).reap_if_stale().await.unwrap());
+        assert!(handle.file_paths().is_empty(), "{:?}", handle.file_paths());
+    }
+
+    #[tokio::test]
+    async fn a_reread_error_under_the_mutex_releases_it_and_propagates() {
+        let stale = format!("{}:testuser:4242:lease=dead01", NOW - 100);
+        let conn = host_with(TARGET_LOCK_PATH, &stale, NOW - 1000);
+        let handle = conn.clone();
+        let mut lock = op(conn);
+        lock.load().await.unwrap();
+        let judged_mtime = Some(NOW - 1000);
+        let bytes = lock.loaded.clone();
+        lock.connection = Box::new(handle.clone().with_open_error(TARGET_LOCK_PATH));
+        assert!(lock.remove_judged(&bytes, judged_mtime).await.is_err());
+        assert!(handle.file_contents(mutex()).is_none(), "released");
+        assert_eq!(contents(&handle, TARGET_LOCK_PATH).unwrap(), stale);
+    }
+
+    #[tokio::test]
+    async fn the_keeper_renews_over_its_own_connection() {
+        let conn = MockConnection::new("h1").with_host_time(NOW);
+        let handle = conn.clone();
+        let mut lock = op(conn);
+        lock.lock("").await.unwrap();
+        assert!(
+            handle.commands().iter().any(|c| c.starts_with("touch ")),
+            "{:?}",
+            handle.commands()
+        );
+        assert!(
+            !handle
+                .commands_on(handle.conn_id())
+                .iter()
+                .any(|c| c.starts_with("touch ")),
+            "touched over the lock's connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_keeperless_peer_never_reaps_a_live_lease() {
+        let line = format!("{}:alice:4242:lease=live01", NOW - 2 * 86_400);
+        let conn = host_with(TARGET_LOCK_PATH, &line, NOW - 10);
+        let handle = conn.clone();
+        let mut lock = op(conn);
+        lock.set_lease(None);
+        assert!(!lock.reap_if_stale().await.unwrap());
+        assert_eq!(contents(&handle, TARGET_LOCK_PATH).unwrap(), line);
+        assert_eq!(lock.snapshot().await.unwrap().lease, Some(LeaseState::Live));
+    }
+
+    #[tokio::test]
+    async fn a_keeperless_peer_leaves_its_own_users_expired_lease_to_the_timestamp_rule() {
+        let young = format!("{}:testuser:4242:lease=dead01", NOW - 3600);
+        let conn = host_with(TARGET_LOCK_PATH, &young, NOW - 5000);
+        let handle = conn.clone();
+        let mut lock = op(conn);
+        lock.set_lease(None);
+        assert!(!lock.reap_if_stale().await.unwrap());
+        assert_eq!(contents(&handle, TARGET_LOCK_PATH).unwrap(), young);
+        assert_eq!(lock.reap_expired_mine().await.unwrap(), None);
+
+        let old = format!("{}:testuser:4242:lease=dead01", NOW - 90_000);
+        let conn = host_with(TARGET_LOCK_PATH, &old, NOW - 5000);
+        let handle = conn.clone();
+        let mut lock = op(conn);
+        lock.set_lease(None);
+        assert!(lock.reap_if_stale().await.unwrap());
+        assert!(handle.file_paths().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_leased_operation_lock_holds_its_comment_text_only() {
+        let conn = MockConnection::new("h1").with_host_time(NOW);
+        let handle = conn.clone();
+        let mut lock = op(conn);
+        lock.lock("").await.unwrap();
+        assert!(lock.holds_unmarked(), "the token is not a comment");
+        assert_eq!(lock.held_comment().as_deref(), Some(""));
+
+        // A reboot wipes /var/lock; the lifecycle re-applies the held comment.
+        let reapplied = lock.held_comment().unwrap();
+        handle
+            .clone()
+            .sftp_remove(Path::new(TARGET_LOCK_PATH))
+            .await
+            .unwrap();
+        lock.lock(&reapplied).await.unwrap();
+        let line = contents(&handle, TARGET_LOCK_PATH).unwrap();
+        assert_eq!(line.matches("lease=").count(), 1, "{line}");
+
+        lock.lock("reservation").await.unwrap();
+        assert!(!lock.holds_unmarked());
+        lock.lock("").await.unwrap();
+        assert_eq!(
+            contents(&handle, TARGET_LOCK_PATH).unwrap(),
+            format!("{NOW}:testuser:{}:reservation lease={ME}", pid()),
+            "an operation re-lock keeps the reservation"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_host_whose_touch_fails_gets_unleased_lines() {
+        let conn = MockConnection::new("h1")
+            .with_host_time(NOW)
+            .with_failing_touch();
+        let handle = conn.clone();
+        let mut lock = op(conn);
+        lock.lock("").await.unwrap();
+        let unleased = format!("{NOW}:testuser:{}", pid());
+        assert_eq!(contents(&handle, TARGET_LOCK_PATH).unwrap(), unleased);
+        assert!(lock.lease.as_ref().unwrap().unleasable("h1"));
+        assert!(!lock.lease.as_ref().unwrap().is_registered("h1", lock.id));
+
+        lock.unlock(false).await.unwrap();
+        let writes_before = handle.sftp_ops().len();
+        lock.lock("").await.unwrap();
+        assert_eq!(contents(&handle, TARGET_LOCK_PATH).unwrap(), unleased);
+        let writes = handle.sftp_ops()[writes_before..]
+            .iter()
+            .filter(|op| matches!(op, MockSftpOp::Write { .. }))
+            .count();
+        assert_eq!(writes, 1, "written unleased at once, not re-stamped");
+    }
+
+    #[tokio::test]
+    async fn only_leased_holds_are_registered_and_release_deregisters() {
+        let unleased = format!("{NOW}:testuser:4242:mtui pool {RRID} [x]");
+        let mut adopted = pool(host_with(POOL_LOCK_PATH, &unleased, NOW), RRID);
+        adopted.lock("ignored").await.unwrap();
+        assert!(adopted.holds());
+        assert!(
+            !adopted
+                .lease
+                .as_ref()
+                .unwrap()
+                .is_registered("h1", adopted.id),
+            "an adopted unleased claim is not renewed"
+        );
+
+        let leased = format!("{NOW}:testuser:4242:mtui pool {RRID} [x] lease=other1");
+        let conn = host_with(POOL_LOCK_PATH, &leased, NOW);
+        let handle = conn.clone();
+        let mut adopted = pool(conn, RRID);
+        adopted.lock("ignored").await.unwrap();
+        assert_eq!(
+            contents(&handle, POOL_LOCK_PATH).unwrap(),
+            leased,
+            "adopted as is"
+        );
+        let keeper = adopted.lease.clone().unwrap();
+        assert!(keeper.is_registered("h1", adopted.id));
+        adopted.unlock(false).await.unwrap();
+        assert!(
+            !keeper.is_registered("h1", adopted.id),
+            "unlock deregisters"
+        );
+
+        let mut lock = op(MockConnection::new("h1").with_host_time(NOW));
+        lock.lock("").await.unwrap();
+        let (keeper, id) = (lock.lease.clone().unwrap(), lock.id);
+        assert!(keeper.is_registered("h1", id));
+        drop(lock);
+        assert!(!keeper.is_registered("h1", id), "drop deregisters");
     }
 }

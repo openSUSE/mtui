@@ -1018,6 +1018,81 @@ pub(crate) fn earlier_update_notices(
     lines
 }
 
+/// A `Config` that provably cannot reap: the only constructor clears both reap
+/// flags, so connecting to survey a host cannot force-remove another tester's
+/// operation lock or pool claim. It also caps the connect budget at
+/// [`PROBE_CONNECT_SECS`].
+mod probe_config {
+    pub(crate) struct ProbeConfig(mtui_config::Config);
+
+    impl ProbeConfig {
+        pub(crate) fn new(config: &mtui_config::Config) -> Self {
+            let mut config = config.clone();
+            config.lock_reap_stale = false;
+            config.pool_reap_stale = false;
+            config.connect_timeout = config.connect_timeout.min(super::PROBE_CONNECT_SECS);
+            Self(config)
+        }
+
+        pub(crate) fn get(&self) -> &mtui_config::Config {
+            &self.0
+        }
+
+        /// The whole probe's budget, `[connection] probe_timeout`.
+        pub(crate) fn deadline(&self) -> std::time::Duration {
+            std::time::Duration::from_secs(self.0.probe_timeout)
+        }
+    }
+}
+pub(crate) use probe_config::ProbeConfig;
+
+/// An ad-hoc probe's per-host connect budget, in seconds, when below
+/// `[connection] connect_timeout`: a survey reports a slow host, it does not wait on it.
+pub(crate) const PROBE_CONNECT_SECS: u64 = 10;
+
+/// Builds the not-yet-connected [`Target`](mtui_hosts::Target) an ad-hoc probe
+/// reads one host through; a seam so tests probe mock connections.
+pub(crate) type Connector = fn(&mtui_config::Config, &str) -> mtui_hosts::Target;
+
+/// The production [`Connector`]: a real SSH target.
+pub(crate) fn ssh_target(config: &mtui_config::Config, name: &str) -> mtui_hosts::Target {
+    #[cfg(test)]
+    assert!(
+        name.ends_with(".invalid") || name.starts_with("127.0.0.1:"),
+        "test dialled real host {name}: inject a mock or use a .invalid name"
+    );
+    mtui_hosts::Target::new(
+        config,
+        name.to_owned(),
+        mtui_types::enums::TargetState::Enabled,
+    )
+}
+
+/// The refhost inventory, resolved through the configured resolvers.
+///
+/// # Errors
+/// [`CommandError::Other`] when the resolver cannot be built or resolve.
+pub(crate) async fn resolve_inventory(
+    config: &mtui_config::Config,
+) -> Result<mtui_datasources::Refhosts, CommandError> {
+    use mtui_datasources::http::VerifyPolicy;
+    use mtui_datasources::refhost::{RefhostsFactory, ResolveConfig};
+    let factory = RefhostsFactory::production(
+        config.refhosts_path.clone(),
+        VerifyPolicy::from_config(&config.ssl_verify),
+    )
+    .map_err(|e| CommandError::Other(format!("refhosts resolver init failed: {e}")))?;
+    factory
+        .resolve(ResolveConfig {
+            refhosts_resolvers: &config.refhosts_resolvers,
+            refhosts_path: &config.refhosts_path,
+            refhosts_https_uri: &config.refhosts_https_uri,
+            refhosts_https_expiration: config.refhosts_https_expiration,
+        })
+        .await
+        .map_err(|e| CommandError::Other(format!("refhosts resolve failed: {e}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

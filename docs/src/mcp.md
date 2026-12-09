@@ -168,8 +168,17 @@ handle session), when the transport's keep-alive gives up on it, at the idle swe
 shutdown on the same signals. A teardown gives up after 45 seconds. Nothing runs
 on `SIGKILL` or a crash: those holds stay until a later session reaps them
 past `[lock] stale_age` / `pool_stale_age` (one day by default) or someone runs
-`unlock -f` / `unlock -p -f`. `list_refhosts --free` names the holder, start
-time and comment of every lock it finds, without attaching or reaping.
+`unlock -f` / `unlock -p -f`, or the hold's lease expires (`[lock] lease_age`,
+15 minutes by default) and a later session of the same user reaps it. A live
+lease is never reaped by a release that reads leases; older releases still reap
+by timestamp past `stale_age`.
+`list_refhosts --free` names the holder, start time, comment and lease of every
+lock it finds, without attaching or reaping: each holder object gains `lease`
+(`"live"`, `"expired"`, `"unknown"`, or `null` for an unleased line),
+`renewed_secs_ago`, `instance`, `mine` (held by the session user) and
+`this_process`. `list_refhosts` with `mine: true` keeps only the hosts the
+session user holds, and `unlock` with `expired: true` removes the session
+user's expired leases on the named hosts, or on every refhost.
 `list_refhosts` with `summary: true` answers "is there a free host for this
 product, version and arch" per slot instead of per host: with `testplatform`
 and `free: true` each requested arch gets one row with its free hosts and a
