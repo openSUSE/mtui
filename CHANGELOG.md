@@ -10,6 +10,21 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `report_check` warns `host-unaccounted` on the manual workflow when the
+  report directory holds an install log `<host>.log`, which `commit`
+  uploads, for a host that no `testing.install.checks` row and no
+  tester-written field (a comment, or the title of an issue the tester
+  filed) names, so a host used for a re-test or as a stand-in is not left
+  out of the report. Only the local copy is judged: with `--source server`
+  the reply says the rule was not evaluated, in a note line and the new
+  `not_evaluated` key of `--json`; `commit`'s count includes it. A manual
+  report without install checks now has its install logs read too, so an
+  install logs directory `commit` cannot collect (unreadable, or a bad file
+  name) fails the check, and `commit` prints
+  `report_check: could not run (…)`.
+  **MCP schema note:** the `report_check` `json` description names
+  `not_evaluated`; no property changed.
+
 - `report_check` warns `fix-evidence-one-build` when a `FIXED` issue's
   comment quotes `{{log:}}` blocks that all ran on one side of the host's
   `update`: none on the update, or none on the released build (or after a

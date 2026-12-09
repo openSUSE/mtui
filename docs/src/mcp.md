@@ -1003,9 +1003,21 @@ and nothing is written there.
   changes no version or loses a package), `export-only` (a regression comment
   holding only the kernel export's block), `openqa-running` (one finding for
   a `PASSED` report over exported `openqa_overview` rows still `running`,
-  naming how many and the first three) and `no-install-log` (install checks
-  but no install log). The top `comment`, the reviewer and `new_issues` are
-  not owed, and nothing judges whether an answer is right.
+  naming how many and the first three), `no-install-log` (install checks
+  but no install log) and, on the manual workflow and the `local` copy only,
+  `host-unaccounted` (an install log `<host>.log` in the report directory's
+  install logs directory, which `commit` uploads, for a host that no
+  `testing.install.checks` row and no tester-written field names: a string
+  the report editor lets the tester edit, such as a comment, or the title of
+  an issue the tester filed; a name counts as a whole word, ignoring case,
+  and a short name without a dot matches the full name it begins). Rows and
+  names are read, not judged: a mention in any comment accounts for the
+  host. The `server` copy cannot see those logs, so with `source: "server"`
+  on the manual workflow the reply lists `host-unaccounted` in
+  `not_evaluated` and prints `note: host-unaccounted not evaluated: …`
+  instead of reading silence as accounted. The top
+  `comment`, the reviewer and `new_issues` are not owed, and nothing judges
+  whether an answer is right.
 
   The evidence rules read the fenced blocks a log reference wrote (see
   [Quoting the command log](#quoting-the-command-log)): a block whose first
@@ -1293,7 +1305,10 @@ and nothing is written there.
   from a server that names no directory, an uploaded one. `uploads/` also
   holds the committed `results/` files, so a `.log` among those counts as
   well: the warning can miss a report whose only logs are results, never the
-  other way round.
+  other way round. The local directory is read when install checks are
+  recorded or the workflow is manual, so on the manual workflow a directory
+  `commit` cannot collect (unreadable, or a file name it refuses) fails the
+  check even without install checks.
 
   With `json: true` the reply is one JSON object, counts first:
 
@@ -1303,6 +1318,7 @@ and nothing is written there.
    "verdict": "PASSED", "etag": "\"abc\"", "dirty": false,
    "log_blocks": {"quoted": 2, "compared": 0, "not_compared": 2,
      "reasons": ["server-copy"]},
+   "not_evaluated": ["host-unaccounted"],
    "listed": 1, "omitted": {"errors": 0, "warnings": 0, "notes": 0},
    "findings": [{"code": "unanswered", "severity": "error",
      "pointer": "/testing/regression/comment", "message": "not answered"}]}
@@ -1316,7 +1332,9 @@ and nothing is written there.
   each host skipped for one of the last three is also one `log-unverified`
   warning. It is empty when
   every block was compared (or there is none), and the text form says the
-  same on the line after the summary. At most 50
+  same on the line after the summary. `not_evaluated` lists the codes of
+  the rules this copy could not judge: `host-unaccounted` on the `server`
+  copy of a manual report, and nothing otherwise. At most 50
   findings are listed, every error before any warning and every warning
   before any note; `listed` says how
   many and `omitted` how many of each were left out, and the counts cover
