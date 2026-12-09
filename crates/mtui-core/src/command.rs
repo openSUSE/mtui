@@ -124,7 +124,8 @@ pub trait Command: Send + Sync {
     /// goes exclusive even at a single template, so the mutation lands on the
     /// canonical session rather than a discarded fork. Mutating an already-loaded
     /// report's *content* may run on a fork: it reaches the shared report through
-    /// the entry lock.
+    /// the entry lock. A load of a template not loaded yet is the exception:
+    /// see [`loaded_target`](Self::loaded_target).
     fn requires_canonical_session(&self, _argv: &[String]) -> bool {
         false
     }
@@ -165,6 +166,18 @@ pub trait Command: Send + Sync {
     /// once, claiming no template and holding no entry guard, and the MCP gate
     /// takes no template lock. `None` by default.
     fn unloaded_target(&self, _args: &ArgMatches) -> Option<String> {
+        None
+    }
+
+    /// The template this *invocation* loads, as its canonical RRID. `None` by
+    /// default.
+    ///
+    /// A load of an RRID the session does not hold yet touches no running
+    /// call's template: the MCP gate then takes that RRID's lock instead of
+    /// the exclusive hold [`requires_canonical_session`](Self::requires_canonical_session)
+    /// asks for, and the load reaches the canonical session through
+    /// [`Session::set_load_publisher`](crate::Session::set_load_publisher).
+    fn loaded_target(&self, _args: &ArgMatches) -> Option<String> {
         None
     }
 

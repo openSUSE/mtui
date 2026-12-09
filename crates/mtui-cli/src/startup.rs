@@ -49,8 +49,8 @@ pub async fn seed_session(
                 tracing::warn!(update = %update.id, "loading the requested update was cancelled: {cancelled}");
                 return ControlFlow::Break(ExitStatus::Interrupted);
             }
-            Err(busy @ LoadStopped::Busy(_)) => {
-                tracing::error!(update = %update.id, "requested update could not be loaded: {busy}");
+            Err(stopped @ (LoadStopped::Busy(_) | LoadStopped::Closed(_))) => {
+                tracing::error!(update = %update.id, "requested update could not be loaded: {stopped}");
                 return ControlFlow::Break(ExitStatus::Failure);
             }
         };

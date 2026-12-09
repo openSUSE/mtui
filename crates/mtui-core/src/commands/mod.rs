@@ -965,6 +965,34 @@ pub(crate) mod testkit {
         Target::with_connection(host, TargetState::Enabled, Box::new(conn))
     }
 
+    /// A [`LoadPublisher`](crate::LoadPublisher) answering `accept`, reporting
+    /// `closed`, and recording each publish with how many events `watch` had
+    /// seen at that moment.
+    #[derive(Default)]
+    pub(crate) struct TestPublisher {
+        pub(crate) accept: bool,
+        pub(crate) closed: bool,
+        pub(crate) watch: Option<MockConnection>,
+        pub(crate) published: Mutex<Vec<(String, crate::ReportEntry, usize)>>,
+    }
+
+    impl crate::LoadPublisher for TestPublisher {
+        fn publish(
+            &self,
+            rrid: String,
+            entry: crate::ReportEntry,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
+            let seen = self.watch.as_ref().map_or(0, |c| c.events().len());
+            self.published.lock().unwrap().push((rrid, entry, seen));
+            let accept = self.accept;
+            Box::pin(async move { accept })
+        }
+
+        fn closed(&self) -> bool {
+            self.closed
+        }
+    }
+
     /// A mock host that parses as `name` `baseversion` SP `patchlevel` with
     /// `transactional-update.conf` present, and `/` mounted read-only or
     /// read-write: the mount, not the file, decides the transactional key.

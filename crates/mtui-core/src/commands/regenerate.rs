@@ -361,6 +361,7 @@ async fn reload(session: &mut Session, rrid: &str, kernel_hint: bool) -> Command
         Err(LoadStopped::Cancelled(e)) => Err(CommandError::Cancelled(format!(
             "regenerated {rrid}, but reloading it: {e}"
         ))),
+        Err(closed @ LoadStopped::Closed(_)) => Err(CommandError::Other(closed.to_string())),
         Err(LoadStopped::Busy(rrid)) => {
             session.display.println(&format!(
                 "regenerated {rrid}, but another call holds it, so the session keeps the copy \

@@ -46,6 +46,25 @@ pub enum LoadStopped {
     /// budget, so it was kept and the new copy dropped.
     #[error("template busy: {0}")]
     Busy(String),
+    /// The session the load would land on began to close while it ran; the
+    /// load connected no host, or disconnected the ones it had attached.
+    #[error("the session closed while loading {0}")]
+    Closed(String),
+}
+
+/// Where a forked load puts the template it adds, and how it learns that
+/// session began to close; see [`Session::set_load_publisher`].
+pub trait LoadPublisher: Send + Sync {
+    /// Puts `entry`, registered under `rrid`, into the session the fork came
+    /// from, sharing it, or answers `false` when that session refuses it.
+    fn publish(
+        &self,
+        rrid: String,
+        entry: ReportEntry,
+    ) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>>;
+
+    /// Whether that session has begun to close.
+    fn closed(&self) -> bool;
 }
 
 /// Wall-clock budget for a host-close fan-out.
@@ -178,6 +197,8 @@ pub struct Session {
     /// group on every [`activate`](Self::activate) and onto each target before it
     /// connects.
     op_lock_holders: OpLockHolders,
+    /// Where a load publishes the template it adds; never inherited by a fork.
+    load_publisher: Option<Arc<dyn LoadPublisher>>,
 }
 
 /// Maximum matching of slots to the hosts in `free` by augmenting paths,
@@ -655,6 +676,7 @@ impl Session {
             openqa_transport: Arc::new(Mutex::new(None)),
             detached_logs: Arc::new(Mutex::new(BTreeMap::new())),
             op_lock_holders: OpLockHolders::default(),
+            load_publisher: None,
             #[cfg(test)]
             http_builds: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
@@ -715,6 +737,7 @@ impl Session {
             openqa_transport: Arc::clone(&self.openqa_transport),
             detached_logs: Arc::clone(&self.detached_logs),
             op_lock_holders: self.op_lock_holders.clone(),
+            load_publisher: None,
             #[cfg(test)]
             http_builds: Arc::clone(&self.http_builds),
             #[cfg(test)]
@@ -724,6 +747,22 @@ impl Session {
             #[cfg(test)]
             mock_conns: self.mock_conns.clone(),
         }
+    }
+
+    /// Makes a [`load_update`](Self::load_update) on this session hand the
+    /// template it adds to `publisher` once it holds the entry, before any host
+    /// connects, so a load on a fork lands on the canonical session. A refusal
+    /// stops the load with [`LoadStopped::Closed`] before any host connects; a
+    /// close the publisher reports after that makes the load release the
+    /// hosts it attached, pool claims first, and stop the same way.
+    pub fn set_load_publisher(&mut self, publisher: Arc<dyn LoadPublisher>) {
+        self.load_publisher = Some(publisher);
+    }
+
+    /// Registers `entry`, a template a fork loaded, under `rrid` and makes it
+    /// active. Refuses (`false`) when `rrid` is already loaded.
+    pub fn adopt_template(&mut self, rrid: &str, entry: ReportEntry) -> bool {
+        self.templates.adopt(rrid, entry) && self.templates.set_active(rrid)
     }
 
     /// The registry through which this session's targets see their siblings'
@@ -1475,6 +1514,13 @@ impl Session {
         // Restores the guard released above, onto the new template or (on a
         // failed load) the prior active.
         self.refresh_active_guard();
+        if !rrid.is_empty()
+            && let Some(publish) = self.load_publisher.clone()
+            && let Some(entry) = self.templates.handle(&rrid)
+            && !publish.publish(rrid.clone(), entry).await
+        {
+            return Err(LoadStopped::Closed(rrid));
+        }
 
         // A PI under `[lock] pi_autolock` is locked for the life of the report;
         // `lock_connected_target` locks each host as it arrives, so seeding the
@@ -1489,6 +1535,22 @@ impl Session {
 
         if pending && !rrid.is_empty() {
             self.autoconnect_active(&rrid).await;
+        }
+        // A close that began after the publish may have swept this entry, or
+        // given up on it, before these hosts connected: release them as it does.
+        if !rrid.is_empty() && self.load_publisher.as_ref().is_some_and(|p| p.closed()) {
+            let report = self.metadata_mut();
+            for host in report.release_pool_claims(HOST_CLOSE_TIMEOUT).await {
+                warn!("pool-claim release on {host} unfinished while closing");
+            }
+            let close = report.base_mut().targets.close(None);
+            if tokio::time::timeout(HOST_CLOSE_TIMEOUT, close)
+                .await
+                .is_err()
+            {
+                warn!("still disconnecting the hosts of {rrid} while closing");
+            }
+            return Err(LoadStopped::Closed(rrid));
         }
         Ok((rrid, load_error))
     }
@@ -3150,6 +3212,277 @@ mod tests {
         mount_schema(&server).await;
         config.teregen_api_v2 = server.uri();
         server
+    }
+
+    /// A session set up to load `rrid` with autoconnect: TeReGen serves a
+    /// document naming `host` as its reference host, the QEM dashboard reports
+    /// no install jobs (so the auto load connects), and `host` dials `conn`.
+    async fn autoconnecting_load(
+        rrid: &str,
+        host: &str,
+        conn: MockConnection,
+    ) -> (Session, Vec<tempfile::TempDir>, Vec<wiremock::MockServer>) {
+        let edit = |doc: &mut serde_json::Value| {
+            doc["testing"]["install"] = serde_json::json!({
+                "verdict": null, "comment": null,
+                "checks": [{
+                    "target": {"product": "n", "version": "v", "arch": "x86_64"},
+                    "refhost": host, "verdict": null,
+                    "before": {"a": "1-1.x86_64"}, "after": {"a": "1-1.x86_64"},
+                }],
+            });
+        };
+        autoconnecting_load_with(rrid, edit, &[(host.to_owned(), conn)]).await
+    }
+
+    /// [`autoconnecting_load`] over the document `edit` shapes, with each of
+    /// `hosts` dialling its connection.
+    async fn autoconnecting_load_with(
+        rrid: &str,
+        edit: impl FnOnce(&mut serde_json::Value),
+        hosts: &[(String, MockConnection)],
+    ) -> (Session, Vec<tempfile::TempDir>, Vec<wiremock::MockServer>) {
+        use crate::commands::testkit::teregen::{document_json, mount_document, mount_schema};
+        use wiremock::matchers::{method, path_regex};
+
+        let (refhosts_dir, mut config) = config_with_path_refhosts();
+        let template_dir = tempfile::tempdir().unwrap();
+        config.template_dir = template_dir.path().to_path_buf();
+        let teregen = wiremock::MockServer::start().await;
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&document_json(rrid, "maintenance")).unwrap();
+        edit(&mut doc);
+        mount_document(&teregen, rrid, &doc.to_string()).await;
+        mount_schema(&teregen).await;
+        config.teregen_api_v2 = teregen.uri();
+        let dashboard = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path_regex(r"^/api/incidents/"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&dashboard)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path_regex(r"^/api/(incident|update)_settings/"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&dashboard)
+            .await;
+        config.qem_dashboard_api = format!("{}/api", dashboard.uri());
+        config.openqa_instance = dashboard.uri();
+        config.openqa_instance_baremetal = dashboard.uri();
+        let mut session = Session::new(config, false);
+        session.shuffle = no_shuffle;
+        for (host, conn) in hosts {
+            session.inject_mock_connection(host, conn.clone());
+        }
+        (
+            session,
+            vec![refhosts_dir, template_dir],
+            vec![teregen, dashboard],
+        )
+    }
+
+    use crate::commands::testkit::TestPublisher;
+
+    /// A close that began after the publish may have swept the entry before
+    /// its hosts connected, so the load disconnects what it attached itself.
+    #[tokio::test]
+    async fn a_close_after_the_publish_disconnects_the_hosts_the_load_attached() {
+        let rrid = "SUSE:Maintenance:1:1";
+        let conn = reference_host("ltss.invalid");
+        let (mut s, _dirs, _servers) =
+            autoconnecting_load(rrid, "ltss.invalid", conn.clone()).await;
+        s.set_load_publisher(Arc::new(TestPublisher {
+            accept: true,
+            closed: true,
+            watch: Some(conn.clone()),
+            ..Default::default()
+        }));
+
+        let got = s
+            .load_update_reported(
+                &UpdateID::parse(rrid).unwrap(),
+                true,
+                UpdateKind::Auto,
+                false,
+            )
+            .await;
+
+        assert_eq!(got, Err(LoadStopped::Closed(rrid.to_owned())));
+        assert!(!conn.events().is_empty(), "the load never dialled its host");
+        assert!(
+            conn.is_closed(),
+            "the host the load attached stays connected"
+        );
+    }
+
+    /// Loads `rrid` with autoconnect over a document asking for one SLES 15 SP5
+    /// x86_64 testplatform slot, every candidate the refhosts fixture offers for
+    /// it reachable, behind a publisher reporting `closed`. Returns the load's
+    /// outcome and the slot's first candidate, the host the pool draws.
+    async fn pool_load(
+        rrid: &str,
+        closed: bool,
+    ) -> (
+        Result<(String, Option<String>), LoadStopped>,
+        (String, MockConnection),
+        Session,
+    ) {
+        use crate::commands::testkit::product_host;
+
+        let tp = "base=sles(major=15,minor=5);arch=[x86_64]";
+        let (_refhosts_dir, config) = config_with_path_refhosts();
+        let store = Session::build_refhosts_store(&config)
+            .await
+            .expect("fixture inventory");
+        let (_, slots, _) = Session::pool_select(
+            &store,
+            &[tp.to_owned()],
+            test_arbiter(),
+            &("probe".to_owned(), rrid.to_owned()),
+            &mut Default::default(),
+            0,
+            0,
+            no_shuffle,
+        )
+        .await;
+        let hosts: Vec<(String, MockConnection)> = slots
+            .values()
+            .next()
+            .expect("a slot")
+            .iter()
+            .map(|h| (h.clone(), product_host(h, "SLES", "15", "5", false)))
+            .collect();
+        let primary = hosts[0].clone();
+        let edit = |doc: &mut serde_json::Value| {
+            doc["install"]["test_platforms"] = serde_json::json!([{
+                "base": {"class": "sles", "major": "15", "minor": "5"},
+                "archs": ["x86_64"],
+            }]);
+        };
+        let (mut s, _dirs, _servers) = autoconnecting_load_with(rrid, edit, &hosts).await;
+        s.set_load_publisher(Arc::new(TestPublisher {
+            accept: true,
+            closed,
+            ..Default::default()
+        }));
+        let got = s
+            .load_update_reported(
+                &UpdateID::parse(rrid).unwrap(),
+                true,
+                UpdateKind::Auto,
+                false,
+            )
+            .await;
+        (got, primary, s)
+    }
+
+    /// A load that sees the close after connecting releases the pool claim it
+    /// took, then disconnects, as a close does; open, it keeps both.
+    #[tokio::test]
+    #[serial_test::serial(global_arbiter)]
+    async fn a_close_after_the_publish_releases_the_pool_claim_the_load_took() {
+        let (open, (host, kept), mut s) = pool_load("SUSE:Maintenance:7:1", false).await;
+        assert!(open.is_ok(), "{open:?}");
+        assert!(
+            kept.file_contents(mtui_hosts::POOL_LOCK_PATH).is_some()
+                && !kept.is_closed()
+                && mtui_hosts::get_arbiter().owner_of(&host).is_some(),
+            "the pool draw must be observable, or the check below proves nothing"
+        );
+        // The claim lives in the process-wide arbiter; free it for the next load.
+        s.metadata_mut()
+            .release_pool_claims(Duration::from_secs(5))
+            .await;
+
+        let (closed, (host, released), _s) = pool_load("SUSE:Maintenance:7:2", true).await;
+
+        assert_eq!(
+            closed,
+            Err(LoadStopped::Closed("SUSE:Maintenance:7:2".to_owned()))
+        );
+        let claimed = released.sftp_ops().iter().any(|op| {
+            matches!(op, mtui_hosts::MockSftpOp::Write { path, .. }
+                if path.as_path() == std::path::Path::new(mtui_hosts::POOL_LOCK_PATH))
+        });
+        assert!(claimed, "the load never drew the primary");
+        assert_eq!(released.file_contents(mtui_hosts::POOL_LOCK_PATH), None);
+        assert_eq!(
+            mtui_hosts::get_arbiter().owner_of(&host),
+            None,
+            "still claimed"
+        );
+        assert!(released.is_closed());
+    }
+
+    /// A host the `path` refhosts fixture serves, as a reachable SLES 15 SP6.
+    fn reference_host(host: &str) -> MockConnection {
+        crate::commands::testkit::product_host(host, "SLES", "15", "6", false)
+    }
+
+    /// A refused publish stops the load before it dials any reference host,
+    /// so no host reaches the entry.
+    #[tokio::test]
+    async fn a_refused_publish_stops_the_load_before_any_host_connects() {
+        let rrid = "SUSE:Maintenance:1:1";
+        let conn = reference_host("ltss.invalid");
+        let (mut s, _dirs, _servers) =
+            autoconnecting_load(rrid, "ltss.invalid", conn.clone()).await;
+        s.set_load_publisher(Arc::new(TestPublisher::default()));
+
+        let got = s
+            .load_update_reported(
+                &UpdateID::parse(rrid).unwrap(),
+                true,
+                UpdateKind::Auto,
+                false,
+            )
+            .await;
+
+        assert_eq!(got, Err(LoadStopped::Closed(rrid.to_owned())));
+        assert_eq!(conn.events(), [], "a host connector ran");
+        s.release_active_guard();
+        let entry = s
+            .templates
+            .handle(rrid)
+            .expect("registered on this session");
+        assert!(entry.try_lock().unwrap().base().targets.is_empty());
+    }
+
+    /// An accepted publish runs before any reference host is dialled, and the
+    /// load then connects it: the fixture can show a late publish.
+    #[tokio::test]
+    async fn an_accepted_publish_runs_before_any_host_connects() {
+        let rrid = "SUSE:Maintenance:1:1";
+        let conn = reference_host("ltss.invalid");
+        let (mut s, _dirs, _servers) =
+            autoconnecting_load(rrid, "ltss.invalid", conn.clone()).await;
+        let publisher = Arc::new(TestPublisher {
+            accept: true,
+            watch: Some(conn.clone()),
+            ..Default::default()
+        });
+        s.set_load_publisher(publisher.clone());
+
+        let got = s
+            .load_update_reported(
+                &UpdateID::parse(rrid).unwrap(),
+                true,
+                UpdateKind::Auto,
+                false,
+            )
+            .await;
+
+        assert_eq!(got.map(|(r, _)| r), Ok(rrid.to_owned()));
+        let seen: Vec<usize> = publisher
+            .published
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| p.2)
+            .collect();
+        assert_eq!(seen, [0], "published after a host connected");
+        assert!(!conn.events().is_empty(), "the load never dialled its host");
+        assert_eq!(s.targets().names(), ["ltss.invalid"]);
     }
 
     /// Adds an active `ObsReport` with the given reference hostnames and
