@@ -782,11 +782,15 @@ fn payload_keys_for(tool: &str) -> Option<&'static [&'static str]> {
 /// JSON shape hashes as its canonical encoding, so a mistyped payload still
 /// cannot leak verbatim.
 fn fingerprint_value(value: &Value) -> Value {
-    let raw: Vec<u8> = match value {
-        Value::String(s) => s.as_bytes().to_vec(),
-        other => serde_json::to_vec(other).unwrap_or_default(),
+    let encoded;
+    let raw: &[u8] = match value {
+        Value::String(s) => s.as_bytes(),
+        other => {
+            encoded = serde_json::to_vec(other).unwrap_or_default();
+            &encoded
+        }
     };
-    serde_json::json!({"bytes": raw.len(), "sha256": sha256_hex(&raw)})
+    serde_json::json!({"bytes": raw.len(), "sha256": sha256_hex(raw)})
 }
 
 /// Lower-case hex SHA-256 of `bytes`.
