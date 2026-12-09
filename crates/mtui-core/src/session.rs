@@ -1570,6 +1570,8 @@ impl Session {
         pool_primaries: &std::collections::HashSet<String>,
     ) -> (Vec<Unserved>, Vec<(String, HostFailure)>) {
         let config = self.config.clone();
+        let attached_before: std::collections::HashSet<String> =
+            self.targets().names().into_iter().collect();
         // Everything below is snapshotted before the connect loop so no borrow
         // is held across the `.await` (the future must stay `Send`).
         let lock_comment = self.metadata().base().lock_comment.clone();
@@ -1656,6 +1658,24 @@ impl Session {
         drift.extend(backup_drift);
 
         self.apply_product_warnings(drift);
+        let notices: Vec<String> = self
+            .targets()
+            .names()
+            .into_iter()
+            .filter(|host| !attached_before.contains(host))
+            .filter_map(|host| {
+                let target = self.targets().get(&host)?;
+                Some(crate::commands::support::earlier_update_notices(
+                    &host,
+                    target.earlier_updates(),
+                    rrid,
+                ))
+            })
+            .flatten()
+            .collect();
+        for line in notices {
+            self.display.println(&self.display.yellow(&line));
+        }
         // Failures for hosts that never attached (a backup sibling may have
         // served the slot instead), plus refused backup siblings.
         let attached: std::collections::HashSet<String> =
@@ -1819,6 +1839,7 @@ impl Session {
                 {
                     return Err((host, failure));
                 }
+                target.read_earlier_updates().await;
                 package_meta.reseed(&mut target);
                 target.query_versions().await;
                 let drift = Self::verify_target_products(store, &target);
@@ -5871,6 +5892,206 @@ mod tests {
         // A template's named host takes no pool claim; the PI autolock is
         // what an attach writes.
         assert!(conn.file_contents(mtui_hosts::TARGET_LOCK_PATH).is_some());
+    }
+
+    const HISTORY_READ: &str = "tail -c 65536 /var/log/mtui.log 2>/dev/null";
+
+    /// A connectable host whose history read answers `rows`.
+    fn history_host(host: &str, rows: &str) -> MockConnection {
+        crate::commands::testkit::product_host(host, "SLES", "15", "6", false)
+            .with_response(HISTORY_READ, CommandLog::new(HISTORY_READ, rows, "", 0, 0))
+    }
+
+    /// Now, and how a notice prints it.
+    fn history_now() -> (u64, String) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let shown = chrono::DateTime::from_timestamp(i64::try_from(now).unwrap(), 0)
+            .unwrap()
+            .format("%Y-%m-%d %H:%M")
+            .to_string();
+        (now, shown)
+    }
+
+    /// A session with `SUSE:Maintenance:1:1` loaded and a captured display.
+    fn history_session(config: Config) -> (Session, crate::commands::testkit::Buffer) {
+        use crate::display::{ColorMode, CommandPromptDisplay};
+
+        let buf = crate::commands::testkit::Buffer::new();
+        let display = CommandPromptDisplay::with_sink(Box::new(buf.clone()), ColorMode::Never);
+        let mut s = Session::with_display(config, false, display);
+        seed_active_report(&mut s, "SUSE:Maintenance:1:1", &[], &[]);
+        (s, buf)
+    }
+
+    /// An update another session left open is named when the host attaches.
+    #[tokio::test]
+    async fn add_named_hosts_names_an_update_the_history_left_open() {
+        let (_refhosts_dir, config) = config_with_path_refhosts();
+        let (mut s, buf) = history_session(config);
+        let (now, shown) = history_now();
+        let host = "hist.invalid";
+        s.inject_mock_connection(
+            host,
+            history_host(
+                host,
+                &format!("{now}:bob:update:SUSE:Maintenance:2:2:pkg-a pkg-b\n"),
+            ),
+        );
+
+        let refused = s.add_named_hosts(vec![host.to_owned()]).await;
+
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "warning: {host}: history records an update of SUSE:Maintenance:2:2 by bob on \
+                 {shown} UTC (pkg-a, pkg-b) with no later downgrade; it may still be applied, \
+                 unless that session is still testing\n"
+            )
+        );
+    }
+
+    /// The session's own RRID, as a restarted process reloads it, points at
+    /// `downgrade`.
+    #[tokio::test]
+    async fn add_named_hosts_points_the_loaded_update_at_downgrade() {
+        let (_refhosts_dir, config) = config_with_path_refhosts();
+        let (mut s, buf) = history_session(config);
+        let (now, shown) = history_now();
+        let host = "hist-own.invalid";
+        s.inject_mock_connection(
+            host,
+            history_host(
+                host,
+                &format!("{now}:bob:update:SUSE:Maintenance:1:1:pkg-a\n"),
+            ),
+        );
+
+        s.add_named_hosts(vec![host.to_owned()]).await;
+
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "warning: {host}: history records an update of SUSE:Maintenance:1:1 by bob on \
+                 {shown} UTC (pkg-a) with no later downgrade; it may still be applied; \
+                 `downgrade` rolls it back\n"
+            )
+        );
+    }
+
+    /// A user field written to forge a line stays on the notice's one line.
+    #[tokio::test]
+    async fn add_named_hosts_keeps_a_hostile_history_user_on_one_line() {
+        let (_refhosts_dir, config) = config_with_path_refhosts();
+        let (mut s, buf) = history_session(config);
+        let (now, shown) = history_now();
+        let host = "hist-evil.invalid";
+        // A raw newline would end the row, so the forgery uses what a row can hold.
+        s.inject_mock_connection(
+            host,
+            history_host(
+                host,
+                &format!("{now}:bob\rforged\t\u{1b}[2K:update:SUSE:Maintenance:2:2:pkg-a\n"),
+            ),
+        );
+
+        s.add_named_hosts(vec![host.to_owned()]).await;
+
+        let out = buf.contents();
+        assert_eq!(out.lines().count(), 1, "{out:?}");
+        assert!(!out.contains(['\r', '\t', '\u{1b}']), "{out:?}");
+        assert!(
+            out.starts_with(&format!(
+                "warning: {host}: history records an update of SUSE:Maintenance:2:2 by bob"
+            )),
+            "{out:?}"
+        );
+        assert!(out.contains(&format!("on {shown} UTC (pkg-a)")), "{out:?}");
+    }
+
+    /// A backup sibling that serves a failed primary's slot names its history
+    /// too: the notices are gathered after the backups attach.
+    #[tokio::test]
+    async fn pool_backup_sibling_names_an_update_the_history_left_open() {
+        use crate::commands::testkit::product_host;
+
+        let (_refhosts_dir, mut config) = config_with_path_refhosts();
+        config.connect_timeout = 1;
+        config.lock_wait = 0;
+        let (mut s, buf) = history_session(config);
+        let rrid = "SUSE:Maintenance:1:1";
+        let arbiter = test_arbiter();
+        let owner: Owner = ("reg".to_owned(), rrid.to_owned());
+        let (now, shown) = history_now();
+        let (ro, rw) = ("hist-ro-primary.invalid", "hist-rw-sibling.invalid");
+        s.inject_mock_connection(ro, product_host(ro, "SLES", "15", "6", true));
+        s.inject_mock_connection(
+            rw,
+            history_host(
+                rw,
+                &format!("{now}:bob:update:SUSE:Maintenance:2:2:pkg-a\n"),
+            ),
+        );
+        wire_pool(
+            &mut s,
+            arbiter,
+            &owner,
+            &[("slot", &[ro.to_owned(), rw.to_owned()])],
+            &[ro],
+        );
+
+        s.connect_and_add_hosts(
+            vec![ro.to_owned()],
+            rrid,
+            &std::collections::HashSet::from([ro.to_owned()]),
+        )
+        .await;
+
+        assert_eq!(s.targets().names(), vec![rw.to_owned()]);
+        let want = format!(
+            "warning: {rw}: history records an update of SUSE:Maintenance:2:2 by bob on \
+             {shown} UTC (pkg-a) with no later downgrade; it may still be applied, unless \
+             that session is still testing"
+        );
+        let out = buf.contents();
+        assert!(out.lines().any(|l| l == want), "{out:?}");
+    }
+
+    /// A host refused at its claim is never read, so it names nothing.
+    #[tokio::test]
+    async fn add_named_hosts_reads_no_history_on_a_refused_host() {
+        let (_refhosts_dir, config) = config_with_path_refhosts();
+        let (mut s, buf) = history_session(config);
+        let arbiter = test_arbiter();
+        let owner: Owner = ("reg".to_owned(), "SUSE:Maintenance:1:1".to_owned());
+        {
+            let base = s.metadata_mut().base_mut();
+            base.arbiter = Some(arbiter);
+            base.owner = Some(owner);
+        }
+        let (now, _) = history_now();
+        let host = "hist-held.invalid";
+        let foreign =
+            format!("{now}:otheruser:99:mtui pool SUSE:Maintenance:2:2 [bob]").into_bytes();
+        let conn = history_host(
+            host,
+            &format!("{now}:bob:update:SUSE:Maintenance:2:2:pkg-a\n"),
+        )
+        .with_file(mtui_hosts::POOL_LOCK_PATH, foreign);
+        s.inject_mock_connection(host, conn.clone());
+
+        let refused = s.add_named_hosts(vec![host.to_owned()]).await;
+
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(
+            !conn.commands().iter().any(|c| c == HISTORY_READ),
+            "{:?}",
+            conn.commands()
+        );
+        assert_eq!(buf.contents(), "");
     }
 
     /// Under `load_template`'s pool draw every refused host is named, the

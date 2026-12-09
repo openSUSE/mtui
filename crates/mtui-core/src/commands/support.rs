@@ -972,6 +972,52 @@ pub(crate) fn leftover_notices(
     lines
 }
 
+/// How many of a host's [`earlier_update_notices`] are named one by one.
+const EARLIER_UPDATES_SHOWN: usize = 3;
+
+/// One `warning:` line per update `host`'s history records with no later
+/// downgrade, newest first, then a count of those not named. `loaded` is the
+/// session's RRID: that update's line points at `downgrade`.
+pub(crate) fn earlier_update_notices(
+    host: &str,
+    updates: &[mtui_hosts::EarlierUpdate],
+    loaded: &str,
+) -> Vec<String> {
+    let clean = |s: &str| one_line(s, None);
+    let host = clean(host);
+    let mut lines: Vec<String> = updates
+        .iter()
+        .take(EARLIER_UPDATES_SHOWN)
+        .map(|update| {
+            let when = i64::try_from(update.when)
+                .ok()
+                .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+                .map_or_else(
+                    || update.when.to_string(),
+                    |dt| dt.format("%Y-%m-%d %H:%M").to_string(),
+                );
+            let packages: Vec<String> = update.packages.iter().map(|p| clean(p)).collect();
+            let then = if update.rrid == loaded {
+                "it may still be applied; `downgrade` rolls it back"
+            } else {
+                "it may still be applied, unless that session is still testing"
+            };
+            format!(
+                "warning: {host}: history records an update of {} by {} on {when} UTC ({}) \
+                 with no later downgrade; {then}",
+                clean(&update.rrid),
+                clean(&update.user),
+                packages.join(", ")
+            )
+        })
+        .collect();
+    let more = updates.len().saturating_sub(EARLIER_UPDATES_SHOWN);
+    if more > 0 {
+        lines.push(format!("warning: {host}: (+{more} more)"));
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1676,5 +1722,51 @@ mod tests {
             }
             mtui_hosts::Command::All(_) => panic!("expected PerHost"),
         }
+    }
+
+    fn earlier(rrid: &str, user: &str, when: u64) -> mtui_hosts::EarlierUpdate {
+        mtui_hosts::EarlierUpdate {
+            rrid: rrid.to_owned(),
+            user: user.to_owned(),
+            when,
+            packages: vec!["pkg-a".to_owned(), "pkg-b".to_owned()],
+        }
+    }
+
+    #[test]
+    fn earlier_update_notices_name_three_and_count_the_rest() {
+        // 2025-12-06 05:46:40 UTC, one minute apart.
+        let updates: Vec<_> = (0..4)
+            .map(|i| {
+                earlier(
+                    &format!("SUSE:Maintenance:{i}:1"),
+                    "alice",
+                    1_765_000_000 - 60 * i,
+                )
+            })
+            .collect();
+
+        let lines = earlier_update_notices("h1", &updates, "SUSE:Maintenance:9:9");
+
+        assert_eq!(
+            lines,
+            [
+                "warning: h1: history records an update of SUSE:Maintenance:0:1 by alice on \
+                 2025-12-06 05:46 UTC (pkg-a, pkg-b) with no later downgrade; it may still be \
+                 applied, unless that session is still testing",
+                "warning: h1: history records an update of SUSE:Maintenance:1:1 by alice on \
+                 2025-12-06 05:45 UTC (pkg-a, pkg-b) with no later downgrade; it may still be \
+                 applied, unless that session is still testing",
+                "warning: h1: history records an update of SUSE:Maintenance:2:1 by alice on \
+                 2025-12-06 05:44 UTC (pkg-a, pkg-b) with no later downgrade; it may still be \
+                 applied, unless that session is still testing",
+                "warning: h1: (+1 more)",
+            ]
+        );
+        assert_eq!(
+            earlier_update_notices("h1", &updates[..3], "SUSE:Maintenance:9:9").len(),
+            3,
+            "three entries need no count"
+        );
     }
 }

@@ -17,6 +17,7 @@
 pub mod actions;
 pub mod arbiter;
 pub mod health;
+pub mod history;
 pub mod hostgroup;
 pub mod locks;
 pub mod operation;
@@ -30,6 +31,7 @@ pub(crate) mod test_support;
 
 pub use actions::Command;
 pub use arbiter::{HostArbiter, Owner, get_arbiter};
+pub use history::EarlierUpdate;
 pub use hostgroup::{HostsGroup, LockOutcome, LostHold, LostHoldKind, LostHoldProof, RebootReport};
 pub use locks::{
     Clock, ContendedSurface, LockKind, LockOwner, LockRow, OpLockHolders, POOL_LOCK_PATH,
@@ -157,6 +159,8 @@ pub struct Target {
     /// Packages this session's `prepare` installed here that no completed
     /// downgrade or `uninstall` has followed.
     prepared: std::collections::BTreeSet<String>,
+    /// Updates the host's history recorded as open at connect, newest first.
+    earlier_updates: Vec<history::EarlierUpdate>,
     /// How far the last [`close`](Target::close) got with releasing the
     /// operation lock.
     lock_release: CloseRelease,
@@ -327,6 +331,7 @@ impl Target {
             installed: std::collections::BTreeSet::new(),
             applied: None,
             prepared: std::collections::BTreeSet::new(),
+            earlier_updates: Vec::new(),
             lock_release: CloseRelease::Unfinished,
             pool_release: CloseRelease::Unfinished,
         }
