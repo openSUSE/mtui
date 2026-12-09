@@ -842,6 +842,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- `mtui-mcp`: a shutdown (stdin EOF, `SIGINT`, `SIGTERM`, `SIGHUP`) no
+  longer waits out running jobs and calls before releasing the hosts. It
+  refuses every new call, job and HTTP session, gives running jobs and
+  calls one second (a quarter of the budget, if less) to stop and then
+  aborts them, and tears down every session and template at once within
+  the new `[mcp] shutdown_timeout` (default 8 s, at most 45), so a
+  container stop's 10 s grace is enough to release pool claims and
+  operation locks. It logs each
+  interrupted job, leftover and discarded document edit at WARN, and every
+  other close now logs leftovers too. A repeat of the same signal at least
+  500 ms later exits at once with 128 plus the signal number. Under stdio
+  a finished shutdown exits with that status too (0 on stdin EOF), even
+  while the client keeps stdin open.
+  **MCP schema note:** no tool schema changed; the audit `outcome` gains
+  `interrupted`, on the terminal record of a job the shutdown stopped.
+
 - `mtui-mcp`: `load_template` of a template the session does not hold yet
   no longer waits for the whole session, so calls on other templates, a
   background job or a slow `list_refhosts` alike, cannot keep it refused

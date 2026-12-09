@@ -171,6 +171,11 @@
 # session_idle_timeout = 14400
 # Max stale sessions the idle sweeper tears down concurrently per cycle.
 # sweep_parallel = 4
+# Seconds a shutdown (stdin EOF, SIGINT, SIGTERM, SIGHUP) may take to stop
+# running jobs and calls, release pool claims and operation locks and
+# disconnect the hosts. Keep it below the stop grace of whatever supervises
+# the server (podman and docker wait 10 s before SIGKILL). 1 to 45.
+# shutdown_timeout = 8
 # Tool-surface profile: "full" (every synthesised tool) or "core" (curated everyday subset).
 # Agent clients should prefer "core": the whole surface is sent on every request.
 # profile = "full"

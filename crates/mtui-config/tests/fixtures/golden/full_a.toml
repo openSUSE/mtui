@@ -78,6 +78,7 @@ max_completed_jobs = 26
 session_cap = 27
 session_idle_timeout = 28
 sweep_parallel = 29
+shutdown_timeout = 31
 profile = "core"
 tools_allow = ["a1", "a2"]
 tools_deny = ["a3"]

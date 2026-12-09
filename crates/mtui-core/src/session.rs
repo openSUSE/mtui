@@ -1026,22 +1026,40 @@ impl Session {
     /// sentinel's hosts with their remote `/var/lock/mtui.lock` held.
     #[must_use]
     pub fn take_teardown_units(&mut self) -> Vec<ReportEntry> {
+        self.take_named_teardown_units()
+            .into_iter()
+            .map(|(_, entry)| entry)
+            .collect()
+    }
+
+    /// [`take_teardown_units`](Self::take_teardown_units), each unit paired
+    /// with its RRID (`""` for the sentinel's group), so a caller can name a
+    /// unit it never managed to lock.
+    ///
+    /// # Warning
+    ///
+    /// As [`take_teardown_units`](Self::take_teardown_units).
+    #[must_use]
+    pub fn take_named_teardown_units(&mut self) -> Vec<(String, ReportEntry)> {
         self.release_active_guard();
         // The sentinel goes first: under a shared deadline it is the only
         // unrecoverable unit.
-        let mut units: Vec<ReportEntry> = Vec::new();
+        let mut units: Vec<(String, ReportEntry)> = Vec::new();
         if !self.null.base().targets.is_empty() {
             let stranded = std::mem::replace(
                 &mut self.null,
                 Box::new(NullReport::new(self.config.clone())),
             );
-            units.push(std::sync::Arc::new(tokio::sync::Mutex::new(stranded)));
+            units.push((
+                String::new(),
+                std::sync::Arc::new(tokio::sync::Mutex::new(stranded)),
+            ));
         }
         units.extend(
             self.templates
                 .rrids()
                 .into_iter()
-                .filter_map(|rrid| self.templates.handle(&rrid)),
+                .filter_map(|rrid| self.templates.handle(&rrid).map(|entry| (rrid, entry))),
         );
         units
     }

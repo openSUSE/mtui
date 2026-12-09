@@ -66,6 +66,7 @@ Config {
     mcp_session_cap: 27,
     mcp_session_idle_timeout: 28,
     mcp_sweep_parallel: 29,
+    mcp_shutdown_timeout: 31,
     mcp_profile: "core",
     mcp_tools_allow: [
         "a1",

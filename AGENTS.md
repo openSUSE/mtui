@@ -243,6 +243,9 @@ next actionable task before working on a subsystem.
   cleanup is what strands the locks. That is a property of the *dispatch*, not of
   the key — a typed `quit`/`exit` is routed to it by resolving the line's command
   position through the registry, so it is protected exactly as Ctrl-D is.
+  The `mtui-mcp` shutdown is the third producer: it cancels every running job
+  and call of every session, then tears them down, skipping
+  `unlock_after_abort` because that teardown releases the same locks.
   A new interrupt hook belongs on this seam,
   never on its own `tokio::signal::ctrl_c` — the REPL arms SIGINT process-wide
   from the first prompt onward (startup seeding is still outside that window),

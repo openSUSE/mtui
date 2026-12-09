@@ -66,6 +66,8 @@
 //! template, release pool claims then disconnect the host group — best-effort,
 //! idempotent, bounded by [`HOST_CLOSE_TIMEOUT`] so a wedged close cannot block
 //! the idle-sweep. Groups keep their now-dead targets, dropped with the report.
+//! A server shutdown (`McpSession::shutdown`) first refuses new work and stops
+//! every running job, then runs the same teardown on its own shorter budget.
 //!
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
@@ -81,6 +83,7 @@ use crate::lock_board::{
 };
 use base64ct::{Base64UrlUnpadded, Encoding as _};
 use mtui_config::Config;
+use mtui_core::commands::support::{leftover_notices, one_line};
 use mtui_core::{
     ColorMode, Command, CommandError, CommandPromptDisplay, EngineError, HOST_CLOSE_TIMEOUT,
     Instance, LoadPublisher, Registry, ReportEntry, ResolvedTemplates, Session, addresses_template,
@@ -277,6 +280,19 @@ impl std::fmt::Display for JobState {
         };
         f.write_str(s)
     }
+}
+
+/// A job [`McpSession::stop_job`] stopped.
+struct Stopped {
+    command: String,
+    /// The scope its terminal record names.
+    ran: CallScope,
+    /// The scope a release after its abort covers.
+    unlock: CallScope,
+    started: Instant,
+    finished: Instant,
+    /// The grace elapsed and the worker was aborted.
+    forced: bool,
 }
 
 /// The template scope a call resolved to: what its audit record names and what
@@ -795,10 +811,15 @@ pub struct McpSession {
     /// Set once any close began, before it takes the session mutex: a load
     /// publishing after that would add a template no teardown reaches.
     retired: Arc<AtomicBool>,
-    /// Teardown units a close gave up on. The registry cannot return the null
-    /// report's hosts, which the close takes out of the session, so the next
-    /// close retries them from here.
-    stranded: StdMutex<Vec<ReportEntry>>,
+    /// Teardown units a close gave up on, with their RRIDs. The registry
+    /// cannot return the null report's hosts, which the close takes out of the
+    /// session, so the next close retries them from here.
+    stranded: StdMutex<Vec<(String, ReportEntry)>>,
+    /// Cancelled once the server's shutdown reached this session: every new
+    /// call, job and dispatch is refused from then on.
+    shutdown: CancellationToken,
+    /// The grace a call or job cancelled by the shutdown gets before its abort.
+    shutdown_grace: std::sync::OnceLock<Duration>,
     /// Test hook run as soon as a call takes the hold its fork is built in.
     #[cfg(test)]
     fork_hook: StdMutex<Option<ForkHook>>,
@@ -1021,6 +1042,8 @@ impl McpSession {
             closed: AtomicBool::new(false),
             retired: Arc::new(AtomicBool::new(false)),
             stranded: StdMutex::new(Vec::new()),
+            shutdown: CancellationToken::new(),
+            shutdown_grace: std::sync::OnceLock::new(),
             #[cfg(test)]
             fork_hook: StdMutex::new(None),
         })
@@ -1029,6 +1052,33 @@ impl McpSession {
     /// Whether this handle session's close has begun.
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    /// Whether the server's shutdown has reached this session.
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutdown.is_cancelled()
+    }
+
+    /// How long a cancelled call gets to stop before it is aborted.
+    fn cancel_grace(&self) -> Duration {
+        self.shutdown_grace.get().copied().unwrap_or(CANCEL_GRACE)
+    }
+
+    /// Cancelled when the server's shutdown reaches this session.
+    pub(crate) fn shutdown_token(&self) -> &CancellationToken {
+        &self.shutdown
+    }
+
+    /// Stops admitting work and retires the session, so a load publishing
+    /// from here on is refused as it is after a close. A call the shutdown
+    /// cancels gets `grace` to stop before it is aborted.
+    fn begin_shutdown(&self, grace: Duration) {
+        let _ = self.shutdown_grace.set(grace);
+        self.shutdown.cancel();
+        if self.kind == SessionKind::Handle {
+            self.closed.store(true, Ordering::Release);
+        }
+        self.retired.store(true, Ordering::SeqCst);
     }
 
     pub(crate) fn kind(&self) -> SessionKind {
@@ -1157,10 +1207,21 @@ impl McpSession {
     /// dispatch holds the session, so a record write never waits on a running
     /// job. The record always carries `rrids`, which need no lock.
     pub(crate) async fn audit_hosts(&self, scope: &CallScope) -> Vec<String> {
+        self.audit_hosts_within(scope, Duration::ZERO).await
+    }
+
+    /// [`audit_hosts`](Self::audit_hosts), waiting up to `wait` in all for
+    /// the session and each entry instead of skipping a busy one.
+    pub(crate) async fn audit_hosts_within(
+        &self,
+        scope: &CallScope,
+        wait: Duration,
+    ) -> Vec<String> {
         if matches!(scope, CallScope::None | CallScope::Unloaded(_)) {
             return Vec::new();
         }
-        let Ok(session) = self.session.try_lock() else {
+        let deadline = tokio::time::Instant::now() + wait;
+        let Some(session) = lock_within(&self.session, wait.is_zero(), deadline).await else {
             return Vec::new();
         };
         match scope {
@@ -1176,7 +1237,7 @@ impl McpSession {
                     let Some(entry) = session.templates.handle(rrid) else {
                         continue;
                     };
-                    let Ok(report) = entry.try_lock() else {
+                    let Some(report) = lock_within(&entry, wait.is_zero(), deadline).await else {
                         continue;
                     };
                     hosts.extend(report.base().targets.names());
@@ -1194,23 +1255,25 @@ impl McpSession {
     /// Trace-free by design: the job outlives the call context that carried
     /// `traceparent`/`tracestate`, so a terminal record carries neither — it
     /// joins its dispatch by `job_id`.
+    /// `hosts` is the snapshot to record, or `None` to take it here.
+    #[allow(clippy::too_many_arguments)]
     async fn audit_terminal(
         &self,
         tool: &str,
         job_id: &str,
         state: JobState,
+        outcome: crate::audit::AuditOutcome,
         scope: &CallScope,
+        hosts: Option<Vec<String>>,
         started: Instant,
         finished: Instant,
     ) {
         if !self.auditing() {
             return;
         }
-        let hosts = self.audit_hosts(scope).await;
-        let outcome = if state == JobState::Done {
-            crate::audit::AuditOutcome::Ok
-        } else {
-            crate::audit::AuditOutcome::Error
+        let hosts = match hosts {
+            Some(hosts) => hosts,
+            None => self.audit_hosts(scope).await,
         };
         let seq = crate::audit::next_seq();
         let mut record = crate::audit::record_header(
@@ -1716,6 +1779,35 @@ impl McpSession {
     /// The timeout seam exists so the colocated wedged-close unit test can bound
     /// the wait to a fraction of a second instead of [`HOST_CLOSE_TIMEOUT`].
     async fn close_with_timeout(&self, timeout: Duration) -> bool {
+        let teardown = self.teardown(timeout, timeout, "close", None).await;
+        if teardown.busy {
+            // Unlike `unlock_after_abort`'s give-up, this one strands real work:
+            // every host stays connected with its remote `/var/lock/mtui.lock`
+            // held until some later call reaches the same session and retries.
+            tracing::warn!(
+                ?timeout,
+                "close: session busy past the budget; host teardown abandoned entirely"
+            );
+        }
+        for line in &teardown.lines {
+            tracing::warn!("{line}");
+        }
+        teardown.complete
+    }
+
+    /// Releases pool claims and disconnects every teardown unit, all of them
+    /// concurrently against one deadline `timeout` away, which covers the
+    /// mutex-taking preamble too. Units it gives up on are kept for the next
+    /// pass. `prefix` starts each line of the result, and `budget` is the
+    /// budget those lines name. `lease_age` is the lease a hold left behind
+    /// expires after, once nothing renews it.
+    async fn teardown(
+        &self,
+        timeout: Duration,
+        budget: Duration,
+        prefix: &str,
+        lease_age: Option<u64>,
+    ) -> Teardown {
         // A handle session has no connection whose end closes it again, so a
         // call that outlives this close must be able to see it and close again.
         if self.kind == SessionKind::Handle {
@@ -1724,86 +1816,211 @@ impl McpSession {
         self.retired.store(true, Ordering::SeqCst);
         // Armed before the preamble, as in `unlock_after_abort`: the
         // mutex-taking preamble must be inside the budget too.
-        let deadline = Instant::now() + timeout;
+        let deadline = tokio::time::Instant::now() + timeout;
 
         // The session guard is dropped *before* the teardown awaits: holding a
         // `MutexGuard<Session>` across the per-entry `.await` would force the
         // close future to require `Session: Sync`, which it is not (the display
         // sink is `Send`-only). The handles keep each report alive on their own.
-        let preamble = async { self.session.lock().await.take_teardown_units() };
+        let preamble = async { self.session.lock().await.take_named_teardown_units() };
         let Ok(handles) = tokio::time::timeout(timeout, preamble).await else {
-            // Unlike `unlock_after_abort`'s give-up, this one strands real work:
-            // every host stays connected with its remote `/var/lock/mtui.lock`
-            // held until some later call reaches the same session and retries.
-            tracing::warn!(
-                ?timeout,
-                "close: session busy past the budget; host teardown abandoned entirely"
-            );
-            return false;
+            return Teardown {
+                complete: false,
+                busy: true,
+                lines: Vec::new(),
+            };
         };
 
         // A carried unit the take no longer yields (a moved-out null group) is
-        // the one that cannot be recovered later, so it goes ahead of the rest.
+        // the one that cannot be recovered later.
         let carried = std::mem::take(&mut *self.stranded.lock().expect("stranded poisoned"));
-        let mut units: Vec<ReportEntry> = carried
+        let mut units: Vec<(String, ReportEntry)> = carried
             .into_iter()
-            .filter(|entry| !handles.iter().any(|h| Arc::ptr_eq(h, entry)))
+            .filter(|(_, entry)| !handles.iter().any(|(_, h)| Arc::ptr_eq(h, entry)))
             .collect();
         units.extend(handles);
-        let handles = units;
 
-        let mut complete = true;
-        for entry in handles {
-            let kept = Arc::clone(&entry);
-            let left = deadline.saturating_duration_since(Instant::now());
-            let unit = async {
-                let mut report = entry.lock().await;
-                if report.base().document_dirty {
-                    let rrid = report.base().rrid.as_ref().map(ToString::to_string);
-                    let saved = report.base().saved_uncommitted().await;
-                    match saved {
-                        Some(saved) => tracing::warn!(
-                            ?rrid,
-                            saved = %saved.display(),
-                            "close: uncommitted document edits left in the saved copy load_template restores"
-                        ),
-                        None => tracing::warn!(
-                            ?rrid,
-                            "close: uncommitted document edits were never saved to disk and are lost"
-                        ),
-                    }
-                }
-                // Half the remainder, so a hung release still leaves the close a share.
-                let budget = left / 2;
-                let secs = budget.as_secs();
-                let mut unfinished = false;
-                for host in report.release_pool_claims(budget).await {
-                    tracing::warn!("pool-claim release on {host} unfinished after {secs} seconds");
-                    unfinished = true;
-                }
-                // Plain disconnect: no reboot/poweroff on an eviction, unlike
-                // the REPL `quit` bootarg, and per-host outcomes are irrelevant.
-                let _ = report.base_mut().targets.close(None).await;
-                !unfinished
-            };
-            // Each unit only gets what remains of the shared deadline, so the
-            // fan-out stays bounded by `timeout` regardless of unit count.
-            let done = match tokio::time::timeout(left, unit).await {
-                Ok(done) => done,
-                Err(_) => {
-                    tracing::warn!(
-                        ?timeout,
-                        "host disconnect timed out; abandoning this report's teardown"
-                    );
-                    false
-                }
-            };
+        let secs = budget.as_secs();
+        let outcomes =
+            futures::future::join_all(units.into_iter().map(|(rrid, entry)| async move {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let (done, lines) =
+                    teardown_unit(&rrid, &entry, left, secs, prefix, lease_age).await;
+                (rrid, entry, done, lines)
+            }))
+            .await;
+
+        let mut teardown = Teardown {
+            complete: true,
+            busy: false,
+            lines: Vec::new(),
+        };
+        for (rrid, entry, done, lines) in outcomes {
             if !done {
-                self.stranded.lock().expect("stranded poisoned").push(kept);
+                self.stranded
+                    .lock()
+                    .expect("stranded poisoned")
+                    .push((rrid, entry));
             }
-            complete &= done;
+            teardown.complete &= done;
+            teardown.lines.extend(lines);
         }
-        complete
+        teardown
+    }
+
+    /// Stops this session for the server's shutdown, within `budget`.
+    ///
+    /// Refuses new work, gives every running job and call `min(CANCEL_GRACE,
+    /// budget / 4)` to stop at a checkpoint and aborts the rest, then tears
+    /// down every unit on what is left while the interrupted jobs' audit
+    /// records are written. Skips `unlock_after_abort`: the teardown releases
+    /// the same locks and the pool claims too. Each line of the report is
+    /// logged at WARN as it is produced.
+    pub(crate) async fn shutdown(self: &Arc<Self>, budget: Duration) -> ShutdownReport {
+        let deadline = tokio::time::Instant::now() + budget;
+        let calls = self.locks.foreground_holders();
+        let grace = CANCEL_GRACE.min(budget / 4);
+        self.begin_shutdown(grace);
+        // After the cancel and under the jobs lock, where `admit` checks it: no
+        // job can be minted that this snapshot misses.
+        let running: Vec<Arc<StdMutex<Job>>> = self
+            .jobs
+            .lock()
+            .expect("jobs table poisoned")
+            .values()
+            .filter(|j| j.lock().expect("job record poisoned").state == JobState::Running)
+            .cloned()
+            .collect();
+
+        let mut report = ShutdownReport::default();
+        if let Some(calls) = calls {
+            report.push(format!(
+                "shutdown: session {}: interrupting calls: {calls}",
+                self.id
+            ));
+        }
+        let stopped: Vec<_> =
+            futures::future::join_all(running.iter().map(|job| self.interrupt_job(job, grace)))
+                .await
+                .into_iter()
+                .flatten()
+                .collect();
+        report
+            .lines
+            .extend(stopped.iter().map(|(line, ..)| line.clone()));
+
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        // Released first: a wedged audit disk must not hold the hosts.
+        let audits = futures::future::join_all(
+            stopped
+                .into_iter()
+                .map(|(_, id, job, hosts)| self.audit_interrupted(id, job, hosts)),
+        );
+        let (teardown, audited) = tokio::join!(
+            self.teardown(
+                left,
+                budget,
+                "shutdown",
+                mtui_hosts::lease::current().map(|k| k.lease_age())
+            ),
+            tokio::time::timeout_at(deadline, audits)
+        );
+        if audited.is_err() {
+            report.push(format!(
+                "shutdown: session {}: audit records of interrupted jobs unwritten after {}s",
+                self.id,
+                budget.as_secs()
+            ));
+        }
+        if teardown.busy {
+            let holders = self
+                .locks
+                .gate_holders()
+                .unwrap_or_else(|| "no tracked call".to_owned());
+            report.push(format!(
+                "shutdown: session {} busy after {}s (held by: {holders}); nothing released \
+                 for: {} (list may be incomplete)",
+                self.id,
+                budget.as_secs(),
+                self.known_templates()
+            ));
+        }
+        for line in teardown.lines {
+            report.push(line);
+        }
+        report.complete = teardown.complete;
+        report
+    }
+
+    /// Stops one running job for the shutdown and logs it at WARN. Returns the
+    /// line, the job's id, the job and the hosts its audit record names; `None` when the job
+    /// settled first.
+    async fn interrupt_job(
+        &self,
+        job: &StdMutex<Job>,
+        grace: Duration,
+    ) -> Option<(String, String, Stopped, Option<Vec<String>>)> {
+        let id = job.lock().expect("job record poisoned").id.clone();
+        let stopped = self.stop_job(job, grace).await.ok()?;
+        let hosts = self
+            .audit_hosts_within(&stopped.unlock, SHUTDOWN_HOSTS_WAIT)
+            .await;
+        let rrids = stopped.unlock.rrids();
+        let line = format!(
+            "shutdown: interrupted job {id} ({}) on {}; hosts: {}; {}",
+            stopped.command,
+            if rrids.is_empty() {
+                "no template".to_owned()
+            } else {
+                rrids.join(", ")
+            },
+            if hosts.is_empty() {
+                "unknown".to_owned()
+            } else {
+                hosts.join(", ")
+            },
+            if stopped.forced {
+                "aborted mid-operation, its command may still be running on the hosts"
+            } else {
+                "stopped at a checkpoint"
+            }
+        );
+        tracing::warn!("{line}");
+        let recorded = (stopped.ran == stopped.unlock).then_some(hosts);
+        Some((line, id, stopped, recorded))
+    }
+
+    /// The `interrupted` terminal audit record of a job the shutdown stopped.
+    async fn audit_interrupted(&self, id: String, job: Stopped, hosts: Option<Vec<String>>) {
+        self.audit_terminal(
+            &job.command,
+            &id,
+            JobState::Cancelled,
+            crate::audit::AuditOutcome::Interrupted,
+            &job.ran,
+            hosts,
+            job.started,
+            job.finished,
+        )
+        .await;
+    }
+
+    /// The templates this session has locked for, sorted: read off the lock
+    /// map, since the session itself is busy when this is asked.
+    fn known_templates(&self) -> String {
+        let mut rrids: Vec<String> = self
+            .rrid_locks
+            .lock()
+            .expect("rrid lock map poisoned")
+            .keys()
+            .filter(|rrid| !rrid.is_empty())
+            .map(|rrid| one_line(rrid, None))
+            .collect();
+        if rrids.is_empty() {
+            return "no known template".to_owned();
+        }
+        rrids.sort();
+        rrids.join(", ")
     }
 
     /// A fresh capture buffer, bounded to the session's output budget, and the
@@ -1867,6 +2084,9 @@ impl McpSession {
         cancel: Option<CancellationToken>,
         ran_under: Option<&ScopeSlot>,
     ) -> Result<String, McpCommandError> {
+        if self.is_shutting_down() {
+            return Err(shutting_down());
+        }
         // Per-call output isolation: overlapping calls never share stdout.
         let call_buf = SharedBuf::with_limit(self.max_output_bytes);
         let call_cancel = cancel.clone().unwrap_or_default();
@@ -2022,7 +2242,8 @@ impl McpSession {
     /// [`run_command_with_progress`](Self::run_command_with_progress) driven
     /// against the MCP client's own `notifications/cancelled`, with the same
     /// two-stage contract as [`job_cancel`](Self::job_cancel): cooperative signal
-    /// → [`CANCEL_GRACE`] → forced abort → best-effort operation-lock release.
+    /// → [`CANCEL_GRACE`] (the shutdown's own grace once it began) → forced
+    /// abort → best-effort operation-lock release.
     ///
     /// Only a synthesised **command** tool can hold `/var/lock/mtui.lock`, so
     /// only the server's command-tool path routes here.
@@ -2070,13 +2291,17 @@ impl McpSession {
         }
         // Cooperative stage: signal the seam before touching the future.
         token.cancel();
-        if let Ok(r) = tokio::time::timeout(CANCEL_GRACE, &mut fut).await {
+        if let Ok(r) = tokio::time::timeout(self.cancel_grace(), &mut fut).await {
             return ToolOutcome::Completed(r);
         }
         // Forced stage. The future is dropped *before* the unlock pass because on
         // the exclusive path it holds the canonical session mutex for its whole
         // life, so the pass's preamble would otherwise time out as `stalled`.
         drop(fut);
+        // The shutdown's teardown releases every lock and claim right after.
+        if self.is_shutting_down() {
+            return ToolOutcome::Aborted(AbortUnlock::default());
+        }
         let scope = match ran_under.get() {
             Some(dispatched) => dispatched.clone(),
             // For the unlock only: the call ran under no scope, and records none.
@@ -2131,6 +2356,9 @@ impl McpSession {
         jobs_guard: &HashMap<String, Arc<StdMutex<Job>>>,
         n: usize,
     ) -> Result<(), McpCommandError> {
+        if self.is_shutting_down() {
+            return Err(shutting_down());
+        }
         if self.max_active_jobs == 0 {
             return Ok(());
         }
@@ -2252,8 +2480,22 @@ impl McpSession {
                 }
             };
             if let Some((state, command, scope, started, finished)) = settled {
+                let outcome = if state == JobState::Done {
+                    crate::audit::AuditOutcome::Ok
+                } else {
+                    crate::audit::AuditOutcome::Error
+                };
                 session
-                    .audit_terminal(&command, &terminal_job_id, state, &scope, started, finished)
+                    .audit_terminal(
+                        &command,
+                        &terminal_job_id,
+                        state,
+                        outcome,
+                        &scope,
+                        None,
+                        started,
+                        finished,
+                    )
                     .await;
             }
             session.evict_completed();
@@ -2537,68 +2779,32 @@ impl McpSession {
         unlock_budget: Duration,
     ) -> Result<String, McpCommandError> {
         let job = self.job(job_id)?;
-        let (handle, token, command, scope, dispatched, started, finished) = {
-            let mut j = job.lock().expect("job record poisoned");
-            match j.state {
-                JobState::Running => {
-                    // Claim the cancel atomically: marking the record terminal
-                    // here stops the worker's terminal-write branch (which checks
-                    // `Running`) from overwriting it.
-                    j.state = JobState::Cancelled;
-                    j.finished = Some(Instant::now());
-                    j.done.cancel();
-                    (
-                        j.handle.take(),
-                        j.cancel.clone(),
-                        j.command.clone(),
-                        j.scope.clone(),
-                        Arc::clone(&j.dispatched),
-                        j.started,
-                        j.finished.expect("just set"),
-                    )
-                }
-                state => {
-                    // Truthful no-op: nothing was cancelled.
-                    return Ok(format!("job {job_id} already {state}; nothing to cancel"));
-                }
-            }
+        let stopped = match self.stop_job(&job, CANCEL_GRACE).await {
+            Ok(stopped) => stopped,
+            // Truthful no-op: nothing was cancelled.
+            Err(state) => return Ok(format!("job {job_id} already {state}; nothing to cancel")),
         };
-        // Cooperative stage: signal the seam before touching the task.
-        token.cancel();
-        let mut forced = false;
         let mut unlocked = AbortUnlock::default();
-        if let Some(mut handle) = handle {
-            if tokio::time::timeout(CANCEL_GRACE, &mut handle)
-                .await
-                .is_err()
-            {
-                // Forced stage: the body never reached a checkpoint.
-                forced = true;
-                handle.abort();
-                // Awaited so cancellation has fully unwound before returning (a
-                // `JoinError::Cancelled` is expected) — and so the worker's
-                // `CommandLock` is released before the fan-out takes those holds.
-                let _ = handle.await;
-                let ran = unlock_scope(&dispatched, &scope);
-                unlocked = self.unlock_after_abort(&ran, unlock_budget).await;
-            }
-            // The worker's terminal-write branch skipped its eviction (the
-            // state was already `Cancelled`), so reap history here.
-            self.evict_completed();
+        if stopped.forced {
+            unlocked = self
+                .unlock_after_abort(&stopped.unlock, unlock_budget)
+                .await;
         }
-        // The worker's terminal-write branch is disarmed by the claim above,
-        // so this is the job's one terminal record. Written after the stages
-        // so it follows the cancel call's own record.
+        // The worker's terminal-write branch is disarmed by the claim, so this
+        // is the job's one terminal record. Written after the stages so it
+        // follows the cancel call's own record.
         self.audit_terminal(
-            &command,
+            &stopped.command,
             job_id,
             JobState::Cancelled,
-            &ran_scope(&dispatched),
-            started,
-            finished,
+            crate::audit::AuditOutcome::Error,
+            &stopped.ran,
+            None,
+            stopped.started,
+            stopped.finished,
         )
         .await;
-        if forced {
+        if stopped.forced {
             Ok(format!(
                 "cancelled job {job_id} ({})",
                 forced_abort_note(&unlocked)
@@ -2606,6 +2812,62 @@ impl McpSession {
         } else {
             Ok(format!("cancelled job {job_id}"))
         }
+    }
+
+    /// Claims a running `job` as [`JobState::Cancelled`], cancels its token,
+    /// gives it `grace` to stop at a checkpoint, then aborts and awaits its
+    /// worker. Releases nothing on the hosts.
+    ///
+    /// # Errors
+    ///
+    /// The job's state when it was no longer running.
+    async fn stop_job(&self, job: &StdMutex<Job>, grace: Duration) -> Result<Stopped, JobState> {
+        let (handle, token, command, scope, dispatched, started, finished) = {
+            let mut j = job.lock().expect("job record poisoned");
+            if j.state != JobState::Running {
+                return Err(j.state);
+            }
+            // Claim the cancel atomically: marking the record terminal here
+            // stops the worker's terminal-write branch (which checks
+            // `Running`) from overwriting it.
+            j.state = JobState::Cancelled;
+            j.finished = Some(Instant::now());
+            j.done.cancel();
+            (
+                j.handle.take(),
+                j.cancel.clone(),
+                j.command.clone(),
+                j.scope.clone(),
+                Arc::clone(&j.dispatched),
+                j.started,
+                j.finished.expect("just set"),
+            )
+        };
+        // Cooperative stage: signal the seam before touching the task.
+        token.cancel();
+        let mut forced = false;
+        if let Some(mut handle) = handle {
+            if tokio::time::timeout(grace, &mut handle).await.is_err() {
+                // Forced stage: the body never reached a checkpoint.
+                forced = true;
+                handle.abort();
+                // Awaited so cancellation has fully unwound before returning (a
+                // `JoinError::Cancelled` is expected) — and so the worker's
+                // `CommandLock` is released before a release takes those holds.
+                let _ = handle.await;
+            }
+            // The worker's terminal-write branch skipped its eviction (the
+            // state was already `Cancelled`), so reap history here.
+            self.evict_completed();
+        }
+        Ok(Stopped {
+            command,
+            ran: ran_scope(&dispatched),
+            unlock: unlock_scope(&dispatched, &scope),
+            started,
+            finished,
+            forced,
+        })
     }
 
     /// Releases the operation lock a force-aborted dispatch left behind, on
@@ -2779,6 +3041,162 @@ impl McpSession {
     /// The process instance this session's job ids and handle carry.
     pub(crate) fn instance(&self) -> &Instance {
         &self.instance
+    }
+}
+
+/// How long a shutdown waits to read an interrupted job's hosts.
+const SHUTDOWN_HOSTS_WAIT: Duration = Duration::from_millis(250);
+
+/// What one [`McpSession::teardown`] pass did.
+struct Teardown {
+    /// Every unit was released and disconnected inside the budget.
+    complete: bool,
+    /// The session stayed busy past the budget, so nothing was torn down.
+    busy: bool,
+    /// One line per leftover, discarded edit, unit never locked and host
+    /// still disconnecting.
+    lines: Vec<String>,
+}
+
+/// What [`McpSession::shutdown`] did to one session.
+#[derive(Debug, Default)]
+pub(crate) struct ShutdownReport {
+    lines: Vec<String>,
+    complete: bool,
+}
+
+impl ShutdownReport {
+    /// Logs `line` at WARN and keeps it.
+    fn push(&mut self, line: String) {
+        tracing::warn!("{line}");
+        self.lines.push(line);
+    }
+
+    /// Every line the shutdown logged, in order.
+    #[cfg(test)]
+    pub(crate) fn lines(&self) -> &[String] {
+        &self.lines
+    }
+
+    /// Every unit was released and disconnected inside the budget.
+    pub(crate) fn complete(&self) -> bool {
+        self.complete
+    }
+}
+
+/// How a teardown line names a unit.
+fn unit_name(rrid: &str) -> String {
+    if rrid.is_empty() {
+        "hosts attached with no template".to_owned()
+    } else {
+        one_line(rrid, None)
+    }
+}
+
+/// The line for a template whose uncommitted document edits a teardown
+/// leaves: where the saved copy is, or that they are lost.
+fn dirty_document_line(prefix: &str, rrid: &str, saved: Option<&std::path::Path>) -> String {
+    match saved {
+        Some(path) => format!(
+            "{prefix}: uncommitted document edits for {} left in {} (load_template \
+             --restore-uncommitted restores them)",
+            unit_name(rrid),
+            path.display()
+        ),
+        None => format!(
+            "{prefix}: uncommitted document edits for {} were never saved to disk and are lost",
+            unit_name(rrid)
+        ),
+    }
+}
+
+/// Tears down one unit within `left`: its pool claims on half of what is left
+/// once it holds the unit, then a plain disconnect on the rest. Returns
+/// whether it finished, and its lines.
+async fn teardown_unit(
+    rrid: &str,
+    entry: &ReportEntry,
+    left: Duration,
+    secs: u64,
+    prefix: &str,
+    lease_age: Option<u64>,
+) -> (bool, Vec<String>) {
+    let deadline = tokio::time::Instant::now() + left;
+    let Ok(mut report) = tokio::time::timeout(left, entry.lock()).await else {
+        let reaped = match lease_age {
+            Some(age) => format!(
+                "a later session of this user reaps them once their lease expires \
+                 ([lock] lease_age, {age}s), unleased ones after [lock] pool_stale_age / \
+                 stale_age"
+            ),
+            None => "reaped after [lock] pool_stale_age / stale_age".to_owned(),
+        };
+        return (
+            false,
+            vec![format!(
+                "{prefix}: {}: still held by a running call after {secs}s; pool claims and \
+                 operation locks not released ({reaped}, or run unlock -f -p / unlock -f)",
+                unit_name(rrid)
+            )],
+        );
+    };
+    let mut lines = Vec::new();
+    if report.base().document_dirty {
+        let saved = report.base().saved_uncommitted().await;
+        lines.push(dirty_document_line(prefix, rrid, saved.as_deref()));
+    }
+    // Half of what the lock wait left, so a hung release still leaves the
+    // close a share.
+    let budget = deadline.saturating_duration_since(tokio::time::Instant::now()) / 2;
+    let mut done = true;
+    for host in report.release_pool_claims(budget).await {
+        tracing::warn!(
+            "pool-claim release on {host} unfinished after {} seconds",
+            budget.as_secs()
+        );
+        done = false;
+    }
+    // Snapshotted before the close so a straggling group can still be named.
+    let hosts = report.base().targets.names();
+    // Plain disconnect: no reboot/poweroff on an eviction, unlike the REPL
+    // `quit` bootarg, and per-host outcomes are irrelevant.
+    let close = report.base_mut().targets.close(None);
+    if tokio::time::timeout_at(deadline, close).await.is_err() {
+        for host in &hosts {
+            lines.push(format!(
+                "{prefix}: still disconnecting from {} after {secs} seconds",
+                one_line(host, None)
+            ));
+        }
+        done = false;
+    }
+    for line in leftover_notices(&report.base().targets.leftovers()) {
+        let line = line.strip_prefix("warning: ").unwrap_or(&line);
+        lines.push(format!("{prefix}: {line}"));
+    }
+    (done, lines)
+}
+
+/// `mutex`'s guard: taken at once when `now`, else waited for until
+/// `deadline`; `None` when it stayed busy.
+async fn lock_within<T>(
+    mutex: &Mutex<T>,
+    now: bool,
+    deadline: tokio::time::Instant,
+) -> Option<tokio::sync::MutexGuard<'_, T>> {
+    if now {
+        mutex.try_lock().ok()
+    } else {
+        tokio::time::timeout_at(deadline, mutex.lock()).await.ok()
+    }
+}
+
+/// The refusal of a call, job or dispatch once the server's shutdown began.
+fn shutting_down() -> McpCommandError {
+    McpCommandError {
+        stdout: String::new(),
+        stderr: "server shutting down".to_owned(),
+        exit_code: 1,
     }
 }
 
@@ -3703,7 +4121,7 @@ mod tests {
         assert!(wedged.is_closed(), "the second close reached the host");
     }
 
-    /// A carried null-group unit is closed before the registry's units, so a
+    /// A carried null-group unit is closed alongside the registry's units, so a
     /// wedged template cannot spend the budget the carried unit needs.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn close_runs_a_carried_unit_before_the_registry_units() {
@@ -8328,6 +8746,467 @@ mod tests {
         assert!(!load.is_finished(), "the load still waits for TeReGen");
         assert!(a_entry.try_lock().is_ok(), "the load holds A's entry");
         load.await.expect("joins").expect("loads");
+    }
+    // ---- server shutdown ---------------------------------------------------- //
+
+    const SHUTDOWN_BUDGET: Duration = Duration::from_secs(8);
+
+    /// A pool-claim line owned by `rrid`, as the claim fixtures above write it.
+    fn claim_line(rrid: &str) -> String {
+        format!(
+            "1700000000:{}:1:mtui pool {rrid} [{rrid}]",
+            Config::default().session_user
+        )
+    }
+
+    /// As [`load_with_hosts`], with each host claimed from the pool for `rrid`.
+    async fn load_claimed(sess: &McpSession, rrid: &str, mocks: &[(&str, MockConnection)]) {
+        use mtui_hosts::{HostsGroup, Target};
+        use mtui_testreport::{ObsReport, TestReport};
+        use mtui_types::RequestReviewID;
+        use mtui_types::enums::TargetState;
+
+        let mut guard = sess.session().lock().await;
+        let mut report = ObsReport::new(guard.config.clone());
+        let targets = mocks
+            .iter()
+            .map(|(name, mock)| {
+                let mut target =
+                    Target::with_connection(*name, TargetState::Enabled, Box::new(mock.clone()));
+                target.set_rrid(rrid);
+                report.base_mut().pool_claims.insert((*name).to_owned());
+                target
+            })
+            .collect();
+        report.base_mut().rrid = Some(RequestReviewID::parse(rrid).unwrap());
+        report.base_mut().targets = HostsGroup::new(targets, false);
+        guard.templates.add(Box::new(report));
+        guard.templates.set_active(rrid);
+    }
+
+    /// The report's one line starting with `prefix`.
+    fn report_line<'a>(report: &'a ShutdownReport, prefix: &str) -> &'a str {
+        let mut hits = report.lines().iter().filter(|l| l.starts_with(prefix));
+        let line = hits
+            .next()
+            .unwrap_or_else(|| panic!("no {prefix:?} line in {:?}", report.lines()));
+        assert!(
+            hits.next().is_none(),
+            "one {prefix:?} line: {:?}",
+            report.lines()
+        );
+        line
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_stops_a_blocked_background_job_and_releases_its_lock_and_claims() {
+        use mtui_hosts::POOL_LOCK_PATH;
+        let mock = |name| {
+            MockConnection::new(name)
+                .with_run_delay(Duration::from_secs(600))
+                .with_file(POOL_LOCK_PATH, claim_line(LOCK_RRID_A))
+        };
+        let (alpha, beta) = (mock("host-alpha"), mock("host-beta"));
+        let sess = session(Config::default());
+        load_claimed(
+            &sess,
+            LOCK_RRID_A,
+            &[("host-alpha", alpha.clone()), ("host-beta", beta.clone())],
+        )
+        .await;
+        let ids = sess
+            .start_jobs(Arc::new(register_all()), "run", vec!["true".to_owned()])
+            .await
+            .expect("start_jobs succeeds");
+        let run_1 = crate::instance_ids::job_id("run", 1, &sess.instance);
+        assert_eq!(ids, [run_1.as_str()]);
+        await_locked(&alpha, "host-alpha").await;
+        await_locked(&beta, "host-beta").await;
+
+        let began = tokio::time::Instant::now();
+        let report = sess.shutdown(SHUTDOWN_BUDGET).await;
+
+        assert!(began.elapsed() < SHUTDOWN_BUDGET, "{:?}", began.elapsed());
+        assert!(report.complete(), "{:?}", report.lines());
+        for mock in [&alpha, &beta] {
+            assert!(!still_locked(mock), "the operation lock is released");
+            assert!(
+                mock.file_contents(POOL_LOCK_PATH).is_none(),
+                "the pool claim is released"
+            );
+            assert!(mock.is_closed(), "the host is disconnected");
+        }
+        let job = sess.job_status_wait(&run_1, Duration::ZERO).await.unwrap();
+        assert_eq!(job.state, JobState::Cancelled);
+        assert_eq!(
+            report_line(&report, "shutdown: interrupted job"),
+            format!(
+                "shutdown: interrupted job {run_1} (run) on SUSE:Maintenance:1:1; hosts: \
+                 host-alpha, host-beta; aborted mid-operation, its command may still be running \
+                 on the hosts"
+            )
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_stops_jobs_concurrently() {
+        let sess = session(Config::default());
+        let rrids = [
+            "SUSE:Maintenance:1:1",
+            "SUSE:Maintenance:2:1",
+            "SUSE:Maintenance:3:1",
+        ];
+        let mut mocks = Vec::new();
+        for (n, rrid) in rrids.iter().enumerate() {
+            let name = format!("host-{n}");
+            let mock = MockConnection::new(&name).with_run_delay(Duration::from_secs(600));
+            load_with_hosts(&sess, rrid, &[(&name, mock.clone())]).await;
+            mocks.push(mock);
+        }
+        let registry = Arc::new(register_all());
+        for rrid in rrids {
+            sess.start_jobs(
+                Arc::clone(&registry),
+                "run",
+                vec!["-T".to_owned(), rrid.to_owned(), "true".to_owned()],
+            )
+            .await
+            .expect("start_jobs succeeds");
+        }
+        for mock in &mocks {
+            await_locked(mock, "a host").await;
+        }
+
+        let began = tokio::time::Instant::now();
+        let report = sess.shutdown(SHUTDOWN_BUDGET).await;
+
+        assert!(
+            began.elapsed() < 2 * CANCEL_GRACE,
+            "three graces run at once, took {:?}",
+            began.elapsed()
+        );
+        let interrupted = report
+            .lines()
+            .iter()
+            .filter(|l| l.starts_with("shutdown: interrupted job"))
+            .count();
+        assert_eq!(interrupted, 3, "{:?}", report.lines());
+        assert!(mocks.iter().all(|m| !still_locked(m) && m.is_closed()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_small_budget_shortens_the_job_grace_to_a_quarter() {
+        let alpha = MockConnection::new("host-alpha").with_run_delay(Duration::from_secs(600));
+        let sess = session(Config::default());
+        load_with_hosts(&sess, LOCK_RRID_A, &[("host-alpha", alpha.clone())]).await;
+        sess.start_jobs(Arc::new(register_all()), "run", vec!["true".to_owned()])
+            .await
+            .expect("start_jobs succeeds");
+        await_locked(&alpha, "host-alpha").await;
+
+        let budget = Duration::from_secs(2);
+        let began = tokio::time::Instant::now();
+        let report = sess.shutdown(budget).await;
+
+        let elapsed = began.elapsed();
+        assert!(
+            elapsed >= budget / 4 && elapsed < CANCEL_GRACE,
+            "aborted after a quarter of the budget, not the full grace: {elapsed:?}"
+        );
+        assert!(report.complete(), "{:?}", report.lines());
+        assert!(!still_locked(&alpha) && alpha.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_unit_lock_shrinks_the_pool_claim_release_to_fit_the_deadline() {
+        use mtui_hosts::POOL_LOCK_PATH;
+        let alpha = MockConnection::new("host-alpha")
+            .with_file(POOL_LOCK_PATH, claim_line(LOCK_RRID_A))
+            .with_blocking_sftp_remove(Arc::new(tokio::sync::Notify::new()));
+        let sess = session(Config::default());
+        load_claimed(&sess, LOCK_RRID_A, &[("host-alpha", alpha.clone())]).await;
+        let entry = sess
+            .session()
+            .lock()
+            .await
+            .templates
+            .handle(LOCK_RRID_A)
+            .unwrap();
+        let held = entry.lock_owned().await;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            drop(held);
+        });
+
+        let began = tokio::time::Instant::now();
+        let report = sess.shutdown(SHUTDOWN_BUDGET).await;
+
+        assert!(
+            began.elapsed() <= SHUTDOWN_BUDGET,
+            "the release ran past the deadline: {:?}",
+            began.elapsed()
+        );
+        assert!(!report.complete(), "fixture: the release hangs");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cooperative_job_is_interrupted_without_an_abort() {
+        let alpha = MockConnection::new("host-alpha");
+        let sess = session(Config::default());
+        load_with_hosts(&sess, LOCK_RRID_A, &[("host-alpha", alpha.clone())]).await;
+        let registry = registry_with_probe(LockAndPark::new(Park::Seam));
+        let ids = sess
+            .start_jobs(registry, "lock_and_park_probe", Vec::new())
+            .await
+            .expect("start_jobs succeeds");
+        await_locked(&alpha, "host-alpha").await;
+
+        let report = sess.shutdown(SHUTDOWN_BUDGET).await;
+
+        assert_eq!(
+            report_line(&report, "shutdown: interrupted job"),
+            format!(
+                "shutdown: interrupted job {} (lock_and_park_probe) on {LOCK_RRID_A}; hosts: \
+                 host-alpha; stopped at a checkpoint",
+                ids[0]
+            )
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_job_minted_after_shutdown_began_is_refused() {
+        // Uncapped, so the refusal cannot come from the active-job cap.
+        let mut config = Config::default();
+        config.mcp_max_active_jobs = 0;
+        let sess = session(config);
+        sess.shutdown(SHUTDOWN_BUDGET).await;
+
+        let err = sess
+            .start_jobs(Arc::new(register_all()), "whoami", Vec::new())
+            .await
+            .expect_err("no job starts once the shutdown began");
+        assert_eq!(err.stderr, "server shutting down");
+        assert!(sess.job_list().is_empty(), "{:?}", sess.job_list());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dispatch_after_shutdown_began_is_refused_and_takes_no_lock() {
+        let sess = session(Config::default());
+        sess.shutdown(SHUTDOWN_BUDGET).await;
+        let alpha = MockConnection::new("host-alpha");
+        load_with_hosts(&sess, LOCK_RRID_A, &[("host-alpha", alpha.clone())]).await;
+
+        let err = sess
+            .run_command(&register_all(), "run", &["true".to_owned()])
+            .await
+            .expect_err("no dispatch once the shutdown began");
+
+        assert_eq!(err.stderr, "server shutting down");
+        assert!(alpha.sftp_ops().is_empty(), "{:?}", alpha.sftp_ops());
+        assert_eq!(sess.lock_view(), serde_json::json!([]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_names_leftovers_and_uncommitted_edits() {
+        let seed = |sess: Arc<McpSession>| async move {
+            load_with_hosts(&sess, LOCK_RRID_A, &[("h1", MockConnection::new("h1"))]).await;
+            let guard = sess.session().lock().await;
+            let entry = guard.templates.handle(LOCK_RRID_A).unwrap();
+            let mut report = entry.lock().await;
+            report.base_mut().document_dirty = true;
+            report
+                .base_mut()
+                .targets
+                .targets_mut()
+                .for_each(|t| t.note_installed(&["pkg-a".to_owned()]));
+        };
+        let leftover = "h1: `install` ran for pkg-a and no later `uninstall` removed it (it may \
+                        have been installed before)";
+
+        let sess = session(Config::default());
+        seed(Arc::clone(&sess)).await;
+        let report = sess.shutdown(SHUTDOWN_BUDGET).await;
+        assert_eq!(
+            report.lines(),
+            [
+                format!(
+                    "shutdown: uncommitted document edits for {LOCK_RRID_A} were never saved to disk and are lost"
+                ),
+                format!("shutdown: {leftover}"),
+            ]
+        );
+
+        // Every other close names them too, under its own prefix.
+        let sess = session(Config::default());
+        seed(Arc::clone(&sess)).await;
+        let (_, logs) = crate::test_log::capture_logs(sess.close()).await;
+        let named: Vec<&str> = logs.lines().filter(|l| l.starts_with("close: ")).collect();
+        assert_eq!(
+            named,
+            [
+                format!(
+                    "close: uncommitted document edits for {LOCK_RRID_A} were never saved to disk and are lost"
+                ),
+                format!("close: {leftover}"),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_names_where_saved_uncommitted_edits_were_left() {
+        let seed = |sess: Arc<McpSession>, dir: std::path::PathBuf| async move {
+            load_with_hosts(&sess, LOCK_RRID_A, &[("h1", MockConnection::new("h1"))]).await;
+            let guard = sess.session().lock().await;
+            let entry = guard.templates.handle(LOCK_RRID_A).unwrap();
+            let mut report = entry.lock().await;
+            let base = report.base_mut();
+            base.path = Some(dir.join("log"));
+            base.document = Some(served_document(LOCK_RRID_A).parse().unwrap());
+            base.mark_document_authored(&["verdict"])
+                .expect("the edit is saved");
+        };
+        let line = |prefix: &str, saved: &std::path::Path| {
+            format!(
+                "{prefix}: uncommitted document edits for {LOCK_RRID_A} left in {} \
+                 (load_template --restore-uncommitted restores them)",
+                saved.display()
+            )
+        };
+
+        let dir = tempfile::tempdir().expect("report dir");
+        let saved = dir.path().join(mtui_testreport::uncommitted::FILE_NAME);
+        let sess = session(Config::default());
+        seed(Arc::clone(&sess), dir.path().to_path_buf()).await;
+        let report = sess.shutdown(SHUTDOWN_BUDGET).await;
+        assert_eq!(report.lines(), [line("shutdown", &saved)]);
+
+        let dir = tempfile::tempdir().expect("report dir");
+        let saved = dir.path().join(mtui_testreport::uncommitted::FILE_NAME);
+        let sess = session(Config::default());
+        seed(Arc::clone(&sess), dir.path().to_path_buf()).await;
+        let (_, logs) = crate::test_log::capture_logs(sess.close()).await;
+        let named: Vec<&str> = logs.lines().filter(|l| l.starts_with("close: ")).collect();
+        assert_eq!(named, [line("close", &saved)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_hung_template_does_not_cost_another_its_release() {
+        let hung = MockConnection::new("hung-host")
+            .with_blocking_close(Arc::new(tokio::sync::Notify::new()));
+        // Each fits the budget alone, but not after the other or the hung one.
+        let slow_b = MockConnection::new("slow-b").with_close_delay(Duration::from_secs(5));
+        let slow_c = MockConnection::new("slow-c").with_close_delay(Duration::from_secs(5));
+        let sess = session(Config::default());
+        load_with_hosts(&sess, LOCK_RRID_A, &[("hung-host", hung.clone())]).await;
+        load_with_hosts(&sess, LOCK_RRID_B, &[("slow-b", slow_b.clone())]).await;
+        load_with_hosts(&sess, "SUSE:Maintenance:3:1", &[("slow-c", slow_c.clone())]).await;
+
+        let report = sess.shutdown(SHUTDOWN_BUDGET).await;
+
+        assert!(
+            slow_b.is_closed() && slow_c.is_closed(),
+            "the healthy templates got their release: {:?}",
+            report.lines()
+        );
+        assert!(!report.complete());
+        assert_eq!(
+            report_line(&report, "shutdown: still disconnecting"),
+            "shutdown: still disconnecting from hung-host after 8 seconds"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_still_busy_at_the_deadline_names_its_templates() {
+        let alpha = MockConnection::new("host-alpha");
+        let sess = session(Config::default());
+        load_with_hosts(&sess, LOCK_RRID_A, &[("host-alpha", alpha.clone())]).await;
+        drop(sess.scoped_lock(Some(LOCK_RRID_A)).await);
+        let busy = sess.session().lock().await;
+
+        let report = sess.shutdown(SHUTDOWN_BUDGET).await;
+        drop(busy);
+
+        assert!(!alpha.is_closed(), "nothing was released");
+        assert!(!report.complete());
+        assert_eq!(
+            report.lines(),
+            [format!(
+                "shutdown: session {} busy after 8s (held by: no tracked call); nothing released \
+                 for: {LOCK_RRID_A} (list may be incomplete)",
+                sess.id()
+            )]
+        );
+    }
+
+    /// A unit a running call still holds is named with how its locks are
+    /// reaped: by lease expiry when this process leases, by stale age when not.
+    #[tokio::test(start_paused = true)]
+    async fn a_unit_held_past_the_deadline_names_how_its_locks_are_reaped() {
+        for (lease_age, reaped) in [
+            (
+                Some(900),
+                "a later session of this user reaps them once their lease expires \
+                 ([lock] lease_age, 900s), unleased ones after [lock] pool_stale_age / stale_age",
+            ),
+            (None, "reaped after [lock] pool_stale_age / stale_age"),
+        ] {
+            let sess = session(Config::default());
+            load_with_hosts(
+                &sess,
+                LOCK_RRID_A,
+                &[("host-alpha", MockConnection::new("host-alpha"))],
+            )
+            .await;
+            let entry = sess
+                .session()
+                .lock()
+                .await
+                .templates
+                .handle(LOCK_RRID_A)
+                .expect("loaded");
+            let held = entry.lock().await;
+
+            let teardown = sess
+                .teardown(SHUTDOWN_BUDGET, SHUTDOWN_BUDGET, "shutdown", lease_age)
+                .await;
+            drop(held);
+
+            assert!(!teardown.complete);
+            assert_eq!(
+                teardown.lines,
+                [format!(
+                    "shutdown: {LOCK_RRID_A}: still held by a running call after 8s; pool \
+                     claims and operation locks not released ({reaped}, or run unlock -f -p / \
+                     unlock -f)"
+                )]
+            );
+        }
+    }
+
+    /// A load waiting for TeReGen when the shutdown begins is refused on
+    /// publish, during the job grace and before the teardown retires the session.
+    #[tokio::test]
+    async fn a_load_publishing_after_shutdown_began_is_refused() {
+        let (server, _dir, config) = slow_teregen(RRID_B, Duration::from_millis(300)).await;
+        let sess = session(config);
+        let load = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            async move {
+                sess.run_command(&register_all(), "load_template", &load_argv(RRID_B))
+                    .await
+            }
+        });
+        await_request(&server).await;
+
+        sess.begin_shutdown(CANCEL_GRACE);
+        let err = load.await.expect("joins").expect_err("the load is refused");
+
+        assert!(
+            err.stderr.contains("closed") && err.stderr.contains(RRID_B),
+            "{}",
+            err.stderr
+        );
+        assert!(sess.session().lock().await.templates.is_empty());
     }
 }
 

@@ -940,7 +940,7 @@ pub fn one_line(text: &str, limit: Option<usize>) -> String {
 
 /// One `warning:` line per item this session left on a closed host, shared by
 /// `remove_host`, `unload`, `quit` and a reload that replaces a template.
-pub(crate) fn leftover_notices(
+pub fn leftover_notices(
     leftovers: &std::collections::BTreeMap<String, mtui_hosts::HostLeftovers>,
 ) -> Vec<String> {
     use mtui_hosts::{CloseRelease, TestRepos};

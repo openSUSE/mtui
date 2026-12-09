@@ -53,6 +53,7 @@ lease_age = 1
 session_cap = 0
 session_idle_timeout = 0
 sweep_parallel = 0
+shutdown_timeout = 0
 max_output_bytes = 0
 audit_log = ""
 audit_log_max_bytes = 100

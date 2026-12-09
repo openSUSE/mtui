@@ -165,7 +165,11 @@ A session's teardown releases its pool claims, removes its operation locks
 the session ends: on stdin EOF, `SIGINT`, `SIGTERM` or `SIGHUP` under stdio;
 under HTTP when the client ends the session (`DELETE`, or `session_close` for a
 handle session), when the transport's keep-alive gives up on it, at the idle sweep, and for every session at server
-shutdown on the same signals. A teardown gives up after 45 seconds. Nothing runs
+shutdown on the same signals. A teardown other than a shutdown gives up after 45
+seconds; a shutdown has its own budget (see [Shutdown](#shutdown)). Every
+teardown logs at WARN, prefixed `close:` or `shutdown:`, what it left on a host
+and each template with uncommitted document edits: where the saved copy is, or
+that they were never saved and are lost. Nothing runs
 on `SIGKILL` or a crash: those holds stay until a later session reaps them
 past `[lock] stale_age` / `pool_stale_age` (one day by default) or someone runs
 `unlock -f` / `unlock -p -f`, or the hold's lease expires (`[lock] lease_age`,
@@ -216,6 +220,42 @@ A session is addressed one of two ways, by protocol revision:
 stateless request that carries no handle is refused, never served on a session
 of its own: the SSH connections, pool claims and loaded templates of a session
 only exist for as long as something holds it.
+
+### Shutdown
+
+A shutdown starts on stdin EOF, `SIGINT`, `SIGTERM` or `SIGHUP` and has
+`[mcp] shutdown_timeout` seconds (default 8) in all:
+
+- From its start every tool call is refused with `server shutting down; the
+  call was not started`, no job starts and no new HTTP session opens.
+- Every running background job and every foreground call in flight gets
+  `min(1 s, shutdown_timeout / 4)` to stop at a checkpoint and is then aborted;
+  a foreground call is cancelled as if its client had cancelled it, and answers
+  as cancelled.
+- Every session and template is then torn down at once against one deadline:
+  pool claims released, operation locks removed, hosts disconnected. One hung
+  host does not cost another template its release. The interrupted jobs' audit
+  records are written alongside, against the same deadline, so a slow audit
+  disk does not hold the release.
+- The OTLP flush runs last, for what remains of the budget and at least one
+  second.
+
+A repeat of the signal that started the shutdown, at least 500 ms after it,
+exits at once with status 128 plus the signal number (130, 143, 129) and a
+warning that operation locks and pool claims may be left on the hosts. Any
+other signal, and any signal after a shutdown stdin EOF started, is logged and
+the shutdown continues. Under stdio, a signal that arrives before the client
+has sent `initialize` exits at once with that status: nothing is loaded yet.
+
+The shutdown logs at WARN, prefixed `shutdown:`, each job it interrupted (id,
+tool, templates, hosts, and whether it stopped at a checkpoint or was aborted
+mid-operation, when its command may still be running on the hosts), the calls
+it interrupted, each host's leftovers, discarded document edits, and every
+template or session it could not release in time, with how the locks it left
+are reaped: once their lease expires (`[lock] lease_age`, 15 minutes by
+default) a later session of the same user reaps them, and past `[lock]
+stale_age` / `pool_stale_age` where they are unleased (leasing off). Keep `shutdown_timeout` below the stop grace of whatever supervises
+the server: podman and docker send `SIGKILL` 10 seconds after `SIGTERM`.
 
 ## Session handles
 
@@ -1916,7 +1956,8 @@ a job id you can poll. The slow host commands — `run`, `check_hosts`, `update`
 holding the request open for the minutes the operation takes, the call returns
 immediately with the job id(s); when the command fans out across several
 templates it mints **one job per template**, each independently pollable and
-cancellable.
+cancellable. A server shutdown stops every running job; see
+[Shutdown](#shutdown).
 
 `add_host` and `load_template -a` connect to a whole batch of reference hosts, and
 one unreachable candidate among them can hold the call open far past any client's
@@ -2046,8 +2087,8 @@ argument, an `initialize` client name) may ever populate it. An **outcome**
 record carries the schema version, the arrival timestamp, the sequence
 number, the session id, the transport, the reserved principal, the tool
 name, the (redacted, see below) arguments, the outcome (`ok` / `error` /
-`unknown-tool`), the duration, and the RRIDs and host names the call
-resolved to. An **`intent`** record carries the same header and the same
+`unknown-tool`, plus `interrupted`, which only a `terminal` record carries),
+the duration, and the RRIDs and host names the call resolved to. An **`intent`** record carries the same header and the same
 arguments, and nothing that only exists afterwards. A **`terminal`** record
 carries no arguments at all.
 
@@ -2103,8 +2144,10 @@ identically, and the records differ only by those fields.
 
 A backgrounded call therefore writes three records: the `intent`, a `dispatch`
 record naming the started `job_ids`, and a `terminal` record when the job reaches
-`done` / `failed` / `cancelled`, joinable by job id. The terminal record carries
-no arguments and no `intent` — it joins its dispatch by `job_id`, which also
+`done` / `failed` / `cancelled`, joinable by job id. A job the server's shutdown
+stopped is `cancelled` with outcome `interrupted` — the only record kind with
+that outcome — exported over OTLP at ERROR. The terminal record carries no
+arguments and no `intent` — it joins its dispatch by `job_id`, which also
 matters because a `terminal` record's `seq` is not ordered against the calls
 around it in either direction: neither against its own `dispatch` record, since
 a job that settles at once can be minted first, nor against a
@@ -2276,7 +2319,8 @@ A client that sends an explicit `notifications/cancelled` for an in-flight
 foreground tool call drops the dispatch and releases the `CommandLock` it was
 holding — a follow-up call on the same RRID is not left queued behind it. What
 happens next depends on whether the call could be holding a **host** operation
-lock.
+lock. A server shutdown cancels every call in flight the same way, but leaves
+the lock release to its own teardown; see [Shutdown](#shutdown).
 
 A `report_*` tool, a transfer tool (`get`/`put`) or a parked
 `job_status`/`job_result` wait never dispatches through the engine, so it cannot

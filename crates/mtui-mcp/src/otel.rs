@@ -1745,7 +1745,12 @@ mod tests {
         assert!(holds(&intent, "mtui.event"), "the event token still rides");
 
         // The outcome vocabulary is unchanged.
-        for (outcome, severity) in [("ok", "INFO"), ("unknown-tool", "WARN"), ("error", "ERROR")] {
+        for (outcome, severity) in [
+            ("ok", "INFO"),
+            ("unknown-tool", "WARN"),
+            ("error", "ERROR"),
+            ("interrupted", "ERROR"),
+        ] {
             let record = audit_record(&queued("call", outcome));
             assert!(holds(&record, severity), "{outcome} exports as {severity}");
             assert!(holds(&record, "mtui.outcome"), "{outcome} is reported");

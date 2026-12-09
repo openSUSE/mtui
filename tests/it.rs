@@ -11,5 +11,7 @@ mod cli_smoke;
 mod doc_targets;
 #[path = "mcp_otel_startup.rs"]
 mod mcp_otel_startup;
+#[path = "mcp_signal.rs"]
+mod mcp_signal;
 #[path = "mcp_version.rs"]
 mod mcp_version;

@@ -65,14 +65,16 @@
 //! * `dispatch`: a backgrounded start — as `call`, plus the started `job_ids`.
 //! * `terminal`: a background job reaching Done/Failed/Cancelled — `v`, `ts`,
 //!   `session`, `principal`, `tool`, `job_id`, `job_state`, `outcome`,
-//!   `duration_ms`, `rrids`, `hosts`. No `args`: the dispatch record already
-//!   carries them, and omitting them keeps a secret out of reach by
-//!   construction. No `intent` either: it joins its dispatch by `job_id`. No
-//!   trace context either: the job outlives the call whose `_meta` supplied
-//!   it. A terminal record's seq is not ordered against the calls around it
-//!   in either direction — neither its own dispatch record, since a job that
-//!   settles at once can be minted first, nor a parked `wait_seconds` reply —
-//!   so `job_id` is the join, never `seq`.
+//!   `duration_ms`, `rrids`, `hosts`. A job the server's shutdown stopped is
+//!   `job_state: "cancelled"` with `outcome: "interrupted"`, an outcome only
+//!   this record kind carries. No `args`: the dispatch record already carries
+//!   them, and omitting them keeps a secret out of reach by construction. No
+//!   `intent` either: it joins its dispatch by `job_id`. No trace context
+//!   either: the job outlives the call whose `_meta` supplied it. A terminal
+//!   record's seq is not ordered against the calls around it in either
+//!   direction — neither its own dispatch record, since a job that settles at
+//!   once can be minted first, nor a parked `wait_seconds` reply — so `job_id`
+//!   is the join, never `seq`.
 //!
 //! Every record carries `principal: null`, reserved for a future authenticated
 //! caller identity — see the Audit log section of `docs/src/mcp.md`.
@@ -126,12 +128,14 @@ pub(crate) fn cap_str(raw: &str) -> String {
     raw.chars().take(MAX_AUDIT_STRING_LEN).collect()
 }
 
-/// The `outcome` token of a `call`/`dispatch` record.
+/// The `outcome` token of a `call`/`dispatch`/`terminal` record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AuditOutcome {
     Ok,
     Error,
     UnknownTool,
+    /// A job the server's shutdown stopped.
+    Interrupted,
 }
 
 impl AuditOutcome {
@@ -140,6 +144,7 @@ impl AuditOutcome {
             AuditOutcome::Ok => "ok",
             AuditOutcome::Error => "error",
             AuditOutcome::UnknownTool => "unknown-tool",
+            AuditOutcome::Interrupted => "interrupted",
         }
     }
 }
