@@ -1087,7 +1087,8 @@ and nothing is written there.
   warning) is a slot of `install.test_platforms`, by version digits and
   architecture, that a `PASSED` report recording `testing.install` covers
   with neither an install check row nor a line `Not on host: <product>
-  <version> <arch> — <why>; cover: <none | openQA <job id>[, <job id>…]>`;
+  <version> <arch> — <why>; cover: <none | openQA <job id>[, <job id>…] |
+  install-only <job id>[, <job id>…]>`;
   on an architecture listed in `[lint] accepted_gap_arches` it is a
   `slot-gap-accepted` **note** instead, which counts as neither a warning
   nor an error, unless an install check row names a reference host on that
@@ -1148,9 +1149,21 @@ and nothing is written there.
   `not-on-host-form` (a line starting `Not on host` that is not the fixed
   form above), `not-on-host-ran` (a gap line on a version and architecture
   an install check row ran on), `install-only-cover` (a gap line whose
-  cover is one of the jobs in `testing.openqa.install`, which install and
-  test nothing; any other job is not judged, since the document records no
-  test name that would tell an install-only job apart),
+  `openQA` cover is one of the jobs in `testing.openqa.install`, which
+  install and test nothing; any other job is not judged, since the document
+  records no test name that would tell an install-only job apart; name an
+  install job as `cover: install-only <job id>` or in the reason instead),
+  `install-only-unlisted` (a gap line whose `install-only` cover names a
+  job that is not one of `testing.openqa.install`'s on the line's version
+  and architecture), `cover-unnamed-install-job` (a gap line with `cover:
+  none` whose version and architecture a `testing.openqa.install` job ran
+  on, and no install check row did, while its reason holds none of those
+  jobs' ids as a run of digits, as in `job <n>` or a `/tests/<n>` URL;
+  a job's version and architecture are read from its
+  scenario, `<distri>_<version>_<arch>[_<flavor>]`, the version compared
+  by its digits, and a scenario not in that shape, or whose version has
+  no digits, matches no slot, so `install-only-unlisted` does not call a
+  job listed only under such scenarios another slot's),
   `openqa-claim-without-job` (a prose line in an evidence
   field that says openQA `passed`, `green`, `covered`, `covers` or
   `succeeded` while neither it nor another line of its paragraph, up to a

@@ -30,7 +30,12 @@ pub(super) fn platform_version(base: &PlatformRef) -> String {
 pub(super) struct NotOnHost {
     pub(super) version: String,
     pub(super) arch: String,
+    pub(super) why: String,
+    /// `cover: openQA <job id>…`: jobs claimed as test cover.
     pub(super) cover: Vec<i64>,
+    /// `cover: install-only <job id>…`: openQA install jobs, named as no
+    /// test cover.
+    pub(super) install_only: Vec<i64>,
 }
 
 pub(super) const NOT_ON_HOST: &str = "Not on host: ";
@@ -46,23 +51,40 @@ pub(super) fn not_on_host(line: &str) -> Option<NotOnHost> {
     if why.trim().is_empty() {
         return None;
     }
-    let cover = match cover.trim() {
-        "none" => Vec::new(),
-        jobs => {
-            let ids: Vec<&str> = jobs
-                .strip_prefix("openQA ")?
-                .split([',', ' '])
-                .filter(|s| !s.is_empty())
-                .collect();
-            let ids: Option<Vec<i64>> = ids.iter().map(|s| s.parse().ok()).collect();
-            ids.filter(|v| !v.is_empty())?
-        }
+    let (cover, install_only) = match cover.trim() {
+        "none" => (Vec::new(), Vec::new()),
+        jobs => match jobs.strip_prefix("install-only ") {
+            Some(ids) => (Vec::new(), job_ids(ids)?),
+            None => (job_ids(jobs.strip_prefix("openQA ")?)?, Vec::new()),
+        },
     };
     Some(NotOnHost {
         version: version.to_owned(),
         arch: arch.to_owned(),
+        why: why.to_owned(),
         cover,
+        install_only,
     })
+}
+
+/// A non-empty list of job ids, split at `,` and spaces.
+fn job_ids(list: &str) -> Option<Vec<i64>> {
+    let ids: Option<Vec<i64>> = list
+        .split([',', ' '])
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse().ok())
+        .collect();
+    ids.filter(|v| !v.is_empty())
+}
+
+/// A `<distri>_<version>_<arch>[_<flavor>]` scenario's version and
+/// `<arch>[_<flavor>]`, or `None` when it places its job on no slot.
+pub(super) fn scenario_parts(scenario: &str) -> Option<(&str, &str)> {
+    let mut parts = scenario.splitn(3, '_');
+    let (Some(_), Some(version), Some(rest)) = (parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
+    (!version_key(version).is_empty()).then_some((version, rest))
 }
 
 /// A test-platform slot: a version as its digits, so `15-SP6` and `15.6` are
@@ -79,6 +101,18 @@ impl Slot {
             version: version_key(version),
             arch: arch.to_owned(),
         }
+    }
+
+    /// Whether an openQA install job's `<distri>_<version>_<arch>[_<flavor>]`
+    /// scenario, as `testing.openqa.install` records it, is on this slot.
+    pub(super) fn has_scenario(&self, scenario: &str) -> bool {
+        let Some((version, rest)) = scenario_parts(scenario) else {
+            return false;
+        };
+        version_key(version) == self.version
+            && rest
+                .strip_prefix(self.arch.as_str())
+                .is_some_and(|flavor| flavor.is_empty() || flavor.starts_with('_'))
     }
 
     /// The slots an install check row ran on.
@@ -220,11 +254,25 @@ mod tests {
             Some(NotOnHost {
                 version: "15-SP6".to_owned(),
                 arch: "s390x".to_owned(),
+                why: "no host".to_owned(),
                 cover: vec![123, 456],
+                install_only: Vec::new(),
+            })
+        );
+        assert_eq!(
+            not_on_host("Not on host: SLES 15-SP6 s390x — no host; cover: install-only 123"),
+            Some(NotOnHost {
+                version: "15-SP6".to_owned(),
+                arch: "s390x".to_owned(),
+                why: "no host".to_owned(),
+                cover: Vec::new(),
+                install_only: vec![123],
             })
         );
         for line in [
             "Not on host: SLES 15-SP6 s390x — no host; cover: openQA",
+            "Not on host: SLES 15-SP6 s390x — no host; cover: install-only",
+            "Not on host: SLES 15-SP6 s390x — no host; cover: install-only none",
             "Not on host: SLES 15-SP6 s390x — ; cover: none",
             "Not on host: SLES s390x — no host; cover: none",
             "Not on host: SLES 15-SP6 s390x - no host; cover: none",

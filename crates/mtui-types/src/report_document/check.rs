@@ -97,6 +97,12 @@ pub enum FindingCode {
     NotOnHostRan,
     /// A `Not on host` line covered by an install-only openQA job.
     InstallOnlyCover,
+    /// A `Not on host` line's `install-only` cover naming no install job of
+    /// its slot.
+    InstallOnlyUnlisted,
+    /// A `Not on host` line with `cover: none` on a slot an openQA install
+    /// job ran on, naming that job nowhere.
+    CoverUnnamedInstallJob,
     /// An openQA result claimed without a job id.
     OpenqaClaimWithoutJob,
     /// An openQA softfail claimed without its module or its reason.
@@ -124,7 +130,7 @@ pub enum FindingCode {
 impl FindingCode {
     /// Every code, errors first.
     #[cfg(test)]
-    const ALL: [Self; 33] = [
+    const ALL: [Self; 35] = [
         Self::Unanswered,
         Self::MissingSection,
         Self::Contradiction,
@@ -151,6 +157,8 @@ impl FindingCode {
         Self::NotOnHostForm,
         Self::NotOnHostRan,
         Self::InstallOnlyCover,
+        Self::InstallOnlyUnlisted,
+        Self::CoverUnnamedInstallJob,
         Self::OpenqaClaimWithoutJob,
         Self::SoftfailUnexplained,
         Self::LeftoverUnchecked,
@@ -189,6 +197,8 @@ impl FindingCode {
             | Self::NotOnHostForm
             | Self::NotOnHostRan
             | Self::InstallOnlyCover
+            | Self::InstallOnlyUnlisted
+            | Self::CoverUnnamedInstallJob
             | Self::OpenqaClaimWithoutJob
             | Self::SoftfailUnexplained
             | Self::LeftoverUnchecked
@@ -228,6 +238,8 @@ impl FindingCode {
             Self::NotOnHostForm => "not-on-host-form",
             Self::NotOnHostRan => "not-on-host-ran",
             Self::InstallOnlyCover => "install-only-cover",
+            Self::InstallOnlyUnlisted => "install-only-unlisted",
+            Self::CoverUnnamedInstallJob => "cover-unnamed-install-job",
             Self::OpenqaClaimWithoutJob => "openqa-claim-without-job",
             Self::SoftfailUnexplained => "softfail-unexplained",
             Self::LeftoverUnchecked => "leftover-unchecked",
