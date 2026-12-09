@@ -417,6 +417,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   none of its ids, so a report that was clean may now count a warning
   (a warning still does not fail `report_check`).
   The MCP tool's schema is unchanged; its findings may carry the new codes.
+- Filing a bug refuses a placeholder id such as `bsc#pending`, `bsc#TBD` or
+  `bsc#0`: after `bsc#`, `bnc#` or `boo#` only a bug number (no leading zero)
+  is accepted, after `jsc#` or `ijsc#` only a Jira key such as `PED-1234`.
+  The refusal names the id. It applies to `report_new_issue_write`, to a
+  `report_section_write` of `new_issues` that adds a bug, and to filing a bug
+  in the `edit` report editor; a bug already in the report, placeholder or
+  not, can still be retitled and deleted. **MCP schema note:** no tool
+  schema changed.
 - `report_check`'s `unshown-script` covers compiled sources: a file under
   `/tmp/` or `/var/tmp/` given to `cc`, `gcc`, `g++`, `c++`, `clang`,
   `clang++`, `gfortran` or `gccgo`, each also with a `-<n>` version suffix

@@ -32,6 +32,56 @@ impl IssueKey {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Checks this key as the id of a bug a tester files: a bug number after
+    /// `bsc#`/`bnc#`/`boo#`, a Jira key such as `PED-1234` after
+    /// `jsc#`/`ijsc#`. Placeholders such as `bsc#pending` or `bsc#0` fail.
+    ///
+    /// # Errors
+    ///
+    /// [`NotAFiledBugId`] naming this key when it fails.
+    pub fn check_filable(&self) -> Result<(), NotAFiledBugId> {
+        let (tracker, id) = self.0.split_once('#').unwrap_or_default();
+        let filable = match tracker {
+            "bsc" | "bnc" | "boo" => is_bug_number(id),
+            _ => id.split_once('-').is_some_and(|(project, number)| {
+                project.starts_with(|c: char| c.is_ascii_uppercase())
+                    && project
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                    && is_bug_number(number)
+            }),
+        };
+        if filable {
+            Ok(())
+        } else {
+            Err(NotAFiledBugId { id: self.0.clone() })
+        }
+    }
+}
+
+/// A positive decimal number without a leading zero.
+fn is_bug_number(s: &str) -> bool {
+    s.starts_with(|c: char| ('1'..='9').contains(&c)) && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Error returned by [`IssueKey::check_filable`] for a key that is not the id
+/// of a filed bug.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error(
+    "{id:?} is not a bug id to file: bsc#, bnc# and boo# take a bug number, \
+     jsc# and ijsc# a Jira key such as PED-1234"
+)]
+pub struct NotAFiledBugId {
+    id: String,
+}
+
+impl NotAFiledBugId {
+    /// The refused key, e.g. `"bsc#pending"`.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
 }
 
 /// Error returned when an issue key does not match
