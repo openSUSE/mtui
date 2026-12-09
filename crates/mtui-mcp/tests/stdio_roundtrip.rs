@@ -621,7 +621,7 @@ async fn server_info_names_mtui_mcp_on_initialize_and_discover() {
 /// `evil-client` (or `root` for `_meta.principal`). Tool *arguments* smuggling
 /// the same
 /// claim are pinned by `audit_principal_ignores_client_supplied_identity`
-/// instead (`call_arguments` returns `arguments` only, so wire `_meta` never
+/// instead (`call_tool` reads `arguments` only, so wire `_meta` never
 /// enters kwargs and one test cannot cover both).
 ///
 /// A real `RequestContext` is not constructible in tests (`Peer::new` is
@@ -817,7 +817,7 @@ impl mtui_core::Command for GatedProbe {
     }
 }
 
-/// #624 over the wire: `wait_seconds` survives `call_arguments` and the server's
+/// #624 over the wire: `wait_seconds` survives `call_tool`'s argument unpacking and the server's
 /// job branch, the held call really parks on the latch (the gate opens only
 /// after the request is in flight), and the reply is the job's own `done` status
 /// line. Routing the job branch unwrapped, or dropping `wait_seconds` from the

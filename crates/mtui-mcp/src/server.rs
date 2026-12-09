@@ -385,11 +385,6 @@ fn outcome_of<T, E>(result: &Result<T, E>) -> crate::audit::AuditOutcome {
     }
 }
 
-/// Extract the tool-call arguments as a JSON object (empty when omitted).
-fn call_arguments(request: &CallToolRequestParams) -> Map<String, Value> {
-    request.arguments.clone().unwrap_or_default()
-}
-
 /// The `session` handle a call presents: the tool argument, which wins, else
 /// the `_meta` key. Removed from `kwargs` so nothing downstream — dispatch,
 /// strict argument checks, the audit record — ever sees it. `null` means none;
@@ -501,8 +496,8 @@ impl ServerHandler for McpServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        let name = request.name.as_ref().to_owned();
-        let kwargs = call_arguments(&request);
+        let name = request.name.into_owned();
+        let kwargs = request.arguments.unwrap_or_default();
         // W3C trace correlation (SEP-414): strict lowercase 55-byte
         // traceparent plus the bounded vendor tracestate, both read from the
         // canonical `context.meta` (the extensions-level `_meta` the service
