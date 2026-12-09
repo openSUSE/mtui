@@ -1015,7 +1015,8 @@ and nothing is written there.
   host. The `server` copy cannot see those logs, so with `source: "server"`
   on the manual workflow the reply lists `host-unaccounted` in
   `not_evaluated` and prints `note: host-unaccounted not evaluated: …`
-  instead of reading silence as accounted. The top
+  instead of reading silence as accounted; `commit` prints each
+  `host-unaccounted` warning of the copy it uploads first. The top
   `comment`, the reviewer and `new_issues` are not owed, and nothing judges
   whether an answer is right.
 

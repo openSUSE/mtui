@@ -452,6 +452,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `downgrade` or an `uninstall` of them follows. The record is in the
   session's memory only, and the teardown is never refused. **MCP note:** the
   `remove_host` and `unload` tool results can carry these new lines.
+
+- `commit` prints each `host-unaccounted` warning of the document it
+  uploads as its first lines, before the upload output, so a host left out
+  of the report is seen even when the reply is cut short; its
+  `report_check: <n> errors, <m> warnings` line is unchanged. **MCP note:**
+  the `commit` tool's result may start with these lines; no schema changed.
+
 - `report_check` judges what a host's rollback left. For a host of
   `testing.install.checks` that quotes both a rollback and a cleanup, every
   package its rows changed (new, or above its `before`) is owed by a quoted

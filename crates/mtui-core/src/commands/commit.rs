@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 use mtui_datasources::teregen::{ArtifactStored, TeregenV2};
 use mtui_testreport::{collect_artifacts, upload_current};
-use mtui_types::report_document::check::Tally;
+use mtui_types::report_document::check::{Finding, FindingCode, Tally};
 use mtui_types::report_document::{ReportDocument, Req, policy};
 
 use super::apicall::teregen_v2_writer;
@@ -82,7 +82,14 @@ async fn commit_document(session: &mut Session, client: &TeregenV2) -> CommandRe
         .document
         .as_ref()
         .ok_or(CommandError::NoDocument)?;
-    let line = document_check_line(session, doc);
+    let (line, unaccounted) = match local_findings(session, doc) {
+        Ok(found) => (check_line(Ok(Tally::of(&found))), unaccounted_lines(&found)),
+        Err(e) => (check_line(Err(e)), Vec::new()),
+    };
+    // First, so a truncated reply still shows them.
+    for warning in &unaccounted {
+        session.display.println(warning);
+    }
     let summary = upload_and_report(session, client).await?;
     session.display.println(&line);
     session
@@ -102,6 +109,21 @@ async fn commit_document(session: &mut Session, client: &TeregenV2) -> CommandRe
 /// checks the local copy.
 pub(crate) fn document_check_line(session: &Session, doc: &ReportDocument) -> String {
     check_line(local_findings(session, doc).map(|f| Tally::of(&f)))
+}
+
+/// One `warning host-unaccounted <pointer>: <message>` line per such finding,
+/// as `report_check` prints it.
+fn unaccounted_lines(found: &[Finding]) -> Vec<String> {
+    found
+        .iter()
+        .filter(|f| f.code == FindingCode::HostUnaccounted)
+        .map(|f| {
+            one_line(
+                &format!("{} {} {}: {}", f.severity(), f.code, f.pointer, f.message),
+                Some(500),
+            )
+        })
+        .collect()
 }
 
 /// `report_check: <n> errors, <m> warnings` for the committed or exported
@@ -443,6 +465,57 @@ mod tests {
                 .any(|l| l == "report_check: 3 errors, 1 warnings"),
             "{out}"
         );
+    }
+
+    /// `commit` prints each uploaded install log of a host the document never
+    /// names, before anything else, and nothing once a comment names it.
+    /// Mutation caught: counting the warning without printing it.
+    #[tokio::test]
+    async fn commit_prints_an_unaccounted_host_first() {
+        for (comment, warned) in [(None, true), (Some("h1 was a stand-in"), false)] {
+            let server = MockServer::start().await;
+            let (_dir, store_file) = store_path();
+            mount_auth_success(&server).await;
+            let doc_id = "SUSE:Maintenance:1:1";
+            let mut doc = minimal_document(doc_id);
+            doc.comment = Req(comment.map(str::to_owned));
+            Mock::given(method("PUT"))
+                .and(wpath(format!("/reports/{doc_id}")))
+                .respond_with(
+                    ResponseTemplate::new(202)
+                        .set_body_string(serde_json::to_string(&doc).unwrap())
+                        .insert_header("etag", "\"fresh\""),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("PUT"))
+                .and(wpath(format!("/reports/{doc_id}/artifacts/h1.log")))
+                .respond_with(ResponseTemplate::new(201))
+                .mount(&server)
+                .await;
+            let (mut session, buf) = session_with_hosts(doc_id, &["h1"], "ok");
+            let tmp = set_bare_report_wd(&mut session);
+            std::fs::create_dir_all(tmp.path().join("install_logs")).unwrap();
+            std::fs::write(tmp.path().join("install_logs/h1.log"), b"log").unwrap();
+            session.metadata_mut().base_mut().document = Some(doc);
+            session.metadata_mut().base_mut().document_etag = Some("\"stale\"".to_owned());
+
+            let client = teregen_v2_client(&server, store_file);
+            commit_document(&mut session, &client).await.unwrap();
+
+            let out = buf.contents();
+            let warning = "warning host-unaccounted /testing/install/checks: h1: commit uploads \
+                           its install log, but no testing.install.checks row and no \
+                           tester-written field names the host; add its row, or say in a \
+                           comment what it was used for";
+            let count = format!("report_check: 3 errors, {} warnings", u8::from(warned));
+            assert_eq!(out.lines().next() == Some(warning), warned, "{out}");
+            assert_eq!(
+                out.lines().filter(|l| *l == warning).count(),
+                usize::from(warned)
+            );
+            assert!(out.lines().any(|l| l == count), "{out}");
+        }
     }
 
     #[test]
