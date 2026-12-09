@@ -309,9 +309,10 @@ impl McpServer {
     /// Resolves the session a call runs against, or the refusal to report.
     fn resolve_session(&self, name: &str, presented: Option<&str>) -> Result<Resolved, String> {
         let unknown = || {
-            "unknown or expired session: call `session_open` for a new one and pass its handle \
-             as `session`"
-                .to_owned()
+            crate::instance_ids::unknown_handle(
+                presented.unwrap_or_default(),
+                mtui_core::Instance::current(),
+            )
         };
         let existing = |session: &Arc<McpSession>| Resolved {
             session: Arc::clone(session),
@@ -3947,6 +3948,37 @@ mod tests {
         .await
         .expect("refusal");
         assert_eq!(complete_result(&response).is_error, Some(true));
+    }
+
+    /// Kills: the foreign arm of `unknown_handle` (the refusal then reads as a
+    /// merely expired handle and names neither instance).
+    #[tokio::test]
+    async fn a_previous_instance_handle_is_named_as_such_on_every_binding() {
+        let reg = SessionRegistry::new(Arc::new(register_all()), test_config());
+        let current = mtui_core::Instance::current();
+        let mut previous = mtui_core::Instance::mint();
+        while previous.id() == current.id() {
+            previous = mtui_core::Instance::mint();
+        }
+        let handle = crate::instance_ids::handle(&previous, "c2VjcmV0");
+        let expected = format!(
+            "session handle belonged to another mtui-mcp instance {} (this is {}, started {}), \
+             so its templates, hosts and jobs are not reachable here; for any job it ran, its \
+             outcome is unknown here, so check the hosts (list_locks, list_history); call \
+             `session_open` for a new one and pass its handle as `session`",
+            previous.id(),
+            current.id(),
+            current.started_utc()
+        );
+        let connection = reg.try_make_server().expect("connection");
+        for server in [reg.front(), server_with(test_config()), connection] {
+            let response =
+                resolved_call(&server, "whoami", json!({ "session": handle }), json!({}))
+                    .await
+                    .expect("refusal");
+            assert_eq!(complete_result(&response).is_error, Some(true));
+            assert_eq!(response_text(&response), expected);
+        }
     }
 
     #[tokio::test]

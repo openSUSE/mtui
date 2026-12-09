@@ -52,7 +52,10 @@ pub fn session_tool_descriptors() -> Vec<ToolDescriptor> {
         },
         ToolDescriptor {
             name: "session_info".to_owned(),
-            description: "Describe the session: `kind` (process, connection, handle), \
+            description: "Describe the session: `instance` (this mtui-mcp process's id, which \
+                          every job id and session handle carries; a change means the server \
+                          restarted) and `instance_started`, `kind` (process, connection, \
+                          handle), \
                           `transport`, `idle_timeout_s`, `idle_remaining_s` (null when nothing \
                           sweeps it), loaded `templates`, the `active` one, `jobs_running` \
                           and `locks`: every call holding or waiting on the session's registry \
@@ -136,6 +139,8 @@ async fn info(session: &Arc<McpSession>) -> Value {
         Err(_) => (Value::Null, Value::Null),
     };
     json!({
+        "instance": session.instance().id(),
+        "instance_started": session.instance().started_utc(),
         "kind": session.kind().as_str(),
         "transport": session.transport(),
         "idle_timeout_s": timeout_s,
@@ -251,6 +256,8 @@ mod tests {
                 "active",
                 "idle_remaining_s",
                 "idle_timeout_s",
+                "instance",
+                "instance_started",
                 "jobs_running",
                 "kind",
                 "locks",
@@ -263,6 +270,10 @@ mod tests {
             !info.to_string().contains(session.handle().expose()),
             "session_info never echoes the handle"
         );
+        // Kills: dropping either field, or naming another instance than the
+        // one its job ids carry.
+        assert_eq!(info["instance"], session.instance().id());
+        assert_eq!(info["instance_started"], session.instance().started_utc());
         assert_eq!(info["kind"], "handle");
         assert_eq!(info["transport"], "http");
         assert_eq!(info["idle_timeout_s"], 600);

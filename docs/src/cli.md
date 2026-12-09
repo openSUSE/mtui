@@ -332,7 +332,7 @@ Options:
 
 ## `whoami`
 
-Displays the current user name, session PID and remote identity.
+Displays the current user name, session PID, process instance and remote identity.
 
 ```text
 Usage: whoami

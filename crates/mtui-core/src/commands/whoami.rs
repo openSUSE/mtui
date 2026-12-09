@@ -11,7 +11,8 @@ use crate::commands::support::print_identity;
 use crate::error::CommandResult;
 use crate::session::Session;
 
-/// Displays the current user name and session PID, plus the remote identity
+/// Displays the current user name and session PID, the process
+/// [`Instance`](crate::Instance) id and start time, plus the remote identity
 /// that OBS review actions and teregen v2 writes authenticate as.
 ///
 /// [`Config::session_user`](mtui_config::Config) plus the running process's PID
@@ -30,7 +31,7 @@ impl Command for Whoami {
     }
 
     fn about(&self) -> Option<&'static str> {
-        Some("Displays the current user name, session PID and remote identity.")
+        Some("Displays the current user name, session PID, process instance and remote identity.")
     }
 
     fn scope(&self) -> Scope {
@@ -63,6 +64,12 @@ impl Whoami {
         session
             .display
             .println(&format!("User: {user}, app pid: {pid}"));
+        let instance = crate::Instance::current();
+        session.display.println(&format!(
+            "instance: {}, started {}",
+            instance.id(),
+            instance.started_utc()
+        ));
         match oscrc::read_credentials(&session.config.obs_api_url) {
             Ok(creds) => {
                 print_identity(session, &creds);
@@ -146,6 +153,20 @@ mod tests {
         assert!(out.contains("User: alice, app pid: "), "output: {out}");
         assert!(
             out.contains(&std::process::id().to_string()),
+            "output: {out}"
+        );
+        // Kills: dropping the instance line.
+        let instance = crate::Instance::current();
+        assert_eq!(
+            out.lines().nth(1),
+            Some(
+                format!(
+                    "instance: {}, started {}",
+                    instance.id(),
+                    instance.started_utc()
+                )
+                .as_str()
+            ),
             "output: {out}"
         );
     }

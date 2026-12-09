@@ -453,6 +453,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   read, at most three entries are named per host, and an unreadable history
   names nothing and never fails the connect. **MCP note:** the `add_host` and
   `load_template` tool results can carry these lines; no schema changed.
+- `mtui-mcp` job ids and session handles carry the process's random instance
+  id (`update-3.k7f2ab`, `mtui_s_k7f2ab.<secret>`), so an id from before a
+  restart can no longer name a job of the new process. `job_status`,
+  `job_result` and `job_cancel` answer another instance's id with `job <id>
+  belonged to another mtui-mcp instance <x> (this is <y>, started <time>);
+  its outcome is unknown here, so check the hosts (list_locks,
+  list_history)`, one of the newest `max_completed_jobs` evicted ids with
+  `no such job: <id> (evicted: …)`, and a handle of another instance names
+  both instances. `whoami` prints an
+  `instance: <id>, started <time>` line. **MCP note:** job ids and handles
+  change shape; `session_info` gains `instance` and `instance_started`, and
+  the `session_info` and `whoami` tool descriptions change.
 - `report_artifact_put` takes only names in the reproducer name standard,
   `<bug>/<bug>-<kind>-<slug>[-<build>][-<arch>].<ext>` under
   `reproducers/`, so TeReGen can tell from a name which bug, kind, build

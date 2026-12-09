@@ -57,7 +57,7 @@
 //! idempotent, bounded by [`HOST_CLOSE_TIMEOUT`] so a wedged close cannot block
 //! the idle-sweep. Groups keep their now-dead targets, dropped with the report.
 //!
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -72,8 +72,8 @@ use crate::lock_board::{
 use base64ct::{Base64UrlUnpadded, Encoding as _};
 use mtui_config::Config;
 use mtui_core::{
-    ColorMode, CommandError, CommandPromptDisplay, EngineError, HOST_CLOSE_TIMEOUT, Registry,
-    ReportEntry, ResolvedTemplates, Session, addresses_template, canonical_template_name,
+    ColorMode, CommandError, CommandPromptDisplay, EngineError, HOST_CLOSE_TIMEOUT, Instance,
+    Registry, ReportEntry, ResolvedTemplates, Session, addresses_template, canonical_template_name,
     command_parser, dispatch_argv, dispatch_command, resolve_command_templates,
 };
 use mtui_hosts::{ContendedSurface, LockOutcome, LockOwner, contended_lock_reason};
@@ -317,7 +317,8 @@ pub(crate) fn record_scope(ran_under: Option<&ScopeSlot>, scope: impl FnOnce() -
 /// read/write, never across an `.await`.
 #[derive(Debug)]
 struct Job {
-    /// Session-unique: `"<command>-<n>"` or `"<command>-<rrid>-<n>"`.
+    /// Session-unique: `"<command>-<n>.<instance>"` or
+    /// `"<command>-<rrid>-<n>.<instance>"`.
     id: String,
     command: String,
     /// The templates this job's dispatch resolves to, recorded at mint time.
@@ -665,15 +666,9 @@ pub(crate) struct SessionHandle {
 }
 
 impl SessionHandle {
-    const PREFIX: &'static str = "mtui_s_";
-
-    pub(crate) fn mint() -> Self {
+    pub(crate) fn mint(instance: &Instance) -> Self {
         let bytes: [u8; 32] = rand::random();
-        let raw = format!(
-            "{}{}",
-            Self::PREFIX,
-            Base64UrlUnpadded::encode_string(&bytes)
-        );
+        let raw = crate::instance_ids::handle(instance, &Base64UrlUnpadded::encode_string(&bytes));
         let digest = Self::digest_of(&raw);
         Self { raw, digest }
     }
@@ -750,6 +745,13 @@ pub struct McpSession {
     jobs: StdMutex<HashMap<String, Arc<StdMutex<Job>>>>,
     /// Pre-incremented per minted job, so ids are session-unique.
     job_counter: AtomicU64,
+    /// Marks every job id and the handle, so neither outlives its process
+    /// unrecognised.
+    instance: Instance,
+    /// The newest `max_completed_jobs` ids
+    /// [`evict_completed`](Self::evict_completed) dropped, oldest first, so a
+    /// poll of one says so. Only ever locked under `jobs`.
+    evicted: StdMutex<VecDeque<String>>,
     /// `config.mcp_max_active_jobs`: a spawn exceeding it is rejected before the
     /// worker is allocated. `0` disables the cap.
     max_active_jobs: usize,
@@ -927,13 +929,15 @@ impl McpSession {
             locks: LockBoard::default(),
             jobs: StdMutex::new(HashMap::new()),
             job_counter: AtomicU64::new(0),
+            instance: Instance::current().clone(),
+            evicted: StdMutex::new(VecDeque::new()),
             max_active_jobs,
             max_completed_jobs,
             audit,
             transport,
             otel,
             last_touch: AtomicU64::new(crate::provider::mono_millis()),
-            handle: SessionHandle::mint(),
+            handle: SessionHandle::mint(Instance::current()),
             kind,
             idle_timeout_s,
             closed: AtomicBool::new(false),
@@ -2044,14 +2048,20 @@ impl McpSession {
         }
         terminal.sort_by_key(|(finished, _)| *finished);
         let evict = terminal.len() - self.max_completed_jobs;
+        let mut evicted = self.evicted.lock().expect("evicted ids poisoned");
         for (_, id) in terminal.into_iter().take(evict) {
             jobs.remove(&id);
+            evicted.push_back(id);
+        }
+        while evicted.len() > self.max_completed_jobs {
+            evicted.pop_front();
         }
     }
 
     /// Start `name`/`argv` in the background and return its job id.
     ///
-    /// Mints exactly **one** job (id `"<command>-<n>"`) and returns immediately.
+    /// Mints exactly **one** job (id `"<command>-<n>.<instance>"`) and returns
+    /// immediately.
     /// The tool layer calls [`start_jobs`](Self::start_jobs) instead, for one job
     /// per template; this is the primitive for tests and non-fan-out callers.
     ///
@@ -2087,7 +2097,7 @@ impl McpSession {
         let mut jobs = self.jobs.lock().expect("jobs table poisoned");
         self.admit(&jobs, 1)?;
         let n = self.job_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        let job_id = format!("{name}-{n}");
+        let job_id = crate::instance_ids::job_id(name, n, &self.instance);
         Ok(self.mint_job(&mut jobs, registry, name, argv, job_id, scope))
     }
 
@@ -2096,7 +2106,7 @@ impl McpSession {
     /// Resolves the target templates as the foreground path does and mints one
     /// `-T`-scoped job each, so a fan-out is observable and cancellable per
     /// template. A single template (or none) yields one job with the plain
-    /// `<command>-<n>` id.
+    /// `<command>-<n>.<instance>` id.
     ///
     /// The single-template job is `-T`-scoped too: a `load_template` between
     /// mint and dispatch would otherwise widen the dispatch beyond what the job
@@ -2140,7 +2150,11 @@ impl McpSession {
                     .map(|rrid| {
                         let n = self.job_counter.fetch_add(1, Ordering::SeqCst) + 1;
                         let token = rrid.replace(':', "_");
-                        let job_id = format!("{name}-{token}-{n}");
+                        let job_id = crate::instance_ids::job_id(
+                            &format!("{name}-{token}"),
+                            n,
+                            &self.instance,
+                        );
                         let scoped_argv = scope_argv(&rrid, &argv);
                         self.mint_job(
                             &mut jobs,
@@ -2505,18 +2519,29 @@ impl McpSession {
         report.base_mut().targets.unlock_held().await
     }
 
-    /// Look up a job record by id, or the `"no such job"` envelope.
+    /// Look up a job record by id, or the refusal naming why it is not here:
+    /// another instance's, evicted, or `"no such job"`.
     fn job(&self, job_id: &str) -> Result<Arc<StdMutex<Job>>, McpCommandError> {
-        self.jobs
-            .lock()
-            .expect("jobs table poisoned")
-            .get(job_id)
-            .cloned()
-            .ok_or_else(|| McpCommandError {
-                stdout: String::new(),
-                stderr: format!("no such job: {job_id}"),
-                exit_code: 1,
-            })
+        let jobs = self.jobs.lock().expect("jobs table poisoned");
+        jobs.get(job_id).cloned().ok_or_else(|| McpCommandError {
+            stdout: String::new(),
+            stderr: crate::instance_ids::unknown_job(
+                job_id,
+                &self.instance,
+                self.evicted
+                    .lock()
+                    .expect("evicted ids poisoned")
+                    .iter()
+                    .any(|id| id == job_id),
+                self.max_completed_jobs,
+            ),
+            exit_code: 1,
+        })
+    }
+
+    /// The process instance this session's job ids and handle carry.
+    pub(crate) fn instance(&self) -> &Instance {
+        &self.instance
     }
 }
 
@@ -2566,6 +2591,15 @@ fn warn_export_lost(seq: u64, reason: &'static str) {
 
 #[cfg(test)]
 impl McpSession {
+    /// A session whose job ids carry `instance`: a stand-in for another process.
+    pub(crate) fn with_instance(config: Config, instance: Instance) -> Arc<Self> {
+        let mut session = Self::new(config);
+        Arc::get_mut(&mut session)
+            .expect("a fresh session")
+            .instance = instance;
+        session
+    }
+
     /// The gate in shared mode with no lock-view entry, for probes.
     pub(crate) async fn raw_gate_shared(&self) -> OwnedRwLockReadGuard<()> {
         Arc::clone(&self.gate).read_owned().await
@@ -7320,16 +7354,19 @@ mod tests {
 mod handle_tests {
     use super::*;
 
+    /// The secret after this instance's `mtui_s_<instance>.` prefix.
+    fn secret(raw: &str) -> Option<&str> {
+        raw.strip_prefix(&format!("mtui_s_{}.", Instance::current().id()))
+    }
+
     #[test]
     fn minted_handles_are_unique_long_and_url_safe() {
         let handles: std::collections::HashSet<String> = (0..1000)
-            .map(|_| SessionHandle::mint().expose().to_owned())
+            .map(|_| SessionHandle::mint(Instance::current()).expose().to_owned())
             .collect();
         assert_eq!(handles.len(), 1000, "no collision in 1000 mints");
         for handle in &handles {
-            let body = handle
-                .strip_prefix(SessionHandle::PREFIX)
-                .expect("fixed prefix");
+            let body = secret(handle).expect("fixed prefix");
             assert_eq!(body.len(), 43, "256 bits as unpadded base64url: {handle}");
             assert!(
                 body.bytes()
@@ -7341,9 +7378,9 @@ mod handle_tests {
 
     #[test]
     fn debug_and_display_never_carry_the_value() {
-        let handle = SessionHandle::mint();
+        let handle = SessionHandle::mint(Instance::current());
         let raw = handle.expose().to_owned();
-        let body = raw.strip_prefix(SessionHandle::PREFIX).expect("prefix");
+        let body = secret(&raw).expect("prefix");
         for rendered in [
             format!("{handle:?}"),
             format!("{handle}"),
@@ -7370,8 +7407,8 @@ mod handle_tests {
     fn every_byte_of_the_handle_is_random() {
         let bodies: Vec<Vec<u8>> = (0..1000)
             .map(|_| {
-                let handle = SessionHandle::mint();
-                let body = handle.expose().strip_prefix(SessionHandle::PREFIX).unwrap();
+                let handle = SessionHandle::mint(Instance::current());
+                let body = secret(handle.expose()).unwrap();
                 Base64UrlUnpadded::decode_vec(body).expect("base64url body")
             })
             .collect();
