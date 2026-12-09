@@ -443,6 +443,41 @@ async fn expanduser_oscrc_yields_logged_failure_not_panic() {
     assert!(matches!(err, ObsError::Config(_)), "{err:?}");
 }
 
+/// `[obs] write_timeout` reaches the production client: a comment answered
+/// after 4 s times out at the configured 1 s rather than waiting it out.
+#[tokio::test]
+#[serial_test::serial(osc_config_env)]
+// `std::env::set_var`/`remove_var` are `unsafe` in edition 2024; the
+// `#[serial(osc_config_env)]` guard makes the mutation exclusive.
+#[allow(unsafe_code)]
+async fn configured_write_timeout_bounds_a_write() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/comments/request/56789"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(4)))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let apiurl = server.uri();
+    let key = dir.path().join("id_unused");
+    std::fs::write(&key, "never read: no 401 is served\n").unwrap();
+    let oscrc = write_oscrc(dir.path(), &apiurl, &key);
+
+    let mut config = Config::default();
+    config.obs_api_url = apiurl;
+    config.obs_write_timeout = 1;
+    // SAFETY: serialised via `#[serial(osc_config_env)]`.
+    unsafe { std::env::set_var("OSC_CONFIG", &oscrc) };
+    let err = Osc::new(config, rrid(), http())
+        .comment("hi")
+        .await
+        .unwrap_err();
+    // SAFETY: still inside the `#[serial(osc_config_env)]` critical section.
+    unsafe { std::env::remove_var("OSC_CONFIG") };
+    assert!(err.to_string().contains("(read timeout)"), "{err}");
+}
+
 #[test]
 fn lone_surrogate_body_is_rejected_at_the_json_boundary() {
     // Escape hatch #3 (PR#323): a lone surrogate in an MCP-supplied body cannot
@@ -594,7 +629,8 @@ async fn comment_rides_the_injected_clients_pooled_connection() {
 
     // The one shape the unbuildable-posture guard cannot catch: a rebuild
     // with a hard-coded posture. Only the injected client owns the warm
-    // pooled connection, so a second socket means a second client.
+    // pooled connection, so a second socket means a second client. A comment
+    // rides the transport's write client, so the warm-up is a first comment.
     let api = counting_host("<ok/>").await;
     let http = http();
     warm_pool(&http, &api).await;
@@ -608,14 +644,21 @@ async fn comment_rides_the_injected_clients_pooled_connection() {
     // SAFETY: serialised via `#[serial(osc_config_env)]`.
     unsafe { std::env::set_var("OSC_CONFIG", &oscrc) };
 
+    let first = Osc::new(config.clone(), rrid(), http.clone())
+        .comment("hi")
+        .await;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
     let res = Osc::new(config, rrid(), http).comment("hi").await;
     // SAFETY: still inside the `#[serial(osc_config_env)]` critical section.
     unsafe { std::env::remove_var("OSC_CONFIG") };
 
+    first.expect("the first comment rides the injected transport");
     res.expect("the comment rides the injected transport");
     assert_eq!(
         api.accepts(),
-        1,
-        "the comment opened its own connection instead of reusing the pool"
+        2,
+        "the second comment opened its own connection instead of reusing the pool"
     );
 }

@@ -272,6 +272,11 @@ The native OBS/IBS QAM review backend.
 |-----|------|---------|---------|
 | `api_url` | URL | `https://api.suse.de` | OBS/IBS API the review backend acts against. Must equal a section header in your `oscrc`. |
 | `request_timeout` | seconds (>0) | `180` | Coarse wall-clock budget for a whole native OBS operation, checked *between* HTTP calls (not a mid-call hard kill). |
+| `write_timeout` | seconds (>0) | `120` | How long one call that changes OBS state waits for its answer: the review accept/decline behind `approve`/`reject`, the `MAINT:RejectReason` update, `assign`/`unassign` and `comment`. Reads keep 30 s. |
+
+A write that times out is ambiguous: OBS may still apply it after mtui gave up.
+The budget is checked only before a call starts, so it never cuts a write short:
+a write started just inside `request_timeout` runs for up to `write_timeout`.
 
 **Credentials** for OBS live only in your `oscrc`, not here. The oscrc is located
 like `osc` itself: `$OSC_CONFIG` → `$XDG_CONFIG_HOME/osc/oscrc` → `~/.oscrc`.
