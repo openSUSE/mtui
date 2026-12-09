@@ -1048,7 +1048,32 @@ and nothing is written there.
   block of its own) and `no-final-health-check` (a host with a quoted
   rollback or cleanup whose highest-numbered quoted entry is not a health
   check); both take a short host name and its full one as one host, by the
-  same rule. The
+  same rule. `rollback-unshown` (a warning) and `rollback-incomplete` (an
+  **error**) judge a host of `testing.install.checks` that quotes both a
+  rollback and a cleanup, by the same host rule, on the packages its rows
+  changed: one in a row's `after` that is not in that row's `before`, or
+  whose `after` is above its `before` by rpm's version comparison. Only that
+  host's blocks numbered above its last rollback or package removal (a
+  cleanup other than `zypper rr`, which changes no installed package) count,
+  and of those, for each package, the highest-numbered block that answers
+  for it: an `rpm -q` (or `--query`) not redirecting its stdout, with no
+  option but `--queryformat`/`--qf` set to `%{Name} %{Version}-%{Release}\n`
+  (the version query mtui runs after `downgrade`'s rollback, whose `$` line
+  its newline splits), naming the package or it with an architecture
+  suffix, whose stdout holds `<name>-<version>-<release>[.<arch>]` (rpm's
+  default format, read from its documented shape: no capture of it is kept)
+  or, with that query format, `<name> <version>-<release>`; or any block
+  `leftover-unchecked` reads as showing the package gone, such as `package
+  <name> is not installed`. `rollback-unshown` names each package no such
+  block answers for. `rollback-incomplete` names each package such a block
+  shows installed at or above the lowest version the host's rows installed,
+  or installed at all when no row of the host records it before; a package
+  that was installed before and is shown not installed is not judged, and a
+  version below the update's need not be the `before` one, since `downgrade`
+  goes back to the highest released version. A multiversion package such as
+  the kernel, whose update stays installed beside the old one, is one too,
+  as `downgrade` itself reports it. Any other query, such as `rpm -qa |
+  grep`, `zypper info` or `rpm -qi`, shows no version. The
   command class of a block is read from its `$` line only, never its output,
   each command between unquoted `;`, `|` and `&` and the script of `sh -c`
   or `bash -c` read on its own, the strongest first: a rollback (`--oldpackage`, `transactional-update
@@ -1083,8 +1108,8 @@ and nothing is written there.
   warnings` (or `report_check: could not run (<why>)`) and succeed whatever
   it counts; `export` counts the document as it exported it. `approve`'s
   `[report] approve_check` gate reads the server copy with its own check and
-  is unchanged by these rules: none of them, `log-mismatch` and
-  `reproducer-unshown` included, refuses an approval; it refuses exactly the
+  is unchanged by these rules: none of them, `log-mismatch`,
+  `rollback-incomplete` and `reproducer-unshown` included, refuses an approval; it refuses exactly the
   errors `report_check --source server` reports. `approve` with `override: "<reason>"` approves over them,
   but only where the operator set `[report] approve_override_mcp = true`:
   with that key off (the default) an MCP session's `override` is refused

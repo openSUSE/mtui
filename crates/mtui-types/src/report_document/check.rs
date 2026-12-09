@@ -103,6 +103,13 @@ pub enum FindingCode {
     SoftfailUnexplained,
     /// A package the update added not shown gone after the host's cleanup.
     LeftoverUnchecked,
+    /// An updated package whose version after the host's last rollback or
+    /// cleanup no quoted query shows.
+    RollbackUnshown,
+    /// A quoted query after the host's last rollback or cleanup that shows a
+    /// package still at the update's version, or one the update added still
+    /// installed.
+    RollbackIncomplete,
     /// A script run from a scratch directory whose source is not shown.
     UnshownScript,
     /// [`UnshownScript`](Self::UnshownScript) in a bug's reproducer: an issue
@@ -117,13 +124,14 @@ pub enum FindingCode {
 impl FindingCode {
     /// Every code, errors first.
     #[cfg(test)]
-    const ALL: [Self; 31] = [
+    const ALL: [Self; 33] = [
         Self::Unanswered,
         Self::MissingSection,
         Self::Contradiction,
         Self::RejectReason,
         Self::LogMismatch,
         Self::ReproducerUnshown,
+        Self::RollbackIncomplete,
         Self::InstallRow,
         Self::ExportOnly,
         Self::OpenqaRunning,
@@ -146,6 +154,7 @@ impl FindingCode {
         Self::OpenqaClaimWithoutJob,
         Self::SoftfailUnexplained,
         Self::LeftoverUnchecked,
+        Self::RollbackUnshown,
         Self::UnshownScript,
         Self::SecretInText,
         Self::PlaceholderBugId,
@@ -160,7 +169,8 @@ impl FindingCode {
             | Self::Contradiction
             | Self::RejectReason
             | Self::LogMismatch
-            | Self::ReproducerUnshown => FindingSeverity::Error,
+            | Self::ReproducerUnshown
+            | Self::RollbackIncomplete => FindingSeverity::Error,
             Self::InstallRow
             | Self::ExportOnly
             | Self::OpenqaRunning
@@ -182,6 +192,7 @@ impl FindingCode {
             | Self::OpenqaClaimWithoutJob
             | Self::SoftfailUnexplained
             | Self::LeftoverUnchecked
+            | Self::RollbackUnshown
             | Self::UnshownScript
             | Self::SecretInText
             | Self::PlaceholderBugId => FindingSeverity::Warning,
@@ -220,6 +231,8 @@ impl FindingCode {
             Self::OpenqaClaimWithoutJob => "openqa-claim-without-job",
             Self::SoftfailUnexplained => "softfail-unexplained",
             Self::LeftoverUnchecked => "leftover-unchecked",
+            Self::RollbackUnshown => "rollback-unshown",
+            Self::RollbackIncomplete => "rollback-incomplete",
             Self::UnshownScript => "unshown-script",
             Self::ReproducerUnshown => "reproducer-unshown",
             Self::SecretInText => "secret-in-text",
@@ -1266,7 +1279,8 @@ mod tests {
                 "contradiction",
                 "reject-reason",
                 "log-mismatch",
-                "reproducer-unshown"
+                "reproducer-unshown",
+                "rollback-incomplete"
             ]
         );
         let notes: Vec<&str> = FindingCode::ALL

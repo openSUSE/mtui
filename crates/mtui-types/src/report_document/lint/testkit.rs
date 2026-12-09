@@ -30,6 +30,17 @@ pub(super) fn cleanup(n: usize) -> String {
     block(HOST, n, "zypper -n rm examplepkg-devel", "", 0)
 }
 
+/// `rpm -q` of the fixture's package, showing the version it was at before.
+pub(super) fn released(n: usize) -> String {
+    block(
+        HOST,
+        n,
+        "rpm -q examplepkg",
+        "examplepkg-1.2.2-1.1.x86_64\n",
+        0,
+    )
+}
+
 pub(super) fn health(n: usize) -> String {
     block(HOST, n, "systemctl --failed", "0 loaded units listed.\n", 0)
 }
@@ -38,8 +49,9 @@ pub(super) fn regression(blocks: &[String]) -> String {
     format!("Exercised examplepkg.\n\n{}\n", blocks.join("\n\n"))
 }
 
-/// The maximal fixture finished, its one updated host's rollback, cleanup
-/// and final health check quoted, its other slot a stated gap.
+/// The maximal fixture finished, its one updated host's rollback, cleanup,
+/// the version it left and final health check quoted, its other slot a
+/// stated gap.
 pub(super) fn clean() -> Value {
     let mut v: Value = serde_json::from_str(MAXIMAL).unwrap();
     v["testing"]["install"]["checks"]
@@ -51,7 +63,7 @@ pub(super) fn clean() -> Value {
     );
     v["testing"]["regression"] = json!({
         "verdict": "PASSED",
-        "comment": regression(&[rollback(3), cleanup(4), health(5)]),
+        "comment": regression(&[rollback(3), cleanup(4), released(5), health(6)]),
     });
     v
 }

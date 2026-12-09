@@ -681,7 +681,7 @@ mod tests {
         )
     }
 
-    /// The protocol the finished manual report quotes, entries 1 to 3.
+    /// The protocol the finished manual report quotes, entries 1 to 4.
     fn protocol() -> Vec<CommandLog> {
         vec![
             CommandLog::new(
@@ -692,13 +692,21 @@ mod tests {
                 2,
             ),
             CommandLog::new("zypper -n rm examplepkg-devel", "removed\n", "", 0, 1),
+            CommandLog::new(
+                "rpm -q examplepkg",
+                "examplepkg-1.2.2-1.1.x86_64\n",
+                "",
+                0,
+                1,
+            ),
             CommandLog::new("systemctl --failed", "1\n2\n3\n4\n", "", 0, 1),
         ]
     }
 
     /// The maximal fixture with its failed row dropped, its regression
-    /// passed with the host's rollback, cleanup and health check quoted, and
-    /// its other slot a stated gap: a finished manual report.
+    /// passed with the host's rollback, cleanup, the version it left and
+    /// health check quoted, and its other slot a stated gap: a finished
+    /// manual report.
     fn finished_manual() -> Value {
         let mut v: Value = serde_json::from_str(MAXIMAL).unwrap();
         v["testing"]["install"]["checks"]
@@ -1144,7 +1152,7 @@ mod tests {
         assert_eq!(out["findings"], json!([]));
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 3, "compared": 0, "not_compared": 3, "reasons": ["server-copy"]})
+            json!({"quoted": 4, "compared": 0, "not_compared": 4, "reasons": ["server-copy"]})
         );
     }
 
@@ -1461,7 +1469,7 @@ mod tests {
         assert_eq!(out["findings"], json!([]), "{out}");
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 3, "compared": 3, "not_compared": 0, "reasons": []})
+            json!({"quoted": 4, "compared": 4, "not_compared": 0, "reasons": []})
         );
     }
 
@@ -1504,7 +1512,7 @@ mod tests {
     async fn a_block_naming_no_entry_is_unverified() {
         let v = with_regression(|t| {
             t.replacen(
-                "(log:host-x86-1.suse.de:3)",
+                "(log:host-x86-1.suse.de:4)",
                 "(log:host-x86-1.suse.de:9)",
                 1,
             )
@@ -1519,7 +1527,7 @@ mod tests {
                 "severity": "warning",
                 "pointer": "/testing/regression/comment",
                 "message": format!(
-                    "{HOST} entry 9: this session's protocol holds 3 entries for the host; \
+                    "{HOST} entry 9: this session's protocol holds 4 entries for the host; \
                      quote it again from this session's protocol"
                 ),
             }]),
@@ -1557,7 +1565,7 @@ mod tests {
         );
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 3, "compared": 3, "not_compared": 0, "reasons": []})
+            json!({"quoted": 4, "compared": 4, "not_compared": 0, "reasons": []})
         );
     }
 
@@ -1566,7 +1574,7 @@ mod tests {
     #[tokio::test]
     async fn a_block_naming_an_entry_that_ran_nothing_is_unverified() {
         let block = quoted(
-            4,
+            5,
             &CommandLog::new("systemctl --failed", "1\n2\n3\n4\n", "", 0, 1),
         );
         let v = with_regression(|t| format!("{}\n{block}\n", t.trim_end()));
@@ -1584,7 +1592,7 @@ mod tests {
                 "severity": "warning",
                 "pointer": "/testing/regression/comment",
                 "message": format!(
-                    "{HOST} entry 4: the command protocol records no command there, as a \
+                    "{HOST} entry 5: the command protocol records no command there, as a \
                      disabled host ran nothing, so no block can quote it"
                 ),
             }]),
@@ -1607,7 +1615,7 @@ mod tests {
                 "severity": "warning",
                 "pointer": "/testing/regression/comment",
                 "message": format!(
-                    "{HOST}: the host has no command log in this session, so its 3 quoted \
+                    "{HOST}: the host has no command log in this session, so its 4 quoted \
                      block(s) cannot be compared with what ran"
                 ),
             }]),
@@ -1615,7 +1623,7 @@ mod tests {
         );
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 3, "compared": 0, "not_compared": 3, "reasons": ["no-session-log"]})
+            json!({"quoted": 4, "compared": 0, "not_compared": 4, "reasons": ["no-session-log"]})
         );
         let (mut s, buf, _wd) = session_with_log(&finished_manual(), Vec::new()).await;
         run(&mut s, &[]).await.unwrap();
@@ -1623,7 +1631,7 @@ mod tests {
         assert_eq!(
             out.lines().nth(1),
             Some(
-                "note: 3 of 3 log-referenced blocks not compared with the command protocol: \
+                "note: 4 of 4 log-referenced blocks not compared with the command protocol: \
                  their hosts have no command log in this session, so what ran is unknown"
             ),
             "{out}"
@@ -1649,7 +1657,7 @@ mod tests {
                 "severity": "warning",
                 "pointer": "/testing/regression/comment",
                 "message": format!(
-                    "{HOST}: the host's log holds none of its 3 quoted block(s), as after a \
+                    "{HOST}: the host's log holds none of its 4 quoted block(s), as after a \
                      restart or for blocks from another session, so they cannot be compared \
                      with what ran"
                 ),
@@ -1658,7 +1666,7 @@ mod tests {
         );
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 3, "compared": 0, "not_compared": 3, "reasons": ["other-session"]})
+            json!({"quoted": 4, "compared": 0, "not_compared": 4, "reasons": ["other-session"]})
         );
         let (mut s, buf, _wd) =
             session_with_log(&finished_manual(), protocol()[..1].to_vec()).await;
@@ -1672,7 +1680,7 @@ mod tests {
             .collect();
         assert_eq!(
             codes,
-            ["log-unverified", "log-unverified"],
+            ["log-unverified", "log-unverified", "log-unverified"],
             "one matching block makes the host's blocks judged strictly: {out}"
         );
     }
@@ -1698,14 +1706,14 @@ mod tests {
                 "severity": "warning",
                 "pointer": "/testing/regression/comment",
                 "message": "forged.suse.de: the host is unknown to this template (never \
-                            attached, no retained log), so its 3 quoted block(s) cannot be \
+                            attached, no retained log), so its 4 quoted block(s) cannot be \
                             compared with what ran",
             })],
             "one finding per host, not per block: {out}"
         );
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 3, "compared": 0, "not_compared": 3, "reasons": ["unknown-host"]})
+            json!({"quoted": 4, "compared": 0, "not_compared": 4, "reasons": ["unknown-host"]})
         );
     }
 
@@ -1729,14 +1737,14 @@ mod tests {
         assert_eq!(
             out["findings"][0]["message"],
             format!(
-                "{HOST}: the host has no command log in this session, so its 3 quoted \
+                "{HOST}: the host has no command log in this session, so its 4 quoted \
                  block(s) cannot be compared with what ran"
             ),
             "{out}"
         );
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 3, "compared": 0, "not_compared": 3, "reasons": ["no-session-log"]})
+            json!({"quoted": 4, "compared": 0, "not_compared": 4, "reasons": ["no-session-log"]})
         );
     }
 
@@ -1750,7 +1758,7 @@ mod tests {
         assert_eq!(out["findings"], json!([]), "{out}");
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 3, "compared": 3, "not_compared": 0, "reasons": []})
+            json!({"quoted": 4, "compared": 4, "not_compared": 0, "reasons": []})
         );
     }
 

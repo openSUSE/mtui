@@ -392,6 +392,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- `report_check` judges what a host's rollback left. For a host of
+  `testing.install.checks` that quotes both a rollback and a cleanup, every
+  package its rows changed (new, or above its `before`) is owed by a quoted
+  block after the host's last rollback or package removal: an `rpm -q` of
+  it, the version query `downgrade` runs after its rollback, or any check
+  `leftover-unchecked` reads as showing it gone. The new
+  `rollback-unshown` warning names the packages no such block answers for;
+  the new `rollback-incomplete` **error** names those shown at or above the
+  update's version by rpm's comparison, or still installed when the update
+  added them, so `report_check` now fails on such a copy (a multiversion
+  package such as the kernel is one too, as `downgrade` reports it). It
+  refuses no approval. **MCP note:** `report_check` findings may carry the
+  two new codes; no schema changed.
 - `report_check`'s `unshown-script` covers compiled sources: a file under
   `/tmp/` or `/var/tmp/` given to `cc`, `gcc`, `g++`, `c++`, `clang`,
   `clang++`, `gfortran` or `gccgo`, each also with a `-<n>` version suffix
