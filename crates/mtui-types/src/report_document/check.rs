@@ -131,12 +131,15 @@ pub enum FindingCode {
     PlaceholderBugId,
     /// A host with an install log that no check row and no tester-written field names.
     HostUnaccounted,
+    /// An attached reproducer whose name breaks the name standard, or whose
+    /// bug is not one of the report's.
+    ReproducerName,
 }
 
 impl FindingCode {
     /// Every code, errors first.
     #[cfg(test)]
-    const ALL: [Self; 37] = [
+    const ALL: [Self; 38] = [
         Self::Unanswered,
         Self::MissingSection,
         Self::Contradiction,
@@ -174,6 +177,7 @@ impl FindingCode {
         Self::SecretInText,
         Self::PlaceholderBugId,
         Self::HostUnaccounted,
+        Self::ReproducerName,
     ];
 
     /// The code's severity.
@@ -215,7 +219,8 @@ impl FindingCode {
             | Self::UnshownScript
             | Self::SecretInText
             | Self::PlaceholderBugId
-            | Self::HostUnaccounted => FindingSeverity::Warning,
+            | Self::HostUnaccounted
+            | Self::ReproducerName => FindingSeverity::Warning,
             Self::SlotGapAccepted => FindingSeverity::Note,
         }
     }
@@ -261,6 +266,7 @@ impl FindingCode {
             Self::SecretInText => "secret-in-text",
             Self::PlaceholderBugId => "placeholder-bug-id",
             Self::HostUnaccounted => "host-unaccounted",
+            Self::ReproducerName => "reproducer-name",
         }
     }
 }
@@ -1492,5 +1498,11 @@ mod tests {
             .map(FindingCode::as_str)
             .collect();
         assert_eq!(notes, ["slot-gap-accepted"]);
+        assert!(FindingCode::ALL.contains(&FindingCode::ReproducerName));
+        assert_eq!(
+            FindingCode::ReproducerName.severity(),
+            FindingSeverity::Warning
+        );
+        assert_eq!(FindingCode::ReproducerName.as_str(), "reproducer-name");
     }
 }
