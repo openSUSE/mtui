@@ -21,6 +21,7 @@ use mtui_hosts::{
     CleanupReport, Command, HostError, HostsGroup, LockOutcome, Operation, OperationGroup,
     RebootFailure, RebootFailureCause, RepoFailure, RepoOp, RepoOutcome, SetRepo, TestRepos,
 };
+use mtui_types::hostlog::Build;
 use mtui_types::package::VersionCheck;
 use mtui_types::shellquote::quote_args;
 use mtui_types::system::SystemProduct;
@@ -2317,6 +2318,7 @@ async fn downgrade_body(
 
     // Non-transactional hosts: per-package `zypper downgrade`, gated on the
     // package being installed (present in `versions`).
+    let mut failed_downgrade: BTreeSet<String> = BTreeSet::new();
     let mut cancelled_at: Option<usize> = None;
     for (i, package) in packages.iter().enumerate() {
         // Package boundary = cancellation checkpoint (see the prepare loop).
@@ -2373,6 +2375,7 @@ async fn downgrade_body(
             );
             for e in judged {
                 error!(error = %e, "downgrade check failed");
+                failed_downgrade.extend(e.host.clone());
                 failures.push(e);
             }
         }
@@ -2411,7 +2414,6 @@ async fn downgrade_body(
             combined_packages.insert(hn.clone(), sent);
         }
     }
-    let mut failed_downgrade: BTreeSet<String> = BTreeSet::new();
     if !combined.is_empty() {
         targets.run(Command::PerHost(combined.clone())).await;
         dispatched.extend(combined_packages);
@@ -2468,6 +2470,11 @@ async fn downgrade_body(
             !dead_probes.contains(h)
         })
         .collect();
+    // A failed downgrade, its transactional reboot skipped, leaves the host where it was.
+    targets.mark_build(
+        dispatched.keys().filter(|h| !failed_downgrade.contains(*h)),
+        Build::RolledBack,
+    );
     // Recorded after the run started but *before* the reboot: a transactional
     // host that never comes back cannot be written to afterwards, and that is
     // the host whose state an operator most needs to reconstruct.
@@ -3523,17 +3530,20 @@ async fn update_run_phase(
         })
         .cloned()
         .collect();
+    // The rollback question is one bit — can it repair *any* failed host? —
+    // so a lost host beside a genuine check failure still rolls back, on
+    // behalf of the repairable host. `run_checks_where` names every host.
+    let repaired = failures
+        .iter()
+        .filter(|e| repairable(e))
+        .find_map(|e| e.host.clone());
+    // The hosts the patch ran on; a `-1` or probe-failed host is still on the
+    // released build.
+    targets.mark_build(&rollback_hosts, Build::Update);
 
     // A check failure keeps precedence: a transactional host whose patch failed
     // must not be rebooted into it.
     let result = if !failures.is_empty() {
-        // The rollback question is one bit — can it repair *any* failed host? —
-        // so a lost host beside a genuine check failure still rolls back, on
-        // behalf of the repairable host. `run_checks_where` names every host.
-        let repaired = failures
-            .iter()
-            .filter(|e| repairable(e))
-            .find_map(|e| e.host.clone());
         let check_failed = repaired.is_some();
         // Without a rollback the peers that passed are finished as on success;
         // a failed host may still hold the package-manager lock.
@@ -9560,6 +9570,100 @@ mod tests {
         );
     }
 
+    /// Mutations caught: no mark, or one placed before the patch, so the patch
+    /// entry itself would count as run on the update.
+    #[tokio::test]
+    async fn perform_update_starts_the_update_build_after_its_patch_entry() {
+        let (t, handle) = sles_target("h1", "");
+        let mut group = HostsGroup::new(vec![t], false);
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        perform_update(
+            &mut group,
+            &report,
+            &packages,
+            "42",
+            "7",
+            None,
+            UpdateOptions::default().noprepare().allow_removal(),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+        // The mock logs what it answers, not the command: find it in the run order.
+        let log = group.get("h1").unwrap().out();
+        let ran = handle.commands();
+        assert_eq!(log.len(), ran.len());
+        let patch = ran.iter().position(|c| c.contains("-t patch")).unwrap();
+        assert!(patch > 0, "the repository add runs first");
+        assert_eq!(log.build_of(patch - 1), Build::Released);
+        assert_eq!(log.build_of(patch), Build::Released);
+        assert_eq!(log.build_of(patch + 1), Build::Update);
+    }
+
+    /// Mutation caught: marking every host the patch was dispatched to, so a
+    /// patch that never ran to completion or found nothing to patch would tag
+    /// the host's later entries `update`.
+    #[tokio::test]
+    async fn perform_update_leaves_a_host_whose_patch_did_not_run_on_the_released_build() {
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        for (label, (t, handle, patch)) in [
+            ("exit -1", sles_target_with_patch_exit("h1", &packages, -1)),
+            (
+                "probe failure",
+                sles_target_with_probe_failure("h1", &packages),
+            ),
+        ] {
+            let mut group = HostsGroup::new(vec![t], false);
+            let res = perform_update(
+                &mut group,
+                &NoopRepo,
+                &packages,
+                "42",
+                "7",
+                None,
+                UpdateOptions::default().noprepare().allow_removal(),
+                &mut Vec::new(),
+            )
+            .await;
+            assert!(res.is_err(), "{label}: {res:?}");
+            assert!(handle.commands().contains(&patch), "{label}: patch sent");
+            let log = group.get("h1").unwrap().out();
+            assert_eq!(log.build_of(log.len()), Build::Released, "{label}");
+        }
+    }
+
+    /// Mutation caught: marking only the hosts whose check passed, so a
+    /// failed patch the rollback then undoes would never be on the update.
+    #[tokio::test]
+    async fn a_failed_patch_runs_on_the_update_until_its_rollback() {
+        let mut report = crate::reports::SlReport::new(Config::default());
+        seed_rrid_and_package(&mut report);
+        let packages = report.get_package_list();
+        let (t, handle, patch) = sles_target_with_patch_exit("h1", &packages, 104);
+        let mut group = HostsGroup::new(vec![t], false);
+        report
+            .perform_update(
+                &mut group,
+                UpdateOptions::default().noprepare().allow_removal(),
+                &mut Vec::new(),
+            )
+            .await
+            .expect_err("the patch failed its check");
+        let log = group.get("h1").unwrap().out();
+        let ran = handle.commands();
+        assert_eq!(log.len(), ran.len());
+        let at = ran.iter().position(|c| *c == patch).unwrap();
+        let downgrade = ran
+            .iter()
+            .rposition(|c| c.contains("--oldpackage"))
+            .unwrap();
+        assert_eq!(log.build_of(at + 1), Build::Update);
+        assert_eq!(log.build_of(downgrade), Build::Update);
+        assert_eq!(log.build_of(downgrade + 1), Build::RolledBack);
+    }
+
     #[tokio::test]
     async fn perform_update_aborts_cleanly_when_no_updater_doer() {
         // An unknown release has no updater doer: a hard fail naming the host,
@@ -9795,6 +9899,93 @@ mod tests {
                 .any(|c| c.contains("pkg-a") && c.contains("1.0-1")),
             "expected downgrade to the resolved version: {cmds:?}"
         );
+    }
+
+    /// Mutations caught: no mark, or one placed before the downgrade command.
+    #[tokio::test]
+    async fn perform_downgrade_starts_the_rolled_back_build_after_its_command() {
+        let (t, handle) = sles_target("h1", "pkg-a = 1.0-1\n");
+        let mut group = HostsGroup::new(vec![t], false);
+        group.mark_build(&names(&["h1"]), Build::Update);
+        perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+        let log = group.get("h1").unwrap().out();
+        let ran = handle.commands();
+        assert_eq!(log.len(), ran.len());
+        let downgrade = ran.iter().rposition(|c| c.contains("1.0-1")).unwrap();
+        assert_eq!(log.build_of(downgrade), Build::Update);
+        assert_eq!(log.build_of(downgrade + 1), Build::RolledBack);
+    }
+
+    /// Mutation caught: marking every host a downgrade was sent to, so a
+    /// failed one, its transactional reboot skipped, would read as rolled back.
+    #[tokio::test]
+    async fn a_failed_transactional_downgrade_stays_on_the_update() {
+        let (t, handle) = slmicro_target_failing_its_downgrade("h1");
+        let mut group = HostsGroup::new(vec![t], false);
+        group.mark_build(&names(&["h1"]), Build::Update);
+        perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("the downgrade failed");
+        assert!(handle.commands().iter().any(|c| c.contains("--oldpackage")));
+        let log = group.get("h1").unwrap().out();
+        assert_eq!(log.build_of(log.len()), Build::Update);
+    }
+
+    /// Mutation caught: leaving a failed per-package downgrade out of the
+    /// hosts that stay on the update.
+    #[tokio::test]
+    async fn a_failed_package_downgrade_stays_on_the_update() {
+        let downgrade = {
+            let doer = crate::update_workflow::actions::downgrade::downgrader("15", false).unwrap();
+            let vars: HashMap<&str, &str> = [("package", "pkg-a"), ("version", "1.0-1")]
+                .into_iter()
+                .collect();
+            doer.render_command(&vars).unwrap()
+        };
+        let conn = MockConnection::new("h1")
+            .with_default(CommandLog::new("", "pkg-a = 1.0-1\n", "", 0, 0))
+            .with_response(
+                downgrade.clone(),
+                CommandLog::new(&downgrade, "", "", -1, 0),
+            );
+        let handle = conn.clone();
+        let mut t = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+        t.set_system(
+            System::new(
+                SystemProduct::new("SLES", "15.5", "x86_64"),
+                BTreeSet::new(),
+                false,
+            ),
+            false,
+        );
+        let mut group = HostsGroup::new(vec![t], false);
+        group.mark_build(&names(&["h1"]), Build::Update);
+        perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("the downgrade did not run to completion");
+        assert!(handle.commands().contains(&downgrade));
+        let log = group.get("h1").unwrap().out();
+        assert_eq!(log.build_of(log.len()), Build::Update);
     }
 
     #[tokio::test]

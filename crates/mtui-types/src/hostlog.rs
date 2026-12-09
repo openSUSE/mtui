@@ -89,11 +89,37 @@ impl CommandLog {
     }
 }
 
+/// The build a host ran an entry on, as mtui's own `update` and `downgrade`
+/// of the host divide its log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Build {
+    /// Before the host's first `update` in this log.
+    Released,
+    /// After an `update` and before any later `downgrade`.
+    Update,
+    /// After a `downgrade`, the update's rollback included.
+    RolledBack,
+}
+
+impl Build {
+    /// The words a message names it with.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Released => "released",
+            Self::Update => "update",
+            Self::RolledBack => "rolled back",
+        }
+    }
+}
+
 /// An ordered list of [`CommandLog`] entries for a single host, dereferencing to
 /// a `[CommandLog]` slice for read access.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostLog {
     entries: Vec<CommandLog>,
+    /// Where each build starts: the index of the first entry run on it.
+    builds: Vec<(usize, Build)>,
 }
 
 impl HostLog {
@@ -106,6 +132,22 @@ impl HostLog {
     /// Appends a command-log entry.
     pub fn push(&mut self, entry: CommandLog) {
         self.entries.push(entry);
+    }
+
+    /// Records that every entry pushed from now on runs on `build`.
+    pub fn mark(&mut self, build: Build) {
+        self.builds.push((self.entries.len(), build));
+    }
+
+    /// The build the entry at 0-based `index` ran on: the last one marked at
+    /// or before it, [`Build::Released`] before any mark.
+    #[must_use]
+    pub fn build_of(&self, index: usize) -> Build {
+        self.builds
+            .iter()
+            .rev()
+            .find(|(at, _)| *at <= index)
+            .map_or(Build::Released, |(_, build)| *build)
     }
 }
 
@@ -121,6 +163,7 @@ impl FromIterator<CommandLog> for HostLog {
     fn from_iter<I: IntoIterator<Item = CommandLog>>(iter: I) -> Self {
         Self {
             entries: iter.into_iter().collect(),
+            builds: Vec::new(),
         }
     }
 }
@@ -212,6 +255,35 @@ mod tests {
         assert_eq!(log.len(), 2);
         assert_eq!(log[0].command, "a");
         assert_eq!(log[1].exitcode, 1);
+    }
+
+    /// Mutations caught: ignoring a mark, starting a build at the entry
+    /// before its mark, or a later mark not overriding an earlier one.
+    #[test]
+    fn marks_divide_the_log_into_builds() {
+        let mut log = HostLog::new();
+        log.push(entry("before", 0));
+        log.push(entry("patch", 0));
+        log.mark(Build::Update);
+        log.push(entry("after", 0));
+        log.push(entry("downgrade", 0));
+        log.mark(Build::RolledBack);
+        log.push(entry("rolled", 0));
+        log.mark(Build::Update);
+        log.push(entry("again", 0));
+        let builds: Vec<Build> = (0..log.len()).map(|i| log.build_of(i)).collect();
+        assert_eq!(
+            builds,
+            [
+                Build::Released,
+                Build::Released,
+                Build::Update,
+                Build::Update,
+                Build::RolledBack,
+                Build::Update
+            ]
+        );
+        assert_eq!(HostLog::new().build_of(0), Build::Released);
     }
 
     #[test]
