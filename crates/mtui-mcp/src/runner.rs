@@ -63,30 +63,49 @@ async fn serve_stdio(args: &McpArgs, log_level: Option<LogLevelControl>) -> anyh
     mtui_hosts::lease::init(mtui_core::Instance::current().id(), &config);
     probe_audit_sink(&config).await?;
     let otel = init_otel_exporter(&config).await;
+    let budget = Duration::from_secs(config.mcp_shutdown_timeout);
+    let mut signals = Signals::install().forward();
     let (server, session) = build_stdio_server(config, log_level);
 
     tracing::info!("mtui-mcp: serving on stdio");
 
-    let running = server
-        .serve((tokio::io::stdin(), tokio::io::stdout()))
-        .await?;
+    // `serve` returns only once the client initializes; until then a signal
+    // finds nothing to tear down.
+    let running = tokio::select! {
+        r = server.serve((tokio::io::stdin(), tokio::io::stdout())) => r?,
+        Some(name) = signals.recv() => {
+            tracing::info!("mtui-mcp: received {name} before the client initialized; exiting");
+            flush_otel(otel, tokio::time::Instant::now()).await;
+            std::process::exit(signal_exit_code(name));
+        }
+    };
 
     // Block until stdin EOF or a signal, then tear down: without this the
     // loaded template's remote pool claims leak until a manual `unlock -f -p`
-    // (or the pool stale-reap).
-    tokio::select! {
-        r = running.waiting() => { r?; }
-        () = shutdown_signal() => {
-            tracing::info!("mtui-mcp: received shutdown signal");
+    // (or the pool stale-reap). The service loop runs on in its own task after
+    // a signal, so the calls the shutdown interrupts still get their replies.
+    let mut waiting = tokio::spawn(running.waiting());
+    let first = tokio::select! {
+        r = &mut waiting => {
+            r??;
+            None
         }
+        Some(name) = signals.recv() => {
+            tracing::info!("mtui-mcp: received {name}");
+            Some(name)
+        }
+    };
+    tracing::info!(
+        "mtui-mcp: shutting down; stopping jobs, releasing pool claims and disconnecting hosts"
+    );
+    let deadline = tokio::time::Instant::now() + budget;
+    if let Err(force) = run_shutdown(session.shutdown(budget), first, &mut signals).await {
+        std::process::exit(force.code);
     }
-    tracing::info!("mtui-mcp: shutting down; releasing pool claims and disconnecting hosts");
-    session.close().await;
-    // 5s shutdown flush for any terminal records the close enqueued.
-    if let Some(otel) = otel {
-        otel.shutdown().await;
-    }
-    Ok(())
+    flush_otel(otel, deadline).await;
+    // Returning would drop the runtime, which waits on the blocking stdin read
+    // of a client that keeps stdin open.
+    std::process::exit(first.map_or(0, signal_exit_code));
 }
 
 /// Prove the configured `[mcp] audit_log` can be opened, before serving.
@@ -125,53 +144,149 @@ async fn init_otel_exporter(
     Some(exporter)
 }
 
-/// Resolves when the process receives a termination signal (Ctrl-C or, on unix,
-/// SIGTERM or SIGHUP).
-///
-/// Raced against the transport's `waiting()` future so a SIGTERM, SIGHUP or
-/// Ctrl-C triggers the same graceful teardown as a clean stdin EOF. SIGKILL
-/// cannot be caught; the stale-reap (`[lock] stale_age` / `pool_stale_age`)
-/// covers that.
-async fn shutdown_signal() {
+/// A repeat of the signal that started the shutdown sooner than this after it
+/// is taken for the same keypress or delivery, not a second request.
+const REPEAT_DEBOUNCE: Duration = Duration::from_millis(500);
+
+/// The least the OTLP flush gets after the shutdown, even past its budget.
+const OTEL_FLUSH_FLOOR: Duration = Duration::from_secs(1);
+
+/// The termination signals the server shuts down on: `SIGINT`, `SIGTERM` and
+/// `SIGHUP` (Ctrl-C alone off unix). SIGKILL cannot be caught; the stale-reap
+/// (`[lock] stale_age` / `pool_stale_age`) covers that.
+struct Signals {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        // Each on its own: one that cannot be installed must not cost the others.
-        let install = |kind: SignalKind, name: &str| {
-            signal(kind)
-                .inspect_err(|e| tracing::warn!(error = %e, "cannot install the {name} handler"))
-                .ok()
-        };
-        wait_for_shutdown(
-            install(SignalKind::terminate(), "SIGTERM"),
-            install(SignalKind::hangup(), "SIGHUP"),
-        )
-        .await;
+    int: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    term: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    hup: Option<tokio::signal::unix::Signal>,
+}
+
+impl Signals {
+    /// Installs the handlers, before serving, so no signal arriving later
+    /// takes its default (fatal) action.
+    fn install() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            // Each on its own: one that cannot be installed must not cost the others.
+            let install = |kind: SignalKind, name: &str| {
+                signal(kind)
+                    .inspect_err(
+                        |e| tracing::warn!(error = %e, "cannot install the {name} handler"),
+                    )
+                    .ok()
+            };
+            Self {
+                int: install(SignalKind::interrupt(), "SIGINT"),
+                term: install(SignalKind::terminate(), "SIGTERM"),
+                hup: install(SignalKind::hangup(), "SIGHUP"),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+
+    /// The name of the next signal received.
+    async fn recv(&mut self) -> &'static str {
+        #[cfg(unix)]
+        {
+            async fn one(signal: Option<&mut tokio::signal::unix::Signal>) {
+                match signal {
+                    Some(signal) => {
+                        signal.recv().await;
+                    }
+                    None => std::future::pending().await,
+                }
+            }
+            tokio::select! {
+                () = one(self.int.as_mut()) => "SIGINT",
+                () = one(self.term.as_mut()) => "SIGTERM",
+                () = one(self.hup.as_mut()) => "SIGHUP",
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+            "SIGINT"
+        }
+    }
+
+    /// Every signal from now on, as a channel the serve loop and the shutdown
+    /// both read.
+    fn forward(mut self) -> tokio::sync::mpsc::UnboundedReceiver<&'static str> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let name = self.recv().await;
+                if tx.send(name).is_err() {
+                    return;
+                }
+            }
+        });
+        rx
     }
 }
 
-/// Resolves on Ctrl-C or on whichever of `term` / `hup` was installed.
-#[cfg(unix)]
-async fn wait_for_shutdown(
-    mut term: Option<tokio::signal::unix::Signal>,
-    mut hup: Option<tokio::signal::unix::Signal>,
-) {
-    async fn recv(signal: Option<&mut tokio::signal::unix::Signal>) {
-        match signal {
-            Some(signal) => {
-                signal.recv().await;
+/// The exit status a forced exit on `name` reports: 128 plus its number.
+fn signal_exit_code(name: &str) -> i32 {
+    128 + match name {
+        "SIGHUP" => 1,
+        "SIGINT" => 2,
+        _ => 15,
+    }
+}
+
+/// A shutdown cut short by a repeated signal: the process exits with `code`.
+#[derive(Debug, PartialEq, Eq)]
+struct ForceExit {
+    code: i32,
+}
+
+/// Drives `teardown` to completion while reading `signals`.
+///
+/// Only a repeat of `first`, the signal that started the shutdown, at least
+/// [`REPEAT_DEBOUNCE`] after the shutdown began cuts it short: another kind
+/// (clients commonly close stdin and then send `SIGTERM`), or any signal after
+/// a shutdown stdin EOF started, is logged and the teardown continues.
+async fn run_shutdown<T>(
+    teardown: impl Future<Output = T>,
+    first: Option<&'static str>,
+    signals: &mut tokio::sync::mpsc::UnboundedReceiver<&'static str>,
+) -> Result<T, ForceExit> {
+    let began = tokio::time::Instant::now();
+    let mut teardown = std::pin::pin!(teardown);
+    loop {
+        tokio::select! {
+            biased;
+            out = &mut teardown => return Ok(out),
+            Some(name) = signals.recv() => {
+                if Some(name) == first && began.elapsed() >= REPEAT_DEBOUNCE {
+                    tracing::warn!(
+                        "second {name} during shutdown; exiting now, operation locks and \
+                         pool claims may be left on hosts"
+                    );
+                    return Err(ForceExit {
+                        code: signal_exit_code(name),
+                    });
+                }
+                tracing::info!("{name} during shutdown; still stopping jobs and releasing hosts");
             }
-            None => std::future::pending().await,
         }
     }
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        () = recv(term.as_mut()) => {}
-        () = recv(hup.as_mut()) => {}
+}
+
+/// Flushes the OTLP exporter for what remains of the shutdown's `deadline`,
+/// and at least [`OTEL_FLUSH_FLOOR`].
+async fn flush_otel(otel: Option<Arc<crate::otel::OtelExporter>>, deadline: tokio::time::Instant) {
+    if let Some(otel) = otel {
+        let left = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .max(OTEL_FLUSH_FLOOR);
+        let _ = tokio::time::timeout(left, otel.shutdown()).await;
     }
 }
 
@@ -204,6 +319,8 @@ async fn serve_http(args: &McpArgs, log_level: Option<LogLevelControl>) -> anyho
          (session cap + idle-TTL enforced; rmcp keep-alive pinned)"
     );
 
+    let budget = Duration::from_secs(config.mcp_shutdown_timeout);
+    let mut signals = Signals::install().forward();
     let sessions = http_sessions(config, log_level);
 
     // No-op when session_idle_timeout == 0.
@@ -215,9 +332,24 @@ async fn serve_http(args: &McpArgs, log_level: Option<LogLevelControl>) -> anyho
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!(%addr, "mtui-mcp: serving on http");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    // Kept serving through the teardown, so interrupted calls get their
+    // replies and new ones their refusal; stopped once it is done.
+    let stop = CancellationToken::new();
+    let mut server = tokio::spawn(
+        axum::serve(listener, app)
+            .with_graceful_shutdown(stop.clone().cancelled_owned())
+            .into_future(),
+    );
+    let first = tokio::select! {
+        r = &mut server => {
+            r??;
+            None
+        }
+        Some(name) = signals.recv() => {
+            tracing::info!("mtui-mcp: received {name}");
+            Some(name)
+        }
+    };
 
     sweeper_cancel.cancel();
     if let Some(handle) = sweeper {
@@ -226,11 +358,21 @@ async fn serve_http(args: &McpArgs, log_level: Option<LogLevelControl>) -> anyho
     // Cancelling the sweeper does not release live sessions (its cancel branch is
     // a bare return, and the registry holds only `Weak` handles whose `Drop`
     // cannot run the async pool-claim release), so tear them down explicitly.
-    tracing::info!("mtui-mcp: shutting down; releasing pool claims and disconnecting hosts");
-    sessions.close_all().await;
-    if let Some(otel) = otel {
-        otel.shutdown().await;
+    tracing::info!(
+        "mtui-mcp: shutting down; stopping jobs, releasing pool claims and disconnecting hosts"
+    );
+    let deadline = tokio::time::Instant::now() + budget;
+    if let Err(force) = run_shutdown(sessions.shutdown_all(budget), first, &mut signals).await {
+        std::process::exit(force.code);
     }
+    stop.cancel();
+    if tokio::time::timeout(Duration::from_millis(500), &mut server)
+        .await
+        .is_err()
+    {
+        server.abort();
+    }
+    flush_otel(otel, deadline).await;
     Ok(())
 }
 
@@ -574,34 +716,56 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial(signal)]
-    async fn shutdown_signal_resolves_on_sighup() {
-        use tokio::signal::unix::{SignalKind, signal};
-        let _guard = signal(SignalKind::hangup()).expect("install SIGHUP handler");
-        resolves_on(shutdown_signal(), nix::sys::signal::Signal::SIGHUP).await;
+    async fn signals_resolve_on_sighup() {
+        let mut signals = Signals::install();
+        resolves_on(
+            async move { assert_eq!(signals.recv().await, "SIGHUP") },
+            nix::sys::signal::Signal::SIGHUP,
+        )
+        .await;
     }
 
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial(signal)]
-    async fn shutdown_signal_resolves_on_sigterm() {
-        use tokio::signal::unix::{SignalKind, signal};
-        let _guard = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-        resolves_on(shutdown_signal(), nix::sys::signal::Signal::SIGTERM).await;
+    async fn signals_resolve_on_sigterm() {
+        let mut signals = Signals::install();
+        resolves_on(
+            async move { assert_eq!(signals.recv().await, "SIGTERM") },
+            nix::sys::signal::Signal::SIGTERM,
+        )
+        .await;
     }
 
-    /// A handler that could not be installed must not cost the other one.
+    /// A handler that could not be installed must not cost the other ones.
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial(signal)]
-    async fn shutdown_waits_on_whichever_handler_installed() {
+    async fn signals_wait_on_whichever_handler_installed() {
         use nix::sys::signal::Signal;
         use tokio::signal::unix::{SignalKind, signal};
         let _hup = signal(SignalKind::hangup()).expect("install SIGHUP handler");
         let _term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-        let hup = signal(SignalKind::hangup()).ok();
-        resolves_on(wait_for_shutdown(None, hup), Signal::SIGHUP).await;
-        let term = signal(SignalKind::terminate()).ok();
-        resolves_on(wait_for_shutdown(term, None), Signal::SIGTERM).await;
+        let mut hup = Signals {
+            int: None,
+            term: None,
+            hup: signal(SignalKind::hangup()).ok(),
+        };
+        resolves_on(
+            async move { assert_eq!(hup.recv().await, "SIGHUP") },
+            Signal::SIGHUP,
+        )
+        .await;
+        let mut term = Signals {
+            int: None,
+            term: signal(SignalKind::terminate()).ok(),
+            hup: None,
+        };
+        resolves_on(
+            async move { assert_eq!(term.recv().await, "SIGTERM") },
+            Signal::SIGTERM,
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -963,6 +1127,76 @@ mod tests {
             manager.session_config.keep_alive,
             Some(SessionConfig::DEFAULT_KEEP_ALIVE),
             "must not inherit rmcp's 300s default",
+        );
+    }
+
+    /// A channel carrying `sends`, each `(after, name)` sent that long after
+    /// the start, in order.
+    fn signals_at(
+        sends: &'static [(u64, &'static str)],
+    ) -> tokio::sync::mpsc::UnboundedReceiver<&'static str> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            for (after_ms, name) in sends {
+                tokio::time::sleep_until(
+                    tokio::time::Instant::now() + Duration::from_millis(*after_ms),
+                )
+                .await;
+                tx.send(*name).expect("receiver alive");
+            }
+            std::future::pending::<()>().await;
+        });
+        rx
+    }
+
+    /// A teardown finishing after 2 s.
+    async fn teardown() -> u8 {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        7
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_repeat_of_the_same_signal_forces_exit() {
+        for (name, code) in [("SIGTERM", 143), ("SIGINT", 130), ("SIGHUP", 129)] {
+            let sends: &'static [(u64, &'static str)] = match name {
+                "SIGTERM" => &[(600, "SIGTERM")],
+                "SIGINT" => &[(600, "SIGINT")],
+                _ => &[(600, "SIGHUP")],
+            };
+            let mut signals = signals_at(sends);
+            let out = run_shutdown(teardown(), Some(name), &mut signals).await;
+            assert_eq!(out, Err(ForceExit { code }), "{name}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_different_second_signal_does_not_force_exit() {
+        let mut signals = signals_at(&[(600, "SIGINT"), (700, "SIGHUP")]);
+        assert_eq!(
+            run_shutdown(teardown(), Some("SIGTERM"), &mut signals).await,
+            Ok(7)
+        );
+        // A shutdown stdin EOF started: no signal cuts it short.
+        let mut signals = signals_at(&[(600, "SIGTERM"), (700, "SIGTERM")]);
+        assert_eq!(run_shutdown(teardown(), None, &mut signals).await, Ok(7));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_repeat_inside_the_debounce_is_ignored() {
+        let mut signals = signals_at(&[(100, "SIGINT"), (300, "SIGINT")]);
+        assert_eq!(
+            run_shutdown(teardown(), Some("SIGINT"), &mut signals).await,
+            Ok(7)
+        );
+    }
+
+    #[test]
+    fn the_default_shutdown_budget_fits_a_ten_second_stop() {
+        let budget = Duration::from_secs(mtui_config::Config::default().mcp_shutdown_timeout);
+        // podman and docker send SIGKILL 10 s after SIGTERM.
+        assert!(
+            budget + OTEL_FLUSH_FLOOR < Duration::from_secs(10),
+            "{budget:?} + {OTEL_FLUSH_FLOOR:?}"
         );
     }
 }

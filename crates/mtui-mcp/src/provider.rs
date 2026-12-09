@@ -39,6 +39,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
@@ -49,7 +50,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::server::{McpServer, Surface};
-use crate::session::{HandleDigest, McpSession, SessionHandle, SessionKind};
+use crate::session::{HandleDigest, McpSession, SessionHandle, SessionKind, ShutdownReport};
 
 /// A monotonic clock reading in milliseconds, for last-touch bookkeeping.
 ///
@@ -114,7 +115,7 @@ struct LiveState {
     /// Handle digest → session id, the only way a handle is looked up.
     by_digest: HashMap<HandleDigest, u64>,
     /// Closes spawned by a dropped [`SessionGuard`] or a sweep, awaited by
-    /// `close_all` so neither a cancelled sweep nor shutdown abandons them.
+    /// `shutdown_all` so neither a cancelled sweep nor shutdown abandons them.
     closing: Vec<JoinHandle<()>>,
     /// Handle sessions already out of the table whose close gave up (a call or
     /// job held the session). Retried by every sweep and at shutdown, and still
@@ -172,8 +173,8 @@ type LiveSet = Arc<StdMutex<LiveState>>;
 ///
 /// When rmcp drops the `McpServer` at session close, this frees a
 /// `session_cap` slot and spawns the session's [`McpSession::close`]. The close
-/// runs even if the sweeper or `SessionRegistry::close_all` already closed the
-/// session: closing is idempotent, and a session rmcp kept serving after a
+/// runs even if the sweeper or `SessionRegistry::shutdown_all` already closed
+/// the session: closing is idempotent, and a session rmcp kept serving after a
 /// sweep may have attached hosts since.
 pub struct SessionGuard {
     live: LiveSet,
@@ -204,7 +205,7 @@ impl Drop for SessionGuard {
     }
 }
 
-/// Spawns `close` on `runtime` and records it for `close_all` to await.
+/// Spawns `close` on `runtime` and records it for `shutdown_all` to await.
 ///
 /// `Handle::spawn` on a runtime that is shutting down drops the task instead
 /// of panicking, so this is safe from any `Drop`.
@@ -256,6 +257,8 @@ pub struct SessionRegistry {
     /// Installed into every minted session, so all of them drive the one
     /// process filter.
     log_level: Option<LogLevelControl>,
+    /// Set once the server's shutdown began; refuses every mint and call.
+    shutdown: Arc<AtomicBool>,
 }
 
 impl SessionRegistry {
@@ -283,6 +286,7 @@ impl SessionRegistry {
             close_permits: Arc::new(tokio::sync::Semaphore::new(sweep_parallel)),
             op_lock_holders: OpLockHolders::default(),
             log_level: None,
+            shutdown: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -356,6 +360,10 @@ impl SessionRegistry {
             .live
             .lock()
             .map_err(|_| io::Error::other("session registry lock poisoned"))?;
+        // Under the lock `shutdown_all` snapshots under, so no mint slips past it.
+        if self.is_shutting_down() {
+            return Err(io::Error::other("server shutting down"));
+        }
 
         // Drop dead entries so a burst of disconnects+reconnects cannot
         // spuriously trip the cap.
@@ -512,26 +520,38 @@ impl SessionRegistry {
         }))
     }
 
-    /// Tear down **every** live session, for graceful process shutdown.
-    ///
-    /// The HTTP counterpart to the stdio serve loop's [`McpSession::close`].
-    /// Cancelling the sweeper alone does **not** release live sessions (the
-    /// registry holds only [`Weak`] handles to connection sessions, whose `Drop`
-    /// cannot run the async pool-claim release, and handle sessions are never
-    /// dropped on their own), so a clean shutdown would otherwise leak every
-    /// active session's pool claims and SSH connections.
-    ///
-    /// Closes concurrently under [`sweep_parallel`](Self::sweep_parallel) with a
-    /// single overall deadline so one wedged host close cannot hang process exit.
-    /// Best-effort and idempotent: a second call finds an empty set.
+    /// Whether the server's shutdown has begun.
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
+    }
+
+    /// Tear down **every** live session: a
+    /// [`shutdown_all`](Self::shutdown_all) on the host-close budget.
+    #[cfg(test)]
     pub(crate) async fn close_all(&self) {
-        let deadline = tokio::time::Instant::now() + HOST_CLOSE_TIMEOUT + Duration::from_secs(1);
+        self.shutdown_all(HOST_CLOSE_TIMEOUT + Duration::from_secs(1))
+            .await;
+    }
+
+    /// Stops every session for the server's shutdown, all of them at once
+    /// within one `budget`, and awaits the closes already in flight.
+    ///
+    /// Refuses every later mint and call first. Cancelling the sweeper alone
+    /// does **not** release live sessions (the registry holds only [`Weak`]
+    /// handles to connection sessions, whose `Drop` cannot run the async
+    /// pool-claim release, and handle sessions are never dropped on their own).
+    /// Not bounded by `sweep_parallel`: one budget must cover every session.
+    /// Returns whether every session was released inside the budget.
+    pub(crate) async fn shutdown_all(&self, budget: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + budget;
+        self.shutdown.store(true, Ordering::SeqCst);
+        let mut complete = true;
         // Repeated until both are empty: a guard may drop while we wait.
         loop {
             let (sessions, closing) = {
                 let mut state = match self.live.lock() {
                     Ok(s) => s,
-                    Err(_) => return,
+                    Err(_) => return false,
                 };
                 let mut sessions = state.upgrades();
                 sessions.append(&mut state.retired);
@@ -539,30 +559,32 @@ impl SessionRegistry {
                 (sessions, std::mem::take(&mut state.closing))
             };
             if sessions.is_empty() && closing.is_empty() {
-                return;
+                return complete;
             }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             let round = async {
                 tokio::join!(
-                    // One attempt: shutdown has no later sweep to retry in.
-                    close_sessions(sessions, self.sweep_parallel),
+                    futures::future::join_all(sessions.iter().map(|s| s.shutdown(left))),
                     futures::future::join_all(closing)
                 )
             };
-            if tokio::time::timeout_at(deadline, round).await.is_err() {
-                tracing::warn!("session teardown timed out; abandoning remaining closes");
-                return;
+            match tokio::time::timeout_at(deadline, round).await {
+                Ok((reports, _)) => complete &= reports.iter().all(ShutdownReport::complete),
+                Err(_) => {
+                    tracing::warn!("session teardown timed out; abandoning remaining closes");
+                    return false;
+                }
             }
         }
     }
 }
 
-/// Close a batch of sessions concurrently under `parallel`, bounded by a single
-/// overall deadline (`HOST_CLOSE_TIMEOUT + 1s`).
+/// Close a batch of idle sessions for [`sweep_once`] concurrently under
+/// `parallel`, bounded by a single overall deadline (`HOST_CLOSE_TIMEOUT + 1s`).
 ///
-/// Shared by the idle sweep ([`sweep_once`]) and graceful shutdown
-/// (`SessionRegistry::close_all`). One budget, not N×, so the batch returns
-/// even if every close wedges and teardown latency stays ~independent of session
-/// count. Returns the sessions whose close did not complete.
+/// One budget, not N×, so the batch returns even if every close wedges and
+/// teardown latency stays ~independent of session count. Returns the sessions
+/// whose close did not complete.
 async fn close_sessions(sessions: Vec<Arc<McpSession>>, parallel: usize) -> Vec<Arc<McpSession>> {
     use futures::stream::StreamExt as _;
 
@@ -692,7 +714,7 @@ async fn sweep_once(live: &LiveSet, timeout: Duration, parallel: usize) {
 
     // Phase 2 (concurrent, unlocked), as a tracked task: entries are already
     // out of the live set, so a sweep cancelled at shutdown must leave its
-    // closes for `close_all` to await rather than abandon them.
+    // closes for `shutdown_all` to await rather than abandon them.
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let retry = Arc::clone(live);
     spawn_tracked(live, &tokio::runtime::Handle::current(), async move {
@@ -1549,5 +1571,44 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(150)).await;
         sweep_once(&reg.live, Duration::from_millis(100), 1).await;
         consistent();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_all_tears_down_every_session_under_one_budget() {
+        let mut config = Config::default();
+        config.mcp_sweep_parallel = 1;
+        let reg = SessionRegistry::new(Arc::new(mtui_core::register_all()), config);
+        let mut probes = Vec::new();
+        for n in 0..5 {
+            let session = reg.mint_handle_session().expect("mint");
+            let conn = mtui_hosts::MockConnection::new(format!("h{n}"))
+                .with_close_delay(Duration::from_secs(3));
+            probes.push(conn.clone());
+            attach_locked(&session, conn).await;
+        }
+
+        let budget = Duration::from_secs(8);
+        let began = tokio::time::Instant::now();
+        assert!(reg.shutdown_all(budget).await, "every session released");
+
+        assert!(began.elapsed() < budget, "{:?}", began.elapsed());
+        assert!(probes.iter().all(mtui_hosts::MockConnection::is_closed));
+        assert_eq!(reg.live_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_minted_after_shutdown_began_is_refused() {
+        let reg = reg_with_idle(Duration::ZERO);
+        assert!(reg.shutdown_all(Duration::from_secs(1)).await);
+
+        let Err(err) = reg.mint_handle_session() else {
+            panic!("a handle session minted after the shutdown began");
+        };
+        assert_eq!(err.to_string(), "server shutting down");
+        let Err(err) = reg.try_make_server() else {
+            panic!("a connection minted after the shutdown began");
+        };
+        assert_eq!(err.to_string(), "server shutting down");
+        assert_eq!(reg.live_count(), 0);
     }
 }

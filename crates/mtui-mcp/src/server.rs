@@ -298,6 +298,15 @@ impl McpServer {
         }
     }
 
+    /// Whether the server's shutdown has begun: the session's own flag on
+    /// stdio, the registry's on http.
+    fn shutting_down(&self) -> bool {
+        match &self.binding {
+            SessionBinding::Fixed(session) => session.is_shutting_down(),
+            SessionBinding::Registry { sessions, .. } => sessions.is_shutting_down(),
+        }
+    }
+
     /// The registry tracking handle sessions; `None` on stdio.
     fn sessions(&self) -> Option<&SessionRegistry> {
         match &self.binding {
@@ -550,6 +559,11 @@ impl McpServer {
         traceparent: Option<&str>,
         tracestate: Option<&str>,
     ) -> Result<CallToolResponse, McpError> {
+        if self.shutting_down() {
+            return Ok(refusal(
+                "server shutting down; the call was not started".to_owned(),
+            ));
+        }
         let presented = match take_presented_handle(&mut kwargs, meta) {
             Ok(presented) => presented,
             Err(message) => return Ok(refusal(message)),
@@ -560,17 +574,27 @@ impl McpServer {
         };
         let handed_out = |result: &Result<CallToolResponse, McpError>| matches!(result, Ok(CallToolResponse::Complete(r)) if r.is_error != Some(true));
         session.touch();
-        let result = Caller::tool(name)
-            .scope(self.dispatch_audited(
-                &session,
-                name,
-                &kwargs,
-                sink,
-                client_ct,
-                traceparent,
-                tracestate,
-            ))
-            .await;
+        // A shutdown cancels the call as the client's own cancel would, and
+        // still answers it.
+        let call_ct = client_ct.child_token();
+        let dispatch = Caller::tool(name).scope(self.dispatch_audited(
+            &session,
+            name,
+            &kwargs,
+            sink,
+            &call_ct,
+            traceparent,
+            tracestate,
+        ));
+        tokio::pin!(dispatch);
+        let result = tokio::select! {
+            biased;
+            result = &mut dispatch => result,
+            () = session.shutdown_token().cancelled() => {
+                call_ct.cancel();
+                dispatch.await
+            }
+        };
         if let Some(sessions) = self.sessions() {
             if minted && !handed_out(&result) {
                 // A session no client was given the handle of.
@@ -3716,6 +3740,7 @@ mod tests {
     /// the `slow-sink` fragment the hook gates on, so concurrent tests on
     /// other temp paths never observe the delay.
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(audit_delay)]
     async fn audit_slow_sink_never_stalls_the_worker() {
         use std::sync::atomic::Ordering;
         use std::time::{Duration, Instant};
@@ -4234,5 +4259,260 @@ mod tests {
             }
         }
         assert!(seen > 50, "the whole surface was checked: {seen}");
+    }
+
+    // ---------------------------------------------------------- server shutdown
+
+    const SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
+
+    /// Waits until `mock` took the operation lock.
+    async fn await_op_lock(mock: &MockConnection) {
+        for _ in 0..2000 {
+            if mock.file_contents(mtui_hosts::TARGET_LOCK_PATH).is_some() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("{mock:?} never took the operation lock");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_arriving_after_shutdown_is_refused_not_started() {
+        let refused = |response: &CallToolResponse| {
+            assert_eq!(complete_result(response).is_error, Some(true));
+            assert_eq!(
+                response_text(response),
+                "server shutting down; the call was not started"
+            );
+        };
+
+        let (server, session, _dir, path) = audited_server();
+        session.shutdown(SHUTDOWN_BUDGET).await;
+        let response = resolved_call(&server, "list_hosts", json!({}), json!({}))
+            .await
+            .expect("a refusal, not a protocol error");
+        refused(&response);
+        assert!(
+            !path.exists() || audit_records(&path).is_empty(),
+            "nothing ran, so nothing is audited"
+        );
+
+        let reg = SessionRegistry::new(Arc::new(register_all()), test_config());
+        let server = reg.front();
+        assert!(reg.shutdown_all(SHUTDOWN_BUDGET).await);
+        let response = resolved_call(&server, SESSION_OPEN, json!({}), json!({}))
+            .await
+            .expect("a refusal, not a protocol error");
+        refused(&response);
+        assert_eq!(reg.live_count(), 0, "no session was minted");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exclusive_call_holding_the_session_is_evicted_and_every_template_released() {
+        let session = McpSession::new(test_config());
+        let server = McpServer::new(Arc::new(register_all()), Arc::clone(&session));
+        let mut mocks = Vec::new();
+        for (rrid, host) in [
+            ("SUSE:Maintenance:1:1", "host-a"),
+            ("SUSE:Maintenance:2:1", "host-b"),
+        ] {
+            // A slow disconnect keeps the teardown busy well past the grace.
+            let mock = MockConnection::new(host)
+                .with_run_delay(std::time::Duration::from_secs(600))
+                .with_close_delay(std::time::Duration::from_secs(3));
+            let target =
+                Target::with_connection(host, TargetState::Enabled, Box::new(mock.clone()));
+            let mut guard = session.session().lock().await;
+            let mut report = ObsReport::new(guard.config.clone());
+            report.base_mut().rrid = Some(RequestReviewID::parse(rrid).expect("rrid"));
+            report.base_mut().targets = HostsGroup::new(vec![target], false);
+            guard.templates.add(Box::new(report));
+            guard.templates.set_active(rrid);
+            mocks.push(mock);
+        }
+        let call = tokio::spawn({
+            let server = server.clone();
+            async move {
+                let result = resolved_call(
+                    &server,
+                    "run",
+                    json!({"command": ["true"], "all_templates": true}),
+                    json!({}),
+                )
+                .await;
+                (result, tokio::time::Instant::now())
+            }
+        });
+        await_op_lock(&mocks[0]).await;
+        assert!(
+            session.session().try_lock().is_err(),
+            "fixture: the call holds the session exclusively"
+        );
+
+        let began = tokio::time::Instant::now();
+        let report = session.shutdown(SHUTDOWN_BUDGET).await;
+
+        assert!(began.elapsed() < SHUTDOWN_BUDGET, "{:?}", began.elapsed());
+        assert!(report.complete(), "{:?}", report.lines());
+        for mock in &mocks {
+            assert!(mock.is_closed(), "{mock:?} disconnected");
+            assert!(mock.file_contents(mtui_hosts::TARGET_LOCK_PATH).is_none());
+        }
+        let (result, answered) = call.await.expect("joins");
+        let err = result.expect_err("the interrupted call answers as cancelled");
+        assert!(
+            answered.duration_since(began) < std::time::Duration::from_secs(2),
+            "the reply waits for no release after the grace: {:?}",
+            answered.duration_since(began)
+        );
+        assert!(err.message.starts_with("request cancelled"), "{err:?}");
+        assert!(
+            !err.message.contains("unlocked"),
+            "the teardown released the locks, not a post-abort pass: {err:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_smallest_budget_still_evicts_an_exclusive_call_and_releases_its_template() {
+        let session = McpSession::new(test_config());
+        let server = McpServer::new(Arc::new(register_all()), Arc::clone(&session));
+        let mut mocks = Vec::new();
+        for (rrid, host) in [
+            ("SUSE:Maintenance:1:1", "host-a"),
+            ("SUSE:Maintenance:2:1", "host-b"),
+        ] {
+            let mock =
+                MockConnection::new(host).with_run_delay(std::time::Duration::from_secs(600));
+            let target =
+                Target::with_connection(host, TargetState::Enabled, Box::new(mock.clone()));
+            let mut guard = session.session().lock().await;
+            let mut report = ObsReport::new(guard.config.clone());
+            report.base_mut().rrid = Some(RequestReviewID::parse(rrid).expect("rrid"));
+            report.base_mut().targets = HostsGroup::new(vec![target], false);
+            guard.templates.add(Box::new(report));
+            guard.templates.set_active(rrid);
+            mocks.push(mock);
+        }
+        let call = tokio::spawn({
+            let server = server.clone();
+            async move {
+                resolved_call(
+                    &server,
+                    "run",
+                    json!({"command": ["true"], "all_templates": true}),
+                    json!({}),
+                )
+                .await
+            }
+        });
+        await_op_lock(&mocks[0]).await;
+        assert!(
+            session.session().try_lock().is_err(),
+            "fixture: the call holds the session exclusively"
+        );
+
+        let report = session.shutdown(std::time::Duration::from_secs(1)).await;
+
+        assert!(report.complete(), "{:?}", report.lines());
+        for mock in &mocks {
+            assert!(mock.is_closed(), "{mock:?} disconnected");
+            assert!(mock.file_contents(mtui_hosts::TARGET_LOCK_PATH).is_none());
+        }
+        call.await
+            .expect("joins")
+            .expect_err("the interrupted call answers as cancelled");
+    }
+
+    /// A wedged audit disk does not hold the release: the host is free long
+    /// before the interrupted job's terminal record could be written.
+    #[tokio::test]
+    #[serial_test::serial(audit_delay)]
+    async fn a_slow_audit_sink_does_not_delay_the_release() {
+        use std::sync::atomic::Ordering;
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::audit::AUDIT_TEST_DELAY_MS.store(0, Ordering::Relaxed);
+            }
+        }
+        let (server, session, _dir, path) = audited_server_with(|config| {
+            let path = config.mcp_audit_log.take().expect("audited");
+            config.mcp_audit_log = Some(path.with_file_name("slow-sink-audit.jsonl"));
+        });
+        let path = path.with_file_name("slow-sink-audit.jsonl");
+        let mock =
+            MockConnection::new(AUDIT_HOST).with_run_delay(std::time::Duration::from_secs(600));
+        seed_audit_host(&session, mock.clone()).await;
+        audited_call(
+            &server,
+            "run",
+            json!({"command": ["true"], "background": true}),
+        )
+        .await
+        .expect("background start answers");
+        await_op_lock(&mock).await;
+        await_records(&path, 2).await;
+        let _reset = Reset;
+        crate::audit::AUDIT_TEST_DELAY_MS.store(8000, Ordering::Relaxed);
+
+        // Wide enough for a loaded runner: the release takes the 1 s grace,
+        // while a release behind the audit write takes the whole budget.
+        let budget = std::time::Duration::from_secs(4);
+        let began = std::time::Instant::now();
+        let closed = tokio::spawn({
+            let mock = mock.clone();
+            async move {
+                while !mock.is_closed() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                began.elapsed()
+            }
+        });
+        let report = session.shutdown(budget).await;
+
+        assert!(report.complete(), "{:?}", report.lines());
+        let closed = closed.await.expect("joins");
+        assert!(
+            closed < std::time::Duration::from_secs(3),
+            "released after the grace, not after the audit write: {closed:?}"
+        );
+        assert!(
+            began.elapsed() < budget + std::time::Duration::from_secs(3),
+            "the audit write is bounded by the budget: {:?}",
+            began.elapsed()
+        );
+        assert!(
+            report
+                .lines()
+                .iter()
+                .any(|l| l.contains("audit records of interrupted jobs unwritten")),
+            "{:?}",
+            report.lines()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_job_gets_a_terminal_record_with_outcome_interrupted() {
+        let (server, session, _dir, path) = audited_server();
+        let mock =
+            MockConnection::new(AUDIT_HOST).with_run_delay(std::time::Duration::from_secs(600));
+        seed_audit_host(&session, mock.clone()).await;
+        audited_call(
+            &server,
+            "run",
+            json!({"command": ["true"], "background": true}),
+        )
+        .await
+        .expect("background start answers");
+        await_op_lock(&mock).await;
+
+        session.shutdown(std::time::Duration::from_secs(4)).await;
+
+        let records = await_records(&path, 3).await;
+        let terminal = only_event(&records, "terminal");
+        assert_eq!(terminal["job_state"], json!("cancelled"));
+        assert_eq!(terminal["outcome"], json!("interrupted"));
+        assert_eq!(terminal["rrids"], json!([AUDIT_RRID]));
+        assert_eq!(terminal["hosts"], json!([AUDIT_HOST]));
     }
 }

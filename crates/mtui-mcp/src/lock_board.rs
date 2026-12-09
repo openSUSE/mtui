@@ -238,6 +238,16 @@ impl LockBoard {
         self.describe_holding(own, |c| c.holds_gate() && c.caller.job.is_some())
     }
 
+    /// The foreground calls on the board, holding or waiting, or `None`.
+    pub(crate) fn foreground_holders(&self) -> Option<String> {
+        self.describe_holding(u64::MAX, |c| c.caller.job.is_none())
+    }
+
+    /// Every request holding the gate, or `None`.
+    pub(crate) fn gate_holders(&self) -> Option<String> {
+        self.describe_holding(u64::MAX, Claim::holds_gate)
+    }
+
     /// The calls other than claim `own` holding `rrid`'s template lock, or
     /// `None` when the board knows of none.
     pub(crate) fn template_holders(&self, rrid: &str, own: Option<u64>) -> Option<String> {

@@ -295,6 +295,10 @@ pub const DEFAULT_LOCK_LEASE_AGE: u64 = 900;
 /// of it) stays above a few seconds.
 const MIN_LEASE_AGE: u64 = 60;
 
+/// Ceiling on `[mcp] shutdown_timeout`: the host-close budget every other
+/// teardown gets.
+const MAX_MCP_SHUTDOWN_TIMEOUT: u64 = 45;
+
 // -- Serde section structs (mirror the TOML tables) --------------------------
 
 /// `[mtui]` table.
@@ -446,6 +450,7 @@ pub(crate) struct McpSection {
     pub session_cap: Option<usize>,
     pub session_idle_timeout: Option<u64>,
     pub sweep_parallel: Option<usize>,
+    pub shutdown_timeout: Option<u64>,
     pub profile: Option<String>,
     pub tools_allow: Option<Vec<String>>,
     pub tools_deny: Option<Vec<String>>,
@@ -563,6 +568,7 @@ impl RawConfig {
         take!(mcp, session_cap);
         take!(mcp, session_idle_timeout);
         take!(mcp, sweep_parallel);
+        take!(mcp, shutdown_timeout);
         take!(mcp, profile);
         take!(mcp, tools_allow);
         take!(mcp, tools_deny);
@@ -788,6 +794,11 @@ pub struct Config {
     /// host-teardown thundering herd on mass eviction while keeping sweep latency
     /// ~independent of stale-session count. Default 4.
     pub mcp_sweep_parallel: usize,
+    /// Seconds a server shutdown (stdin EOF, `SIGINT`, `SIGTERM`, `SIGHUP`)
+    /// may spend stopping running jobs and calls and tearing down every
+    /// session's hosts, in `1..=45`. Default 8, below the 10 s stop grace of
+    /// podman and docker.
+    pub mcp_shutdown_timeout: u64,
     /// Tool-surface profile the `mtui-mcp` server exposes: `"full"` (default,
     /// every synthesised tool) or `"core"` (the curated everyday subset — see
     /// `mtui_mcp::profiles`). An unknown name falls back to `full` with a warning.
@@ -900,6 +911,7 @@ impl Default for Config {
             mcp_session_cap: 32,
             mcp_session_idle_timeout: 14_400,
             mcp_sweep_parallel: 4,
+            mcp_shutdown_timeout: 8,
             mcp_profile: "full".to_owned(),
             mcp_tools_allow: Vec::new(),
             mcp_tools_deny: Vec::new(),
@@ -1142,6 +1154,22 @@ impl Config {
                 "mcp_sweep_parallel",
                 d.mcp_sweep_parallel
             ),
+            mcp_shutdown_timeout: match validated_positive!(
+                raw.mcp.shutdown_timeout,
+                "mcp_shutdown_timeout",
+                d.mcp_shutdown_timeout
+            ) {
+                secs if secs > MAX_MCP_SHUTDOWN_TIMEOUT => {
+                    tracing::warn!(
+                        option = "shutdown_timeout",
+                        value = secs,
+                        ceiling = MAX_MCP_SHUTDOWN_TIMEOUT,
+                        "shutdown budget is above the ceiling; lowering it"
+                    );
+                    MAX_MCP_SHUTDOWN_TIMEOUT
+                }
+                secs => secs,
+            },
             mcp_profile: raw.mcp.profile.unwrap_or(d.mcp_profile),
             mcp_tools_allow: raw.mcp.tools_allow.unwrap_or(d.mcp_tools_allow),
             mcp_tools_deny: raw.mcp.tools_deny.unwrap_or(d.mcp_tools_deny),
@@ -1620,6 +1648,20 @@ pub(crate) mod tests {
         // back to the default the way a `validated_positive!` key would.
         let raw: RawConfig = toml::from_str("[mcp]\naudit_log_max_bytes = 0\n").unwrap();
         assert_eq!(Config::from_raw(raw).mcp_audit_log_max_bytes, 0);
+    }
+
+    #[test]
+    fn mcp_shutdown_timeout_falls_back_on_zero_and_clamps_at_45() {
+        let budget = |toml_text: &str| {
+            let raw: RawConfig = toml::from_str(toml_text).unwrap();
+            Config::from_raw(raw).mcp_shutdown_timeout
+        };
+        assert_eq!(Config::default().mcp_shutdown_timeout, 8);
+        assert_eq!(budget("[mcp]\nshutdown_timeout = 0\n"), 8);
+        assert_eq!(budget("[mcp]\nshutdown_timeout = 1\n"), 1);
+        assert_eq!(budget("[mcp]\nshutdown_timeout = 45\n"), 45);
+        assert_eq!(budget("[mcp]\nshutdown_timeout = 46\n"), 45);
+        assert_eq!(budget("[mcp]\nshutdown_timeout = 600\n"), 45);
     }
 
     #[test]
