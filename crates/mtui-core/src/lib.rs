@@ -23,6 +23,7 @@ pub mod engine;
 pub mod entrypoint;
 pub mod error;
 pub(crate) mod fold;
+pub mod instance;
 pub mod log_filter;
 pub mod log_ref;
 pub mod registry;
@@ -39,6 +40,7 @@ pub use display::{ColorMode, CommandPromptDisplay};
 pub use engine::{EngineError, command_parser, dispatch_argv, dispatch_command, dispatch_line};
 pub use entrypoint::ExitStatus;
 pub use error::{CommandError, CommandResult};
+pub use instance::Instance;
 pub use log_filter::{
     LogDirectives, TRANSPORT_DEBUG_NOTICE, TRANSPORT_LOG_CARVE_OUT, TRANSPORT_LOG_TARGETS,
     level_directive, resolve_log_directives, resolve_log_directives_from,

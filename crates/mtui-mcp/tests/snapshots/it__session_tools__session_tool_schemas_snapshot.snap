@@ -24,7 +24,7 @@ expression: "serde_json::to_string_pretty(&Value::Array(rendered)).unwrap()"
     "read_only": false
   },
   {
-    "description": "Describe the session: `kind` (process, connection, handle), `transport`, `idle_timeout_s`, `idle_remaining_s` (null when nothing sweeps it), loaded `templates`, the `active` one, `jobs_running` and `locks`: every call holding or waiting on the session's registry gate, a template lock or the session itself (`tool`, `rrid`, `job`, `gate`, `state`, `started_ms`, `elapsed_s`). Waits for none of them.",
+    "description": "Describe the session: `instance` (this mtui-mcp process's id, which every job id and session handle carries; a change means the server restarted) and `instance_started`, `kind` (process, connection, handle), `transport`, `idle_timeout_s`, `idle_remaining_s` (null when nothing sweeps it), loaded `templates`, the `active` one, `jobs_running` and `locks`: every call holding or waiting on the session's registry gate, a template lock or the session itself (`tool`, `rrid`, `job`, `gate`, `state`, `started_ms`, `elapsed_s`). Waits for none of them.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {},

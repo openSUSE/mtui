@@ -43,6 +43,7 @@ use crate::session::McpSession;
 /// if the listener cannot bind `--host`/`--port`.
 pub async fn run() -> anyhow::Result<()> {
     let args = McpArgs::parse();
+    let _ = mtui_core::Instance::current();
 
     let color = ColorMode::from(args.color);
     let log_level = init_tracing(args.debug, color);

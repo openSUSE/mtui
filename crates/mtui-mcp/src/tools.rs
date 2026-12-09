@@ -1319,7 +1319,8 @@ mod tests {
             .outcome,
         )
         .expect("background start returns a reply, not an error");
-        assert_eq!(reply, SINGLE_JOB_REPLY);
+        let id = format!("run-1.{}", session.instance().id());
+        assert_eq!(reply, SINGLE_JOB_REPLY.replace("run-1", &id));
     }
 
     /// The reply a model reads the instant a job starts — the highest-leverage

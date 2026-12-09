@@ -48,6 +48,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 /// [`Config::load`](mtui_config::Config::load), then the CLI overrides on top.
 pub fn run() -> anyhow::Result<()> {
     let args = Args::parse();
+    let _ = mtui_core::Instance::current();
 
     // One `--color` decision drives every operator-facing level, since they all
     // flow through this single `tracing` subscriber.

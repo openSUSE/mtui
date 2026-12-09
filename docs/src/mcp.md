@@ -139,7 +139,9 @@ through this tool.
 `whoami` prints the oscrc principal and signing-key fingerprint on both
 surfaces by design: it is the remote auth identity the server sees (not
 operator-local paths), and a refused `assign` or `commit` is triaged against
-it. Key/oscrc/store file paths stay REPL-only.
+it. Key/oscrc/store file paths stay REPL-only. It also prints the process's
+instance id and start time (`instance: k7f2ab, started 2026-12-09T13:19:02Z`),
+the same values as `session_info`'s `instance` and `instance_started`.
 
 ## Session state and isolation
 
@@ -217,8 +219,10 @@ The three lifecycle tools are always part of the `core` profile.
 - **`session_close`** releases the session's pool claims, disconnects its hosts
   and invalidates the handle. A stdio process's session and a legacy
   connection's session end with the connection, so closing them is refused.
-- **`session_info`** (read-only) reports the session's `kind` (`process`,
-  `connection` or `handle`), `transport`, `idle_timeout_s`, `idle_remaining_s`
+- **`session_info`** (read-only) reports the `mtui-mcp` process's `instance`
+  id and `instance_started` time (RFC 3339 UTC; a changed `instance` means the
+  server restarted, see [Instance ids](#instance-ids)), the session's `kind`
+  (`process`, `connection` or `handle`), `transport`, `idle_timeout_s`, `idle_remaining_s`
   (`null` on stdio, where nothing sweeps), the loaded `templates`, the
   `active` one, `jobs_running` and `locks`. `templates` and `active` are
   `null` while an exclusive call holds the session. `locks` lists every call
@@ -250,7 +254,11 @@ credential; the server never writes it to the [audit log](#audit-log), to
 OTLP or to its own log at the default levels (raising `rmcp::service` to debug
 through `RUST_LOG` makes rmcp log request arguments, handle included), and keeps
 only a digest to look it up. Handles do not
-survive a restart of `mtui-mcp`, since the sessions they name do not. Adding the
+survive a restart of `mtui-mcp`, since the sessions they name do not: a handle
+has the form `mtui_s_<instance>.<secret>`, and one from another instance (an
+earlier process, or another `mtui-mcp` running alongside) is refused with a
+message naming that instance and the current one, saying its templates, hosts
+and jobs are not reachable here. Adding the
 `session` argument grows the tool list by about 70 bytes per tool.
 
 Handle sessions count towards `[mcp] session_cap` with connection sessions, and
@@ -1880,6 +1888,31 @@ client never sees another's jobs). The per-session job budget
 (`max_active_jobs`, `max_completed_jobs`) and the single-result size cap
 (`max_output_bytes`) bound resource use so one client cannot exhaust the server or
 dwarf the client's context.
+
+### Instance ids
+
+Each `mtui-mcp` process picks a random six-character instance id
+(`[a-z2-7]`) at startup and records its start time. Every job id ends in it:
+`update-3.k7f2ab`, or `update-SUSE_Maintenance_1_1-4.k7f2ab` for one job of a
+fan-out. The number counts the jobs of one session. A job id therefore never
+names a job of a later process, and the job tools answer an id they cannot
+find in one of three ways:
+
+- an id of another instance: `job update-3.p4ttzq belonged to another
+  mtui-mcp instance p4ttzq (this is k7f2ab, started 2026-12-09T13:19:02Z);
+  its outcome is unknown here, so check the hosts (list_locks,
+  list_history)`. That instance may have exited or may be another
+  `mtui-mcp` still running, for example one per editor; this server cannot
+  tell which;
+- an id this session minted whose record was dropped by `[mcp]
+  max_completed_jobs`: `no such job: <id> (evicted: …)`. The session
+  remembers only the newest `max_completed_jobs` evicted ids; an older one
+  gets plain `no such job`;
+- anything else: `no such job: <id>`, with a pointer to the instance suffix
+  when the id has none.
+
+The instance id is random, not persisted: two processes pick the same one with
+probability 2^-30.
 
 ## Audit log
 
