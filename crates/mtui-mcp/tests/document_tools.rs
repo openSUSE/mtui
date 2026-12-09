@@ -865,6 +865,37 @@ async fn updating_a_new_issue_keeps_its_answers() {
     assert_eq!(one["issue"]["status"], "FIXED");
 }
 
+/// Answering a filed bug's reproducer and status with a value that leaves
+/// `new` out keeps it a filed bug, so it can still be deleted.
+#[tokio::test]
+async fn answering_a_new_issue_without_its_flag_keeps_it_deletable() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    let filed = json!({"issue_id": "bsc#999", "title": "first"});
+    call(&session, "report_new_issue_write", filed).await;
+    let value =
+        json!({"title": "first", "reproducer": false, "status": "NOT_FIXED", "comment": null});
+    call(
+        &session,
+        "report_issue_write",
+        json!({"issue_id": "bsc#999", "value": value}),
+    )
+    .await;
+
+    let one = call(
+        &session,
+        "report_issue_read",
+        json!({"issue_id": "bsc#999"}),
+    )
+    .await;
+    assert_eq!(one["issue"]["new"], true);
+    call(
+        &session,
+        "report_new_issue_delete",
+        json!({"issue_id": "bsc#999"}),
+    )
+    .await;
+}
+
 /// The server folds a `new_issues` that differs from its stored view, so the
 /// view has to follow an edit made through `issues`.
 #[tokio::test]

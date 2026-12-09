@@ -1565,7 +1565,8 @@ report_field_write pointer=/testing/install/checks/1/verdict value="PASSED"
 
 Replaces one **existing** issue with `value`; the set of issues cannot grow or
 shrink. Validated and applied exactly like `report_section_write`. `value` is
-declared as an object; a string holding a JSON object is decoded.
+declared as an object; a string holding a JSON object is decoded. A
+tester-filed bug stays filed (`new: true`) when `value` leaves `new` out.
 
 - Parameters (required): `issue_id`, `value`. Plus optional `template`.
 - Returns `{ "id", "issue_id", "dirty": true }`.
