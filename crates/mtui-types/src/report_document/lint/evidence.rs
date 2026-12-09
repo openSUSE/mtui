@@ -5,6 +5,7 @@ use super::classify::{
     ARCHES, Class, Simple, basename, classify, parse_commands, removes_packages, short_flag,
     simple_commands, verb,
 };
+use super::rollback::rollback_rules;
 use super::{Field, quote};
 use crate::report_document::ReportDocument;
 use crate::report_document::check::{Finding, FindingCode};
@@ -149,8 +150,9 @@ pub fn same_host(a: &str, b: &str) -> bool {
     short_of(a, b) || short_of(b, a)
 }
 
-/// `teardown-evidence`, `no-final-health-check` and `leftover-unchecked`, a
-/// host's short and full names taken as one host.
+/// `teardown-evidence`, `no-final-health-check`, `leftover-unchecked`,
+/// `rollback-unshown` and `rollback-incomplete`, a host's short and full
+/// names taken as one host.
 pub(super) fn host_rules(doc: &ReportDocument, out: &mut Vec<Finding>) {
     let quoted: Vec<(QuotedBlock, Option<Class>)> = quoted_blocks(doc)
         .into_iter()
@@ -160,6 +162,7 @@ pub(super) fn host_rules(doc: &ReportDocument, out: &mut Vec<Finding>) {
         })
         .collect();
     leftover_rules(doc, &quoted, out);
+    rollback_rules(doc, &quoted, out);
     if let Some(install) = &doc.testing.install {
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         for (index, row) in install.checks.iter().enumerate() {
@@ -312,7 +315,7 @@ fn leftover_rules(
 /// The package of `added` that `shown` names: the name itself, or the name
 /// followed by `-<version>` or `-<version>-<release>` of one it was
 /// installed at, as `rpm -q` takes it.
-fn added_name<'a>(added: &BTreeMap<&'a str, Vec<&str>>, shown: &str) -> Option<&'a str> {
+pub(super) fn added_name<'a>(added: &BTreeMap<&'a str, Vec<&str>>, shown: &str) -> Option<&'a str> {
     let named = |name: &str| added.get_key_value(name).map(|(n, v)| (*n, v));
     if let Some((name, _)) = named(shown) {
         return Some(name);
@@ -347,7 +350,7 @@ fn block_output(block: &QuotedBlock) -> (Vec<&str>, Option<i64>) {
 }
 
 /// `name` without a trailing `.<arch>`.
-fn without_arch(name: &str) -> &str {
+pub(super) fn without_arch(name: &str) -> &str {
     name.rsplit_once('.')
         .filter(|(_, arch)| ARCHES.contains(arch))
         .map_or(name, |(base, _)| base)
@@ -355,7 +358,7 @@ fn without_arch(name: &str) -> &str {
 
 /// The packages `block`, whose simple commands are `commands`, shows are
 /// not installed.
-fn shown_gone(block: &QuotedBlock, commands: &[Simple]) -> Vec<String> {
+pub(super) fn shown_gone(block: &QuotedBlock, commands: &[Simple]) -> Vec<String> {
     let (stdout, code) = block_output(block);
     let operands = |args: &[String]| -> Vec<String> {
         args.iter()
@@ -447,6 +450,32 @@ fn leftover_script(words: &[String]) -> bool {
 mod tests {
     use super::*;
     use crate::report_document::lint::testkit::*;
+
+    /// The findings of `v` but the rollback rules', which `rollback`'s tests
+    /// judge.
+    fn findings(v: &Value) -> Vec<Finding> {
+        let doc: ReportDocument = v.to_string().parse().unwrap();
+        lint(&doc, &LintPolicy::default())
+            .into_iter()
+            .filter(|f| {
+                !matches!(
+                    f.code,
+                    FindingCode::RollbackUnshown | FindingCode::RollbackIncomplete
+                )
+            })
+            .collect()
+    }
+
+    fn codes(v: &Value) -> Vec<(FindingCode, String)> {
+        findings(v)
+            .into_iter()
+            .map(|f| (f.code, f.pointer))
+            .collect()
+    }
+
+    fn messages(v: &Value) -> Vec<String> {
+        findings(v).into_iter().map(|f| f.message).collect()
+    }
 
     #[test]
     fn a_hand_typed_evidence_block_is_a_warning_in_evidence_fields_only() {

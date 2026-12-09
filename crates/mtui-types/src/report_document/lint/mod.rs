@@ -10,6 +10,7 @@ mod blocks;
 mod classify;
 mod evidence;
 mod policy;
+mod rollback;
 mod secrets;
 mod slots;
 #[cfg(test)]

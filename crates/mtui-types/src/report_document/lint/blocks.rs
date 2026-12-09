@@ -188,13 +188,14 @@ mod tests {
             [
                 (REGRESSION, HOST, 3),
                 (REGRESSION, HOST, 4),
-                (REGRESSION, HOST, 5)
+                (REGRESSION, HOST, 5),
+                (REGRESSION, HOST, 6)
             ]
         );
         assert_eq!(
-            blocks[2].body,
+            blocks[3].body,
             format!(
-                "{HOST} (log:{HOST}:5)\n$ systemctl --failed\n0 loaded units listed.\n\
+                "{HOST} (log:{HOST}:6)\n$ systemctl --failed\n0 loaded units listed.\n\
                      [exit code 0, runtime 1 s]\n"
             )
         );
