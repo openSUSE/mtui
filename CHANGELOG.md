@@ -442,6 +442,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- `add_host`, a `load_template` autoconnect and a pool backup sibling warn,
+  once a host is attached, about each `update` row of the host's
+  `/var/log/mtui.log` that no later `downgrade` row follows, so an update a
+  killed session left applied is seen by the next one: `warning: <host>:
+  history records an update of <RRID> by <user> on <time> UTC (<packages>)
+  with no later downgrade; it may still be applied, unless that session is
+  still testing`. A row records a dispatch, not an outcome, and cannot tell a
+  dead session from a live one. Only the last 64 KiB and the last 14 days are
+  read, at most three entries are named per host, and an unreadable history
+  names nothing and never fails the connect. **MCP note:** the `add_host` and
+  `load_template` tool results can carry these lines; no schema changed.
 - `report_artifact_put` takes only names in the reproducer name standard,
   `<bug>/<bug>-<kind>-<slug>[-<build>][-<arch>].<ext>` under
   `reproducers/`, so TeReGen can tell from a name which bug, kind, build

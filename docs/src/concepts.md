@@ -402,11 +402,35 @@ item, in the command's reply (so an MCP client sees it too):
   package the `prepare` added and the downgrade could not go back on stays
   installed unnamed.
 
-The record lives in the session's memory only: a later session cannot see what
-an earlier one left (one that was killed, say), and an MCP session that ends
-with its connection closes its hosts without reporting any of this.
+This record lives in the session's memory only: a later session cannot read it
+(after a killed session, say), and an MCP session that ends with its
+connection closes its hosts without reporting any of this.
 
-The check reads only what the session recorded; it runs nothing on the host.
+A later session sees part of it in the host's history instead. When a host
+attaches (`add_host`, a `load_template` autoconnect, a pool backup sibling),
+after its lock is taken, mtui reads the last 64 KiB of its `/var/log/mtui.log`
+and warns about each `update` row there with an RRID that no later row
+settles:
+
+    warning: <host>: history records an update of <RRID> by <user> on <YYYY-MM-DD HH:MM> UTC (<packages>) with no later downgrade; it may still be applied, unless that session is still testing
+
+Rows are read in file order, not by timestamp. A later `downgrade` row, by any
+user, settles an entry with the same RRID or a shared package; a later
+`update` row with a shared package (or the same RRID) replaces it. `prepare`,
+`install` and `uninstall` rows are ignored, so packages a `prepare` installed
+are not named. An entry 14 days or more older or newer than this machine's
+clock is dropped, and a host names at most three, newest first, then
+`(+N more)`. When the RRID is the loaded update's, the line ends
+`it may still be applied; \`downgrade\` rolls it back`.
+
+A row records that the command was sent, not how it ended: a failed `update`
+still opens an entry and a failed `downgrade` still closes one. Nor can the row
+tell a dead session from a live one still testing on the host, so the line
+names the user and the time and leaves the call to you. A history that cannot
+be read (missing, a timeout) names nothing and never fails the connect.
+
+The leftover warnings at teardown read only what the session recorded and run
+nothing on the host; the history check at attach runs that one `tail`.
 
 By default, `lock`/`unlock` act on the whole active template's hosts; pass
 `-t <host>` (repeatable) to scope either to a subset. Plain `unlock` releases
