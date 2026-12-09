@@ -16,7 +16,17 @@
 //! single-template call, the gate *shared* with no per-RRID lock for a command
 //! addressing no template ([`mtui_core::addresses_template`]), and the gate
 //! *exclusive* for fan-out and for commands that must land on the canonical
-//! session ([`Command::requires_canonical_session`](mtui_core::Command::requires_canonical_session)).
+//! session ([`Command::requires_canonical_session`]).
+//! The exception is a load of a template not loaded yet
+//! ([`Command::loaded_target`]): it takes
+//! that RRID's lock and the gate shared, runs on a fork, and publishes the new
+//! entry into the canonical session ([`mtui_core::LoadPublisher`]) before any
+//! host connects, so other templates' background jobs cannot starve it. Once
+//! a close has begun the publish is refused and the load fails unconnected; a
+//! load that published first sees the close after connecting and releases its
+//! own hosts, since the close may have swept the entry before they joined. A
+//! scoped call's fork is built under the session-mutex hold that confirms its
+//! plan, so such a load landing meanwhile cannot widen it.
 //! The shared-gated paths (scoped and session-level alike) dispatch a *spawned*
 //! [`dispatch_command`] on a [`Session::fork_for_call`] — sharing the reports'
 //! per-entry locks, carrying its own display, holding no session-wide mutex — so
@@ -72,9 +82,10 @@ use crate::lock_board::{
 use base64ct::{Base64UrlUnpadded, Encoding as _};
 use mtui_config::Config;
 use mtui_core::{
-    ColorMode, CommandError, CommandPromptDisplay, EngineError, HOST_CLOSE_TIMEOUT, Instance,
-    Registry, ReportEntry, ResolvedTemplates, Session, addresses_template, canonical_template_name,
-    command_parser, dispatch_argv, dispatch_command, resolve_command_templates,
+    ColorMode, Command, CommandError, CommandPromptDisplay, EngineError, HOST_CLOSE_TIMEOUT,
+    Instance, LoadPublisher, Registry, ReportEntry, ResolvedTemplates, Session, addresses_template,
+    canonical_template_name, command_parser, dispatch_argv, dispatch_command,
+    resolve_command_templates,
 };
 use mtui_hosts::{ContendedSurface, LockOutcome, LockOwner, contended_lock_reason};
 use tokio::sync::Mutex;
@@ -729,11 +740,12 @@ pub struct McpSession {
     /// command (so it cannot overlap a registry mutation) and for a command
     /// addressing no template, *exclusive* for canonical-session commands and
     /// unscoped fan-out, draining in-flight per-RRID work.
-    /// See [`command_lock`](Self::command_lock).
+    /// See [`command_lock_forking`](Self::command_lock_forking).
     gate: Arc<RwLock<()>>,
     /// Lazily-created per-RRID locks: same-RRID calls share one and serialise,
-    /// different-RRID calls take different ones. The outer [`StdMutex`] guards
-    /// the lazy get-or-insert only, never held across an await.
+    /// different-RRID calls take different ones. A key stays only while it
+    /// names a loaded template or a load of it runs. The outer [`StdMutex`]
+    /// guards the lazy get-or-insert only, never held across an await.
     rrid_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Who holds and who waits on the gate and the per-RRID locks.
     locks: LockBoard,
@@ -780,10 +792,16 @@ pub struct McpSession {
     /// addressable by then, so only a call already running can still reach it,
     /// and it closes the session again when it ends.
     closed: AtomicBool,
+    /// Set once any close began, before it takes the session mutex: a load
+    /// publishing after that would add a template no teardown reaches.
+    retired: Arc<AtomicBool>,
     /// Teardown units a close gave up on. The registry cannot return the null
     /// report's hosts, which the close takes out of the session, so the next
     /// close retries them from here.
     stranded: StdMutex<Vec<ReportEntry>>,
+    /// Test hook run as soon as a call takes the hold its fork is built in.
+    #[cfg(test)]
+    fork_hook: StdMutex<Option<ForkHook>>,
 }
 
 /// An acquired hold on the concurrency gate for one command/tool invocation.
@@ -804,6 +822,9 @@ pub enum CommandLock {
         _rrid: OwnedMutexGuard<()>,
         /// This hold's entry in the lock view.
         _claim: Ticket,
+        /// The template the call loads, when it loads one the session did
+        /// not hold.
+        loads: Option<String>,
     },
     /// A session-level hold: the registry gate shared, no per-RRID lock, for
     /// a command addressing no template
@@ -830,12 +851,14 @@ enum LockPlan {
     Shared,
     /// One template's per-RRID lock, then the gate shared.
     Scoped(TemplateKey),
+    /// As [`Scoped`](Self::Scoped), for a load of a template not loaded yet.
+    Load(TemplateKey),
     /// The gate exclusive.
     Exclusive,
 }
 
 /// A per-RRID lock key and its lock, resolved under the session mutex so a
-/// key is interned only while it names a loaded template.
+/// key is interned only while it names a loaded template or a load of it runs.
 #[derive(Debug)]
 struct TemplateKey {
     key: String,
@@ -851,6 +874,61 @@ impl PartialEq for TemplateKey {
 }
 
 impl Eq for TemplateKey {}
+
+/// Publishes a forked load's template into the canonical session.
+struct CanonicalPublisher {
+    canonical: Arc<Mutex<Session>>,
+    retired: Arc<AtomicBool>,
+}
+
+impl LoadPublisher for CanonicalPublisher {
+    fn publish(
+        &self,
+        rrid: String,
+        entry: ReportEntry,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+        let canonical = Arc::clone(&self.canonical);
+        let retired = Arc::clone(&self.retired);
+        Box::pin(async move {
+            let mut session = canonical.lock().await;
+            // Read under the mutex the close takes after setting it: an adopt
+            // it misses lands before the close's teardown sweep.
+            if retired.load(Ordering::SeqCst) {
+                return false;
+            }
+            let adopted = session.adopt_template(&rrid, entry);
+            // The load holds the RRID's lock and the gate, so none got there first.
+            debug_assert!(adopted, "{rrid} was registered under its load's lock");
+            adopted
+        })
+    }
+
+    fn closed(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
+    }
+}
+
+/// A call's [`CommandLock`], once it holds one; dropping it, also when the
+/// call is dropped mid-flight, releases the lock and then forgets the per-RRID
+/// lock a load interned if nothing else holds it.
+struct CallHold<'a> {
+    session: &'a McpSession,
+    lock: Option<CommandLock>,
+    loads: Option<String>,
+}
+
+impl Drop for CallHold<'_> {
+    fn drop(&mut self) {
+        drop(self.lock.take());
+        if let Some(rrid) = &self.loads {
+            self.session.forget_idle_lock(rrid);
+        }
+    }
+}
+
+/// A test hook awaited as soon as a call takes the hold its fork is built in.
+#[cfg(test)]
+type ForkHook = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 impl CommandLock {
     /// This hold's id on the session's lock board.
@@ -941,7 +1019,10 @@ impl McpSession {
             kind,
             idle_timeout_s,
             closed: AtomicBool::new(false),
+            retired: Arc::new(AtomicBool::new(false)),
             stranded: StdMutex::new(Vec::new()),
+            #[cfg(test)]
+            fork_hook: StdMutex::new(None),
         })
     }
 
@@ -1218,6 +1299,42 @@ impl McpSession {
         )
     }
 
+    /// Drops `rrid`'s per-RRID lock when no call holds or waits on it, so a
+    /// load that failed or was dropped leaves no entry behind; a later call
+    /// interns a fresh one.
+    fn forget_idle_lock(&self, rrid: &str) {
+        // Runs from `Drop`, where a panic would abort during unwinding.
+        let mut map = self
+            .rrid_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Clones are taken under this guard, so a count of one means no holder.
+        if map
+            .get(rrid)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            map.remove(rrid);
+        }
+    }
+
+    /// The session-mutex hold a call's fork is built in; a scoped call also
+    /// confirms its plan in it.
+    async fn fork_hold(&self) -> tokio::sync::MutexGuard<'_, Session> {
+        let session = self.session.lock().await;
+        #[cfg(test)]
+        self.run_fork_hook().await;
+        session
+    }
+
+    /// Adopts a forked load's new template into the canonical session, unless
+    /// a close has begun.
+    fn load_publisher(&self) -> Arc<dyn LoadPublisher> {
+        Arc::new(CanonicalPublisher {
+            canonical: Arc::clone(&self.session),
+            retired: Arc::clone(&self.retired),
+        })
+    }
+
     /// Acquires the right lock(s) for a `name`/`argv` invocation, resolving
     /// exactly as [`resolve_call_scope`](Self::resolve_call_scope) does (via
     /// [`resolve_command_templates`] gated on [`addresses_template`]):
@@ -1229,104 +1346,187 @@ impl McpSession {
     /// * **exactly one** loaded template → that template's per-RRID lock, then
     ///   the gate *shared*, so different-RRID commands run concurrently while
     ///   same-RRID ones serialise and none overlaps a registry mutation;
-    /// * fan-out / unscoped-multi, canonical-session commands, or anything
+    /// * fan-out / unscoped-multi, other canonical-session commands, or anything
     ///   resolving to no real template → the gate *exclusive*, once in-flight
-    ///   calls drain; see [`gate_exclusive`](Self::gate_exclusive).
+    ///   calls drain; see [`gate_exclusive`](Self::gate_exclusive);
+    /// * a load of a template not loaded yet → that template's per-RRID lock,
+    ///   then the gate *shared*: no running call can touch it, and the load
+    ///   publishes it into the canonical session itself.
     ///
     /// A scoped plan is resolved again once both locks are held, and retried
-    /// if a registry mutation changed it meanwhile. The request is on the lock
-    /// board from the start, so a wait on the session mutex to plan is listed.
+    /// if a registry mutation changed it meanwhile. Given `fork`'s sink and
+    /// token, a shared hold also comes with the call's fork — for a scoped one
+    /// built under the session-mutex hold that confirms its plan, so a template
+    /// loaded after that check cannot widen the fork beyond the locks held.
+    /// The request is on the lock board from the start, so a wait on the
+    /// session mutex to plan is listed.
     ///
     /// # Errors
     ///
-    /// The `session busy` refusal of [`gate_exclusive`](Self::gate_exclusive).
-    async fn command_lock(
+    /// The `session busy` refusal of [`gate_exclusive`](Self::gate_exclusive)
+    /// or [`lock_plan`](Self::lock_plan).
+    async fn command_lock_forking(
         &self,
         registry: &Registry,
         name: &str,
         argv: &[String],
-    ) -> Result<CommandLock, McpCommandError> {
+        fork: Option<(&SharedBuf, &CancellationToken)>,
+    ) -> Result<(CommandLock, Option<Session>), McpCommandError> {
         let mut ticket = self.locks.open_resolving(Caller::current_or(name));
+        // Forgets a load's lock if the call is dropped while it waits; declared
+        // first, so it drops after every clone of that lock taken here.
+        let mut interned = CallHold {
+            session: self,
+            lock: None,
+            loads: None,
+        };
         loop {
             let plan = ticket
-                .wait(Phase::WaitingResolve, self.lock_plan(registry, name, argv))
-                .await;
-            match plan {
+                .wait(
+                    Phase::WaitingResolve,
+                    self.lock_plan(&ticket, registry, name, argv),
+                )
+                .await?;
+            let (target, loads) = match plan {
                 LockPlan::Shared => {
                     ticket.retarget(None, GateMode::Shared);
                     let shared = self.gate_shared(&ticket).await;
                     ticket.advance(Phase::Holding);
-                    return Ok(CommandLock::Shared(shared, ticket));
+                    let forked = match fork {
+                        Some((buf, cancel)) => {
+                            let session = self.fork_hold().await;
+                            Some(self.call_fork(&session, display_into(buf), cancel.clone()))
+                        }
+                        None => None,
+                    };
+                    return Ok((CommandLock::Shared(shared, ticket), forked));
                 }
                 LockPlan::Exclusive => {
                     let target = exclusive_target(registry, name, argv);
                     ticket.retarget(target.as_deref(), GateMode::Exclusive);
-                    return self.exclusive_with(ticket).await;
+                    return Ok((self.exclusive_with(ticket).await?, None));
                 }
-                LockPlan::Scoped(target) => {
-                    let still = async || {
-                        matches!(
-                            self.lock_plan(registry, name, argv).await,
-                            LockPlan::Scoped(now) if now == target
-                        )
-                    };
-                    match self.scoped_attempt(ticket, &target, still).await {
-                        Ok(held) => return Ok(held),
-                        Err(back) => ticket = back,
-                    }
-                }
+                LockPlan::Scoped(target) => (target, false),
+                LockPlan::Load(target) => (target, true),
+            };
+            let command = registry
+                .get(name)
+                .expect("a scoped plan implies a resolvable command");
+            let still = async || {
+                let session = self.fork_hold().await;
+                let stands = match self.plan_in(&session, command.as_ref(), argv) {
+                    LockPlan::Scoped(now) => !loads && now == target,
+                    LockPlan::Load(now) => loads && now == target,
+                    LockPlan::Shared | LockPlan::Exclusive => false,
+                };
+                stands.then(|| {
+                    fork.map(|(buf, cancel)| {
+                        self.call_fork(&session, display_into(buf), cancel.clone())
+                    })
+                })
+            };
+            let key = loads.then(|| target.key.clone());
+            interned.loads.clone_from(&key);
+            match self.scoped_attempt(ticket, &target, key, still).await {
+                Ok(held) => return Ok(held),
+                Err(back) => ticket = back,
             }
         }
     }
 
     /// Which holds `name`/`argv` needs against the loaded set as it is now.
-    async fn lock_plan(&self, registry: &Registry, name: &str, argv: &[String]) -> LockPlan {
-        match registry.get(name) {
-            // Exclusive even when it resolves to a single template: the
-            // concurrent path dispatches on a per-call fork whose config and
-            // registry snapshot are discarded, so the mutation would be lost
-            // unless it runs against the canonical session.
-            Some(command) if command.requires_canonical_session(argv) => LockPlan::Exclusive,
-            Some(command) => {
-                // Session-level: no template to serialise on. Gated on the
-                // same predicate as `resolve_call_scope`, before resolving —
-                // `Scope::Single` alone would map to the active template's
-                // per-RRID lock here while the job path records no scope.
-                if !addresses_template(command.as_ref()) {
-                    return LockPlan::Shared;
-                }
-                let session = self.session.lock().await;
-                match resolve_command_templates(command.as_ref(), &session, argv) {
-                    // Reads an update it does not load: no template to serialise on.
-                    ResolvedTemplates::Unloaded(_) => LockPlan::Shared,
-                    ResolvedTemplates::Loaded(mut rrids) if rrids.len() == 1 => {
-                        let key = rrids.remove(0);
-                        LockPlan::Scoped(TemplateKey {
-                            lock: self.lock_for(&key),
-                            key,
-                            known: true,
-                        })
-                    }
-                    ResolvedTemplates::Loaded(_)
-                    | ResolvedTemplates::NullReport
-                    | ResolvedTemplates::Unresolved => LockPlan::Exclusive,
-                }
+    ///
+    /// # Errors
+    ///
+    /// `session busy` when a load waits [`GATE_EXCLUSIVE_WAIT`] for the
+    /// session mutex, which an exclusive dispatch holds for its whole run.
+    async fn lock_plan(
+        &self,
+        ticket: &Ticket,
+        registry: &Registry,
+        name: &str,
+        argv: &[String],
+    ) -> Result<LockPlan, McpCommandError> {
+        // Unknown command: no meaningful scope, so serialise conservatively.
+        let Some(command) = registry.get(name) else {
+            return Ok(LockPlan::Exclusive);
+        };
+        let session = if command.requires_canonical_session(argv) {
+            if loaded_target(command.as_ref(), argv).is_none() {
+                return Ok(LockPlan::Exclusive);
             }
-            // Unknown command: no meaningful scope, so serialise conservatively.
-            None => LockPlan::Exclusive,
+            tokio::time::timeout(GATE_EXCLUSIVE_WAIT, self.session.lock())
+                .await
+                .map_err(|_| {
+                    session_busy(format!(
+                        "session busy: the session stayed held for {}s; held by: {}. Retry \
+                         once they finish",
+                        GATE_EXCLUSIVE_WAIT.as_secs(),
+                        ticket.holders(Phase::WaitingResolve),
+                    ))
+                })?
+        } else if !addresses_template(command.as_ref()) {
+            return Ok(LockPlan::Shared);
+        } else {
+            self.session.lock().await
+        };
+        Ok(self.plan_in(&session, command.as_ref(), argv))
+    }
+
+    /// [`lock_plan`](Self::lock_plan) against `session`, held by the caller.
+    fn plan_in(&self, session: &Session, command: &dyn Command, argv: &[String]) -> LockPlan {
+        if command.requires_canonical_session(argv) {
+            // A template nothing holds yet: no running call can touch it, so
+            // the load needs only its lock, and publishes into the canonical
+            // session itself. Otherwise exclusive even at a single template:
+            // a fork's config and registry snapshot are discarded, so the
+            // mutation would be lost unless it runs against the canonical
+            // session.
+            return match loaded_target(command, argv) {
+                Some(key) if !session.templates.contains(&key) => LockPlan::Load(TemplateKey {
+                    lock: self.lock_for(&key),
+                    key,
+                    known: false,
+                }),
+                _ => LockPlan::Exclusive,
+            };
+        }
+        // Session-level: no template to serialise on. Gated on the same
+        // predicate as `resolve_call_scope`, before resolving — `Scope::Single`
+        // alone would map to the active template's per-RRID lock here while
+        // the job path records no scope.
+        if !addresses_template(command) {
+            return LockPlan::Shared;
+        }
+        match resolve_command_templates(command, session, argv) {
+            // Reads an update it does not load: no template to serialise on.
+            ResolvedTemplates::Unloaded(_) => LockPlan::Shared,
+            ResolvedTemplates::Loaded(mut rrids) if rrids.len() == 1 => {
+                let key = rrids.remove(0);
+                LockPlan::Scoped(TemplateKey {
+                    lock: self.lock_for(&key),
+                    key,
+                    known: true,
+                })
+            }
+            ResolvedTemplates::Loaded(_)
+            | ResolvedTemplates::NullReport
+            | ResolvedTemplates::Unresolved => LockPlan::Exclusive,
         }
     }
 
     /// Takes `target`'s per-RRID lock, then the gate shared — the order every
-    /// caller holding both follows — and keeps them if `still` confirms the
-    /// target, else releases both and hands `ticket` back for the caller to
-    /// retry with.
-    async fn scoped_attempt(
+    /// caller holding both follows — and keeps them with what `still` returns
+    /// if it confirms the target, else releases both and hands `ticket` back
+    /// for the caller to retry with. `loads` names the template a load of one
+    /// not yet loaded is for.
+    async fn scoped_attempt<T>(
         &self,
         ticket: Ticket,
         target: &TemplateKey,
-        still: impl AsyncFnOnce() -> bool,
-    ) -> Result<CommandLock, Ticket> {
+        loads: Option<String>,
+        still: impl AsyncFnOnce() -> Option<T>,
+    ) -> Result<(CommandLock, T), Ticket> {
         let named = (!target.key.is_empty()).then_some(target.key.as_str());
         ticket.retarget(named, GateMode::Shared);
         let rrid = ticket
@@ -1339,15 +1539,19 @@ impl McpSession {
         // Unbounded but filed: the session mutex is held across a shared gate
         // hold only by brief resolves and forks and by a close bounded by
         // HOST_CLOSE_TIMEOUT, since exclusive dispatch excludes this hold.
-        if !ticket.wait(Phase::WaitingSession, still()).await {
+        let Some(kept) = ticket.wait(Phase::WaitingSession, still()).await else {
             return Err(ticket);
-        }
+        };
         ticket.advance(Phase::Holding);
-        Ok(CommandLock::Scoped {
-            _shared: shared,
-            _rrid: rrid,
-            _claim: ticket,
-        })
+        Ok((
+            CommandLock::Scoped {
+                _shared: shared,
+                _rrid: rrid,
+                _claim: ticket,
+                loads,
+            },
+            kept,
+        ))
     }
 
     /// The registry gate in shared mode. Exclusive requests never queue on it
@@ -1419,9 +1623,9 @@ impl McpSession {
             let target = ticket
                 .wait(Phase::WaitingResolve, self.scope_key(rrid))
                 .await;
-            let still = async || self.scope_key(rrid).await == target;
-            match self.scoped_attempt(ticket, &target, still).await {
-                Ok(held) => return held,
+            let still = async || (self.scope_key(rrid).await == target).then_some(());
+            match self.scoped_attempt(ticket, &target, None, still).await {
+                Ok((held, ())) => return held,
                 Err(back) => ticket = back,
             }
         }
@@ -1430,10 +1634,10 @@ impl McpSession {
     /// The per-RRID lock `scoped_lock(rrid)` takes.
     ///
     /// Interned under the session mutex, which every load and unload holds, so
-    /// only a key naming a loaded template enters `rrid_locks`. An unloaded
-    /// name gets an ephemeral lock instead — the body resolves next and
-    /// refuses — so distinct bogus strings cannot grow the map; the empty
-    /// fallback stays a single fixed entry.
+    /// a key is in `rrid_locks` only while it names a loaded template or a
+    /// load of it runs. An unloaded name gets an ephemeral lock instead — the
+    /// body resolves next and refuses — so distinct bogus strings cannot grow
+    /// the map; the empty fallback stays a single fixed entry.
     async fn scope_key(&self, rrid: Option<&str>) -> TemplateKey {
         let session = self.session.lock().await;
         let (key, known) = match rrid {
@@ -1517,6 +1721,7 @@ impl McpSession {
         if self.kind == SessionKind::Handle {
             self.closed.store(true, Ordering::Release);
         }
+        self.retired.store(true, Ordering::SeqCst);
         // Armed before the preamble, as in `unlock_after_abort`: the
         // mutex-taking preamble must be inside the budget too.
         let deadline = Instant::now() + timeout;
@@ -1590,8 +1795,7 @@ impl McpSession {
     /// display writing into it.
     pub(crate) fn call_display(&self) -> (CommandPromptDisplay, SharedBuf) {
         let buf = SharedBuf::with_limit(self.max_output_bytes);
-        let display = CommandPromptDisplay::with_sink(Box::new(buf.clone()), ColorMode::Never);
-        (display, buf)
+        (display_into(&buf), buf)
     }
 
     /// A per-call fork of `canonical` writing to `display`, with `cancel`
@@ -1648,14 +1852,28 @@ impl McpSession {
         cancel: Option<CancellationToken>,
         ran_under: Option<&ScopeSlot>,
     ) -> Result<String, McpCommandError> {
+        // Per-call output isolation: overlapping calls never share stdout.
+        let call_buf = SharedBuf::with_limit(self.max_output_bytes);
+        let call_cancel = cancel.clone().unwrap_or_default();
         // Taken *before* touching the session, so same-RRID and unscoped calls
         // serialise and canonical-session commands drain in-flight per-RRID work.
-        let lock = self.command_lock(registry, name, argv).await?;
+        let (lock, fork) = self
+            .command_lock_forking(registry, name, argv, Some((&call_buf, &call_cancel)))
+            .await?;
+        let claim_id = lock.claim_id();
+        let loading = match &lock {
+            CommandLock::Scoped { loads, .. } => loads.clone(),
+            _ => None,
+        };
+        // Held to the end of the call, or until a cancelled call is dropped.
+        let hold = CallHold {
+            session: self,
+            lock: Some(lock),
+            loads: loading.clone(),
+        };
+        let lock = hold.lock.as_ref().expect("held until the hold drops");
 
-        // Per-call output isolation: overlapping calls never share stdout.
-        let (call_display, call_buf) = self.call_display();
-
-        let result = match &lock {
+        let result = match lock {
             // Concurrent path. The fork *shares* the reports' per-entry locks and
             // the canonical mutex is not held across the dispatch, so
             // different-RRID calls run in parallel and a slow session-level call
@@ -1672,10 +1890,13 @@ impl McpSession {
                     .get(name)
                     .expect("shared/scoped lock implies a resolvable command")
                     .clone();
-                let mut call_session = {
-                    let session = self.session.lock().await;
-                    self.call_fork(&session, call_display, cancel.clone().unwrap_or_default())
-                };
+                let mut call_session = fork.expect("a shared hold comes with its fork");
+                if loading.is_some() {
+                    // On no template, so the load claims no sibling's entry
+                    // while it waits for TeReGen.
+                    let _ = call_session.activate("");
+                    call_session.set_load_publisher(self.load_publisher());
+                }
                 record_scope(ran_under, || {
                     call_scope(registry, &call_session, name, argv)
                 });
@@ -1700,7 +1921,7 @@ impl McpSession {
             // `try_lock_owned` in `activate`. Each call re-establishes its own.
             CommandLock::Exclusive(..) => {
                 let mut session = self.session.lock().await;
-                let prev_display = std::mem::replace(&mut session.display, call_display);
+                let prev_display = std::mem::replace(&mut session.display, display_into(&call_buf));
                 // Installed unconditionally rather than swapped-and-restored, for
                 // the same self-healing reason as the scoped path above.
                 session.set_cancel_token(cancel.clone().unwrap_or_default());
@@ -1714,6 +1935,7 @@ impl McpSession {
                 result
             }
         };
+        drop(hold);
 
         // The sink already bounded the output at write time, discarding overflow
         // before it was ever buffered; if it dropped anything, append the notice
@@ -1741,7 +1963,7 @@ impl McpSession {
                 let (stderr, exit_code) = match &err {
                     EngineError::Parse { message, .. } => (message.clone(), 2),
                     EngineError::Command(CommandError::TemplateBusy(rrid)) => {
-                        (self.busy_text(&err, rrid, Some(lock.claim_id())), 1)
+                        (self.busy_text(&err, rrid, Some(claim_id)), 1)
                     }
                     other => (other.to_string(), 1),
                 };
@@ -1858,7 +2080,7 @@ impl McpSession {
     /// [`resolve_command_templates`], applying the command's own
     /// [`Scope`](mtui_core::Scope) against the loaded set), so the two match.
     /// Only [`CallScope::Templates`] pins a job; the caller keeps the
-    /// single-job path otherwise. [`command_lock`](Self::command_lock) gates
+    /// single-job path otherwise. [`command_lock_forking`](Self::command_lock_forking) gates
     /// on the same [`addresses_template`] predicate, so the two resolvers
     /// cannot disagree.
     pub(crate) async fn resolve_call_scope(
@@ -2554,6 +2776,17 @@ fn session_busy(text: String) -> McpCommandError {
     }
 }
 
+/// The template `argv` loads ([`Command::loaded_target`]), if it parses.
+fn loaded_target(command: &dyn Command, argv: &[String]) -> Option<String> {
+    let matches = command_parser(command).try_get_matches_from(argv).ok()?;
+    command.loaded_target(&matches)
+}
+
+/// A display writing into `buf`.
+fn display_into(buf: &SharedBuf) -> CommandPromptDisplay {
+    CommandPromptDisplay::with_sink(Box::new(buf.clone()), ColorMode::Never)
+}
+
 /// The RRID an exclusive `name`/`argv` call names, for the lock view: its
 /// `rrid`/`template` argument, or `load_template`'s `-a`/`-k`.
 fn exclusive_target(registry: &Registry, name: &str, argv: &[String]) -> Option<String> {
@@ -2598,6 +2831,27 @@ impl McpSession {
             .expect("a fresh session")
             .instance = instance;
         session
+    }
+
+    /// Awaits the installed fork hook, if any.
+    async fn run_fork_hook(&self) {
+        let hook = self.fork_hook.lock().expect("fork hook poisoned").clone();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// The holds `name`/`argv` takes, without a fork.
+    async fn command_lock(
+        &self,
+        registry: &Registry,
+        name: &str,
+        argv: &[String],
+    ) -> Result<CommandLock, McpCommandError> {
+        Ok(self
+            .command_lock_forking(registry, name, argv, None)
+            .await?
+            .0)
     }
 
     /// The gate in shared mode with no lock-view entry, for probes.
@@ -7347,6 +7601,718 @@ mod tests {
             3,
             "every tick before completion attempted a send (40/80/120ms)"
         );
+    }
+
+    /// A maintenance document for `id`, as TeReGen serves it.
+    fn served_document(id: &str) -> String {
+        format!(
+            r#"{{
+                "schema_version": "1.0", "id": "{id}", "kind": "maintenance",
+                "workflow": "obs", "generated_at": "2026-01-01T00:00:00Z",
+                "verdict": null, "comment": null,
+                "people": {{"testers": [], "reviewer": {{"name": null}}}},
+                "update": {{"packager": "p", "source_packages": ["a"], "origin": {{}},
+                           "products": [{{"name": "n", "version": "v", "archs": ["x86_64"]}}],
+                           "patches": [{{"id": "1", "title": "t"}}]}},
+                "install": {{"repository": "http://x/", "targets": [{{
+                    "product": "n", "version": "v", "arch": "x86_64",
+                    "repository": "http://x/r", "binaries": {{"a": "1-1.x86_64"}}
+                }}], "test_platforms": []}},
+                "issues": {{}}, "testing": {{}},
+                "review": {{
+                    "source": {{"new_version_or_package": false,
+                               "all_tracked_issues_documented": true,
+                               "untracked_changes": false, "comment": null}},
+                    "build_log": {{"test_suite_present": false, "test_suite_sufficient": false,
+                                  "test_suite_passed": null, "comment": null}}
+                }}
+            }}"#
+        )
+    }
+
+    /// A TeReGen serving `rrid`'s document and the shipped schema, and a
+    /// session config pointing at it with its own template dir.
+    async fn teregen_serving(rrid: &str) -> (wiremock::MockServer, tempfile::TempDir, Config) {
+        use wiremock::matchers::{method, path};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path(format!("/reports/{rrid}")))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_string(served_document(rrid))
+                    .insert_header("etag", "\"fixture\""),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/schema"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_string(mtui_types::report_document::SCHEMA_JSON),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().expect("template dir");
+        let mut config = test_config();
+        config.teregen_api_v2 = server.uri();
+        config.template_dir = dir.path().to_path_buf();
+        (server, dir, config)
+    }
+
+    /// Waits until job `id`'s request holds its locks.
+    async fn await_job_holding(sess: &McpSession, id: &str) {
+        for _ in 0..400 {
+            let holding = sess.lock_view().as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|r| r["job"] == id && r["state"] == "holding")
+            });
+            if holding {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("job {id} never held its locks");
+    }
+
+    /// Loading a template the session does not hold yet goes ahead while
+    /// another template's background job keeps running.
+    #[tokio::test]
+    async fn a_new_template_loads_while_a_background_job_runs() {
+        let (_teregen, _dir, config) = teregen_serving(RRID_B).await;
+        let sess = session(config);
+        seed_one_template(&sess, RRID_A).await;
+        let registry = registry_with(Probe::forever("park_probe"));
+        let ids = sess
+            .start_jobs(Arc::clone(&registry), "park_probe", Vec::new())
+            .await
+            .expect("start_jobs succeeds");
+        await_job_holding(&sess, &ids[0]).await;
+
+        let out = sess
+            .run_command(
+                &registry,
+                "load_template",
+                &["-k".to_owned(), RRID_B.to_owned()],
+            )
+            .await
+            .expect("the load is not refused");
+
+        assert!(out.contains(&format!("loaded {RRID_B} (")), "{out}");
+        {
+            let canonical = sess.session().lock().await;
+            assert_eq!(canonical.templates.rrids(), [RRID_A, RRID_B]);
+            assert_eq!(canonical.templates.active_rrid(), Some(RRID_B));
+        }
+        let job = sess
+            .job_status_wait(&ids[0], Duration::ZERO)
+            .await
+            .expect("the job exists");
+        assert_eq!(job.state, JobState::Running);
+        sess.job_cancel(&ids[0]).await.expect("cancel answers");
+    }
+
+    /// A slow foreground call holding the gate shared, not a job, does not
+    /// keep a load of a template not loaded yet out either.
+    #[tokio::test]
+    async fn a_new_template_loads_while_a_foreground_call_holds_the_gate() {
+        let (_teregen, _dir, config) = teregen_serving(RRID_B).await;
+        let sess = session(config);
+        seed_one_template(&sess, RRID_A).await;
+        let registry = registry_with(Probe::forever("park_probe").session_level());
+        let parked = AbortOnDrop(tokio::spawn({
+            let sess = Arc::clone(&sess);
+            let registry = Arc::clone(&registry);
+            async move {
+                Caller::tool("park_probe")
+                    .scope(sess.run_command(&registry, "park_probe", &[]))
+                    .await
+            }
+        }));
+        await_lock_row(&sess, |r| {
+            r["tool"] == "park_probe" && r["gate"] == "shared" && r["state"] == "holding"
+        })
+        .await;
+
+        sess.run_command(&registry, "load_template", &load_argv(RRID_B))
+            .await
+            .expect("the load is not refused");
+
+        assert!(sess.session().lock().await.templates.contains(RRID_B));
+        assert!(!parked.0.is_finished(), "the foreground call still runs");
+    }
+
+    /// A TeReGen answering `rrid`'s document only after `delay`.
+    async fn slow_teregen(
+        rrid: &str,
+        delay: Duration,
+    ) -> (wiremock::MockServer, tempfile::TempDir, Config) {
+        use wiremock::matchers::{method, path};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path(format!("/reports/{rrid}")))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_string(served_document(rrid))
+                    .insert_header("etag", "\"fixture\"")
+                    .set_delay(delay),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/schema"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_string(mtui_types::report_document::SCHEMA_JSON),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().expect("template dir");
+        let mut config = test_config();
+        config.teregen_api_v2 = server.uri();
+        config.template_dir = dir.path().to_path_buf();
+        (server, dir, config)
+    }
+
+    /// Waits until `server` has received a request.
+    async fn await_request(server: &wiremock::MockServer) {
+        for _ in 0..400 {
+            if !server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the load never asked TeReGen");
+    }
+
+    /// A close while a load waits for TeReGen leaves nothing behind: the load
+    /// fails instead of adding a template no teardown would reach.
+    #[tokio::test]
+    async fn a_close_during_a_load_leaves_no_template_behind() {
+        let (server, _dir, config) = slow_teregen(RRID_B, Duration::from_millis(500)).await;
+        let sess = session(config);
+        let load = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            async move {
+                sess.run_command(&register_all(), "load_template", &load_argv(RRID_B))
+                    .await
+            }
+        });
+        await_request(&server).await;
+
+        assert!(sess.close().await, "nothing to tear down yet");
+        let err = load.await.expect("joins").expect_err("the load is refused");
+
+        assert!(
+            err.stderr.contains("closed") && err.stderr.contains(RRID_B),
+            "{}",
+            err.stderr
+        );
+        let mut canonical = sess.session().lock().await;
+        assert!(
+            canonical.templates.is_empty(),
+            "{:?}",
+            canonical.templates.rrids()
+        );
+        assert!(
+            canonical.take_teardown_units().is_empty(),
+            "no host attached"
+        );
+    }
+
+    /// A load dropped while it waits for TeReGen, as a client disconnect
+    /// drops its call, leaves no per-RRID lock behind.
+    #[tokio::test]
+    async fn a_load_dropped_mid_fetch_leaves_no_template_lock_behind() {
+        let (server, _dir, config) = slow_teregen(RRID_B, Duration::from_secs(30)).await;
+        let sess = session(config);
+        let load = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            async move {
+                sess.run_command(&register_all(), "load_template", &load_argv(RRID_B))
+                    .await
+            }
+        });
+        await_request(&server).await;
+        assert!(sess.rrid_locks.lock().unwrap().contains_key(RRID_B));
+
+        load.abort();
+        assert!(load.await.expect_err("aborted").is_cancelled());
+
+        assert!(!sess.rrid_locks.lock().unwrap().contains_key(RRID_B));
+    }
+
+    /// Prints the templates the session it runs on holds; session-level when
+    /// `shared`, so it takes the gate shared with no template lock.
+    struct ForkTemplates {
+        name: &'static str,
+        shared: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl mtui_core::Command for ForkTemplates {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn scope(&self) -> mtui_core::Scope {
+            if self.shared {
+                mtui_core::Scope::Single
+            } else {
+                mtui_core::Scope::Active
+            }
+        }
+
+        fn reads_resolved_report(&self) -> bool {
+            !self.shared
+        }
+
+        async fn call(
+            &self,
+            session: &mut Session,
+            _args: &clap::ArgMatches,
+        ) -> mtui_core::CommandResult {
+            let rrids = session.templates.rrids().join(",");
+            session.display.println(&rrids);
+            Ok(())
+        }
+    }
+
+    /// Runs `probe` with `argv` while a load of `RRID_B` publishes the moment
+    /// the call takes the hold its fork is built in: the publish queues on
+    /// that hold and lands as soon as it is released. Returns the probe's
+    /// output, after checking the publish did land.
+    async fn run_with_a_publish_queued_on_the_fork_hold(
+        probe: ForkTemplates,
+        argv: &[String],
+    ) -> String {
+        use mtui_testreport::{ObsReport, TestReport};
+        use mtui_types::RequestReviewID;
+
+        let sess = session(test_config());
+        seed_one_template(&sess, RRID_A).await;
+        let mut report = ObsReport::new(test_config());
+        report.base_mut().rrid = Some(RequestReviewID::parse(RRID_B).unwrap());
+        let entry: ReportEntry = Arc::new(Mutex::new(Box::new(report)));
+        let queued: Arc<StdMutex<Option<JoinHandle<bool>>>> = Arc::new(StdMutex::new(None));
+        let publish = sess.load_publisher();
+        *sess.fork_hook.lock().unwrap() = Some(Arc::new({
+            let queued = Arc::clone(&queued);
+            move || {
+                let (publish, entry, queued) = (
+                    Arc::clone(&publish),
+                    Arc::clone(&entry),
+                    Arc::clone(&queued),
+                );
+                Box::pin(async move {
+                    if queued.lock().unwrap().is_some() {
+                        return;
+                    }
+                    let mut publishing = publish.publish(RRID_B.to_owned(), entry);
+                    // One poll queues it on the held session mutex, ahead of
+                    // any later hold; the spawned task keeps its place.
+                    let first = tokio::time::timeout(Duration::ZERO, &mut publishing).await;
+                    assert!(first.is_err(), "the publish landed inside the hold");
+                    *queued.lock().unwrap() = Some(tokio::spawn(publishing));
+                })
+            }
+        }));
+        let name = probe.name;
+        let registry = registry_with(probe);
+
+        let out = sess.run_command(&registry, name, argv).await.expect("runs");
+
+        let publishing = queued.lock().unwrap().take().expect("the hook fired");
+        assert!(publishing.await.expect("joins"), "the publish was refused");
+        assert!(sess.session().lock().await.templates.contains(RRID_B));
+        out
+    }
+
+    /// A template published while a scoped call confirms its plan does not
+    /// reach that call's fork: the fork is built in the hold that confirms
+    /// the plan, so it holds only templates the plan saw.
+    #[tokio::test]
+    async fn a_publish_racing_a_scoped_call_stays_out_of_its_fork() {
+        let probe = ForkTemplates {
+            name: "fork_templates_probe",
+            shared: false,
+        };
+        let out = run_with_a_publish_queued_on_the_fork_hold(
+            probe,
+            &["-T".to_owned(), RRID_A.to_owned()],
+        )
+        .await;
+        assert_eq!(out.trim(), RRID_A);
+    }
+
+    /// The same for a session-level call: its fork is built in the hold it
+    /// takes for it, not in a later one a publish could precede.
+    #[tokio::test]
+    async fn a_publish_racing_a_shared_call_stays_out_of_its_fork() {
+        let probe = ForkTemplates {
+            name: "fork_templates_shared_probe",
+            shared: true,
+        };
+        let out = run_with_a_publish_queued_on_the_fork_hold(probe, &[]).await;
+        assert_eq!(out.trim(), RRID_A);
+    }
+
+    fn load_argv(rrid: &str) -> Vec<String> {
+        vec!["-k".to_owned(), rrid.to_owned()]
+    }
+
+    /// Waits until the lock view has a row `matches` selects.
+    async fn await_lock_row(sess: &McpSession, matches: impl Fn(&serde_json::Value) -> bool) {
+        for _ in 0..400 {
+            if sess
+                .lock_view()
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(&matches))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("no such lock row: {}", sess.lock_view());
+    }
+
+    /// A load of a template not loaded yet takes that template's lock and the
+    /// gate shared; a reload of a loaded one stays exclusive.
+    #[tokio::test]
+    async fn only_a_load_of_a_template_not_loaded_yet_skips_the_exclusive_gate() {
+        let sess = session(Config::default());
+        seed_one_template(&sess, RRID_A).await;
+        let registry = register_all();
+
+        let reload = sess
+            .command_lock(&registry, "load_template", &load_argv("S:M:1:1"))
+            .await;
+        assert!(matches!(reload, Ok(CommandLock::Exclusive(..))));
+        drop(reload);
+
+        let load = sess
+            .command_lock(&registry, "load_template", &load_argv("S:M:2:2"))
+            .await
+            .expect("not refused");
+        assert!(
+            matches!(&load, CommandLock::Scoped { loads: Some(r), .. } if r == RRID_B),
+            "the short spelling is canonical, so it keys the same lock"
+        );
+        let view = sess.lock_view();
+        assert_eq!(
+            (&view[0]["rrid"], &view[0]["gate"], &view[0]["state"]),
+            (
+                &serde_json::json!(RRID_B),
+                &serde_json::json!("shared"),
+                &serde_json::json!("holding")
+            ),
+            "{view}"
+        );
+    }
+
+    /// Two loads of one new template run one after the other, and the second,
+    /// finding it loaded, reloads it under the exclusive gate.
+    #[tokio::test]
+    async fn a_second_load_of_a_template_waits_and_then_reloads_it_exclusively() {
+        let sess = session(Config::default());
+        let registry = register_all();
+        let first = sess
+            .command_lock(&registry, "load_template", &load_argv(RRID_B))
+            .await
+            .expect("first load");
+
+        let second = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            let registry = register_all();
+            async move {
+                sess.command_lock(&registry, "load_template", &load_argv(RRID_B))
+                    .await
+                    .map(|lock| matches!(lock, CommandLock::Exclusive(..)))
+            }
+        });
+        await_lock_row(&sess, |r| {
+            r["rrid"] == RRID_B && r["state"] == "waiting_template"
+        })
+        .await;
+        seed_one_template(&sess, RRID_B).await;
+        drop(first);
+
+        assert!(
+            second.await.expect("joins").expect("not refused"),
+            "the second load must see the first's template and go exclusive"
+        );
+    }
+
+    /// `unload` of a template mid-load waits for the load, which holds the
+    /// gate shared, and `session_info`'s lock view shows it waiting.
+    #[tokio::test]
+    async fn an_unload_waits_for_a_load_of_the_same_template_in_flight() {
+        let sess = session(Config::default());
+        let registry = register_all();
+        let load = sess
+            .command_lock(&registry, "load_template", &load_argv(RRID_B))
+            .await
+            .expect("load");
+
+        let unload = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            let registry = register_all();
+            async move {
+                sess.command_lock(&registry, "unload", &[RRID_B.to_owned()])
+                    .await
+                    .map(|lock| matches!(lock, CommandLock::Exclusive(..)))
+            }
+        });
+        sess.await_exclusive_waiter().await;
+        assert!(!unload.is_finished(), "the unload ran under the load");
+        let view = sess.lock_view();
+        assert!(
+            view.as_array()
+                .is_some_and(|rows| rows.iter().any(|r| r["tool"] == "unload"
+                    && r["gate"] == "exclusive"
+                    && r["state"] == "waiting_gate"
+                    && r["elapsed_s"].is_u64())),
+            "{view}"
+        );
+        seed_one_template(&sess, RRID_B).await;
+        drop(load);
+
+        assert!(unload.await.expect("joins").expect("not refused"));
+    }
+
+    /// A call on a template that joined the session mid-load waits for the
+    /// load to end.
+    #[tokio::test]
+    async fn a_call_on_a_template_mid_load_waits_for_the_load() {
+        let sess = session(Config::default());
+        let registry = register_all();
+        let load = sess
+            .command_lock(&registry, "load_template", &load_argv(RRID_B))
+            .await
+            .expect("load");
+        seed_one_template(&sess, RRID_B).await;
+
+        let call = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            let registry = register_all();
+            async move {
+                let argv = ["-T".to_owned(), RRID_B.to_owned()];
+                sess.command_lock(&registry, "list_hosts", &argv)
+                    .await
+                    .map(|lock| matches!(lock, CommandLock::Scoped { loads: None, .. }))
+            }
+        });
+        await_lock_row(&sess, |r| {
+            r["tool"] == "list_hosts" && r["state"] == "waiting_template"
+        })
+        .await;
+        assert!(!call.is_finished());
+        drop(load);
+
+        assert!(call.await.expect("joins").expect("not refused"));
+    }
+
+    /// A load that fails leaves no per-RRID lock behind for the RRID.
+    #[tokio::test]
+    async fn a_failed_load_leaves_no_template_lock_behind() {
+        let server = wiremock::MockServer::start().await;
+        let dir = tempfile::tempdir().expect("template dir");
+        let mut config = test_config();
+        config.teregen_api_v2 = server.uri();
+        config.template_dir = dir.path().to_path_buf();
+        let sess = session(config);
+        let registry = register_all();
+
+        let err = sess
+            .run_command(&registry, "load_template", &load_argv(RRID_B))
+            .await
+            .expect_err("nothing to load");
+        assert!(err.stderr.contains("could not load"), "{}", err.stderr);
+        assert!(!sess.rrid_locks.lock().unwrap().contains_key(RRID_B));
+        assert!(sess.session().lock().await.templates.is_empty());
+    }
+
+    /// A load waits for the session mutex an exclusive dispatch holds for its
+    /// whole run no longer than an exclusive call waits for the gate.
+    #[tokio::test(start_paused = true)]
+    async fn a_load_behind_an_exclusive_dispatch_is_refused_as_busy() {
+        let sess = session(Config::default());
+        let registry = registry_with(Probe::forever("park_probe"));
+        let _parked = AbortOnDrop(tokio::spawn({
+            let sess = Arc::clone(&sess);
+            let registry = Arc::clone(&registry);
+            async move {
+                Caller::tool("park_probe")
+                    .scope(sess.run_command(&registry, "park_probe", &[]))
+                    .await
+            }
+        }));
+        await_lock_row(&sess, |r| {
+            r["tool"] == "park_probe" && r["gate"] == "exclusive" && r["state"] == "holding"
+        })
+        .await;
+
+        let err = tokio::time::timeout(
+            GATE_EXCLUSIVE_WAIT * 2,
+            sess.run_command(&registry, "load_template", &load_argv(RRID_B)),
+        )
+        .await
+        .expect("the load is not left waiting")
+        .expect_err("the load is refused");
+
+        assert!(
+            err.stderr
+                .starts_with("session busy: the session stayed held for 60s; held by: park_probe"),
+            "{}",
+            err.stderr
+        );
+    }
+
+    /// A load dropped while it waits for the gate, before it holds anything,
+    /// leaves no per-RRID lock behind.
+    #[tokio::test]
+    async fn a_load_dropped_behind_an_exclusive_hold_leaves_no_template_lock_behind() {
+        const RRID: &str = "SUSE:Maintenance:77:1";
+        let sess = session(Config::default());
+        let exclusive = sess.exclusive_lock().await.expect("exclusive");
+        let load = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            async move {
+                sess.run_command(&register_all(), "load_template", &load_argv(RRID))
+                    .await
+            }
+        });
+        await_lock_row(&sess, |r| r["rrid"] == RRID && r["state"] == "waiting_gate").await;
+        assert!(sess.rrid_locks.lock().unwrap().contains_key(RRID));
+
+        load.abort();
+        assert!(load.await.expect_err("aborted").is_cancelled());
+        drop(exclusive);
+
+        assert!(sess.rrid_locks.lock().unwrap().is_empty());
+    }
+
+    /// The per-RRID lock is forgotten only when nothing else holds it.
+    #[test]
+    fn a_held_template_lock_is_not_forgotten() {
+        let sess = session(Config::default());
+        let held = sess.lock_for(RRID_B);
+
+        sess.forget_idle_lock(RRID_B);
+        let kept = sess.rrid_locks.lock().unwrap().get(RRID_B).map(Arc::clone);
+        assert!(kept.is_some_and(|lock| Arc::ptr_eq(&lock, &held)));
+
+        drop(held);
+        sess.forget_idle_lock(RRID_B);
+        assert!(!sess.rrid_locks.lock().unwrap().contains_key(RRID_B));
+    }
+
+    /// A load dropped while a second load waits on its template's lock leaves
+    /// that lock in place, so a third load queues behind the second.
+    #[tokio::test]
+    async fn a_load_dropped_with_a_second_waiting_keeps_the_third_behind_it() {
+        let (server, _dir, config) = slow_teregen(RRID_B, Duration::from_secs(30)).await;
+        let sess = session(config);
+        let first = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            async move {
+                sess.run_command(&register_all(), "load_template", &load_argv(RRID_B))
+                    .await
+            }
+        });
+        await_request(&server).await;
+        let second = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            async move {
+                sess.command_lock(&register_all(), "load_template", &load_argv(RRID_B))
+                    .await
+            }
+        });
+        let waiting =
+            |r: &serde_json::Value| r["rrid"] == RRID_B && r["state"] == "waiting_template";
+        await_lock_row(&sess, waiting).await;
+
+        first.abort();
+        assert!(first.await.expect_err("aborted").is_cancelled());
+        let second = second.await.expect("joins").expect("not refused");
+        let third = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            async move {
+                sess.command_lock(&register_all(), "load_template", &load_argv(RRID_B))
+                    .await
+                    .map(|_| ())
+            }
+        });
+        await_lock_row(&sess, waiting).await;
+        assert!(!third.is_finished());
+        drop(second);
+
+        third.await.expect("joins").expect("not refused");
+    }
+
+    /// While a load waits for TeReGen it holds no other template's entry, so
+    /// calls on the templates already loaded are not refused as busy.
+    #[tokio::test]
+    async fn a_load_waiting_for_teregen_holds_no_sibling_entry() {
+        use wiremock::matchers::{method, path};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path(format!("/reports/{RRID_B}")))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_string(served_document(RRID_B))
+                    .insert_header("etag", "\"fixture\"")
+                    .set_delay(Duration::from_millis(500)),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/schema"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_string(mtui_types::report_document::SCHEMA_JSON),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().expect("template dir");
+        let mut config = test_config();
+        config.teregen_api_v2 = server.uri();
+        config.template_dir = dir.path().to_path_buf();
+        let sess = session(config);
+        seed_one_template(&sess, RRID_A).await;
+        let a_entry = sess
+            .session()
+            .lock()
+            .await
+            .templates
+            .handle(RRID_A)
+            .expect("A");
+
+        let load = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            async move {
+                sess.run_command(&register_all(), "load_template", &load_argv(RRID_B))
+                    .await
+            }
+        });
+        for _ in 0..400 {
+            if !server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!load.is_finished(), "the load still waits for TeReGen");
+        assert!(a_entry.try_lock().is_ok(), "the load holds A's entry");
+        load.await.expect("joins").expect("loads");
     }
 }
 

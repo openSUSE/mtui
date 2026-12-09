@@ -770,6 +770,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- `mtui-mcp`: `load_template` of a template the session does not hold yet
+  no longer waits for the whole session, so calls on other templates, a
+  background job or a slow `list_refhosts` alike, cannot keep it refused
+  with `session busy: …`. It takes only that template's lock: it runs
+  alongside every other call, a second load of the same template waits for
+  it and then reloads it, and a call on the template waits until its hosts
+  are connected. A reload, `unload` and the other exclusive calls still wait
+  for every running call. A load running when the session closes fails and
+  releases the pool claims and hosts it attached, so it cannot leave a
+  template, its hosts and its pool claims behind that no teardown reaches.
 - `list_refhosts --free` no longer runs for minutes over dead or slow
   hosts. The whole probe now stops after `[connection] probe_timeout`
   (seconds, default 30), each host gets one connect attempt of at most 10 s

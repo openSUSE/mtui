@@ -118,6 +118,17 @@ impl TemplateRegistry {
         }
     }
 
+    /// Inserts `entry`, a report registered elsewhere, under `rrid`, sharing it.
+    /// Refuses (`false`) when `rrid` is empty or already loaded, so a live entry
+    /// is never replaced without its teardown.
+    pub(crate) fn adopt(&mut self, rrid: &str, entry: ReportEntry) -> bool {
+        if rrid.is_empty() || self.entries.contains_key(rrid) {
+            return false;
+        }
+        self.entries.insert(rrid.to_owned(), entry);
+        true
+    }
+
     /// Inserts `report`, first tearing down any report already loaded under the
     /// same RRID.
     ///
@@ -326,6 +337,24 @@ pub(crate) mod tests {
         target_with(host, |c| {
             c.with_default(CommandLog::new("", "ok", "", 0, 0))
         })
+    }
+
+    /// Adopting never replaces a loaded entry, nor registers the null report.
+    #[test]
+    fn adopt_refuses_a_loaded_rrid_and_the_empty_one() {
+        let mut reg = TemplateRegistry::new(Config::default());
+        let entry = || -> ReportEntry {
+            Arc::new(Mutex::new(fake_report("SUSE:Maintenance:1:1", &[], "")))
+        };
+        let first = entry();
+        assert!(reg.adopt("SUSE:Maintenance:1:1", Arc::clone(&first)));
+        assert!(!reg.adopt("SUSE:Maintenance:1:1", entry()));
+        assert!(Arc::ptr_eq(
+            &reg.handle("SUSE:Maintenance:1:1").unwrap(),
+            &first
+        ));
+        assert!(!reg.adopt("", entry()));
+        assert_eq!(reg.len(), 1);
     }
 
     #[tokio::test]

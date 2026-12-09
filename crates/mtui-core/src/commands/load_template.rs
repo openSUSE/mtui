@@ -60,6 +60,13 @@ impl Command for LoadTemplate {
         true
     }
 
+    fn loaded_target(&self, args: &ArgMatches) -> Option<String> {
+        let raw = args
+            .get_one::<String>("auto")
+            .or_else(|| args.get_one::<String>("kernel"))?;
+        UpdateID::parse(raw).ok().map(|update| update.to_string())
+    }
+
     /// The newly loaded template must become active unconditionally, even with
     /// another one already active.
     fn repoints_active(&self) -> bool {
@@ -155,6 +162,7 @@ impl Command for LoadTemplate {
             .map_err(|e| match e {
                 LoadStopped::Cancelled(e) => load_cancelled(&update, e),
                 LoadStopped::Busy(rrid) => CommandError::TemplateBusy(rrid),
+                closed @ LoadStopped::Closed(_) => CommandError::Other(closed.to_string()),
             })?;
         if loaded.is_empty() {
             return Err(CommandError::Other(match reason {
@@ -550,6 +558,58 @@ mod tests {
             session.detached_hosts(rrid).is_empty(),
             "a reload must not keep the earlier load's retained logs"
         );
+    }
+
+    #[test]
+    fn loaded_target_is_the_canonical_rrid_it_names() {
+        let target = |argv: &[&str]| LoadTemplate.loaded_target(&matches(&LoadTemplate, argv));
+        assert_eq!(
+            target(&["-a", "S:M:1:2"]).as_deref(),
+            Some("SUSE:Maintenance:1:2")
+        );
+        assert_eq!(
+            target(&["-k", "SUSE:Maintenance:3:4"]).as_deref(),
+            Some("SUSE:Maintenance:3:4")
+        );
+        assert_eq!(target(&["-k", "not-an-rrid"]), None);
+    }
+
+    /// A load on a fork hands the publisher the very entry it registered, so
+    /// the hosts it connects next land in the session the fork came from.
+    #[tokio::test]
+    async fn a_load_with_a_publisher_hands_it_the_registered_entry() {
+        use std::sync::Arc;
+
+        let (mut canonical, _buf) = empty_session();
+        let tmp = tempfile::tempdir().unwrap();
+        let rrid = "SUSE:Maintenance:24993:275518";
+        canonical.config.template_dir = tmp.path().to_path_buf();
+        let _teregen = serving(&mut canonical, rrid, "maintenance").await;
+        let mut fork = canonical.fork_for_call(crate::display::CommandPromptDisplay::with_sink(
+            Box::new(std::io::sink()),
+            crate::display::ColorMode::Never,
+        ));
+        let publisher = Arc::new(crate::commands::testkit::TestPublisher {
+            accept: true,
+            ..Default::default()
+        });
+        fork.set_load_publisher(publisher.clone());
+
+        let args = matches(&LoadTemplate, &["-k", rrid]);
+        LoadTemplate.run(&mut fork, &args).await.unwrap();
+
+        let mut published = std::mem::take(&mut *publisher.published.lock().unwrap());
+        assert_eq!(published.len(), 1);
+        let (name, entry, _) = published.remove(0);
+        assert_eq!(name, rrid);
+        let registered = fork.templates.handle(rrid).expect("registered on the fork");
+        assert!(std::sync::Arc::ptr_eq(&entry, &registered));
+        assert!(
+            !canonical.templates.contains(rrid),
+            "only the publisher adopts"
+        );
+        assert!(canonical.adopt_template(rrid, entry));
+        assert_eq!(canonical.templates.active_rrid(), Some(rrid));
     }
 
     #[test]

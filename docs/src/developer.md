@@ -101,6 +101,8 @@ The trait has just **two required methods**; everything else has a default:
 | `reads_resolved_report` | `fn reads_resolved_report(&self) -> bool` | `true` — `false` on a `Scope::Single` command exempts it from the claim refusal and drops `-T` |
 | `skip_hostless_templates` | `fn skip_hostless_templates(&self) -> bool` | `true` |
 | `includes_detached_hosts` | `fn includes_detached_hosts(&self) -> bool` | `false` — `true` counts retained removed-host logs as ownership of a named `-t` host |
+| `unloaded_target` | `fn unloaded_target(&self, args: &ArgMatches) -> Option<String>` | `None` — `Some` names an update the invocation reads without loading it |
+| `loaded_target` | `fn loaded_target(&self, args: &ArgMatches) -> Option<String>` | `None` — `Some` names the template the invocation loads; a load of one not loaded yet skips the exclusive MCP gate |
 | `repoints_active` | `fn repoints_active(&self) -> bool` | `false` — `true` keeps the active-template move the body made |
 | `configure` | `fn configure(&self, cmd: clap::Command) -> clap::Command` | identity (no args) |
 | `complete` | `fn complete(&self, session: &Session, text: &str, line: &str) -> Vec<String>` | `Vec::new()` |

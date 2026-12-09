@@ -342,10 +342,23 @@ Each session serialises its calls with two kinds of lock. A call on one
 template takes that template's lock, then the session's registry gate shared:
 calls on different templates run in parallel, calls on the same template run
 one after another. A call that addresses no template takes the gate shared
-only. `load_template`, `unload`, `regenerate`, the setters and a fan-out over
-several templates take the gate exclusively, so they wait for every running
-call on the session to end.
+only. `load_template` of a loaded template (a reload), `unload`,
+`regenerate`, the setters and a fan-out over several templates take the
+gate exclusively, so they wait for every running call on the session to
+end.
 
+- `load_template` of a template the session does not hold yet takes that
+  template's lock, then the gate shared, so it runs alongside every other
+  call, background jobs included. A running exclusive call holds the whole
+  session, so the load waits for it at most 60 seconds and is then refused
+  with `session busy: the session stayed held for 60s; held by: …`. The
+  template joins the session once TeReGen has sent it, before its hosts
+  connect; a call on it waits for the load to end. A second load of the same
+  template waits for the first and then reloads it, exclusively. If the
+  session begins to close while the load runs, the load fails with `the
+  session closed while loading <RRID>`: before the template joins the
+  session it connects no host, and after that it releases the pool claims
+  and disconnects the hosts it attached.
 - A call waiting for a busy template holds no gate while it waits.
 - An exclusive call never makes other calls wait for it: while it waits, new
   calls on the session keep running. It retries for at most 60 seconds and is
@@ -966,8 +979,8 @@ and nothing is written there.
   takes no template lock: like a session-level command it takes the registry
   gate shared, so a call scoped to one loaded template does not hold it up,
   but a call that holds the session exclusively, or is queued to — a fan-out
-  `update` over several loaded templates, `load_template`, `add_host` with
-  nothing loaded — delays it. It is audited under the RRID it reads, and
+  `update` over several loaded templates, a reload of a loaded template,
+  `add_host` with nothing loaded — delays it. It is audited under the RRID it reads, and
   refuses `template`/`all_templates` alongside it. The id must parse as an
   RRID whose maintenance component is letters, digits, `.`, `_` and `-` only.
 - `show_update_repos` with `check: true` fetches the repository of each of
@@ -1749,8 +1762,8 @@ adds a `note` saying the published copy does not include them (or, when the
 loaded report is busy, that this is unknown); local files not yet uploaded are
 not tracked. A client cancel stops the call at its next request. Each call
 briefly locks the session to read its config and that flag, so a call that
-holds the session exclusively (a fan-out `update`, `load_template`,
-`add_host` with nothing loaded) delays it until it ends. These tools take no
+holds the session exclusively (a fan-out `update`, a reload of a loaded
+template, `add_host` with nothing loaded) delays it until it ends. These tools take no
 registry gate. Short server strings (`id`, `kind`,
 `workflow`, `generated_at`, a file's `name` and `dir`) come back as one printable line, as error text does;
 section `data` and file `content` are returned as stored and may contain
@@ -1960,8 +1973,8 @@ the one the call ran under, so a call that waited for a `load_template` names
 the template it then ran on.
 
 Host names on a record are **best-effort**: they are empty when the session is
-busy with an exclusive background job (a backgrounded `load_template` or
-`add_host`), because a record write never waits on the work it
+busy with an exclusive background job (a backgrounded reload of a loaded
+template, or `add_host`), because a record write never waits on the work it
 records; `rrids` are always recorded.
 
 **`[mcp] audit_log_max_bytes`** (default 256 MiB) bounds the sink: the first
