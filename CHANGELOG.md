@@ -10,6 +10,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `report_check` warns `fix-evidence-one-build` when a `FIXED` issue's
+  comment quotes `{{log:}}` blocks that all ran on one side of the host's
+  `update`: none on the update, or none on the released build (or after a
+  rollback). mtui now records in each host's command log where its `update`
+  ran the patch and where a `downgrade` (the update's rollback included)
+  succeeded, and a block's build is read from that; a patch that timed out,
+  lost the host or found nothing to patch, and a failed downgrade, leave the
+  host on the build it was on. Only the local copy is judged, and only when
+  every block of the issue matches this session's command log; any other
+  block's build is unknown and the issue is not judged. The warning counts in
+  `commit`'s and `export`'s `report_check` line; the `report_check` MCP tool
+  gains no field.
+
 - `approve` and `reject` on OBS recover from a review accept/decline that
   timed out: mtui re-reads the user's review on the request. Applied, the
   command succeeds and first prints `OBS answered slowly: …`. Still pending,

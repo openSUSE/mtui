@@ -11,9 +11,10 @@ use mtui_datasources::teregen::{
 };
 use mtui_testreport::{CollectError, has_install_log, is_install_log_name};
 use mtui_types::Workflow;
+use mtui_types::hostlog::Build;
 use mtui_types::report_document::check::{Finding, FindingCode, Tally, check, install_log_finding};
 use mtui_types::report_document::lint::{LintPolicy, QuotedBlock, lint, quoted_blocks, same_host};
-use mtui_types::report_document::{ReportDocument, Verdict};
+use mtui_types::report_document::{IssueStatus, ReportDocument, Verdict};
 use serde::Serialize;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
@@ -478,6 +479,8 @@ fn protocol_findings(
         None => Default::default(),
     };
     let mut findings = Vec::new();
+    // The build of each block that matches its entry; `None` for any other.
+    let mut builds: BTreeMap<&str, Vec<Option<Build>>> = BTreeMap::new();
     let mut by_host: BTreeMap<&str, Vec<&QuotedBlock>> = BTreeMap::new();
     let mut skipped: BTreeMap<(&str, NotCompared), Vec<&QuotedBlock>> = BTreeMap::new();
     for b in &quoted {
@@ -517,6 +520,9 @@ fn protocol_findings(
         }
         blocks.compared += mine.len();
         for (b, judgement) in judged {
+            let build =
+                matches!(judgement, Some((Quote::Matches, _))).then(|| log.build_of(b.entry - 1));
+            builds.entry(b.pointer.as_str()).or_default().push(build);
             let mismatch = |why: String| {
                 Finding::new(
                     FindingCode::LogMismatch,
@@ -559,6 +565,9 @@ fn protocol_findings(
         }
     }
     for ((host, reason), mine) in skipped {
+        for b in &mine {
+            builds.entry(b.pointer.as_str()).or_default().push(None);
+        }
         blocks.skip(mine.len(), reason);
         findings.push(Finding::new(
             FindingCode::LogUnverified,
@@ -566,7 +575,57 @@ fn protocol_findings(
             reason.finding(host, mine.len()),
         ));
     }
+    findings.extend(build_findings(doc, &builds));
     Ok((findings, blocks))
+}
+
+/// `fix-evidence-one-build`: a `FIXED` issue whose comment quotes blocks
+/// that all matched this session's protocol, none of them run on the update
+/// or none on another build. A block of unknown build could be the missing
+/// one, so an issue quoting one is not judged.
+fn build_findings(
+    doc: &ReportDocument,
+    builds: &BTreeMap<&str, Vec<Option<Build>>>,
+) -> Vec<Finding> {
+    const WHERE: &str = "(after a host's `update` and before any `downgrade` in this session)";
+    const ASK: &str = "quote the reproducer on the released build and on the update";
+    let mut out = Vec::new();
+    for (key, issue) in &doc.issues {
+        if issue.status.0 != Some(IssueStatus::Fixed) {
+            continue;
+        }
+        // An issue key holds no `/` or `~`, so the pointer needs no escaping.
+        let pointer = format!("/issues/{key}/comment");
+        let Some(Some(known)) = builds
+            .get(pointer.as_str())
+            .map(|seen| seen.iter().copied().collect::<Option<BTreeSet<Build>>>())
+        else {
+            continue;
+        };
+        let n = builds[pointer.as_str()].len();
+        let message = if !known.contains(&Build::Update) {
+            let seen: Vec<&str> = known.iter().map(|b| b.as_str()).collect();
+            let noun = if seen.len() == 1 { "build" } else { "builds" };
+            format!(
+                "FIXED, but none of its {n} quoted block(s) ran on the update {WHERE}: they ran \
+                 on the {} {noun}; {ASK}",
+                seen.join(" and ")
+            )
+        } else if known.len() == 1 {
+            format!(
+                "FIXED, but all {n} of its quoted block(s) ran on the update {WHERE}, none on \
+                 the released build or after a rollback; {ASK}"
+            )
+        } else {
+            continue;
+        };
+        out.push(Finding::new(
+            FindingCode::FixEvidenceOneBuild,
+            pointer,
+            message,
+        ));
+    }
+    out
 }
 
 /// The outcome to print: every error is listed before any warning is left
@@ -653,7 +712,7 @@ fn text_lines(o: &Outcome) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use mtui_types::fixtures::{MAINTENANCE_OBS, MAXIMAL};
-    use mtui_types::hostlog::CommandLog;
+    use mtui_types::hostlog::{Build, CommandLog};
     use serde_json::{Value, json};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1418,8 +1477,9 @@ mod tests {
         session_with_log(doc, protocol()).await
     }
 
-    /// A session whose one host, [`HOST`], ran `ran`.
-    async fn with_log(ran: Vec<CommandLog>) -> (Session, Buffer) {
+    /// A session whose one host, [`HOST`], ran `ran`, each `(n, build)` of
+    /// `marks` marked before entry `n` ran, or after the last when past it.
+    async fn with_marked_log(ran: Vec<CommandLog>, marks: &[(usize, Build)]) -> (Session, Buffer) {
         use mtui_hosts::{MockConnection, Target};
         use mtui_types::enums::TargetState;
         let conn = ran.iter().cloned().fold(MockConnection::new(HOST), |c, e| {
@@ -1427,8 +1487,16 @@ mod tests {
         });
         let target = Target::with_connection(HOST, TargetState::Enabled, Box::new(conn));
         let (mut s, buf) = crate::commands::testkit::session_with_targets(RRID, vec![target]);
-        for e in ran {
+        let host = [HOST.to_owned()];
+        let len = ran.len();
+        for (i, e) in ran.into_iter().enumerate() {
+            for (_, build) in marks.iter().filter(|(n, _)| *n == i + 1) {
+                s.targets_mut().mark_build(&host, *build);
+            }
             s.targets_mut().run(e.command.as_str()).await;
+        }
+        for (_, build) in marks.iter().filter(|(n, _)| *n > len) {
+            s.targets_mut().mark_build(&host, *build);
         }
         (s, buf)
     }
@@ -1439,7 +1507,16 @@ mod tests {
         doc: &Value,
         ran: Vec<CommandLog>,
     ) -> (Session, Buffer, tempfile::TempDir) {
-        let (mut s, buf) = with_log(ran).await;
+        session_with_marked_log(doc, ran, &[]).await
+    }
+
+    /// [`session_with_log`] over [`with_marked_log`].
+    async fn session_with_marked_log(
+        doc: &Value,
+        ran: Vec<CommandLog>,
+        marks: &[(usize, Build)],
+    ) -> (Session, Buffer, tempfile::TempDir) {
+        let (mut s, buf) = with_marked_log(ran, marks).await;
         let base = s.metadata_mut().base_mut();
         base.document = Some(parse(&doc.to_string()));
         base.workflow = Workflow::Manual;
@@ -1505,6 +1582,180 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    const ISSUE: &str = "/issues/bsc#1234567/comment";
+
+    /// [`finished_manual`] whose issue has `status` and quotes the protocol
+    /// entries `entries`; one past the protocol quotes entry 1 under its number.
+    fn issue_quoting(status: &str, entries: &[usize]) -> Value {
+        let ran = protocol();
+        let blocks: Vec<String> = entries
+            .iter()
+            .map(|&n| quoted(n, ran.get(n - 1).unwrap_or(&ran[0])))
+            .collect();
+        let mut v = finished_manual();
+        let issue = &mut v["issues"]["bsc#1234567"];
+        issue["status"] = json!(status);
+        issue["comment"] = json!(format!("Reproduced.\n\n{}\n", blocks.join("\n\n")));
+        v
+    }
+
+    /// The `fix-evidence-one-build` findings of a local check of `doc`, its
+    /// host's protocol marked with `marks`.
+    async fn one_build(doc: &Value, marks: &[(usize, Build)]) -> Vec<Value> {
+        let (mut s, buf, _wd) = session_with_marked_log(doc, protocol(), marks).await;
+        let _ = run(&mut s, &["--json"]).await;
+        let out = json_out(&buf);
+        out["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["code"] == "fix-evidence-one-build")
+            .cloned()
+            .collect()
+    }
+
+    fn one_build_finding(message: &str) -> Vec<Value> {
+        vec![json!({
+            "code": "fix-evidence-one-build",
+            "severity": "warning",
+            "pointer": ISSUE,
+            "message": message,
+        })]
+    }
+
+    const NO_UPDATE_RUN: &str = "FIXED, but none of its 2 quoted block(s) ran on the update \
+        (after a host's `update` and before any `downgrade` in this session): they ran on the \
+        released build; quote the reproducer on the released build and on the update";
+
+    /// Blocks run before the host's update, or on a host never updated in
+    /// this session, show only the released build. Mutation caught: the rule
+    /// deleted, or reading the entry after the one named.
+    #[tokio::test]
+    async fn a_fixed_issue_quoting_only_the_released_build_warns() {
+        let doc = issue_quoting("FIXED", &[1, 2]);
+        assert_eq!(
+            one_build(&doc, &[(3, Build::Update)]).await,
+            one_build_finding(NO_UPDATE_RUN)
+        );
+        assert_eq!(one_build(&doc, &[]).await, one_build_finding(NO_UPDATE_RUN));
+    }
+
+    /// Mutation caught: an update block read as a pair on its own.
+    #[tokio::test]
+    async fn a_fixed_issue_quoting_only_the_update_warns() {
+        let doc = issue_quoting("FIXED", &[1, 2]);
+        assert_eq!(
+            one_build(&doc, &[(1, Build::Update)]).await,
+            one_build_finding(
+                "FIXED, but all 2 of its quoted block(s) ran on the update (after a host's \
+                 `update` and before any `downgrade` in this session), none on the released \
+                 build or after a rollback; quote the reproducer on the released build and on \
+                 the update"
+            )
+        );
+    }
+
+    /// The entry right after the update's mark runs on the update, the one
+    /// before it on the released build. Mutations caught: the rule firing on
+    /// a pair, or the boundary off by one either way.
+    #[tokio::test]
+    async fn a_released_and_an_update_block_are_a_pair() {
+        let marks = [(2, Build::Update)];
+        let (mut s, buf, _wd) =
+            session_with_marked_log(&issue_quoting("FIXED", &[1, 2]), protocol(), &marks).await;
+        run(&mut s, &["--json"]).await.unwrap();
+        assert_eq!(json_out(&buf)["findings"], json!([]));
+        assert_eq!(
+            one_build(&issue_quoting("FIXED", &[1]), &marks).await,
+            one_build_finding(&NO_UPDATE_RUN.replace("its 2", "its 1"))
+        );
+        assert_eq!(
+            one_build(&issue_quoting("FIXED", &[2]), &marks).await,
+            one_build_finding(
+                "FIXED, but all 1 of its quoted block(s) ran on the update (after a host's \
+                 `update` and before any `downgrade` in this session), none on the released \
+                 build or after a rollback; quote the reproducer on the released build and on \
+                 the update"
+            )
+        );
+    }
+
+    /// After a downgrade a block runs on the rolled-back build: beside an
+    /// update block it is a pair, beside a released one it is not. Mutation
+    /// caught: a rolled-back block read as the update.
+    #[tokio::test]
+    async fn a_rolled_back_block_pairs_only_with_the_update() {
+        let marks = [(2, Build::Update), (3, Build::RolledBack)];
+        assert_eq!(
+            one_build(&issue_quoting("FIXED", &[2, 3]), &marks).await,
+            Vec::<Value>::new()
+        );
+        assert_eq!(
+            one_build(&issue_quoting("FIXED", &[1, 3]), &marks).await,
+            one_build_finding(&NO_UPDATE_RUN.replace(
+                "released build; quote",
+                "released and rolled back builds; quote"
+            ))
+        );
+    }
+
+    /// Mutation caught: the status check dropped.
+    #[tokio::test]
+    async fn an_issue_not_fixed_is_not_judged() {
+        let doc = issue_quoting("NOT_FIXED", &[1, 2]);
+        assert_eq!(
+            one_build(&doc, &[(3, Build::Update)]).await,
+            Vec::<Value>::new()
+        );
+    }
+
+    /// A block not matched to this session's protocol ran on a build nobody
+    /// knows, so the issue is not judged. Mutation caught: the unknown block
+    /// skipped instead of stopping the rule.
+    #[tokio::test]
+    async fn an_issue_with_a_block_of_unknown_build_is_not_judged() {
+        let doc = issue_quoting("FIXED", &[1, 9]);
+        assert_eq!(
+            one_build(&doc, &[(3, Build::Update)]).await,
+            Vec::<Value>::new()
+        );
+        let doc = issue_quoting("FIXED", &[1]);
+        assert_eq!(
+            one_build(&doc, &[(3, Build::Update)]).await.len(),
+            1,
+            "the same issue without the unknown block is judged"
+        );
+    }
+
+    /// The server copy is never compared with the protocol, so no block's
+    /// build is known. Mutation caught: judging the server copy's blocks.
+    #[tokio::test]
+    async fn the_server_copy_is_not_judged_for_builds() {
+        let doc = issue_quoting("FIXED", &[1, 2]);
+        let (mut s, buf, _wd) =
+            session_with_marked_log(&doc, protocol(), &[(3, Build::Update)]).await;
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            ResponseTemplate::new(200).set_body_string(doc.to_string()),
+        )
+        .await;
+        artifacts(json!([])).mount(&server).await;
+        s.config.teregen_api_v2 = server.uri();
+        let _ = run(&mut s, &["--source", "server", "--json"]).await;
+        let out = json_out(&buf);
+        assert_eq!(out["source"], "server", "{out}");
+        assert!(
+            out["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|f| f["code"] != "fix-evidence-one-build"),
+            "{out}"
+        );
+        assert_eq!(out["log_blocks"]["not_compared"], 6, "{out}");
     }
 
     /// Mutation caught: reading an entry past the end of the log as clean.

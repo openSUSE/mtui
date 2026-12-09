@@ -1031,6 +1031,20 @@ and nothing is written there.
   naming the host, the reason and how many blocks, so `commit`'s count
   shows it. The `server` copy is never compared. The reply says how many
   blocks were not compared and why, and never reads that as clean.
+  `fix-evidence-one-build` (a warning, local copy only) reads which build
+  each compared block ran on: mtui records in each host's log where its
+  `update` ran the patch and where a `downgrade`, the update's rollback
+  included, succeeded (a patch that timed out, lost the host or found nothing
+  to patch, and a failed downgrade, move no host to another build, though a
+  patch that failed its check still counts as run until the rollback), so an
+  entry before the host's first update
+  (or on a host this session never updated) ran on the released build, one
+  after it on the update, and one after a downgrade on the rolled-back build,
+  until a later update. It warns on an issue with status `FIXED` whose
+  comment quotes blocks none of which ran on the update, or all of which did,
+  so no released and update pair is quoted. An issue quoting a block that was
+  not compared or did not match its entry, or any block on the `server`
+  copy, is not judged: its build is unknown.
   Warnings on either copy, in the evidence fields, which are each issue's
   `comment` and the `comment` of `testing.install` and `testing.regression`
   (the kernel export's block left out): `run-order` (one host's blocks

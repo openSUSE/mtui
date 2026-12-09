@@ -87,6 +87,9 @@ pub enum FindingCode {
     FlagConflict,
     /// A `FIXED` bug of a security update with no run before and after.
     FixedWithoutBeforeAfter,
+    /// A `FIXED` bug whose quoted blocks lack a run on the update or one on
+    /// another build.
+    FixEvidenceOneBuild,
     /// `reproducer` false while the L3 record names one.
     ReproducerUnclaimed,
     /// `reproducer` false while the bug's title or L3 summary names a trigger.
@@ -130,7 +133,7 @@ pub enum FindingCode {
 impl FindingCode {
     /// Every code, errors first.
     #[cfg(test)]
-    const ALL: [Self; 35] = [
+    const ALL: [Self; 36] = [
         Self::Unanswered,
         Self::MissingSection,
         Self::Contradiction,
@@ -152,6 +155,7 @@ impl FindingCode {
         Self::SlotGapAccepted,
         Self::FlagConflict,
         Self::FixedWithoutBeforeAfter,
+        Self::FixEvidenceOneBuild,
         Self::ReproducerUnclaimed,
         Self::TriggerWithoutReproducer,
         Self::NotOnHostForm,
@@ -192,6 +196,7 @@ impl FindingCode {
             | Self::SlotOwed
             | Self::FlagConflict
             | Self::FixedWithoutBeforeAfter
+            | Self::FixEvidenceOneBuild
             | Self::ReproducerUnclaimed
             | Self::TriggerWithoutReproducer
             | Self::NotOnHostForm
@@ -233,6 +238,7 @@ impl FindingCode {
             Self::SlotGapAccepted => "slot-gap-accepted",
             Self::FlagConflict => "flag-conflict",
             Self::FixedWithoutBeforeAfter => "fixed-without-before-after",
+            Self::FixEvidenceOneBuild => "fix-evidence-one-build",
             Self::ReproducerUnclaimed => "reproducer-unclaimed",
             Self::TriggerWithoutReproducer => "trigger-without-reproducer",
             Self::NotOnHostForm => "not-on-host-form",
