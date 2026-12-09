@@ -60,8 +60,8 @@ use thiserror::Error;
 
 pub use install::{Install, PlatformRef, Target, TestPlatform};
 pub use issues::{
-    Issue, IssueKey, IssueKeyParseError, IssueStatus, Issues, L3, NewIssue, Severity,
-    project_new_issues,
+    Issue, IssueKey, IssueKeyParseError, IssueStatus, Issues, L3, NewIssue, NotAFiledBugId,
+    Severity, project_new_issues,
 };
 pub use review::{
     BuildLog, BuildLogResult, BuildResult, People, Review, ReviewSource, Reviewer, SlackRef,

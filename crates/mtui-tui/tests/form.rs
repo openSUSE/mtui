@@ -514,6 +514,14 @@ fn filing_a_bug_refuses_a_bad_id_a_taken_id_an_empty_title_and_a_report_without_
     }
     assert!(!form.is_dirty());
 
+    let err = form.add_new_issue("bsc#TBD", "t", None).unwrap_err();
+    assert_eq!(err.pointer, "/new_issues");
+    assert!(
+        err.message.starts_with("\"bsc#TBD\" is not a bug id"),
+        "{err}"
+    );
+    assert!(!form.is_dirty());
+
     let mut bare = self::form(MAXIMAL);
     let err = bare.add_new_issue("bsc#1", "t", None).unwrap_err();
     assert!(err.message.contains("cannot carry"), "{err}");

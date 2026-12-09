@@ -937,6 +937,14 @@ async fn a_new_issue_write_refuses_a_pipeline_issue_a_bad_id_and_a_missing_title
     let msg = refusal(
         &session,
         "report_new_issue_write",
+        json!({"issue_id": "bsc#pending", "title": "t"}),
+    )
+    .await;
+    assert!(msg.contains("\"bsc#pending\" is not a bug id"), "{msg}");
+    assert!(!msg.contains('\n'), "{msg}");
+    let msg = refusal(
+        &session,
+        "report_new_issue_write",
         json!({"issue_id": "bsc#1"}),
     )
     .await;
