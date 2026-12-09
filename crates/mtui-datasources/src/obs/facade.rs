@@ -315,7 +315,8 @@ impl Osc {
 /// Reads the credentials for `obs_api_url` from the oscrc located like `osc`
 /// (`$OSC_CONFIG` → `$XDG_CONFIG_HOME/osc/oscrc` → `~/.oscrc`), wraps `http`
 /// in an [`ObsClient`] against `obs_api_url` with the coarse
-/// `obs_request_timeout` budget, and injects an [`ObsSignatureAuth`] signer
+/// `obs_request_timeout` budget and the `obs_write_timeout` write read
+/// timeout, and injects an [`ObsSignatureAuth`] signer
 /// for the acting user's key. The TLS posture is `http`'s, not re-derived
 /// from `config.ssl_verify`.
 fn build_client(config: &Config, http: &HttpClient) -> Result<Built, ObsError> {
@@ -330,6 +331,7 @@ fn build_client(config: &Config, http: &HttpClient) -> Result<Built, ObsError> {
         &config.obs_api_url,
         Duration::from_secs(config.obs_request_timeout),
         Arc::new(auth),
-    );
+    )
+    .with_write_timeout(Duration::from_secs(config.obs_write_timeout));
     Ok((client, credentials.user))
 }

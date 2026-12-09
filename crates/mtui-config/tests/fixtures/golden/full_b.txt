@@ -79,6 +79,7 @@ Config {
     ],
     obs_api_url: "https://obs.b.example.com",
     obs_request_timeout: 40,
+    obs_write_timeout: 41,
     notices: [],
     source: ConfigSource {
         explicit: None,

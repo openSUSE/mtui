@@ -73,6 +73,7 @@ fn config_toml_fixture_parses_all_sections() {
     // [obs]
     assert_eq!(cfg.obs_api_url, "https://api.example.de");
     assert_eq!(cfg.obs_request_timeout, 90);
+    assert_eq!(cfg.obs_write_timeout, 150);
 
     assert_eq!(cfg.fancy_reports_url, "https://qam.suse.de/reports");
 }

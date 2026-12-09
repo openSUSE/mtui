@@ -1916,3 +1916,169 @@ async fn precondition_get_rides_the_injected_clients_pooled_connection() {
         "the testreport GET opened its own connection instead of reusing the pool"
     );
 }
+
+// --------------------------------------------------------------------------- //
+// write timeout                                                                //
+// --------------------------------------------------------------------------- //
+
+/// Shorter than the shared 30 s read timeout, so only a call riding the write
+/// client can time out against [`SLOW_ANSWER`].
+const WRITE_TIMEOUT: Duration = Duration::from_millis(300);
+const SLOW_ANSWER: Duration = Duration::from_secs(3);
+
+fn write_timeout_client(server: &MockServer) -> ObsClient {
+    client_for(server).with_write_timeout(WRITE_TIMEOUT)
+}
+
+async fn mount_slow_post(server: &MockServer, url_path: &str) {
+    Mock::given(method("POST"))
+        .and(path(url_path))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("<ok/>")
+                .set_delay(SLOW_ANSWER),
+        )
+        .mount(server)
+        .await;
+}
+
+/// The write gave up after [`WRITE_TIMEOUT`]: on the shared client it would
+/// have waited out [`SLOW_ANSWER`] and succeeded.
+fn assert_write_timed_out<T: std::fmt::Debug>(result: Result<T, ObsError>) {
+    let msg = result
+        .expect_err("the slow write must time out")
+        .to_string();
+    assert!(msg.contains("(read timeout)"), "{msg}");
+}
+
+#[tokio::test]
+async fn comment_reads_with_the_write_timeout() {
+    let api = MockServer::start().await;
+    mount_slow_post(&api, "/comments/request/56789").await;
+    assert_write_timed_out(qam::comment(&write_timeout_client(&api), &rrid(), "hi").await);
+}
+
+#[tokio::test]
+async fn assign_reads_with_the_write_timeout() {
+    let api = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/request/70000"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(request_xml("review", "")))
+        .mount(&api)
+        .await;
+    mount_slow_post(&api, "/request/70000").await;
+    assert_write_timed_out(
+        qam::assign(
+            &write_timeout_client(&api),
+            "http://unused",
+            &pi_rrid(),
+            USER,
+            &["qam-sle".to_owned()],
+            false,
+        )
+        .await,
+    );
+}
+
+#[tokio::test]
+async fn unassign_reads_with_the_write_timeout() {
+    let api = MockServer::start().await;
+    mount_assigned_request(&api).await;
+    mount_slow_post(&api, "/request/56789").await;
+    assert_write_timed_out(qam::unassign(&write_timeout_client(&api), &rrid(), USER, &[]).await);
+}
+
+#[tokio::test]
+async fn reject_reason_write_reads_with_the_write_timeout() {
+    let api = MockServer::start().await;
+    let teregen = MockServer::start().await;
+    mount_get_request(&api, request_xml("review", "")).await;
+    mount_document(&teregen, document(Some("FAILED"), Some("broken"))).await;
+    let attr_path = "/source/SUSE:Maintenance:1/_attribute/MAINT:RejectReason";
+    Mock::given(method("GET"))
+        .and(path(attr_path))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<attributes/>"))
+        .mount(&api)
+        .await;
+    mount_slow_post(&api, attr_path).await;
+    assert_write_timed_out(
+        qam::reject(
+            &write_timeout_client(&api),
+            &v2_for(&teregen),
+            "http://unused",
+            &rrid(),
+            USER,
+            &[],
+            "not_fixed",
+            "",
+        )
+        .await,
+    );
+}
+
+/// Reads keep the shared timeout: a GET slower than the write timeout still
+/// answers. Mutation caught: routing reads through the write client.
+#[tokio::test]
+async fn reads_do_not_ride_the_write_timeout() {
+    let api = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/request/56789"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("<request/>")
+                .set_delay(WRITE_TIMEOUT * 3),
+        )
+        .mount(&api)
+        .await;
+    let body = write_timeout_client(&api)
+        .get("request/56789", &[])
+        .await
+        .expect("a read is not cut by the write timeout");
+    assert_eq!(body, "<request/>");
+}
+
+#[tokio::test]
+async fn decline_reads_with_the_write_timeout() {
+    let api = MockServer::start().await;
+    let teregen = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/request/70000"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(request_xml("review", "")))
+        .mount(&api)
+        .await;
+    mount_slow_post(&api, "/request/70000").await;
+    assert_write_timed_out(
+        qam::reject(
+            &write_timeout_client(&api),
+            &v2_for(&teregen),
+            "http://unused",
+            &pi_rrid(),
+            USER,
+            &[],
+            "not_fixed",
+            "",
+        )
+        .await,
+    );
+}
+
+#[tokio::test]
+async fn accept_reads_with_the_write_timeout() {
+    let api = MockServer::start().await;
+    let teregen = MockServer::start().await;
+    mount_assigned_request(&api).await;
+    mount_document(&teregen, document(Some("PASSED"), None)).await;
+    mount_slow_post(&api, "/request/56789").await;
+    assert_write_timed_out(
+        qam::approve(
+            &write_timeout_client(&api),
+            &v2_for(&teregen),
+            "http://unused",
+            &rrid(),
+            USER,
+            &[],
+            None,
+        )
+        .await,
+    );
+}

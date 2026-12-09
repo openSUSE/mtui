@@ -454,11 +454,13 @@ pub(crate) struct McpSection {
 ///   `~/.oscrc`); there is no mtui-side path option.
 /// * `request_timeout` is a **coarse** budget checked *between* a native
 ///   operation's HTTP calls, not a mid-call hard kill.
+/// * `write_timeout` is the read timeout of a single state-changing call.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct ObsSection {
     pub api_url: Option<String>,
     pub request_timeout: Option<u64>,
+    pub write_timeout: Option<u64>,
 }
 
 /// Raw, deserialised view of a single TOML document. Every field is optional, so
@@ -557,6 +559,7 @@ impl RawConfig {
         take!(mcp, put_dirs);
         take!(obs, api_url);
         take!(obs, request_timeout);
+        take!(obs, write_timeout);
     }
 }
 
@@ -800,6 +803,9 @@ pub struct Config {
     /// Coarse wall-clock budget (seconds) for a whole native OBS operation,
     /// checked *between* its HTTP calls. Default 180.
     pub obs_request_timeout: u64,
+    /// Read timeout (seconds) of one state-changing OBS call (review
+    /// accept/decline, assign, comment); reads keep the shared 30 s. Default 120.
+    pub obs_write_timeout: u64,
 
     /// What loading the files ignored: an unknown key or table (named, never
     /// its value) and an unread legacy `~/.mtuirc`. `config show` prints them.
@@ -879,6 +885,7 @@ impl Default for Config {
             mcp_put_dirs: Vec::new(),
             obs_api_url: "https://api.suse.de".to_owned(),
             obs_request_timeout: 180,
+            obs_write_timeout: 120,
             notices: Vec::new(),
             source: ConfigSource::default(),
         }
@@ -1160,6 +1167,11 @@ impl Config {
                 "obs_request_timeout",
                 d.obs_request_timeout
             ),
+            obs_write_timeout: validated_positive!(
+                raw.obs.write_timeout,
+                "obs_write_timeout",
+                d.obs_write_timeout
+            ),
             notices: d.notices,
             source: d.source,
         }
@@ -1213,6 +1225,7 @@ pub(crate) mod tests {
         assert_eq!(c.openqa_instance_baremetal, "http://openqa.qam.suse.cz");
         assert_eq!(c.obs_api_url, "https://api.suse.de");
         assert_eq!(c.obs_request_timeout, 180);
+        assert_eq!(c.obs_write_timeout, 120);
     }
 
     #[test]
@@ -1222,12 +1235,14 @@ pub(crate) mod tests {
             [obs]
             api_url = "https://api.opensuse.org"
             request_timeout = 90
+            write_timeout = 300
             "#,
         )
         .unwrap();
         let c = Config::from_raw(raw);
         assert_eq!(c.obs_api_url, "https://api.opensuse.org");
         assert_eq!(c.obs_request_timeout, 90);
+        assert_eq!(c.obs_write_timeout, 300);
     }
 
     #[test]
@@ -1245,6 +1260,7 @@ pub(crate) mod tests {
             [obs]
             api_url = "not-a-url"
             request_timeout = 0
+            write_timeout = 0
             "#,
         )
         .unwrap();
@@ -1252,6 +1268,7 @@ pub(crate) mod tests {
         let d = Config::default();
         assert_eq!(c.obs_api_url, d.obs_api_url);
         assert_eq!(c.obs_request_timeout, d.obs_request_timeout);
+        assert_eq!(c.obs_write_timeout, d.obs_write_timeout);
     }
 
     #[test]

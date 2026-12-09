@@ -10,6 +10,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `[obs] write_timeout` (seconds, default 120) sets how long an OBS call
+  that changes state waits for its answer: the review accept/decline behind
+  `approve` and `reject`, the reject-reason update, `assign`, `unassign` and
+  `comment`. They used to give up after the 30 s every call reads with, so a
+  slow IBS failed `reject` with `read timeout`; reads keep 30 s.
 - `report_artifact_put` attaches a file to the report on TeReGen as a
   reproducer, such as a crafted input or the source of a probe compiled on a
   reference host: `--host <h> --path <p>` reads it from a host over SFTP, as

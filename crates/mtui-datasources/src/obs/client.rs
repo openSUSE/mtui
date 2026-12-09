@@ -13,6 +13,9 @@
 //!   calls; the `[obs] request_timeout` deadline is checked *before* each one.
 //!   There is no safe in-process mid-call hard kill, so the budget bounds the
 //!   operation between hops rather than aborting a call in flight.
+//! * **State-changing calls read longer.** [`post_write`](ObsClient::post_write)
+//!   rides its own client with the `[obs] write_timeout` read timeout, since a
+//!   slow OBS may still apply a write the shared 30 s timeout gave up on.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -106,6 +109,16 @@ fn error_summary(body: &str) -> String {
     summary.trim().to_owned()
 }
 
+/// The default read timeout of [`ObsClient::post_write`] (`[obs] write_timeout`).
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Which client a hop rides.
+#[derive(Clone, Copy)]
+enum Hop {
+    Read,
+    Write,
+}
+
 /// A thin OBS API client over one shared, authenticated HTTP transport.
 ///
 /// One thin wrapper per operation over a shared transport: the constructor
@@ -118,6 +131,7 @@ pub struct ObsClient {
     api_url: String,
     auth: Arc<dyn ObsAuth>,
     deadline: Instant,
+    write_timeout: Duration,
 }
 
 impl ObsClient {
@@ -126,7 +140,8 @@ impl ObsClient {
     ///
     /// `http` is the caller's shared client, so concurrent operations share one
     /// connection pool. A trailing `/` is stripped from `api_url` and the coarse
-    /// deadline is `now + request_timeout`.
+    /// deadline is `now + request_timeout`. Writes read with
+    /// [`DEFAULT_WRITE_TIMEOUT`] until [`with_write_timeout`](Self::with_write_timeout).
     #[must_use]
     pub fn with_http(
         http: HttpClient,
@@ -139,6 +154,23 @@ impl ObsClient {
             api_url: api_url.trim_end_matches('/').to_owned(),
             auth,
             deadline: Instant::now() + request_timeout,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
+        }
+    }
+
+    /// The read timeout of every [`post_write`](Self::post_write).
+    #[must_use]
+    pub fn with_write_timeout(mut self, write_timeout: Duration) -> Self {
+        self.write_timeout = write_timeout;
+        self
+    }
+
+    /// The client a hop rides: the shared one for reads, the transport's
+    /// write client for writes.
+    fn client_for(&self, hop: Hop) -> Result<reqwest::Client, ObsError> {
+        match hop {
+            Hop::Read => Ok(self.http.inner().clone()),
+            Hop::Write => Ok(self.http.writer(self.write_timeout)?),
         }
     }
 
@@ -171,10 +203,13 @@ impl ObsClient {
     /// Build a fresh request builder for `url` with the standard OBS headers and
     /// optional body. `auth` is deliberately *not* applied: the first request
     /// goes out unauthenticated and the retry attaches the signed header itself.
-    fn builder(&self, method: &Method, url: &str, body: Option<&str>) -> RequestBuilder {
-        let mut builder = self
-            .http
-            .inner()
+    fn builder(
+        client: &reqwest::Client,
+        method: &Method,
+        url: &str,
+        body: Option<&str>,
+    ) -> RequestBuilder {
+        let mut builder = client
             .request(method.clone(), url)
             .header("Accept", "application/xml");
         if let Some(body) = body {
@@ -211,17 +246,20 @@ impl ObsClient {
         path: &str,
         params: &[(&str, String)],
         body: Option<&str>,
+        hop: Hop,
     ) -> Result<String, ObsError> {
         let url = self.url(path, params);
         self.check_budget(&url)?;
+        let client = self.client_for(hop)?;
 
         tracing::debug!("OBS {method} {}", sanitize_url(&url));
         let response = self
-            .send(&method, &url, self.builder(&method, &url, body))
+            .send(&method, &url, Self::builder(&client, &method, &url, body))
             .await?;
 
         let response = if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            self.retry_signed(&method, &url, body, response).await?
+            self.retry_signed(&client, &method, &url, body, response)
+                .await?
         } else {
             response
         };
@@ -236,6 +274,7 @@ impl ObsClient {
     /// surface as an [`ObsError::Api`]. A signer error propagates (fail-closed).
     async fn retry_signed(
         &self,
+        client: &reqwest::Client,
         method: &Method,
         url: &str,
         body: Option<&str>,
@@ -263,9 +302,7 @@ impl ObsClient {
         // Release the challenge response before resending.
         drop(response);
 
-        let builder = self
-            .builder(method, url, body)
-            .header("Authorization", header);
+        let builder = Self::builder(client, method, url, body).header("Authorization", header);
         self.send(method, url, builder).await
     }
 
@@ -315,7 +352,8 @@ impl ObsClient {
     /// [`ObsError::Http`] on transport failure, or [`ObsError::Api`] on a
     /// non-2xx status.
     pub async fn get(&self, path: &str, params: &[(&str, String)]) -> Result<String, ObsError> {
-        self.request(Method::GET, path, params, None).await
+        self.request(Method::GET, path, params, None, Hop::Read)
+            .await
     }
 
     /// POST `body` to `path` (relative to the API base) and return the response
@@ -332,7 +370,25 @@ impl ObsClient {
         params: &[(&str, String)],
         body: &str,
     ) -> Result<String, ObsError> {
-        self.request(Method::POST, path, params, Some(body)).await
+        self.request(Method::POST, path, params, Some(body), Hop::Read)
+            .await
+    }
+
+    /// [`post`](Self::post) for a call that changes OBS state, read with the
+    /// write timeout instead of the shared 30 s.
+    ///
+    /// # Errors
+    ///
+    /// As [`post`](Self::post), plus [`ObsError::Http`] when the write client
+    /// cannot be built.
+    pub async fn post_write(
+        &self,
+        path: &str,
+        params: &[(&str, String)],
+        body: &str,
+    ) -> Result<String, ObsError> {
+        self.request(Method::POST, path, params, Some(body), Hop::Write)
+            .await
     }
 }
 

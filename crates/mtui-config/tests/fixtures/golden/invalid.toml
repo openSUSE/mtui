@@ -58,6 +58,7 @@ put_dirs = ["relative/dir", "", "/srv/ok"]
 [obs]
 api_url = "obs"
 request_timeout = 0
+write_timeout = 0
 
 [lint]
 accepted_gap_arches = ["x 86", 3]
