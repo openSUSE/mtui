@@ -8,7 +8,9 @@
 
 use std::collections::BTreeSet;
 
-use mtui_types::report_document::{ReportDocument, Section, SectionWriteError, null_pointers};
+use mtui_types::report_document::{
+    IssueKey, IssueKeyParseError, ReportDocument, Section, SectionWriteError, null_pointers,
+};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -523,7 +525,8 @@ impl Form {
     /// # Errors
     ///
     /// Refused when the report has no `new_issues` list, `id` breaks the
-    /// pattern, or the report already has an issue with that key.
+    /// pattern or is a placeholder ([`IssueKey::check_filable`]), or the
+    /// report already has an issue with that key.
     pub fn check_new_issue_id(&self, id: &str) -> Result<(), FieldError> {
         const POINTER: &str = "/new_issues";
         if self.work.get("new_issues").is_none() {
@@ -532,6 +535,11 @@ impl Form {
         if let Some(node) = self.root.lookup("/new_issues/0/id") {
             check(node, &Value::String(id.to_owned())).map_err(|m| refuse(POINTER, m))?;
         }
+        let key: IssueKey = id
+            .parse()
+            .map_err(|e: IssueKeyParseError| refuse(POINTER, e.to_string()))?;
+        key.check_filable()
+            .map_err(|e| refuse(POINTER, e.to_string()))?;
         if self
             .work
             .pointer("/issues")

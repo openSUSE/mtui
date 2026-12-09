@@ -604,7 +604,9 @@ Replaces one tester section with `value`.
   lacks refuses. An `issues` write must keep exactly the same issue keys; use
   `report_issue_write` for one entry. A `new_issues` write replaces the whole
   list of tester-filed bugs (`[{"id","title","comment"?}]`); an id that
-  clashes with a pipeline issue or repeats is refused.
+  clashes with a pipeline issue or repeats is refused, and so is a newly
+  filed id that is not a bug number after `bsc#`/`bnc#`/`boo#` or a Jira key
+  after `jsc#`/`ijsc#` (`bsc#pending`, `bsc#0`), naming it.
 - The whole candidate document is re-parsed against the typed schema, and a
   value carrying a key the schema would drop (an unknown key in a closed
   object, or `null` on an optional field) is refused. A refusal lists the
@@ -700,6 +702,9 @@ such a bug as an issue with `new: true`, so it also shows in `report_issue_read`
 
 - Parameters (required): `issue_id` (`bsc#…`, `bnc#…`, `boo#…`, `jsc#…` or
   `ijsc#…`), `title`. Optional: `comment`, `template`.
+- A new bug's id must be a bug number (no leading zero) after `bsc#`, `bnc#`
+  or `boo#`, a Jira key such as `PED-1234` after `jsc#` or `ijsc#`; a
+  placeholder such as `bsc#pending` or `bsc#0` is refused, naming it.
 - An existing tester-filed bug gets the new `title`/`comment` and keeps its
   reproducer and status (answer those with `report_issue_write`); an empty
   `comment` clears it. A pipeline issue is refused.
