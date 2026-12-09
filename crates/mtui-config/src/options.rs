@@ -333,7 +333,7 @@ fn default_obs_api_url() -> String {
     "https://api.suse.de".to_owned()
 }
 fn default_obs_request_timeout() -> u64 {
-    180
+    600
 }
 fn default_obs_write_timeout() -> u64 {
     120
@@ -805,7 +805,8 @@ pub struct Config {
     /// so there is no mtui-side path option. Default `https://api.suse.de`.
     pub obs_api_url: String,
     /// Coarse wall-clock budget (seconds) for a whole native OBS operation,
-    /// checked *between* its HTTP calls. Default 180.
+    /// checked *between* its HTTP calls; it also bounds the retries of a
+    /// timed-out review accept/decline. Default 600.
     pub obs_request_timeout: u64,
     /// Read timeout (seconds) of one state-changing OBS call (review
     /// accept/decline, assign, comment); reads keep the shared 30 s. Default 120.
@@ -1178,7 +1179,7 @@ pub(crate) mod tests {
         assert_eq!(c.openqa_instance, "https://openqa.suse.de");
         assert_eq!(c.openqa_instance_baremetal, "http://openqa.qam.suse.cz");
         assert_eq!(c.obs_api_url, "https://api.suse.de");
-        assert_eq!(c.obs_request_timeout, 180);
+        assert_eq!(c.obs_request_timeout, 600);
         assert_eq!(c.obs_write_timeout, 120);
     }
 
