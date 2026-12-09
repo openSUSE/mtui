@@ -307,6 +307,9 @@ impl ReportDocument {
         }
         map.insert(section.as_str().to_owned(), value);
         let mut document = validated(candidate)?;
+        if section == Section::Issues {
+            self.keep_filed(&mut document);
+        }
         if section == Section::NewIssues {
             let items = document.new_issues.clone().unwrap_or_default();
             document.fold_new_issues(&items)?;
@@ -316,7 +319,7 @@ impl ReportDocument {
     }
 
     /// A copy of this document with the existing issue `issue_id` replaced by
-    /// `value`.
+    /// `value`. A tester-filed issue stays filed when `value` leaves `new` out.
     ///
     /// # Errors
     ///
@@ -333,6 +336,7 @@ impl ReportDocument {
             issues.insert(key.as_str().to_owned(), value);
         }
         let mut document = validated(candidate)?;
+        self.keep_filed(&mut document);
         document.sync_new_issues();
         Ok(document)
     }
@@ -476,6 +480,16 @@ impl ReportDocument {
             .cloned()
             .ok_or(SectionWriteError::Absent(section))?;
         self.with_section(section, section_value)
+    }
+
+    /// Keeps `new: true` on each issue this document has filed whose rewrite
+    /// in `document` left it out, so answering a filed bug does not demote it.
+    fn keep_filed(&self, document: &mut ReportDocument) {
+        for (key, issue) in &mut document.issues {
+            if issue.new.is_none() && self.issues.get(key).is_some_and(|i| i.new == Some(true)) {
+                issue.new = Some(true);
+            }
+        }
     }
 
     /// Replaces the `new: true` issues with `items`, as the server does when
@@ -1274,6 +1288,42 @@ mod tests {
         )
         .unwrap();
         held.without_new_issue("bsc#pending").unwrap();
+    }
+
+    /// Answering a filed bug with a value that leaves `new` out must not demote
+    /// it to a pipeline issue: the commit would upload it without the flag.
+    #[test]
+    fn answering_a_filed_bug_keeps_it_filed_across_commit_and_reload() {
+        let key: IssueKey = "bsc#7".parse().unwrap();
+        let filed = with_new()
+            .with_new_issue("bsc#7", "found it", None)
+            .unwrap();
+        let answer = json!({
+            "title": "found it", "reproducer": true, "status": "NOT_FIXED", "comment": "seen",
+        });
+        let mut issues = section_of(&filed, Section::Issues);
+        issues["bsc#7"] = answer.clone();
+        for answered in [
+            filed.with_issue("bsc#7", answer).unwrap(),
+            filed.with_section(Section::Issues, issues).unwrap(),
+        ] {
+            let committed = serde_json::to_string(&answered).unwrap();
+            let reloaded: ReportDocument = committed.parse().unwrap();
+            assert_eq!(reloaded.issues[&key].new, Some(true));
+            assert_eq!(*reloaded.issues[&key].reproducer, Some(true));
+            assert_view_in_sync(&reloaded);
+            reloaded.without_new_issue("bsc#7").unwrap();
+        }
+    }
+
+    /// Only a filed bug keeps the flag: an issue write leaves a pipeline issue
+    /// a pipeline issue.
+    #[test]
+    fn an_issue_write_does_not_file_a_pipeline_issue() {
+        let mut issue = section_of(&with_new(), Section::Issues)["bnc#1276308"].clone();
+        issue["status"] = json!("FIXED");
+        let after = with_new().with_issue("bnc#1276308", issue).unwrap();
+        assert_eq!(after.issues[&"bnc#1276308".parse().unwrap()].new, None);
     }
 
     #[test]
