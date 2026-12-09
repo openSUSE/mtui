@@ -1283,13 +1283,24 @@ and nothing is written there.
   whose `reproducer` is true or that the tester filed (a `new_issues`
   entry). A file is one finding, the error when any of its runs is in a
   reproducer, never a warning beside it. An attached reproducer is, on the
-  `server` copy, a `reproducers__` upload of that basename in TeReGen's
-  listing and, on the `local` copy, the copy `report_artifact_put` keeps in
-  the report's `results/`; the local check reads nothing from the server,
-  so an upload made from another machine counts on the `server` copy only,
-  and each such finding on the `local` copy says so. Files are matched by
-  basename only, so a shown or attached file of the same name counts for
-  another one.
+  `server` copy, a `reproducers__` upload in TeReGen's listing and, on the
+  `local` copy, the copy `report_artifact_put` keeps in the report's
+  `results/`; the local check reads nothing from the server, so an upload
+  made from another machine counts on the `server` copy only, and each such
+  finding on the `local` copy says so. An attachment shows a run of its own
+  basename and, unless it is a `capture`, of `<slug>.<ext>`: a scratch run
+  of `/tmp/chain.c` is shown by `bsc1234567-repro-chain.c`, so name the slug
+  after the script; a script with `-` or upper case before its first dot, or
+  with no dot, has no such name and can be shown only another way. Files
+  are matched by basename only, so a shown or attached file of the same name
+  counts for another one. Every check reads the attachments (the listing on
+  `server`, `results/` on `local`, where an unreadable directory fails the
+  check) and adds one `reproducer-name` **warning** per attachment whose name
+  breaks the `report_artifact_put` name standard or whose bug is not one of
+  the report's, naming the rule; there is no way to delete an attachment, so
+  attach it again under a conforming name. On the `server` copy, a bug the
+  loaded copy has but the server's lacks (filed, not yet committed) is
+  cleared by `commit`, and the warning says so.
 
   The workflow is the loaded template's, set at load: auto for `load_template
   -a`, switched to manual when the QEM Dashboard has no install results (or
@@ -1342,8 +1353,8 @@ and nothing is written there.
   all. `etag` is the server copy's, or for `local` the one the loaded copy
   was read or committed at, and `null` while the loaded copy has uncommitted
   edits. A server read that fails (a 404, an error status, a transport error,
-  a body that does not parse, or a failed artifact listing, read when the
-  copy records install checks or a run owes its source) fails the tool
+  a body that does not parse, or a failed artifact listing, read on every
+  `server` check) fails the tool
   naming the cause; it never answers `ok`. Without `json` the reply is the
   same as text, the summary first, as for `show_update_repos`. `json` never
   fans out, as for `show_update_repos`. With no document loaded it refuses
@@ -1352,14 +1363,24 @@ and nothing is written there.
 - `report_artifact_put` attaches a file to the report on TeReGen as a
   reproducer, such as a crafted input or the source of a probe compiled on a
   reference host. `name` is the file's path under `reproducers/`, which it may
-  begin with: `bsc1234567/probe.c` and `reproducers/bsc1234567/probe.c` are
-  one file. TeReGen keeps a report's uploads in one flat directory of
-  `[A-Za-z0-9_.-]` names, so the file is stored as
-  `reproducers__bsc1234567__probe.c`; each component holds only those
-  characters, is not empty, `.` or `..`, and neither begins nor ends with `_`
-  nor holds `__`, so two names share a stored one only through the optional
-  prefix (`reproducers` and `reproducers/reproducers` are one file). An
-  absolute name is refused. The source is exactly one of `content` (the file's
+  begin with, in the name standard
+  `<bug>/<bug>-<kind>-<slug>[-<build>][-<arch>].<ext>`:
+  `bsc1234567/bsc1234567-repro-probe.c` and
+  `reproducers/bsc1234567/bsc1234567-repro-probe.c` are one file. `bug` is
+  `bsc`, `boo` or `bnc` and digits, or `jsc` or `ijsc`, the Jira key, `_` and
+  its number (`jsc#PED-1234` is `jscPED_1234`), and must be one of the loaded
+  report's `issues` or `new_issues` (file a new bug with
+  `report_new_issue_write` first); the directory repeats it. `kind` is
+  `repro`, `input`, `config`, `capture` or `patch`; `slug` holds `a-z`, `0-9`
+  and `_`; `build` (`released` or `update`) is required on a `capture` and
+  refused on any other kind; `arch` (`x86_64`, `aarch64`, `ppc64le` or
+  `s390x`) is optional; `ext` is dot-separated letters and digits, and
+  required. No `__` may appear anywhere. A name that breaks a rule is refused,
+  naming the first rule it breaks and the standard, before anything is read;
+  so is one whose bug is not the report's, listing the report's ids, and
+  every name when no document is loaded. TeReGen keeps a report's uploads in
+  one flat directory, so the file is stored as
+  `reproducers__bsc1234567__bsc1234567-repro-probe.c`. The source is exactly one of `content` (the file's
   text) or `host` with `path` (an absolute path on that reference host, read
   over SFTP as `get` reads it, as the SSH user, often root; an unknown or
   disabled host is refused). From an MCP session the `host` source is refused

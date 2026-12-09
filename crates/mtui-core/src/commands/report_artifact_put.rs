@@ -9,6 +9,7 @@ use clap::{Arg, ArgMatches};
 use mtui_datasources::teregen::{ArtifactStored, TeregenV2, UPLOADS_DIR};
 use mtui_datasources::{MAX_API_BODY, sanitize_url};
 use mtui_testreport::RESULTS_DIR;
+use mtui_types::report_document::{IssueKey, ReportDocument};
 use thiserror::Error;
 
 use super::apicall::teregen_v2_writer;
@@ -23,7 +24,14 @@ pub(crate) const REPRODUCER_PREFIX: &str = "reproducers__";
 /// What joins the components of a stored reproducer name.
 const SEPARATOR: &str = "__";
 
-/// Why a name cannot be a reproducer's. Each `Display` is one line.
+/// The name standard, as refusals and findings quote it.
+pub(crate) const STANDARD: &str = "reproducers/<bug>/<bug>-<kind>-<slug>[-<build>][-<arch>].<ext>";
+
+const KINDS: [&str; 5] = ["repro", "input", "config", "capture", "patch"];
+const BUILDS: [&str; 2] = ["released", "update"];
+const ARCHES: [&str; 4] = ["x86_64", "aarch64", "ppc64le", "s390x"];
+
+/// Why a name breaks the reproducer name standard. Each `Display` is one line.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ReproducerNameError {
     #[error("the name is empty")]
@@ -32,23 +40,127 @@ pub enum ReproducerNameError {
     Absolute,
     #[error("the name has an empty, `.` or `..` component")]
     Traversal,
+    #[error("the name contains `__`")]
+    DoubleUnderscore,
     #[error(
-        "the component {0:?} may hold only letters, digits, `.`, `_` and `-`, and may neither \
-         begin nor end with `_` nor hold `__`"
+        "the basename names no bug (bsc, boo or bnc and digits, or jsc or ijsc, the Jira key, \
+         `_` and its number, such as jscPED_1234)"
     )]
-    Component(String),
+    NoBug,
+    #[error("no kind after the bug (repro, input, config, capture or patch)")]
+    NoKind,
+    #[error("the slug {0:?} may hold only a-z, 0-9 and `_`")]
+    Slug(String),
+    #[error(
+        "{0:?} is neither a build (released, update) nor an arch (x86_64, aarch64, ppc64le, \
+         s390x), or is out of order"
+    )]
+    Field(String),
+    #[error("the extension is missing or is not dot-separated runs of letters and digits")]
+    Extension,
+    #[error("a capture names no build (released or update)")]
+    CaptureWithoutBuild,
+    #[error("only a capture names a build")]
+    BuildNotCapture,
+    #[error("the directory differs from the bug; use {bug}/{file}")]
+    Directory { bug: String, file: String },
 }
 
-/// The artifact name of the reproducer `name`, a path under `reproducers/`
-/// (which it may begin with). Each component is kept whole and none can hold
-/// [`SEPARATOR`] or end next to one, so two names share a stored name only
-/// through the optional prefix.
-///
-/// # Errors
-///
-/// [`ReproducerNameError`] for a name that is empty, absolute, climbs out, or
-/// has a component the stored name could not keep apart.
-pub fn reproducer_artifact_name(name: &str) -> Result<String, ReproducerNameError> {
+/// A name that follows the standard: the artifact it is `stored` as and the
+/// `bug` it names.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReproducerName {
+    pub stored: String,
+    pub bug: String,
+}
+
+/// The fields of a name that follows the standard.
+struct Parsed<'a> {
+    bug: &'a str,
+    kind: &'a str,
+    slug: &'a str,
+    ext: &'a str,
+    file: &'a str,
+}
+
+/// Whether `field` is a bug as a file name spells it.
+fn is_bug(field: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if let Some(n) = ["bsc", "boo", "bnc"]
+        .iter()
+        .find_map(|p| field.strip_prefix(p))
+    {
+        return digits(n);
+    }
+    let Some(jira) = field
+        .strip_prefix("ijsc")
+        .or_else(|| field.strip_prefix("jsc"))
+    else {
+        return false;
+    };
+    jira.split_once('_').is_some_and(|(key, n)| {
+        key.starts_with(|c: char| c.is_ascii_uppercase())
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            && digits(n)
+    })
+}
+
+/// The fields of the basename `file`; the first rule it breaks otherwise.
+fn parse_basename(file: &str) -> Result<Parsed<'_>, ReproducerNameError> {
+    use ReproducerNameError as E;
+    let (stem, ext) = match file.split_once('.') {
+        Some((stem, ext)) => (stem, Some(ext)),
+        None => (file, None),
+    };
+    let mut fields = stem.split('-');
+    let bug = fields.next().filter(|f| is_bug(f)).ok_or(E::NoBug)?;
+    let kind = fields
+        .next()
+        .filter(|f| KINDS.contains(f))
+        .ok_or(E::NoKind)?;
+    let slug = fields.next().unwrap_or_default();
+    if slug.is_empty()
+        || !slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(E::Slug(slug.to_owned()));
+    }
+    let (mut build, mut arch) = (None, None);
+    for field in fields {
+        if build.is_none() && arch.is_none() && BUILDS.contains(&field) {
+            build = Some(field);
+        } else if arch.is_none() && ARCHES.contains(&field) {
+            arch = Some(field);
+        } else {
+            return Err(E::Field(field.to_owned()));
+        }
+    }
+    let ext = ext
+        .filter(|ext| {
+            ext.split('.')
+                .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        })
+        .ok_or(E::Extension)?;
+    match (kind == "capture", build.is_some()) {
+        (true, false) => return Err(E::CaptureWithoutBuild),
+        (false, true) => return Err(E::BuildNotCapture),
+        _ => {}
+    }
+    Ok(Parsed {
+        bug,
+        kind,
+        slug,
+        ext,
+        file,
+    })
+}
+
+/// The fields of `name`, a path under `reproducers/` (which it may begin
+/// with), checked rule by rule in the order the refusals name them.
+fn parse(name: &str) -> Result<Parsed<'_>, ReproducerNameError> {
     if name.is_empty() {
         return Err(ReproducerNameError::Empty);
     }
@@ -60,18 +172,109 @@ pub fn reproducer_artifact_name(name: &str) -> Result<String, ReproducerNameErro
         .unwrap_or(name)
         .split('/')
         .collect();
-    for part in &parts {
-        if matches!(*part, "" | "." | "..") {
-            return Err(ReproducerNameError::Traversal);
+    if parts.iter().any(|p| matches!(*p, "" | "." | "..")) {
+        return Err(ReproducerNameError::Traversal);
+    }
+    if name.contains(SEPARATOR) {
+        return Err(ReproducerNameError::DoubleUnderscore);
+    }
+    let file = parts.last().expect("split yields one part");
+    let parsed = parse_basename(file)?;
+    if parts.as_slice() != [parsed.bug, *file] {
+        return Err(ReproducerNameError::Directory {
+            bug: parsed.bug.to_owned(),
+            file: (*file).to_owned(),
+        });
+    }
+    Ok(parsed)
+}
+
+/// The artifact name and bug of the reproducer `name`, a path under
+/// `reproducers/` (which it may begin with) that follows [`STANDARD`]. No
+/// component can hold [`SEPARATOR`], so a stored name gives back its path.
+///
+/// # Errors
+///
+/// [`ReproducerNameError`]: the first rule of the standard `name` breaks.
+pub fn reproducer_artifact_name(name: &str) -> Result<ReproducerName, ReproducerNameError> {
+    let parsed = parse(name)?;
+    Ok(ReproducerName {
+        stored: format!(
+            "{REPRODUCER_PREFIX}{}{SEPARATOR}{}",
+            parsed.bug, parsed.file
+        ),
+        bug: parsed.bug.to_owned(),
+    })
+}
+
+/// How a report's issue `key` is spelled in a file name: `bsc#1` is `bsc1`,
+/// `jsc#PED-1234` is `jscPED_1234`.
+pub(crate) fn file_id(key: &IssueKey) -> String {
+    key.as_str().replace('#', "").replace('-', "_")
+}
+
+/// The [`file_id`] of every issue of `doc`, filed ones included.
+pub(crate) fn report_bug_ids(doc: &ReportDocument) -> BTreeSet<String> {
+    doc.issues
+        .keys()
+        .chain(doc.new_issues.iter().flatten().map(|n| &n.id))
+        .map(file_id)
+        .collect()
+}
+
+/// Why `bug` cannot carry a reproducer of the report whose ids are `ids`.
+pub(crate) fn not_an_issue(bug: &str, ids: &BTreeSet<String>) -> String {
+    const LISTED: usize = 8;
+    let first: Vec<&str> = ids.iter().take(LISTED).map(String::as_str).collect();
+    let list = match ids.len() {
+        0 => "it has none".to_owned(),
+        n if n > LISTED => format!("{} and {} more", first.join(", "), n - LISTED),
+        _ => first.join(", "),
+    };
+    format!("{bug} is not an issue of this report ({list})")
+}
+
+/// What is wrong with a stored reproducer's name.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NameFault {
+    /// It breaks a rule of the standard.
+    Name(ReproducerNameError),
+    /// It follows the standard, but its bug is not one of the report's.
+    NotAnIssue(String),
+}
+
+/// What is wrong with the stored reproducer `stored` of the report whose
+/// ids are `ids`, if anything.
+pub(crate) fn stored_name_fault(stored: &str, ids: &BTreeSet<String>) -> Option<NameFault> {
+    let name = stored
+        .strip_prefix(REPRODUCER_PREFIX)?
+        .replace(SEPARATOR, "/");
+    match parse(&name) {
+        Err(e) => Some(NameFault::Name(e)),
+        Ok(p) if !ids.contains(p.bug) => Some(NameFault::NotAnIssue(p.bug.to_owned())),
+        Ok(_) => None,
+    }
+}
+
+/// The names a scratch run of a reproducer is shown by when `stored` are
+/// attached: each basename, and `<slug>.<ext>` of each one but a capture
+/// that follows the standard.
+pub(crate) fn attached_names<'a>(stored: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for name in stored {
+        if let Some(base) = reproducer_basename(name) {
+            out.insert(base.to_owned());
         }
-        let plain = part
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
-        if !plain || part.starts_with('_') || part.ends_with('_') || part.contains(SEPARATOR) {
-            return Err(ReproducerNameError::Component((*part).to_owned()));
+        let Some(path) = name.strip_prefix(REPRODUCER_PREFIX) else {
+            continue;
+        };
+        if let Ok(p) = parse(&path.replace(SEPARATOR, "/"))
+            && p.kind != "capture"
+        {
+            out.insert(format!("{}.{}", p.slug, p.ext));
         }
     }
-    Ok(format!("{REPRODUCER_PREFIX}{}", parts.join(SEPARATOR)))
+    out
 }
 
 /// The basename of the file the artifact `stored` holds, if it is a
@@ -84,7 +287,7 @@ pub fn reproducer_basename(stored: &str) -> Option<&str> {
         .filter(|base| !base.is_empty())
 }
 
-/// The basenames of the reproducers attached in `<report_wd>/results/`, where
+/// The stored names of the reproducers attached in `<report_wd>/results/`, where
 /// this command keeps its local copy and from where `commit` uploads them.
 ///
 /// # Errors
@@ -102,8 +305,10 @@ pub(crate) fn local_reproducers(report_wd: &Path) -> std::io::Result<BTreeSet<St
         if !entry.file_type()?.is_file() {
             continue;
         }
-        if let Some(base) = entry.file_name().to_str().and_then(reproducer_basename) {
-            out.insert(base.to_owned());
+        if let Some(name) = entry.file_name().to_str()
+            && reproducer_basename(name).is_some()
+        {
+            out.insert(name.to_owned());
         }
     }
     Ok(out)
@@ -257,11 +462,16 @@ impl Command for ReportArtifactPut {
 
     fn configure(&self, cmd: clap::Command) -> clap::Command {
         cmd.arg(Arg::new("name").required(true).value_name("NAME").help(
-            "path under reproducers/, such as bsc1234567/probe.c (a leading \
-                     reproducers/ is optional); stored as reproducers__bsc1234567__probe.c, \
-                     since TeReGen's uploads are one flat directory. Components: letters, \
-                     digits, `.`, `_` and `-`; none empty, `.` or `..`, none beginning or \
-                     ending with `_` or holding `__`",
+            "<bug>/<bug>-<kind>-<slug>[-<build>][-<arch>].<ext> under reproducers/ (a leading \
+             reproducers/ is optional), such as bsc1234567/bsc1234567-repro-probe.c, stored as \
+             reproducers__bsc1234567__bsc1234567-repro-probe.c since TeReGen's uploads are one \
+             flat directory. bug: one of the report's issues, as bsc, boo or bnc and digits, or \
+             jsc or ijsc, the Jira key, `_` and its number (jscPED_1234); kind: repro, input, \
+             config, capture or patch; slug: a-z, 0-9 and `_`; build: released or update, \
+             required on a capture and refused on any other kind; arch: x86_64, aarch64, \
+             ppc64le or s390x; ext: dot-separated letters and digits; no `__` anywhere. A \
+             scratch run of /tmp/<slug>.<ext> counts as shown by any kind but a capture; one of \
+             a script with `-` or upper case before its first dot, or with no dot, does not",
         ))
         .arg(Arg::new("host").long("host").value_name("HOST").help(
             "reference host to read the file from, with --path, over SFTP as `get` reads; \
@@ -294,9 +504,26 @@ impl Command for ReportArtifactPut {
     async fn call(&self, session: &mut Session, args: &ArgMatches) -> CommandResult {
         let rrid = require_update(session)?;
         let name = args.get_one::<String>("name").expect("name is required");
-        let stored = reproducer_artifact_name(name).map_err(|e| {
-            CommandError::Other(format!("cannot attach {}: {e}", one_line(name, None)))
+        let ReproducerName { stored, bug } = reproducer_artifact_name(name).map_err(|e| {
+            CommandError::Other(format!(
+                "cannot attach {}: {e}; expected {STANDARD}",
+                one_line(name, None)
+            ))
         })?;
+        let doc = session
+            .metadata()
+            .base()
+            .document
+            .as_ref()
+            .ok_or(CommandError::NoDocument)?;
+        let ids = report_bug_ids(doc);
+        if !ids.contains(&bug) {
+            return Err(CommandError::Other(format!(
+                "cannot attach {}: {}; file the bug and add it under /new_issues first (`edit`, or report_new_issue_write)",
+                one_line(name, None),
+                not_an_issue(&bug, &ids)
+            )));
+        }
         let wd = session
             .metadata()
             .base()
@@ -437,42 +664,172 @@ mod tests {
     use crate::commands::testkit::{Buffer, NoOscrc, matches, session_with_targets};
 
     const RRID: &str = "SUSE:Maintenance:1:1";
-    const STORED: &str = "reproducers__bsc1234567__probe.c";
+    const NAME: &str = "bsc1234567/bsc1234567-repro-probe.c";
+    const STORED: &str = "reproducers__bsc1234567__bsc1234567-repro-probe.c";
 
-    /// Mutations caught: dropping the optional prefix, the separator, or any
-    /// one refusal.
+    use ReproducerNameError as E;
+
+    /// What `reproducer_artifact_name` makes of `name` under `reproducers/`.
+    fn under(name: &str) -> Result<String, ReproducerNameError> {
+        reproducer_artifact_name(&format!("reproducers/{name}")).map(|n| n.stored)
+    }
+
+    /// The issue's nine examples. Mutations caught: each rule dropped.
     #[test]
-    fn a_name_is_stored_flat_under_the_reproducers_prefix() {
-        for (name, want) in [
-            ("bsc1234567/probe.c", STORED),
-            ("reproducers/bsc1234567/probe.c", STORED),
-            ("probe.c", "reproducers__probe.c"),
-            ("a-b/c.d/e_f.py", "reproducers__a-b__c.d__e_f.py"),
+    fn the_nine_names_of_the_standard() {
+        assert_eq!(
+            reproducer_artifact_name("reproducers/bsc1294213/bsc1294213-repro-libass_render.c"),
+            Ok(ReproducerName {
+                stored: "reproducers__bsc1294213__bsc1294213-repro-libass_render.c".to_owned(),
+                bug: "bsc1294213".to_owned(),
+            })
+        );
+        for name in [
+            "bsc1294213/bsc1294213-config-fonts.conf",
+            "bsc1294213/bsc1294213-capture-render_valgrind-update-x86_64.txt",
+            "bsc1294213/bsc1294213-capture-render_valgrind-released-x86_64.txt",
         ] {
             assert_eq!(
-                reproducer_artifact_name(name).as_deref(),
-                Ok(want),
+                under(name),
+                Ok(format!("reproducers__{}", name.replace('/', "__"))),
                 "{name}"
             );
         }
-        use ReproducerNameError as E;
-        let component = |c: &str| E::Component(c.to_owned());
         for (name, want) in [
-            ("", E::Empty),
-            ("/tmp/probe.c", E::Absolute),
-            ("a/../b", E::Traversal),
-            ("../b", E::Traversal),
-            ("a//b", E::Traversal),
-            ("./a", E::Traversal),
-            ("a/", E::Traversal),
-            ("reproducers/", E::Traversal),
-            ("a b", component("a b")),
-            ("a\\b", component("a\\b")),
-            ("a__b", component("a__b")),
-            ("_a/b", component("_a")),
-            ("a_/b", component("a_")),
+            ("bsc1294213/render.c", E::NoBug),
+            ("bsc1294213/bsc1294213-render.c", E::NoKind),
+            (
+                "bsc1294213/bsc1294213-capture-render-x86_64.txt",
+                E::CaptureWithoutBuild,
+            ),
+            (
+                "bsc1294214/bsc1294213-repro-x.c",
+                E::Directory {
+                    bug: "bsc1294213".to_owned(),
+                    file: "bsc1294213-repro-x.c".to_owned(),
+                },
+            ),
+            ("bsc1294213/bsc1294213-repro-x__y.c", E::DoubleUnderscore),
         ] {
-            assert_eq!(reproducer_artifact_name(name), Err(want), "{name}");
+            assert_eq!(under(name), Err(want), "{name}");
+        }
+    }
+
+    /// The edges of each rule, and the path checks before them. Mutations
+    /// caught: a build on any kind, an arch before a build, a field the
+    /// grammar lacks, an upper-case slug, an empty extension segment, a
+    /// directory beside the bug's, a Jira key without its `_`.
+    #[test]
+    fn the_edges_of_the_standard() {
+        let b = "bsc1/bsc1";
+        let dir = |file: &str| E::Directory {
+            bug: "bsc1".to_owned(),
+            file: file.to_owned(),
+        };
+        for name in [
+            "jscPED_1234/jscPED_1234-patch-fix.diff",
+            "ijscABC2_7/ijscABC2_7-input-crafted.bin",
+            "boo2/boo2-repro-update.c",
+            "bnc3/bnc3-repro-x.tar.gz",
+            "bsc1/bsc1-repro-start.S",
+            "bsc1/bsc1-repro-main.C",
+            "bsc1/bsc1-repro-x-s390x.c",
+            "bsc1/bsc1-capture-x-update.txt",
+        ] {
+            assert!(under(name).is_ok(), "{name}: {:?}", under(name));
+        }
+        assert_eq!(
+            reproducer_artifact_name(NAME).map(|n| n.stored).as_deref(),
+            Ok(STORED),
+            "the prefix is optional"
+        );
+        let field = |f: &str| E::Field(f.to_owned());
+        for (name, want) in [
+            ("".to_owned(), E::Empty),
+            ("/tmp/probe.c".to_owned(), E::Absolute),
+            ("a/../b".to_owned(), E::Traversal),
+            ("bsc1//bsc1-repro-x.c".to_owned(), E::Traversal),
+            ("./a".to_owned(), E::Traversal),
+            ("a/".to_owned(), E::Traversal),
+            (format!("{b}-repro-x-update.c"), E::BuildNotCapture),
+            (format!("{b}-capture-x-x86_64-update.txt"), field("update")),
+            (format!("{b}-capture-x-update-update.txt"), field("update")),
+            (format!("{b}-repro-x-y.c"), field("y")),
+            (format!("{b}-repro-X.c"), E::Slug("X".to_owned())),
+            (format!("{b}-repro.c"), E::Slug(String::new())),
+            (format!("{b}-repro-x"), E::Extension),
+            (format!("{b}-repro-x..c"), E::Extension),
+            (format!("{b}-repro-x.c."), E::Extension),
+            (format!("{b}-repro-x.c d"), E::Extension),
+            ("bsc1-repro-x.c".to_owned(), dir("bsc1-repro-x.c")),
+            ("a/bsc1/bsc1-repro-x.c".to_owned(), dir("bsc1-repro-x.c")),
+            ("bsc#1/bsc1-repro-x.c".to_owned(), dir("bsc1-repro-x.c")),
+            ("jscPED1234/jscPED1234-patch-fix.diff".to_owned(), E::NoBug),
+            ("ijscPED1/ijscPED1-repro-x.c".to_owned(), E::NoBug),
+            ("BSC1/BSC1-repro-x.c".to_owned(), E::NoBug),
+            ("bsc0x/bsc0x-repro-x.c".to_owned(), E::NoBug),
+            ("jscped_1/jscped_1-repro-x.c".to_owned(), E::NoBug),
+            ("jsc1A_1/jsc1A_1-repro-x.c".to_owned(), E::NoBug),
+            ("jscA_/jscA_-repro-x.c".to_owned(), E::NoBug),
+            ("bsc1/bsc1-Repro-x.c".to_owned(), E::NoKind),
+        ] {
+            assert_eq!(
+                reproducer_artifact_name(&name).map(|n| n.stored),
+                Err(want),
+                "{name}"
+            );
+        }
+        assert_eq!(reproducer_artifact_name("reproducers/"), Err(E::Traversal));
+    }
+
+    /// The parser accepts exactly what the published regex matches, holding
+    /// no `__`, with a build exactly on a capture. Mutation caught: the
+    /// parser and the grammar drifting apart.
+    #[test]
+    fn the_parser_agrees_with_the_published_grammar() {
+        let grammar = regex::Regex::new(
+            r"^((bsc|boo|bnc)\d+|i?jsc[A-Z][A-Z0-9]*_\d+)-(repro|input|config|capture|patch)-([a-z0-9_]+)(-(released|update))?(-(x86_64|aarch64|ppc64le|s390x))?\.[A-Za-z0-9]+(\.[A-Za-z0-9]+)*$",
+        )
+        .unwrap();
+        let mut corpus: Vec<String> = [
+            "libass_render.c",
+            "render.c",
+            "bsc1294213-render.c",
+            "bsc1294213-repro-x__y.c",
+            "jscPED_1234-patch-fix.diff",
+            "jscPED1234-patch-fix.diff",
+            "ijscABC2_7-repro-x.c",
+            "ijscPED1-repro-x.c",
+            "BSC1-repro-x.c",
+            "bsc1-repro-X.c",
+            "bsc1-repro-x",
+            "bsc1-repro-x.C",
+            "bsc1-repro-x.S",
+            "bsc1-repro-x..c",
+            "bsc1-repro-x.c.",
+            "bsc1-repro-x.tar.gz",
+            "bsc1-repro-update.c",
+            "bsc1-repro-x-y.c",
+            "bsc1-repro.c",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        for kind in KINDS.iter().chain(&["bogus"]) {
+            for build in ["", "-released", "-update", "-other"] {
+                for arch in ["", "-x86_64", "-s390x", "-i586"] {
+                    for (b, a) in [(build, arch), (arch, build)] {
+                        corpus.push(format!("bsc1294213-{kind}-x_1{b}{a}.txt"));
+                    }
+                }
+            }
+        }
+        for file in &corpus {
+            let bug = file.split('-').next().unwrap();
+            let p = reproducer_artifact_name(&format!("{bug}/{file}"));
+            let want = grammar.captures(file).is_some_and(|c| {
+                !file.contains("__") && (&c[3] == "capture") == c.get(6).is_some()
+            });
+            assert_eq!(p.is_ok(), want, "{file}: {:?}", p.err());
         }
     }
 
@@ -480,19 +837,61 @@ mod tests {
     /// reproducer. Mutation caught: taking the first component, or any name.
     #[test]
     fn a_stored_name_gives_back_its_basename() {
-        for name in [
-            "probe.c",
-            "bsc1/probe.c",
-            "a/b/c/probe.c",
-            "x/probe-1.2_3.tar",
-        ] {
-            let stored = reproducer_artifact_name(name).unwrap();
+        for name in [NAME, "jscPED_1/jscPED_1-repro-x_1.tar.gz"] {
+            let stored = reproducer_artifact_name(name).unwrap().stored;
             let base = name.rsplit('/').next().unwrap();
             assert_eq!(reproducer_basename(&stored), Some(base), "{stored}");
         }
         for other in ["probe.c", "h1.log", "reproducers__", "reproducers_x"] {
             assert_eq!(reproducer_basename(other), None, "{other}");
         }
+    }
+
+    /// A run of `<slug>.<ext>` is shown by an attachment of any kind but a
+    /// capture. Mutations caught: aliasing captures, or no alias at all.
+    #[test]
+    fn a_scratch_run_is_shown_by_its_slug_and_extension() {
+        let names = |stored: &[&str]| attached_names(stored.iter().copied());
+        assert_eq!(
+            names(&["reproducers__bsc1234567__bsc1234567-repro-chain.c"]),
+            BTreeSet::from(["bsc1234567-repro-chain.c".to_owned(), "chain.c".to_owned()])
+        );
+        assert_eq!(
+            names(&["reproducers__bsc1234567__bsc1234567-capture-chain-update.c"]),
+            BTreeSet::from(["bsc1234567-capture-chain-update.c".to_owned()])
+        );
+        assert_eq!(
+            names(&["reproducers__probe.c", "reproducers__a__x-y.c"]),
+            BTreeSet::from(["probe.c".to_owned(), "x-y.c".to_owned()])
+        );
+    }
+
+    /// A report's ids as file names spell them. Mutation caught: keeping the
+    /// Jira key's `-`, or dropping the filed issues.
+    #[test]
+    fn the_ids_are_the_report_issues_as_file_names_spell_them() {
+        let mut doc: ReportDocument = mtui_types::fixtures::MAXIMAL.parse().unwrap();
+        doc.new_issues = Some(vec![mtui_types::report_document::NewIssue {
+            id: "ijsc#ABC2-7".parse().unwrap(),
+            title: "t".to_owned(),
+            comment: None,
+        }]);
+        assert_eq!(
+            report_bug_ids(&doc),
+            BTreeSet::from(["bsc1234567".to_owned(), "ijscABC2_7".to_owned()])
+        );
+        let key: IssueKey = "jsc#PED-1234".parse().unwrap();
+        assert_eq!(file_id(&key), "jscPED_1234");
+        let many: BTreeSet<String> = (1..=10).map(|n| format!("bsc{n}")).collect();
+        assert_eq!(
+            not_an_issue("bsc99", &many),
+            "bsc99 is not an issue of this report (bsc1, bsc10, bsc2, bsc3, bsc4, bsc5, bsc6, \
+             bsc7 and 2 more)"
+        );
+        assert_eq!(
+            not_an_issue("bsc99", &BTreeSet::new()),
+            "bsc99 is not an issue of this report (it has none)"
+        );
     }
 
     /// Only regular `reproducers__` files in `results/` count; a missing
@@ -508,7 +907,7 @@ mod tests {
         std::fs::write(results.join("h1.log"), "x").unwrap();
         assert_eq!(
             local_reproducers(wd.path()).unwrap(),
-            BTreeSet::from(["probe.c".to_owned()])
+            BTreeSet::from([STORED.to_owned()])
         );
     }
 
@@ -605,7 +1004,7 @@ mod tests {
     }
 
     async fn bytes_of(session: &mut Session, argv: &[&str]) -> Result<Vec<u8>, CommandError> {
-        let mut full = vec!["bsc1234567/probe.c"];
+        let mut full = vec![NAME];
         full.extend_from_slice(argv);
         source_bytes(session, &matches(&ReportArtifactPut, &full)).await
     }
@@ -751,7 +1150,7 @@ mod tests {
             let wd = set_bare_report_wd(&mut s);
             let client = teregen_v2_client(&server, store_file);
 
-            let name = "bsc1234567/probe.c";
+            let name = NAME;
             put(
                 &mut s,
                 &client,
@@ -956,6 +1355,29 @@ mod tests {
         assert!(!wd.path().join("results").exists());
     }
 
+    /// [`host_session`] with a document loaded whose one issue is
+    /// `bsc#1234567`.
+    fn doc_session(conn: MockConnection) -> (Session, Buffer) {
+        let (mut s, buf) = host_session(conn, TargetState::Enabled);
+        s.metadata_mut().base_mut().document = Some(mtui_types::fixtures::MAXIMAL.parse().unwrap());
+        (s, buf)
+    }
+
+    /// Points `s`'s writer at `server`, which takes any artifact; keep the
+    /// returned guards for the call.
+    async fn writer(server: &MockServer, s: &mut Session) -> (tempfile::TempDir, NoOscrc) {
+        mount_auth_success(server).await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(201))
+            .mount(server)
+            .await;
+        s.config.obs_api_url = server.uri();
+        s.config.teregen_api_v2 = server.uri();
+        let dir = tempfile::tempdir().unwrap();
+        let osc = NoOscrc::set_to(&write_oscrc(dir.path(), server));
+        (dir, osc)
+    }
+
     /// The whole command, the host's bytes reaching TeReGen through the
     /// session's own writer. Mutation caught: refusing a valid call, or
     /// sending something other than the host's file.
@@ -963,20 +1385,15 @@ mod tests {
     #[serial_test::serial(osc_config_env)]
     async fn the_command_uploads_the_hosts_file() {
         let server = MockServer::start().await;
-        mount_auth_success(&server).await;
-        mount_artifact(&server, 201).await;
         let conn = MockConnection::new("h1").with_file("/tmp/probe.c", b"int x;\n".to_vec());
-        let (mut s, buf) = host_session(conn, TargetState::Enabled);
-        s.config.obs_api_url = server.uri();
-        s.config.teregen_api_v2 = server.uri();
+        let (mut s, buf) = doc_session(conn);
+        let _osc = writer(&server, &mut s).await;
         let wd = set_bare_report_wd(&mut s);
-        let dir = tempfile::tempdir().unwrap();
-        let _osc = NoOscrc::set_to(&write_oscrc(dir.path(), &server));
 
         let args = matches(
             &ReportArtifactPut,
             &[
-                "reproducers/bsc1234567/probe.c",
+                "reproducers/bsc1234567/bsc1234567-repro-probe.c",
                 "--host",
                 "h1",
                 "--path",
@@ -990,6 +1407,96 @@ mod tests {
         let url = format!("{}/reports/{RRID}/artifacts/uploads/{STORED}", server.uri());
         assert_eq!(buf.contents().lines().next(), Some(url.as_str()));
         assert!(wd.path().join("results").join(STORED).is_file());
+    }
+
+    /// A bug the report does not name is refused, listing the ones it does,
+    /// before the host is read or anything is sent. Mutation caught:
+    /// skipping the membership check.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_bug_outside_the_report_is_refused_before_any_read() {
+        let server = MockServer::start().await;
+        let conn = MockConnection::new("h1").with_file("/tmp/probe.c", b"x".to_vec());
+        let ops = conn.clone();
+        let (mut s, _buf) = doc_session(conn);
+        let _osc = writer(&server, &mut s).await;
+        set_bare_report_wd(&mut s);
+        let name = "bsc7654321/bsc7654321-repro-probe.c";
+        let args = matches(
+            &ReportArtifactPut,
+            &[name, "--host", "h1", "--path", "/tmp/probe.c"],
+        );
+        let err = ReportArtifactPut.call(&mut s, &args).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "cannot attach {name}: bsc7654321 is not an issue of this report (bsc1234567); \
+                 file the bug and add it under /new_issues first (`edit`, or report_new_issue_write)"
+            )
+        );
+        assert!(ops.sftp_ops().is_empty(), "{:?}", ops.sftp_ops());
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// A Jira issue is attached to as `jsc<KEY>_<number>`, and a filed one
+    /// counts. Mutations caught: keeping the key's `-`, or ignoring
+    /// `new_issues`.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_jira_or_filed_issue_admits_its_file_name() {
+        for (name, stored) in [
+            (
+                "jscPED_1234/jscPED_1234-patch-fix.diff",
+                "reproducers__jscPED_1234__jscPED_1234-patch-fix.diff",
+            ),
+            (
+                "ijscABC2_7/ijscABC2_7-input-crafted.bin",
+                "reproducers__ijscABC2_7__ijscABC2_7-input-crafted.bin",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            let (mut s, _buf) = doc_session(MockConnection::new("h1"));
+            let doc = s.metadata_mut().base_mut().document.as_mut().unwrap();
+            let issue = doc.issues.values().next().unwrap().clone();
+            doc.issues.insert("jsc#PED-1234".parse().unwrap(), issue);
+            doc.new_issues = Some(vec![mtui_types::report_document::NewIssue {
+                id: "ijsc#ABC2-7".parse().unwrap(),
+                title: "t".to_owned(),
+                comment: None,
+            }]);
+            let _osc = writer(&server, &mut s).await;
+            set_bare_report_wd(&mut s);
+            let args = matches(&ReportArtifactPut, &[name, "--content", "x"]);
+            ReportArtifactPut.call(&mut s, &args).await.unwrap();
+            let requests = server.received_requests().await.unwrap();
+            let put: Vec<&str> = requests
+                .iter()
+                .filter(|r| r.method == wiremock::http::Method::PUT)
+                .map(|r| r.url.path())
+                .collect();
+            assert_eq!(
+                put,
+                [format!("/reports/{RRID}/artifacts/{stored}")],
+                "{name}"
+            );
+        }
+    }
+
+    /// Without a document there is no issue to check the bug against.
+    /// Mutation caught: skipping the check when no document is loaded.
+    #[tokio::test]
+    async fn without_a_document_nothing_is_attached() {
+        let conn = MockConnection::new("h1").with_file("/tmp/probe.c", b"x".to_vec());
+        let ops = conn.clone();
+        let (mut s, _buf) = host_session(conn, TargetState::Enabled);
+        set_bare_report_wd(&mut s);
+        let args = matches(
+            &ReportArtifactPut,
+            &[NAME, "--host", "h1", "--path", "/tmp/probe.c"],
+        );
+        let err = ReportArtifactPut.call(&mut s, &args).await.unwrap_err();
+        assert!(matches!(err, CommandError::NoDocument), "{err:?}");
+        assert!(ops.sftp_ops().is_empty(), "{:?}", ops.sftp_ops());
     }
 
     /// An attachment belongs to one report. Mutation caught: letting
@@ -1008,23 +1515,32 @@ mod tests {
         );
     }
 
-    /// A bad name is refused before the host is read. Mutation caught:
-    /// validating the name after the read.
+    /// A bad name is refused, naming its rule and the standard, before the
+    /// host is read. Mutation caught: validating the name after the read.
     #[tokio::test]
     async fn a_bad_name_reads_nothing() {
-        let conn = MockConnection::new("h1").with_file("/tmp/probe.c", b"x".to_vec());
-        let ops = conn.clone();
-        let (mut s, _buf) = host_session(conn, TargetState::Enabled);
-        set_bare_report_wd(&mut s);
-        let args = matches(
-            &ReportArtifactPut,
-            &["../probe.c", "--host", "h1", "--path", "/tmp/probe.c"],
-        );
-        let err = ReportArtifactPut.call(&mut s, &args).await.unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "cannot attach ../probe.c: the name has an empty, `.` or `..` component"
-        );
-        assert!(ops.sftp_ops().is_empty(), "{:?}", ops.sftp_ops());
+        let expected = "; expected reproducers/<bug>/<bug>-<kind>-<slug>[-<build>][-<arch>].<ext>";
+        for (name, rule) in [
+            ("../probe.c", "the name has an empty, `.` or `..` component"),
+            (
+                "bsc1234567/bsc1234567-capture-render-x86_64.txt",
+                "a capture names no build (released or update)",
+            ),
+        ] {
+            let conn = MockConnection::new("h1").with_file("/tmp/probe.c", b"x".to_vec());
+            let ops = conn.clone();
+            let (mut s, _buf) = doc_session(conn);
+            set_bare_report_wd(&mut s);
+            let args = matches(
+                &ReportArtifactPut,
+                &[name, "--host", "h1", "--path", "/tmp/probe.c"],
+            );
+            let err = ReportArtifactPut.call(&mut s, &args).await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("cannot attach {name}: {rule}{expected}")
+            );
+            assert!(ops.sftp_ops().is_empty(), "{:?}", ops.sftp_ops());
+        }
     }
 }

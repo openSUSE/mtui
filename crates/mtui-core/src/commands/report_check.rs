@@ -21,7 +21,10 @@ use serde::Serialize;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
-use super::report_artifact_put::{REPRODUCER_PREFIX, local_reproducers, reproducer_basename};
+use super::report_artifact_put::{
+    NameFault, REPRODUCER_PREFIX, STANDARD, attached_names, local_reproducers, not_an_issue,
+    report_bug_ids, reproducer_basename, stored_name_fault,
+};
 use super::support::{
     complete_with_templates, one_line, require_update, session_http, single_json_scope,
 };
@@ -260,6 +263,7 @@ impl Command for ReportCheck {
                     &v2,
                     &rrid.to_string(),
                     workflow,
+                    local,
                     lint_policy(session),
                 )
                 .await?;
@@ -305,12 +309,14 @@ fn needs_install_log(doc: &ReportDocument) -> bool {
         .is_some_and(|i| !i.checks.is_empty())
 }
 
-/// Reads TeReGen's copy, and its artifact list once if install logs or attached sources are owed.
+/// Reads TeReGen's copy, then its artifact list once; `loaded` is the
+/// session's copy, which may hold issues not committed yet.
 async fn server_findings(
     cancel: &CancellationToken,
     v2: &TeregenV2,
     rrid: &str,
     workflow: Workflow,
+    loaded: &ReportDocument,
     mut policy: LintPolicy,
 ) -> Result<(ReportDocument, Option<String>, Vec<Finding>), CommandError> {
     if cancel.is_cancelled() {
@@ -326,34 +332,24 @@ async fn server_findings(
         DocumentFetch::Fresh { document, etag, .. } => (*document, etag),
         DocumentFetch::NotModified => return Err(ReportCheckError::NotModified.into()),
     };
-    let list = || async {
-        if cancel.is_cancelled() {
-            return Err(CommandError::Cancelled(
-                "report_check stopped before the artifacts were listed; nothing was reported"
-                    .to_owned(),
-            ));
-        }
-        v2.list_artifacts(rrid)
-            .await
-            .map_err(|e| ReportCheckError::Artifacts(e).into())
-    };
+    if cancel.is_cancelled() {
+        return Err(CommandError::Cancelled(
+            "report_check stopped before the artifacts were listed; nothing was reported"
+                .to_owned(),
+        ));
+    }
+    let entries = v2
+        .list_artifacts(rrid)
+        .await
+        .map_err(ReportCheckError::Artifacts)?;
     let mut findings = check(&doc, workflow);
-    let mut listed = None;
     if needs_install_log(&doc) {
-        let entries = list().await?;
         findings.extend(install_log_finding(&doc, server_has_install_log(&entries)));
-        listed = Some(entries);
     }
-    let mut linted = lint(&doc, &policy);
-    if linted.iter().any(owes_source) {
-        let entries = match listed {
-            Some(entries) => entries,
-            None => list().await?,
-        };
-        policy.attached = server_reproducers(&entries);
-        linted = lint(&doc, &policy);
-    }
-    findings.extend(linted);
+    let stored = server_reproducers(&entries);
+    policy.attached = attached_names(stored.iter().map(String::as_str));
+    findings.extend(lint(&doc, &policy));
+    findings.extend(reproducer_name_findings(&doc, loaded, &stored));
     Ok((doc, etag, findings))
 }
 
@@ -365,7 +361,7 @@ fn owes_source(finding: &Finding) -> bool {
     )
 }
 
-/// The basenames of the reproducers TeReGen's listing holds among the
+/// The stored names of the reproducers TeReGen's listing holds among the
 /// tester's uploads.
 fn server_reproducers(listed: &[ArtifactEntry]) -> BTreeSet<String> {
     listed
@@ -374,8 +370,41 @@ fn server_reproducers(listed: &[ArtifactEntry]) -> BTreeSet<String> {
             Some(dir) => dir == UPLOADS_DIR,
             None => a.origin == ArtifactOrigin::Uploaded,
         })
-        .filter_map(|a| reproducer_basename(&a.name))
-        .map(str::to_owned)
+        .filter(|a| reproducer_basename(&a.name).is_some())
+        .map(|a| a.name.clone())
+        .collect()
+}
+
+/// One `reproducer-name` warning per `stored` reproducer whose name breaks
+/// the standard or names a bug `doc` lacks; a bug only the `loaded` copy has
+/// is cleared by committing it, not by attaching again.
+fn reproducer_name_findings(
+    doc: &ReportDocument,
+    loaded: &ReportDocument,
+    stored: &BTreeSet<String>,
+) -> Vec<Finding> {
+    let ids = report_bug_ids(doc);
+    let loaded = report_bug_ids(loaded);
+    let again = format!("attach it again as {STANDARD}");
+    stored
+        .iter()
+        .filter_map(|name| {
+            let message = match stored_name_fault(name, &ids)? {
+                NameFault::Name(e) => format!("{name}: {e}; {again}"),
+                NameFault::NotAnIssue(bug) if loaded.contains(&bug) => format!(
+                    "{name}: {}; the loaded copy has it, so commit the report",
+                    not_an_issue(&bug, &ids)
+                ),
+                NameFault::NotAnIssue(bug) => {
+                    format!("{name}: {}; {again}", not_an_issue(&bug, &ids))
+                }
+            };
+            Some(Finding::new(
+                FindingCode::ReproducerName,
+                "/issues",
+                message,
+            ))
+        })
         .collect()
 }
 
@@ -400,8 +429,9 @@ fn server_has_install_log(listed: &[ArtifactEntry]) -> bool {
 /// # Errors
 ///
 /// [`ReportCheckError`] when it records install checks and has no working
-/// directory, or when it records install checks or the workflow is manual
-/// and the directory cannot be read the way `commit` reads it.
+/// directory, when it records install checks or the workflow is manual
+/// and the directory cannot be read the way `commit` reads it, or when
+/// `results/` cannot be read.
 pub(crate) fn local_findings(
     session: &Session,
     doc: &ReportDocument,
@@ -426,18 +456,22 @@ fn report_dir(session: &Session) -> Option<&Path> {
         .and_then(Path::parent)
 }
 
-/// [`lint`] of the loaded document, the copies kept in `results/` counted as attached.
+/// [`lint`] of the loaded document, the copies kept in `results/` counted as
+/// attached, and their `reproducer-name` warnings.
 fn local_lint(session: &Session, doc: &ReportDocument) -> Result<Vec<Finding>, ReportCheckError> {
-    let mut policy = lint_policy(session);
+    let stored = match report_dir(session) {
+        Some(wd) => local_reproducers(wd).map_err(ReportCheckError::Reproducers)?,
+        None => BTreeSet::new(),
+    };
+    let policy = LintPolicy {
+        attached: attached_names(stored.iter().map(String::as_str)),
+        ..lint_policy(session)
+    };
     let mut found = lint(doc, &policy);
-    // Read `results/` only when a run owes its source, as the server path lists.
-    if let (true, Some(wd)) = (found.iter().any(owes_source), report_dir(session)) {
-        policy.attached = local_reproducers(wd).map_err(ReportCheckError::Reproducers)?;
-        found = lint(doc, &policy);
-    }
     for finding in found.iter_mut().filter(|f| owes_source(f)) {
         finding.message.push_str(OTHER_MACHINE);
     }
+    found.extend(reproducer_name_findings(doc, doc, &stored));
     Ok(found)
 }
 
@@ -1156,12 +1190,15 @@ mod tests {
         (s, buf)
     }
 
+    /// Serves the document `response` and, unless a test mounts its own,
+    /// an empty artifact listing, which every server check reads.
     async fn serve(server: &MockServer, response: ResponseTemplate) {
         Mock::given(method("GET"))
             .and(path(format!("/reports/{RRID}")))
             .respond_with(response)
             .mount(server)
             .await;
+        artifacts(json!([])).with_priority(10).mount(server).await;
     }
 
     fn artifacts(list: Value) -> Mock {
@@ -2299,22 +2336,31 @@ mod tests {
     }
 
     /// Locally, the copy `report_artifact_put` keeps in `results/` shows the
-    /// source, an error before it. Mutations caught: ignoring the local
-    /// copies, or counting a file that is not one.
+    /// source by its slug, an error before it. Mutations caught: ignoring the
+    /// local copies, counting a file that is not one, aliasing a capture or
+    /// another slug.
     #[tokio::test]
     async fn a_local_reproducer_copy_shows_the_source() {
+        let repro = |file: &str| format!("reproducers__bsc1234567__bsc1234567-{file}");
         for (files, want) in [
-            (&[][..], unshown("reproducer-unshown", REPRO)),
-            (&["chain.c"][..], unshown("reproducer-unshown", REPRO)),
+            (vec![], unshown("reproducer-unshown", REPRO)),
             (
-                &["reproducers__bsc1234567__chain"][..],
+                vec!["chain.c".to_owned()],
                 unshown("reproducer-unshown", REPRO),
             ),
-            (&["reproducers__bsc1234567__chain.c"][..], vec![]),
+            (
+                vec![repro("capture-chain-update.c")],
+                unshown("reproducer-unshown", REPRO),
+            ),
+            (
+                vec![repro("repro-other.c")],
+                unshown("reproducer-unshown", REPRO),
+            ),
+            (vec![repro("repro-chain.c")], vec![]),
         ] {
             let (mut s, buf, wd) = session_with_protocol(&with_unshown_reproducer()).await;
             std::fs::create_dir_all(wd.path().join("results")).unwrap();
-            for f in files {
+            for f in &files {
                 std::fs::write(wd.path().join("results").join(f), "x").unwrap();
             }
             run_wanting(&mut s, &["--json"], &want).await;
@@ -2380,30 +2426,151 @@ mod tests {
         assert_eq!(out["findings"][0]["code"], "no-install-log", "{out}");
     }
 
-    /// `results/` is read only when a run owes its source, so an unreadable
-    /// one fails nothing else. Mutation caught: reading it on every check.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn an_unreadable_results_directory_matters_only_when_a_source_is_owed() {
-        let (mut s, buf, wd) = session_with_protocol(&finished_manual()).await;
-        std::fs::write(wd.path().join("results"), "not a directory").unwrap();
-        run(&mut s, &["--json"]).await.unwrap();
-        assert_eq!(json_out(&buf)["ok"], true);
-    }
-
-    /// An unreadable `results/` is a typed failure, not a silent pass.
+    /// `results/` is read on every check, its names judged, so an unreadable
+    /// one is a typed failure, not a silent pass, whether or not a run owes
+    /// its source. Mutation caught: reading it only when one does.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_unreadable_results_directory_is_an_error() {
-        let (mut s, _buf, wd) = session_with_protocol(&with_unshown_reproducer()).await;
-        std::fs::write(wd.path().join("results"), "not a directory").unwrap();
-        let err = run(&mut s, &["--json"]).await.unwrap_err();
-        assert!(
-            matches!(
-                err,
-                CommandError::ReportCheck(ReportCheckError::Reproducers(_))
+        for doc in [finished_manual(), with_unshown_reproducer()] {
+            let (mut s, _buf, wd) = session_with_protocol(&doc).await;
+            std::fs::write(wd.path().join("results"), "not a directory").unwrap();
+            let err = run(&mut s, &["--json"]).await.unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    CommandError::ReportCheck(ReportCheckError::Reproducers(_))
+                ),
+                "{err:?}"
+            );
+        }
+    }
+
+    /// The `reproducer-name` findings of `out`, as `(pointer, message)`.
+    fn name_findings(out: &Value) -> Vec<(String, String)> {
+        out["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["code"] == "reproducer-name")
+            .map(|f| {
+                assert_eq!(f["severity"], "warning", "{f}");
+                (
+                    f["pointer"].as_str().unwrap().to_owned(),
+                    f["message"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    /// The two warnings the attachments `reproducers__bsc1__bsc1-repro-x.c`
+    /// and `reproducers__probe.c` earn on a report whose one issue is `ids`.
+    fn name_warnings(ids: &str) -> Vec<(String, String)> {
+        let again = "; attach it again as \
+                     reproducers/<bug>/<bug>-<kind>-<slug>[-<build>][-<arch>].<ext>";
+        [
+            format!(
+                "reproducers__bsc1__bsc1-repro-x.c: bsc1 is not an issue of this report \
+                 ({ids}){again}"
             ),
-            "{err:?}"
+            format!(
+                "reproducers__probe.c: the basename names no bug (bsc, boo or bnc and digits, \
+                 or jsc or ijsc, the Jira key, `_` and its number, such as jscPED_1234){again}"
+            ),
+        ]
+        .map(|m| ("/issues".to_owned(), m))
+        .to_vec()
+    }
+
+    /// Each local copy named against the standard, or for a bug the report
+    /// lacks, is one warning; the check still passes. Mutations caught: no
+    /// warning, an error, skipping the membership check, judging a file
+    /// that is no reproducer.
+    #[tokio::test]
+    async fn a_local_copy_named_against_the_standard_warns() {
+        let (mut s, buf, wd) = session_with_protocol(&finished_manual()).await;
+        let results = wd.path().join("results");
+        std::fs::create_dir_all(&results).unwrap();
+        for f in [
+            "reproducers__probe.c",
+            "reproducers__bsc1__bsc1-repro-x.c",
+            "reproducers__bsc1234567__bsc1234567-repro-x.c",
+            "probe.c",
+        ] {
+            std::fs::write(results.join(f), "x").unwrap();
+        }
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = json_out(&buf);
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(name_findings(&out), name_warnings("bsc1234567"), "{out}");
+    }
+
+    /// The same on the server copy, among the tester's uploads only.
+    /// Mutations caught: dropping the `uploads` filter, or the warning.
+    #[tokio::test]
+    async fn an_upload_named_against_the_standard_warns() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            ResponseTemplate::new(200).set_body_string(answered().to_string()),
+        )
+        .await;
+        let uploaded = |name: &str| entry(name, "uploaded", Some("uploads"));
+        artifacts(json!([
+            uploaded("reproducers__probe.c"),
+            uploaded("reproducers__bsc1__bsc1-repro-x.c"),
+            uploaded("reproducers__bnc1276308__bnc1276308-repro-x.c"),
+            uploaded("probe.c"),
+            entry("reproducers__bad.c", "pipeline", Some("build_checks")),
+        ]))
+        .mount(&server)
+        .await;
+        let (mut s, buf) = server_session(&server.uri()).await;
+        s.metadata_mut().base_mut().workflow = Workflow::Auto;
+        run(&mut s, &["--source", "server", "--json"])
+            .await
+            .unwrap();
+        let out = json_out(&buf);
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(name_findings(&out), name_warnings("bnc1276308"), "{out}");
+    }
+
+    /// A bug the loaded copy has and the server copy lacks is filed but not
+    /// committed: committing clears it, attaching again cannot. Mutation
+    /// caught: judging only against the server copy.
+    #[tokio::test]
+    async fn an_upload_for_an_uncommitted_bug_says_to_commit() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            ResponseTemplate::new(200).set_body_string(answered().to_string()),
+        )
+        .await;
+        artifacts(json!([entry(
+            "reproducers__bsc1__bsc1-repro-x.c",
+            "uploaded",
+            Some("uploads")
+        )]))
+        .mount(&server)
+        .await;
+        let (mut s, buf) = server_session(&server.uri()).await;
+        s.metadata_mut().base_mut().workflow = Workflow::Auto;
+        let loaded = s.metadata_mut().base_mut().document.as_mut().unwrap();
+        let issue = loaded.issues.values().next().unwrap().clone();
+        loaded.issues.insert("bsc#1".parse().unwrap(), issue);
+        run(&mut s, &["--source", "server", "--json"])
+            .await
+            .unwrap();
+        let out = json_out(&buf);
+        assert_eq!(
+            name_findings(&out),
+            [(
+                "/issues".to_owned(),
+                "reproducers__bsc1__bsc1-repro-x.c: bsc1 is not an issue of this report \
+                 (bnc1276308); the loaded copy has it, so commit the report"
+                    .to_owned()
+            )],
+            "{out}"
         );
     }
 
@@ -2423,7 +2590,7 @@ mod tests {
     /// counting a pipeline file or an unprefixed name, or listing twice.
     #[tokio::test]
     async fn a_reproducer_upload_on_the_server_shows_the_source() {
-        let stored = "reproducers__bsc1234567__chain.c";
+        let stored = "reproducers__bsc1234567__bsc1234567-repro-chain.c";
         let log = entry("h1.log", "pipeline", Some("install_logs"));
         for (name, upload, want) in [
             (
@@ -2440,6 +2607,15 @@ mod tests {
             (
                 "unprefixed",
                 entry("chain.c", "uploaded", Some("uploads")),
+                unshown("reproducer-unshown", REPRO),
+            ),
+            (
+                "capture",
+                entry(
+                    "reproducers__bsc1234567__bsc1234567-capture-chain-update.c",
+                    "uploaded",
+                    Some("uploads"),
+                ),
                 unshown("reproducer-unshown", REPRO),
             ),
         ] {
@@ -2460,15 +2636,19 @@ mod tests {
         }
     }
 
-    /// The listing is read for an unshown run even with no install check,
-    /// and not at all with neither. Mutations caught: listing only for the
-    /// install log, or always.
+    /// The listing is read once on every check, with no install check and
+    /// whether or not a run owes its source. Mutations caught: listing only
+    /// when a source or the install log is owed, or twice.
     #[tokio::test]
-    async fn the_listing_is_read_only_when_a_run_owes_its_source() {
+    async fn the_listing_is_read_once_on_every_check() {
         let mut ran = answered();
         ran["issues"]["bnc#1276308"]["comment"] = json!("```\n$ sh /tmp/repro.sh\n```");
-        let upload = entry("reproducers__repro.sh", "uploaded", Some("uploads"));
-        for (name, doc, reads) in [("a run", ran, 1), ("no run", answered(), 0)] {
+        let upload = entry(
+            "reproducers__bnc1276308__bnc1276308-repro-repro.sh",
+            "uploaded",
+            Some("uploads"),
+        );
+        for (name, doc, reads) in [("a run", ran, 1), ("no run", answered(), 1)] {
             let server = MockServer::start().await;
             serve(
                 &server,

@@ -1281,7 +1281,7 @@ expression: pretty
           "type": "string"
         },
         "name": {
-          "description": "path under reproducers/, such as bsc1234567/probe.c (a leading reproducers/ is optional); stored as reproducers__bsc1234567__probe.c, since TeReGen's uploads are one flat directory. Components: letters, digits, `.`, `_` and `-`; none empty, `.` or `..`, none beginning or ending with `_` or holding `__`",
+          "description": "<bug>/<bug>-<kind>-<slug>[-<build>][-<arch>].<ext> under reproducers/ (a leading reproducers/ is optional), such as bsc1234567/bsc1234567-repro-probe.c, stored as reproducers__bsc1234567__bsc1234567-repro-probe.c since TeReGen's uploads are one flat directory. bug: one of the report's issues, as bsc, boo or bnc and digits, or jsc or ijsc, the Jira key, `_` and its number (jscPED_1234); kind: repro, input, config, capture or patch; slug: a-z, 0-9 and `_`; build: released or update, required on a capture and refused on any other kind; arch: x86_64, aarch64, ppc64le or s390x; ext: dot-separated letters and digits; no `__` anywhere. A scratch run of /tmp/<slug>.<ext> counts as shown by any kind but a capture; one of a script with `-` or upper case before its first dot, or with no dot, does not",
           "type": "string"
         },
         "path": {

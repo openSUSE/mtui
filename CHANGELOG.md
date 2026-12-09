@@ -442,6 +442,20 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- `report_artifact_put` takes only names in the reproducer name standard,
+  `<bug>/<bug>-<kind>-<slug>[-<build>][-<arch>].<ext>` under
+  `reproducers/`, so TeReGen can tell from a name which bug, kind, build
+  and arch a file holds. The bug (`bsc1234567`, or `jscPED_1234` for
+  `jsc#PED-1234`) must be one of the report's issues or filed bugs, and
+  with no document loaded nothing is attached; a refusal names the first
+  rule broken. A scratch run of `/tmp/<slug>.<ext>` counts as shown by any
+  attachment but a `capture`. `report_check` warns `reproducer-name` for
+  each attachment named otherwise (on the server copy, one for a filed bug
+  not yet committed says to commit), and now reads the artifact listing or
+  `results/` on every check, so an unreadable `results/` fails it.
+  **MCP schema note:** the `report_artifact_put` `name` description states
+  the standard; no property changed.
+
 - `remove_host`, `unload`, `quit` and a reload of a loaded update also warn
   about an `update` this session applied to a host and did not roll back,
   first among that host's lines: `warning: <host>: <RRID> applied (<packages>)
