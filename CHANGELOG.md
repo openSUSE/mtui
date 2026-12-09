@@ -647,6 +647,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- Answering a tester-filed bug's reproducer or status with
+  `report_issue_write`, or rewriting `issues` with `report_section_write`,
+  no longer drops its `new: true` when the value leaves `new` out. The bug
+  was committed as a pipeline issue, so after a reload
+  `report_new_issue_delete` refused it as not tester-filed. A bug already
+  committed that way stays a pipeline issue. **MCP schema note:** no tool
+  schema changed.
 - `mtui-mcp`: one busy template no longer stalls every call on the session.
   A call waiting for a busy template now holds no session-wide lock, and
   `load_template`, `unload`, `regenerate`, the setters and multi-template
