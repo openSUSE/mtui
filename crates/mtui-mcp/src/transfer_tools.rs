@@ -17,6 +17,7 @@
 //! than the cap), then at an equal share of `[mcp] max_output_bytes` on the wire —
 //! with an explicit `truncated` flag and the remote `size`, never a silent clip.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -164,8 +165,8 @@ async fn dispatch_transfer_tool_inner(
             let content_b64 = opt_str(kwargs, "content_b64")?;
             let source = opt_str(kwargs, "source")?;
             let payload = match (content, content_b64, source) {
-                (Some(text), None, None) => PutPayload::Content(text.to_owned()),
-                (None, Some(b64), None) => PutPayload::ContentB64(b64.to_owned()),
+                (Some(text), None, None) => PutPayload::Content(text),
+                (None, Some(b64), None) => PutPayload::ContentB64(b64),
                 (None, None, Some(src)) => PutPayload::Source(src.to_owned()),
                 (None, None, None) => {
                     return Err(refuse(
@@ -518,9 +519,9 @@ async fn transfer_get(
 }
 
 /// Where a `put` payload comes from; exactly one per call.
-enum PutPayload {
-    Content(String),
-    ContentB64(String),
+enum PutPayload<'a> {
+    Content(&'a str),
+    ContentB64(&'a str),
     Source(String),
 }
 
@@ -638,7 +639,7 @@ fn read_put_source(path: &Path, max_input: usize) -> Result<Vec<u8>, McpCommandE
 async fn transfer_put(
     session: &McpSession,
     filename: &str,
-    payload: PutPayload,
+    payload: PutPayload<'_>,
     hosts: Option<BTreeSet<String>>,
     template: Option<&str>,
     ran_under: Option<&ScopeSlot>,
@@ -656,26 +657,28 @@ async fn transfer_put(
     }
 
     let max_input = session.max_input_bytes();
-    let (payload, source): (Vec<u8>, Option<SourceUpload>) = match payload {
+    let (payload, source): (Cow<'_, [u8]>, Option<SourceUpload>) = match payload {
         PutPayload::Source(src) => {
             // Before `transfer_session`: a refused source takes no lock and
             // transfers nothing.
             let dirs = session.put_dirs().to_vec();
-            let (path, bytes) = tokio::task::spawn_blocking(move || {
+            let (path, bytes, sha256) = tokio::task::spawn_blocking(move || {
                 let path = resolve_put_source(&dirs, &src)?;
                 let bytes = read_put_source(&path, max_input)?;
-                Ok::<_, McpCommandError>((path, bytes))
+                let sha256 = sha256_hex(&bytes);
+                Ok::<_, McpCommandError>((path, bytes, sha256))
             })
             .await
             .map_err(|e| refuse(format!("source read task failed: {e}")))??;
-            let sha256 = sha256_hex(&bytes);
-            (bytes, Some(SourceUpload { path, sha256 }))
+            (Cow::Owned(bytes), Some(SourceUpload { path, sha256 }))
         }
         inline => {
             let bytes = match inline {
-                PutPayload::Content(text) => text.into_bytes(),
-                PutPayload::ContentB64(b64) => Base64::decode_vec(&b64)
-                    .map_err(|e| refuse(format!("content_b64 is not valid base64: {e}")))?,
+                PutPayload::Content(text) => Cow::Borrowed(text.as_bytes()),
+                PutPayload::ContentB64(b64) => Cow::Owned(
+                    Base64::decode_vec(b64)
+                        .map_err(|e| refuse(format!("content_b64 is not valid base64: {e}")))?,
+                ),
                 PutPayload::Source(_) => unreachable!("handled above"),
             };
             if max_input > 0 && bytes.len() > max_input {
