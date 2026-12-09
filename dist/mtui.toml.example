@@ -188,8 +188,9 @@
 # The OBS/IBS API URL the native QAM review backend acts against. Must equal
 # a section header in your oscrc ($OSC_CONFIG -> $XDG_CONFIG_HOME/osc/oscrc -> ~/.oscrc).
 # api_url = "https://api.suse.de"
-# Coarse wall-clock budget (seconds) for a whole native OBS operation.
-# request_timeout = 180
+# Coarse wall-clock budget (seconds) for a whole native OBS operation; it also
+# bounds the retries of a timed-out review accept/decline.
+# request_timeout = 600
 # How long one state-changing OBS call (approve/reject's accept/decline,
 # assign, unassign, comment) waits for its answer, in seconds. Reads keep 30 s.
 # write_timeout = 120

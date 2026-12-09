@@ -801,7 +801,8 @@ pub struct Config {
     /// equal a section header in the user's oscrc. Default `https://api.suse.de`.
     pub obs_api_url: String,
     /// Coarse wall-clock budget (seconds) for a whole native OBS operation,
-    /// checked *between* its HTTP calls. Default 180.
+    /// checked *between* its HTTP calls; it also bounds the retries of a
+    /// timed-out review accept/decline. Default 600.
     pub obs_request_timeout: u64,
     /// Read timeout (seconds) of one state-changing OBS call (review
     /// accept/decline, assign, comment); reads keep the shared 30 s. Default 120.
@@ -884,7 +885,7 @@ impl Default for Config {
             mcp_audit_log_max_bytes: 256 * 1024 * 1024,
             mcp_put_dirs: Vec::new(),
             obs_api_url: "https://api.suse.de".to_owned(),
-            obs_request_timeout: 180,
+            obs_request_timeout: 600,
             obs_write_timeout: 120,
             notices: Vec::new(),
             source: ConfigSource::default(),
@@ -1224,7 +1225,7 @@ pub(crate) mod tests {
         assert_eq!(c.openqa_instance, "https://openqa.suse.de");
         assert_eq!(c.openqa_instance_baremetal, "http://openqa.qam.suse.cz");
         assert_eq!(c.obs_api_url, "https://api.suse.de");
-        assert_eq!(c.obs_request_timeout, 180);
+        assert_eq!(c.obs_request_timeout, 600);
         assert_eq!(c.obs_write_timeout, 120);
     }
 

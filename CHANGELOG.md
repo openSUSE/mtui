@@ -10,6 +10,23 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `approve` and `reject` on OBS recover from a review accept/decline that
+  timed out: mtui re-reads the user's review on the request. Applied, the
+  command succeeds and first prints `OBS answered slowly: …`. Still pending,
+  it waits 30 s, 60 s, then 120 s between attempts within `[obs]
+  request_timeout`, re-reading before every resend, so a change OBS applied
+  late is never sent twice; when the budget runs out it fails saying the
+  change was not applied and is safe to retry. When the re-read fails it
+  fails saying the state is unknown and sends nothing more. A maintenance
+  `reject` sends its first decline once it has written the reject reason,
+  even when cancelled meanwhile; a decline that then fails, or whose retry
+  is cancelled, names that reason, since running `reject` again would add
+  it a second time. A reject-reason write that times out says the reason
+  may already be in `MAINT:RejectReason` and to check before re-running.
+  Otherwise a cancel stops the wait, and no accept/decline is sent after
+  one: the command now ends `cancelled: obs reject stopped: …` (or
+  `approve`). Only a read timeout is retried. **MCP note:** the `approve`/`reject` result gains that first line
+  only after a slow answer; no schema changed.
 - `[obs] write_timeout` (seconds, default 120) sets how long an OBS call
   that changes state waits for its answer: the review accept/decline behind
   `approve` and `reject`, the reject-reason update, `assign`, `unassign` and
@@ -430,6 +447,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   in the `edit` report editor; a bug already in the report, placeholder or
   not, can still be retitled and deleted. **MCP schema note:** no tool
   schema changed.
+- `[obs] request_timeout` defaults to 600 s (was 180 s), so a review
+  accept/decline that timed out after the 120 s `write_timeout` has room to
+  be read back and resent. The budget is still checked only between calls,
+  so other OBS operations, which finish in a few calls, are unaffected.
 - `report_check`'s `unshown-script` covers compiled sources: a file under
   `/tmp/` or `/var/tmp/` given to `cc`, `gcc`, `g++`, `c++`, `clang`,
   `clang++`, `gfortran` or `gccgo`, each also with a `-<n>` version suffix

@@ -26,6 +26,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio_util::sync::CancellationToken;
+
 use mtui_config::Config;
 use mtui_types::{RequestReviewID, Workflow};
 
@@ -62,6 +64,7 @@ pub struct Osc {
     config: Config,
     rrid: RequestReviewID,
     factory: ClientFactory,
+    cancel: Option<CancellationToken>,
 }
 
 impl Osc {
@@ -76,7 +79,15 @@ impl Osc {
             config,
             rrid,
             factory: Arc::new(move |cfg: &Config| build_client(cfg, &http)),
+            cancel: None,
         }
+    }
+
+    /// Stop a review accept/decline retry on `cancel`; no write is sent after it.
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
+        self.cancel = Some(cancel);
+        self
     }
 
     /// Build an [`Osc`] seam with an explicit client factory (the test seam).
@@ -89,6 +100,7 @@ impl Osc {
             config,
             rrid,
             factory,
+            cancel: None,
         }
     }
 
@@ -124,7 +136,10 @@ impl Osc {
         Fut: std::future::Future<Output = Result<T, ObsError>>,
     {
         let result = async {
-            let (client, user) = (self.factory)(&self.config)?;
+            let (mut client, user) = (self.factory)(&self.config)?;
+            if let Some(cancel) = &self.cancel {
+                client = client.with_cancel(cancel.clone());
+            }
             op(client, user).await
         }
         .await;
@@ -193,7 +208,7 @@ impl Osc {
         &self,
         groups: &[String],
         content_check: Option<Workflow>,
-    ) -> Result<(), ObsError> {
+    ) -> Result<qam::ReviewChange, ObsError> {
         let cfg = self.config.clone();
         let rrid = self.rrid.clone();
         let groups = groups.to_vec();
@@ -286,7 +301,7 @@ impl Osc {
         groups: &[String],
         reason: &str,
         message: &str,
-    ) -> Result<(), ObsError> {
+    ) -> Result<qam::ReviewChange, ObsError> {
         let cfg = self.config.clone();
         let rrid = self.rrid.clone();
         let groups = groups.to_vec();

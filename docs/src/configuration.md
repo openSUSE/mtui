@@ -307,12 +307,43 @@ The native OBS/IBS QAM review backend.
 | Key | Type | Default | Meaning |
 |-----|------|---------|---------|
 | `api_url` | URL | `https://api.suse.de` | OBS/IBS API the review backend acts against. Must equal a section header in your `oscrc`. |
-| `request_timeout` | seconds (>0) | `180` | Coarse wall-clock budget for a whole native OBS operation, checked *between* HTTP calls (not a mid-call hard kill). |
+| `request_timeout` | seconds (>0) | `600` | Coarse wall-clock budget for a whole native OBS operation, checked *between* HTTP calls (not a mid-call hard kill). It also bounds the retries of a timed-out review accept/decline. |
 | `write_timeout` | seconds (>0) | `120` | How long one call that changes OBS state waits for its answer: the review accept/decline behind `approve`/`reject`, the `MAINT:RejectReason` update, `assign`/`unassign` and `comment`. Reads keep 30 s. |
 
 A write that times out is ambiguous: OBS may still apply it after mtui gave up.
 The budget is checked only before a call starts, so it never cuts a write short:
 a write started just inside `request_timeout` runs for up to `write_timeout`.
+
+**Review accept/decline** (`approve`, `reject`) recover from a timeout by
+re-reading the acting user's review on the request:
+
+- it shows the new state: the command succeeds and first says OBS applied it
+  after a slow answer;
+- it still shows the old state: mtui waits 30 s, then 60 s, then 120 s between
+  attempts, re-reads the review before each resend, and never resends one it
+  finds applied. When the next wait would end past `request_timeout`, the
+  command fails saying the change was **not applied and is safe to retry**;
+- the re-read fails, or the request shows no review by the user: the command
+  fails saying the state is **unknown**, and nothing is resent. Check the
+  request before retrying.
+
+A maintenance `reject` appends its reason to the source project's
+`MAINT:RejectReason` before the decline. Once the reason is written, the
+first decline is sent even if a cancel arrives meanwhile. When the decline then
+fails, or a retry is cancelled, the error names the reason already written: the
+review change is safe to retry, but running `reject` again would add the reason
+a second time.
+
+A cancel (Ctrl-C, MCP `job_cancel`) stops the wait, and no other write is sent
+after it. Only a read timeout is retried: an error status is OBS's answer and fails
+at once. With the defaults, a decline that keeps timing out is sent up to four
+times over about twelve minutes.
+
+`comment`, `assign`, `unassign` and the reject-reason update get the longer
+timeout but **no automatic retry**: they have no result mtui can reliably read
+back, so a timeout there fails and may or may not have been applied. A
+timed-out reject-reason update says so: check `MAINT:RejectReason` before
+running `reject` again.
 
 **Credentials** for OBS live only in your `oscrc`, not here. The oscrc is located
 like `osc` itself: `$OSC_CONFIG` → `$XDG_CONFIG_HOME/osc/oscrc` → `~/.oscrc`.
