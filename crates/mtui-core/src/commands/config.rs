@@ -28,6 +28,7 @@ fn attr_value(config: &Config, attr: &str) -> Option<String> {
         "connect_timeout" => config.connect_timeout.to_string(),
         "reboot_timeout" => config.reboot_timeout.to_string(),
         "reboot_retries" => config.reboot_retries.to_string(),
+        "reboot_poll_interval" => config.reboot_poll_interval.to_string(),
         "max_parallel" => config.max_parallel.to_string(),
         "ssh_strict_host_key_checking" => config.ssh_strict_host_key_checking.clone(),
         "refhosts_resolvers" => config.refhosts_resolvers.clone(),
@@ -209,7 +210,7 @@ fn print_notices(session: &mut Session) {
 
 /// The attribute names `show` lists when given none, in a stable order.
 /// Part of the `attr_value`/`MCP_HIDDEN_ATTRS`/`MCP_URL_ATTRS` single-change unit.
-const ATTRS: [&str; 47] = [
+const ATTRS: [&str; 48] = [
     "template_dir",
     "session_user",
     "install_logs",
@@ -218,6 +219,7 @@ const ATTRS: [&str; 47] = [
     "connect_timeout",
     "reboot_timeout",
     "reboot_retries",
+    "reboot_poll_interval",
     "max_parallel",
     "ssh_strict_host_key_checking",
     "refhosts_resolvers",
@@ -365,6 +367,7 @@ fn set_attr(config: &mut Config, attr: &str, raw: &str) -> Result<(), String> {
         "connect_timeout" => config.connect_timeout = parse_positive_u64(raw)?,
         "reboot_timeout" => config.reboot_timeout = parse_positive_u64(raw)?,
         "reboot_retries" => config.reboot_retries = parse_positive_u64(raw)?,
+        "reboot_poll_interval" => config.reboot_poll_interval = parse_u64(raw)?,
         "max_parallel" => config.max_parallel = parse_positive_u64(raw)?,
         "refhosts_https_expiration" => config.refhosts_https_expiration = parse_positive_u64(raw)?,
         "lock_stale_age" => config.lock_stale_age = parse_u64(raw)?,
@@ -1110,6 +1113,19 @@ mod tests {
             attr_value(&session.config, "reboot_retries").as_deref(),
             Some("5")
         );
+
+        ConfigCmd
+            .call(
+                &mut session,
+                &matches(&ConfigCmd, &["set", "reboot_poll_interval", "5"]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(session.config.reboot_poll_interval, 5);
+        assert_eq!(
+            attr_value(&session.config, "reboot_poll_interval").as_deref(),
+            Some("5")
+        );
     }
 
     #[tokio::test]
@@ -1185,7 +1201,7 @@ mod tests {
         // The loader takes these via `unwrap_or`, so 0 is valid and the
         // positive-only guard must not over-reach. A non-zero value is set first
         // so `lock_wait`'s already-0 default cannot mask a no-op.
-        for attr in ["lock_stale_age", "lock_wait"] {
+        for attr in ["lock_stale_age", "lock_wait", "reboot_poll_interval"] {
             let (mut session, _buf) = empty_session();
             ConfigCmd
                 .call(&mut session, &matches(&ConfigCmd, &["set", attr, "9"]))

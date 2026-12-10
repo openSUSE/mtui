@@ -9,6 +9,7 @@ connection_timeout = 301
 connect_timeout = 61
 reboot_timeout = 11
 reboot_retries = 12
+reboot_poll_interval = 15
 max_parallel = 13
 max_oqa_parallel = 14
 probe_timeout = 32
