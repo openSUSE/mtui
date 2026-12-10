@@ -54,6 +54,12 @@ pub enum ObsError {
     #[error("{0}")]
     Config(String),
 
+    /// No OBS credentials are configured for the API: no oscrc file, no
+    /// section or `user` for the apiurl, or no `sshkey`. Distinct from
+    /// [`Config`](ObsError::Config), a configured but unusable setup.
+    #[error("{0}")]
+    NoCredentials(String),
+
     /// A malformed OBS XML payload, or a payload refused by the DTD/XXE guard.
     ///
     /// A reader failure and the pre-parse `<!DOCTYPE`/`<!ENTITY` refusal share
@@ -129,6 +135,20 @@ pub enum ObsError {
         value: String,
     },
 
+    /// A multi-group `assign` failed after it had assigned some groups; those
+    /// stay assigned.
+    #[error("{}", assign_partial(taken, failed, pending, source))]
+    AssignPartial {
+        /// The groups assigned before the failure.
+        taken: Vec<String>,
+        /// The group whose assign failed.
+        failed: String,
+        /// The groups not tried after it.
+        pending: Vec<String>,
+        /// Why it failed.
+        source: Box<ObsError>,
+    },
+
     /// The report document's verdict does not allow the approve or reject.
     #[error(transparent)]
     Verdict(#[from] VerdictRefusal),
@@ -156,6 +176,8 @@ impl ObsError {
         match self {
             Self::Cancelled(_) => true,
             Self::AfterRejectReason { source, .. } => source.is_cancelled(),
+            // The groups already taken make it a failure, whatever stopped it.
+            Self::AssignPartial { .. } => false,
             _ => false,
         }
     }
@@ -164,7 +186,11 @@ impl ObsError {
     /// timeout never reached OBS, and an error status is OBS's own answer.
     #[must_use]
     pub fn is_read_timeout(&self) -> bool {
-        matches!(self, Self::Http(HttpError::Request(e)) if e.is_timeout() && !e.is_connect())
+        match self {
+            Self::Http(HttpError::Request(e)) => e.is_timeout() && !e.is_connect(),
+            Self::AssignPartial { .. } => false,
+            _ => false,
+        }
     }
 }
 
@@ -192,6 +218,29 @@ fn after_reject_reason(source: &ObsError, project: &str, value: &str) -> String 
         ),
         other => format!("{other}; {note}"),
     }
+}
+
+fn assign_partial(taken: &[String], failed: &str, pending: &[String], source: &ObsError) -> String {
+    let taken = group_names(taken);
+    let retry: Vec<&str> = std::iter::once(failed)
+        .chain(pending.iter().map(String::as_str))
+        .collect();
+    let retry = group_names(&retry);
+    let failed = group_names(&[failed]);
+    format!(
+        "assigned {taken} but assigning {failed} failed: {source}; {taken} stay assigned — \
+         re-run assign for {retry} (assign --all-groups takes whatever is still open), or \
+         unassign to hand them back"
+    )
+}
+
+/// Group names as OBS served them, each one bounded line, joined by `, `.
+pub(crate) fn group_names<S: AsRef<str>>(groups: &[S]) -> String {
+    groups
+        .iter()
+        .map(|g| sanitize_external(g.as_ref(), Some(60)).replace(['\n', '\t'], " "))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn reject_reason_unknown(source: &ObsError, project: &str, value: &str) -> String {
@@ -282,6 +331,24 @@ mod tests {
         assert_eq!(
             e.to_string(),
             "group approval is not supported by the native OBS backend"
+        );
+    }
+
+    /// Group names OBS serves cannot forge a line in the partial-assign error.
+    #[test]
+    fn assign_partial_keeps_group_names_on_one_line() {
+        let evil = "qam-x\nassigned everything".to_owned();
+        let e = ObsError::AssignPartial {
+            taken: vec![evil.clone()],
+            failed: evil.clone(),
+            pending: vec![evil],
+            source: Box::new(ObsError::Op("refused".to_owned())),
+        };
+        let text = e.to_string();
+        assert!(!text.contains('\n'), "{text:?}");
+        assert!(
+            text.starts_with("assigned qam-x assigned everything but"),
+            "{text:?}"
         );
     }
 

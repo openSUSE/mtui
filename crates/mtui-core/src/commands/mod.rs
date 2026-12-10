@@ -38,6 +38,7 @@ mod whoami;
 mod apicall;
 mod approve;
 mod checkers;
+mod open_groups;
 mod openqa_jobs;
 mod openqa_overview;
 mod openqa_summary;
@@ -682,36 +683,7 @@ pub(crate) mod testkit {
         }
     }
 
-    /// Points `$OSC_CONFIG` at a missing file for its lifetime, so building the
-    /// OBS or teregen client fails offline instead of reading the operator's
-    /// real oscrc. Only valid inside `#[serial(osc_config_env)]`.
-    pub(crate) struct NoOscrc;
-
-    impl NoOscrc {
-        #[allow(unsafe_code)]
-        pub(crate) fn set() -> Self {
-            // SAFETY: callers hold `#[serial(osc_config_env)]`.
-            unsafe { std::env::set_var("OSC_CONFIG", "/nonexistent/oscrc-for-tests") };
-            Self
-        }
-
-        /// Points `$OSC_CONFIG` at `oscrc` instead, for tests that need the
-        /// credentials to resolve.
-        #[allow(unsafe_code)]
-        pub(crate) fn set_to(oscrc: &std::path::Path) -> Self {
-            // SAFETY: callers hold `#[serial(osc_config_env)]`.
-            unsafe { std::env::set_var("OSC_CONFIG", oscrc) };
-            Self
-        }
-    }
-
-    impl Drop for NoOscrc {
-        #[allow(unsafe_code)]
-        fn drop(&mut self) {
-            // SAFETY: still inside the caller's `#[serial(osc_config_env)]`.
-            unsafe { std::env::remove_var("OSC_CONFIG") };
-        }
-    }
+    pub(crate) use crate::test_support::NoOscrc;
 
     /// A minimal loaded report with a settable RRID and host group.
     pub struct FakeReport {
@@ -1933,7 +1905,9 @@ mod mcp_nonempty_success_guard {
     /// The core invariant: every enforced command reaches `Ok(())` **and**
     /// leaves a non-empty display buffer.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn enforced_commands_write_something_on_success() {
+        let _oscrc = super::testkit::NoOscrc::set();
         let registry = register_all();
         let teregen = MockServer::start().await;
         let krrid = "SUSE:Maintenance:24993:275518";

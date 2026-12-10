@@ -149,7 +149,7 @@ async fn factory_error_folds_into_logged_err() {
         rrid(),
         Arc::new(|_cfg: &Config| Err(ObsError::Config("no credentials".to_owned()))),
     );
-    let err = osc.assign(&[], false).await.unwrap_err();
+    let err = osc.assign(&[], false, false).await.unwrap_err();
     assert!(matches!(err, ObsError::Config(m) if m == "no credentials"));
 }
 
@@ -181,9 +181,11 @@ async fn assign_forwards_force_to_the_op() {
     let osc = Osc::with_factory(Config::default(), pi_rrid(), factory_for(server.uri()));
     let group = ["qam-sle".to_owned()];
 
-    let err = osc.assign(&group, false).await.unwrap_err();
+    let err = osc.assign(&group, false, false).await.unwrap_err();
     assert!(err.to_string().contains("bob has an open review"), "{err}");
-    osc.assign(&group, true).await.expect("force takes over");
+    osc.assign(&group, true, false)
+        .await
+        .expect("force takes over");
     let posts = server
         .received_requests()
         .await
@@ -278,7 +280,7 @@ async fn approve_preflight_checks_groups_and_assignment_without_posting() {
 /// not accepted or declined ones, not the automation groups, not a non-QAM
 /// group, not another user's.
 #[tokio::test]
-async fn open_reviews_lists_open_qam_and_automation_groups_and_the_own_user_review() {
+async fn review_overview_lists_open_qam_and_automation_groups_and_the_own_user_review() {
     use mtui_datasources::obs::qam::OpenReview;
 
     let server = MockServer::start().await;
@@ -302,7 +304,7 @@ async fn open_reviews_lists_open_qam_and_automation_groups_and_the_own_user_revi
         .await;
 
     let osc = Osc::with_factory(Config::default(), pi_rrid(), factory_for(server.uri()));
-    let open = osc.open_reviews().await.unwrap();
+    let open = osc.review_overview().await.unwrap().open;
 
     assert_eq!(
         open,
@@ -317,7 +319,7 @@ async fn open_reviews_lists_open_qam_and_automation_groups_and_the_own_user_revi
 }
 
 #[tokio::test]
-async fn open_reviews_surfaces_a_failed_read() {
+async fn review_overview_surfaces_a_failed_read() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/request/70000"))
@@ -326,7 +328,7 @@ async fn open_reviews_surfaces_a_failed_read() {
         .await;
 
     let osc = Osc::with_factory(Config::default(), pi_rrid(), factory_for(server.uri()));
-    let err = osc.open_reviews().await.unwrap_err();
+    let err = osc.review_overview().await.unwrap_err();
     assert!(matches!(err, ObsError::Api { status: 503, .. }), "{err:?}");
 }
 
@@ -489,8 +491,8 @@ async fn expanduser_oscrc_yields_logged_failure_not_panic() {
     // Escape hatch #2 (PR#323): `$OSC_CONFIG` is honoured verbatim and
     // `~`-expanded, and with or without `$HOME` the reader never panics — it
     // expands, or leaves `~` in place, and the missing file becomes a typed
-    // ObsError::Config. The no-home half is unit-tested in `obs::oscrc`; this
-    // asserts the facade folds it into a logged Err.
+    // ObsError::NoCredentials. The no-home half is unit-tested in `obs::oscrc`;
+    // this asserts the facade folds it into a logged Err.
     let config = Config::default();
     // SAFETY: serialised via `#[serial(osc_config_env)]`.
     unsafe { std::env::set_var("OSC_CONFIG", "~/.oscrc-mtui-rs-facade-test-does-not-exist") };
@@ -498,7 +500,49 @@ async fn expanduser_oscrc_yields_logged_failure_not_panic() {
     let err = osc.comment("hi").await.unwrap_err();
     // SAFETY: still inside the `#[serial(osc_config_env)]` critical section.
     unsafe { std::env::remove_var("OSC_CONFIG") };
-    assert!(matches!(err, ObsError::Config(_)), "{err:?}");
+    assert!(matches!(err, ObsError::NoCredentials(_)), "{err:?}");
+}
+
+/// Nothing configured and a broken setup are told apart: a missing section is
+/// `NoCredentials`, a configured key that does not exist is `Config`.
+/// Mutation caught: either fault folded into the other variant.
+#[tokio::test]
+#[serial_test::serial(osc_config_env)]
+// `std::env::set_var`/`remove_var` are `unsafe` in edition 2024; the
+// `#[serial(osc_config_env)]` guard makes the mutation exclusive.
+#[allow(unsafe_code)]
+async fn missing_credentials_and_a_broken_key_are_distinct() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let oscrc = write_oscrc(
+        dir.path(),
+        "https://api.example.invalid",
+        &dir.path().join("id_missing"),
+    );
+    let mut config = Config::default();
+    // SAFETY: serialised via `#[serial(osc_config_env)]`.
+    unsafe { std::env::set_var("OSC_CONFIG", &oscrc) };
+
+    config.obs_api_url = "https://other.example.invalid".to_owned();
+    let no_section = Osc::new(config.clone(), rrid(), http())
+        .comment("hi")
+        .await
+        .unwrap_err();
+    config.obs_api_url = "https://api.example.invalid".to_owned();
+    let no_key = Osc::new(config, rrid(), http())
+        .comment("hi")
+        .await
+        .unwrap_err();
+    // SAFETY: still inside the `#[serial(osc_config_env)]` critical section.
+    unsafe { std::env::remove_var("OSC_CONFIG") };
+
+    assert!(
+        matches!(no_section, ObsError::NoCredentials(_)),
+        "{no_section:?}"
+    );
+    assert!(
+        matches!(&no_key, ObsError::Config(m) if m.contains("does not exist")),
+        "{no_key:?}"
+    );
 }
 
 /// `[obs] write_timeout` reaches the production client: a comment answered
@@ -657,7 +701,7 @@ async fn assign_precondition_get_uses_the_injected_http_client() {
     // SAFETY: serialised via `#[serial(osc_config_env)]`.
     unsafe { std::env::set_var("OSC_CONFIG", &oscrc) };
 
-    let res = osc.assign(&["qam-sle".to_owned()], false).await;
+    let res = osc.assign(&["qam-sle".to_owned()], false, false).await;
     // SAFETY: still inside the `#[serial(osc_config_env)]` critical section.
     unsafe { std::env::remove_var("OSC_CONFIG") };
 

@@ -1,5 +1,6 @@
 //! The `approve` command — approve the loaded update via OSC or Gitea.
 
+use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 use async_trait::async_trait;
@@ -21,6 +22,7 @@ use crate::commands::apicall::{
     teregen_v2_writer,
 };
 use crate::commands::commit::{RecordError, ReviewAction, prepare_reviewer, record_onto_document};
+use crate::commands::open_groups;
 use crate::commands::support::{
     CompletionFlags, completion_flags, one_line, require_document, require_update,
     template_completion,
@@ -239,13 +241,20 @@ impl Command for Approve {
                 // The approval has happened: a failed read must not turn it into a failure.
                 let mut lines: Vec<String> =
                     slow_answer_note(change, "accept").into_iter().collect();
-                lines.extend(match osc.open_reviews().await {
-                    Ok(open) => open_review_lines(&rrid, &open),
-                    Err(e) => vec![format!(
+                let budget = open_groups::LOAD_REVIEW_BUDGET;
+                let read = match tokio::time::timeout(budget, osc.open_overview()).await {
+                    Ok(Ok(o)) => Ok(open_review_lines(&rrid, &o.open, o.member_of.as_ref())),
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(_) => Err(format!("OBS did not answer within {budget:?}")),
+                };
+                // The approval changed the reviews the last read saw.
+                open_groups::store(session, None);
+                lines.extend(read.unwrap_or_else(|cause| {
+                    vec![format!(
                         "approved {rrid}; could not re-read its reviews ({}), check them",
-                        one_line(&e.to_string(), Some(500))
-                    )],
-                });
+                        one_line(&cause, Some(500))
+                    )]
+                }));
                 lines
             }
         };
@@ -558,15 +567,28 @@ fn append_to_comment(doc: &mut ReportDocument, line: &OverrideLine) -> Option<St
 const MAX_OPEN_LISTED: usize = 10;
 
 /// The reply to a completed OBS approval, given the reviews still open after it.
-fn open_review_lines(rrid: &mtui_types::RequestReviewID, open: &[OpenReview]) -> Vec<String> {
+fn open_review_lines(
+    rrid: &mtui_types::RequestReviewID,
+    open: &[OpenReview],
+    mine: Option<&BTreeSet<String>>,
+) -> Vec<String> {
     let mut lines = vec![format!("approved {rrid}")];
     if open.is_empty() {
         lines.push(format!("no QA review left open on {rrid}"));
         return lines;
     }
     lines.extend(open.iter().take(MAX_OPEN_LISTED).map(|review| {
+        let yours = match review {
+            OpenReview::Group(g) if mine.is_some_and(|m| m.contains(g)) => {
+                format!(
+                    " (yours: assign -g {}, then approve again)",
+                    one_line(g, Some(60))
+                )
+            }
+            _ => String::new(),
+        };
         format!(
-            "still open: review by {}",
+            "still open: review by {}{yours}",
             one_line(&review.to_string(), Some(120))
         )
     }));
@@ -4121,6 +4143,7 @@ mod tests {
                     OpenReview::User("alice".to_owned()),
                     OpenReview::Group("qam-sle".to_owned()),
                 ],
+                None,
             );
             assert_eq!(
                 lines,
@@ -4130,6 +4153,21 @@ mod tests {
                     "still open: review by group qam-sle".to_owned(),
                 ]
             );
+        }
+
+        /// A group name OBS serves cannot forge a `still open:` line.
+        #[test]
+        fn the_yours_suffix_keeps_the_group_name_on_one_line() {
+            let rrid = mtui_types::RequestReviewID::parse(ID).unwrap();
+            let evil = "qam-x\nstill open: nothing".to_owned();
+            let mine: BTreeSet<String> = [evil.clone()].into();
+            let lines = open_review_lines(&rrid, &[OpenReview::Group(evil)], Some(&mine));
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert!(
+                lines[1].contains("(yours: assign -g qam-x still"),
+                "{lines:?}"
+            );
+            assert!(!lines[1].contains('\n'), "{lines:?}");
         }
 
         fn after(reviews: &str) -> Mock {
@@ -4187,6 +4225,67 @@ mod tests {
                     "still open: review by group qam-cloud".to_owned(),
                 ]
             );
+        }
+
+        /// The post-approval read with `alice` in the groups `directory`
+        /// lists (or the directory read answering 500 when `None`).
+        async fn approve_with_groups(directory: Option<&str>) -> (CommandResult, Vec<String>) {
+            let server = obs(
+                after(
+                    "<review state='accepted' by_group='qam-sle'/>\
+                     <review state='accepted' by_user='alice'/>\
+                     <review state='new' by_group='qam-kernel'/>\
+                     <review state='new' by_group='qam-openqa'/>",
+                ),
+                200,
+            )
+            .await;
+            let groups = Mock::given(method("GET")).and(wpath("/group"));
+            match directory {
+                Some(body) => groups.respond_with(ResponseTemplate::new(200).set_body_string(body)),
+                None => groups.respond_with(ResponseTemplate::new(500)),
+            }
+            .mount(&server)
+            .await;
+            approve(&server).await
+        }
+
+        /// Mutation caught: the membership suffix dropped, or put on every group.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_group_of_yours_left_open_names_the_way_to_close_it() {
+            let (res, lines) = approve_with_groups(Some(
+                "<directory><entry name='qam-kernel'/><entry name='qam-openqa'/></directory>",
+            ))
+            .await;
+
+            res.unwrap();
+            assert_eq!(
+                lines,
+                [
+                    format!("approved {ID}"),
+                    "still open: review by group qam-kernel (yours: assign -g qam-kernel, then \
+                     approve again)"
+                        .to_owned(),
+                    "still open: review by group qam-openqa (automated)".to_owned(),
+                ]
+            );
+        }
+
+        /// Not a member, or membership unreadable: the plain line.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_group_not_known_to_be_yours_reads_as_before() {
+            let plain = [
+                format!("approved {ID}"),
+                "still open: review by group qam-kernel".to_owned(),
+                "still open: review by group qam-openqa (automated)".to_owned(),
+            ];
+            for directory in [Some("<directory><entry name='qam-sle'/></directory>"), None] {
+                let (res, lines) = approve_with_groups(directory).await;
+                res.unwrap();
+                assert_eq!(lines, plain, "{directory:?}");
+            }
         }
 
         #[tokio::test]

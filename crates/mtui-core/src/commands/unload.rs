@@ -407,7 +407,9 @@ mod tests {
         use crate::commands::saved_edits_testkit::*;
 
         #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
         async fn checkout_and_unload_with_discard_delete_the_copy() {
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
             let tmp = tempfile::tempdir().unwrap();
             let server = serving().await;
             let (mut session, _buf) = session_in(tmp.path(), &server);
@@ -438,7 +440,9 @@ mod tests {
         }
 
         #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
         async fn unload_reports_a_failed_delete() {
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
             let tmp = tempfile::tempdir().unwrap();
             let server = serving().await;
             let path_ = saved_file(tmp.path());

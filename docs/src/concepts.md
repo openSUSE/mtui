@@ -563,6 +563,11 @@ and never blocks the action — its absence can also mean the lookup simply
 failed, and the server caches the state for a few minutes, so a line may lag by
 up to ~5 minutes.
 
+On OBS, `assign` first says what it took and then reads the request again,
+printing the [`open QAM reviews:`](mcp.md#the-open-qam-reviews-line) line
+straight from OBS. To test several groups, `assign --all-groups` takes every
+open group review of a group you belong to, then one `approve` closes them all.
+
 ### Kernel export file names
 
 A kernel [`export`](cli.md#export) saves each openQA job's install log as

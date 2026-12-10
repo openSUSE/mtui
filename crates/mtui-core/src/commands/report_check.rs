@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::path::Path;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
@@ -29,6 +30,7 @@ use super::support::{
     complete_with_templates, one_line, require_update, session_http, single_json_scope,
 };
 use crate::command::{Command, Scope};
+use crate::commands::open_groups;
 use crate::error::{CommandError, CommandResult};
 use crate::log_ref::{Quote, compare_quote};
 use crate::session::{ReportAccess, Session};
@@ -287,7 +289,13 @@ impl Command for ReportCheck {
             let json = serde_json::to_string(&outcome).expect("the outcome serialises");
             session.display.println(&json);
         } else {
-            for line in text_lines(&outcome) {
+            let reviews = session
+                .metadata()
+                .base()
+                .review_snapshot
+                .as_ref()
+                .map(|r| (open_groups::summary(&r.overview), r.at.elapsed()));
+            for line in text_lines(&outcome, reviews) {
                 session.display.println(&line);
             }
         }
@@ -858,8 +866,17 @@ fn outcome(
     }
 }
 
-/// The summary, then one line per listed finding, then what was left out.
-fn text_lines(o: &Outcome) -> Vec<String> {
+/// `3 min ago`, or `<1 min ago` under a minute.
+fn ago(age: Duration) -> String {
+    match age.as_secs() / 60 {
+        0 => "<1 min ago".to_owned(),
+        n => format!("{n} min ago"),
+    }
+}
+
+/// The summary, the session's last OBS review read with its age, then one
+/// line per listed finding, then what was left out.
+fn text_lines(o: &Outcome, reviews: Option<(String, Duration)>) -> Vec<String> {
     let verdict = if o.ok { "ok" } else { "not ok" };
     let mut lines = vec![format!(
         "report_check ({} copy, {} workflow): {} — {verdict}",
@@ -867,6 +884,12 @@ fn text_lines(o: &Outcome) -> Vec<String> {
         o.workflow,
         o.tally
     )];
+    if let Some((summary, age)) = reviews {
+        lines.push(format!(
+            "note: open QAM reviews (read {}): {summary}",
+            ago(age)
+        ));
+    }
     if !o.log_blocks.reasons.is_empty() {
         let why: Vec<&str> = o.log_blocks.reasons.iter().map(|r| r.why()).collect();
         let why = why.join("; ");
@@ -1059,6 +1082,87 @@ mod tests {
         assert_eq!(out["ok"], false);
         assert_eq!(out["listed"], 8);
         assert_eq!(out["findings"].as_array().unwrap().len(), 8);
+    }
+
+    /// A snapshot of the reviews `alice` last read, `age` ago.
+    fn with_review_snapshot(session: &mut Session, age: std::time::Duration) {
+        use mtui_datasources::obs::gate::{
+            GroupGate, GroupOwner, GroupVerdict, RequestGate, ReviewOverview,
+        };
+
+        let gate = |group: &str, owner, verdict| GroupGate {
+            group: group.to_owned(),
+            automated: false,
+            owner,
+            verdict,
+            since: None,
+        };
+        session.metadata_mut().base_mut().review_snapshot = Some(mtui_testreport::ReviewSnapshot {
+            overview: ReviewOverview {
+                user: "alice".to_owned(),
+                gate: RequestGate {
+                    state: "review".to_owned(),
+                    state_since: None,
+                    created: None,
+                    source_project: None,
+                    groups: vec![
+                        gate(
+                            "qam-sle",
+                            GroupOwner::User("alice".to_owned()),
+                            GroupVerdict::Assigned,
+                        ),
+                        gate("qam-teradata", GroupOwner::Nobody, GroupVerdict::Open),
+                    ],
+                },
+                open: Vec::new(),
+                member_of: Some(["qam-sle".to_owned(), "qam-teradata".to_owned()].into()),
+            },
+            at: std::time::Instant::now().checked_sub(age).unwrap(),
+        });
+    }
+
+    /// Mutation caught: the note dropped, or its age not passed through.
+    #[tokio::test]
+    async fn a_review_snapshot_is_repeated_with_its_age() {
+        let (mut s, buf) = session(Some(parse(MAINTENANCE_OBS)), Workflow::Auto);
+        with_review_snapshot(&mut s, std::time::Duration::from_secs(185));
+        run_owing(&mut s, &[], "8 errors").await;
+        let out = buf.contents();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines[1],
+            "note: open QAM reviews (read 3 min ago): qam-sle (you), qam-teradata (unassigned)"
+        );
+        assert_eq!(lines.len(), 10, "{out}");
+
+        let (mut s, buf) = session(Some(parse(MAINTENANCE_OBS)), Workflow::Auto);
+        with_review_snapshot(&mut s, std::time::Duration::from_secs(5));
+        run_owing(&mut s, &[], "8 errors").await;
+        assert!(
+            buf.contents()
+                .contains("note: open QAM reviews (read <1 min ago): "),
+            "{}",
+            buf.contents()
+        );
+    }
+
+    /// Without a snapshot nothing is said, and `--json` never carries one.
+    #[tokio::test]
+    async fn no_snapshot_no_note_and_json_is_unchanged() {
+        let (mut s, buf) = session(Some(parse(MAINTENANCE_OBS)), Workflow::Auto);
+        run_owing(&mut s, &[], "8 errors").await;
+        assert!(
+            !buf.contents().contains("open QAM reviews"),
+            "{}",
+            buf.contents()
+        );
+
+        let (mut s, without) = session(Some(parse(MAINTENANCE_OBS)), Workflow::Auto);
+        run_owing(&mut s, &["--json"], "8 errors").await;
+        let (mut s, with) = session(Some(parse(MAINTENANCE_OBS)), Workflow::Auto);
+        with_review_snapshot(&mut s, std::time::Duration::from_secs(185));
+        run_owing(&mut s, &["--json"], "8 errors").await;
+        assert_eq!(with.contents(), without.contents());
     }
 
     /// One error fails as many do, in the one plural pattern; warnings and
@@ -1271,7 +1375,7 @@ mod tests {
             }
         );
         assert_eq!(
-            text_lines(&o).last().map(String::as_str),
+            text_lines(&o, None).last().map(String::as_str),
             Some("… not listed: 0 errors, 1 warning")
         );
     }

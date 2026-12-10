@@ -61,5 +61,11 @@ wiremock.workspace = true
 libc = "0.2"
 nix = { version = "0.32", features = ["user"] }
 
+[features]
+# Dependent crates' tests: arms the `osc_client` tripwire and exposes
+# `test_support::NoOscrc`. Enabled from dev-dependencies only, never for a
+# shipped binary.
+test-support = []
+
 [lints]
 workspace = true

@@ -1723,7 +1723,9 @@ mod tests {
 
         /// An RRID that does not parse names no path and sends nothing.
         #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
         async fn regenerate_refuses_a_path_or_a_non_rrid_before_anything() {
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
             let tmp = tempfile::tempdir().unwrap();
             let server = MockServer::start().await;
             let (mut session, _buf) = session_in(tmp.path(), &server);
@@ -1747,7 +1749,9 @@ mod tests {
         }
 
         #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
         async fn regenerate_refuses_an_unloaded_template_with_saved_edits() {
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
             let tmp = tempfile::tempdir().unwrap();
             let server = serving().await;
             edit_in_a_session_that_ends(tmp.path(), &server, None).await;
@@ -1767,7 +1771,9 @@ mod tests {
         }
 
         #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
         async fn regenerate_with_discard_leaves_a_copy_a_live_session_owns() {
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
             let tmp = tempfile::tempdir().unwrap();
             let server = serving().await;
             regeneration_accepted(&server).await;
@@ -1819,7 +1825,9 @@ mod tests {
         }
 
         #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
         async fn regenerate_with_discard_proceeds_and_deletes_the_copy() {
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
             let tmp = tempfile::tempdir().unwrap();
             let server = serving().await;
             regeneration_accepted(&server).await;
@@ -1837,7 +1845,9 @@ mod tests {
         }
 
         #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
         async fn regenerate_no_wait_with_discard_deletes_the_copy() {
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
             let tmp = tempfile::tempdir().unwrap();
             let server = serving().await;
             regeneration_accepted(&server).await;

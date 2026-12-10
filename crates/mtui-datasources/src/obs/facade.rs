@@ -18,7 +18,7 @@
 //!   when the first authenticated call is challenged;
 //! * no home directory (a headless container) → the oscrc reader leaves `~` in
 //!   place rather than panicking, and a resulting read failure is a typed
-//!   [`ObsError::Config`];
+//!   [`ObsError::NoCredentials`];
 //! * a lone surrogate in an MCP-supplied request body cannot reach this layer at
 //!   all: `String`/`&str` cannot hold one and `serde_json` rejects it at the MCP
 //!   boundary (see the boundary test), so encoding the body cannot panic.
@@ -115,7 +115,8 @@ impl Osc {
     ///
     /// # Errors
     ///
-    /// Returns [`ObsError::Config`] when the oscrc credentials cannot be read.
+    /// Returns [`ObsError::NoCredentials`] or [`ObsError::Config`] when the
+    /// oscrc credentials cannot be read.
     pub async fn extras_for_many(
         config: &Config,
         http: HttpClient,
@@ -135,18 +136,25 @@ impl Osc {
         F: FnOnce(ObsClient, String) -> Fut,
         Fut: std::future::Future<Output = Result<T, ObsError>>,
     {
-        let result = async {
-            let (mut client, user) = (self.factory)(&self.config)?;
-            if let Some(cancel) = &self.cancel {
-                client = client.with_cancel(cancel.clone());
-            }
-            op(client, user).await
-        }
-        .await;
+        let result = self.run_unlogged(op).await;
         if let Err(e) = &result {
             tracing::error!("OBS operation on {} failed: {e}", self.rrid);
         }
         result
+    }
+
+    /// [`run`](Self::run) without its error log, for a best-effort read
+    /// whose caller reports the failure itself.
+    async fn run_unlogged<T, F, Fut>(&self, op: F) -> Result<T, ObsError>
+    where
+        F: FnOnce(ObsClient, String) -> Fut,
+        Fut: std::future::Future<Output = Result<T, ObsError>>,
+    {
+        let (mut client, user) = (self.factory)(&self.config)?;
+        if let Some(cancel) = &self.cancel {
+            client = client.with_cancel(cancel.clone());
+        }
+        op(client, user).await
     }
 
     /// Read the request's QA review gate (one GET, nothing posted).
@@ -228,17 +236,35 @@ impl Osc {
         .await
     }
 
-    /// Re-read the request and list the QAM group reviews, and the acting
-    /// user's own review, still open on it.
+    /// Read the request's gate, its open reviews and the acting user's groups
+    /// (nothing posted). A failure is returned, not logged: the callers report
+    /// it themselves.
     ///
     /// # Errors
     ///
-    /// Returns [`ObsError`] on any credential, transport or parse failure (the
-    /// failure is also logged).
-    pub async fn open_reviews(&self) -> Result<Vec<qam::OpenReview>, ObsError> {
+    /// Returns [`ObsError`] on any credential, transport or parse failure of
+    /// the request read.
+    pub async fn review_overview(&self) -> Result<gate::ReviewOverview, ObsError> {
         let rrid = self.rrid.clone();
-        self.run(move |client, user| async move { qam::open_reviews(&client, &rrid, &user).await })
-            .await
+        self.run_unlogged(move |client, user| async move {
+            gate::read_review_overview(&client, &rrid, &user).await
+        })
+        .await
+    }
+
+    /// [`review_overview`](Self::review_overview) without the request's
+    /// history: the open reviews and the acting user's groups.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ObsError`] on any credential, transport or parse failure of
+    /// the request read.
+    pub async fn open_overview(&self) -> Result<gate::OpenOverview, ObsError> {
+        let rrid = self.rrid.clone();
+        self.run_unlogged(move |client, user| async move {
+            gate::read_open_overview(&client, &rrid, &user).await
+        })
+        .await
     }
 
     /// Assign the review to the acting user for the resolved group(s).
@@ -247,16 +273,33 @@ impl Osc {
     /// the caller already holds, are refused regardless — Gitea's `force` re-posts
     /// the caller's own assignment, this one will not (see [`qam`]).
     ///
+    /// `all_groups` takes every open qam group review of a group the user
+    /// belongs to.
+    ///
     /// # Errors
     ///
     /// Returns [`ObsError`] on any credential, transport, parse, or
     /// workflow-precondition failure (the failure is also logged).
-    pub async fn assign(&self, groups: &[String], force: bool) -> Result<(), ObsError> {
+    pub async fn assign(
+        &self,
+        groups: &[String],
+        force: bool,
+        all_groups: bool,
+    ) -> Result<qam::AssignOutcome, ObsError> {
         let cfg = self.config.clone();
         let rrid = self.rrid.clone();
         let groups = groups.to_vec();
         self.run(move |client, user| async move {
-            qam::assign(&client, &cfg.reports_url, &rrid, &user, &groups, force).await
+            qam::assign(
+                &client,
+                &cfg.reports_url,
+                &rrid,
+                &user,
+                &groups,
+                force,
+                all_groups,
+            )
+            .await
         })
         .await
     }

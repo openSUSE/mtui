@@ -10,6 +10,20 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `assign --all-groups` takes, on an OBS request, every open qam group
+  review of a group you belong to in one call and names what it took;
+  run again it takes only what is still open, and a failure part-way
+  names the groups already taken. `load_template` now prints
+  `open QAM reviews: qam-sle (you), qam-teradata (unassigned)`, read from
+  OBS while the template loads (at most 10 s; nothing without oscrc
+  credentials), and `report_check` repeats it as a note with its age;
+  `assign` and `unassign` refresh it. After `approve`, a group
+  of yours still open reads `still open: review by group <group> (yours:
+  assign -g <group>, then approve again)`, and the `approve -g` refusal
+  names that route: one approval covers every group review assigned to
+  you. Gitea is unchanged. **MCP schema note:** `assign` gains
+  `all_groups`.
+
 - `report_check` warns `leftover-mark-after-prepare` when a quoted
   `host_baseline_check.sh --leftover` block compares with a mark taken
   after the host's first `prepare` or `update`, which hides the packages
@@ -24,6 +38,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   It also warns `leftover-vacuous` when the check runs in the entry right
   after the `--mark` run of its file, or in the same command: nothing ran
   in between, so it shows nothing.
+
 - Uncommitted report-document edits now survive the end of the process:
   every write (the `report_*` tools, the REPL `edit`, `export`,
   `openqa_overview`) saves the whole document, the ETag it was based on, the

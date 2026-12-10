@@ -31,6 +31,8 @@ pub mod review;
 pub mod session;
 pub mod template_registry;
 pub mod template_scope;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 pub use args::{Args, ColorArg, LONG_VERSION, Sut, Update};
 pub use command::{

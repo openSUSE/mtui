@@ -211,6 +211,13 @@ mod tests {
     }
 
     #[test]
+    fn assign_all_groups_emits_its_flag() {
+        let out = argv("assign", json!({ "all_groups": true }));
+        assert_eq!(out, vec!["--all-groups"]);
+        assert_reparses("assign", &out);
+    }
+
+    #[test]
     fn store_false_off_side_emits_flag() {
         // No mtui command uses SetFalse; pin the branch on a bespoke parser.
         let parser = clap::Command::new("probe").no_binary_name(true).arg(

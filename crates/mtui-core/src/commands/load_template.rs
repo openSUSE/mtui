@@ -1,5 +1,7 @@
 //! The `load_template` command.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgGroup, ArgMatches};
 use mtui_testreport::uncommitted::DiskHandle;
@@ -7,9 +9,11 @@ use mtui_testreport::{
     Discarded, LoadCancelled, RestoreError, SavedEdits, TestReportBase, UpdateKind,
     restore_uncommitted,
 };
-use mtui_types::UpdateID;
+use mtui_types::{RequestKind, UpdateID};
 
 use crate::command::{Command, Scope};
+use crate::commands::apicall::{is_gitea_workflow, osc_client};
+use crate::commands::open_groups::{self, LOAD_REVIEW_BUDGET};
 use crate::commands::support::{discard_saved_copy, document_edits_guard, one_line};
 use crate::error::{CommandError, CommandResult};
 use crate::session::{LoadStopped, Session};
@@ -154,6 +158,19 @@ impl Command for LoadTemplate {
     }
 
     async fn call(&self, session: &mut Session, args: &ArgMatches) -> CommandResult {
+        self.call_with_budget(session, args, LOAD_REVIEW_BUDGET)
+            .await
+    }
+}
+
+impl LoadTemplate {
+    /// [`call`](Command::call), waiting at most `budget` for OBS's reviews.
+    pub(crate) async fn call_with_budget(
+        &self,
+        session: &mut Session,
+        args: &ArgMatches,
+        budget: Duration,
+    ) -> CommandResult {
         let (rrid, kind) = match (
             args.get_one::<String>("auto"),
             args.get_one::<String>("kernel"),
@@ -183,6 +200,20 @@ impl Command for LoadTemplate {
             None => false,
         };
 
+        // Only a Maintenance or PI request has QAM group reviews on OBS.
+        let osc = matches!(update.id.kind, RequestKind::Maintenance | RequestKind::Pi)
+            .then(|| osc_client(session, &update.id).ok())
+            .flatten();
+        // Runs beside the load; never delays a failed or cancelled one.
+        let cancel = session.cancel_token();
+        let review = osc.map(|osc| {
+            AbortOnDrop(tokio::spawn(async move {
+                tokio::select! {
+                    read = open_groups::read(&osc, budget) => Some(read),
+                    () = cancel.cancelled() => None,
+                }
+            }))
+        });
         // Autoconnect is always *requested*; the update kind decides whether a
         // connect actually happens.
         let outcome = session
@@ -217,6 +248,13 @@ impl Command for LoadTemplate {
         let stale_warning = session.metadata().base().stale_hash_warning.clone();
         if let Some(warning) = stale_warning {
             session.display.println(&format!("warning: {warning}"));
+        }
+        if let Some(mut task) = review.filter(|_| !is_gitea_workflow(session))
+            && let Ok(Some(read)) = (&mut task.0).await
+        {
+            for line in open_groups::record(session, read) {
+                session.display.println(&line);
+            }
         }
         session
             .display
@@ -364,6 +402,15 @@ fn sections_text(sections: &[&str]) -> String {
     }
 }
 
+/// A spawned task aborted when dropped, so an early return leaves no read behind.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// The [`CommandError::Cancelled`] for a load stopped while waiting for TeReGen.
 fn load_cancelled(update: &UpdateID, e: LoadCancelled) -> CommandError {
     CommandError::Cancelled(format!("loading {update}: {e}"))
@@ -372,8 +419,10 @@ fn load_cancelled(update: &UpdateID, e: LoadCancelled) -> CommandError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::testkit::teregen::{document_json, mount_document, mount_schema};
-    use crate::commands::testkit::{empty_session, matches, session_with_hosts};
+    use crate::commands::testkit::teregen::{
+        document_json, mount_document, mount_schema, write_oscrc,
+    };
+    use crate::commands::testkit::{NoOscrc, empty_session, matches, session_with_hosts};
     use wiremock::MockServer;
 
     /// A teregen serving `rrid`'s document, and the session config pointing at it.
@@ -421,7 +470,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn unloadable_template_reports_error() {
+        let _oscrc = NoOscrc::set();
         // An un-checkout-able RRID must error, not register a phantom.
         let (mut session, _buf) = empty_session();
         let tmp = tempfile::tempdir().unwrap();
@@ -443,7 +494,9 @@ mod tests {
     /// A rejected id's reason is TeReGen's text; it reaches the REPL and MCP
     /// through this error.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn a_rejected_id_reports_the_server_reason_sanitized() {
+        let _oscrc = NoOscrc::set();
         let (mut session, _buf) = empty_session();
         let tmp = tempfile::tempdir().unwrap();
         session.config.template_dir = tmp.path().to_path_buf();
@@ -496,7 +549,9 @@ mod tests {
 
     /// A cancel while TeReGen is still generating ends the load as cancelled.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn a_cancel_during_the_generating_wait_is_cancelled() {
+        let _oscrc = NoOscrc::set();
         let (session, out) = load_cancelled_against(503).await;
 
         assert_eq!(
@@ -523,7 +578,9 @@ mod tests {
 
     /// A real failure that coincides with a cancel is still reported as itself.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn a_real_failure_outranks_a_coinciding_cancel() {
+        let _oscrc = NoOscrc::set();
         let (_session, out) = load_cancelled_against(500).await;
 
         let err = out.unwrap_err();
@@ -534,7 +591,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn kernel_load_registers_and_activates() {
+        let _oscrc = NoOscrc::set();
         // Kernel does not autoconnect, so this registers and activates only.
         let (mut session, buf) = empty_session();
         let tmp = tempfile::tempdir().unwrap();
@@ -555,7 +614,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn short_rrid_load_prints_the_canonical_key() {
+        let _oscrc = NoOscrc::set();
         let (mut session, buf) = empty_session();
         let tmp = tempfile::tempdir().unwrap();
         session.config.template_dir = tmp.path().to_path_buf();
@@ -570,7 +631,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn short_rrid_failure_names_the_canonical_id() {
+        let _oscrc = NoOscrc::set();
         let (mut session, _buf) = empty_session();
         let tmp = tempfile::tempdir().unwrap();
         session.config.template_dir = tmp.path().to_path_buf();
@@ -591,7 +654,9 @@ mod tests {
     /// pre-dispatch pointer, so only driving it this way can see the revert
     /// `call`-only tests can't.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn load_over_a_prior_active_template_activates_the_new_one() {
+        let _oscrc = NoOscrc::set();
         let (mut session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
         let tmp = tempfile::tempdir().unwrap();
         let rrid = "SUSE:Maintenance:24993:275518";
@@ -607,7 +672,9 @@ mod tests {
     /// The opt-out does not strand the pointer when `load_update_reported`
     /// never moved it: an unloadable RRID leaves the prior template active.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn failed_load_keeps_the_prior_active_template() {
+        let _oscrc = NoOscrc::set();
         let (mut session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
         let tmp = tempfile::tempdir().unwrap();
         session.config.template_dir = tmp.path().to_path_buf();
@@ -639,7 +706,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn reload_of_a_dirty_template_is_refused_before_any_load() {
+        let _oscrc = NoOscrc::set();
         let rrid = "SUSE:Maintenance:1:1";
         let (mut session, _tmp, _teregen) = dirty_session_with_no_document(rrid).await;
 
@@ -654,7 +723,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn discard_authored_lets_a_dirty_template_reload() {
+        let _oscrc = NoOscrc::set();
         let rrid = "SUSE:Maintenance:1:1";
         let (mut session, _tmp, _teregen) = dirty_session_with_no_document(rrid).await;
 
@@ -668,7 +739,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn reload_of_a_clean_template_is_not_refused() {
+        let _oscrc = NoOscrc::set();
         let rrid = "SUSE:Maintenance:1:1";
         let (mut session, _tmp, _teregen) = dirty_session_with_no_document(rrid).await;
         session.metadata_mut().base_mut().document_dirty = false;
@@ -683,7 +756,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn a_dirty_sibling_does_not_block_loading_another_template() {
+        let _oscrc = NoOscrc::set();
         let (mut session, _tmp, _teregen) =
             dirty_session_with_no_document("SUSE:Maintenance:1:1").await;
 
@@ -700,7 +775,9 @@ mod tests {
     /// logs of the earlier load are dropped with it, not resurfaced as
     /// detached for the new live group.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn reload_drops_retained_logs() {
+        let _oscrc = NoOscrc::set();
         use crate::commands::removehost::RemoveHost;
         use mtui_hosts::{MockConnection, Target};
         use mtui_types::enums::TargetState;
@@ -755,7 +832,9 @@ mod tests {
     /// A load on a fork hands the publisher the very entry it registered, so
     /// the hosts it connects next land in the session the fork came from.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn a_load_with_a_publisher_hands_it_the_registered_entry() {
+        let _oscrc = NoOscrc::set();
         use std::sync::Arc;
 
         let (mut canonical, _buf) = empty_session();
@@ -892,7 +971,9 @@ mod tests {
         use crate::commands::saved_edits_testkit::*;
 
         #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
         async fn edits_outlive_the_session_and_restore_dirty_for_commit() {
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
             let tmp = tempfile::tempdir().unwrap();
             let server = serving().await;
             let edited = edit_in_a_session_that_ends(tmp.path(), &server, None).await;
@@ -941,7 +1022,9 @@ mod tests {
         }
 
         #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
         async fn a_changed_server_copy_refuses_the_restore_and_names_the_sections() {
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
             let tmp = tempfile::tempdir().unwrap();
             let server = serving().await;
             edit_in_a_session_that_ends(tmp.path(), &server, Some("\"older\"")).await;
@@ -963,7 +1046,9 @@ mod tests {
         }
 
         #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
         async fn discard_deletes_the_copy_and_loads_clean() {
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
             let tmp = tempfile::tempdir().unwrap();
             let server = serving().await;
             edit_in_a_session_that_ends(tmp.path(), &server, None).await;
@@ -982,7 +1067,9 @@ mod tests {
         }
 
         #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
         async fn a_pending_copy_refuses_a_plain_reload_and_commit() {
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
             let tmp = tempfile::tempdir().unwrap();
             let server = serving().await;
             edit_in_a_session_that_ends(tmp.path(), &server, None).await;
@@ -1009,7 +1096,9 @@ mod tests {
         }
 
         #[test]
+        #[serial_test::serial(osc_config_env)]
         fn restore_and_discard_cannot_be_combined() {
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
             let cmd = LoadTemplate.configure(clap::Command::new("load_template"));
             assert!(
                 cmd.try_get_matches_from([
@@ -1024,7 +1113,9 @@ mod tests {
         }
 
         #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
         async fn a_failed_reload_keeps_the_loaded_report_saving() {
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
             let tmp = tempfile::tempdir().unwrap();
             let server = serving().await;
             let (mut session, _buf) = session_in(tmp.path(), &server);
@@ -1049,7 +1140,9 @@ mod tests {
         }
 
         #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
         async fn a_copy_a_live_session_owns_is_named_and_not_offered() {
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
             let tmp = tempfile::tempdir().unwrap();
             let server = serving().await;
             let (mut owner, _owner_buf) = session_in(tmp.path(), &server);
@@ -1081,7 +1174,9 @@ mod tests {
         }
 
         #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
         async fn a_restore_over_an_unparseable_copy_fails_and_changes_nothing() {
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
             let tmp = tempfile::tempdir().unwrap();
             let server = serving().await;
             plant(tmp.path(), b"{not json");
@@ -1101,7 +1196,9 @@ mod tests {
         }
 
         #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
         async fn a_restore_of_a_document_no_report_can_drive_fails_and_changes_nothing() {
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
             let tmp = tempfile::tempdir().unwrap();
             let server = serving().await;
             let mut doc: serde_json::Value =
@@ -1130,5 +1227,189 @@ mod tests {
             assert!(document(&session).verdict.is_none());
             assert_eq!(std::fs::read(saved_file(tmp.path())).unwrap(), raw);
         }
+    }
+
+    /// What OBS serves a load of [`OBS_RRID`]: `alice` holds qam-sle,
+    /// qam-teradata is open, and she is in both.
+    const OBS_RRID: &str = "SUSE:Maintenance:24993:275518";
+
+    async fn obs_serving(session: &mut Session, delay: std::time::Duration) -> MockServer {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let obs = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/request/275518"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(
+                        "<request id='275518'><state name='review'/>\
+                         <review state='accepted' by_group='qam-sle'>\
+                         <history who='alice' when='2020-01-01T00:00:00'>\
+                         <description>Review got accepted</description></history></review>\
+                         <review state='new' by_user='alice'/>\
+                         <review state='new' by_group='qam-teradata'/></request>",
+                    )
+                    .set_delay(delay),
+            )
+            .mount(&obs)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/group"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<directory><entry name='qam-sle'/><entry name='qam-teradata'/></directory>",
+            ))
+            .mount(&obs)
+            .await;
+        session.config.obs_api_url = obs.uri();
+        obs
+    }
+
+    /// Mutation caught: the read not made, or printed after `loaded`.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_load_names_the_open_qam_reviews_before_loaded() {
+        let (mut session, buf) = empty_session();
+        let tmp = tempfile::tempdir().unwrap();
+        session.config.template_dir = tmp.path().to_path_buf();
+        let _teregen = serving(&mut session, OBS_RRID, "maintenance").await;
+        let obs = obs_serving(&mut session, std::time::Duration::ZERO).await;
+        let _oscrc = NoOscrc::set_to(&write_oscrc(tmp.path(), &obs));
+
+        let args = matches(&LoadTemplate, &["-k", OBS_RRID]);
+        LoadTemplate.call(&mut session, &args).await.unwrap();
+
+        assert_eq!(
+            buf.contents().lines().collect::<Vec<_>>(),
+            [
+                "open QAM reviews: qam-sle (you), qam-teradata (unassigned)",
+                "hint: assign --all-groups takes qam-teradata",
+                &format!("loaded {OBS_RRID} (0 hosts connected)"),
+            ]
+        );
+        assert!(session.metadata().base().review_snapshot.is_some());
+    }
+
+    /// Mutation caught: the budget not applied (the load waits out OBS).
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_slow_obs_does_not_hold_the_load() {
+        let (mut session, buf) = empty_session();
+        let tmp = tempfile::tempdir().unwrap();
+        session.config.template_dir = tmp.path().to_path_buf();
+        let _teregen = serving(&mut session, OBS_RRID, "maintenance").await;
+        let obs = obs_serving(&mut session, std::time::Duration::from_secs(5)).await;
+        let _oscrc = NoOscrc::set_to(&write_oscrc(tmp.path(), &obs));
+
+        let args = matches(&LoadTemplate, &["-k", OBS_RRID]);
+        let started = std::time::Instant::now();
+        LoadTemplate
+            .call_with_budget(&mut session, &args, std::time::Duration::from_millis(200))
+            .await
+            .unwrap();
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
+        let lines: Vec<String> = buf.contents().lines().map(str::to_owned).collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].starts_with("open QAM reviews: not read ("),
+            "{lines:?}"
+        );
+        assert_eq!(lines[1], format!("loaded {OBS_RRID} (0 hosts connected)"));
+        assert!(session.metadata().base().review_snapshot.is_none());
+    }
+
+    /// Mutation caught: the RRID-kind gate dropped (an SLFO load reads OBS).
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn an_slfo_load_reads_nothing_from_obs() {
+        let (mut session, _buf) = empty_session();
+        let tmp = tempfile::tempdir().unwrap();
+        let rrid = "SUSE:SLFO:1.2:4413";
+        session.config.template_dir = tmp.path().to_path_buf();
+        let _teregen = serving(&mut session, rrid, "slfo").await;
+        let obs = MockServer::start().await;
+        session.config.obs_api_url = obs.uri();
+        let _oscrc = NoOscrc::set_to(&write_oscrc(tmp.path(), &obs));
+
+        let args = matches(&LoadTemplate, &["-k", rrid]);
+        let _ = LoadTemplate.call(&mut session, &args).await;
+
+        assert!(obs.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Without oscrc credentials the load says nothing about reviews.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn without_credentials_a_load_prints_no_review_line() {
+        let (mut session, buf) = empty_session();
+        let tmp = tempfile::tempdir().unwrap();
+        session.config.template_dir = tmp.path().to_path_buf();
+        let _teregen = serving(&mut session, OBS_RRID, "maintenance").await;
+        let _oscrc = NoOscrc::set();
+
+        let args = matches(&LoadTemplate, &["-k", OBS_RRID]);
+        LoadTemplate.call(&mut session, &args).await.unwrap();
+
+        assert_eq!(
+            buf.contents(),
+            format!("loaded {OBS_RRID} (0 hosts connected)\n")
+        );
+    }
+
+    /// Mutation caught: the load waiting for the read (a `join!`) before
+    /// reporting its own failure.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_failed_load_does_not_wait_for_obs() {
+        let (mut session, _buf) = empty_session();
+        let tmp = tempfile::tempdir().unwrap();
+        session.config.template_dir = tmp.path().to_path_buf();
+        let teregen = MockServer::start().await;
+        session.config.teregen_api_v2 = teregen.uri();
+        let obs = obs_serving(&mut session, std::time::Duration::from_secs(5)).await;
+        let _oscrc = NoOscrc::set_to(&write_oscrc(tmp.path(), &obs));
+
+        let args = matches(&LoadTemplate, &["-k", OBS_RRID]);
+        let started = std::time::Instant::now();
+        let err = LoadTemplate.call(&mut session, &args).await.unwrap_err();
+
+        assert!(
+            matches!(&err, CommandError::Other(m) if m.contains("could not load")),
+            "{err:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A maintenance request whose document says Gitea is reviewed there: the
+    /// OBS read is dropped. Mutation caught: the Gitea filter removed.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_gitea_workflow_load_prints_no_obs_reviews() {
+        let (mut session, buf) = empty_session();
+        let tmp = tempfile::tempdir().unwrap();
+        session.config.template_dir = tmp.path().to_path_buf();
+        let teregen = MockServer::start().await;
+        let doc = document_json(OBS_RRID, "maintenance")
+            .replace(r#""workflow": "obs""#, r#""workflow": "gitea""#);
+        mount_document(&teregen, OBS_RRID, &doc).await;
+        mount_schema(&teregen).await;
+        session.config.teregen_api_v2 = teregen.uri();
+        let obs = obs_serving(&mut session, std::time::Duration::ZERO).await;
+        let _oscrc = NoOscrc::set_to(&write_oscrc(tmp.path(), &obs));
+
+        let args = matches(&LoadTemplate, &["-k", OBS_RRID]);
+        LoadTemplate.call(&mut session, &args).await.unwrap();
+
+        assert!(is_gitea_workflow(&session));
+        assert_eq!(
+            buf.contents(),
+            format!("loaded {OBS_RRID} (0 hosts connected)\n")
+        );
+        assert!(session.metadata().base().review_snapshot.is_none());
     }
 }

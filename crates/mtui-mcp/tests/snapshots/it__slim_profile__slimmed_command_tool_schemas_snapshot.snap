@@ -104,6 +104,11 @@ expression: pretty
     "input_schema": {
       "additionalProperties": false,
       "properties": {
+        "all_groups": {
+          "default": false,
+          "description": "Take every open qam group review of a group you belong to (OBS only)",
+          "type": "boolean"
+        },
         "all_templates": {
           "description": "Act on every loaded template; omitted, this command never implicitly fans out; refused headlessly with several",
           "type": "boolean"

@@ -315,7 +315,7 @@ async fn assign_groups(
     reports: &MockServer,
     groups: &[&str],
     force: bool,
-) -> Result<(), mtui_datasources::obs::ObsError> {
+) -> Result<qam::AssignOutcome, mtui_datasources::obs::ObsError> {
     let groups: Vec<String> = groups.iter().map(|g| (*g).to_owned()).collect();
     qam::assign(
         &client_for(api),
@@ -324,6 +324,7 @@ async fn assign_groups(
         USER,
         &groups,
         force,
+        false,
     )
     .await
 }
@@ -672,6 +673,7 @@ async fn assign_explicit_group() {
         USER,
         &["qam-sle".to_owned()],
         false,
+        false,
     )
     .await
     .unwrap();
@@ -694,9 +696,17 @@ async fn assign_auto_infers_single_group() {
     mount_collection(&api, "<collection/>").await;
     mount_post_request(&api, "56789").await;
 
-    qam::assign(&client_for(&api), &reports.uri(), &rrid(), USER, &[], false)
-        .await
-        .unwrap();
+    qam::assign(
+        &client_for(&api),
+        &reports.uri(),
+        &rrid(),
+        USER,
+        &[],
+        false,
+        false,
+    )
+    .await
+    .unwrap();
 
     let q = query_of(&api, wiremock::http::Method::POST, "/request/56789").await;
     assert_eq!(query_val(&q, "by_group"), Some("qam-sle"));
@@ -715,10 +725,29 @@ async fn assign_auto_infer_ambiguous_refused() {
     )
     .await;
 
-    let err = qam::assign(&client_for(&api), &reports.uri(), &rrid(), USER, &[], false)
-        .await
-        .unwrap_err();
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&api)
+        .await;
+
+    let err = qam::assign(
+        &client_for(&api),
+        &reports.uri(),
+        &rrid(),
+        USER,
+        &[],
+        false,
+        false,
+    )
+    .await
+    .unwrap_err();
     assert!(err.to_string().contains("auto-infer a single"), "{err}");
+    assert!(
+        err.to_string()
+            .ends_with("; pass -g <group>, or --all-groups to take them all"),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -732,6 +761,7 @@ async fn assign_refused_when_not_open() {
         &rrid(),
         USER,
         &["qam-sle".to_owned()],
+        false,
         false,
     )
     .await
@@ -755,6 +785,7 @@ async fn assign_accepts_state_new() {
         USER,
         &["qam-sle".to_owned()],
         false,
+        false,
     )
     .await
     .unwrap();
@@ -775,6 +806,7 @@ async fn assign_refused_when_no_testreport() {
         &rrid(),
         USER,
         &["qam-sle".to_owned()],
+        false,
         false,
     )
     .await
@@ -799,6 +831,7 @@ async fn assign_previous_reject_refused() {
         &rrid(),
         USER,
         &["qam-sle".to_owned()],
+        false,
         false,
     )
     .await
@@ -827,6 +860,7 @@ async fn assign_previous_reject_proceeds_when_user_was_prior_reviewer() {
         USER,
         &["qam-sle".to_owned()],
         false,
+        false,
     )
     .await
     .unwrap();
@@ -850,6 +884,7 @@ async fn assign_previous_reject_proceeds_when_none_declined() {
         USER,
         &["qam-sle".to_owned()],
         false,
+        false,
     )
     .await
     .unwrap();
@@ -866,9 +901,17 @@ async fn assign_pins_get_queries() {
     mount_collection(&api, "<collection/>").await;
     mount_post_request(&api, "56789").await;
 
-    qam::assign(&client_for(&api), &reports.uri(), &rrid(), USER, &[], false)
-        .await
-        .unwrap();
+    qam::assign(
+        &client_for(&api),
+        &reports.uri(),
+        &rrid(),
+        USER,
+        &[],
+        false,
+        false,
+    )
+    .await
+    .unwrap();
 
     let get_req = query_of(&api, wiremock::http::Method::GET, "/request/56789").await;
     assert_eq!(query_val(&get_req, "withfullhistory"), Some("1"));
@@ -893,6 +936,7 @@ async fn assign_previous_reject_ignores_non_qam_declined() {
         &rrid(),
         USER,
         &["qam-sle".to_owned()],
+        false,
         false,
     )
     .await
@@ -920,6 +964,7 @@ async fn assert_assign_skips_preconditions(rrid: &RequestReviewID) {
         rrid,
         USER,
         &["qam-sle".to_owned()],
+        false,
         false,
     )
     .await
@@ -1909,6 +1954,7 @@ async fn precondition_get_rides_the_injected_clients_pooled_connection() {
         USER,
         &["qam-sle".to_owned()],
         false,
+        false,
     )
     .await
     .unwrap();
@@ -1977,6 +2023,7 @@ async fn assign_reads_with_the_write_timeout() {
             &pi_rrid(),
             USER,
             &["qam-sle".to_owned()],
+            false,
             false,
         )
         .await,
@@ -2770,4 +2817,326 @@ async fn an_unknown_decline_after_the_reason_names_it() {
         matches!(source, ObsError::WriteUnknown { .. }),
         "{source:?}"
     );
+}
+
+// --------------------------------------------------------------------------- //
+// assign --all-groups                                                          //
+// --------------------------------------------------------------------------- //
+
+const MY_GROUPS: &str =
+    "<directory><entry name=\"qam-sle\"/><entry name=\"qam-teradata\"/></directory>";
+
+/// `USER` holds qam-sle: its group review accepted for them, their user
+/// review open.
+fn held_by_me(group: &str) -> String {
+    group_review(group, "accepted", &[(USER, T_ASSIGNED, ACCEPT)])
+        + &user_review(USER, "new", &[(USER, T_ASSIGNED, ASSIGN)])
+}
+
+async fn assign_all(
+    api: &MockServer,
+    reports: &MockServer,
+) -> Result<qam::AssignOutcome, ObsError> {
+    assign_all_with(&client_for(api), reports).await
+}
+
+async fn assign_all_with(
+    client: &ObsClient,
+    reports: &MockServer,
+) -> Result<qam::AssignOutcome, ObsError> {
+    qam::assign(client, &reports.uri(), &rrid(), USER, &[], false, true).await
+}
+
+/// The `by_group` of every assignreview POST, in the order sent.
+async fn posted_groups(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == wiremock::http::Method::POST)
+        .filter_map(|r| {
+            r.url
+                .query_pairs()
+                .find(|(k, _)| k == "by_group")
+                .map(|(_, v)| v.into_owned())
+        })
+        .collect()
+}
+
+/// Mutations caught: `all` ignored (the single-group inference refuses two),
+/// and the membership filter dropped (qam-kernel would be posted too).
+#[tokio::test]
+async fn all_groups_takes_every_open_group_the_user_is_in() {
+    let api = MockServer::start().await;
+    let reports = MockServer::start().await;
+    let reviews = "<review state='new' by_group='qam-teradata'/>\
+                   <review state='new' by_group='qam-kernel'/>\
+                   <review state='new' by_group='qam-sle'/>";
+    mount_get_request(&api, request_xml("review", reviews)).await;
+    mount_group(&api, MY_GROUPS).await;
+    mount_log(&reports, "SUMMARY: PASSED\n").await;
+    mount_collection(&api, "<collection/>").await;
+    mount_post_request(&api, "56789").await;
+
+    let outcome = assign_all(&api, &reports).await.unwrap();
+
+    assert_eq!(posted_groups(&api).await, ["qam-sle", "qam-teradata"]);
+    assert_eq!(outcome.taken, ["qam-sle", "qam-teradata"]);
+    assert!(outcome.held.is_empty(), "{outcome:?}");
+}
+
+/// Mutation caught: re-posting a group the caller already holds.
+#[tokio::test]
+async fn all_groups_skips_a_group_already_held() {
+    let api = MockServer::start().await;
+    let reports = MockServer::start().await;
+    let reviews = held_by_me("qam-sle") + "<review state='new' by_group='qam-teradata'/>";
+    mount_get_request(&api, request_xml("review", &reviews)).await;
+    mount_group(&api, MY_GROUPS).await;
+    mount_log(&reports, "SUMMARY: PASSED\n").await;
+    mount_collection(&api, "<collection/>").await;
+    mount_post_request(&api, "56789").await;
+
+    let outcome = assign_all(&api, &reports).await.unwrap();
+
+    assert_eq!(posted_groups(&api).await, ["qam-teradata"]);
+    assert_eq!(outcome.taken, ["qam-teradata"]);
+    assert_eq!(outcome.held, ["qam-sle"]);
+}
+
+/// A re-run with everything already taken succeeds without posting, and
+/// without the testreport and previous-decline reads.
+#[tokio::test]
+async fn all_groups_with_nothing_open_but_a_hold_is_a_no_op() {
+    let api = MockServer::start().await;
+    let reports = MockServer::start().await;
+    mount_get_request(&api, request_xml("review", &held_by_me("qam-sle"))).await;
+    mount_group(&api, MY_GROUPS).await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&api)
+        .await;
+
+    let outcome = assign_all(&api, &reports).await.unwrap();
+
+    assert!(outcome.taken.is_empty(), "{outcome:?}");
+    assert_eq!(outcome.held, ["qam-sle"]);
+    assert!(reports.received_requests().await.unwrap().is_empty());
+}
+
+/// Nothing to take and nothing held is a refusal naming the open groups.
+#[tokio::test]
+async fn all_groups_with_nothing_open_and_no_hold_is_refused() {
+    let api = MockServer::start().await;
+    let reports = MockServer::start().await;
+    let reviews = "<review state='new' by_group='qam-kernel'/>\
+                   <review state='new' by_group='qam-openqa'/>";
+    mount_get_request(&api, request_xml("review", reviews)).await;
+    mount_group(&api, MY_GROUPS).await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&api)
+        .await;
+
+    let err = assign_all(&api, &reports).await.unwrap_err();
+
+    assert_eq!(
+        err.to_string(),
+        "no open qam group review on request 56789 is in a group qamuser belongs to \
+         (open qam groups: qam-kernel); pass -g <group> to take one anyway"
+    );
+}
+
+/// Mutation caught: a plain `?` on the second POST, which loses the group the
+/// first one took.
+#[tokio::test]
+async fn a_second_post_failure_names_what_was_taken() {
+    let api = MockServer::start().await;
+    let reports = MockServer::start().await;
+    let reviews = "<review state='new' by_group='qam-sle'/>\
+                   <review state='new' by_group='qam-teradata'/>";
+    mount_get_request(&api, request_xml("review", reviews)).await;
+    mount_group(&api, MY_GROUPS).await;
+    mount_log(&reports, "SUMMARY: PASSED\n").await;
+    mount_collection(&api, "<collection/>").await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<ok/>"))
+        .up_to_n_times(1)
+        .mount(&api)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&api)
+        .await;
+
+    let err = assign_all(&api, &reports).await.unwrap_err();
+
+    assert!(
+        matches!(&err, ObsError::AssignPartial { taken, failed, pending, .. }
+            if taken == &["qam-sle"] && failed == "qam-teradata" && pending.is_empty()),
+        "{err:?}"
+    );
+    assert!(!err.is_cancelled());
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "assigned qam-sle but assigning qam-teradata failed: OBS API returned 500 for \
+             {}/request/56789?cmd=assignreview&reviewer=qamuser&by_group=qam-teradata; \
+             qam-sle stay assigned — re-run assign for qam-teradata (assign --all-groups \
+             takes whatever is still open), or unassign to hand them back",
+            api.uri()
+        )
+    );
+}
+
+/// Mutation caught: the cancel check between POSTs removed.
+#[tokio::test]
+async fn a_cancel_between_posts_stops_and_names_both() {
+    let api = MockServer::start().await;
+    let reports = MockServer::start().await;
+    let reviews = "<review state='new' by_group='qam-sle'/>\
+                   <review state='new' by_group='qam-teradata'/>";
+    mount_get_request(&api, request_xml("review", reviews)).await;
+    mount_group(&api, MY_GROUPS).await;
+    mount_log(&reports, "SUMMARY: PASSED\n").await;
+    mount_collection(&api, "<collection/>").await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    Mock::given(method("POST"))
+        .respond_with(CancelOnAnswer(cancel.clone()))
+        .mount(&api)
+        .await;
+
+    let err = assign_all_with(&client_for(&api).with_cancel(cancel), &reports)
+        .await
+        .unwrap_err();
+
+    assert!(err.is_cancelled(), "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        "cancelled after assigning qam-sle; qam-teradata not assigned"
+    );
+    assert_eq!(posted_groups(&api).await, ["qam-sle"]);
+}
+
+/// Mutation caught: the cancel check skipped before the first POST.
+#[tokio::test]
+async fn a_cancel_before_the_first_post_assigns_nothing() {
+    let api = MockServer::start().await;
+    let reports = MockServer::start().await;
+    let reviews = "<review state='new' by_group='qam-sle'/>\
+                   <review state='new' by_group='qam-teradata'/>";
+    mount_get_request(&api, request_xml("review", reviews)).await;
+    mount_group(&api, MY_GROUPS).await;
+    mount_log(&reports, "SUMMARY: PASSED\n").await;
+    mount_collection(&api, "<collection/>").await;
+    mount_post_request(&api, "56789").await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+
+    let err = assign_all_with(&client_for(&api).with_cancel(cancel), &reports)
+        .await
+        .unwrap_err();
+
+    assert!(err.is_cancelled(), "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        "cancelled before assigning qam-sle, qam-teradata; nothing was assigned"
+    );
+    assert!(posted_groups(&api).await.is_empty());
+}
+
+/// Group names OBS serves cannot forge a line in a refusal.
+#[tokio::test]
+async fn a_refusal_keeps_obs_group_names_on_one_line() {
+    let api = MockServer::start().await;
+    let reports = MockServer::start().await;
+    let reviews = "<review state='new' by_group='qam-x&#10;forged'/>\
+                   <review state='new' by_group='qam-sle'/>";
+    mount_get_request(&api, request_xml("review", reviews)).await;
+    mount_group(
+        &api,
+        "<directory><entry name='qam-x&#10;forged'/><entry name='qam-sle'/></directory>",
+    )
+    .await;
+
+    let err = qam::assign(
+        &client_for(&api),
+        &reports.uri(),
+        &rrid(),
+        USER,
+        &[],
+        false,
+        false,
+    )
+    .await
+    .unwrap_err();
+
+    let text = err.to_string();
+    assert!(text.contains("qam-sle, qam-x forged"), "{text:?}");
+    assert!(!text.contains('\n'), "{text:?}");
+}
+
+/// The approve `-g` refusal names the route that works.
+#[tokio::test]
+async fn approve_with_a_group_names_the_assign_route() {
+    let api = MockServer::start().await;
+    let err = qam::approve_preflight(&client_for(&api), &rrid(), USER, &["qam-sle".to_owned()])
+        .await
+        .unwrap_err();
+    let text = err.to_string();
+    assert!(
+        text.starts_with("group approval is not supported by the native OBS backend"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(
+            "take the group with assign -g <group> (or assign --all-groups), then approve \
+             without -g: one approval covers every group review assigned to you"
+        ),
+        "{text}"
+    );
+}
+
+/// An unreadable group directory leaves membership unknown; an unreadable
+/// request fails the read.
+#[tokio::test]
+async fn overview_survives_an_unreadable_group_directory() {
+    use mtui_datasources::obs::gate::{GroupVerdict, read_review_overview};
+
+    let api = MockServer::start().await;
+    mount_get_request(
+        &api,
+        request_xml("review", "<review state='new' by_group='qam-sle'/>"),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/group"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&api)
+        .await;
+
+    let overview = read_review_overview(&client_for(&api), &rrid(), USER)
+        .await
+        .unwrap();
+
+    assert_eq!(overview.member_of, None);
+    assert_eq!(overview.user, USER);
+    assert_eq!(overview.gate.groups.len(), 1);
+    assert_eq!(overview.gate.groups[0].group, "qam-sle");
+    assert_eq!(overview.gate.groups[0].verdict, GroupVerdict::Open);
+
+    let api = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/request/56789"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&api)
+        .await;
+    mount_group(&api, MY_GROUPS).await;
+    let err = read_review_overview(&client_for(&api), &rrid(), USER)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ObsError::Api { status: 500, .. }), "{err:?}");
 }

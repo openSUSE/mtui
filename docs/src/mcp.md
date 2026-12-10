@@ -452,17 +452,74 @@ After an OBS approval (maintenance and PI requests) succeeds, `approve` reads
 the request again and, below `approved <rrid>`, prints one line per review
 still `new` that belongs to a QA group (a group whose name starts with `qam`)
 or to the acting user: `still open: review by group <group>`, or
-`still open: review by user <user>`. The automation groups `qam-auto` and
+`still open: review by user <user>`. A group you belong to (read from OBS's
+group directory with the request) reads
+`still open: review by group <group> (yours: assign -g <group>, then approve again)`:
+`assign -g` takes it, and the next `approve` closes it. The automation groups `qam-auto` and
 `qam-openqa` are named too, as `still open: review by group <group> (automated)`,
 because an open automated review also keeps the request from releasing. At most
 ten are named; a `still open: <n> more` line counts the rest. Only when none is
-open does it print `no QA review left open on <rrid>`. If that read fails, the one line is
+open does it print `no QA review left open on <rrid>`. The read waits at most
+10 seconds. If it fails or times out, the one line is
 `approved <rrid>; could not re-read its reviews (<cause>), check them`: the
 approval stands and the call succeeds, but never with the all-clear line. A
 refused or failed approval makes no read. The Gitea path prints only
 `approved <rrid>`, since its bot posts the official review asynchronously.
 The reply is text only: a command tool returns one text block, so there is no
 structured `open_reviews` field. The REPL prints the same lines.
+
+`approve -g` stays refused on OBS. One approval closes every group review
+assigned to you, because each `assign` puts the group on your one user review.
+To approve several groups, take them first (`assign --all-groups`, or
+`assign -g <group>` for each), then call `approve` once without `-g`.
+
+## `assign --all-groups` on OBS
+
+`assign` with `all_groups` takes every open qam group review of a group you
+belong to, in one call. It prints `took: <group>, ...` first, then TeReGen's
+context lines, then the `open QAM reviews:` line below, and `assigned <rrid>`
+last. Run again, it takes only what is still open; when nothing is left but you
+hold a group, it prints
+`nothing to take: no open qam group review of yours is left; you hold <group>`,
+succeeds without posting, and ends with `already assigned <rrid>`. With nothing open and nothing held it is refused,
+naming the open qam groups. The groups are posted one at a time: if one fails
+after others were taken, the error names the groups taken (they stay
+assigned), the one that failed, and the remedy (re-run `assign`, or `unassign`
+to hand them back). Nothing is rolled back. A cancel between two posts stops
+there and names both sets. Without `all_groups`, `assign` still takes the one
+group it can infer, and a request with several open groups of yours is refused
+with a hint to pass `-g <group>` or `--all-groups`. `all_groups` conflicts
+with `group`. On Gitea it has no effect, and `assign` says so in a `note:`
+line.
+
+## The `open QAM reviews:` line
+
+On a maintenance or PI request handled on OBS, `load_template` reads the
+request's reviews from OBS while the template loads, and prints before the
+`loaded ...` line:
+
+```text
+open QAM reviews: qam-sle (you), qam-teradata (unassigned)
+```
+
+It names each qam group whose verdict is still owed (automation groups and
+accepted groups are left out): `(you)`, `(<login>)` for another holder,
+`(holder unclear)` when OBS's records disagree, `(unassigned)`, or
+`(unassigned, not your group)`. At most ten are named, then `, N more`; with
+none owed it reads `open QAM reviews: none`. If your OBS groups could not be
+read, a `note:` says unassigned groups are listed whether or not they are
+yours. When two or more of your groups are unassigned, or one is beside a group
+you hold, a `hint: assign --all-groups takes <groups>` line follows.
+
+The read waits at most 10 seconds and never fails the load: a failure or a
+timeout prints `open QAM reviews: not read (<cause>)`. With no OBS credentials
+configured (no oscrc, or no section, `user` or `sshkey` for the API) nothing is
+printed; a configured key or ssh-agent that fails is a `not read` line. A load
+that fails or is cancelled does not wait for the read. `assign` and `unassign`
+read it again; `approve` and a failed `assign` drop it, since the reviews it
+names have changed. `report_check` (text output) repeats the last read, without contacting
+OBS, as `note: open QAM reviews (read N min ago): ...` below its summary line;
+its `--json` output is unchanged.
 
 ## Non-interactive prompt behaviour
 

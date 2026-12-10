@@ -16,6 +16,7 @@
 //! `Config`; the facade binds them from a resolved `Config`, and the TLS
 //! posture travels with the injected client.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use mtui_types::{RequestKind, RequestReviewID, Workflow};
@@ -23,7 +24,7 @@ use mtui_types::{RequestKind, RequestReviewID, Workflow};
 use futures::stream::{self, StreamExt};
 
 use crate::obs::client::ObsClient;
-use crate::obs::errors::ObsError;
+use crate::obs::errors::{ObsError, group_names};
 use crate::obs::hold::{GroupHold, group_hold};
 use crate::obs::inference::assignments_for_user;
 use crate::obs::models;
@@ -87,7 +88,7 @@ pub(crate) async fn get_request(
 /// GET `request/{id}` without history and parse it: the read path for fields
 /// that need no reviews (the `updates -F` fallback), sparing the
 /// full-history payload the mutate ops' inference requires.
-async fn get_request_bare(
+pub(crate) async fn get_request_bare(
     client: &ObsClient,
     rrid: &RequestReviewID,
 ) -> Result<models::Request, ObsError> {
@@ -364,49 +365,65 @@ pub async fn comment(
 // assign                                                                       //
 // --------------------------------------------------------------------------- //
 
-/// Resolve the group(s) to assign: explicit ones pass through; otherwise
-/// auto-infer the single qam group the user is in that has an open (`new`)
-/// review, refusing if that is not exactly one.
+/// The groups `user` belongs to (`GET group?login=<user>`).
+pub(crate) async fn user_groups(
+    client: &ObsClient,
+    user: &str,
+) -> Result<HashSet<String>, ObsError> {
+    let directory = client.get("group", &[("login", user.to_owned())]).await?;
+    Ok(parse_group_directory(&directory)?.into_iter().collect())
+}
+
+/// The qam groups (automation groups excluded) with an open (`new`) review.
+fn open_qam_groups(request: &models::Request) -> Vec<String> {
+    let mut groups: Vec<String> = request
+        .reviews
+        .iter()
+        .filter(|r| r.state == "new")
+        .filter_map(|r| r.by_group.as_deref())
+        .filter(|g| is_qam_group(g))
+        .map(ToOwned::to_owned)
+        .collect();
+    groups.sort();
+    groups.dedup();
+    groups
+}
+
+/// Resolve the group(s) to assign: explicit ones pass through; with `all`,
+/// every open qam group the user is in (possibly none); otherwise auto-infer
+/// the single one, refusing if that is not exactly one.
 async fn resolve_assign_groups(
     client: &ObsClient,
     request: &models::Request,
     user: &str,
     groups: &[String],
+    all: bool,
 ) -> Result<Vec<String>, ObsError> {
     if !groups.is_empty() {
         return Ok(groups.to_vec());
     }
-    let directory = client.get("group", &[("login", user.to_owned())]).await?;
-    let user_groups: std::collections::HashSet<String> =
-        parse_group_directory(&directory)?.into_iter().collect();
-    let mut candidates: Vec<String> = request
-        .reviews
-        .iter()
-        .filter_map(|r| r.by_group.as_deref())
-        .filter(|g| is_qam_group(g))
-        .filter(|g| {
-            request
-                .reviews
-                .iter()
-                .any(|r| r.by_group.as_deref() == Some(g) && r.state == "new")
-        })
-        .filter(|g| user_groups.contains(*g))
-        .map(ToOwned::to_owned)
+    let user_groups = user_groups(client, user).await?;
+    let candidates: Vec<String> = open_qam_groups(request)
+        .into_iter()
+        .filter(|g| user_groups.contains(g))
         .collect();
-    candidates.sort();
-    candidates.dedup();
-    if candidates.len() != 1 {
-        let listed = if candidates.is_empty() {
-            "none".to_owned()
-        } else {
-            candidates.join(", ")
-        };
-        return Err(ObsError::Op(format!(
-            "cannot auto-infer a single qam group to assign {user} to \
-             (open groups the user is in: {listed}); pass -g"
-        )));
+    if all || candidates.len() == 1 {
+        return Ok(candidates);
     }
-    Ok(candidates)
+    let remedy = if candidates.is_empty() {
+        "pass -g".to_owned()
+    } else {
+        "pass -g <group>, or --all-groups to take them all".to_owned()
+    };
+    let listed = if candidates.is_empty() {
+        "none".to_owned()
+    } else {
+        group_names(&candidates)
+    };
+    Err(ObsError::Op(format!(
+        "cannot auto-infer a single qam group to assign {user} to \
+         (open groups the user is in: {listed}); {remedy}"
+    )))
 }
 
 /// Refuse to assign `group` when its review is already approved, or held by
@@ -496,7 +513,19 @@ async fn check_previous_rejects(
     Ok(())
 }
 
-/// Assign the review to `user` for the resolved group(s).
+/// What [`assign`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssignOutcome {
+    /// The acting user.
+    pub user: String,
+    /// The groups assigned to `user` by this call, in the order posted.
+    pub taken: Vec<String>,
+    /// The groups `user` already held when the request was read.
+    pub held: Vec<String>,
+}
+
+/// Assign the review to `user` for the resolved group(s); with `all_groups`,
+/// every open qam group review of a group `user` belongs to.
 ///
 /// # Errors
 ///
@@ -512,7 +541,8 @@ pub async fn assign(
     user: &str,
     groups: &[String],
     force: bool,
-) -> Result<(), ObsError> {
+    all_groups: bool,
+) -> Result<AssignOutcome, ObsError> {
     let request = get_request(client, rrid).await?;
     // The plugin's Request.OPEN_STATES: OBS reports "new" while a request still
     // has an open review it has not moved on from.
@@ -522,7 +552,33 @@ pub async fn assign(
             request.reqid, request.state
         )));
     }
-    let resolved = resolve_assign_groups(client, &request, user, groups).await?;
+    let resolved = resolve_assign_groups(client, &request, user, groups, all_groups).await?;
+    let mut held: Vec<String> = assignments_for_user(&request, user)
+        .into_iter()
+        .map(|a| a.group)
+        .collect();
+    held.sort();
+    held.dedup();
+    if resolved.is_empty() {
+        if !held.is_empty() {
+            return Ok(AssignOutcome {
+                user: user.to_owned(),
+                taken: Vec::new(),
+                held,
+            });
+        }
+        let open = open_qam_groups(&request);
+        let open = if open.is_empty() {
+            "none".to_owned()
+        } else {
+            group_names(&open)
+        };
+        return Err(ObsError::Op(format!(
+            "no open qam group review on request {} is in a group {user} belongs to \
+             (open qam groups: {open}); pass -g <group> to take one anyway",
+            request.reqid
+        )));
+    }
     // Every group before any POST: one refusal must not leave the request
     // half-assigned.
     for group in &resolved {
@@ -540,8 +596,23 @@ pub async fn assign(
         }
         check_previous_rejects(client, &request, user).await?;
     }
-    for group in resolved {
-        client
+    let mut taken: Vec<String> = Vec::new();
+    for (i, group) in resolved.iter().enumerate() {
+        if client.cancelled() {
+            return Err(ObsError::Cancelled(if taken.is_empty() {
+                format!(
+                    "cancelled before assigning {}; nothing was assigned",
+                    group_names(&resolved)
+                )
+            } else {
+                format!(
+                    "cancelled after assigning {}; {} not assigned",
+                    group_names(&taken),
+                    group_names(&resolved[i..])
+                )
+            }));
+        }
+        let posted = client
             .post_write(
                 &format!("request/{}", reqid(rrid)),
                 &[
@@ -551,9 +622,25 @@ pub async fn assign(
                 ],
                 &format!("Assigning {user} to {group} for {rrid}."),
             )
-            .await?;
+            .await;
+        match posted {
+            Ok(_) => taken.push(group.clone()),
+            Err(e) if taken.is_empty() => return Err(e),
+            Err(e) => {
+                return Err(ObsError::AssignPartial {
+                    taken,
+                    failed: group.clone(),
+                    pending: resolved[i + 1..].to_vec(),
+                    source: Box::new(e),
+                });
+            }
+        }
     }
-    Ok(())
+    Ok(AssignOutcome {
+        user: user.to_owned(),
+        taken,
+        held,
+    })
 }
 
 // --------------------------------------------------------------------------- //
@@ -628,8 +715,9 @@ pub async fn approve_preflight(
     if !groups.is_empty() {
         return Err(ObsError::Op(
             "group approval is not supported by the native OBS backend \
-             (it can leave the update in an inconsistent state); approve the \
-             review assigned to you without -g"
+             (it can leave the update in an inconsistent state); take the group with \
+             assign -g <group> (or assign --all-groups), then approve without -g: one \
+             approval covers every group review assigned to you"
                 .to_owned(),
         ));
     }
@@ -711,23 +799,6 @@ pub fn open_reviews_in(request: &models::Request, user: &str) -> Vec<OpenReview>
             (None, None) => None,
         })
         .collect()
-}
-
-/// Read the request again (without history, which this view does not need)
-/// and list [`open_reviews_in`] it.
-///
-/// # Errors
-///
-/// Returns a transport/API or parse error from the read.
-pub async fn open_reviews(
-    client: &ObsClient,
-    rrid: &RequestReviewID,
-    user: &str,
-) -> Result<Vec<OpenReview>, ObsError> {
-    Ok(open_reviews_in(
-        &get_request_bare(client, rrid).await?,
-        user,
-    ))
 }
 
 // --------------------------------------------------------------------------- //

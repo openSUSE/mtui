@@ -1910,7 +1910,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn audit_read_only_call_runs_with_an_unwritable_sink() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         // A read-only tool writes no intent record, so an unwritable sink can
         // only cost its outcome record — never the call.
         async fn whoami(audit: Option<std::path::PathBuf>) -> (CallToolResult, String) {
@@ -2338,7 +2340,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn audit_unset_sink_is_byte_identical() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         async fn call(
             tool: &str,
             kwargs: Value,

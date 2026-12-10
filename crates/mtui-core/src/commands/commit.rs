@@ -1187,7 +1187,9 @@ mod tests {
         /// A reviewer record over a pending saved copy is refused as that, before
         /// TeReGen is asked, not reported as a failed upload.
         #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
         async fn a_reviewer_record_over_a_pending_copy_is_refused_before_teregen() {
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
             let tmp = tempfile::tempdir().unwrap();
             let server = serving().await;
             edit_in_a_session_that_ends(tmp.path(), &server, None).await;
@@ -1249,7 +1251,9 @@ mod tests {
         }
 
         #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
         async fn a_failed_reviewer_upload_leaves_the_saved_copy_as_rolled_back() {
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
             let tmp = tempfile::tempdir().unwrap();
             let server = serving().await;
             let (mut session, _buf) = session_in(tmp.path(), &server);
@@ -1283,7 +1287,9 @@ mod tests {
         }
 
         #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
         async fn a_failed_reviewer_upload_on_a_clean_report_leaves_no_copy() {
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
             let tmp = tempfile::tempdir().unwrap();
             let server = serving().await;
             let (mut session, _buf) = session_in(tmp.path(), &server);
@@ -1297,7 +1303,9 @@ mod tests {
         }
 
         #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
         async fn a_failed_delete_after_a_commit_is_reported_and_the_commit_stands() {
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
             let tmp = tempfile::tempdir().unwrap();
             let server = serving().await;
             let (mut session, buf) = session_in(tmp.path(), &server);

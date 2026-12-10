@@ -6075,7 +6075,9 @@ mod tests {
     /// Over MCP the diff reaches a client that would read an invisible
     /// character as text, so `show_diff` writes it out and counts it there too.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(osc_config_env)]
     async fn show_diff_reveals_invisible_characters_over_mcp() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let out = show_diff_over_mcp("+a\u{202e}b\n", 100_000).await;
         assert!(out.contains("\n+a<U+202E>b\n"), "{out:?}");
         assert!(
@@ -6087,7 +6089,9 @@ mod tests {
     /// A reply cut at `max_output_bytes` loses the closing warning, so the
     /// count is also given before the diff.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(osc_config_env)]
     async fn show_diff_keeps_the_count_in_a_capped_reply() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let diff = format!("+a\u{202e}b\n{}", "+filler line\n".repeat(200));
         let out = show_diff_over_mcp(&diff, 400).await;
         assert!(
@@ -6113,7 +6117,9 @@ mod tests {
     /// serialise the dispatch instead of diverting it, so it cannot reproduce
     /// this at all.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(osc_config_env)]
     async fn scoped_dispatch_losing_the_entry_race_refuses_instead_of_reading_the_cwd() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let sess = session(Config::default());
         load_with_hosts(
             &sess,
@@ -8110,7 +8116,9 @@ mod tests {
     /// Loading a template the session does not hold yet goes ahead while
     /// another template's background job keeps running.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn a_new_template_loads_while_a_background_job_runs() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let (_teregen, _dir, config) = teregen_serving(RRID_B).await;
         let sess = session(config);
         seed_one_template(&sess, RRID_A).await;
@@ -8147,7 +8155,9 @@ mod tests {
     /// A slow foreground call holding the gate shared, not a job, does not
     /// keep a load of a template not loaded yet out either.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn a_new_template_loads_while_a_foreground_call_holds_the_gate() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let (_teregen, _dir, config) = teregen_serving(RRID_B).await;
         let sess = session(config);
         seed_one_template(&sess, RRID_A).await;
@@ -8225,7 +8235,9 @@ mod tests {
     /// A close while a load waits for TeReGen leaves nothing behind: the load
     /// fails instead of adding a template no teardown would reach.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn a_close_during_a_load_leaves_no_template_behind() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let (server, _dir, config) = slow_teregen(RRID_B, Duration::from_millis(500)).await;
         let sess = session(config);
         let load = tokio::spawn({
@@ -8260,7 +8272,9 @@ mod tests {
     /// A load dropped while it waits for TeReGen, as a client disconnect
     /// drops its call, leaves no per-RRID lock behind.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn a_load_dropped_mid_fetch_leaves_no_template_lock_behind() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let (server, _dir, config) = slow_teregen(RRID_B, Duration::from_secs(30)).await;
         let sess = session(config);
         let load = tokio::spawn({
@@ -8551,7 +8565,9 @@ mod tests {
 
     /// A load that fails leaves no per-RRID lock behind for the RRID.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn a_failed_load_leaves_no_template_lock_behind() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let server = wiremock::MockServer::start().await;
         let dir = tempfile::tempdir().expect("template dir");
         let mut config = test_config();
@@ -8647,7 +8663,9 @@ mod tests {
     /// A load dropped while a second load waits on its template's lock leaves
     /// that lock in place, so a third load queues behind the second.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn a_load_dropped_with_a_second_waiting_keeps_the_third_behind_it() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let (server, _dir, config) = slow_teregen(RRID_B, Duration::from_secs(30)).await;
         let sess = session(config);
         let first = tokio::spawn({
@@ -8690,7 +8708,9 @@ mod tests {
     /// While a load waits for TeReGen it holds no other template's entry, so
     /// calls on the templates already loaded are not refused as busy.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn a_load_waiting_for_teregen_holds_no_sibling_entry() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         use wiremock::matchers::{method, path};
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(method("GET"))

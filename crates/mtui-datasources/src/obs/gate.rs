@@ -14,7 +14,7 @@ use crate::obs::errors::ObsError;
 use crate::obs::hold::{GroupHold, group_hold};
 use crate::obs::inference::assignments_for_user;
 use crate::obs::models::{Request, Review, is_qam_automation_group, is_qam_group};
-use crate::obs::qam::get_request;
+use crate::obs::qam::{OpenReview, get_request, get_request_bare, open_reviews_in, user_groups};
 
 /// Who holds one qam group's review.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,7 +76,7 @@ pub struct RequestGate {
     pub source_project: Option<String>,
     /// One entry per qam group, automation groups included, with a live
     /// (`new`/`accepted`) review, in document order: the groups
-    /// [`open_reviews_in`](crate::obs::qam::open_reviews_in) classifies.
+    /// [`open_reviews_in`] classifies.
     pub groups: Vec<GroupGate>,
 }
 
@@ -193,6 +193,81 @@ pub async fn read_request_gate(
     rrid: &RequestReviewID,
 ) -> Result<RequestGate, ObsError> {
     Ok(request_gate(&get_request(client, rrid).await?))
+}
+
+/// A request's gate and open reviews as `user` sees them, from one read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewOverview {
+    /// The acting user.
+    pub user: String,
+    /// The request's qam group reviews.
+    pub gate: RequestGate,
+    /// The reviews still open, as [`open_reviews_in`] lists them.
+    pub open: Vec<OpenReview>,
+    /// The groups `user` belongs to; `None` when they could not be read.
+    pub member_of: Option<BTreeSet<String>>,
+}
+
+/// Read the request and `user`'s groups concurrently. An unreadable group
+/// directory leaves `member_of` unknown rather than failing the read.
+///
+/// # Errors
+///
+/// A transport/API or parse error from the request read.
+pub async fn read_review_overview(
+    client: &ObsClient,
+    rrid: &RequestReviewID,
+    user: &str,
+) -> Result<ReviewOverview, ObsError> {
+    let (request, groups) = tokio::join!(get_request(client, rrid), user_groups(client, user));
+    let request = request?;
+    Ok(ReviewOverview {
+        user: user.to_owned(),
+        gate: request_gate(&request),
+        open: open_reviews_in(&request, user),
+        member_of: member_of(groups, user),
+    })
+}
+
+/// The reviews still open and the groups `user` belongs to, read without the
+/// request's history: all a check after an approval needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenOverview {
+    /// The reviews still open, as [`open_reviews_in`] lists them.
+    pub open: Vec<OpenReview>,
+    /// The groups `user` belongs to; `None` when they could not be read.
+    pub member_of: Option<BTreeSet<String>>,
+}
+
+/// [`read_review_overview`] without the history the gate needs.
+///
+/// # Errors
+///
+/// A transport/API or parse error from the request read.
+pub async fn read_open_overview(
+    client: &ObsClient,
+    rrid: &RequestReviewID,
+    user: &str,
+) -> Result<OpenOverview, ObsError> {
+    let (request, groups) = tokio::join!(get_request_bare(client, rrid), user_groups(client, user));
+    Ok(OpenOverview {
+        open: open_reviews_in(&request?, user),
+        member_of: member_of(groups, user),
+    })
+}
+
+/// `user`'s groups, or `None` when the directory read failed.
+fn member_of(
+    groups: Result<std::collections::HashSet<String>, ObsError>,
+    user: &str,
+) -> Option<BTreeSet<String>> {
+    match groups {
+        Ok(groups) => Some(groups.into_iter().collect()),
+        Err(e) => {
+            tracing::debug!("OBS groups of {user} unreadable: {e}");
+            None
+        }
+    }
 }
 
 #[cfg(test)]
