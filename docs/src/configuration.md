@@ -105,6 +105,7 @@ Defaults below are the built-in values.
 | `connect_timeout` | seconds (>0) | `60` | SSH connect handshake budget (TCP connect, banner, and auth). Also bounds each SFTP request (lock/history file operations), which otherwise defaults to a fixed 10s. Raise it for a host with a genuinely slow banner or link (e.g. a loaded s390x LPAR, a jump-path host, or a WAN/VPN refhost); a host slower than this to respond is dropped from a batch with a warning instead of eventually connecting. |
 | `reboot_timeout` | seconds (>0) | `10` | Backoff base for reconnecting after a reboot (`prepare`/`reboot`/`update`). Sleeps grow as `2*(reboot_timeout + 5*count)` across attempts. |
 | `reboot_retries` | int (>0) | `10` | Number of post-reboot reconnect attempts beyond the first. With the defaults this gives a rebooting host up to ~12.7 minutes to come back. |
+| `reboot_poll_interval` | seconds (>=0) | `0` | When set, redial a rebooted host every N seconds after the initial `reboot_timeout` sleep instead of the growing backoff. Each attempt's TCP connect is bounded by `min(N, connect_timeout)`, and the total wait never exceeds the backoff's (`reboot_timeout` plus the `reboot_retries` backoff sleeps). `0` keeps the backoff. Use 3 or more: a smaller value hammers the sshd of a booting host. |
 | `max_parallel` | int (>0) | `50` | Max hosts to fan out to concurrently (SSH/SFTP/lock/connect batches). |
 | `max_oqa_parallel` | int (>0) | `8` | Max concurrent openQA/QAM HTTP requests in the overview search (kept low to be polite to shared hosts). |
 | `probe_timeout` | seconds (>0) | `30` | Wall-clock budget for one whole `list_refhosts --free` probe, and for one `unlock --expired` sweep. Hosts not read by then are reported `unknown` (counted as unreachable in `--summary`; `not checked` by the sweep), and the output says how many. Each host gets one connect attempt, with a budget of `connect_timeout` but at most 10 s. |
@@ -113,7 +114,7 @@ Defaults below are the built-in values.
 > **SSH is pubkey-only by design.** mtui authenticates from the SSH agent or
 > `~/.ssh/id_*`; there is no password auth.
 
-> `reboot_timeout`/`reboot_retries` only apply to the post-reboot reconnect
+> `reboot_timeout`/`reboot_retries`/`reboot_poll_interval` only apply to the post-reboot reconnect
 > budget. A dead SSH link mid-`run`/`shell`, or the `sftp` pre-op check, still
 > fails on the first probe — those are not recovering from a reboot.
 
@@ -378,6 +379,7 @@ connection_timeout = 300
 connect_timeout = 60
 reboot_timeout = 10
 reboot_retries = 10
+reboot_poll_interval = 0
 max_parallel = 8
 
 [refhosts]

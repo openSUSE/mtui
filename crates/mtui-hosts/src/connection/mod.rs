@@ -90,7 +90,8 @@ pub trait Connection: Send + Sync {
     /// Re-establishes the transport if it has dropped.
     ///
     /// `retry` is the number of probe attempts beyond the first; `backoff` selects a
-    /// growing per-probe sleep (`2*(base + 5*count)`) over a flat one. Reboot
+    /// growing per-probe sleep (`2*(base + 5*count)`, or a fixed poll interval
+    /// when one is configured) over a flat one. Reboot
     /// recovery passes a generous `retry` with `backoff = true`; a dead link
     /// mid-command passes `(0, false)` to fail fast.
     ///
