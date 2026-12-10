@@ -114,7 +114,13 @@ fn session(
 async fn run(config: Config, line: &str, probe: &str, removed: &[&str]) -> (String, Vec<String>) {
     let buf = Buffer::default();
     let (mut session, handle) = session(config, &buf, probe, removed);
-    let err = dispatch_line(&register_all(), &mut session, line)
+    // No OBS here: skip the review-hold read (`uninstall` is not checked).
+    let line = if line.starts_with("uninstall") {
+        line.to_owned()
+    } else {
+        format!("{line} --allow-unassigned")
+    };
+    let err = dispatch_line(&register_all(), &mut session, &line)
         .await
         .err()
         .map(|e| e.to_string())

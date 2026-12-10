@@ -607,6 +607,23 @@ impl Gitea {
         Ok(self.assignee_from_comments(&comments, &self.group))
     }
 
+    /// Who holds this PR's group review and who is acting: the token owner's
+    /// login and the replay of the group's markers.
+    ///
+    /// # Errors
+    ///
+    /// [`GiteaError::FailedCall`] if the token owner or the comments cannot be
+    /// read; unlike the writes, the session user never stands in.
+    pub async fn hold(&self) -> Result<PullHold, GiteaError> {
+        let user = self.fetch_token_login().await?;
+        let comments = self.load_sorted_comments().await?;
+        Ok(PullHold {
+            group: self.group.clone(),
+            holder: self.assignee_from_comments(&comments, &self.group),
+            user,
+        })
+    }
+
     /// Derive the assignment state for `check_user` from an already-fetched
     /// comment snapshot (pure; no I/O).
     fn assign_state(&self, comments: &[Comment], check_user: &str) -> Assignment {
@@ -920,6 +937,17 @@ impl Gitea {
             .unwrap_or_default()
             .to_owned())
     }
+}
+
+/// Who holds a PR's group review, beside the user acting on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullHold {
+    /// The review group.
+    pub group: String,
+    /// The acting user: the token owner's login.
+    pub user: String,
+    /// The login the group's last assign marker names; `None` when unassigned.
+    pub holder: Option<String>,
 }
 
 /// The group's verdict by Gitea's `ReviewStateType`.

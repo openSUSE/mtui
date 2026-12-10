@@ -887,6 +887,14 @@ and nothing is written there.
   cannot be read, as it resolves against cached repository metadata.
   `allow_removal: true` skips the check. `run` and the rollback of a failed
   `update` are not checked.
+- `update`, `prepare`, `install`, `downgrade` and `add_host` on a loaded
+  update first read who holds its review and refuse, before any host is
+  touched, when you do not hold it: nobody holds it (`assign it first`),
+  another user does (`held by <user>`), or the read failed, which never counts
+  as held (see [Review hold check](concepts.md#review-hold-check)).
+  `allow_unassigned: true` skips the read; its use is in the audit record's
+  `args`. With `background: true` the refusal fails the job, not the
+  dispatch. `uninstall` and `add_host` with nothing loaded are not checked.
 - `check_hosts` runs up to seven root commands per host (`rpm -q`, `df -Pk /`,
   `systemctl --failed`, a `grep` of the section headers of
   `/etc/zypp/repos.d/*.repo`, then `zypper -n --no-refresh verify --dry-run`,
@@ -2147,7 +2155,9 @@ name, the (redacted, see below) arguments, the outcome (`ok` / `error` /
 `unknown-tool`, plus `interrupted`, which only a `terminal` record carries),
 the duration, and the RRIDs and host names the call resolved to. An **`intent`** record carries the same header and the same
 arguments, and nothing that only exists afterwards. A **`terminal`** record
-carries no arguments at all.
+carries no arguments at all. A call that overrode the [review hold
+check](concepts.md#review-hold-check) shows `args.allow_unassigned: true` on
+both its intent and its outcome record.
 
 With no template loaded, a call that acts on a report, such as `run`, `lock` or
 `put`, names the hosts added with `add_host`, and its `rrids` stay empty. A call

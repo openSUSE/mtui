@@ -151,6 +151,10 @@ pub struct Session {
     /// Test-only dial replacement (see [`inject_mock_connection`](Self::inject_mock_connection)).
     #[cfg(test)]
     mock_conns: std::collections::HashMap<String, MockConnection>,
+    /// Test-only: the review-hold check treats the review as held without a
+    /// read. `false` (the live check) unless a testkit builder seeds it.
+    #[cfg(test)]
+    pub(crate) hold_assumed: bool,
     /// Per-slot candidate shuffle, so pool selection spreads load across
     /// interchangeable refhosts. Tests override it with the identity.
     shuffle: ShuffleFn,
@@ -685,6 +689,8 @@ impl Session {
             teregen_token_dir: Arc::new(tempfile::tempdir().expect("temp token dir")),
             #[cfg(test)]
             mock_conns: std::collections::HashMap::new(),
+            #[cfg(test)]
+            hold_assumed: false,
         }
     }
 
@@ -746,6 +752,8 @@ impl Session {
             teregen_token_dir: Arc::clone(&self.teregen_token_dir),
             #[cfg(test)]
             mock_conns: self.mock_conns.clone(),
+            #[cfg(test)]
+            hold_assumed: self.hold_assumed,
         }
     }
 

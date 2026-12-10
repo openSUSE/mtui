@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 
 use super::perform::{PerformOp, add_allow_removal_arg, drive};
+use super::review_hold::add_allow_unassigned_arg;
 use super::support::{
     CompletionFlags, add_hosts_arg, complete_fanout_flags, completion_flags, require_packages,
 };
@@ -22,6 +23,7 @@ static FLAGS: LazyLock<CompletionFlags> = LazyLock::new(|| {
             "force",
             "update",
             "allow_removal",
+            "allow_unassigned",
             "template",
             "all_templates",
         ],
@@ -54,7 +56,7 @@ impl Command for Prepare {
     }
 
     fn configure(&self, cmd: clap::Command) -> clap::Command {
-        add_allow_removal_arg(add_hosts_arg(cmd))
+        add_allow_unassigned_arg(add_allow_removal_arg(add_hosts_arg(cmd)))
             .arg(
                 Arg::new("force")
                     .short('f')
@@ -135,6 +137,7 @@ mod tests {
                 "-u",
                 "--update",
                 "--allow-removal",
+                "--allow-unassigned",
                 "-T",
                 "--template",
                 "--all-templates",
@@ -151,6 +154,7 @@ mod tests {
                 "--force",
                 "--update",
                 "--allow-removal",
+                "--allow-unassigned",
                 "--template",
                 "--all-templates"
             ]
@@ -167,6 +171,7 @@ mod tests {
                 "-u",
                 "--update",
                 "--allow-removal",
+                "--allow-unassigned",
                 "-T",
                 "--template",
                 "--all-templates"
@@ -180,6 +185,7 @@ mod tests {
                 "-f",
                 "--force",
                 "--allow-removal",
+                "--allow-unassigned",
                 "-T",
                 "--template",
                 "--all-templates"
@@ -199,6 +205,7 @@ mod tests {
                 "-u",
                 "--update",
                 "--allow-removal",
+                "--allow-unassigned",
                 "-T",
                 "--template",
                 "--all-templates"

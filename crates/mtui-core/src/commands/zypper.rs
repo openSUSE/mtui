@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 
 use super::perform::{PerformOp, add_allow_removal_arg, drive};
+use super::review_hold::add_allow_unassigned_arg;
 use super::support::{add_hosts_arg, complete_fanout};
 use crate::command::{Command, Scope};
 use crate::error::CommandResult;
@@ -50,7 +51,10 @@ impl Command for Install {
     }
 
     fn configure(&self, cmd: clap::Command) -> clap::Command {
-        add_allow_removal_arg(add_hosts_arg(add_package_arg(cmd, "package to install")))
+        add_allow_unassigned_arg(add_allow_removal_arg(add_hosts_arg(add_package_arg(
+            cmd,
+            "package to install",
+        ))))
     }
 
     fn complete(&self, session: &Session, text: &str, line: &str) -> Vec<String> {

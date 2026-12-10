@@ -6,11 +6,12 @@ use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 
 use super::perform::{PerformOp, add_allow_removal_arg, drive};
+use super::review_hold::add_allow_unassigned_arg;
 use super::support::{
     CompletionFlags, add_hosts_arg, complete_fanout_flags, completion_flags, require_packages,
 };
 use crate::command::{Command, Scope};
-use crate::error::CommandResult;
+use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
 
 static FLAGS: LazyLock<CompletionFlags> = LazyLock::new(|| {
@@ -21,6 +22,7 @@ static FLAGS: LazyLock<CompletionFlags> = LazyLock::new(|| {
             "noprepare",
             "newpackage",
             "allow_removal",
+            "allow_unassigned",
             "template",
             "all_templates",
         ],
@@ -56,7 +58,7 @@ impl Command for Update {
     }
 
     fn configure(&self, cmd: clap::Command) -> clap::Command {
-        add_allow_removal_arg(add_hosts_arg(cmd))
+        add_allow_unassigned_arg(add_allow_removal_arg(add_hosts_arg(cmd)))
             .arg(
                 Arg::new("newpackage")
                     .long("newpackage")
@@ -96,6 +98,8 @@ impl Command for Update {
                 session.notify_user(&format!("updating {rrid} finished"), false);
                 tracing::info!("done");
             }
+            // Refused before any host was touched: nothing to notify.
+            Err(CommandError::ReviewNotHeld(_)) => {}
             Err(_) => {
                 session.notify_user(&format!("updating {rrid} failed"), true);
             }
@@ -110,7 +114,6 @@ mod tests {
     use crate::commands::testkit::{
         empty_session, matches, seed_package, session_with_failing_update, session_with_hosts,
     };
-    use crate::error::CommandError;
 
     #[test]
     fn complete_offers_own_flags_target_and_hosts() {
@@ -137,6 +140,7 @@ mod tests {
                 "--noprepare",
                 "--newpackage",
                 "--allow-removal",
+                "--allow-unassigned",
                 "-T",
                 "--template",
                 "--all-templates",
@@ -152,6 +156,7 @@ mod tests {
                 "--noprepare",
                 "--newpackage",
                 "--allow-removal",
+                "--allow-unassigned",
                 "--template",
                 "--all-templates"
             ]
@@ -165,6 +170,7 @@ mod tests {
             [
                 "--newpackage",
                 "--allow-removal",
+                "--allow-unassigned",
                 "-T",
                 "--template",
                 "--all-templates"
@@ -175,6 +181,7 @@ mod tests {
             [
                 "--noprepare",
                 "--allow-removal",
+                "--allow-unassigned",
                 "-T",
                 "--template",
                 "--all-templates"
@@ -191,6 +198,7 @@ mod tests {
                 "--target",
                 "--newpackage",
                 "--allow-removal",
+                "--allow-unassigned",
                 "-T",
                 "--template",
                 "--all-templates"

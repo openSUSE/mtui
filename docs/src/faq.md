@@ -162,6 +162,14 @@ run by name. That includes a SLES 16 host whose root mode could not be
 determined, reported as `missing preparer: <host> (<product version>,
 transactional-update.conf but root mode unknown)`.
 
+A refusal reading `<verb> refused: … review of <RRID> …` means you do not hold
+the update's review: nobody holds it, another user does, or who holds it
+could not be read. Take it with `assign` (`assign --all-groups` on OBS takes
+every open group of yours), or have the holder unassign it, and run the
+command again. After your own OBS `approve` you hold nothing; pass
+`--allow-unassigned` for host work after that, or when OBS or Gitea cannot be
+reached. See [Review hold check](concepts.md#review-hold-check).
+
 When a host action completes on some hosts and fails on others, the command prints
 `<verb> completed on <hosts>` for the hosts it completed on before it reports the
 failure.

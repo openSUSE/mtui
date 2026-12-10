@@ -978,6 +978,56 @@ async fn transport_failure_log_carries_no_reqwest_url() {
     );
 }
 
+/// The last marker for the group names the holder; the token owner is the
+/// acting user. Mutations caught: the first marker winning; the session user
+/// standing in for the token login.
+#[tokio::test]
+async fn hold_names_the_acting_user_and_the_last_marker() {
+    let server = MockServer::start().await;
+    mount_comments(
+        &server,
+        json!([
+            comment_json(1, &assign_marker("alice", GROUP), 1),
+            comment_json(
+                2,
+                &format!("<MTUI: PR - UV unassigned user: alice - group: {GROUP} >"),
+                2
+            ),
+            comment_json(3, &assign_marker("bob", GROUP), 3),
+            comment_json(4, &assign_marker("dave", "qam-other"), 4),
+        ]),
+    )
+    .await;
+    mount_user(&server, "carol").await;
+
+    let hold = gitea_for(&server).hold().await.unwrap();
+
+    assert_eq!(hold.group, GROUP);
+    assert_eq!(hold.user, "carol");
+    assert_eq!(hold.holder.as_deref(), Some("bob"));
+}
+
+/// A token owner that cannot be read fails the hold read rather than
+/// standing in the session user. Mutation caught: the `acting_user` fallback.
+#[tokio::test]
+async fn hold_fails_when_the_token_owner_cannot_be_read() {
+    let server = MockServer::start().await;
+    mount_comments(
+        &server,
+        json!([comment_json(1, &assign_marker(USER, GROUP), 1)]),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/user"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    let err = gitea_for(&server).hold().await.unwrap_err();
+
+    assert!(matches!(err, GiteaError::FailedCall(_)), "{err:?}");
+}
+
 #[tokio::test]
 async fn assignee_none_when_unassigned() {
     let server = MockServer::start().await;

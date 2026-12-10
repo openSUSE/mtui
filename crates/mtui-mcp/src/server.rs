@@ -1783,6 +1783,31 @@ mod tests {
         );
     }
 
+    /// The review-hold override is on the record. Mutation caught: the audit's
+    /// argument sanitiser dropping the key.
+    #[tokio::test]
+    async fn audit_records_the_review_hold_override() {
+        let (server, session, _dir, path) = audited_server();
+        seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
+
+        let _ = audited_call(
+            &server,
+            "install",
+            json!({"allow_unassigned": true, "package": ["pkg-a"]}),
+        )
+        .await;
+
+        let records = audit_records(&path);
+        let intent = only_event(&records, "intent");
+        let outcome = only_event(&records, "call");
+        assert_eq!(intent["args"]["allow_unassigned"], json!(true), "{intent}");
+        assert_eq!(
+            outcome["args"]["allow_unassigned"],
+            json!(true),
+            "{outcome}"
+        );
+    }
+
     #[tokio::test]
     async fn audit_background_failure_writes_a_failed_terminal_record() {
         let (server, session, _dir, path) = audited_server();
