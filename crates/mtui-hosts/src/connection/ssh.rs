@@ -1149,10 +1149,23 @@ fn reconnect_delay(count: usize, base: Duration) -> Duration {
     (base + Duration::from_secs(5 * count as u64)) * 2
 }
 
-/// Total sleep of the growing backoff for `retry` retries:
-/// `base + Σ reconnect_delay(1..=retry)`.
+/// Total sleep of the growing backoff for `retry` retries,
+/// `base + Σ reconnect_delay(1..=retry)`, in closed form and saturating at
+/// [`Duration::MAX`] so an absurd `retry` or `base` cannot overflow or spin.
 fn backoff_budget(retry: usize, base: Duration) -> Duration {
-    (1..=retry).fold(base, |total, count| total + reconnect_delay(count, base))
+    const NANOS_PER_SEC: u128 = 1_000_000_000;
+    let retry = retry as u128;
+    let growth = retry
+        .saturating_mul(retry.saturating_add(1))
+        .saturating_mul(5 * NANOS_PER_SEC);
+    let total = base
+        .as_nanos()
+        .saturating_mul(retry.saturating_mul(2).saturating_add(1))
+        .saturating_add(growth);
+    match u64::try_from(total / NANOS_PER_SEC) {
+        Ok(secs) => Duration::new(secs, (total % NANOS_PER_SEC) as u32),
+        Err(_) => Duration::MAX,
+    }
 }
 
 /// How [`Connection::reconnect`] spaces its dial attempts.
@@ -1162,8 +1175,8 @@ enum ReconnectPlan {
     FailFast { retry: usize },
     /// Sleep before each of `retry + 1` attempts: `base`, then `reconnect_delay(1..)`.
     Backoff { base: Duration, retry: usize },
-    /// Sleep `base`, then dial every `every` until `deadline` since the start.
-    /// `tcp` bounds each attempt's TCP connect.
+    /// Sleep `base`, then start a dial every `every` until `deadline` since the
+    /// start. `tcp` bounds each attempt's TCP connect.
     Poll {
         base: Duration,
         every: Duration,
@@ -1243,13 +1256,17 @@ where
             let start = tokio::time::Instant::now();
             tokio::time::sleep(base).await;
             loop {
+                let attempt_start = tokio::time::Instant::now();
                 if let Some(value) = dial(Some(tcp)).await {
                     return Ok(value);
                 }
-                if start.elapsed() + every > deadline {
+                let Some(next) = attempt_start.checked_add(every) else {
+                    break;
+                };
+                if next.saturating_duration_since(start) > deadline {
                     break;
                 }
-                tokio::time::sleep(every).await;
+                tokio::time::sleep_until(next).await;
             }
         }
     }
@@ -2685,6 +2702,68 @@ mod tests {
     fn backoff_budget_matches_the_documented_760s() {
         assert_eq!(backoff_budget(10, BASE), Duration::from_secs(760));
         assert_eq!(backoff_budget(0, BASE), BASE);
+    }
+
+    #[test]
+    fn backoff_budget_closed_form_matches_the_summed_delays() {
+        for base in [Duration::from_secs(3), BASE, Duration::from_millis(2500)] {
+            for retry in [0, 1, 2, 7, 50] {
+                let summed =
+                    (1..=retry).fold(base, |total, count| total + reconnect_delay(count, base));
+                assert_eq!(backoff_budget(retry, base), summed, "{base:?} x{retry}");
+            }
+        }
+    }
+
+    #[test]
+    fn backoff_budget_saturates_instead_of_overflowing() {
+        assert_eq!(backoff_budget(usize::MAX, BASE), Duration::MAX);
+        assert_eq!(backoff_budget(10, Duration::MAX), Duration::MAX);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn poll_plan_paces_from_the_attempt_start() {
+        let start = tokio::time::Instant::now();
+        let every = Duration::from_secs(5);
+        let slow = Duration::from_secs(3);
+        let starts = std::cell::RefCell::new(Vec::new());
+        let plan = ReconnectPlan::Poll {
+            base: BASE,
+            every,
+            tcp: every,
+            deadline: Duration::from_secs(40),
+        };
+        let outcome = drive_reconnect::<(), _, _>("h", plan, |_| {
+            starts.borrow_mut().push(start.elapsed());
+            async move {
+                tokio::time::sleep(slow).await;
+                Err(HostError::Connect {
+                    host: "h".to_owned(),
+                    reason: "down".to_owned(),
+                })
+            }
+        })
+        .await;
+        assert!(outcome.is_err());
+        let starts = starts.into_inner();
+        assert!(starts.len() > 2);
+        for pair in starts.windows(2) {
+            assert_eq!(pair[1] - pair[0], every);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn poll_plan_with_a_huge_interval_dials_once_without_panicking() {
+        let plan = reconnect_plan(
+            10,
+            true,
+            BASE,
+            Some(Duration::from_secs(u64::MAX)),
+            Duration::from_secs(60),
+        );
+        let (dials, ok) = dial_log(plan, None).await;
+        assert!(!ok);
+        assert_eq!(dials.len(), 1);
     }
 
     #[tokio::test]
