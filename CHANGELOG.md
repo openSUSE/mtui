@@ -1060,6 +1060,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `mtui-mcp` no longer delays startup by up to ~50 s when the OTLP collector is
   unreachable: the export probe runs in the background while the server answers.
 
+### Security
+
+- `serde_json` is updated to 1.0.157, fixing `RUSTSEC-2026-0649` and
+  `RUSTSEC-2026-0650` (stack overflow while parsing untrusted JSON) and
+  `RUSTSEC-2026-0659`. `p521` (through `russh`) is updated to 0.14.1, fixing
+  `RUSTSEC-2026-0662`, which could leak a private key. The yanked `serde`,
+  `serde_core`, `serde_derive` and `ecdsa` releases are replaced.
+
 ## [26.4.1] - 2026-11-25
 
 ### Added
