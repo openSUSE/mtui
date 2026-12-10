@@ -8,6 +8,78 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Security
+
+- The lockfile moves `serde_json` to 1.0.157, fixing `RUSTSEC-2026-0649` and
+  `RUSTSEC-2026-0650` (stack overflow while parsing untrusted JSON) and
+  `RUSTSEC-2026-0659`, and `p521` (through `russh`) to 0.14.1, fixing
+  `RUSTSEC-2026-0662`, which could leak a private key. The yanked `serde`,
+  `serde_core`, `serde_derive` and `ecdsa` releases are replaced, so
+  `cargo install suse-mtui --locked` builds the patched versions.
+
+### Changed
+
+- Filing a bug refuses a placeholder id such as `bsc#pending`, `bsc#TBD` or
+  `bsc#0`: after `bsc#`, `bnc#` or `boo#` only a bug number (no leading zero)
+  is accepted, after `jsc#` or `ijsc#` only a Jira key such as `PED-1234`.
+  The refusal names the id. It applies to `report_new_issue_write`, to a
+  `report_section_write` of `new_issues` that adds a bug, and to filing a bug
+  in the `edit` report editor; a bug already in the report, placeholder or
+  not, can still be retitled and deleted. **MCP schema note:** no tool
+  schema changed.
+- New key `[connection] probe_timeout` (seconds, default 30): the budget of a
+  whole `list_refhosts --free` probe.
+- `[obs] write_timeout` (seconds, default 120) sets how long an OBS call
+  that changes state waits for its answer: the review accept/decline behind
+  `approve` and `reject`, the reject-reason update, `assign`, `unassign` and
+  `comment`. They used to give up after the 30 s every call reads with, so a
+  slow IBS failed `reject` with `read timeout`; reads keep 30 s.
+- `[obs] request_timeout` defaults to 600 s (was 180 s), so a review
+  accept/decline that timed out after the 120 s `write_timeout` has room to
+  be read back and resent. The budget is still checked only between calls,
+  so other OBS operations, which finish in a few calls, are unaffected. A
+  value set in your config is kept.
+
+### Fixed
+
+- `mtui-mcp` no longer delays startup by up to ~50 s when the OTLP collector is
+  unreachable: the export probe runs in the background while the server answers.
+- `list_refhosts --free` no longer runs for minutes over dead or slow
+  hosts. The whole probe now stops after `[connection] probe_timeout`
+  (seconds, default 30), each host gets one connect attempt of at most 10 s
+  (or `connect_timeout`, if lower), and the probe no longer parses each
+  host's system, which it retried. A host not read in time shows as
+  `unknown`; a first-line warning names how many, and `--json` returns the
+  envelope with `stopped`, `unresolved` and `deadline_secs` in `probe`. A
+  cancel now stops the probe too, and the call ends `cancelled: …`.
+  **MCP note:** the `list_refhosts` result gains that warning and envelope
+  only after a cut probe; no schema changed.
+- Answering a tester-filed bug's reproducer or status with
+  `report_issue_write`, or rewriting `issues` with `report_section_write`,
+  no longer drops its `new: true` when the value leaves `new` out. The bug
+  was committed as a pipeline issue, so after a reload
+  `report_new_issue_delete` refused it as not tester-filed. A bug already
+  committed that way stays a pipeline issue. **MCP schema note:** no tool
+  schema changed.
+- `approve` and `reject` on OBS recover from a review accept/decline that
+  timed out: mtui re-reads the user's review on the request. Applied, the
+  command succeeds and first prints `OBS answered slowly: …`. Still pending,
+  it waits 30 s, 60 s, then 120 s between attempts within `[obs]
+  request_timeout`, re-reading before every resend, so a change OBS applied
+  late is never sent twice; when the budget runs out it fails saying the
+  change was not applied and is safe to retry. When the re-read fails it
+  fails saying the state is unknown and sends nothing more. A maintenance
+  `reject` sends its first decline once it has written the reject reason,
+  even when cancelled meanwhile; a decline that then fails, or whose retry
+  is cancelled, names that reason, since running `reject` again would add
+  it a second time. A reject-reason write that times out says the reason
+  may already be in `MAINT:RejectReason` and to check before re-running.
+  Otherwise a cancel stops the wait, and no accept/decline is sent after
+  one: the command now ends `cancelled: obs reject stopped: …` (or
+  `approve`). Only a read timeout is retried. **MCP note:** the
+  `approve`/`reject` result gains that first line only after a slow answer;
+  no schema changed.
+
 ## [26.4.2] - 2026-12-01
 
 ### Changed
@@ -292,8 +364,6 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   or one with no earlier version of some package, no longer gets a row listing
   packages it never downgraded. A host that downgraded every package gets the
   same row as before (#864).
-- `mtui-mcp` no longer delays startup by up to ~50 s when the OTLP collector is
-  unreachable: the export probe runs in the background while the server answers.
 
 ## [26.4.1] - 2026-11-25
 
