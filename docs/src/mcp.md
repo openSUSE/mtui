@@ -1137,6 +1137,35 @@ and nothing is written there.
   so no released and update pair is quoted. An issue quoting a block that was
   not compared or did not match its entry, or any block on the `server`
   copy, is not judged: its build is unknown.
+  `leftover-mark-after-prepare` (a warning, local copy only) judges each
+  compared block that matches its entry and whose entry holds a
+  `host_baseline_check.sh --leftover` run (a stdout line starting
+  `leftover since the mark`): mtui records in each enabled host's log
+  where and when, by this machine's clock, it dispatched the host's first
+  `prepare` or `update` that applied (a prepare whose command and check
+  passed, not one with `--installed`, which adds no package; an update
+  whose patch ran, not one that ended `-1` or failed its probe), and a
+  later one leaves it in place. A mark taken after that cannot show the
+  packages they installed gone. The rule reads
+  the protocol entry's full stdout, not the quoted block, so a quote
+  trimmed to start at `leftover since the mark` is still judged. If the log
+  holds a `--mark` run of the file the check's command names after
+  `--leftover` (a stdout line `leftover mark: <n> lines in <file>`) before
+  the check, the last such run decides by entry order and the clocks are
+  not read; mark runs of other files are ignored. Otherwise the check's
+  `mark taken <time>` line, the host's clock, in the helper's
+  `%Y-%m-%dT%H:%M:%SZ` form or any RFC 3339 time, is compared with the end
+  of the recorded entry (its time plus its runtime), warning only past 60
+  seconds of slack. A `mark taken unknown` or unparsable time with no mark
+  run in the log, and a host with no `prepare` or `update` dispatched in
+  this session (as after a restart, or when this machine's clock reads
+  before 1970), are not judged.
+  `leftover-vacuous` (a warning, on the same blocks and read the same
+  way) flags a leftover check whose mark run of the same file is the
+  entry right before it, or whose own command wrote the mark (its
+  `leftover mark: … lines in <file>` line printed before
+  `leftover since the mark`): nothing ran in between, so the check shows
+  nothing. A block that trips both rules gets both findings.
   Warnings on either copy, in the evidence fields, which are each issue's
   `comment` and the `comment` of `testing.install` and `testing.regression`
   (the kernel export's block left out): `run-order` (one host's blocks

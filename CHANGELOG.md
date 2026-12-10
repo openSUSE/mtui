@@ -10,6 +10,20 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `report_check` warns `leftover-mark-after-prepare` when a quoted
+  `host_baseline_check.sh --leftover` block compares with a mark taken
+  after the host's first `prepare` or `update`, which hides the packages
+  they installed. mtui now records in each host's command log where and
+  when the first of them that applied was dispatched. If the log holds
+  the `--mark` run of the same file (`leftover mark: … lines in <file>`),
+  the order of entries decides; otherwise the helper's
+  `mark taken <UTC time>` line is compared with the end of that dispatch
+  by this machine's clock, with 60 seconds of slack. Only the local copy
+  and blocks that match the protocol are judged; `mark taken unknown` and
+  a host with no `prepare` or `update` in this session are not.
+  It also warns `leftover-vacuous` when the check runs in the entry right
+  after the `--mark` run of its file, or in the same command: nothing ran
+  in between, so it shows nothing.
 - Uncommitted report-document edits now survive the end of the process:
   every write (the `report_*` tools, the REPL `edit`, `export`,
   `openqa_overview`) saves the whole document, the ETag it was based on, the

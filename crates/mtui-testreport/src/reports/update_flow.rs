@@ -1456,6 +1456,9 @@ async fn prepare_body(
     // 2's clean run). `check_failed` keeps it to one verdict per host, as a
     // second entry would push `aggregate_failures` out of its verbatim branch.
     let mut check_failed: BTreeSet<String> = BTreeSet::new();
+    // Where each dispatched host's prepare entry lands, and when it was sent.
+    let mut starts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut sent = None;
     let mut check_failures: Vec<UpdateError> = Vec::new();
 
     // An empty list is not a host failure, but never a silent success either:
@@ -1559,6 +1562,8 @@ async fn prepare_body(
     if !cancelled {
         let cmd = build_prepare_map(targets, registry, &lists);
         if !cmd.is_empty() {
+            starts = targets.log_ends(cmd.keys());
+            sent = epoch_secs();
             targets.run(Command::PerHost(cmd.clone())).await;
         }
         note_dispatch(targets, &cmd, &mut dispatched, &mut inert);
@@ -1609,6 +1614,12 @@ async fn prepare_body(
             if let (Some(list), Some(t)) = (lists.get(host), targets.get_mut(host)) {
                 t.note_prepared(list);
             }
+        }
+        if let Some(now) = sent {
+            let prepared = starts
+                .iter()
+                .filter(|(h, _)| !inert.contains(*h) && !check_failed.contains(*h));
+            targets.mark_install(prepared, now);
         }
     }
 
@@ -3466,6 +3477,19 @@ fn repos_left_clauses(targets: &HostsGroup, hosts: &[String]) -> Vec<String> {
     clauses
 }
 
+/// This machine's clock, in seconds since the Unix epoch; `None` when it
+/// reads before it, so no host is stamped with a false time.
+fn epoch_secs() -> Option<u64> {
+    epoch_secs_at(std::time::SystemTime::now())
+}
+
+/// `t` in seconds since the Unix epoch; `None` before it.
+fn epoch_secs_at(t: std::time::SystemTime) -> Option<u64> {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
 /// Runs the update commands, checks the hosts they reached (collecting
 /// failures), reboots on success, and **always** unlocks.
 ///
@@ -3501,6 +3525,8 @@ async fn update_run_phase(
     // Scoped to this fan-out's own map, as `note_dispatch`/`note_check` scope
     // `prepare_body`'s: an absent host's last snapshot is another phase's.
     let dispatched: BTreeSet<String> = commands.keys().cloned().collect();
+    let starts = targets.log_ends(&dispatched);
+    let sent = epoch_secs();
     targets.run(Command::PerHost(commands)).await;
     note_inline_cleanup(targets, &dispatched);
 
@@ -3557,6 +3583,10 @@ async fn update_run_phase(
     // The hosts the patch ran on; a `-1` or probe-failed host is still on the
     // released build.
     targets.mark_build(&rollback_hosts, Build::Update);
+    if let Some(now) = sent {
+        let patched = starts.iter().filter(|(h, _)| rollback_hosts.contains(*h));
+        targets.mark_install(patched, now);
+    }
 
     // A check failure keeps precedence: a transactional host whose patch failed
     // must not be rebooted into it.
@@ -9905,6 +9935,79 @@ mod tests {
         assert_eq!(log.build_of(patch + 1), Build::Update);
     }
 
+    /// Mutation caught: the update's stamp dropped, so a host updated with
+    /// no prepare has no first install.
+    #[tokio::test]
+    async fn perform_update_stamps_the_first_install_at_its_patch_entry() {
+        let (t, handle) = sles_target("h1", "");
+        let mut group = HostsGroup::new(vec![t], false);
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        perform_update(
+            &mut group,
+            &report,
+            &packages,
+            "42",
+            "7",
+            None,
+            UpdateOptions::default().noprepare().allow_removal(),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+        let ran = handle.commands();
+        let patch = ran.iter().position(|c| c.contains("-t patch")).unwrap();
+        let first = group.get("h1").unwrap().out().first_install().unwrap();
+        assert_eq!(first.at, patch, "{ran:?}");
+    }
+
+    /// The update's own stamp leaves the prepare's in place, and a disabled
+    /// host, which runs nothing, is not stamped. Mutations caught: the update
+    /// re-stamping, or the stamp set on a disabled host.
+    #[tokio::test]
+    async fn perform_update_keeps_the_prepare_stamp_and_skips_a_disabled_host() {
+        let (t1, h1) = sles_target("h1", "");
+        let (mut t2, _h2) = sles_target("h2", "");
+        t2.set_state(TargetState::Disabled);
+        let mut group = HostsGroup::new(vec![t1, t2], false);
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        perform_update(
+            &mut group,
+            &report,
+            &packages,
+            "42",
+            "7",
+            None,
+            UpdateOptions::default().allow_removal(),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+        let ran = h1.commands();
+        let log = group.get("h1").unwrap().out();
+        assert_eq!(log.len(), ran.len(), "{ran:?}");
+        let at = log.first_install().unwrap().at;
+        let patch = ran.iter().position(|c| c.contains("-t patch")).unwrap();
+        assert!(at < patch, "{at} {ran:?}");
+        assert!(ran[at].starts_with("zypper -n in "), "{at} {ran:?}");
+        assert_eq!(group.get("h2").unwrap().out().first_install(), None);
+    }
+
+    /// Mutation caught: a clock before the epoch read as time 0.
+    #[test]
+    fn a_clock_before_the_epoch_has_no_time() {
+        let epoch = std::time::UNIX_EPOCH;
+        assert_eq!(
+            epoch_secs_at(epoch - std::time::Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            epoch_secs_at(epoch + std::time::Duration::from_secs(5)),
+            Some(5)
+        );
+    }
+
     /// Mutation caught: marking every host the patch was dispatched to, so a
     /// patch that never ran to completion or found nothing to patch would tag
     /// the host's later entries `update`.
@@ -9935,6 +10038,7 @@ mod tests {
             assert!(handle.commands().contains(&patch), "{label}: patch sent");
             let log = group.get("h1").unwrap().out();
             assert_eq!(log.build_of(log.len()), Build::Released, "{label}");
+            assert_eq!(log.first_install(), None, "{label}");
         }
     }
 
@@ -17185,6 +17289,85 @@ mod tests {
             h1.file_contents(HISTORY_LOG).is_none(),
             "h1 prepared nothing"
         );
+    }
+
+    /// Mutations caught: the stamp placed after the dispatch, or on every
+    /// host of the group, the refused one included.
+    #[tokio::test]
+    async fn prepare_stamps_the_first_install_of_the_hosts_it_dispatches_to() {
+        let probe = "zypper -x -n in --dry-run -y -l pkg-a";
+        let (t1, _h1) = target_answering("h1", probe, &dry_run_removing(&["glibc"]), 0, "");
+        let (t2, h2) = target_answering("h2", probe, &dry_run_removing(&[]), 0, "");
+        let mut group = HostsGroup::new(vec![t1, t2], false);
+
+        let _ = super::perform_prepare(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            false,
+            false,
+            false,
+            false,
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("h1 was refused");
+
+        let ran = h2.commands();
+        let prepare = ran
+            .iter()
+            .position(|c| c == "zypper -n in -y -l  pkg-a")
+            .unwrap();
+        let log = group.get("h2").unwrap().out();
+        assert_eq!(log.len(), ran.len(), "{ran:?}");
+        assert_eq!(log.first_install().unwrap().at, prepare, "{ran:?}");
+        assert_eq!(group.get("h1").unwrap().out().first_install(), None);
+    }
+
+    /// A host whose prepare command failed installed nothing to hide.
+    /// Mutation caught: every host the prepare was dispatched to stamped.
+    #[tokio::test]
+    async fn a_failed_prepare_leaves_no_stamp() {
+        let probe = "zypper -x -n in --dry-run -y -l pkg-a";
+        let install = "zypper -n in -y -l  pkg-a";
+        let failing = MockConnection::new("h1")
+            .with_default(CommandLog::new("", "", "", 0, 0))
+            .with_response(
+                probe,
+                CommandLog::new(probe, dry_run_removing(&[]), "", 0, 0),
+            )
+            .with_response(install, CommandLog::new(install, "", "error", 1, 0))
+            .with_changing_boot_id();
+        let mut t1 = Target::with_connection("h1", TargetState::Enabled, Box::new(failing));
+        t1.set_system(
+            System::new(
+                SystemProduct::new("SLES", "15.5", "x86_64"),
+                BTreeSet::new(),
+                false,
+            ),
+            false,
+        );
+        let (t2, h2) = target_answering("h2", probe, &dry_run_removing(&[]), 0, "");
+        let mut group = HostsGroup::new(vec![t1, t2], false);
+
+        let _ = super::perform_prepare(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            false,
+            false,
+            false,
+            false,
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("h1's install failed");
+
+        assert_eq!(group.get("h1").unwrap().out().first_install(), None);
+        let ran = h2.commands();
+        let at = ran.iter().position(|c| c == install).unwrap();
+        let log = group.get("h2").unwrap().out();
+        assert_eq!(log.first_install().unwrap().at, at, "{ran:?}");
     }
 
     #[tokio::test]

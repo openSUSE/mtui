@@ -113,6 +113,15 @@ impl Build {
     }
 }
 
+/// Where and when mtui dispatched a host's first `prepare` or `update`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FirstInstall {
+    /// The 0-based index of the first entry the dispatch logged.
+    pub at: usize,
+    /// When, in seconds since the Unix epoch by this machine's clock.
+    pub when: u64,
+}
+
 /// An ordered list of [`CommandLog`] entries for a single host, dereferencing to
 /// a `[CommandLog]` slice for read access.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -120,6 +129,7 @@ pub struct HostLog {
     entries: Vec<CommandLog>,
     /// Where each build starts: the index of the first entry run on it.
     builds: Vec<(usize, Build)>,
+    first_install: Option<FirstInstall>,
 }
 
 impl HostLog {
@@ -149,6 +159,18 @@ impl HostLog {
             .find(|(at, _)| *at <= index)
             .map_or(Build::Released, |(_, build)| *build)
     }
+
+    /// Records that the entry at 0-based `at` is a `prepare` or `update`
+    /// dispatched at `when`; only the first call counts.
+    pub fn mark_install(&mut self, at: usize, when: u64) {
+        self.first_install.get_or_insert(FirstInstall { at, when });
+    }
+
+    /// The host's first `prepare` or `update`, if mtui dispatched one.
+    #[must_use]
+    pub fn first_install(&self) -> Option<FirstInstall> {
+        self.first_install
+    }
 }
 
 impl Deref for HostLog {
@@ -164,6 +186,7 @@ impl FromIterator<CommandLog> for HostLog {
         Self {
             entries: iter.into_iter().collect(),
             builds: Vec::new(),
+            first_install: None,
         }
     }
 }
@@ -284,6 +307,18 @@ mod tests {
             ]
         );
         assert_eq!(HostLog::new().build_of(0), Build::Released);
+    }
+
+    /// Mutation caught: a later stamp overwriting the first.
+    #[test]
+    fn the_first_install_stamp_is_kept() {
+        let mut log = HostLog::new();
+        assert_eq!(log.first_install(), None);
+        log.push(entry("prepare", 0));
+        log.mark_install(0, 100);
+        log.push(entry("update", 0));
+        log.mark_install(1, 200);
+        assert_eq!(log.first_install(), Some(FirstInstall { at: 0, when: 100 }));
     }
 
     #[test]

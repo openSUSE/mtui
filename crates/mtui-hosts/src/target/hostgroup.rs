@@ -1012,6 +1012,36 @@ impl HostsGroup {
         }
     }
 
+    /// The index the next entry of each of `hosts` will take in its log.
+    /// Names not in the group, and hosts not enabled, which run nothing, are
+    /// left out.
+    pub fn log_ends<'a>(
+        &self,
+        hosts: impl IntoIterator<Item = &'a String>,
+    ) -> BTreeMap<String, usize> {
+        hosts
+            .into_iter()
+            .filter_map(|h| self.data.get(h).map(|t| (h, t)))
+            .filter(|(_, t)| t.state() == mtui_types::enums::TargetState::Enabled)
+            .map(|(h, t)| (h.clone(), t.out.len()))
+            .collect()
+    }
+
+    /// Records in each named host's log that its entry at the paired index is
+    /// a `prepare` or `update` dispatched at `when`, epoch seconds. Names not
+    /// in the group are ignored.
+    pub fn mark_install<'a>(
+        &mut self,
+        stamps: impl IntoIterator<Item = (&'a String, &'a usize)>,
+        when: u64,
+    ) {
+        for (host, at) in stamps {
+            if let Some(t) = self.data.get_mut(host) {
+                t.out.mark_install(*at, when);
+            }
+        }
+    }
+
     /// Queries the installed package versions of every host in `scope` concurrently:
     /// the I/O phase shared by [`package_check`](Self::package_check) and the downgrade
     /// verdict. Names not in the group are ignored.
@@ -1766,6 +1796,39 @@ mod tests {
                 "h{i:02} should have run once"
             );
         }
+    }
+
+    /// Mutation caught: stamping the whole group.
+    #[test]
+    fn mark_install_stamps_only_the_named_hosts() {
+        use mtui_types::hostlog::FirstInstall;
+        let mut g = HostsGroup::new(vec![enabled("h1"), enabled("h2")], true);
+        let stamps = BTreeMap::from([("h1".to_owned(), 3), ("nope".to_owned(), 0)]);
+        g.mark_install(&stamps, 9);
+        assert_eq!(
+            g.get("h1").unwrap().out().first_install(),
+            Some(FirstInstall { at: 3, when: 9 })
+        );
+        assert_eq!(g.get("h2").unwrap().out().first_install(), None);
+    }
+
+    /// A disabled host runs nothing, so nothing is installed on it.
+    /// Mutations caught: the next index off by one or 0, the state check
+    /// dropped, or an unknown name kept.
+    #[tokio::test]
+    async fn log_ends_names_the_next_index_of_each_enabled_host() {
+        let mut g = HostsGroup::new(
+            vec![
+                enabled("h1"),
+                enabled("h2"),
+                tgt("h3", TargetState::Disabled),
+            ],
+            true,
+        );
+        g.run("uptime").await;
+        g.run("uptime").await;
+        let names = ["h1", "h3", "nope"].map(str::to_owned);
+        assert_eq!(g.log_ends(&names), BTreeMap::from([("h1".to_owned(), 2)]));
     }
 
     // --- add / remove ------------------------------------------------------
