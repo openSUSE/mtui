@@ -553,7 +553,10 @@ from every enabled host and returns, per host, the remote `size`, a
 (standard base64). Reads are capped per host at `[mcp] max_input_bytes`,
 enforced while reading — a host never buffers more than the cap (`0` disables
 it and reads the whole file) — and each host gets an equal share of the
-`[mcp] max_output_bytes` wire budget. With a cap set, `size` is the file size
+`[mcp] max_output_bytes` wire budget. The read itself stops at that share (plus
+one UTF-8 code point), so a file is classified as text or binary only by the
+bytes that can be returned: a file whose first non-UTF-8 byte lies beyond the
+returned window comes back as `content`. With a cap set, `size` is the file size
 the server reports when the file is opened, so it can differ from the returned
 bytes if the file changes during the read; a server that reports no size fails
 the call, naming the host, rather than being read without a bound. Without a
