@@ -289,6 +289,15 @@ adds a `pool` key (the claiming RRID, or `null` when unclaimed),
 `since`); each holder is `null` when nothing is held or the lock file is
 invalid. `pool` and `locked+pool` are table-only labels.
 
+The whole probe is bounded by `[connection] probe_timeout` (default 30 s), and
+each host gets a single connect attempt. A host not read in time is reported
+`unknown`; a warning on the first line names how many, and `--json` puts the
+rows in an envelope whose `probe` object carries `stopped` (`deadline` or
+`cancelled`), `unresolved` and, for a deadline, `deadline_secs`. A cancel stops
+the probe the same way and the call then reports `cancelled`. Over stdio, every
+`mtui-mcp` client shares one session, so a probe still holds that session
+until it ends.
+
 ### Product-Increment autolock
 
 When testing a Product Increment (PI) and `[lock] pi_autolock` is enabled (the

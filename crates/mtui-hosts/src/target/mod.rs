@@ -1317,38 +1317,18 @@ impl Target {
         }
     }
 
-    /// Establishes the SSH transport for this target and parses its system.
+    /// Establishes the SSH transport and builds the two remote locks over it,
+    /// with one connect attempt and nothing else: no lock check, no system
+    /// parse, no version query. A no-op when a connection is already attached.
     ///
-    /// Builds an [`SshConnection`] from the
-    /// host/port/timeout/policy resolved at construction, builds the two
-    /// remote locks over it, runs the connect-time lock check + stale-reap
-    /// (`check_stale_lock`), then — in
-    /// post-dial ordering — parses the system/product
-    /// ([`parse_system`]) and queries installed package
-    /// versions ([`Target::query_versions`]). If a connection is already
-    /// attached (e.g. a test-injected
-    /// [`MockConnection`](crate::MockConnection)), the dial + lock-building
-    /// step is skipped, but the check/parse/query steps still run — this is what
-    /// lets the whole flow be unit-tested against a scripted `MockConnection`
-    /// without a live socket.
-    ///
-    /// System parsing is retried a few times on a transient SFTP failure (a
-    /// connect-time timeout that would otherwise strand the host at the
-    /// `unknown` sentinel); if it still fails after the retry budget, `connect()`
-    /// returns the error so the caller drops the host — a `parse_system` failure
-    /// is not swallowed. (This differs from
-    /// [`reload_system`](Target::reload_system), which degrades to the sentinel
-    /// because the host is already a live group member there.) The
-    /// reboot/reconnect/operation lifecycle is bound in
-    /// `hostgroup` — see the module docs.
+    /// For callers that only read the locks (the `list_refhosts --free`
+    /// survey); a session member needs [`connect`](Self::connect).
     ///
     /// # Errors
     ///
-    /// Propagates [`HostError::Connect`] / [`HostError::Auth`] from
-    /// [`SshConnection::connect`] when the host is unreachable or auth fails, and
-    /// the last [`parse_system`] error when the system
-    /// cannot be parsed after the retry budget is exhausted.
-    pub async fn connect(&mut self) -> Result<()> {
+    /// [`HostError::Connect`] / [`HostError::Auth`] from
+    /// [`SshConnection::connect`] when the host is unreachable or auth fails.
+    pub async fn dial(&mut self) -> Result<()> {
         if self.connection.is_none() {
             tracing::info!(host = %self.hostname, "connecting");
             let port = self.port.parse::<u16>().unwrap_or(0);
@@ -1391,6 +1371,42 @@ impl Target {
         } else {
             tracing::debug!(host = %self.hostname, "already connected; skipping re-dial");
         }
+        Ok(())
+    }
+
+    /// Establishes the SSH transport for this target and parses its system.
+    ///
+    /// Builds an [`SshConnection`] from the
+    /// host/port/timeout/policy resolved at construction, builds the two
+    /// remote locks over it, runs the connect-time lock check + stale-reap
+    /// (`check_stale_lock`), then — in
+    /// post-dial ordering — parses the system/product
+    /// ([`parse_system`]) and queries installed package
+    /// versions ([`Target::query_versions`]). If a connection is already
+    /// attached (e.g. a test-injected
+    /// [`MockConnection`](crate::MockConnection)), the dial + lock-building
+    /// step is skipped, but the check/parse/query steps still run — this is what
+    /// lets the whole flow be unit-tested against a scripted `MockConnection`
+    /// without a live socket.
+    ///
+    /// System parsing is retried a few times on a transient SFTP failure (a
+    /// connect-time timeout that would otherwise strand the host at the
+    /// `unknown` sentinel); if it still fails after the retry budget, `connect()`
+    /// returns the error so the caller drops the host — a `parse_system` failure
+    /// is not swallowed. (This differs from
+    /// [`reload_system`](Target::reload_system), which degrades to the sentinel
+    /// because the host is already a live group member there.) The
+    /// reboot/reconnect/operation lifecycle is bound in
+    /// `hostgroup` — see the module docs.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`HostError::Connect`] / [`HostError::Auth`] from
+    /// [`SshConnection::connect`] when the host is unreachable or auth fails, and
+    /// the last [`parse_system`] error when the system
+    /// cannot be parsed after the retry budget is exhausted.
+    pub async fn connect(&mut self) -> Result<()> {
+        self.dial().await?;
 
         // Check the operation lock and
         // reap it if stale, otherwise warn who holds it. Runs whether the
