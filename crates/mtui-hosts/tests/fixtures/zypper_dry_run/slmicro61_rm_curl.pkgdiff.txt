@@ -1,0 +1,18 @@
+51d50
+< curl
+68,70d66
+< dracut-kiwi-lib
+< dracut-kiwi-oem-dump
+< dracut-kiwi-oem-repart
+121d116
+< guestfs-tools
+634d628
+< patterns-base-base
+638d631
+< patterns-base-kvm_host
+641d633
+< patterns-base-transactional
+643d634
+< patterns-micro-defaults
+718d708
+< qam-refhost-setup

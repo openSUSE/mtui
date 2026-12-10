@@ -16707,33 +16707,6 @@ mod tests {
         ))
     }
 
-    #[tokio::test]
-    async fn a_transactional_install_runs_unchecked_and_says_so() {
-        for product in TRANSACTIONAL_PRODUCTS {
-            let (t, h) = transactional_target("h1", product, "");
-            let mut group = HostsGroup::new(vec![t], false);
-            let mut diagnostics = Vec::new();
-
-            let res =
-                super::perform_install(&mut group, &["libfoo".to_owned()], false, &mut diagnostics)
-                    .await;
-
-            assert!(res.is_ok(), "{product:?}: {res:?}");
-            assert_eq!(
-                h.commands()[0],
-                "transactional-update -n pkg install libfoo",
-                "{product:?}: {:?}",
-                h.commands()
-            );
-            assert!(
-                !h.commands().iter().any(|c| c.contains("--dry-run")),
-                "{product:?}: {:?}",
-                h.commands()
-            );
-            assert_eq!(diagnostics, vec![unchecked_note("h1")], "{product:?}");
-        }
-    }
-
     const ROOT_SNAPSHOT_PROBE: &str = removal::ROOT_SNAPSHOT_PROBE;
     const TRANSACTIONAL_RM_PROBE: &str = "zypper -x -n --no-refresh rm --dry-run libfoo";
     const TRANSACTIONAL_RM: &str = "transactional-update -n pkg remove libfoo";
@@ -16752,17 +16725,28 @@ mod tests {
     /// A transactional `product` host answering each `(command, stdout, exit)`
     /// and every other command with an empty success.
     fn transactional_answering(
-        (product, version): (&str, &str),
+        product: (&str, &str),
         answers: &[(&str, &str, i16)],
     ) -> (Target, MockConnection) {
-        let mut conn = MockConnection::new("h1")
-            .with_default(CommandLog::new("", "", "", 0, 0))
+        transactional_host("h1", product, "", answers)
+    }
+
+    /// A transactional `product` host named `hostname` answering each
+    /// `(command, stdout, exit)` and every other command with `default_stdout`.
+    fn transactional_host(
+        hostname: &str,
+        (product, version): (&str, &str),
+        default_stdout: &str,
+        answers: &[(&str, &str, i16)],
+    ) -> (Target, MockConnection) {
+        let mut conn = MockConnection::new(hostname)
+            .with_default(CommandLog::new("", default_stdout, "", 0, 0))
             .with_changing_boot_id();
         for (command, stdout, exit) in answers {
             conn = conn.with_response(*command, CommandLog::new(*command, *stdout, "", *exit, 0));
         }
         let handle = conn.clone();
-        let mut t = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+        let mut t = Target::with_connection(hostname, TargetState::Enabled, Box::new(conn));
         t.set_system(
             System::new(
                 SystemProduct::new(product, version, "x86_64"),
@@ -16924,60 +16908,550 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_transactional_prepare_runs_unchecked_and_says_so() {
-        for product in TRANSACTIONAL_PRODUCTS {
-            let (t, h) = transactional_target("h1", product, "");
-            let mut group = HostsGroup::new(vec![t], false);
-            let mut diagnostics = Vec::new();
+    const TRANSACTIONAL_IN_PROBE: &str = "zypper -x -n --no-refresh in --dry-run -y -l libfoo";
+    const TRANSACTIONAL_IN: &str = "transactional-update -n pkg install libfoo";
 
-            let res = super::perform_prepare(
-                &mut group,
-                &NoopRepo,
-                &["pkg-a".to_owned()],
-                false,
-                false,
-                false,
-                false,
-                &mut diagnostics,
+    async fn install_libfoo(
+        product: (&str, &str),
+        answers: &[(&str, &str, i16)],
+    ) -> (Result<(), UpdateError>, MockConnection, Vec<Diagnostic>) {
+        let (t, h) = transactional_answering(product, answers);
+        let mut group = HostsGroup::new(vec![t], false);
+        let mut diagnostics = Vec::new();
+        let res =
+            super::perform_install(&mut group, &["libfoo".to_owned()], false, &mut diagnostics)
+                .await;
+        (res, h, diagnostics)
+    }
+
+    #[tokio::test]
+    async fn a_transactional_install_on_the_default_snapshot_is_judged_by_its_dry_run() {
+        let snapshot = snapshot_probe_output(2494, 2494);
+        for product in TRANSACTIONAL_PRODUCTS {
+            let removes = dry_run_removing(&["glibc"]);
+            let (res, h, _) = install_libfoo(
+                product,
+                &[
+                    (ROOT_SNAPSHOT_PROBE, &snapshot, 0),
+                    (TRANSACTIONAL_IN_PROBE, &removes, 0),
+                ],
             )
             .await;
-
-            assert!(res.is_ok(), "{product:?}: {res:?}");
+            let err = res.expect_err("the dry run removes glibc");
+            assert_eq!(err.host.as_deref(), Some("h1"), "{product:?}: {err:?}");
             assert!(
-                !h.commands().iter().any(|c| c.contains("--dry-run")),
-                "{product:?}: {:?}",
-                h.commands()
+                err.reason.contains("protected package(s) glibc ("),
+                "{err:?}"
             );
-            assert_eq!(diagnostics, vec![unchecked_note("h1")], "{product:?}");
+            assert_eq!(
+                h.commands(),
+                [ROOT_SNAPSHOT_PROBE, TRANSACTIONAL_IN_PROBE],
+                "{product:?}"
+            );
+            assert!(!rebooted(&h), "{product:?}: {:?}", h.fired_commands());
+
+            let clean = dry_run_removing(&[]);
+            let (res, h, diagnostics) = install_libfoo(
+                product,
+                &[
+                    (ROOT_SNAPSHOT_PROBE, &snapshot, 0),
+                    (TRANSACTIONAL_IN_PROBE, &clean, 0),
+                ],
+            )
+            .await;
+            assert!(res.is_ok(), "{product:?}: {res:?}");
+            assert_eq!(
+                h.commands()[..3],
+                [
+                    ROOT_SNAPSHOT_PROBE,
+                    TRANSACTIONAL_IN_PROBE,
+                    TRANSACTIONAL_IN
+                ],
+                "{product:?}"
+            );
+            assert!(diagnostics.is_empty(), "{product:?}: {diagnostics:?}");
         }
     }
 
     #[tokio::test]
-    async fn a_transactional_downgrade_runs_unchecked_and_says_so() {
+    async fn a_transactional_install_off_the_default_snapshot_runs_unchecked_and_says_why() {
+        // mtui-hosts' `slmicro61_root_pending.txt` capture.
+        let pending = "/dev/vda3 / btrfs ro,seclabel,relatime,discard=async,space_cache=v2,subvolid=3580,subvol=/@/.snapshots/184/snapshot 0 0\n\
+        ID 3898 gen 330976 top level 257 path @/.snapshots/185/snapshot\n";
+        let removes = dry_run_removing(&["glibc"]);
         for product in TRANSACTIONAL_PRODUCTS {
-            let (t, h) = transactional_target("h1", product, "pkg-a = 1.0-1\n");
-            let mut group = HostsGroup::new(vec![t], false);
-            let mut diagnostics = Vec::new();
-
-            let res = super::perform_downgrade(
-                &mut group,
-                &NoopRepo,
-                &["pkg-a".to_owned()],
-                None,
-                false,
-                &mut diagnostics,
+            let (res, h, diagnostics) = install_libfoo(
+                product,
+                &[
+                    (ROOT_SNAPSHOT_PROBE, pending, 0),
+                    (TRANSACTIONAL_IN_PROBE, &removes, 0),
+                ],
             )
             .await;
 
             assert!(res.is_ok(), "{product:?}: {res:?}");
+            assert_eq!(
+                h.commands()[..2],
+                [ROOT_SNAPSHOT_PROBE, TRANSACTIONAL_IN],
+                "{product:?}"
+            );
+            assert_eq!(
+                diagnostics,
+                vec![Diagnostic::degradation(
+                    "h1: the booted snapshot (subvolume 3580) is not the default one \
+                     (subvolume 3898), and a dry run there is not known to read what the \
+                     transaction starts from, so what the transaction removes was not checked"
+                )],
+                "{product:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transactional_install_whose_dry_run_does_not_resolve_runs_unchecked() {
+        let snapshot = snapshot_probe_output(2494, 2494);
+        let truncated = "<?xml version='1.0'?>\n<stream>\n<message type=\"error\">";
+        for product in TRANSACTIONAL_PRODUCTS {
+            for (stdout, exit) in [("", 1), ("", 4), (truncated, 0)] {
+                let (res, h, diagnostics) = install_libfoo(
+                    product,
+                    &[
+                        (ROOT_SNAPSHOT_PROBE, &snapshot, 0),
+                        (TRANSACTIONAL_IN_PROBE, stdout, exit),
+                    ],
+                )
+                .await;
+
+                assert!(res.is_ok(), "{product:?} exit {exit}: {res:?}");
+                assert_eq!(
+                    h.commands()[..3],
+                    [
+                        ROOT_SNAPSHOT_PROBE,
+                        TRANSACTIONAL_IN_PROBE,
+                        TRANSACTIONAL_IN
+                    ],
+                    "{product:?} exit {exit}"
+                );
+                assert_eq!(
+                    diagnostics,
+                    vec![Diagnostic::degradation(format!(
+                        "h1: the dry run did not resolve against the cached repository \
+                         metadata (exit {exit}), so what the transaction removes was not \
+                         checked"
+                    ))],
+                    "{product:?}"
+                );
+            }
+
+            let (res, h, _) = install_libfoo(
+                product,
+                &[
+                    (ROOT_SNAPSHOT_PROBE, &snapshot, 0),
+                    (TRANSACTIONAL_IN_PROBE, "", -1),
+                ],
+            )
+            .await;
+            let err = res.expect_err("an unreachable host is refused");
+            assert!(err.reason.contains("timed out"), "{product:?}: {err:?}");
+            assert!(!ran(&h, TRANSACTIONAL_IN), "{product:?}");
+
+            let (res, h, _) = install_libfoo(
+                product,
+                &[
+                    (ROOT_SNAPSHOT_PROBE, &snapshot, 0),
+                    (TRANSACTIONAL_IN_PROBE, SOLVER_PROBLEM, 4),
+                ],
+            )
+            .await;
+            let err = res.expect_err("a solver problem is refused");
             assert!(
-                !h.commands().iter().any(|c| c.contains("--dry-run")),
+                err.reason.contains("the dry run failed (exit 4)"),
+                "{product:?}: {err:?}"
+            );
+            assert!(!ran(&h, TRANSACTIONAL_IN), "{product:?}");
+        }
+    }
+
+    /// mtui-hosts' `slmicro61_rm_libcurl4_problem.xml` capture, its problem
+    /// details and solutions trimmed.
+    const SOLVER_PROBLEM: &str = "<?xml version='1.0'?>\n<stream>\n\
+        <message type=\"info\">Resolving package dependencies...</message>\n\
+        <prompt id=\"1\">\n<description>Problem: 1: Detailed information: \n\
+        </description>\n<text>Choose from above solutions by number or cancel</text>\n\
+        <option default=\"1\" value=\"c\" desc=\"Choose no solution and cancel.\"/>\n\
+        </prompt>\n</stream>\n";
+
+    #[tokio::test]
+    async fn a_classic_install_whose_dry_run_does_not_resolve_is_refused() {
+        let probe = "zypper -x -n in --dry-run -y -l libfoo";
+        let (t, h) = target_answering("h1", probe, "", 1, "");
+        let mut group = HostsGroup::new(vec![t], false);
+
+        let err =
+            super::perform_install(&mut group, &["libfoo".to_owned()], false, &mut Vec::new())
+                .await
+                .expect_err("the dry run cannot be trusted");
+
+        assert!(
+            err.reason.contains("the dry run failed (exit 1)"),
+            "{err:?}"
+        );
+        assert_eq!(h.commands(), [probe], "{:?}", h.commands());
+    }
+
+    const CHAIN_BASE_PROBE: &str = removal::CHAIN_BASE_PROBE;
+    const TRANSACTIONAL_PREPARE_PROBE: &str = "zypper -x -n --no-refresh in --dry-run -y -l pkg-a";
+    const TRANSACTIONAL_PREPARE: &str = "transactional-update --continue -n pkg in -l  pkg-a";
+
+    /// The SLES 16.1 [`CHAIN_BASE_PROBE`] capture (mtui-hosts'
+    /// `sles161_chain_base_pending.txt`) taken after a refresh made
+    /// its own snapshot the default: equal digests, unless `same` is false.
+    fn chain_base_output(same: bool) -> String {
+        let captured = "/dev/vda2 / btrfs ro,relatime,discard=async,space_cache=v2,subvolid=2667,subvol=/@/.snapshots/647/snapshot 0 0\n\
+        ID 2682 gen 17892 top level 265 path @/.snapshots/648/snapshot\n\
+        booted 2f068fb3f26f7b239a7f83f61ec33fcd1c5e0e018529457d71304fb68b82e147\n\
+        default 2f068fb3f26f7b239a7f83f61ec33fcd1c5e0e018529457d71304fb68b82e147\n";
+        if same {
+            captured.to_owned()
+        } else {
+            captured.replace("default 2f06", "default 0f06")
+        }
+    }
+
+    const DEFAULT_DIFFERS: &str = "h1: the default snapshot (subvolume 2682) does not hold \
+        the same packages as the booted one (subvolume 2667), which the dry run reads, so \
+        what the transaction removes was not checked";
+
+    async fn prepare_pkg_a(
+        product: (&str, &str),
+        answers: &[(&str, &str, i16)],
+    ) -> (Result<(), UpdateError>, MockConnection, Vec<Diagnostic>) {
+        let (t, h) = transactional_answering(product, answers);
+        let mut group = HostsGroup::new(vec![t], false);
+        let mut diagnostics = Vec::new();
+        let res = super::perform_prepare(
+            &mut group,
+            &transactional_report(),
+            &["pkg-a".to_owned()],
+            false,
+            false,
+            false,
+            false,
+            &mut diagnostics,
+        )
+        .await;
+        (res, h, diagnostics)
+    }
+
+    /// The position of `command` in `handle`'s commands.
+    fn position(handle: &MockConnection, command: &str) -> Option<usize> {
+        handle.commands().iter().position(|c| c == command)
+    }
+
+    #[tokio::test]
+    async fn a_transactional_prepare_is_judged_by_its_dry_run_after_its_refresh() {
+        let base = chain_base_output(true);
+        for product in TRANSACTIONAL_PRODUCTS {
+            let removes = dry_run_removing(&["glibc"]);
+            let (res, h, _) = prepare_pkg_a(
+                product,
+                &[
+                    (CHAIN_BASE_PROBE, &base, 0),
+                    (TRANSACTIONAL_PREPARE_PROBE, &removes, 0),
+                ],
+            )
+            .await;
+            let err = res.expect_err("the dry run removes glibc");
+            assert_eq!(err.host.as_deref(), Some("h1"), "{product:?}: {err:?}");
+            assert!(
+                err.reason.contains("protected package(s) glibc ("),
+                "{err:?}"
+            );
+            assert!(
+                position(&h, TRANSACTIONAL_PREPARE_PROBE).is_some(),
                 "{product:?}: {:?}",
                 h.commands()
             );
-            assert_eq!(diagnostics, vec![unchecked_note("h1")], "{product:?}");
+            assert_eq!(position(&h, TRANSACTIONAL_PREPARE), None, "{product:?}");
+            assert!(!rebooted(&h), "{product:?}: {:?}", h.fired_commands());
+
+            let clean = dry_run_removing(&[]);
+            let (res, h, diagnostics) = prepare_pkg_a(
+                product,
+                &[
+                    (CHAIN_BASE_PROBE, &base, 0),
+                    (TRANSACTIONAL_PREPARE_PROBE, &clean, 0),
+                ],
+            )
+            .await;
+            assert!(res.is_ok(), "{product:?}: {res:?}");
+            let order: Vec<Option<usize>> = [
+                TRANSACTIONAL_REFRESH,
+                CHAIN_BASE_PROBE,
+                TRANSACTIONAL_PREPARE_PROBE,
+                TRANSACTIONAL_PREPARE,
+            ]
+            .into_iter()
+            .map(|c| position(&h, c))
+            .collect();
+            assert!(
+                order.iter().all(Option::is_some) && order.is_sorted(),
+                "{product:?}: {order:?} in {:?}",
+                h.commands()
+            );
+            assert!(diagnostics.is_empty(), "{product:?}: {diagnostics:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_transactional_prepare_off_its_chain_base_runs_unchecked_and_says_why() {
+        let differs = chain_base_output(false);
+        let removes = dry_run_removing(&["glibc"]);
+        for (stdout, exit, why) in [
+            (differs.as_str(), 0, DEFAULT_DIFFERS),
+            (
+                "",
+                1,
+                "h1: whether the default snapshot holds the booted one's packages could not \
+                 be read (the check exited 1), so what the transaction removes was not checked",
+            ),
+        ] {
+            for product in TRANSACTIONAL_PRODUCTS {
+                let (res, h, diagnostics) = prepare_pkg_a(
+                    product,
+                    &[
+                        (CHAIN_BASE_PROBE, stdout, exit),
+                        (TRANSACTIONAL_PREPARE_PROBE, &removes, 0),
+                    ],
+                )
+                .await;
+
+                assert!(res.is_ok(), "{product:?}: {res:?}");
+                assert_eq!(
+                    position(&h, TRANSACTIONAL_PREPARE_PROBE),
+                    None,
+                    "{product:?}"
+                );
+                let (chain, prepare) = (
+                    position(&h, CHAIN_BASE_PROBE),
+                    position(&h, TRANSACTIONAL_PREPARE),
+                );
+                assert!(
+                    matches!((chain, prepare), (Some(a), Some(b)) if a < b),
+                    "{product:?}: {:?}",
+                    h.commands()
+                );
+                assert_eq!(degradations(&diagnostics), vec![why], "{product:?}");
+            }
+        }
+    }
+
+    fn transactional_downgrade_probe() -> String {
+        format!(
+            "zypper -x -n --no-refresh in --dry-run --force-resolution --oldpackage -y {}",
+            quote_args(&["pkg-a=1.0-1"])
+        )
+    }
+
+    fn transactional_downgrade() -> String {
+        format!(
+            "transactional-update --continue -n pkg in --force-resolution --oldpackage -y {}",
+            quote_args(&["pkg-a=1.0-1"])
+        )
+    }
+
+    /// Downgrades `pkg-a` on a transactional host whose version probe lists
+    /// `pkg-a = 1.0-1`, so a downgrade command is built unless the guard stops it.
+    async fn downgrade_pkg_a(
+        product: (&str, &str),
+        answers: &[(&str, &str, i16)],
+    ) -> (Result<(), UpdateError>, MockConnection, Vec<Diagnostic>) {
+        let (t, h) = transactional_host("h1", product, "pkg-a = 1.0-1\n", answers);
+        let mut group = HostsGroup::new(vec![t], false);
+        let mut diagnostics = Vec::new();
+        let res = super::perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            None,
+            false,
+            &mut diagnostics,
+        )
+        .await;
+        (res, h, diagnostics)
+    }
+
+    #[tokio::test]
+    async fn a_transactional_downgrade_is_judged_by_its_dry_run() {
+        let base = chain_base_output(true);
+        let probe = transactional_downgrade_probe();
+        let downgrade = transactional_downgrade();
+        for product in TRANSACTIONAL_PRODUCTS {
+            let removes = dry_run_removing(&["openssh-server"]);
+            let (res, h, _) = downgrade_pkg_a(
+                product,
+                &[(CHAIN_BASE_PROBE, &base, 0), (&probe, &removes, 0)],
+            )
+            .await;
+            let err = res.expect_err("the dry run removes openssh-server");
+            assert_eq!(err.host.as_deref(), Some("h1"), "{product:?}: {err:?}");
+            assert!(err.reason.contains("openssh-server"), "{err:?}");
+            assert!(
+                position(&h, &probe).is_some(),
+                "{product:?}: {:?}",
+                h.commands()
+            );
+            assert_eq!(position(&h, &downgrade), None, "{product:?}");
+            assert!(!rebooted(&h), "{product:?}: {:?}", h.fired_commands());
+
+            let clean = dry_run_removing(&[]);
+            let (res, h, diagnostics) = downgrade_pkg_a(
+                product,
+                &[(CHAIN_BASE_PROBE, &base, 0), (&probe, &clean, 0)],
+            )
+            .await;
+            assert!(res.is_ok(), "{product:?}: {res:?}");
+            let order: Vec<Option<usize>> = [CHAIN_BASE_PROBE, &probe, &downgrade]
+                .into_iter()
+                .map(|c| position(&h, c))
+                .collect();
+            assert!(
+                order.iter().all(Option::is_some) && order.is_sorted(),
+                "{product:?}: {order:?} in {:?}",
+                h.commands()
+            );
+            assert!(diagnostics.is_empty(), "{product:?}: {diagnostics:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transactional_downgrade_off_its_chain_base_runs_unchecked_and_says_why() {
+        let differs = chain_base_output(false);
+        let probe = transactional_downgrade_probe();
+        let removes = dry_run_removing(&["openssh-server"]);
+        for product in TRANSACTIONAL_PRODUCTS {
+            let (res, h, diagnostics) = downgrade_pkg_a(
+                product,
+                &[(CHAIN_BASE_PROBE, &differs, 0), (&probe, &removes, 0)],
+            )
+            .await;
+
+            assert!(res.is_ok(), "{product:?}: {res:?}");
+            assert_eq!(position(&h, &probe), None, "{product:?}");
+            assert!(
+                position(&h, &transactional_downgrade()).is_some(),
+                "{product:?}: {:?}",
+                h.commands()
+            );
+            assert_eq!(
+                degradations(&diagnostics),
+                vec![DEFAULT_DIFFERS],
+                "{product:?}"
+            );
+        }
+    }
+
+    /// `update`'s prepare is guarded on a transactional host like the
+    /// standalone one: the refused host is left out of the update.
+    #[tokio::test]
+    async fn update_excludes_the_transactional_host_whose_prepare_dry_run_is_refused() {
+        let report = transactional_report();
+        let packages = report.get_package_list();
+        let base = chain_base_output(true);
+        let refusing = dry_run_removing(&["glibc"]);
+        let clean = dry_run_removing(&[]);
+        let product = TRANSACTIONAL_PRODUCTS[0];
+        let (t1, h1) = transactional_host(
+            "h1",
+            product,
+            "",
+            &[
+                (CHAIN_BASE_PROBE, &base, 0),
+                (TRANSACTIONAL_PREPARE_PROBE, &refusing, 0),
+            ],
+        );
+        let (t2, h2) = transactional_host(
+            "h2",
+            product,
+            "",
+            &[
+                (CHAIN_BASE_PROBE, &base, 0),
+                (TRANSACTIONAL_PREPARE_PROBE, &clean, 0),
+            ],
+        );
+        let mut group = HostsGroup::new(vec![t1, t2], false);
+        let mut diagnostics = Vec::new();
+
+        let res = perform_update(
+            &mut group,
+            &report,
+            &packages,
+            "42",
+            "7",
+            None,
+            UpdateOptions::default(),
+            &mut diagnostics,
+        )
+        .await;
+
+        let Err(UpdateFailure::Excluded(err)) = res else {
+            panic!("h1's prepare was refused: {res:?}");
+        };
+        assert_eq!(err.host.as_deref(), Some("h1"), "{err:?}");
+        assert!(err.reason.contains("its prepare was refused"), "{err:?}");
+        assert_eq!(err.completed(), ["h2".to_owned()]);
+        assert_eq!(refusals_named(&diagnostics), 1, "{diagnostics:?}");
+        assert_eq!(
+            position(&h1, TRANSACTIONAL_PREPARE),
+            None,
+            "{:?}",
+            h1.commands()
+        );
+        assert!(!was_patched(&h1), "{:?}", h1.commands());
+        assert!(
+            position(&h2, TRANSACTIONAL_PREPARE).is_some(),
+            "{:?}",
+            h2.commands()
+        );
+        assert!(was_patched(&h2), "{:?}", h2.commands());
+    }
+
+    /// The rollback of a failed transactional update downgrades without a dry
+    /// run: it repairs the update, which no guard may strand half-applied.
+    #[tokio::test]
+    async fn a_transactional_rollback_runs_no_dry_run() {
+        let report = transactional_report();
+        let base = chain_base_output(true);
+        let clean = dry_run_removing(&[]);
+        let patch = slmicro_patch_command();
+        let (t, h) = transactional_host(
+            "h1",
+            TRANSACTIONAL_PRODUCTS[0],
+            "pkg-a = 1.0-1\n",
+            &[
+                (CHAIN_BASE_PROBE, &base, 0),
+                (TRANSACTIONAL_PREPARE_PROBE, &clean, 0),
+                (&patch, "", 1),
+            ],
+        );
+        let mut group = HostsGroup::new(vec![t], false);
+
+        report
+            .perform_update(&mut group, UpdateOptions::default(), &mut Vec::new())
+            .await
+            .expect_err("the patch failed its check");
+
+        let cmds = h.commands();
+        assert!(
+            cmds.contains(&transactional_downgrade()),
+            "the rollback ran: {cmds:?}"
+        );
+        assert!(!cmds.contains(&transactional_downgrade_probe()), "{cmds:?}");
+        assert_eq!(
+            cmds.iter().filter(|c| *c == CHAIN_BASE_PROBE).count(),
+            1,
+            "only the prepare's: {cmds:?}"
+        );
     }
 
     /// A connection whose guard dry run `probe` answers `stdout`, `stderr` and
@@ -17803,7 +18277,13 @@ mod tests {
             UpdateOptions::default(),
             UpdateOptions::default().newpackage(),
         ] {
-            let mut cases: Vec<(String, SlReport, (Target, MockConnection))> =
+            // A transactional host whose chain-base check prints nothing.
+            let unreadable = Diagnostic::degradation(
+                "h1: whether the default snapshot holds the booted one's packages could not \
+                 be read (0 root mounts were listed), so what the transaction removes was \
+                 not checked",
+            );
+            let mut cases: Vec<(String, SlReport, (Target, MockConnection), Diagnostic)> =
                 TRANSACTIONAL_PRODUCTS
                     .into_iter()
                     .map(|product| {
@@ -17811,11 +18291,17 @@ mod tests {
                             format!("{product:?}"),
                             transactional_report(),
                             transactional_target("h1", product, ""),
+                            unreadable.clone(),
                         )
                     })
                     .collect();
-            cases.push(("YUM".to_owned(), yum_report(), rhel_target("h1")));
-            for (label, report, (t, h)) in cases {
+            cases.push((
+                "YUM".to_owned(),
+                yum_report(),
+                rhel_target("h1"),
+                unchecked_note("h1"),
+            ));
+            for (label, report, (t, h), note) in cases {
                 let packages = report.get_package_list();
                 let mut group = HostsGroup::new(vec![t], false);
                 let mut diagnostics = Vec::new();
@@ -17844,7 +18330,7 @@ mod tests {
                         .filter(|d| d.degradation)
                         .cloned()
                         .collect::<Vec<_>>(),
-                    vec![unchecked_note("h1")],
+                    vec![note],
                     "{label} {options:?}"
                 );
             }

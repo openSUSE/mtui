@@ -2,9 +2,9 @@
 <stream>
 <message type="info">Reading installed packages...</message>
 <message type="info">Resolving package dependencies...</message>
-<install-summary download-size="0" space-usage-diff="-510020" space-usage-installed="0" space-usage-removed="510020" packages-to-change="2" need-restart="0" need-reboot="0">
+<install-summary download-size="0" space-usage-diff="-513556" space-usage-installed="0" space-usage-removed="513556" packages-to-change="2" need-restart="0" need-reboot="0">
 <to-remove>
-<solvable type="package" name="curl" edition="8.21.0-160100.2.1" arch="x86_64" repository="@System" summary="A Tool for Transferring Data from URLs"></solvable>
+<solvable type="package" name="curl" edition="8.22.0-160100.1.1" arch="x86_64" repository="@System" summary="A Tool for Transferring Data from URLs"></solvable>
 <solvable type="package" name="qam-refhost-setup" edition="20260701-160100.2.1" arch="noarch" repository="@System" summary="Reference host setup for QAM"></solvable>
 </to-remove>
 </install-summary>

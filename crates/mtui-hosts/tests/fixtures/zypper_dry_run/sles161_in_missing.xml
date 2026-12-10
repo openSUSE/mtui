@@ -1,0 +1,7 @@
+<?xml version='1.0'?>
+<stream>
+<message type="info">Loading repository data...</message>
+<message type="info">Reading installed packages...</message>
+<message type="info">&apos;nonexistent-pkg-xyz&apos; not found in package names. Trying capabilities.</message>
+<message type="error">No provider of &apos;nonexistent-pkg-xyz&apos; found.</message>
+</stream>

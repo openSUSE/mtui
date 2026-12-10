@@ -9,8 +9,12 @@
 //! through 1.14. The captures under `tests/fixtures/zypper_dry_run/` pin it.
 //!
 //! On a transactional host the dry run reads the booted root, while the
-//! transaction runs in a new snapshot; it is judged only when the booted
-//! snapshot is the btrfs default one (see [`DryRun::on_default_snapshot`]).
+//! transaction runs in a new snapshot. It is judged only when the snapshot the
+//! transaction builds on holds the booted root's packages: the booted one being
+//! the btrfs default for a transaction that branches off it
+//! ([`DryRun::on_default_snapshot`]), or the default one's package set equalling
+//! the booted one's for a `--continue` transaction that builds on the default
+//! ([`DryRun::on_chain_base`]).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -143,6 +147,18 @@ fn exit_accepted(exitcode: i32) -> bool {
 /// refused whole and nothing is committed.
 const EXIT_NOT_FOUND: i32 = 104;
 
+/// zypper's exit when the solver stops at a dependency problem.
+const EXIT_PROBLEM: i32 = 4;
+
+/// Why a [`DryRun::against_cached_metadata`] dry run leaves its host unchecked:
+/// it came back, but yields no removal set and reports no solver problem.
+fn unresolved(exitcode: i32, stdout: &str) -> Option<Unchecked> {
+    let complete = parse_removals(stdout).is_ok();
+    let judged = (exit_accepted(exitcode) || exitcode == EXIT_NOT_FOUND) && complete;
+    let problem = exitcode == EXIT_PROBLEM && complete && stdout.contains("<description>Problem:");
+    (exitcode != -1 && !judged && !problem).then_some(Unchecked::Unresolved { exitcode })
+}
+
 /// Whether a dry run exited as a successful one does and left a complete
 /// stream; a failed one's stream carries zypper's reason.
 #[must_use]
@@ -208,7 +224,41 @@ pub fn judge_dry_run(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DryRun {
     command: String,
-    on_default_snapshot: bool,
+    gate: Gate,
+    cached_metadata: bool,
+}
+
+/// The check a host passes before its dry run is run and judged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    None,
+    DefaultSnapshot,
+    ChainBase,
+}
+
+impl Gate {
+    fn probe(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::DefaultSnapshot => Some(ROOT_SNAPSHOT_PROBE),
+            Self::ChainBase => Some(CHAIN_BASE_PROBE),
+        }
+    }
+
+    fn judge(self, output: Option<(i32, &str)>) -> Result<(), Unchecked> {
+        let Some((exitcode, stdout)) = output else {
+            let why = "no output was recorded".to_owned();
+            return Err(match self {
+                Self::ChainBase => Unchecked::PackagesUnknown(why),
+                Self::None | Self::DefaultSnapshot => Unchecked::SnapshotUnknown(why),
+            });
+        };
+        match self {
+            Self::None => Ok(()),
+            Self::DefaultSnapshot => root_snapshot(exitcode, stdout),
+            Self::ChainBase => chain_base(exitcode, stdout),
+        }
+    }
 }
 
 impl DryRun {
@@ -217,20 +267,49 @@ impl DryRun {
     pub fn new(command: impl Into<String>) -> Self {
         Self {
             command: command.into(),
-            on_default_snapshot: false,
+            gate: Gate::None,
+            cached_metadata: false,
         }
     }
 
-    /// A dry run on a transactional host's booted root, run and judged only
-    /// when [`ROOT_SNAPSHOT_PROBE`] shows the booted snapshot is the btrfs
-    /// default one, the only state the captures cover; with another snapshot
-    /// pending, nothing shows the booted root's rpmdb is what the transaction
-    /// starts from, so the host is left unchecked.
+    /// A dry run on a transactional host's booted root, for a transaction that
+    /// branches off the booted snapshot: run and judged only when
+    /// [`ROOT_SNAPSHOT_PROBE`] shows the booted snapshot is the btrfs default
+    /// one; with another snapshot pending, nothing shows the booted root's
+    /// rpmdb is what the transaction starts from, so the host is left
+    /// unchecked.
     #[must_use]
     pub fn on_default_snapshot(command: impl Into<String>) -> Self {
         Self {
             command: command.into(),
-            on_default_snapshot: true,
+            gate: Gate::DefaultSnapshot,
+            cached_metadata: false,
+        }
+    }
+
+    /// A dry run on a transactional host's booted root, for a `--continue`
+    /// transaction that builds on the btrfs default snapshot: run and judged
+    /// only when [`CHAIN_BASE_PROBE`] shows the default snapshot holds the same
+    /// packages as the booted one, which a repository refresh in its own
+    /// snapshot leaves true.
+    #[must_use]
+    pub fn on_chain_base(command: impl Into<String>) -> Self {
+        Self {
+            command: command.into(),
+            gate: Gate::ChainBase,
+            cached_metadata: false,
+        }
+    }
+
+    /// This dry run resolving against repository metadata no refresh has
+    /// updated: one that yields no removal set leaves the host unchecked
+    /// ([`Unchecked::Unresolved`]) rather than refusing it, unless it timed
+    /// out or stopped at a solver problem.
+    #[must_use]
+    pub fn against_cached_metadata(self) -> Self {
+        Self {
+            cached_metadata: true,
+            ..self
         }
     }
 
@@ -245,7 +324,8 @@ impl DryRun {
     pub fn with_packages(&self, packages: &str) -> Self {
         Self {
             command: self.command.replace("$packages", packages),
-            on_default_snapshot: self.on_default_snapshot,
+            gate: self.gate,
+            cached_metadata: self.cached_metadata,
         }
     }
 }
@@ -254,6 +334,13 @@ impl DryRun {
 /// [`root_snapshot`].
 pub const ROOT_SNAPSHOT_PROBE: &str =
     "grep -E ' / ' /proc/self/mounts && btrfs subvolume get-default /";
+
+/// [`ROOT_SNAPSHOT_PROBE`], then a digest of the booted root's and of the
+/// default snapshot's installed packages, read by [`chain_base`].
+///
+/// `[ -n "$p" ]` keeps an unparsed default path from reading the booted rpmdb
+/// twice; `gpg-pubkey` entries are left out, as the transaction imports keys.
+pub const CHAIN_BASE_PROBE: &str = r#"grep -E ' / ' /proc/self/mounts && btrfs subvolume get-default / && p=$(btrfs subvolume get-default / | sed -n 's,^.* path @\(/\.snapshots/[0-9]*/snapshot\)$,\1,p') && [ -n "$p" ] && b=$(rpm -qa) && d=$(rpm --root "$p" -qa) && printf 'booted %s\ndefault %s\n' "$(printf '%s\n' "$b" | grep -v '^gpg-pubkey-' | sort | sha256sum | cut -d' ' -f1)" "$(printf '%s\n' "$d" | grep -v '^gpg-pubkey-' | sort | sha256sum | cut -d' ' -f1)""#;
 
 /// Why a host's transaction runs without its removals checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,8 +354,24 @@ pub enum Unchecked {
         /// The btrfs default subvolume id.
         default: u64,
     },
+    /// The btrfs default snapshot holds other packages than the booted one.
+    DefaultSnapshotDiffers {
+        /// The subvolume id `/` is mounted from.
+        mounted: u64,
+        /// The btrfs default subvolume id.
+        default: u64,
+    },
     /// [`ROOT_SNAPSHOT_PROBE`] failed or printed something unrecognised.
     SnapshotUnknown(String),
+    /// [`CHAIN_BASE_PROBE`] failed or printed something unrecognised.
+    PackagesUnknown(String),
+    /// A [`DryRun::against_cached_metadata`] dry run exited as no successful
+    /// one does, or left no complete stream, without reporting a solver
+    /// problem.
+    Unresolved {
+        /// The dry run's exit code.
+        exitcode: i32,
+    },
 }
 
 impl fmt::Display for Unchecked {
@@ -281,9 +384,24 @@ impl fmt::Display for Unchecked {
                  (subvolume {default}), and a dry run there is not known to read what \
                  the transaction starts from"
             ),
+            Self::DefaultSnapshotDiffers { mounted, default } => write!(
+                f,
+                "the default snapshot (subvolume {default}) does not hold the same \
+                 packages as the booted one (subvolume {mounted}), which the dry run reads"
+            ),
             Self::SnapshotUnknown(why) => write!(
                 f,
                 "whether the booted snapshot is the default one could not be read ({why})"
+            ),
+            Self::PackagesUnknown(why) => write!(
+                f,
+                "whether the default snapshot holds the booted one's packages could not \
+                 be read ({why})"
+            ),
+            Self::Unresolved { exitcode } => write!(
+                f,
+                "the dry run did not resolve against the cached repository metadata \
+                 (exit {exitcode})"
             ),
         }
     }
@@ -298,17 +416,64 @@ impl fmt::Display for Unchecked {
 /// the output is not exactly one root mount with a `subvolid=` and one
 /// `ID <n> …` line.
 pub fn root_snapshot(exitcode: i32, stdout: &str) -> Result<(), Unchecked> {
+    let (mounted, default) = subvolumes(exitcode, stdout).map_err(Unchecked::SnapshotUnknown)?;
+    if mounted == default {
+        Ok(())
+    } else {
+        Err(Unchecked::NotDefaultSnapshot { mounted, default })
+    }
+}
+
+/// Reads [`CHAIN_BASE_PROBE`]'s output: `Ok` when the btrfs default snapshot
+/// holds the same packages as the booted one, whichever snapshot is default.
+///
+/// # Errors
+///
+/// Returns why the host stays unchecked: the two package sets differ (read as
+/// unknown when both are one subvolume), or the output is not
+/// [`ROOT_SNAPSHOT_PROBE`]'s plus exactly one `booted <digest>`
+/// and one `default <digest>` line.
+pub fn chain_base(exitcode: i32, stdout: &str) -> Result<(), Unchecked> {
+    let (mounted, default) = subvolumes(exitcode, stdout).map_err(Unchecked::PackagesUnknown)?;
+    let digest = |label: &str| -> Result<&str, Unchecked> {
+        let found: Vec<&str> = stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix(label)?.strip_prefix(' '))
+            .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect();
+        match found.as_slice() {
+            [one] => Ok(one),
+            other => Err(Unchecked::PackagesUnknown(format!(
+                "{} {label} package digests were printed",
+                other.len()
+            ))),
+        }
+    };
+    if digest("booted")? == digest("default")? {
+        Ok(())
+    } else if mounted == default {
+        Err(Unchecked::PackagesUnknown(format!(
+            "the booted and default package digests of subvolume {mounted} differ"
+        )))
+    } else {
+        Err(Unchecked::DefaultSnapshotDiffers { mounted, default })
+    }
+}
+
+/// The subvolume id `/` is mounted from and the btrfs default one, as
+/// [`ROOT_SNAPSHOT_PROBE`] prints them.
+fn subvolumes(exitcode: i32, stdout: &str) -> Result<(u64, u64), String> {
     match exitcode {
         0 => {}
-        -1 => return unknown_snapshot("the check timed out or could not reach the host"),
-        code => return unknown_snapshot(&format!("the check exited {code}")),
+        -1 => return Err("the check timed out or could not reach the host".to_owned()),
+        code => return Err(format!("the check exited {code}")),
     }
     let roots: Vec<&str> = stdout
         .lines()
         .filter(|line| line.split_whitespace().nth(1) == Some("/"))
         .collect();
     let [root] = roots.as_slice() else {
-        return unknown_snapshot(&format!("{} root mounts were listed", roots.len()));
+        return Err(format!("{} root mounts were listed", roots.len()));
     };
     let Some(mounted) = root
         .split_whitespace()
@@ -316,7 +481,7 @@ pub fn root_snapshot(exitcode: i32, stdout: &str) -> Result<(), Unchecked> {
         .and_then(|options| options.split(',').find_map(|o| o.strip_prefix("subvolid=")))
         .and_then(|id| id.parse::<u64>().ok())
     else {
-        return unknown_snapshot("the root mount names no subvolume id");
+        return Err("the root mount names no subvolume id".to_owned());
     };
     let defaults: Vec<u64> = stdout
         .lines()
@@ -324,19 +489,12 @@ pub fn root_snapshot(exitcode: i32, stdout: &str) -> Result<(), Unchecked> {
         .filter_map(|rest| rest.split_whitespace().next()?.parse().ok())
         .collect();
     let [default] = defaults.as_slice() else {
-        return unknown_snapshot(&format!(
+        return Err(format!(
             "{} default subvolume ids were printed",
             defaults.len()
         ));
     };
-    if mounted == *default {
-        Ok(())
-    } else {
-        Err(Unchecked::NotDefaultSnapshot {
-            mounted,
-            default: *default,
-        })
-    }
+    Ok((mounted, *default))
 }
 
 /// What the removal guard found across a group.
@@ -353,8 +511,11 @@ pub struct DryRuns {
 /// judges it with [`judge_dry_run`] against the group's
 /// [`extra_protected_packages`](OperationGroup::extra_protected_packages) names.
 ///
-/// A [`DryRun::on_default_snapshot`] host first runs [`ROOT_SNAPSHOT_PROBE`];
-/// unless [`root_snapshot`] accepts it, its dry run is not run.
+/// A [`DryRun::on_default_snapshot`] host first runs [`ROOT_SNAPSHOT_PROBE`],
+/// a [`DryRun::on_chain_base`] one [`CHAIN_BASE_PROBE`]; unless
+/// [`root_snapshot`] or [`chain_base`] accepts it, its dry run is not run.
+/// A [`DryRun::against_cached_metadata`] host whose dry run yields no removal
+/// set is named unchecked rather than refused.
 ///
 /// Returns one verdict per probed host, and names every other host as
 /// unchecked with the reason.
@@ -368,8 +529,10 @@ pub async fn probe_removals(
     let mut unchecked = BTreeMap::new();
     for (host, probe) in probes {
         match probe {
-            Some(probe) if probe.on_default_snapshot => gated.push((host, probe.command)),
-            Some(probe) => commands.push((host, probe.command)),
+            Some(probe) => match probe.gate.probe() {
+                Some(check) => gated.push((host, check, probe)),
+                None => commands.push((host, probe)),
+            },
             None => {
                 unchecked.insert(host, Unchecked::NoDryRun);
             }
@@ -378,38 +541,41 @@ pub async fn probe_removals(
     if !gated.is_empty() {
         let checks = gated
             .iter()
-            .map(|(host, _)| (host.clone(), ROOT_SNAPSHOT_PROBE.to_owned()))
+            .map(|(host, check, _)| (host.clone(), (*check).to_owned()))
             .collect();
         group.run(checks).await;
-        for (host, command) in gated {
-            let verdict = group.last_output(&host).map_or_else(
-                || unknown_snapshot("no output was recorded"),
-                |o| root_snapshot(o.exitcode, &o.stdout),
-            );
+        for (host, _, probe) in gated {
+            let output = group.last_output(&host);
+            let verdict = probe
+                .gate
+                .judge(output.as_ref().map(|o| (o.exitcode, o.stdout.as_str())));
             match verdict {
-                Ok(()) => commands.push((host, command)),
+                Ok(()) => commands.push((host, probe)),
                 Err(why) => {
                     unchecked.insert(host, why);
                 }
             }
         }
     }
-    for (host, why) in &unchecked {
-        tracing::warn!(host = %host, %why, "the transaction's removals are not checked");
-    }
-    if commands.is_empty() {
-        return DryRuns {
-            verdicts: BTreeMap::new(),
-            unchecked,
-        };
-    }
-    let hosts: Vec<String> = commands.iter().map(|(h, _)| h.clone()).collect();
-    group.run(commands).await;
-    let extra = group.extra_protected_packages();
-    let verdicts = hosts
-        .into_iter()
-        .map(|host| {
-            let verdict = group.last_output(&host).map_or_else(
+    let mut verdicts = BTreeMap::new();
+    if !commands.is_empty() {
+        let runs = commands
+            .iter()
+            .map(|(host, probe)| (host.clone(), probe.command.clone()))
+            .collect();
+        group.run(runs).await;
+        let extra = group.extra_protected_packages();
+        for (host, probe) in commands {
+            let output = group.last_output(&host);
+            if probe.cached_metadata
+                && let Some(why) = output
+                    .as_ref()
+                    .and_then(|o| unresolved(o.exitcode, &o.stdout))
+            {
+                unchecked.insert(host, why);
+                continue;
+            }
+            let verdict = output.map_or_else(
                 || Err("no dry-run output was recorded".to_owned()),
                 |o| judge_dry_run(o.exitcode, &o.stdout, requested, extra),
             );
@@ -420,17 +586,16 @@ pub async fn probe_removals(
                 Ok(_) => {}
                 Err(reason) => tracing::error!(host = %host, %reason, "transaction refused"),
             }
-            (host, verdict)
-        })
-        .collect();
+            verdicts.insert(host, verdict);
+        }
+    }
+    for (host, why) in &unchecked {
+        tracing::warn!(host = %host, %why, "the transaction's removals are not checked");
+    }
     DryRuns {
         verdicts,
         unchecked,
     }
-}
-
-fn unknown_snapshot(why: &str) -> Result<(), Unchecked> {
-    Err(Unchecked::SnapshotUnknown(why.to_owned()))
 }
 
 #[cfg(test)]
@@ -480,6 +645,66 @@ mod tests {
             }
             "sles161_rm_libcurl4_problem" => {
                 include_str!("../../tests/fixtures/zypper_dry_run/sles161_rm_libcurl4_problem.xml")
+            }
+            "slmicro61_in_strace" => {
+                include_str!("../../tests/fixtures/zypper_dry_run/slmicro61_in_strace.xml")
+            }
+            "slmicro61_in_missing" => {
+                include_str!("../../tests/fixtures/zypper_dry_run/slmicro61_in_missing.xml")
+            }
+            "slmicro61_in_oldpackage_curl" => {
+                include_str!("../../tests/fixtures/zypper_dry_run/slmicro61_in_oldpackage_curl.xml")
+            }
+            "slmicro61_chain_base_default" => {
+                include_str!("../../tests/fixtures/zypper_dry_run/slmicro61_chain_base_default.txt")
+            }
+            "slmicro61_chain_base_pending" => {
+                include_str!("../../tests/fixtures/zypper_dry_run/slmicro61_chain_base_pending.txt")
+            }
+            "slmicro61_root_pending" => {
+                include_str!("../../tests/fixtures/zypper_dry_run/slmicro61_root_pending.txt")
+            }
+            "slmicro61_in_strace.pkgdiff" => {
+                include_str!("../../tests/fixtures/zypper_dry_run/slmicro61_in_strace.pkgdiff.txt")
+            }
+            "slmicro61_chain_in_strace.pkgdiff" => include_str!(
+                "../../tests/fixtures/zypper_dry_run/slmicro61_chain_in_strace.pkgdiff.txt"
+            ),
+            "slmicro61_rm_curl.pkgdiff" => {
+                include_str!("../../tests/fixtures/zypper_dry_run/slmicro61_rm_curl.pkgdiff.txt")
+            }
+            "sles161_rm_time" => {
+                include_str!("../../tests/fixtures/zypper_dry_run/sles161_rm_time.xml")
+            }
+            "sles161_in_tree" => {
+                include_str!("../../tests/fixtures/zypper_dry_run/sles161_in_tree.xml")
+            }
+            "sles161_in_missing" => {
+                include_str!("../../tests/fixtures/zypper_dry_run/sles161_in_missing.xml")
+            }
+            "sles161_in_oldpackage_curl" => {
+                include_str!("../../tests/fixtures/zypper_dry_run/sles161_in_oldpackage_curl.xml")
+            }
+            "sles161_chain_base_default" => {
+                include_str!("../../tests/fixtures/zypper_dry_run/sles161_chain_base_default.txt")
+            }
+            "sles161_chain_base_pending" => {
+                include_str!("../../tests/fixtures/zypper_dry_run/sles161_chain_base_pending.txt")
+            }
+            "sles161_root_pending" => {
+                include_str!("../../tests/fixtures/zypper_dry_run/sles161_root_pending.txt")
+            }
+            "sles161_rm_time.pkgdiff" => {
+                include_str!("../../tests/fixtures/zypper_dry_run/sles161_rm_time.pkgdiff.txt")
+            }
+            "sles161_in_tree.pkgdiff" => {
+                include_str!("../../tests/fixtures/zypper_dry_run/sles161_in_tree.pkgdiff.txt")
+            }
+            "sles161_chain_in_tree.pkgdiff" => include_str!(
+                "../../tests/fixtures/zypper_dry_run/sles161_chain_in_tree.pkgdiff.txt"
+            ),
+            "sles161_rm_curl.pkgdiff" => {
+                include_str!("../../tests/fixtures/zypper_dry_run/sles161_rm_curl.pkgdiff.txt")
             }
             other => panic!("no fixture {other}"),
         }
@@ -763,6 +988,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_cached_metadata_dry_run_is_unresolved_only_without_a_verdict_or_a_problem() {
+        for name in [
+            "slmicro61_rm_libcurl4_problem",
+            "sles161_rm_libcurl4_problem",
+            "leap156_rm_glibc_problem",
+        ] {
+            assert_eq!(unresolved(4, fixture(name)), None, "{name}");
+        }
+        assert_eq!(unresolved(0, fixture("slmicro61_in_strace")), None);
+        assert_eq!(unresolved(104, fixture("slmicro61_in_missing")), None);
+        assert_eq!(unresolved(-1, ""), None);
+
+        let problem = fixture("slmicro61_rm_libcurl4_problem");
+        let cut = &problem[..problem.find("</stream>").unwrap()];
+        for (exitcode, stdout) in [
+            (1, ""),
+            (4, ""),
+            (4, cut),
+            (1, problem),
+            (4, fixture("slmicro61_in_strace")),
+            (0, cut),
+        ] {
+            assert_eq!(
+                unresolved(exitcode, stdout),
+                Some(Unchecked::Unresolved { exitcode }),
+                "exit {exitcode}: {stdout}"
+            );
+        }
+    }
+
     /// `/proc/self/mounts`' root line and `btrfs subvolume get-default /`, as
     /// captured on SL Micro 6.1 and SLES 16.1 (see `PROVENANCE.md`).
     const SLMICRO61_ROOT: &str = "/dev/vda3 / btrfs ro,seclabel,relatime,discard=async,space_cache=v2,subvolid=3840,subvol=/@/.snapshots/189/snapshot 0 0\n\
@@ -778,12 +1034,19 @@ mod tests {
 
     #[test]
     fn a_root_mounted_from_another_subvolume_is_not() {
-        // Constructed, not captured: no pending-snapshot host was found.
+        // Captured after a repository refresh left its snapshot as the default.
         assert_eq!(
-            root_snapshot(0, &SLES161_ROOT.replace("ID 2494", "ID 2600")),
+            root_snapshot(0, fixture("slmicro61_root_pending")),
             Err(Unchecked::NotDefaultSnapshot {
-                mounted: 2494,
-                default: 2600
+                mounted: 3580,
+                default: 3898
+            })
+        );
+        assert_eq!(
+            root_snapshot(0, fixture("sles161_root_pending")),
+            Err(Unchecked::NotDefaultSnapshot {
+                mounted: 2667,
+                default: 2682
             })
         );
     }
@@ -821,5 +1084,228 @@ mod tests {
             root_snapshot(0, &format!("{SLES161_ROOT}{id_line}\n")),
             unknown("2 default subvolume ids were printed")
         );
+    }
+
+    /// The names a `diff` of the booted and the new snapshot's `rpm -qa`
+    /// lists as gone (`<`).
+    fn pkgdiff_removed(diff: &str) -> Vec<String> {
+        diff.lines()
+            .filter_map(|l| l.strip_prefix("< "))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Each dry run on a booted transactional root next to what the real
+    /// `transactional-update` transaction then removed (see `PROVENANCE.md`).
+    #[test]
+    fn a_transactional_dry_run_removes_what_the_transaction_removed() {
+        for (xml, diff) in [
+            ("sles161_rm_time", "sles161_rm_time.pkgdiff"),
+            ("sles161_rm_curl", "sles161_rm_curl.pkgdiff"),
+            ("slmicro61_rm_curl", "slmicro61_rm_curl.pkgdiff"),
+            ("sles161_in_tree", "sles161_in_tree.pkgdiff"),
+            ("sles161_in_tree", "sles161_chain_in_tree.pkgdiff"),
+            ("slmicro61_in_strace", "slmicro61_in_strace.pkgdiff"),
+            ("slmicro61_in_strace", "slmicro61_chain_in_strace.pkgdiff"),
+        ] {
+            let removed = pkgdiff_removed(fixture(diff));
+            assert_eq!(parse_removals(fixture(xml)), Ok(removed), "{xml} / {diff}");
+        }
+        // Arms the loop: the cascading pairs do remove something.
+        assert_eq!(
+            pkgdiff_removed(fixture("slmicro61_rm_curl.pkgdiff")).len(),
+            10
+        );
+    }
+
+    #[test]
+    fn a_transactional_install_or_downgrade_dry_run_is_judged_by_its_removals() {
+        assert_eq!(
+            judge_dry_run(0, fixture("slmicro61_in_strace"), &strs(&["strace"]), &[]),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            judge_dry_run(0, fixture("sles161_in_tree"), &strs(&["tree"]), &[]),
+            Ok(Vec::new())
+        );
+        for name in ["slmicro61_in_oldpackage_curl", "sles161_in_oldpackage_curl"] {
+            assert!(dry_run_succeeded(0, fixture(name)), "{name}");
+            assert_eq!(
+                judge_dry_run(0, fixture(name), &strs(&["curl"]), &[]),
+                Ok(Vec::new()),
+                "{name}"
+            );
+        }
+        for name in ["slmicro61_in_missing", "sles161_in_missing"] {
+            assert_eq!(
+                judge_dry_run(104, fixture(name), &strs(&["nonexistent-pkg-xyz"]), &[]),
+                Ok(Vec::new()),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_default_snapshot_holding_the_booted_packages_is_judged() {
+        for name in [
+            "slmicro61_chain_base_default",
+            "sles161_chain_base_default",
+            "slmicro61_chain_base_pending",
+            "sles161_chain_base_pending",
+        ] {
+            assert_eq!(chain_base(0, fixture(name)), Ok(()), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_default_snapshot_holding_other_packages_is_not() {
+        // Constructed: the pending capture with the default's digest changed.
+        let pending = fixture("sles161_chain_base_pending");
+        let differs = pending.replace("default 2f06", "default 0f06");
+        assert_ne!(differs, pending);
+        assert_eq!(
+            chain_base(0, &differs),
+            Err(Unchecked::DefaultSnapshotDiffers {
+                mounted: 2667,
+                default: 2682
+            })
+        );
+    }
+
+    #[test]
+    fn an_unreadable_chain_base_is_unknown() {
+        let unknown = |why: &str| Err(Unchecked::PackagesUnknown(why.to_owned()));
+        let pending = fixture("slmicro61_chain_base_pending");
+        let without = |label: &str| -> String {
+            pending
+                .lines()
+                .filter(|l| !l.starts_with(label))
+                .map(|l| format!("{l}\n"))
+                .collect()
+        };
+        assert_eq!(
+            chain_base(0, &without("default ")),
+            unknown("0 default package digests were printed")
+        );
+        assert_eq!(
+            chain_base(0, &without("booted ")),
+            unknown("0 booted package digests were printed")
+        );
+        assert_eq!(
+            chain_base(0, &format!("{pending}booted 00\n")),
+            unknown("2 booted package digests were printed")
+        );
+        assert_eq!(
+            chain_base(0, &pending.replace("default da1a", "default xa1a")),
+            unknown("0 default package digests were printed")
+        );
+        assert_eq!(chain_base(1, pending), unknown("the check exited 1"));
+        assert_eq!(
+            chain_base(-1, pending),
+            unknown("the check timed out or could not reach the host")
+        );
+        assert_eq!(
+            chain_base(0, &without("ID ")),
+            unknown("0 default subvolume ids were printed")
+        );
+    }
+
+    #[test]
+    fn differing_digests_of_one_subvolume_are_unknown() {
+        let pending = fixture("sles161_chain_base_pending");
+        let same_id = pending.replace("ID 2682 ", "ID 2667 ");
+        assert_ne!(same_id, pending);
+        assert_eq!(chain_base(0, &same_id), Ok(()));
+        assert_eq!(
+            chain_base(0, &same_id.replace("default 2f06", "default 0f06")),
+            Err(Unchecked::PackagesUnknown(
+                "the booted and default package digests of subvolume 2667 differ".to_owned()
+            ))
+        );
+    }
+
+    /// Runs [`CHAIN_BASE_PROBE`] under `sh` with `btrfs` and `rpm` stubbed on
+    /// `PATH`, `rpm` printing `booted` for the booted root and `default` for
+    /// `--root`, and returns its `booted` and `default` digests.
+    #[cfg(target_os = "linux")]
+    fn chain_base_digests(booted: &str, default: &str) -> (String, String) {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let stub = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        stub(
+            "btrfs",
+            "echo 'ID 2682 gen 17892 top level 265 path @/.snapshots/648/snapshot'\n",
+        );
+        std::fs::write(dir.path().join("booted"), booted).unwrap();
+        std::fs::write(dir.path().join("default"), default).unwrap();
+        stub(
+            "rpm",
+            &format!(
+                "if [ \"$1\" = --root ]; then cat '{0}/default'; else cat '{0}/booted'; fi\n",
+                dir.path().display()
+            ),
+        );
+        let path = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = Command::new("sh")
+            .args(["-c", CHAIN_BASE_PROBE])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let digest = |label: &str| -> String {
+            let found: Vec<&str> = stdout
+                .lines()
+                .filter_map(|l| l.strip_prefix(label)?.strip_prefix(' '))
+                .collect();
+            let [one] = found.as_slice() else {
+                panic!("{label}: {stdout}");
+            };
+            assert!(
+                one.len() == 64 && one.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{label}: {stdout}"
+            );
+            (*one).to_owned()
+        };
+        (digest("booted"), digest("default"))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_chain_base_probe_ignores_package_order_and_gpg_pubkeys_only() {
+        let booted = "zypper-1.14\ngpg-pubkey-09d9ea69-645b99ce\nbash-5.2\n";
+        let cases = [
+            ("bash-5.2\nzypper-1.14\n", true),
+            ("zypper-1.14\nbash-5.2\n", true),
+            (
+                "bash-5.2\nzypper-1.14\ngpg-pubkey-3fa1d6ce-67c856ee\n",
+                true,
+            ),
+            (
+                "bash-5.2\ngpg-pubkey-09d9ea69-645b99ce\nzypper-1.15\n",
+                false,
+            ),
+            ("bash-5.2\ngpg-pubkey-09d9ea69-645b99ce\n", false),
+        ];
+        for (default, same) in cases {
+            let (b, d) = chain_base_digests(booted, default);
+            assert_eq!(b == d, same, "{default:?}");
+        }
+    }
+
+    #[test]
+    fn the_chain_base_probe_prints_the_root_snapshot_probes_lines_first() {
+        assert!(CHAIN_BASE_PROBE.starts_with(&format!("{ROOT_SNAPSHOT_PROBE} && ")));
+        assert!(CHAIN_BASE_PROBE.contains(r#"[ -n "$p" ]"#));
     }
 }

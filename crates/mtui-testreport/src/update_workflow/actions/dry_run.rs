@@ -4,15 +4,21 @@
 //! `zypper -x … --dry-run`, whose `<to-remove>` list the guard reads, and
 //! interpolates `$packages` (for `downgrade`, the `name=version` specs).
 //!
-//! On a transactional host (SL Micro, transactional SLES 16) only `uninstall`
-//! has one, run on the booted root with `--no-refresh` as captured there, and
-//! judged only on the btrfs default snapshot
-//! ([`DryRun::on_default_snapshot`]): its `transactional-update pkg remove`
-//! takes no `--continue`, and the captured booted-root removal dry runs read
-//! the installed packages and no repository.
-//! `install` also resolves against repositories and keys the snapshot may not
-//! share, and `prepare`/`downgrade` run with `--continue` on the latest
-//! snapshot, so they have none.
+//! On a transactional host (SL Micro, transactional SLES 16) each runs on the
+//! booted root with `--no-refresh` as captured there, since the root is
+//! read-only and the transaction resolves in a new snapshot:
+//!
+//! - `install` and `uninstall` (`transactional-update -n pkg install|remove`)
+//!   branch off the booted snapshot, so they are judged only while it is the
+//!   btrfs default one ([`DryRun::on_default_snapshot`]);
+//! - `prepare` and `downgrade` (`transactional-update --continue … pkg in`)
+//!   build on the default snapshot, which their repository refresh has just
+//!   made in its own snapshot, so they are judged only while the default one
+//!   holds the booted one's packages ([`DryRun::on_chain_base`]).
+//!
+//! A real transaction on SL Micro 6.1 and SLES 16.1 changed exactly the
+//! packages its dry run listed (`tests/fixtures/zypper_dry_run/PROVENANCE.md`
+//! in `mtui-hosts`). `update`'s patch has none.
 //!
 //! `YUM` has none: `yum`/`dnf` report a transaction only as a human-readable
 //! table, and no capture of it exists to pin a parser to; the captures it needs
@@ -28,23 +34,28 @@ use crate::update_workflow::{Family, Role, family};
 const DRY_RUN_IN: &str = "zypper -x -n in --dry-run";
 const DRY_RUN_RM: &str = "zypper -x -n rm --dry-run";
 const DRY_RUN_RM_NO_REFRESH: &str = "zypper -x -n --no-refresh rm --dry-run";
+const DRY_RUN_IN_NO_REFRESH: &str = "zypper -x -n --no-refresh in --dry-run";
 
 /// Whether `command` is one of the removal guard's dry runs, which commit
 /// nothing and so stay out of the exported install logs.
 #[must_use]
 pub fn is_dry_run(command: &str) -> bool {
-    [DRY_RUN_IN, DRY_RUN_RM, DRY_RUN_RM_NO_REFRESH]
-        .iter()
-        .any(|prefix| {
-            command
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.starts_with(' '))
-        })
+    [
+        DRY_RUN_IN,
+        DRY_RUN_RM,
+        DRY_RUN_RM_NO_REFRESH,
+        DRY_RUN_IN_NO_REFRESH,
+    ]
+    .iter()
+    .any(|prefix| {
+        command
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(' '))
+    })
 }
 
 /// The dry run of `role`'s command for `(release, transactional)`, or `None`
-/// where the guard does not apply (`update`, `YUM`, SLE 11, any role but
-/// `uninstall` on a transactional host, an unknown key).
+/// where the guard does not apply (`update`, `YUM`, SLE 11, an unknown key).
 ///
 /// `force` mirrors `prepare --force`'s `--force-resolution`.
 #[must_use]
@@ -54,17 +65,30 @@ pub(crate) fn dry_run(
     transactional: bool,
     force: bool,
 ) -> Option<DryRun> {
+    let force = if force { " --force-resolution" } else { "" };
     match family(release, transactional)? {
-        Family::Transactional => (role == Role::Uninstall)
-            .then(|| DryRun::on_default_snapshot(format!("{DRY_RUN_RM_NO_REFRESH} $packages"))),
+        Family::Transactional => match role {
+            // The one guarded role whose dry run no repository refresh precedes.
+            Role::Install => Some(
+                DryRun::on_default_snapshot(format!("{DRY_RUN_IN_NO_REFRESH} -y -l $packages"))
+                    .against_cached_metadata(),
+            ),
+            Role::Uninstall => Some(DryRun::on_default_snapshot(format!(
+                "{DRY_RUN_RM_NO_REFRESH} $packages"
+            ))),
+            Role::Prepare => Some(DryRun::on_chain_base(format!(
+                "{DRY_RUN_IN_NO_REFRESH} -y -l{force} $packages"
+            ))),
+            Role::Downgrade => Some(DryRun::on_chain_base(format!(
+                "{DRY_RUN_IN_NO_REFRESH} --force-resolution --oldpackage -y $packages"
+            ))),
+            Role::Update => None,
+        },
         Family::Zypper if release != "11" => {
             let command = match role {
                 Role::Install => format!("{DRY_RUN_IN} -y -l $packages"),
                 Role::Uninstall => format!("{DRY_RUN_RM} $packages"),
-                Role::Prepare => {
-                    let parameter = if force { " --force-resolution" } else { "" };
-                    format!("{DRY_RUN_IN} -y -l{parameter} $packages")
-                }
+                Role::Prepare => format!("{DRY_RUN_IN} -y -l{force} $packages"),
                 Role::Downgrade => {
                     format!("{DRY_RUN_IN} -C --force-resolution --oldpackage -y $packages")
                 }
@@ -112,7 +136,7 @@ mod tests {
     }
 
     #[test]
-    fn a_transactional_uninstall_is_judged_only_on_the_default_snapshot() {
+    fn a_transactional_branch_off_the_booted_snapshot_is_judged_only_on_the_default_one() {
         for release in ["slmicro", "16"] {
             assert_eq!(
                 dry_run(Role::Uninstall, release, true, false),
@@ -120,17 +144,48 @@ mod tests {
                     "zypper -x -n --no-refresh rm --dry-run $packages"
                 ))
             );
+            assert_eq!(
+                dry_run(Role::Install, release, true, false),
+                Some(
+                    DryRun::on_default_snapshot(
+                        "zypper -x -n --no-refresh in --dry-run -y -l $packages"
+                    )
+                    .against_cached_metadata()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_transactional_chain_is_judged_only_on_a_default_holding_the_booted_packages() {
+        for release in ["slmicro", "16"] {
+            assert_eq!(
+                dry_run(Role::Prepare, release, true, false),
+                Some(DryRun::on_chain_base(
+                    "zypper -x -n --no-refresh in --dry-run -y -l $packages"
+                ))
+            );
+            assert_eq!(
+                dry_run(Role::Prepare, release, true, true),
+                Some(DryRun::on_chain_base(
+                    "zypper -x -n --no-refresh in --dry-run -y -l --force-resolution $packages"
+                ))
+            );
+            for force in [false, true] {
+                assert_eq!(
+                    dry_run(Role::Downgrade, release, true, force),
+                    Some(DryRun::on_chain_base(
+                        "zypper -x -n --no-refresh in --dry-run --force-resolution \
+                         --oldpackage -y $packages"
+                    ))
+                );
+            }
         }
     }
 
     #[test]
     fn every_template_is_recognised_as_a_dry_run() {
-        let mut templates = vec![
-            dry_run(Role::Uninstall, "slmicro", true, false)
-                .unwrap()
-                .command()
-                .to_owned(),
-        ];
+        let mut templates = Vec::new();
         for role in [
             Role::Install,
             Role::Uninstall,
@@ -139,6 +194,7 @@ mod tests {
         ] {
             for force in [false, true] {
                 templates.push(command(role, "15", false, force).unwrap());
+                templates.push(command(role, "slmicro", true, force).unwrap());
             }
         }
         for template in templates {
@@ -152,6 +208,7 @@ mod tests {
             "zypper -n rm libfoo",
             "zypper -x -n in --dry-runs libfoo",
             "zypper -x -n --no-refresh rm --dry-runs libfoo",
+            "zypper -x -n --no-refresh in --dry-runs libfoo",
             "transactional-update -n pkg install libfoo",
         ] {
             assert!(!is_dry_run(command), "{command}");
@@ -159,15 +216,13 @@ mod tests {
     }
 
     #[test]
-    fn yum_sle11_update_unknown_keys_and_other_transactional_roles_have_none() {
+    fn yum_sle11_update_and_unknown_keys_have_none() {
         assert_eq!(dry_run(Role::Uninstall, "YUM", false, false), None);
         assert_eq!(dry_run(Role::Uninstall, "11", false, false), None);
         assert_eq!(dry_run(Role::Update, "15", false, false), None);
         assert_eq!(dry_run(Role::Install, "15", true, false), None);
-        for role in [Role::Install, Role::Prepare, Role::Downgrade, Role::Update] {
-            assert_eq!(dry_run(role, "slmicro", true, false), None);
-            assert_eq!(dry_run(role, "16", true, false), None);
-        }
+        assert_eq!(dry_run(Role::Update, "slmicro", true, false), None);
+        assert_eq!(dry_run(Role::Update, "16", true, false), None);
         assert_eq!(dry_run(Role::Install, "99", false, false), None);
     }
 }

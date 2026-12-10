@@ -1055,7 +1055,7 @@ mod tests {
     fn show_log_omits_only_a_successful_dry_runs_xml() {
         let ok = "<?xml version='1.0'?>\n<stream>\n</stream>";
         let failed = "<?xml version='1.0'?>\n<stream>\n<message type=\"error\">Problem: x</message>\n</stream>";
-        let show = |stdout: &str, exitcode: i32| {
+        let show_command = |cmdline: &str, stdout: &str, exitcode: i32| {
             let mut captured: Vec<String> = Vec::new();
             {
                 let mut sink = |m: &str| captured.push(m.to_owned());
@@ -1063,7 +1063,7 @@ mod tests {
                     "test_host",
                     false,
                     &[(
-                        "zypper -x -n rm --dry-run libfoo".to_owned(),
+                        cmdline.to_owned(),
                         stdout.to_owned(),
                         String::new(),
                         exitcode,
@@ -1073,6 +1073,9 @@ mod tests {
                 );
             }
             captured
+        };
+        let show = |stdout: &str, exitcode: i32| {
+            show_command("zypper -x -n rm --dry-run libfoo", stdout, exitcode)
         };
 
         let captured = show(ok, 0);
@@ -1088,6 +1091,10 @@ mod tests {
             !captured.iter().any(|l| l.contains("<stream>")),
             "{captured:?}"
         );
+
+        // A transactional host's install-side dry run reads no repository.
+        let captured = show_command("zypper -x -n --no-refresh in --dry-run -y -l libfoo", ok, 0);
+        assert_eq!(captured[3], "(dry-run XML omitted)", "{captured:?}");
 
         for (stdout, exitcode) in [(failed, 4), (failed, 104), ("<stream>", 0)] {
             let captured = show(stdout, exitcode);
