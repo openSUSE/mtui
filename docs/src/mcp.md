@@ -778,11 +778,15 @@ and nothing is written there.
   the update ends, and the failed result names the host; a host its
   `--newpackage` prepare refuses comes back in a `newpackage prepare after
   update failed (…)` warning while the update stands. SLE 11 and `YUM` hosts
-  are not checked, nor transactional ones except in `uninstall`, which is
-  checked only when the booted snapshot is the btrfs default one; each
-  unchecked host comes back once as `<host>: <reason>, so what the
-  transaction removes was not checked`. `allow_removal: true` skips the
-  check. `run` and the rollback of a failed `update` are not checked.
+  are not checked. A transactional host is checked in `install` and
+  `uninstall` only when its booted snapshot is the btrfs default one, and in
+  `prepare`, `downgrade` and `update` only when the default snapshot holds the
+  booted one's packages; each unchecked host comes back once as `<host>:
+  <reason>, so what the transaction removes was not checked`. So does a
+  transactional `install` whose dry run fails without a solver problem or
+  cannot be read, as it resolves against cached repository metadata.
+  `allow_removal: true` skips the check. `run` and the rollback of a failed
+  `update` are not checked.
 - `check_hosts` runs up to seven root commands per host (`rpm -q`, `df -Pk /`,
   `systemctl --failed`, a `grep` of the section headers of
   `/etc/zypp/repos.d/*.repo`, then `zypper -n --no-refresh verify --dry-run`,

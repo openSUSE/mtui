@@ -13,7 +13,7 @@
 <solvable type="package" name="patterns-base-kvm_host" edition="6.0-slfo.1.1_4.1" arch="x86_64" repository="@System" summary="KVM Virtualization Host"></solvable>
 <solvable type="package" name="patterns-base-transactional" edition="6.0-slfo.1.1_4.1" arch="x86_64" repository="@System" summary="SUSE Linux Framework One using Zypper for transactional systems"></solvable>
 <solvable type="package" name="patterns-micro-defaults" edition="6.0-slfo.1.1_1.2" arch="x86_64" repository="@System" summary="SL Micro defaults"></solvable>
-<solvable type="package" name="qam-refhost-setup" edition="20260701-qa.2.24" arch="noarch" repository="@System" summary="Reference host setup for QAM"></solvable>
+<solvable type="package" name="qam-refhost-setup" edition="20260701-qa.2.21" arch="noarch" repository="@System" summary="Reference host setup for QAM"></solvable>
 <solvable type="pattern" name="base" edition="6.0-slfo.1.1_4.1" arch="x86_64" repository="@System" summary="SUSE Linux Framework One"></solvable>
 <solvable type="pattern" name="base_transactional" edition="6.0-slfo.1.1_4.1" arch="x86_64" repository="@System" summary="SUSE Linux Framework One using Zypper for transactional systems"></solvable>
 <solvable type="pattern" name="kvm_host" edition="6.0-slfo.1.1_4.1" arch="x86_64" repository="@System" summary="KVM Virtualization Host"></solvable>

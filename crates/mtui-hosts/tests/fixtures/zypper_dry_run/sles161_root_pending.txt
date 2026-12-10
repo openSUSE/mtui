@@ -1,0 +1,2 @@
+/dev/vda2 / btrfs ro,relatime,discard=async,space_cache=v2,subvolid=2667,subvol=/@/.snapshots/647/snapshot 0 0
+ID 2682 gen 17892 top level 265 path @/.snapshots/648/snapshot

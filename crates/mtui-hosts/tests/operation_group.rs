@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use mtui_hosts::target::removal::{
-    DryRun, DryRuns, ROOT_SNAPSHOT_PROBE, Unchecked, probe_removals,
+    CHAIN_BASE_PROBE, DryRun, DryRuns, ROOT_SNAPSHOT_PROBE, Unchecked, probe_removals,
 };
 use mtui_hosts::{
     Check, CheckArgs, CheckFailure, Doer, HostError, HostsGroup, Operation, OperationGroup,
@@ -524,7 +524,16 @@ async fn probe_removals_gates_only_the_snapshot_hosts_and_judges_each_on_its_own
         "h3",
         &[(ROOT_SNAPSHOT_PROBE, pending_snapshot), (T_RM, slmicro_rm)],
     );
-    let mut group = HostsGroup::new(vec![t1, t2, t3], false);
+    // SLES 16.1 capture after a refresh: another default, the same packages.
+    let same_packages = include_str!("fixtures/zypper_dry_run/sles161_chain_base_pending.txt");
+    let other_packages = same_packages.replace("default 2f06", "default 0f06");
+    let sles_rm = include_str!("fixtures/zypper_dry_run/sles161_rm_curl.xml");
+    let (t4, m4) = answering("h4", &[(CHAIN_BASE_PROBE, same_packages), (T_RM, sles_rm)]);
+    let (t5, m5) = answering(
+        "h5",
+        &[(CHAIN_BASE_PROBE, &other_packages), (T_RM, sles_rm)],
+    );
+    let mut group = HostsGroup::new(vec![t1, t2, t3, t4, t5], false);
 
     let found = probe_removals(
         &mut group,
@@ -532,6 +541,8 @@ async fn probe_removals_gates_only_the_snapshot_hosts_and_judges_each_on_its_own
             ("h1".to_owned(), Some(DryRun::on_default_snapshot(T_RM))),
             ("h2".to_owned(), Some(DryRun::new(RM))),
             ("h3".to_owned(), Some(DryRun::on_default_snapshot(T_RM))),
+            ("h4".to_owned(), Some(DryRun::on_chain_base(T_RM))),
+            ("h5".to_owned(), Some(DryRun::on_chain_base(T_RM))),
         ],
         &["curl".to_owned()],
     )
@@ -540,6 +551,8 @@ async fn probe_removals_gates_only_the_snapshot_hosts_and_judges_each_on_its_own
     assert_eq!(m1.commands(), [ROOT_SNAPSHOT_PROBE, T_RM]);
     assert_eq!(m2.commands(), [RM]);
     assert_eq!(m3.commands(), [ROOT_SNAPSHOT_PROBE]);
+    assert_eq!(m4.commands(), [CHAIN_BASE_PROBE, T_RM]);
+    assert_eq!(m5.commands(), [CHAIN_BASE_PROBE]);
     let slmicro_removes: Vec<String> = [
         "curl",
         "dracut-kiwi-lib",
@@ -560,15 +573,28 @@ async fn probe_removals_gates_only_the_snapshot_hosts_and_judges_each_on_its_own
             verdicts: [
                 ("h1".to_owned(), Ok(slmicro_removes)),
                 ("h2".to_owned(), Ok(vec!["curl".to_owned()])),
+                (
+                    "h4".to_owned(),
+                    Ok(vec!["curl".to_owned(), "qam-refhost-setup".to_owned()]),
+                ),
             ]
             .into(),
-            unchecked: [(
-                "h3".to_owned(),
-                Unchecked::NotDefaultSnapshot {
-                    mounted: 2494,
-                    default: 2600,
-                },
-            )]
+            unchecked: [
+                (
+                    "h3".to_owned(),
+                    Unchecked::NotDefaultSnapshot {
+                        mounted: 2494,
+                        default: 2600,
+                    },
+                ),
+                (
+                    "h5".to_owned(),
+                    Unchecked::DefaultSnapshotDiffers {
+                        mounted: 2667,
+                        default: 2682,
+                    },
+                ),
+            ]
             .into(),
         }
     );

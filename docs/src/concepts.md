@@ -197,7 +197,9 @@ run (`zypper -x … --dry-run`) and reads the packages it would remove. The host
 is refused — its transaction is not run, it is not rebooted, it gets no history
 row, and it fails the command by name while the other hosts carry on — when
 that set holds a protected package the command did not name, or when the dry
-run fails, times out, or its output cannot be read. Every other removal is
+run fails, times out, or its output cannot be read (a transactional `install`'s
+dry run that fails without a solver problem, or cannot be read, leaves the
+host unchecked instead; see below). Every other removal is
 allowed and reported as `<host>: the transaction also removes …`.
 
 A dry run that exits `104` (zypper's "not found": a requested package is in no
@@ -250,31 +252,47 @@ refused.
 Pass `--allow-removal` (the `allow_removal` property of the MCP tools) to
 commit the transaction anyway; it skips the dry run.
 
-On a transactional host (SL Micro, transactional SLES 16) only `uninstall` is
-checked, by `zypper -x -n --no-refresh rm --dry-run` on the booted root, and
-only when the booted snapshot is the btrfs default one: mtui first compares
-the `subvolid` `/` is mounted from with `btrfs subvolume get-default /`. Its
-`transactional-update pkg remove` branches its new snapshot off the booted
-one, and the removal dry runs captured on such hosts read the installed
-packages and no repository. Only the default-snapshot state was captured:
-when another snapshot is the default (one is pending), nothing shows the
-booted root holds what the transaction starts from, so, as when the
-comparison cannot be read, no dry run runs and the host is named as
-unchecked with that reason.
-That the transaction in the new snapshot removes exactly what the dry run on
-the booted root lists has not been verified on a real transaction.
+On a transactional host (SL Micro, transactional SLES 16) the dry run runs on
+the read-only booted root with `--no-refresh`, while the transaction resolves
+in a new snapshot, so mtui first checks that the snapshot the transaction
+builds on holds the booted root's packages:
+
+- `install` and `uninstall` (`transactional-update -n pkg install|remove`)
+  branch their snapshot off the booted one. They run
+  `zypper -x -n --no-refresh in --dry-run -y -l …` and
+  `zypper -x -n --no-refresh rm --dry-run …` only when the booted snapshot is
+  the btrfs default one: mtui compares the `subvolid` `/` is mounted from with
+  `btrfs subvolume get-default /`.
+- `prepare`, `downgrade` and `update`'s prepares
+  (`transactional-update --continue … pkg in`) build on the default snapshot,
+  which their repository refresh has just made in its own snapshot. They run
+  `zypper -x -n --no-refresh in --dry-run -y -l [--force-resolution] …` and
+  `zypper -x -n --no-refresh in --dry-run --force-resolution --oldpackage -y …`
+  only when the default snapshot holds the same packages as the booted one:
+  mtui compares a digest of `rpm -qa` on the booted root with one of
+  `rpm --root <default snapshot> -qa`, leaving out `gpg-pubkey` entries.
+
+On an SL Micro 6.1 and an immutable SLES 16.1 host, a real transaction
+removed and installed exactly the packages its dry run on the booted root
+listed, for a single-package and a cascading removal, an install, and an
+install chained on a refresh's snapshot. A refused transactional `prepare` or
+`downgrade` leaves the refresh's snapshot as the default one; it holds no
+package change and becomes active at the next reboot.
 
 Not checked — each such host is named in the command output and the MCP
 result as `<host>: <reason>, so what the transaction removes was not
 checked`, counted as a degradation:
 
-- `install`, `prepare` and `downgrade` on transactional hosts (named as `no
-  dry run exists for this host`): an install also resolves against
-  repositories and trusted keys the new snapshot need not share with the
-  booted root, and `prepare` and `downgrade` build on the latest snapshot
-  (`--continue`), not the booted one.
-- A transactional `uninstall` whose booted snapshot is not the default one, or
-  whose snapshot check cannot be read (see above).
+- A transactional `install` or `uninstall` whose booted snapshot is not the
+  default one (another snapshot is pending), or whose snapshot check cannot be
+  read.
+- A transactional `prepare` or `downgrade` whose default snapshot holds other
+  packages than the booted one, or whose package comparison cannot be read.
+- A transactional `install` whose dry run exits as no successful one does, or
+  leaves output that cannot be read: no repository refresh precedes it, so it
+  resolves against the cached repository metadata. One that times out, stops
+  at a solver problem (exit `4` with zypper's problem prompt), or lists a
+  protected package still refuses the host.
 - SLE 11 hosts: their zypper predates the releases whose dry-run output the
   check was verified against.
 - `YUM` hosts: yum/dnf print the transaction only as a human-readable table,
@@ -285,7 +303,7 @@ undoes a half-applied update, so it is never refused.
 
 `show_log` omits the XML of a zypper dry run that succeeded, whoever ran it (the
 guard, or a `run` command with the same `zypper -x -n in|rm --dry-run` or
-`zypper -x -n --no-refresh rm --dry-run` prefix);
+`zypper -x -n --no-refresh in|rm --dry-run` prefix);
 a failed or unreadable dry run's XML is shown, as it holds zypper's reason.
 
 On a non-transactional host `downgrade` downgrades one package per

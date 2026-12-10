@@ -1,0 +1,4 @@
+66d65
+< curl
+983d981
+< qam-refhost-setup

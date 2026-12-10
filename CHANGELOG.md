@@ -477,8 +477,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   name; the other hosts carry on. Other removals are reported
   per host. The new `--allow-removal` flag commits the transaction anyway. The
   check is best-effort: the real command resolves the transaction again.
-  Transactional (SL Micro, transactional SLES 16) hosts are checked for
-  `uninstall` only; SLE 11 and YUM hosts are not checked, and the command
+  Transactional (SL Micro, transactional SLES 16) hosts are checked as the
+  #877 entry under Changed describes; SLE 11 and YUM hosts are not checked,
+  and the command
   output names each unchecked host; `run` and the
   rollback of a failed `update` are not checked either. The guard's dry runs
   stay out of the exported install logs, and `show_log` omits the XML of
@@ -486,6 +487,24 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   note:** the four tools gain an optional boolean `allow_removal`.
 
 ### Changed
+
+- The removal guard now checks `install`, `prepare`, `downgrade` and
+  `update`'s prepares on transactional hosts (SL Micro, transactional SLES
+  16), with a `zypper -x -n --no-refresh in --dry-run` on the booted root.
+  `install` is checked when the booted snapshot is the default one; `prepare`
+  and `downgrade`, which build on the snapshot their repository refresh made,
+  when that snapshot holds the same packages as the booted one. Otherwise the
+  host runs unchecked and the reply gives the reason. A checked host whose
+  dry run removes a protected package, stops at a solver problem, times out,
+  or (except in `install`) fails or cannot be read is refused and fails the
+  command by name. No refresh precedes `install`'s dry run, so one that
+  fails otherwise or cannot be read leaves the host unchecked instead. A real
+  `transactional-update` transaction on SL Micro 6.1 and SLES 16.1 removed
+  what the dry run listed; no downgrade transaction was committed, only its
+  dry run. The dry run reads cached repository metadata, so the real
+  command, which refreshes first, can resolve differently (#877). **MCP
+  note:** no schema change; these tools can now fail a transactional host by
+  name.
 
 - `add_host`, a `load_template` autoconnect and a pool backup sibling warn,
   once a host is attached, about each `update` row of the host's
@@ -643,14 +662,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   transactional SLES 16) too: a `zypper -x -n --no-refresh rm --dry-run` on
   the booted root, run only when the booted snapshot is the btrfs default one,
   so a removal that would take a protected package is refused there as
-  elsewhere.
-  When another snapshot is the default or the check cannot be read, the host
-  runs unchecked and the reply says why, as
-  `<host>: <reason>, so what the transaction removes was not checked`;
-  `install`, `prepare` and `downgrade` stay unchecked on these hosts. That the
-  snapshot's transaction removes exactly what the booted-root dry run lists is
-  not verified. **MCP note:** the `uninstall` result can now fail a
-  transactional host by name, and carries the new unchecked reasons (#877).
+  elsewhere. When another snapshot is the default or the check cannot be read,
+  the host runs unchecked and the reply says why, as `<host>: <reason>, so
+  what the transaction removes was not checked`. **MCP note:** the `uninstall`
+  result can now fail a transactional host by name, and carries the new
+  unchecked reasons (#877).
 - `review_state` judges an SLFO pull request's base branch: for
   `SUSE:SLFO:<codestream>:<n>` it must be `slfo-<codestream>`. Any other
   branch, or none, is a `gitea` failure under the table (`pull request <n>'s
