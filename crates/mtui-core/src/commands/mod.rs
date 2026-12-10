@@ -138,13 +138,16 @@ pub use listsessions::ListSessions;
 pub use listtimeout::ListTimeout;
 pub use listupdatecommands::ListUpdateCommands;
 pub use listversions::ListVersions;
-pub use load_template::LoadTemplate;
+pub use load_template::{LoadTemplate, saved_edits_notice};
 pub use settimeout::SetTimeout;
 pub use sftpget::SftpGet;
 pub use sftpput::SftpPut;
 pub use showdiff::{AnalyzeDiff, ShowDiff};
 pub use showlog::ShowLog;
 pub use teregen_login::TeregenLogin;
+
+#[cfg(test)]
+pub(crate) mod saved_edits_testkit;
 
 /// Shared test scaffolding: a [`Session`](crate::Session) whose active report
 /// carries scripted [`MockConnection`](mtui_hosts::MockConnection) hosts and a

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use mtui_config::Config;
 use mtui_core::ReportAccess;
 use mtui_datasources::teregen::{ArtifactEntry, TeregenV2, TeregenV2Error};
-use mtui_testreport::TestReportBase;
+use mtui_testreport::{SaveError, SaveJob, TestReportBase};
 use mtui_types::report_document::{Section, SectionWriteError};
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
@@ -36,8 +36,11 @@ use crate::transfer_tools::resolve_rrid;
 const DOCUMENT_NOTE: &str =
     "Needs a loaded report document; without one it refuses (run load_template or regenerate).";
 
-const WRITE_NOTE: &str = "Validated against the report schema locally, refused with the offending pointers, and \
-     applied to local state only; `commit` uploads it.";
+const WRITE_NOTE: &str = "Validated against the report schema locally, refused with the offending pointers, \
+     applied to the loaded report, and saved to disk beside it so it survives a restart; `commit` \
+     uploads it. A reply carrying `unsaved` was applied but not saved (the reason follows), so \
+     commit soon. Refused while uncommitted edits an earlier run saved are waiting: run \
+     load_template with restore_uncommitted or discard_authored first.";
 
 const LOG_REF_NOTE: &str = "In a `comment` field, `{{log:<host>:<n>}}` is replaced by entry <n> of <host>'s \
      command log as show_log numbers it (`log:<host>:<n>`): a fenced block with the command, its \
@@ -593,12 +596,12 @@ async fn read_base<R>(
 }
 
 /// The mutable counterpart of [`read_base`].
-async fn write_base<R>(
+async fn write_base(
     session: &McpSession,
     template: Option<&str>,
     ran_under: Option<&ScopeSlot>,
-    f: impl FnOnce(&mut TestReportBase) -> Result<R, McpCommandError>,
-) -> Result<R, McpCommandError> {
+    f: impl FnOnce(&mut TestReportBase) -> Result<Written, McpCommandError>,
+) -> Result<Value, McpCommandError> {
     write_expanded(
         session,
         template,
@@ -611,20 +614,28 @@ async fn write_base<R>(
     .await
 }
 
+/// A write's reply, and the save of the document it changed.
+type Written = (Value, Result<Option<SaveJob>, SaveError>);
+
 /// [`write_base`] handing `f` the client's `value`, written at the document
 /// pointer `at`, with its log references expanded from the target template's
 /// protocol, under the same locks, so a reference that does not resolve or
 /// stands outside a comment field leaves the document untouched. With
 /// `keep_stored`, a string equal to the stored one is kept as it is.
-async fn write_expanded<R>(
+///
+/// The save of the changed document runs on a blocking thread after the
+/// session mutex is released; the template's scoped lock stays held, so it
+/// stays ordered against that template's commit. The reply is built only once
+/// the save finished, so a reply without `unsaved` means the edit is on disk.
+async fn write_expanded(
     session: &McpSession,
     template: Option<&str>,
     ran_under: Option<&ScopeSlot>,
     at: &str,
     value: Value,
     keep_stored: bool,
-    f: impl FnOnce(&mut TestReportBase, Value) -> Result<R, McpCommandError>,
-) -> Result<R, McpCommandError> {
+    f: impl FnOnce(&mut TestReportBase, Value) -> Result<Written, McpCommandError>,
+) -> Result<Value, McpCommandError> {
     let _scope = session.scoped_lock(template).await;
     let mut guard = session.session().lock().await;
     let rrid = resolve_rrid(&guard, template)?;
@@ -636,9 +647,34 @@ async fn write_expanded<R>(
         guard.expand_written_log_refs(&rrid, at, value, max)
     }
     .map_err(|e| refuse(e.to_string()))?;
-    guard
-        .with_report_mut(&rrid, |report| f(report.base_mut(), value))
-        .map_err(|access| access_refusal(access, &rrid))?
+    let (reply, save) = guard
+        .with_report_mut(&rrid, |report| {
+            let base = report.base_mut();
+            if let Some(refusal) = base.pending_refusal() {
+                return Err(refuse(refusal.to_string()));
+            }
+            f(base, value)
+        })
+        .map_err(|access| access_refusal(access, &rrid))??;
+    drop(guard);
+    let saved = match save {
+        Ok(Some(job)) => match tokio::task::spawn_blocking(move || job.run()).await {
+            Ok(done) => done.map(drop).map_err(|e| e.to_string()),
+            Err(e) => Err(format!("the save did not finish: {e}")),
+        },
+        Ok(None) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    };
+    Ok(noting_unsaved(reply, saved))
+}
+
+/// `out` with an `unsaved` note when the write that produced it was not
+/// saved to disk.
+fn noting_unsaved(mut out: Value, saved: Result<(), String>) -> Value {
+    if let Err(e) = saved {
+        out["unsaved"] = json!(format!("{e}; the edit is held in memory only until commit"));
+    }
+    out
 }
 
 /// What the file tools need from a report, copied out so the session mutex is
@@ -960,8 +996,11 @@ async fn report_section_write(
                 .map_or(0, |data| data.to_string().len());
             let id = updated.id.clone();
             base.document = Some(updated);
-            base.mark_document_authored(&[&format!("/{}", section.as_str())]);
-            Ok(json!({ "id": id, "section": section.as_str(), "dirty": true, "size": size }))
+            let saved = base.mark_document_authored_deferred(&[&format!("/{}", section.as_str())]);
+            Ok((
+                json!({ "id": id, "section": section.as_str(), "dirty": true, "size": size }),
+                saved,
+            ))
         },
     )
     .await
@@ -987,8 +1026,11 @@ async fn report_field_write(
             let id = updated.id.clone();
             base.document = Some(updated);
             let section = pointer.split('/').nth(1).unwrap_or_default();
-            base.mark_document_authored(&[&format!("/{section}")]);
-            Ok(json!({ "id": id, "pointer": pointer, "section": section, "dirty": true }))
+            let saved = base.mark_document_authored_deferred(&[&format!("/{section}")]);
+            Ok((
+                json!({ "id": id, "pointer": pointer, "section": section, "dirty": true }),
+                saved,
+            ))
         },
     )
     .await
@@ -1014,8 +1056,11 @@ async fn report_issue_write(
             let updated = doc.with_issue(issue_id, value).map_err(write_refusal)?;
             let id = updated.id.clone();
             base.document = Some(updated);
-            base.mark_document_authored(&[&format!("/issues/{issue_id}")]);
-            Ok(json!({ "id": id, "issue_id": issue_id, "dirty": true }))
+            let saved = base.mark_document_authored_deferred(&[&format!("/issues/{issue_id}")]);
+            Ok((
+                json!({ "id": id, "issue_id": issue_id, "dirty": true }),
+                saved,
+            ))
         },
     )
     .await
@@ -1047,8 +1092,12 @@ async fn report_new_issue_write(
                 .map_err(write_refusal)?;
             let id = updated.id.clone();
             base.document = Some(updated);
-            base.mark_document_authored(&["/new_issues", &format!("/issues/{issue_id}")]);
-            Ok(json!({ "id": id, "issue_id": issue_id, "dirty": true }))
+            let saved = base
+                .mark_document_authored_deferred(&["/new_issues", &format!("/issues/{issue_id}")]);
+            Ok((
+                json!({ "id": id, "issue_id": issue_id, "dirty": true }),
+                saved,
+            ))
         },
     )
     .await
@@ -1070,8 +1119,12 @@ async fn report_new_issue_delete(
         let updated = doc.without_new_issue(issue_id).map_err(write_refusal)?;
         let id = updated.id.clone();
         base.document = Some(updated);
-        base.mark_document_authored(&["/new_issues", &format!("/issues/{issue_id}")]);
-        Ok(json!({ "id": id, "issue_id": issue_id, "dirty": true }))
+        let saved =
+            base.mark_document_authored_deferred(&["/new_issues", &format!("/issues/{issue_id}")]);
+        Ok((
+            json!({ "id": id, "issue_id": issue_id, "dirty": true }),
+            saved,
+        ))
     })
     .await
 }

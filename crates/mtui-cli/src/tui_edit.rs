@@ -112,10 +112,16 @@ fn open(session: &Session) -> anyhow::Result<(String, App)> {
         .active_rrid()
         .map(str::to_owned)
         .context("no report is loaded")?;
-    let document = session
-        .with_report(&rrid, |report| report.base().document.clone())
-        .map_err(|access| access_error(access, &rrid))?
-        .context("the loaded report has no document")?;
+    let (document, pending) = session
+        .with_report(&rrid, |report| {
+            let base = report.base();
+            (base.document.clone(), base.pending_refusal())
+        })
+        .map_err(|access| access_error(access, &rrid))?;
+    if let Some(refusal) = pending {
+        return Err(anyhow!("{refusal}"));
+    }
+    let document = document.context("the loaded report has no document")?;
     let schema = Schema::load().context("loading the report schema")?;
     Ok((rrid, App::new(Form::new(&schema, &document))))
 }
@@ -160,14 +166,19 @@ pub(crate) fn apply(session: &mut Session, rrid: &str, exit: Exit) -> anyhow::Re
         return Ok(());
     }
     let mtui_tui::Saved { document, touched } = *saved;
-    session
+    let unsaved = session
         .with_report_mut(rrid, |report| {
             let base = report.base_mut();
             base.document = Some(document);
             let touched: Vec<&str> = touched.iter().map(String::as_str).collect();
-            base.mark_document_authored(&touched);
+            base.mark_document_authored(&touched).err()
         })
         .map_err(|access| access_error(access, rrid))?;
+    if let Some(e) = unsaved {
+        session
+            .display
+            .println(&format!("warning: edits held in memory only: {e}"));
+    }
     let sections: Vec<&str> = touched.iter().map(|p| p.trim_start_matches('/')).collect();
     session.display.println(&format!(
         "document: {} edited (uncommitted)",
@@ -279,6 +290,46 @@ mod tests {
 
         assert_eq!(state(&session), (Some(Verdict::Passed), true));
         assert_eq!(printed(&out), "document: verdict edited (uncommitted)\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_that_cannot_be_kept_on_disk_warns() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(mtui_testreport::uncommitted::LOCK_NAME)).unwrap();
+        let (mut session, out) = session(Some(DOCUMENT));
+        session
+            .with_report_mut(RRID, |r| r.base_mut().path = Some(tmp.path().join("log")))
+            .unwrap();
+
+        let exit = run(&mut session, Script::keys([key(KeyCode::Right), ctrl_s()]));
+        apply(&mut session, RRID, exit).unwrap();
+
+        assert!(
+            printed(&out).starts_with("warning: edits held in memory only: "),
+            "{}",
+            printed(&out)
+        );
+        assert!(state(&session).1);
+    }
+
+    #[test]
+    fn the_editor_does_not_open_while_a_saved_copy_is_pending() {
+        let (mut session, _out) = session(Some(DOCUMENT));
+        session
+            .with_report_mut(RRID, |r| {
+                r.base_mut().pending_uncommitted = Some(mtui_testreport::PendingEdits {
+                    path: "/nowhere/document.uncommitted.json".into(),
+                    saved: Err("unread".to_owned()),
+                });
+            })
+            .unwrap();
+
+        let Err(err) = open(&session) else {
+            panic!("the editor opened over a pending saved copy");
+        };
+
+        assert!(err.to_string().contains("--restore-uncommitted"), "{err}");
     }
 
     #[test]

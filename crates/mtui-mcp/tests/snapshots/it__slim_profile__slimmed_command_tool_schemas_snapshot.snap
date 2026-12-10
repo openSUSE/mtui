@@ -832,7 +832,7 @@ expression: pretty
         },
         "discard_authored": {
           "default": false,
-          "description": "re-load an already-loaded template even though its report document holds edits that were never committed",
+          "description": "re-load an already-loaded template even though its report document holds edits that were never committed, and delete the uncommitted edits an earlier run saved for it",
           "type": "boolean"
         },
         "force_continue": {
@@ -843,6 +843,11 @@ expression: pretty
         "kernel": {
           "description": "OBS kernel/live-patch request review id, e.g. SUSE:Maintenance:1:1",
           "type": "string"
+        },
+        "restore_uncommitted": {
+          "default": false,
+          "description": "restore the uncommitted edits an earlier run saved for this template, when they were made on the server's current copy",
+          "type": "boolean"
         }
       },
       "type": "object"

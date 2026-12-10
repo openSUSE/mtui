@@ -62,6 +62,9 @@ tracing-subscriber.workspace = true
 serial_test.workspace = true
 # Temp scripts standing in for `$EDITOR` in the offline `edit`-spawn tests.
 tempfile = "3"
+# A mock TeReGen for the startup load that finds a saved copy.
+serde_json.workspace = true
+wiremock.workspace = true
 
 # `raise` delivers SIGHUP to the forwarder test; already in the tree via
 # `mtui-core`.

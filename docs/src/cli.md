@@ -1311,7 +1311,10 @@ Options:
           Load a stale checked-out template as-is, instead of aborting, once TeReGen has refused to regenerate it non-interactively.
 
       --discard-authored
-          re-load an already-loaded template even though its report document holds edits that were never committed
+          re-load an already-loaded template even though its report document holds edits that were never committed, and delete the uncommitted edits an earlier run saved for it
+
+      --restore-uncommitted
+          restore the uncommitted edits an earlier run saved for this template, when they were made on the server's current copy
 
   -h, --help
           Print help

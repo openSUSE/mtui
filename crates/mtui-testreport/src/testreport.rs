@@ -152,6 +152,18 @@ pub struct TestReportBase {
     /// `true` while [`document`](Self::document) holds authored edits that no
     /// `commit` has uploaded yet.
     pub document_dirty: bool,
+    /// A copy of uncommitted edits an earlier run saved, found at load and
+    /// neither restored nor discarded yet; while set the report reads as dirty
+    /// and `commit` refuses.
+    pub pending_uncommitted: Option<crate::uncommitted::PendingEdits>,
+    /// A saved copy found at load that another running mtui owns: not offered
+    /// for restore, never overwritten or deleted from here.
+    pub held_uncommitted: Option<crate::uncommitted::PendingEdits>,
+    /// Why removing the saved copy after a commit or refresh failed, for the
+    /// command to report.
+    pub uncommitted_delete_failed: Option<crate::uncommitted::DiscardError>,
+    /// The saved copy's sequence counter and lock.
+    pub(crate) uncommitted_disk: Arc<crate::uncommitted::SaveSlot>,
 }
 
 impl TestReportBase {
@@ -204,16 +216,55 @@ impl TestReportBase {
             document: None,
             document_etag: None,
             document_dirty: false,
+            pending_uncommitted: None,
+            held_uncommitted: None,
+            uncommitted_delete_failed: None,
+            uncommitted_disk: Arc::default(),
             schema_drift: None,
         }
     }
 
-    /// Records that `export` authored the pointers in `touched` onto the
-    /// document; an empty slice leaves the flag as it was.
-    pub fn mark_document_authored(&mut self, touched: &[&str]) {
-        if !touched.is_empty() {
-            self.document_dirty = true;
+    /// Records that the pointers in `touched` were authored onto the document
+    /// and saves it inline ([`save_uncommitted`](Self::save_uncommitted)); an
+    /// empty slice leaves the report as it was.
+    ///
+    /// Inline because its callers (the REPL `edit`, `export`,
+    /// `openqa_overview`, a reviewer record) write once per command, where one
+    /// fsync is noise; the MCP `report_*` tools write per call under the
+    /// session lock, so they take [`mark_document_authored_deferred`](Self::mark_document_authored_deferred)
+    /// and run the save after releasing it.
+    ///
+    /// # Errors
+    ///
+    /// Why the document was not saved; the edit stands in memory and is still
+    /// marked, and the failure is logged here too.
+    pub fn mark_document_authored(
+        &mut self,
+        touched: &[&str],
+    ) -> Result<(), crate::uncommitted::SaveError> {
+        self.mark_document_authored_deferred(touched)?
+            .map_or(Ok(()), |job| job.run().map(drop))
+            .inspect_err(|e| tracing::warn!(error = %e, "uncommitted document edits not saved"))
+    }
+
+    /// [`mark_document_authored`](Self::mark_document_authored) that hands back
+    /// the save for the caller to [run](crate::uncommitted::SaveJob::run) off
+    /// its locks.
+    ///
+    /// # Errors
+    ///
+    /// [`SaveError::Pending`](crate::uncommitted::SaveError::Pending) and
+    /// [`SaveError::Serialize`](crate::uncommitted::SaveError::Serialize); the
+    /// edit is still marked.
+    pub fn mark_document_authored_deferred(
+        &mut self,
+        touched: &[&str],
+    ) -> Result<Option<crate::uncommitted::SaveJob>, crate::uncommitted::SaveError> {
+        if touched.is_empty() {
+            return Ok(None);
         }
+        self.document_dirty = true;
+        self.prepare_save()
     }
 
     /// The working directory of the loaded report: the parent directory of
@@ -855,14 +906,14 @@ mod tests {
     #[test]
     fn mark_document_authored_ignores_an_empty_touch_list() {
         let mut base = TestReportBase::new(config());
-        base.mark_document_authored(&[]);
+        base.mark_document_authored(&[]).unwrap();
         assert!(!base.document_dirty);
     }
 
     #[test]
     fn mark_document_authored_sets_the_flag_when_something_was_touched() {
         let mut base = TestReportBase::new(config());
-        base.mark_document_authored(&["/testing/openqa"]);
+        base.mark_document_authored(&["/testing/openqa"]).unwrap();
         assert!(base.document_dirty);
     }
 

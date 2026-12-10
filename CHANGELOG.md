@@ -10,6 +10,36 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- Uncommitted report-document edits now survive the end of the process:
+  every write (the `report_*` tools, the REPL `edit`, `export`,
+  `openqa_overview`) saves the whole document, the ETag it was based on, the
+  time and the writing process to
+  `<template_dir>/<RRID>/document.uncommitted.json` (atomic, mode 0600). A
+  write that cannot be saved says so (`unsaved` in the MCP reply, a
+  `warning:` line in the REPL): the directory is another user's, or another
+  running mtui owns the copy, which an advisory lock beside it decides
+  (`regenerate --discard-authored` leaves such a copy too). mtui clears
+  group and other write bits on a report directory it owns, so umask 002
+  still saves; a copy that is not the user's own and private is not read
+  back. `commit`, and `checkout`/`unload`/`regenerate`/`load_template`
+  with `--discard-authored`, delete it. `load_template` of an RRID with a
+  saved copy says `uncommitted edits from <time> by <writer> found (<n>
+  sections: …)`, and the report reads as uncommitted (`approve`, `reject`
+  and `commit` refuse) until `--restore-uncommitted` restores it or
+  `--discard-authored` deletes it; meanwhile `report_*` writes, `edit`,
+  `export` and `openqa_overview --export` refuse. A copy made on an older
+  or unknown server copy is never restored: `--restore-uncommitted` fails,
+  naming the sections that differ, as it does when nothing can be restored.
+  `regenerate` refuses an RRID with a saved copy unless
+  `--discard-authored`, and now refuses an argument that does not parse as
+  an RRID before naming any path or sending a request. `mtui -a/-k` at
+  startup reports a saved copy as `load_template` does, and `approve`/`reject
+  --reviewer` over a pending copy is refused as that, not as a failed
+  TeReGen upload. `quit` names the saved copy holding the edits, or
+  says they were never saved to disk and are lost, and the MCP close logs
+  the same. **MCP schema note:** `load_template` gains the boolean
+  `restore_uncommitted`; the `report_*` write tools' descriptions now say
+  the edit is saved to disk and what `unsaved` means.
 - Operation locks and pool claims carry a lease, `lease=<instance>` as the
   comment's last word, renewed every `[lock] lease_age / 5` seconds by a
   `touch` on the host (new key, default 900; `0` turns leasing off). A lease

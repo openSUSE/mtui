@@ -1136,6 +1136,19 @@ impl Session {
         self.probe_report(rrid, false, |r| r.base().document_dirty)
     }
 
+    /// The path of the saved copy an earlier run left for the report loaded
+    /// under `rrid`, while it is neither restored nor discarded: `Some(None)`
+    /// when there is none, `None` when the entry is held elsewhere.
+    #[must_use]
+    pub(crate) fn pending_uncommitted(&self, rrid: &str) -> Option<Option<std::path::PathBuf>> {
+        self.probe_report(rrid, None, |r| {
+            r.base()
+                .pending_uncommitted
+                .as_ref()
+                .map(|p| p.path.clone())
+        })
+    }
+
     /// Runs `f` on the report loaded under `rrid`.
     ///
     /// Guard-aware: the active entry is read through its held guard, any other

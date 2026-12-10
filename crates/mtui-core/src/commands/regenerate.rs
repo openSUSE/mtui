@@ -13,7 +13,7 @@ use tracing::info;
 use crate::command::{Command, Scope};
 use crate::commands::apicall::teregen_client;
 use crate::commands::support::{
-    document_edits_guard, one_line, require_update, template_completion,
+    discard_saved_copy, document_edits_guard, one_line, require_update, template_completion,
 };
 use crate::error::{CommandError, CommandResult};
 use crate::session::{LoadStopped, Session};
@@ -139,8 +139,13 @@ impl Command for Regenerate {
 
         // Only the fallback goes through the "load first" guard; an explicit
         // RRID breaks the load/regenerate catch-22.
+        // Parsed before it names any path under the template directory.
         let rrid_str = match args.get_one::<String>("rrid") {
-            Some(rrid) => canonical_template_name(rrid),
+            Some(rrid) => UpdateID::parse(&canonical_template_name(rrid))
+                .map_err(|e| {
+                    CommandError::Other(format!("invalid RRID {:?}: {e}", one_line(rrid, Some(80))))
+                })?
+                .to_string(),
             None => require_update(session)?.to_string(),
         };
 
@@ -148,6 +153,7 @@ impl Command for Regenerate {
         // `has_tester_content` misses (`testing.openqa`-only authoring). Local
         // only, so it runs before the gate's server read.
         document_edits_guard(session, &rrid_str, discard_authored)?;
+        saved_edits_gate(session, &rrid_str, discard_authored)?;
 
         tester_content_gate(session, &rrid_str, discard_authored).await?;
 
@@ -164,6 +170,9 @@ impl Command for Regenerate {
                 force,
                 ignore_inconsistent,
             );
+            if discard_authored && matches!(result, Some(RegenRequest::Enqueued { .. })) {
+                discard_saved_edits(session, &rrid_str).await;
+            }
             return Ok(());
         }
 
@@ -215,6 +224,9 @@ impl Command for Regenerate {
             .display
             .println(&format!("Template for {rrid_str} regenerated — reloading"));
         let previously_active = session.templates.active_rrid().map(str::to_owned);
+        if discard_authored {
+            discard_saved_edits(session, &rrid_str).await;
+        }
         reload(session, &rrid_str, kernel).await?;
         // `repoints_active` leaves the reloaded RRID active unconditionally, so
         // announce it whenever that actually moved the pointer away from what
@@ -227,6 +239,79 @@ impl Command for Regenerate {
                 .println(&format!("{rrid_str} is now the active template"));
         }
         Ok(())
+    }
+}
+
+/// Refuses, unless `discard_authored`, to regenerate `rrid` while uncommitted
+/// edits an earlier run saved for it are on disk: the reload deletes the
+/// report's working directory with them.
+fn saved_edits_gate(
+    session: &Session,
+    rrid: &str,
+    discard_authored: bool,
+) -> Result<(), CommandError> {
+    let saved = mtui_testreport::uncommitted::file_in(&session.config.template_dir.join(rrid));
+    if discard_authored || !saved.is_file() {
+        return Ok(());
+    }
+    Err(CommandError::Other(format!(
+        "{rrid} has uncommitted edits saved in {}; load_template reports and restores them, \
+         or pass --discard-authored to regenerate anyway and delete them",
+        saved.display()
+    )))
+}
+
+/// Empties `trdir` except for the saved copy and its lock file, which another
+/// running mtui owns.
+async fn keep_only_the_held_copy(trdir: &std::path::Path) {
+    let keep = [
+        mtui_testreport::uncommitted::FILE_NAME,
+        mtui_testreport::uncommitted::LOCK_NAME,
+    ];
+    let Ok(mut entries) = tokio::fs::read_dir(trdir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if keep.iter().any(|k| entry.file_name() == *k) {
+            continue;
+        }
+        let path = entry.path();
+        let removed = match entry.file_type().await {
+            Ok(t) if t.is_dir() => tokio::fs::remove_dir_all(&path).await,
+            _ => tokio::fs::remove_file(&path).await,
+        };
+        if let Err(e) = removed {
+            info!(
+                "Could not remove stale {}: {e} (continuing)",
+                path.display()
+            );
+        }
+    }
+}
+
+/// Deletes `rrid`'s saved uncommitted edits once a regeneration was
+/// enqueued (`--no-wait`) or finished (before the reload): through the loaded
+/// report, which may hold the copy's lock, or else from disk. A copy another
+/// running mtui owns is left alone; that, and a failed delete, are printed.
+async fn discard_saved_edits(session: &mut Session, rrid: &str) {
+    let dir = session.config.template_dir.join(rrid);
+    let outcome = match discard_saved_copy(session, rrid).await {
+        Some((_, outcome)) => outcome,
+        None => {
+            let dir = dir.clone();
+            tokio::task::spawn_blocking(move || mtui_testreport::uncommitted::discard_at(&dir))
+                .await
+                .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+        }
+    };
+    match outcome {
+        Ok(mtui_testreport::Discarded::Held) => session.display.println(&format!(
+            "warning: the uncommitted edits in {} belong to another running mtui and were \
+             not deleted",
+            mtui_testreport::uncommitted::file_in(&dir).display()
+        )),
+        Ok(_) => {}
+        Err(e) => session.display.println(&format!("warning: {e}")),
     }
 }
 
@@ -334,9 +419,18 @@ async fn reload(session: &mut Session, rrid: &str, kernel_hint: bool) -> Command
         UpdateKind::Auto
     };
 
-    // Drop the stale checkout so the reload re-checks-out the new build.
+    // Drop the stale checkout so the reload re-checks-out the new build, but
+    // never a saved copy another running mtui owns, nor its lock.
     let trdir = session.config.template_dir.join(rrid);
-    if trdir.exists() {
+    let held = {
+        let trdir = trdir.clone();
+        tokio::task::spawn_blocking(move || mtui_testreport::uncommitted::held_by_other(&trdir))
+            .await
+            .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+    };
+    if trdir.exists() && held {
+        keep_only_the_held_copy(&trdir).await;
+    } else if trdir.exists() {
         match tokio::fs::remove_dir_all(&trdir).await {
             Ok(()) => info!("Removed stale checked out template {}", trdir.display()),
             Err(e) => info!(
@@ -1621,5 +1715,146 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(count(&server, "POST").await, 0);
+    }
+
+    /// `regenerate` and the uncommitted edits saved for its RRID.
+    mod saved_edits {
+        use crate::commands::saved_edits_testkit::*;
+
+        /// An RRID that does not parse names no path and sends nothing.
+        #[tokio::test]
+        async fn regenerate_refuses_a_path_or_a_non_rrid_before_anything() {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = MockServer::start().await;
+            let (mut session, _buf) = session_in(tmp.path(), &server);
+            session.config.teregen_api = server.uri();
+
+            for raw in ["../x", "not-an-rrid"] {
+                let args = matches(
+                    &crate::commands::Regenerate,
+                    &[raw, "--no-wait", "--discard-authored"],
+                );
+                let err = crate::commands::Regenerate
+                    .call(&mut session, &args)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(&err, CommandError::Other(m) if m.starts_with("invalid RRID")),
+                    "{raw}: {err:?}"
+                );
+            }
+            assert!(server.received_requests().await.unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn regenerate_refuses_an_unloaded_template_with_saved_edits() {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = serving().await;
+            edit_in_a_session_that_ends(tmp.path(), &server, None).await;
+            let (mut session, _buf) = session_in(tmp.path(), &server);
+
+            let args = matches(&crate::commands::Regenerate, &[RRID, "--no-wait"]);
+            let err = crate::commands::Regenerate
+                .call(&mut session, &args)
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::Other(m) if m.contains("uncommitted edits saved in")),
+                "{err:?}"
+            );
+            assert!(saved_file(tmp.path()).is_file());
+        }
+
+        #[tokio::test]
+        async fn regenerate_with_discard_leaves_a_copy_a_live_session_owns() {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = serving().await;
+            regeneration_accepted(&server).await;
+            let (mut owner, _owner_buf) = session_in(tmp.path(), &server);
+            load(&mut owner, &[]).await.unwrap();
+            owner
+                .with_report_mut(RRID, |r| r.base_mut().mark_document_authored(&["/comment"]))
+                .unwrap()
+                .expect("saved");
+            let before = std::fs::read(saved_file(tmp.path())).unwrap();
+            let (mut other, buf) = session_in(tmp.path(), &server);
+            other.config.teregen_api = server.uri();
+
+            let args = matches(&crate::commands::Regenerate, &[RRID, "--discard-authored"]);
+            crate::commands::Regenerate
+                .call(&mut other, &args)
+                .await
+                .unwrap();
+
+            assert_eq!(std::fs::read(saved_file(tmp.path())).unwrap(), before);
+            assert!(mtui_testreport::uncommitted::held_by_other(
+                &tmp.path().join(RRID)
+            ));
+            assert!(
+                buf.contents().contains("belong to another running mtui"),
+                "{}",
+                buf.contents()
+            );
+        }
+
+        /// TeReGen accepts a regeneration and, for the waiting path, reports it done.
+        async fn regeneration_accepted(server: &MockServer) {
+            Mock::given(method("POST"))
+                .and(path(format!("/reports/{RRID}/regenerate")))
+                .respond_with(
+                    ResponseTemplate::new(202).set_body_json(serde_json::json!({"job": 5})),
+                )
+                .expect(1)
+                .mount(server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!("/reports/{RRID}/status")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"minion_state": "finished"})),
+                )
+                .mount(server)
+                .await;
+        }
+
+        #[tokio::test]
+        async fn regenerate_with_discard_proceeds_and_deletes_the_copy() {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = serving().await;
+            regeneration_accepted(&server).await;
+            edit_in_a_session_that_ends(tmp.path(), &server, None).await;
+            let (mut session, _buf) = session_in(tmp.path(), &server);
+            session.config.teregen_api = server.uri();
+
+            let args = matches(&crate::commands::Regenerate, &[RRID, "--discard-authored"]);
+            crate::commands::Regenerate
+                .call(&mut session, &args)
+                .await
+                .unwrap();
+
+            assert!(!saved_file(tmp.path()).exists());
+        }
+
+        #[tokio::test]
+        async fn regenerate_no_wait_with_discard_deletes_the_copy() {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = serving().await;
+            regeneration_accepted(&server).await;
+            edit_in_a_session_that_ends(tmp.path(), &server, None).await;
+            let (mut session, _buf) = session_in(tmp.path(), &server);
+            session.config.teregen_api = server.uri();
+
+            let args = matches(
+                &crate::commands::Regenerate,
+                &[RRID, "--no-wait", "--discard-authored"],
+            );
+            crate::commands::Regenerate
+                .call(&mut session, &args)
+                .await
+                .unwrap();
+
+            assert!(!saved_file(tmp.path()).exists());
+        }
     }
 }

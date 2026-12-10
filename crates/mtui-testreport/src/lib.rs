@@ -16,6 +16,7 @@ pub mod products;
 pub mod reports;
 pub mod support;
 pub mod testreport;
+pub mod uncommitted;
 pub mod update_workflow;
 
 pub use authoring::auto::openqa_install_from_auto;
@@ -41,6 +42,10 @@ pub use reports::{NullReport, ObsReport, PiReport, SlReport};
 pub use support::{SystemInfo, atomic_write_file, detect_system};
 pub use testreport::{
     HashCheck, HostPackages, ReportOpenQA, SlackReviewMarker, TestReport, TestReportBase,
+};
+pub use uncommitted::{
+    DiscardError, Discarded, PendingEdits, RestoreError, Restored, SaveError, SaveJob, SavedEdits,
+    Writer, restore_uncommitted,
 };
 pub use update_workflow::{Diagnostic, UpdateError, UpdateOptions};
 

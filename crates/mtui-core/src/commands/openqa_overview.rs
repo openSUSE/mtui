@@ -7,8 +7,8 @@ use mtui_datasources::sanitize_url;
 
 use crate::command::{Command, Scope};
 use crate::commands::support::{
-    openqa_client_err, require_document, require_update, resolve_dashboard_key, session_http,
-    session_openqa_transport, template_completion,
+    openqa_client_err, pending_edits_guard, require_document, require_update,
+    resolve_dashboard_key, session_http, session_openqa_transport, template_completion,
 };
 use crate::display::sanitize_line;
 use crate::error::{CommandError, CommandResult};
@@ -162,6 +162,7 @@ impl Command for OpenQAOverview {
         let rrid = require_update(session)?;
         if args.get_flag("export") {
             require_document(session)?;
+            pending_edits_guard(session, &rrid.to_string())?;
         }
 
         if args.get_flag("no_fetch") {
@@ -477,9 +478,17 @@ fn export_to_testreport(
     overview: &oqa::OpenQAOverviewResult,
 ) -> CommandResult {
     let base = session.metadata_mut().base_mut();
+    if base.pending_uncommitted.is_some() {
+        session.display.println("nothing to export");
+        return Ok(());
+    }
     let touched =
         mtui_testreport::author_export(&mut base.document, None, None, &[], Some(overview), None);
-    base.mark_document_authored(&touched);
+    if let Err(e) = base.mark_document_authored(&touched) {
+        session
+            .display
+            .println(&format!("warning: edits held in memory only: {e}"));
+    }
     let msg = if touched.is_empty() {
         "nothing to export".to_owned()
     } else {
@@ -868,6 +877,58 @@ mod tests {
         assert!(session.metadata().base().document_dirty);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_export_that_cannot_be_kept_on_disk_warns() {
+        use wiremock::matchers::{method, path_regex, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/api/incident_settings/.*$"))
+            .and(query_param("project", "SUSE:Maintenance:1"))
+            .and(query_param("type", "smelt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"settings": {"BUILD": "20260101-1", "DISTRI": "sle", "VERSION": "15-SP5"}}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "JobGroups": [], "jobs": []
+            })))
+            .mount(&server)
+            .await;
+        let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(mtui_testreport::uncommitted::LOCK_NAME)).unwrap();
+        let base = session.metadata_mut().base_mut();
+        base.document = Some(maintenance_document());
+        base.path = Some(tmp.path().join("log"));
+
+        let uri = server.uri();
+        let args = matches(
+            &OpenQAOverview,
+            &[
+                "--export",
+                "--url-dashboard-qam",
+                &uri,
+                "--url-openqa",
+                &uri,
+                "--url-qam",
+                &uri,
+            ],
+        );
+        OpenQAOverview.call(&mut session, &args).await.unwrap();
+
+        let out = buf.contents();
+        assert!(
+            out.contains("warning: edits held in memory only: ")
+                && out.contains("document: testing.openqa updated"),
+            "{out}"
+        );
+    }
+
     /// The configured openQA and QAM URLs may carry credentials; neither the
     /// printed rows nor the rows `--export` writes into the document carry them.
     /// The version URL is built on the openQA client's base URL, the build-check
@@ -1165,6 +1226,32 @@ mod tests {
         assert!(session.metadata().openqa().overview.is_none());
     }
 
+    /// Behind the command's own refusal, the export itself leaves a report with
+    /// a pending saved copy alone.
+    #[tokio::test]
+    async fn the_export_leaves_a_pending_report_untouched() {
+        let (mut session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        let base = session.metadata_mut().base_mut();
+        base.document = Some(maintenance_document());
+        base.pending_uncommitted = Some(mtui_testreport::PendingEdits {
+            path: "/nowhere/document.uncommitted.json".into(),
+            saved: Err("unread".to_owned()),
+        });
+        let before = base.document.clone();
+        let overview = oqa::OpenQAOverviewResult {
+            single_incidents: vec![oqa::VersionResult {
+                version: "15-SP6".to_owned(),
+                status: "passed".to_owned(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        export_to_testreport(&mut session, &overview).unwrap();
+
+        assert_eq!(session.metadata().base().document, before);
+    }
+
     /// The export never reads or creates a `log` file,
     /// and authors the rows under `testing.openqa.extra`.
     #[tokio::test]
@@ -1360,5 +1447,35 @@ mod tests {
             written.contains("15-SP000") && written.contains("15-SP149"),
             "{written}"
         );
+    }
+
+    /// `openqa_overview --export` while a saved copy is pending.
+    mod saved_edits {
+        use crate::commands::saved_edits_testkit::*;
+
+        #[tokio::test]
+        async fn openqa_overview_export_is_refused_while_a_copy_is_pending() {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = serving().await;
+            edit_in_a_session_that_ends(tmp.path(), &server, None).await;
+            let (mut session, _buf) = session_in(tmp.path(), &server);
+            session.config.openqa_instance = server.uri();
+            session.config.qem_dashboard_api = server.uri();
+            session.config.reports_url = server.uri();
+            load(&mut session, &[]).await.unwrap();
+            let before = document(&session);
+
+            let args = matches(&crate::commands::OpenQAOverview, &["--export"]);
+            let err = crate::commands::OpenQAOverview
+                .call(&mut session, &args)
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::Other(m) if m.contains("--restore-uncommitted")),
+                "{err:?}"
+            );
+            assert_eq!(document(&session), before);
+        }
     }
 }

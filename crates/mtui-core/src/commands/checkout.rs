@@ -73,6 +73,9 @@ async fn refresh_step(
     let outcome = refresh_document(session.metadata_mut(), client, force)
         .await
         .map_err(|e| CommandError::Other(e.to_string()))?;
+    if let Some(line) = super::support::delete_failure_line(session, "refreshed, but ") {
+        session.display.println(&line);
+    }
     let line = match outcome {
         Refreshed::Unchanged => format!(
             "document unchanged (etag {})",

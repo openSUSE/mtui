@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 
 use crate::command::{Command, Scope};
-use crate::commands::support::{document_edits_guard, leftover_notices};
+use crate::commands::support::{discard_saved_copy, document_edits_guard, leftover_notices};
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
 use crate::template_registry::RemoveReport;
@@ -83,7 +83,14 @@ impl Command for Unload {
         if !session.templates.contains(&rrid) {
             return Err(CommandError::TemplateNotLoaded(rrid));
         }
-        document_edits_guard(session, &rrid, args.get_flag("discard_authored"))?;
+        let discard = args.get_flag("discard_authored");
+        document_edits_guard(session, &rrid, discard)?;
+        // Through the report, which holds the saved copy's lock if it owns one.
+        let discarded = if discard {
+            discard_saved_copy(session, &rrid).await
+        } else {
+            None
+        };
         // `remove` locks the target entry to tear it down, self-deadlocking when
         // that is the entry this session's guard holds. The registry pointer is
         // left alone, so `remove` still promotes the survivor.
@@ -94,6 +101,17 @@ impl Command for Unload {
         // another call holds past the budget is refused and stays loaded.
         let removed = session.templates.remove(&rrid).await?;
         session.forget_detached_logs(&rrid);
+        match discarded {
+            Some((_, Err(e))) => session.display.println(&format!("warning: {e}")),
+            Some((Some(path), Ok(mtui_testreport::Discarded::Held))) => {
+                session.display.println(&format!(
+                    "warning: the uncommitted edits in {} belong to another running mtui and \
+                     were not deleted",
+                    path.display()
+                ));
+            }
+            _ => {}
+        }
         for (host, err) in &removed.failed {
             tracing::warn!("failed to disconnect from {host}: {err}");
         }
@@ -382,5 +400,63 @@ mod tests {
         let (session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
         let candidates = Unload.complete(&session, "--d", "unload --d");
         assert_eq!(candidates, vec!["--discard-authored".to_owned()]);
+    }
+
+    /// `unload` and `checkout` with `--discard-authored` and the saved copy.
+    mod saved_edits {
+        use crate::commands::saved_edits_testkit::*;
+
+        #[tokio::test]
+        async fn checkout_and_unload_with_discard_delete_the_copy() {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = serving().await;
+            let (mut session, _buf) = session_in(tmp.path(), &server);
+            load(&mut session, &[]).await.unwrap();
+            let mark = |session: &mut Session| {
+                session
+                    .with_report_mut(RRID, |r| r.base_mut().mark_document_authored(&["/comment"]))
+                    .unwrap()
+                    .expect("saved");
+            };
+
+            mark(&mut session);
+            assert!(saved_file(tmp.path()).is_file());
+            let args = matches(&crate::commands::Checkout, &["--discard-authored"]);
+            crate::commands::Checkout
+                .call(&mut session, &args)
+                .await
+                .unwrap();
+            assert!(!saved_file(tmp.path()).exists(), "checkout");
+
+            mark(&mut session);
+            let args = matches(&crate::commands::Unload, &[RRID, "--discard-authored"]);
+            crate::commands::Unload
+                .call(&mut session, &args)
+                .await
+                .unwrap();
+            assert!(!saved_file(tmp.path()).exists(), "unload");
+        }
+
+        #[tokio::test]
+        async fn unload_reports_a_failed_delete() {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = serving().await;
+            let path_ = saved_file(tmp.path());
+            std::fs::create_dir_all(path_.join("keep")).unwrap();
+            let (mut session, buf) = session_in(tmp.path(), &server);
+            load(&mut session, &[]).await.unwrap();
+
+            let args = matches(&crate::commands::Unload, &[RRID, "--discard-authored"]);
+            crate::commands::Unload
+                .call(&mut session, &args)
+                .await
+                .unwrap();
+
+            let want = format!(
+                "warning: could not delete the saved edits in {}",
+                path_.display()
+            );
+            assert!(buf.contents().contains(&want), "{}", buf.contents());
+        }
     }
 }

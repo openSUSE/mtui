@@ -100,7 +100,12 @@ report schema as you edit it, and `Ctrl-S` re-checks the whole document; a refus
 leaves the editor open on the offending field.
 
 A save marks the document as edited but not uploaded — `commit` uploads it, and
-`unload`/`regenerate` refuse to drop it without `--discard-authored`. `regenerate` also
+`unload`/`regenerate` refuse to drop it without `--discard-authored`. The edited
+document is also saved to `<template_dir>/<RRID>/document.uncommitted.json`, so it
+survives the end of mtui: the next `load_template` of that RRID reports it, and
+`--restore-uncommitted` brings it back while the server's copy is unchanged. While
+such a copy waits, `edit`, `export` and `openqa_overview --export` refuse, and a copy
+another running mtui owns is never offered, overwritten or deleted. `regenerate` also
 looks at the server's copy: in the REPL it asks before discarding tester content found
 there or in the loaded document, and over MCP it refuses. `export` keeps the verdicts
 and comments you entered under `testing.install` and `testing.regression`; it rewrites
