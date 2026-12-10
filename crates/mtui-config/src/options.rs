@@ -358,6 +358,7 @@ pub(crate) struct ConnectionSection {
     pub reboot_retries: Option<u64>,
     pub max_parallel: Option<u64>,
     pub max_oqa_parallel: Option<u64>,
+    pub probe_timeout: Option<u64>,
     pub ssh_strict_host_key_checking: Option<String>,
 }
 
@@ -534,6 +535,7 @@ impl RawConfig {
         take!(connection, reboot_retries);
         take!(connection, max_parallel);
         take!(connection, max_oqa_parallel);
+        take!(connection, probe_timeout);
         take!(connection, ssh_strict_host_key_checking);
         take!(refhosts, resolvers);
         take!(refhosts, https_uri);
@@ -623,6 +625,9 @@ pub struct Config {
     /// (per-version, group×version and per-log fan-out). Kept below
     /// [`Self::max_parallel`] to stay polite toward the shared hosts.
     pub max_oqa_parallel: u64,
+    /// Wall-clock budget, in seconds, for a whole `list_refhosts --free`
+    /// probe; hosts not read by then are reported `unknown`.
+    pub probe_timeout: u64,
     /// SSH host-key checking policy (`auto_add`, `warn`, `reject`).
     pub ssh_strict_host_key_checking: String,
 
@@ -811,6 +816,7 @@ impl Default for Config {
             reboot_retries: default_reboot_retries(),
             max_parallel: default_max_parallel(),
             max_oqa_parallel: default_max_oqa_parallel(),
+            probe_timeout: 30,
             ssh_strict_host_key_checking: default_ssh_strict_host_key_checking(),
             refhosts_resolvers: default_refhosts_resolvers(),
             refhosts_https_uri: default_refhosts_https_uri(),
@@ -949,6 +955,11 @@ impl Config {
                 raw.connection.max_oqa_parallel,
                 "max_oqa_parallel",
                 d.max_oqa_parallel
+            ),
+            probe_timeout: validated_positive!(
+                raw.connection.probe_timeout,
+                "probe_timeout",
+                d.probe_timeout
             ),
             ssh_strict_host_key_checking: raw
                 .connection
@@ -1118,6 +1129,7 @@ pub(crate) mod tests {
         assert_eq!(c.reboot_retries, 10);
         assert_eq!(c.max_parallel, 50);
         assert_eq!(c.max_oqa_parallel, 8);
+        assert_eq!(c.probe_timeout, 30);
         assert_eq!(c.refhosts_https_expiration, 3600 * 12);
         assert_eq!(c.ssl_verify, SslVerify::Enabled);
         assert_eq!(c.ssh_strict_host_key_checking, "auto_add");
@@ -1574,6 +1586,7 @@ pub(crate) mod tests {
         raw.connection.reboot_retries = Some(5);
         raw.connection.max_parallel = Some(8);
         raw.connection.max_oqa_parallel = Some(3);
+        raw.connection.probe_timeout = Some(12);
         raw.url.bugzilla = Some("https://bugzilla.example.com".to_owned());
         let c = Config::from_raw(raw);
         assert_eq!(c.connection_timeout, 450);
@@ -1582,6 +1595,7 @@ pub(crate) mod tests {
         assert_eq!(c.reboot_retries, 5);
         assert_eq!(c.max_parallel, 8);
         assert_eq!(c.max_oqa_parallel, 3);
+        assert_eq!(c.probe_timeout, 12);
         assert_eq!(c.bugzilla_url, "https://bugzilla.example.com");
         assert_eq!(c.reports_url, "https://qam.suse.de/testreports");
     }
@@ -1695,6 +1709,7 @@ pub(crate) mod tests {
             reboot_retries = 0
             max_parallel = 0
             max_oqa_parallel = 0
+            probe_timeout = 0
             [refhosts]
             https_expiration = 0
             [lock]
@@ -1714,6 +1729,7 @@ pub(crate) mod tests {
         assert_eq!(c.reboot_retries, d.reboot_retries);
         assert_eq!(c.max_parallel, d.max_parallel);
         assert_eq!(c.max_oqa_parallel, d.max_oqa_parallel);
+        assert_eq!(c.probe_timeout, d.probe_timeout);
         assert_eq!(c.refhosts_https_expiration, d.refhosts_https_expiration);
         assert_eq!(c.lock_wait_poll, d.lock_wait_poll);
         assert_eq!(c.mcp_session_cap, d.mcp_session_cap);

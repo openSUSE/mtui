@@ -26,6 +26,7 @@ use mtui_types::Host;
 use mtui_types::enums::TargetState;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
@@ -446,6 +447,18 @@ impl Command for ListRefhosts {
     }
 
     async fn call(&self, session: &mut Session, args: &ArgMatches) -> CommandResult {
+        self.call_with(session, args, ssh_target).await
+    }
+}
+
+impl ListRefhosts {
+    /// [`Command::call`] with the probe's [`Connector`] injected.
+    async fn call_with(
+        &self,
+        session: &mut Session,
+        args: &ArgMatches,
+        connect: Connector,
+    ) -> CommandResult {
         let config = session.config.clone();
 
         let factory = RefhostsFactory::production(
@@ -506,8 +519,15 @@ impl Command for ListRefhosts {
         };
         let window_dropped = matched_total.saturating_sub(windowed.len());
 
+        let mut cutoff = None;
         if free && !windowed.is_empty() {
-            probe_locks(&ProbeConfig::new(&config), &mut windowed).await;
+            cutoff = probe_locks(
+                &ProbeConfig::new(&config),
+                &mut windowed,
+                connect,
+                &session.cancel_token(),
+            )
+            .await;
         }
 
         // Row budget backstops the whole-inventory dump: head+tail+anomalies, exact-deduped.
@@ -554,7 +574,7 @@ impl Command for ListRefhosts {
                     REFHOSTS_HINT,
                 )
             });
-            let probe_meta_opt = probe_needed.then(|| probe_meta(probed_len, matched_total));
+            let probe_meta_opt = probe_json(probe_needed, cutoff, probed_len, matched_total);
             if trunc_meta.is_some() || probe_meta_opt.is_some() {
                 let rows: Vec<Value> = crushed.kept.iter().map(Record::to_json).collect();
                 session
@@ -563,11 +583,14 @@ impl Command for ListRefhosts {
             } else {
                 session.display.println(&render_json(&crushed.kept));
             }
-            return Ok(());
+            return outcome(cutoff);
         }
         if crushed.kept.is_empty() {
             session.display.println("no refhosts match");
-            return Ok(());
+            return outcome(cutoff);
+        }
+        if let Some(c) = cutoff {
+            session.display.println(&c.notice());
         }
         session.display.println(&render_table(
             &crushed.kept,
@@ -582,13 +605,44 @@ impl Command for ListRefhosts {
         if let Some(note) = probe_note {
             session.display.println(&note);
         }
-        Ok(())
+        outcome(cutoff)
+    }
+}
+
+/// The `--json` `probe` object: the window's `probed`/`total` when it cut the
+/// probe, plus the cutoff's keys when the probe stopped early.
+fn probe_json(
+    window_cut: bool,
+    cutoff: Option<Cutoff>,
+    probed: usize,
+    total: usize,
+) -> Option<Value> {
+    if !window_cut && cutoff.is_none() {
+        return None;
+    }
+    let mut probe = probe_meta(probed, total);
+    if let Some(c) = cutoff {
+        c.add_meta(&mut probe);
+    }
+    Some(probe)
+}
+
+/// A cancelled probe fails the call, after its rows were printed; a deadline
+/// cut still lists.
+fn outcome(cutoff: Option<Cutoff>) -> CommandResult {
+    match cutoff {
+        Some(c) if c.stop == ProbeStop::Cancelled => Err(CommandError::Cancelled(format!(
+            "list_refhosts --free stopped with {} of {} hosts unresolved",
+            c.unresolved, c.probed
+        ))),
+        _ => Ok(()),
     }
 }
 
 /// A `Config` that provably cannot reap: the only constructor clears both
 /// reap flags, so a `--free` survey cannot force-remove another tester's
-/// operation lock or pool claim just for listing the host (#573).
+/// operation lock or pool claim just for listing the host (#573). It also caps
+/// the connect budget at [`PROBE_CONNECT_SECS`].
 mod probe_config {
     pub(super) struct ProbeConfig(mtui_config::Config);
 
@@ -597,15 +651,82 @@ mod probe_config {
             let mut config = config.clone();
             config.lock_reap_stale = false;
             config.pool_reap_stale = false;
+            config.connect_timeout = config.connect_timeout.min(super::PROBE_CONNECT_SECS);
             Self(config)
         }
 
         pub(super) fn get(&self) -> &mtui_config::Config {
             &self.0
         }
+
+        /// The whole probe's budget, `[connection] probe_timeout`.
+        pub(super) fn deadline(&self) -> std::time::Duration {
+            std::time::Duration::from_secs(self.0.probe_timeout)
+        }
     }
 }
 use probe_config::ProbeConfig;
+
+/// A `--free` probe's per-host connect budget, in seconds, when below
+/// `[connection] connect_timeout`: a survey reports a slow host, it does not wait on it.
+const PROBE_CONNECT_SECS: u64 = 10;
+
+/// Why a `--free` probe stopped before every host answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeStop {
+    /// `[connection] probe_timeout` (seconds) ran out.
+    Deadline(u64),
+    /// The session's cancel token fired.
+    Cancelled,
+}
+
+/// A `--free` probe that stopped early: why, and how many of its `probed`
+/// hosts it left `unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cutoff {
+    stop: ProbeStop,
+    unresolved: usize,
+    probed: usize,
+}
+
+impl Cutoff {
+    /// The warning printed above the table.
+    fn notice(self) -> String {
+        let why = match self.stop {
+            ProbeStop::Deadline(secs) => {
+                format!("hit its {secs}s deadline ([connection] probe_timeout)")
+            }
+            ProbeStop::Cancelled => "was cancelled".to_owned(),
+        };
+        format!(
+            "warning: the --free probe {why}: {} of {} hosts unresolved, shown as unknown",
+            self.unresolved, self.probed
+        )
+    }
+
+    /// Adds `stopped`, `unresolved` and, for a deadline, `deadline_secs` to
+    /// the `--json` `probe` object.
+    fn add_meta(self, probe: &mut Value) {
+        let stopped = match self.stop {
+            ProbeStop::Deadline(secs) => {
+                probe["deadline_secs"] = json!(secs);
+                "deadline"
+            }
+            ProbeStop::Cancelled => "cancelled",
+        };
+        probe["stopped"] = json!(stopped);
+        probe["unresolved"] = json!(self.unresolved);
+    }
+}
+
+/// Builds the not-yet-connected [`Target`] a `--free` probe reads one host
+/// through; a seam so tests probe mock connections.
+type Connector = fn(&mtui_config::Config, &str) -> Target;
+
+/// The production [`Connector`]: a real SSH target.
+fn ssh_target(config: &mtui_config::Config, name: &str) -> Target {
+    Target::new(config, name.to_owned(), TargetState::Enabled)
+}
 
 /// What a `--free` probe learned about one host: the lock label and the held
 /// operation lock and pool claim, if any.
@@ -639,8 +760,16 @@ async fn probe_state(target: &mut Target, host: &str) -> Probe {
 /// another tester's lock just for being listed.
 ///
 /// The only on-wire part of the command; failures are swallowed per host so one
-/// dead host never aborts the listing.
-async fn probe_locks(config: &ProbeConfig, records: &mut [Record]) {
+/// dead host never aborts the listing. Each host gets one connect attempt
+/// ([`Target::dial`]), and the whole fan-out stops at [`ProbeConfig::deadline`]
+/// or on `cancel`: hosts not read by then are `unknown`, and the returned
+/// [`Cutoff`] says so.
+async fn probe_locks(
+    config: &ProbeConfig,
+    records: &mut [Record],
+    connect: Connector,
+    cancel: &CancellationToken,
+) -> Option<Cutoff> {
     // Caps peak concurrent connections on large inventories: one task per
     // record, but at most `[connection] max_parallel` connecting at once.
     let bound = (config.get().max_parallel as usize).max(1);
@@ -653,26 +782,49 @@ async fn probe_locks(config: &ProbeConfig, records: &mut [Record]) {
         set.spawn(async move {
             // Held for the task's lifetime, so at most `bound` probes run.
             let _permit = sem.acquire_owned().await.expect("semaphore is not closed");
-            let mut target = Target::new(&config, name.clone(), TargetState::Enabled);
-            let probe = match target.connect().await {
+            let mut target = connect(&config, &name);
+            let probe = match target.dial().await {
                 Ok(()) => probe_state(&mut target, &name).await,
                 Err(_) => ("unreachable".to_owned(), None, None),
             };
             (name, probe)
         });
     }
+    let deadline = tokio::time::sleep(config.deadline());
+    tokio::pin!(deadline);
     let mut states = std::collections::HashMap::new();
-    while let Some(res) = set.join_next().await {
-        if let Ok((name, probe)) = res {
-            states.insert(name, probe);
+    let stop = loop {
+        tokio::select! {
+            biased;
+            res = set.join_next() => match res {
+                Some(Ok((name, probe))) => {
+                    states.insert(name, probe);
+                }
+                Some(Err(_)) => {}
+                None => break None,
+            },
+            () = &mut deadline => break Some(ProbeStop::Deadline(config.get().probe_timeout)),
+            () = cancel.cancelled() => break Some(ProbeStop::Cancelled),
         }
-    }
+    };
+    // Aborting a straggler drops its target and with it the connection; a
+    // probe takes no lock, so there is nothing to release.
+    set.abort_all();
+    let mut unresolved = 0;
     for r in records.iter_mut() {
         match states.get(&r.name).cloned() {
             Some(probe) => apply_probe(r, probe),
-            None => r.lock = Some("unknown".to_owned()),
+            None => {
+                r.lock = Some("unknown".to_owned());
+                unresolved += 1;
+            }
         }
     }
+    stop.filter(|_| unresolved > 0).map(|stop| Cutoff {
+        stop,
+        unresolved,
+        probed: records.len(),
+    })
 }
 
 /// Records a [`probe_state`] result on its row; the pool RRID is the claim's
@@ -1610,5 +1762,231 @@ default:
         assert_eq!(obj["rows"].as_array().unwrap().len(), 10, "{out}");
         assert!(!out.contains("…[truncated"), "{out}");
         assert!(!out.contains("…[probed"), "{out}");
+    }
+
+    /// Every mock connection [`mock_target`] built for a host named `seen-*`,
+    /// with the connect budget its config carried.
+    static SEEN_HANDLES: std::sync::Mutex<Vec<(String, u64, mtui_hosts::MockConnection)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// A [`Connector`] over mock connections, by host-name marker: `locked`
+    /// holds an operation lock, `hang` never answers, `badprod` has a product
+    /// file no system parse can read, anything else is free.
+    fn mock_target(config: &mtui_config::Config, name: &str) -> Target {
+        use mtui_hosts::{MockConnection, TARGET_LOCK_PATH};
+        let mut conn = MockConnection::new(name);
+        if name.contains("hang") {
+            conn = conn.with_sftp_session_delay(std::time::Duration::from_secs(86_400));
+        }
+        if name.contains("badprod") {
+            conn = conn
+                .with_listing("/etc/products.d", ["SLES.prod"])
+                .with_link("/etc/products.d/baseproduct", "SLES.prod")
+                .with_file(
+                    "/etc/products.d/SLES.prod",
+                    b"<product><name>x</product>".to_vec(),
+                );
+        }
+        if name.starts_with("seen-") {
+            SEEN_HANDLES.lock().unwrap().push((
+                name.to_owned(),
+                config.connect_timeout,
+                conn.clone(),
+            ));
+        }
+        if name.contains("locked") {
+            conn = conn.with_file(TARGET_LOCK_PATH, b"1700000000:alice:4242:busy".to_vec());
+        }
+        Target::with_connection_and_config(config, name, TargetState::Enabled, Box::new(conn))
+    }
+
+    fn records(names: &[&str]) -> Vec<Record> {
+        names
+            .iter()
+            .map(|name| Record {
+                name: (*name).to_owned(),
+                arch: "x86_64".to_owned(),
+                product: "sles".to_owned(),
+                version: "15-6".to_owned(),
+                addons: vec![],
+                slot: None,
+                lock: None,
+                pool: None,
+                lock_holder: None,
+                pool_holder: None,
+            })
+            .collect()
+    }
+
+    fn locks(records: &[Record]) -> Vec<(&str, Option<&str>)> {
+        records
+            .iter()
+            .map(|r| (r.name.as_str(), r.lock.as_deref()))
+            .collect()
+    }
+
+    fn fleet_yaml(names: &[&str]) -> String {
+        let mut yaml = String::from("default:\n");
+        for name in names {
+            yaml.push_str(&format!(
+                "  - name: {name}\n    arch: x86_64\n    product:\n      name: sles\n      version:\n        major: 15\n        minor: 6\n"
+            ));
+        }
+        yaml
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_host_is_unknown_once_the_deadline_passes() {
+        let mut config = mtui_config::Config::default();
+        config.probe_timeout = 5;
+        let mut recs = records(&["free-a", "hang-b", "locked-c"]);
+        let start = tokio::time::Instant::now();
+        let cutoff = probe_locks(
+            &ProbeConfig::new(&config),
+            &mut recs,
+            mock_target,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(5));
+        assert_eq!(
+            locks(&recs),
+            vec![
+                ("free-a", Some("free")),
+                ("hang-b", Some("unknown")),
+                ("locked-c", Some("locked")),
+            ]
+        );
+        assert_eq!(
+            cutoff,
+            Some(Cutoff {
+                stop: ProbeStop::Deadline(5),
+                unresolved: 1,
+                probed: 3,
+            })
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_stops_the_probe_before_its_deadline() {
+        let config = mtui_config::Config::default();
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            stop.cancel();
+        });
+        let mut recs = records(&["free-a", "hang-b"]);
+        let start = tokio::time::Instant::now();
+        let cutoff = probe_locks(&ProbeConfig::new(&config), &mut recs, mock_target, &cancel).await;
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(1));
+        assert_eq!(
+            locks(&recs),
+            vec![("free-a", Some("free")), ("hang-b", Some("unknown"))]
+        );
+        let cutoff = cutoff.expect("cancelled with a host unresolved");
+        assert_eq!(cutoff.stop, ProbeStop::Cancelled);
+        let err = outcome(Some(cutoff)).expect_err("a cancel is not a success");
+        assert_eq!(
+            err.to_string(),
+            "cancelled: list_refhosts --free stopped with 1 of 2 hosts unresolved"
+        );
+        let deadline = Cutoff {
+            stop: ProbeStop::Deadline(30),
+            ..cutoff
+        };
+        assert!(outcome(Some(deadline)).is_ok(), "a deadline still lists");
+        assert!(outcome(None).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn host_listing_names_a_deadline_cut_first_and_in_json() {
+        use crate::commands::testkit::matches;
+        let (mut session, buf, _dir) =
+            session_with_refhosts_file(&fleet_yaml(&["free-a", "hang-b"]));
+        for argv in [&["--free"][..], &["--free", "--json"][..]] {
+            let args = matches(&ListRefhosts, argv);
+            ListRefhosts
+                .call_with(&mut session, &args, mock_target)
+                .await
+                .expect("a deadline cut still lists");
+        }
+        let out = buf.contents();
+        assert!(
+            out.starts_with(
+                "warning: the --free probe hit its 30s deadline ([connection] probe_timeout): \
+                 1 of 2 hosts unresolved, shown as unknown\n"
+            ),
+            "{out}"
+        );
+        let json = &out[out.find("\n{").expect("a JSON envelope follows the table") + 1..];
+        let env: Value = serde_json::from_str(json.trim()).unwrap();
+        assert_eq!(
+            env["probe"],
+            json!({"probed": 2, "total": 2, "stopped": "deadline", "deadline_secs": 30,
+                   "unresolved": 1})
+        );
+        assert_eq!(env["rows"][1]["lock"], "unknown", "{json}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_dials_once_and_skips_the_session_setup_parse() {
+        use mtui_hosts::MockSftpOp;
+        let config = mtui_config::Config::default();
+        let mut recs = records(&["seen-badprod-1"]);
+        probe_locks(
+            &ProbeConfig::new(&config),
+            &mut recs,
+            mock_target,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(locks(&recs), vec![("seen-badprod-1", Some("free"))]);
+        let seen: Vec<_> = SEEN_HANDLES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, ..)| name == "seen-badprod-1")
+            .cloned()
+            .collect();
+        assert_eq!(seen.len(), 1, "one target per host");
+        let parses = seen[0]
+            .2
+            .sftp_ops()
+            .into_iter()
+            .filter(|op| *op == MockSftpOp::Listdir("/etc/products.d".into()))
+            .count();
+        assert_eq!(
+            parses, 0,
+            "a survey runs no system parse, so no parse retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_caps_the_connect_budget_below_the_session_one() {
+        let mut config = mtui_config::Config::default();
+        config.connect_timeout = 60;
+        let mut recs = records(&["seen-budget-1"]);
+        probe_locks(
+            &ProbeConfig::new(&config),
+            &mut recs,
+            mock_target,
+            &CancellationToken::new(),
+        )
+        .await;
+        let budgets: Vec<u64> = SEEN_HANDLES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, ..)| name == "seen-budget-1")
+            .map(|(_, secs, _)| *secs)
+            .collect();
+        assert_eq!(budgets, vec![PROBE_CONNECT_SECS]);
+        config.connect_timeout = 3;
+        assert_eq!(ProbeConfig::new(&config).get().connect_timeout, 3);
+        assert_eq!(
+            config.connect_timeout, 3,
+            "the session's config is untouched"
+        );
     }
 }

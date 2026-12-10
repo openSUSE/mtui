@@ -58,7 +58,8 @@ config set max_parallel 8
 `config` addresses options by flattened attribute names — `session_user`,
 `refhosts_*`, `openqa_instance*`, `target_tempdir`, `lock_*`, `slack_*`, and so
 on — rather than by `[section]` key. `config show` lists 38 attributes and
-omits `max_oqa_parallel`, the `[mcp]` table and the `[obs]` table.
+omits `max_oqa_parallel`, `probe_timeout`, the `[mcp]` table and the
+`[obs]` table.
 `template_dir`, `install_logs`, `refhosts_path` and `target_tempdir` can be
 shown but not `set`.
 
@@ -90,6 +91,7 @@ Defaults below are the built-in values.
 | `reboot_retries` | int (>0) | `10` | Number of post-reboot reconnect attempts beyond the first. With the defaults this gives a rebooting host up to ~12.7 minutes to come back. |
 | `max_parallel` | int (>0) | `50` | Max hosts to fan out to concurrently (SSH/SFTP/lock/connect batches). |
 | `max_oqa_parallel` | int (>0) | `8` | Max concurrent openQA/QAM HTTP requests in the overview search (kept low to be polite to shared hosts). |
+| `probe_timeout` | seconds (>0) | `30` | Wall-clock budget for one whole `list_refhosts --free` probe. Hosts not read by then are reported `unknown`, and the output says how many. Each host gets one connect attempt, with a budget of `connect_timeout` but at most 10 s. |
 | `ssh_strict_host_key_checking` | string | `auto_add` | SSH host-key checking policy: `auto_add`, `warn` or `reject`. An unknown value falls back to `auto_add` with a warning. |
 
 > **SSH is pubkey-only by design.** mtui authenticates from the SSH agent or
