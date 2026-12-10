@@ -11,7 +11,7 @@ use mtui_datasources::teregen::{
 };
 use mtui_testreport::{CollectError, install_log_names, is_install_log_name};
 use mtui_types::Workflow;
-use mtui_types::hostlog::Build;
+use mtui_types::hostlog::{Build, CommandLog, HostLog};
 use mtui_types::report_document::check::{
     Finding, FindingCode, Tally, check, host_unaccounted_findings, install_log_finding,
 };
@@ -537,6 +537,7 @@ fn protocol_findings(
     let mut builds: BTreeMap<&str, Vec<Option<Build>>> = BTreeMap::new();
     let mut by_host: BTreeMap<&str, Vec<&QuotedBlock>> = BTreeMap::new();
     let mut skipped: BTreeMap<(&str, NotCompared), Vec<&QuotedBlock>> = BTreeMap::new();
+    let mut marked: BTreeSet<(&str, usize)> = BTreeSet::new();
     for b in &quoted {
         let found = logs
             .get_key_value(&b.host)
@@ -576,6 +577,10 @@ fn protocol_findings(
         for (b, judgement) in judged {
             let build =
                 matches!(judgement, Some((Quote::Matches, _))).then(|| log.build_of(b.entry - 1));
+            if build.is_some() && marked.insert((host, b.entry)) {
+                findings.extend(mark_finding(b, log));
+                findings.extend(vacuous_finding(b, log));
+            }
             builds.entry(b.pointer.as_str()).or_default().push(build);
             let mismatch = |why: String| {
                 Finding::new(
@@ -631,6 +636,134 @@ fn protocol_findings(
     }
     findings.extend(build_findings(doc, &builds));
     Ok((findings, blocks))
+}
+
+/// How far, in seconds, a leftover check's mark time may pass the end of the
+/// first install before it counts as after it: the two times are two clocks.
+const MARK_CLOCK_SLACK_SECS: u64 = 60;
+/// The UTC form `host_baseline_check.sh` prints its mark time in.
+const UTC: &str = "%Y-%m-%dT%H:%M:%SZ";
+
+/// `leftover-mark-after-prepare`: block `b`, matched to its entry of `log`,
+/// is a leftover check whose mark was taken after the host's first `prepare`
+/// or `update`. Read from the entry, as the quote may trim the mark time out.
+fn mark_finding(b: &QuotedBlock, log: &HostLog) -> Option<Finding> {
+    let m = b.entry - 1;
+    let check = &log[m];
+    if !check
+        .stdout
+        .lines()
+        .any(|l| l.starts_with("leftover since the mark"))
+    {
+        return None;
+    }
+    let first = log.first_install()?;
+    let file = checked_file(check);
+    let why = match (0..m)
+        .rev()
+        .find(|&k| file.is_some() && marked_file(&log[k].stdout) == file)
+    {
+        Some(k) if k >= first.at => format!(
+            "written by entry {}, after the host's first prepare or update (entry {})",
+            k + 1,
+            first.at + 1
+        ),
+        Some(_) => return None,
+        None => {
+            let line = check
+                .stdout
+                .lines()
+                .find_map(|l| l.strip_prefix("mark taken "))?;
+            let Some(taken) = parse_mark_time(line) else {
+                if line != "unknown" {
+                    tracing::debug!(host = %b.host, entry = b.entry, line, "mark time not parsed");
+                }
+                return None;
+            };
+            // The stamped entry's runtime ends the install: a mark taken
+            // while it ran still predates its packages.
+            let ran = log
+                .get(first.at)
+                .map_or(0, |e| u64::try_from(e.runtime).unwrap_or(0));
+            let ended = first.when.saturating_add(ran);
+            if u64::try_from(taken.timestamp()).ok()? <= ended.saturating_add(MARK_CLOCK_SLACK_SECS)
+            {
+                return None;
+            }
+            let ended = chrono::DateTime::from_timestamp(i64::try_from(ended).ok()?, 0)?;
+            format!(
+                "taken {}, after the host's first prepare or update (which ended {} by this \
+                 machine's clock; the mark's time is the host's)",
+                taken.format(UTC),
+                ended.format(UTC)
+            )
+        }
+    };
+    Some(Finding::new(
+        FindingCode::LeftoverMarkAfterPrepare,
+        b.pointer.clone(),
+        format!(
+            "{} entry {}: the mark of this leftover check was {why}, so the check cannot show \
+             their packages gone; show those gone with `rpm -q`",
+            b.host, b.entry
+        ),
+    ))
+}
+
+/// `leftover-vacuous`: block `b`, matched to its entry of `log`, is a
+/// leftover check whose mark was written by the entry right before it, or
+/// earlier in the same command.
+fn vacuous_finding(b: &QuotedBlock, log: &HostLog) -> Option<Finding> {
+    let m = b.entry - 1;
+    let check = &log[m];
+    let file = checked_file(check)?;
+    let (before, _) = check.stdout.split_once("leftover since the mark")?;
+    let from = if marked_file(before) == Some(file) {
+        "in the same command".to_owned()
+    } else if m > 0 && marked_file(&log[m - 1].stdout) == Some(file) {
+        format!("by the entry right before it ({m})")
+    } else {
+        return None;
+    };
+    Some(Finding::new(
+        FindingCode::LeftoverVacuous,
+        b.pointer.clone(),
+        format!(
+            "{} entry {}: the leftover check compares with a mark written {from}, so nothing \
+             ran in between and the check shows nothing; take the mark before prepare and check \
+             after the cleanup",
+            b.host, b.entry
+        ),
+    ))
+}
+
+/// The file a leftover check's command names after `--leftover`: the check
+/// prints no file name.
+fn checked_file(check: &CommandLog) -> Option<&str> {
+    check
+        .command
+        .split_whitespace()
+        .skip_while(|w| *w != "--leftover")
+        .nth(1)
+        .map(|f| f.trim_matches(['\'', '"']))
+}
+
+/// The file the last `leftover mark: <n> lines in <file>` line of `stdout`
+/// names: the mark a `--mark` run wrote.
+fn marked_file(stdout: &str) -> Option<&str> {
+    stdout.lines().rev().find_map(|l| {
+        l.strip_prefix("leftover mark: ")
+            .and_then(|r| r.split_once(" lines in "))
+            .map(|(_, f)| f)
+    })
+}
+
+/// A `mark taken` time: the helper's UTC form, or any RFC 3339 time.
+fn parse_mark_time(line: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::NaiveDateTime::parse_from_str(line, UTC)
+        .map(|t| t.and_utc())
+        .or_else(|_| chrono::DateTime::parse_from_rfc3339(line).map(|t| t.to_utc()))
+        .ok()
 }
 
 /// `fix-evidence-one-build`: a `FIXED` issue whose comment quotes blocks
@@ -1704,8 +1837,13 @@ mod tests {
     }
 
     /// A session whose one host, [`HOST`], ran `ran`, each `(n, build)` of
-    /// `marks` marked before entry `n` ran, or after the last when past it.
-    async fn with_marked_log(ran: Vec<CommandLog>, marks: &[(usize, Build)]) -> (Session, Buffer) {
+    /// `marks` marked and each `(n, when)` of `installs` stamped before entry
+    /// `n` ran, or after the last when past it.
+    async fn with_marked_log(
+        ran: Vec<CommandLog>,
+        marks: &[(usize, Build)],
+        installs: &[(usize, u64)],
+    ) -> (Session, Buffer) {
         use mtui_hosts::{MockConnection, Target};
         use mtui_types::enums::TargetState;
         let conn = ran.iter().cloned().fold(MockConnection::new(HOST), |c, e| {
@@ -1719,10 +1857,18 @@ mod tests {
             for (_, build) in marks.iter().filter(|(n, _)| *n == i + 1) {
                 s.targets_mut().mark_build(&host, *build);
             }
+            for (_, when) in installs.iter().filter(|(n, _)| *n == i + 1) {
+                let ends = s.targets().log_ends(&host);
+                s.targets_mut().mark_install(&ends, *when);
+            }
             s.targets_mut().run(e.command.as_str()).await;
         }
         for (_, build) in marks.iter().filter(|(n, _)| *n > len) {
             s.targets_mut().mark_build(&host, *build);
+        }
+        for (_, when) in installs.iter().filter(|(n, _)| *n > len) {
+            let ends = s.targets().log_ends(&host);
+            s.targets_mut().mark_install(&ends, *when);
         }
         (s, buf)
     }
@@ -1742,7 +1888,17 @@ mod tests {
         ran: Vec<CommandLog>,
         marks: &[(usize, Build)],
     ) -> (Session, Buffer, tempfile::TempDir) {
-        let (mut s, buf) = with_marked_log(ran, marks).await;
+        session_with_stamped_log(doc, ran, marks, &[]).await
+    }
+
+    /// [`session_with_marked_log`] with install stamps.
+    async fn session_with_stamped_log(
+        doc: &Value,
+        ran: Vec<CommandLog>,
+        marks: &[(usize, Build)],
+        installs: &[(usize, u64)],
+    ) -> (Session, Buffer, tempfile::TempDir) {
+        let (mut s, buf) = with_marked_log(ran, marks, installs).await;
         let base = s.metadata_mut().base_mut();
         base.document = Some(parse(&doc.to_string()));
         base.workflow = Workflow::Manual;
@@ -1808,6 +1964,496 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// 2026-01-01T00:00:00Z, the first install's time in the leftover tests.
+    const INSTALLED: u64 = 1_767_225_600;
+
+    fn prepare_run() -> CommandLog {
+        CommandLog::new("zypper -n in -y examplepkg", "done\n", "", 0, 5)
+    }
+
+    fn mark_run(file: &str) -> CommandLog {
+        CommandLog::new(
+            format!("sh host_baseline_check.sh --mark {file}"),
+            format!("leftover mark: 812 lines in {file}\n"),
+            "",
+            0,
+            3,
+        )
+    }
+
+    fn leftover_run(taken: &str) -> CommandLog {
+        CommandLog::new(
+            "sh host_baseline_check.sh --leftover /var/tmp/m1",
+            format!("mark taken {taken}\nleftover since the mark: none\n"),
+            "",
+            0,
+            3,
+        )
+    }
+
+    /// [`finished_manual`] whose regression comment quotes `entries` of `ran`.
+    fn quoting(ran: &[CommandLog], entries: &[usize]) -> Value {
+        let blocks: Vec<String> = entries.iter().map(|&n| quoted(n, &ran[n - 1])).collect();
+        let mut v = finished_manual();
+        v["testing"]["regression"]["comment"] = json!(format!(
+            "Exercised examplepkg.\n\n{}\n",
+            blocks.join("\n\n")
+        ));
+        v
+    }
+
+    fn leftover_only(out: &Value) -> Vec<Value> {
+        out["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["code"] == "leftover-mark-after-prepare")
+            .cloned()
+            .collect()
+    }
+
+    /// The `leftover-mark-after-prepare` findings of a local check of `ran`
+    /// quoted whole, each `(n, when)` of `installs` stamped before entry `n`.
+    async fn leftover_findings(ran: Vec<CommandLog>, installs: &[(usize, u64)]) -> Vec<Value> {
+        let entries: Vec<usize> = (1..=ran.len()).collect();
+        let doc = quoting(&ran, &entries);
+        let (mut s, buf, _wd) = session_with_stamped_log(&doc, ran, &[], installs).await;
+        let _ = run(&mut s, &["--json"]).await;
+        leftover_only(&json_out(&buf))
+    }
+
+    fn leftover_finding(message: &str) -> Vec<Value> {
+        vec![json!({
+            "code": "leftover-mark-after-prepare",
+            "severity": "warning",
+            "pointer": "/testing/regression/comment",
+            "message": message,
+        })]
+    }
+
+    fn by_order(m: usize, k: usize, p: usize) -> String {
+        format!(
+            "{HOST} entry {m}: the mark of this leftover check was written by entry {k}, after \
+             the host's first prepare or update (entry {p}), so the check cannot show their \
+             packages gone; show those gone with `rpm -q`"
+        )
+    }
+
+    fn by_clock(m: usize, taken: &str, when: &str) -> String {
+        format!(
+            "{HOST} entry {m}: the mark of this leftover check was taken {taken}, after the \
+             host's first prepare or update (which ended {when} by this machine's clock; the \
+             mark's time is the host's), so the check cannot show their packages gone; show \
+             those gone with `rpm -q`"
+        )
+    }
+
+    /// A mark run after the prepare decides even when the clocks say the mark
+    /// is older. Mutation caught: judging by the clocks alone.
+    #[tokio::test]
+    async fn a_mark_run_after_the_prepare_warns_by_order() {
+        let ran = vec![
+            prepare_run(),
+            mark_run("/var/tmp/m1"),
+            leftover_run("2025-12-31T00:00:00Z"),
+        ];
+        assert_eq!(
+            leftover_findings(ran, &[(1, INSTALLED)]).await,
+            leftover_finding(&by_order(3, 2, 1))
+        );
+    }
+
+    /// A mark run before the prepare decides even when the clocks say the
+    /// mark is newer. Mutation caught: the clocks consulted although the
+    /// mark run is in the log.
+    #[tokio::test]
+    async fn a_mark_run_before_the_prepare_is_clean_whatever_the_clocks() {
+        let ran = vec![
+            mark_run("/var/tmp/m1"),
+            prepare_run(),
+            leftover_run("2026-01-02T00:00:00Z"),
+        ];
+        assert_eq!(
+            leftover_findings(ran, &[(2, INSTALLED)]).await,
+            Vec::<Value>::new()
+        );
+    }
+
+    /// With no mark run in the log the clocks decide, with 60 s of slack
+    /// after the prepare's 5 s run ends. Mutations caught: `>=` for `>`, the
+    /// slack dropped, or measured from the prepare's start.
+    #[tokio::test]
+    async fn without_a_mark_run_the_clocks_decide_past_the_slack() {
+        let ran = |taken: &str| vec![prepare_run(), leftover_run(taken)];
+        assert_eq!(
+            leftover_findings(ran("2026-01-01T00:01:06Z"), &[(1, INSTALLED)]).await,
+            leftover_finding(&by_clock(2, "2026-01-01T00:01:06Z", "2026-01-01T00:00:05Z"))
+        );
+        assert_eq!(
+            leftover_findings(ran("2026-01-01T00:01:05Z"), &[(1, INSTALLED)]).await,
+            Vec::<Value>::new()
+        );
+    }
+
+    /// An unknown mark time is judged only by order. Mutation caught: an
+    /// unknown time read as after the prepare, or stopping the order path.
+    #[tokio::test]
+    async fn an_unknown_mark_time_is_judged_only_by_order() {
+        assert_eq!(
+            leftover_findings(
+                vec![prepare_run(), leftover_run("unknown")],
+                &[(1, INSTALLED)]
+            )
+            .await,
+            Vec::<Value>::new()
+        );
+        assert_eq!(
+            leftover_findings(
+                vec![
+                    prepare_run(),
+                    mark_run("/var/tmp/m1"),
+                    leftover_run("unknown")
+                ],
+                &[(1, INSTALLED)]
+            )
+            .await,
+            leftover_finding(&by_order(3, 2, 1))
+        );
+    }
+
+    /// A host this session never prepared or updated is not judged.
+    /// Mutation caught: a missing stamp read as one at entry 1, time 0.
+    #[tokio::test]
+    async fn a_host_never_prepared_here_is_not_judged() {
+        let ran = vec![
+            mark_run("/var/tmp/m1"),
+            leftover_run("2026-01-02T00:00:00Z"),
+        ];
+        assert_eq!(leftover_findings(ran, &[]).await, Vec::<Value>::new());
+    }
+
+    /// The last mark run before the check decides, and one after it is
+    /// ignored. Mutations caught: the first mark run taken, or one after the
+    /// check counted.
+    #[tokio::test]
+    async fn the_last_mark_run_before_the_check_decides() {
+        let remark = CommandLog::new(
+            "sh host_baseline_check.sh --mark /var/tmp/m1 # again",
+            "leftover mark: 815 lines in /var/tmp/m1\n",
+            "",
+            0,
+            3,
+        );
+        let ran = vec![
+            mark_run("/var/tmp/m1"),
+            prepare_run(),
+            remark,
+            leftover_run("2025-12-31T00:00:00Z"),
+        ];
+        assert_eq!(
+            leftover_findings(ran, &[(2, INSTALLED)]).await,
+            leftover_finding(&by_order(4, 3, 2))
+        );
+        let ran = vec![
+            prepare_run(),
+            leftover_run("2025-12-31T00:00:00Z"),
+            mark_run("/var/tmp/m1"),
+        ];
+        assert_eq!(
+            leftover_findings(ran, &[(1, INSTALLED)]).await,
+            Vec::<Value>::new()
+        );
+    }
+
+    /// Only a mark run of the file the check compares with counts. Mutation
+    /// caught: the mark run's file ignored.
+    #[tokio::test]
+    async fn only_a_mark_run_of_the_checked_file_counts() {
+        let ran = vec![
+            mark_run("/var/tmp/m1"),
+            prepare_run(),
+            mark_run("/var/tmp/m2"),
+            leftover_run("2025-12-31T00:00:00Z"),
+        ];
+        assert_eq!(
+            leftover_findings(ran, &[(2, INSTALLED)]).await,
+            Vec::<Value>::new()
+        );
+        let ran = vec![
+            mark_run("/var/tmp/m2"),
+            prepare_run(),
+            mark_run("/var/tmp/m1"),
+            leftover_run("2025-12-31T00:00:00Z"),
+        ];
+        assert_eq!(
+            leftover_findings(ran, &[(2, INSTALLED)]).await,
+            leftover_finding(&by_order(4, 3, 2))
+        );
+    }
+
+    /// A check whose command names no file pairs with no mark run, not with
+    /// every entry that wrote none. Mutation caught: the missing file
+    /// matching a missing mark.
+    #[tokio::test]
+    async fn a_check_naming_no_file_pairs_with_no_mark_run() {
+        let check = CommandLog::new(
+            "sh check_leftovers.sh",
+            "mark taken 2025-12-31T00:00:00Z\nleftover since the mark: none\n",
+            "",
+            0,
+            3,
+        );
+        let ran = vec![prepare_run(), check];
+        assert_eq!(
+            leftover_findings(ran, &[(1, INSTALLED)]).await,
+            Vec::<Value>::new()
+        );
+    }
+
+    /// The first stamp is the one judged against, a later update's ignored.
+    /// Mutation caught: a later stamp replacing the first.
+    #[tokio::test]
+    async fn the_first_of_two_stamps_is_judged() {
+        let ran = vec![
+            prepare_run(),
+            mark_run("/var/tmp/m1"),
+            CommandLog::new("zypper -n patch -t patch x", "done\n", "", 0, 9),
+            leftover_run("2025-12-31T00:00:00Z"),
+        ];
+        assert_eq!(
+            leftover_findings(ran, &[(1, INSTALLED), (3, INSTALLED + 600)]).await,
+            leftover_finding(&by_order(4, 2, 1))
+        );
+    }
+
+    /// A mark time in RFC 3339 with an offset is read too. Mutation caught:
+    /// only the helper's `Z` form parsed.
+    #[tokio::test]
+    async fn an_rfc3339_mark_time_is_read() {
+        let ran = vec![prepare_run(), leftover_run("2026-01-01T01:05:00+01:00")];
+        assert_eq!(
+            leftover_findings(ran, &[(1, INSTALLED)]).await,
+            leftover_finding(&by_clock(2, "2026-01-01T00:05:00Z", "2026-01-01T00:00:05Z"))
+        );
+    }
+
+    /// The helper's failing `--leftover` output as it prints it. Mutation
+    /// caught: only a `leftover since the mark: none` line read as a check.
+    #[tokio::test]
+    async fn the_helpers_failing_output_is_judged() {
+        let check = CommandLog::new(
+            "sh /tmp/host_baseline_check.sh --leftover /var/lib/qam-1.mark",
+            "host: host-x86-1   kernel: 6.4.0-150600.23.25-default\n\
+             boot-critical: core-ok\n\
+             mark taken 2026-01-01T00:05:00Z\n\
+             leftover since the mark:\n  + pkg examplepkg-devel\n\
+             !! baseline FAILED: packages left since the mark\n",
+            "",
+            1,
+            41,
+        );
+        assert_eq!(
+            leftover_findings(vec![prepare_run(), check], &[(1, INSTALLED)]).await,
+            leftover_finding(&by_clock(2, "2026-01-01T00:05:00Z", "2026-01-01T00:00:05Z"))
+        );
+    }
+
+    fn vacuous(m: usize, k: Option<usize>) -> Value {
+        let from = match k {
+            Some(k) => format!("by the entry right before it ({k})"),
+            None => "in the same command".to_owned(),
+        };
+        json!({
+            "code": "leftover-vacuous",
+            "severity": "warning",
+            "pointer": "/testing/regression/comment",
+            "message": format!(
+                "{HOST} entry {m}: the leftover check compares with a mark written {from}, so \
+                 nothing ran in between and the check shows nothing; take the mark before \
+                 prepare and check after the cleanup"
+            ),
+        })
+    }
+
+    /// The `leftover-vacuous` and `leftover-mark-after-prepare` findings of
+    /// a local check of `ran` quoted whole.
+    async fn leftover_rules(ran: Vec<CommandLog>, installs: &[(usize, u64)]) -> Vec<Value> {
+        let entries: Vec<usize> = (1..=ran.len()).collect();
+        let doc = quoting(&ran, &entries);
+        let (mut s, buf, _wd) = session_with_stamped_log(&doc, ran, &[], installs).await;
+        let _ = run(&mut s, &["--json"]).await;
+        let out = json_out(&buf);
+        let mut found: Vec<Value> = out["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| {
+                f["code"] == "leftover-vacuous" || f["code"] == "leftover-mark-after-prepare"
+            })
+            .cloned()
+            .collect();
+        found.sort_by_key(|f| f["code"].as_str().unwrap().to_owned());
+        found
+    }
+
+    /// A check run right after its mark shows nothing. Mutation caught: the
+    /// rule dropped, or the entry before the mark taken as the pair.
+    #[tokio::test]
+    async fn a_check_right_after_its_mark_is_vacuous() {
+        let ran = vec![mark_run("/var/tmp/m1"), leftover_run("unknown")];
+        assert_eq!(leftover_rules(ran, &[]).await, vec![vacuous(2, Some(1))]);
+    }
+
+    /// Mutation caught: any earlier mark run read as right before.
+    #[tokio::test]
+    async fn a_check_with_an_entry_after_its_mark_is_not_vacuous() {
+        let ran = vec![
+            mark_run("/var/tmp/m1"),
+            prepare_run(),
+            leftover_run("unknown"),
+        ];
+        assert_eq!(leftover_rules(ran, &[]).await, Vec::<Value>::new());
+    }
+
+    /// A mark and a check in one command are vacuous; a check before a
+    /// fresh mark in one command is not. Mutations caught: the same-command
+    /// case dropped, or the order of its lines ignored.
+    #[tokio::test]
+    async fn a_mark_and_check_in_one_command_are_vacuous() {
+        let both = |stdout: &str| {
+            CommandLog::new(
+                "sh h.sh --mark /var/tmp/m1; sh host_baseline_check.sh --leftover /var/tmp/m1",
+                stdout,
+                "",
+                0,
+                6,
+            )
+        };
+        let ran = vec![both(
+            "leftover mark: 812 lines in /var/tmp/m1\nmark taken unknown\n\
+             leftover since the mark: none\n",
+        )];
+        assert_eq!(leftover_rules(ran, &[]).await, vec![vacuous(1, None)]);
+        let ran = vec![both(
+            "mark taken unknown\nleftover since the mark: none\n\
+             leftover mark: 812 lines in /var/tmp/m1\n",
+        )];
+        assert_eq!(leftover_rules(ran, &[]).await, Vec::<Value>::new());
+    }
+
+    /// Mutation caught: a mark run of another file paired with the check.
+    #[tokio::test]
+    async fn a_mark_of_another_file_is_not_vacuous() {
+        let ran = vec![mark_run("/var/tmp/m2"), leftover_run("unknown")];
+        assert_eq!(leftover_rules(ran, &[]).await, Vec::<Value>::new());
+    }
+
+    /// A check right after a mark taken after the prepare trips both rules.
+    /// Mutation caught: one rule's finding suppressing the other's.
+    #[tokio::test]
+    async fn both_leftover_rules_fire_on_one_block() {
+        let ran = vec![
+            prepare_run(),
+            mark_run("/var/tmp/m1"),
+            leftover_run("unknown"),
+        ];
+        let mut want = leftover_finding(&by_order(3, 2, 1));
+        want.push(vacuous(3, Some(2)));
+        assert_eq!(leftover_rules(ran, &[(1, INSTALLED)]).await, want);
+    }
+
+    /// The skill quotes the check without its `mark taken` line; the entry
+    /// still has it. Mutation caught: reading the quoted block, not the entry.
+    #[tokio::test]
+    async fn a_trimmed_quote_is_judged_from_its_entry() {
+        let ran = vec![prepare_run(), leftover_run("2026-01-01T00:05:00Z")];
+        let e = &ran[1];
+        let block = format!(
+            "```text\n{HOST} (log:{HOST}:2)\n$ {}\n[... 1 line cut by mtui ...]\n\
+             leftover since the mark: none\n[exit code 0, runtime 3 s]\n```",
+            e.command
+        );
+        let mut doc = finished_manual();
+        doc["testing"]["regression"]["comment"] = json!(format!("Checked.\n\n{block}\n"));
+        let (mut s, buf, _wd) = session_with_stamped_log(&doc, ran, &[], &[(1, INSTALLED)]).await;
+        let _ = run(&mut s, &["--json"]).await;
+        let out = json_out(&buf);
+        assert_eq!(out["log_blocks"]["compared"], 1, "{out}");
+        assert_eq!(
+            leftover_only(&out),
+            leftover_finding(&by_clock(2, "2026-01-01T00:05:00Z", "2026-01-01T00:00:05Z"))
+        );
+    }
+
+    /// The same entry quoted in two fields is one finding, at the first.
+    /// Mutation caught: no dedupe.
+    #[tokio::test]
+    async fn an_entry_quoted_twice_is_one_finding() {
+        let ran = vec![
+            prepare_run(),
+            mark_run("/var/tmp/m1"),
+            leftover_run("2025-12-31T00:00:00Z"),
+        ];
+        let mut doc = quoting(&ran, &[1, 2, 3]);
+        doc["testing"]["install"]["comment"] = json!(format!(
+            "{}\n\n{}\n",
+            doc["testing"]["install"]["comment"].as_str().unwrap(),
+            quoted(3, &ran[2])
+        ));
+        let (mut s, buf, _wd) = session_with_stamped_log(&doc, ran, &[], &[(1, INSTALLED)]).await;
+        let _ = run(&mut s, &["--json"]).await;
+        let found = leftover_only(&json_out(&buf));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0]["message"], json!(by_order(3, 2, 1)));
+    }
+
+    /// A block that differs from its entry is a mismatch and nothing more.
+    /// Mutation caught: judging blocks that do not match.
+    #[tokio::test]
+    async fn a_differing_leftover_block_is_only_a_mismatch() {
+        let ran = vec![
+            prepare_run(),
+            mark_run("/var/tmp/m1"),
+            leftover_run("2025-12-31T00:00:00Z"),
+        ];
+        let doc = quoting(&ran, &[1, 2, 3]);
+        let text = doc["testing"]["regression"]["comment"].as_str().unwrap();
+        let mut doc = doc.clone();
+        doc["testing"]["regression"]["comment"] = json!(text.replacen(
+            "leftover since the mark: none",
+            "leftover since the mark: nothing",
+            1
+        ));
+        let (mut s, buf, _wd) = session_with_stamped_log(&doc, ran, &[], &[(1, INSTALLED)]).await;
+        let _ = run(&mut s, &["--json"]).await;
+        let out = json_out(&buf);
+        assert_eq!(leftover_only(&out), Vec::<Value>::new(), "{out}");
+        assert!(codes(&out).contains(&"log-mismatch"), "{out}");
+    }
+
+    /// A removed host's retained log keeps its stamp. Mutation caught: the
+    /// stamp not carried into the retained log.
+    #[tokio::test]
+    async fn a_removed_host_is_still_judged() {
+        use crate::commands::removehost::RemoveHost;
+        let ran = vec![
+            prepare_run(),
+            mark_run("/var/tmp/m1"),
+            leftover_run("2025-12-31T00:00:00Z"),
+        ];
+        let doc = quoting(&ran, &[1, 2, 3]);
+        let (mut s, buf, _wd) = session_with_stamped_log(&doc, ran, &[], &[(1, INSTALLED)]).await;
+        RemoveHost
+            .call(&mut s, &matches(&RemoveHost, &[]))
+            .await
+            .unwrap();
+        assert!(s.targets().is_empty());
+        let _ = run(&mut s, &["--json"]).await;
+        let contents = buf.contents();
+        let out: Value = serde_json::from_str(contents.trim().lines().last().unwrap()).unwrap();
+        assert_eq!(leftover_only(&out), leftover_finding(&by_order(3, 2, 1)));
     }
 
     const ISSUE: &str = "/issues/bsc#1234567/comment";

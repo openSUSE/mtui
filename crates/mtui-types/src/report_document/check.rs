@@ -91,6 +91,11 @@ pub enum FindingCode {
     /// A `FIXED` bug whose quoted blocks lack a run on the update or one on
     /// another build.
     FixEvidenceOneBuild,
+    /// A leftover check whose mark was taken after the host's first
+    /// `prepare` or `update`.
+    LeftoverMarkAfterPrepare,
+    /// A leftover check run right after its mark, so nothing ran between.
+    LeftoverVacuous,
     /// `reproducer` false while the L3 record names one.
     ReproducerUnclaimed,
     /// `reproducer` false while the bug's title or L3 summary names a trigger.
@@ -139,7 +144,7 @@ pub enum FindingCode {
 impl FindingCode {
     /// Every code, errors first.
     #[cfg(test)]
-    const ALL: [Self; 38] = [
+    const ALL: [Self; 40] = [
         Self::Unanswered,
         Self::MissingSection,
         Self::Contradiction,
@@ -162,6 +167,8 @@ impl FindingCode {
         Self::FlagConflict,
         Self::FixedWithoutBeforeAfter,
         Self::FixEvidenceOneBuild,
+        Self::LeftoverMarkAfterPrepare,
+        Self::LeftoverVacuous,
         Self::ReproducerUnclaimed,
         Self::TriggerWithoutReproducer,
         Self::NotOnHostForm,
@@ -205,6 +212,8 @@ impl FindingCode {
             | Self::FlagConflict
             | Self::FixedWithoutBeforeAfter
             | Self::FixEvidenceOneBuild
+            | Self::LeftoverMarkAfterPrepare
+            | Self::LeftoverVacuous
             | Self::ReproducerUnclaimed
             | Self::TriggerWithoutReproducer
             | Self::NotOnHostForm
@@ -249,6 +258,8 @@ impl FindingCode {
             Self::FlagConflict => "flag-conflict",
             Self::FixedWithoutBeforeAfter => "fixed-without-before-after",
             Self::FixEvidenceOneBuild => "fix-evidence-one-build",
+            Self::LeftoverMarkAfterPrepare => "leftover-mark-after-prepare",
+            Self::LeftoverVacuous => "leftover-vacuous",
             Self::ReproducerUnclaimed => "reproducer-unclaimed",
             Self::TriggerWithoutReproducer => "trigger-without-reproducer",
             Self::NotOnHostForm => "not-on-host-form",
