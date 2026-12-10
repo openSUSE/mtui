@@ -508,6 +508,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- MCP `get` reads at most the per-host share of `max_output_bytes` from each
+  host, instead of up to `max_input_bytes`, so a large log no longer crosses
+  the wire in full to return a few kilobytes. A file whose first non-UTF-8 byte
+  lies beyond the returned window is now returned as text (`content`) rather
+  than as `content_b64`. No schema change.
+
 - The removal guard now checks `install`, `prepare`, `downgrade` and
   `update`'s prepares on transactional hosts (SL Micro, transactional SLES
   16), with a `zypper -x -n --no-refresh in --dry-run` on the booted root.
