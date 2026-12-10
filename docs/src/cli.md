@@ -1054,6 +1054,9 @@ Options:
   -f, --force
           Assign even if another user holds the review. OBS: never one you already hold (unassign first); Gitea: also your own, and without an open group
 
+      --all-groups
+          Take every open qam group review of a group you belong to (OBS only)
+
   -h, --help
           Print help
 ```

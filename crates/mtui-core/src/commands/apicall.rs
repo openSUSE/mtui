@@ -9,7 +9,7 @@
 
 use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
-use mtui_datasources::obs::qam::ReviewChange;
+use mtui_datasources::obs::qam::{AssignOutcome, ReviewChange};
 use mtui_datasources::obs::{ObsError, gates_on_report_document, oscrc};
 use mtui_datasources::teregen::{Decision, TeregenAuth, TeregenV2, verdict_gate};
 use mtui_datasources::{Gitea, GiteaError, Osc, TeReGen, TeReGenError};
@@ -17,6 +17,7 @@ use mtui_types::{RequestReviewID, UpdateSource};
 
 use crate::command::{Command, Scope};
 use crate::commands::commit::{ReviewAction, prepare_reviewer};
+use crate::commands::open_groups;
 use crate::commands::support::{
     one_line, require_update, template_completion, uncommitted_report_guard,
 };
@@ -155,6 +156,13 @@ pub(crate) fn gitea_client(session: &Session) -> Result<Gitea, CommandError> {
 /// [`HttpClient`](mtui_datasources::HttpClient), like [`gitea_client`], so
 /// concurrent MCP forks share one connection pool.
 pub(crate) fn osc_client(session: &Session, rrid: &RequestReviewID) -> Result<Osc, CommandError> {
+    // A leaked feature must never stop a release build.
+    #[cfg(any(test, all(feature = "test-support", debug_assertions)))]
+    assert!(
+        std::env::var_os("OSC_CONFIG").is_some(),
+        "a test built an OBS client with $OSC_CONFIG unset, so it would read the real oscrc: \
+         hold #[serial(osc_config_env)] and a NoOscrc guard"
+    );
     let http = session
         .http_client()
         .map_err(|e| CommandError::Other(format!("could not build OBS client: {e}")))?;
@@ -297,6 +305,25 @@ async fn show_priority_deadline(session: &mut Session, rrid: &mtui_types::Reques
     }
 }
 
+/// What an OBS `assign` took, or why it took nothing.
+fn took_line(outcome: &AssignOutcome) -> String {
+    let names = |groups: &[String]| {
+        groups
+            .iter()
+            .map(|g| one_line(g, Some(60)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if outcome.taken.is_empty() {
+        format!(
+            "nothing to take: no open qam group review of yours is left; you hold {}",
+            names(&outcome.held)
+        )
+    } else {
+        format!("took: {}", names(&outcome.taken))
+    }
+}
+
 /// Adds the common `-g/--group` + `-u/--user` args.
 fn add_common_args(cmd: clap::Command) -> clap::Command {
     cmd.arg(
@@ -347,20 +374,28 @@ impl Command for Assign {
         Scope::Explicit
     }
     fn configure(&self, cmd: clap::Command) -> clap::Command {
-        add_common_args(cmd).arg(
-            Arg::new("force")
-                .short('f')
-                .long("force")
-                .action(ArgAction::SetTrue)
-                .help(
-                    "Assign even if another user holds the review. OBS: never one you \
-                     already hold (unassign first); Gitea: also your own, and without an \
-                     open group",
-                ),
-        )
+        add_common_args(cmd)
+            .arg(
+                Arg::new("force")
+                    .short('f')
+                    .long("force")
+                    .action(ArgAction::SetTrue)
+                    .help(
+                        "Assign even if another user holds the review. OBS: never one you \
+                         already hold (unassign first); Gitea: also your own, and without an \
+                         open group",
+                    ),
+            )
+            .arg(
+                Arg::new("all_groups")
+                    .long("all-groups")
+                    .action(ArgAction::SetTrue)
+                    .conflicts_with("group")
+                    .help("Take every open qam group review of a group you belong to (OBS only)"),
+            )
     }
     fn complete(&self, session: &Session, text: &str, _line: &str) -> Vec<String> {
-        common_complete(session, text, &["-f", "--force"])
+        common_complete(session, text, &["-f", "--force", "--all-groups"])
     }
     async fn call(&self, session: &mut Session, args: &ArgMatches) -> CommandResult {
         let rrid = require_update(session)?;
@@ -370,15 +405,42 @@ impl Command for Assign {
                 .assign(user_override(args).as_deref(), args.get_flag("force"))
                 .await
                 .map_err(|e| CommandError::Other(format!("gitea assign failed: {e}")))?;
+            if args.get_flag("all_groups") {
+                session
+                    .display
+                    .println("note: --all-groups has no effect on a Gitea pull request");
+            }
+            show_priority_deadline(session, &rrid).await;
+            session.display.println(&format!("assigned {rrid}"));
         } else {
             tracing::info!("Assign request {}", rrid.review_id);
             let osc = osc_client(session, &rrid)?;
-            osc.assign(&groups(args), args.get_flag("force"))
+            let outcome = match osc
+                .assign(
+                    &groups(args),
+                    args.get_flag("force"),
+                    args.get_flag("all_groups"),
+                )
                 .await
-                .map_err(|e| CommandError::Other(format!("obs assign failed: {e}")))?;
+            {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    // A part-way assign changed what the last read saw.
+                    open_groups::store(session, None);
+                    return Err(obs_failure("assign", e));
+                }
+            };
+            session.display.println(&took_line(&outcome));
+            show_priority_deadline(session, &rrid).await;
+            for line in open_groups::refresh(session, &osc).await {
+                session.display.println(&line);
+            }
+            session.display.println(&if outcome.taken.is_empty() {
+                format!("already assigned {rrid}")
+            } else {
+                format!("assigned {rrid}")
+            });
         }
-        show_priority_deadline(session, &rrid).await;
-        session.display.println(&format!("assigned {rrid}"));
         Ok(())
     }
 }
@@ -420,6 +482,9 @@ impl Command for Unassign {
             osc.unassign(&groups(args))
                 .await
                 .map_err(|e| CommandError::Other(format!("obs unassign failed: {e}")))?;
+            for line in open_groups::refresh(session, &osc).await {
+                session.display.println(&line);
+            }
         }
         session.display.println(&format!("unassigned {rrid}"));
         Ok(())
@@ -811,6 +876,49 @@ mod tests {
         );
     }
 
+    /// Mutation caught: `--all-groups` on Gitea accepted silently.
+    #[tokio::test]
+    async fn all_groups_on_gitea_says_it_has_no_effect() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/comments$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "requested_reviewers": [],
+                "state": "open",
+                "head": {"sha": "abc"}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        let (mut session, buf) = session_with_hosts("SUSE:SLFO:1.2:5", &["h1"], "ok");
+        session.metadata_mut().base_mut().giteaprapi = Some(server.uri());
+        session.metadata_mut().base_mut().update_source = UpdateSource::Git;
+        session.config.gitea_url = server.uri();
+        session.config.gitea_token = "tok".to_owned();
+        session.config.teregen_api = server.uri();
+
+        let args = matches(&Assign, &["--force", "--all-groups"]);
+        Assign.call(&mut session, &args).await.unwrap();
+
+        assert_eq!(
+            buf.contents().lines().collect::<Vec<_>>(),
+            [
+                "note: --all-groups has no effect on a Gitea pull request",
+                "assigned SUSE:SLFO:1.2:5",
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn comment_gitea_failure_is_surfaced() {
         use wiremock::matchers::method;
@@ -1166,7 +1274,9 @@ mod tests {
     /// The session client fails to build before any oscrc is read, so the
     /// error names the OBS client, as the Gitea sibling names its own.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn osc_dispatch_reports_an_unbuildable_session_client() {
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
         use mtui_config::SslVerify;
 
         let (mut session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
@@ -2016,6 +2126,225 @@ mod content_check_tests {
                 .iter()
                 .filter(|r| r.method == wiremock::http::Method::POST)
                 .count()
+        }
+
+        /// `assign --all-groups` says what it took, then the reviews as OBS now
+        /// reads them, and `assigned` last.
+        /// Mutation caught: the refresh dropped, or printed after `assigned`.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn all_groups_names_what_it_took_then_the_reviews() {
+            let obs = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/request/70000"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(
+                    "<request id='70000'><state name='review'/>\
+                     <review state='new' by_group='qam-sle'/>\
+                     <review state='new' by_group='qam-teradata'/></request>",
+                ))
+                .up_to_n_times(1)
+                .mount(&obs)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/request/70000"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(
+                    "<request id='70000'><state name='review'/>\
+                     <review state='accepted' by_group='qam-sle'>\
+                     <history who='alice' when='2020-01-01T00:00:00'>\
+                     <description>Review got accepted</description></history></review>\
+                     <review state='new' by_user='alice'/>\
+                     <review state='new' by_group='qam-teradata'/></request>",
+                ))
+                .mount(&obs)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/group"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(
+                    "<directory><entry name='qam-sle'/><entry name='qam-teradata'/></directory>",
+                ))
+                .mount(&obs)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200))
+                .mount(&obs)
+                .await;
+            let (mut session, buf) = session_with_hosts(PI, &["h1"], "ok");
+            session.config.obs_api_url = obs.uri();
+            session.config.teregen_api = obs.uri();
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &obs));
+
+            Assign
+                .call(&mut session, &matches(&Assign, &["--all-groups"]))
+                .await
+                .unwrap();
+
+            assert_eq!(
+                buf.contents().lines().collect::<Vec<_>>(),
+                [
+                    "took: qam-sle, qam-teradata",
+                    "open QAM reviews: qam-sle (you), qam-teradata (unassigned)",
+                    "hint: assign --all-groups takes qam-teradata",
+                    &format!("assigned {PI}"),
+                ]
+            );
+            assert_eq!(posts(&obs.received_requests().await.unwrap()), 2);
+            assert!(session.metadata().base().review_snapshot.is_some());
+        }
+
+        /// Group names OBS serves cannot forge a line.
+        #[test]
+        fn took_line_keeps_obs_group_names_on_one_line() {
+            let evil = "qam-x\nassigned SUSE:PI:1.1:70000".to_owned();
+            let took = AssignOutcome {
+                user: "alice".to_owned(),
+                taken: vec![evil.clone()],
+                held: Vec::new(),
+            };
+            let held = AssignOutcome {
+                user: "alice".to_owned(),
+                taken: Vec::new(),
+                held: vec![evil],
+            };
+            for line in [took_line(&took), took_line(&held)] {
+                assert!(!line.contains('\n'), "{line:?}");
+            }
+        }
+
+        /// `alice` holds qam-sle on the PI request.
+        const HELD: &str = "<request id='70000'><state name='review'/>\
+             <review state='accepted' by_group='qam-sle'>\
+             <history who='alice' when='2020-01-01T00:00:00'>\
+             <description>Review got accepted</description></history></review>\
+             <review state='new' by_user='alice'/></request>";
+
+        /// An OBS mock serving `request` and `alice`'s groups, answering every
+        /// POST with `post`.
+        async fn obs_serving(request: &str, post: u16) -> MockServer {
+            let obs = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/request/70000"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(request))
+                .mount(&obs)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/group"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_string("<directory><entry name='qam-sle'/></directory>"),
+                )
+                .mount(&obs)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(post))
+                .mount(&obs)
+                .await;
+            obs
+        }
+
+        fn some_snapshot(session: &mut Session) {
+            use mtui_datasources::obs::gate::{RequestGate, ReviewOverview};
+            open_groups::store(
+                session,
+                Some(ReviewOverview {
+                    user: "alice".to_owned(),
+                    gate: RequestGate {
+                        state: "review".to_owned(),
+                        state_since: None,
+                        created: None,
+                        source_project: None,
+                        groups: Vec::new(),
+                    },
+                    open: Vec::new(),
+                    member_of: None,
+                }),
+            );
+        }
+
+        /// Mutation caught: the unassign refresh dropped.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn unassign_names_the_reviews_before_unassigned() {
+            let obs = obs_serving(HELD, 200).await;
+            let (mut session, buf) = session_with_hosts(PI, &["h1"], "ok");
+            session.config.obs_api_url = obs.uri();
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &obs));
+
+            Unassign
+                .call(&mut session, &matches(&Unassign, &[]))
+                .await
+                .unwrap();
+
+            assert_eq!(
+                buf.contents().lines().collect::<Vec<_>>(),
+                [
+                    "open QAM reviews: qam-sle (you)",
+                    &format!("unassigned {PI}")
+                ]
+            );
+        }
+
+        /// Mutation caught: a failed assign keeping the stale snapshot.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_failed_assign_drops_the_review_snapshot() {
+            let obs = obs_serving(
+                "<request id='70000'><state name='review'/>\
+                 <review state='new' by_group='qam-sle'/></request>",
+                500,
+            )
+            .await;
+            let (mut session, _buf) = session_with_hosts(PI, &["h1"], "ok");
+            session.config.obs_api_url = obs.uri();
+            some_snapshot(&mut session);
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &obs));
+
+            Assign
+                .call(&mut session, &matches(&Assign, &[]))
+                .await
+                .unwrap_err();
+
+            assert!(session.metadata().base().review_snapshot.is_none());
+        }
+
+        /// Nothing taken: the last line does not read as a fresh assignment.
+        /// Mutation caught: `assigned` printed whatever was taken.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn nothing_taken_ends_with_already_assigned() {
+            let obs = obs_serving(HELD, 200).await;
+            let (mut session, buf) = session_with_hosts(PI, &["h1"], "ok");
+            session.config.obs_api_url = obs.uri();
+            session.config.teregen_api = obs.uri();
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &obs));
+
+            Assign
+                .call(&mut session, &matches(&Assign, &["--all-groups"]))
+                .await
+                .unwrap();
+
+            assert_eq!(
+                buf.contents().lines().collect::<Vec<_>>(),
+                [
+                    "nothing to take: no open qam group review of yours is left; you hold qam-sle",
+                    "open QAM reviews: qam-sle (you)",
+                    &format!("already assigned {PI}"),
+                ]
+            );
+            assert_eq!(posts(&obs.received_requests().await.unwrap()), 0);
+        }
+
+        /// `--all-groups` and `-g` name the groups two ways: refused.
+        #[test]
+        fn all_groups_conflicts_with_group() {
+            let cmd = Assign.configure(clap::Command::new("assign"));
+            assert!(
+                cmd.try_get_matches_from(["assign", "--all-groups", "-g", "qam-sle"])
+                    .is_err()
+            );
         }
 
         /// A cancel after the reject reason was written is still a cancellation.

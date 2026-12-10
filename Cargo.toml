@@ -372,6 +372,8 @@ mtui-mcp = { workspace = true, optional = true }
 tokio.workspace = true
 
 [dev-dependencies]
+# Arms the `osc_client` tripwire in the binaries these tests spawn.
+mtui-core = { workspace = true, features = ["test-support"] }
 serde_json.workspace = true
 
 [features]

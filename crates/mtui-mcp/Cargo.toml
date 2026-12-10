@@ -74,6 +74,8 @@ clap.workspace = true
 # Perf baseline bench: MCP scoped-lock acquire/release contention.
 criterion.workspace = true
 futures.workspace = true
+# Arms the `osc_client` tripwire and exposes `NoOscrc` to these tests.
+mtui-core = { workspace = true, features = ["test-support"] }
 insta.workspace = true
 mtui-config.workspace = true
 mtui-hosts.workspace = true

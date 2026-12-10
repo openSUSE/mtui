@@ -41,7 +41,8 @@ pub use reports::repoparse::{ProductParseError, gitrepoparse, parse_product, rep
 pub use reports::{NullReport, ObsReport, PiReport, SlReport};
 pub use support::{SystemInfo, atomic_write_file, detect_system};
 pub use testreport::{
-    HashCheck, HostPackages, ReportOpenQA, SlackReviewMarker, TestReport, TestReportBase,
+    HashCheck, HostPackages, ReportOpenQA, ReviewSnapshot, SlackReviewMarker, TestReport,
+    TestReportBase,
 };
 pub use uncommitted::{
     DiscardError, Discarded, PendingEdits, RestoreError, Restored, SaveError, SaveJob, SavedEdits,

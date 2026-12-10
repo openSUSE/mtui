@@ -1317,7 +1317,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn show_diff_pages_raw_file() {
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
         let (mut session, buf, _dir) = session_with_diff("line one\nline two\n");
         let args = matches(&ShowDiff, &[]);
         ShowDiff.call(&mut session, &args).await.unwrap();
@@ -1327,9 +1329,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(env)]
+    #[serial_test::serial(env, osc_config_env)]
     #[allow(unsafe_code)]
     async fn show_diff_interactive_quits_early_on_q() {
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
         use mtui_hosts::Prompter;
 
         // A tiny screen plus a `q`-answering prompter stops paging after the
@@ -1394,7 +1397,9 @@ mod tests {
     /// A diff under review shows each invisible character, and says how many
     /// there were before and after it, and where.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn show_diff_reveals_invisible_characters_headless() {
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
         let out = show_diff_output(INVISIBLE_DIFF).await;
         assert!(
             !out.chars().any(mtui_types::sanitize::is_invisible_format),
@@ -1408,7 +1413,9 @@ mod tests {
     /// Every `<U+XXXX>` in the output stands for one character of the diff: a
     /// literal `<U+` is escaped too, on a line of its own or beside a real one.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn show_diff_output_reads_back_as_the_diff() {
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
         let diff = "+literal <U+202E> text\n+x\u{202e} <U+202E> <U+ <\n";
         let out = show_diff_output(diff).await;
         let body: Vec<&str> = out.lines().collect();
@@ -1438,7 +1445,9 @@ a literal <U+ is shown as <U+003C>U+"
 
     /// Ordinary text, `<` and `U+` included, passes as it is, with no warning.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn show_diff_leaves_a_clean_diff_alone() {
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
         let diff = "+a < b, U+202E\n+\u{e9}t\u{e9} \u{6f22}\u{5b57} \u{1f389} \u{2764}\u{fe0f}\n";
         assert_eq!(show_diff_output(diff).await, diff.to_owned() + "\n");
     }
@@ -1446,7 +1455,9 @@ a literal <U+ is shown as <U+003C>U+"
     /// A diff that only mentions the convention is still rewritten, so the key
     /// to read it by comes with it, first and last; no count is claimed.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn show_diff_keys_an_escaped_literal_without_invisible_characters() {
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
         let out = show_diff_output("+write <U+202E> as text\n").await;
         let key = "note: no hidden characters; a literal <U+ is shown as <U+003C>U+";
         assert_eq!(
@@ -1457,7 +1468,9 @@ a literal <U+ is shown as <U+003C>U+"
 
     /// The key comes with every kind of quoted text, not only patch names.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn analyze_diff_keys_an_escaped_literal_in_any_quoted_text() {
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
         let spec = "spec files:\n-----\n";
         for (diff, shown) in [
             (
@@ -1488,7 +1501,9 @@ a literal <U+ is shown as <U+003C>U+"
 
     /// `analyze_diff` names the same key when text it quotes was rewritten.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn analyze_diff_keys_an_escaped_literal_without_invisible_characters() {
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
         let out = analyze_diff_output("spec files:\n-----\n+Patch1:  fix<U+202E>.patch\n").await;
         assert!(
             out.contains("\n  Note: a literal <U+ is shown as <U+003C>U+\n\n  Patches added"),
@@ -1499,7 +1514,9 @@ a literal <U+ is shown as <U+003C>U+"
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn show_diff_names_how_many_lines_it_does_not_list() {
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
         let diff = "+\u{200b}\n".repeat(7);
         let out = show_diff_output(&diff).await;
         assert!(
@@ -1514,9 +1531,10 @@ a literal <U+ is shown as <U+003C>U+"
     /// diff is revealed before it is paged; and the count comes first, so a
     /// reader who quits on the first screen still has it.
     #[tokio::test]
-    #[serial_test::serial(env)]
+    #[serial_test::serial(env, osc_config_env)]
     #[allow(unsafe_code)]
     async fn show_diff_reveals_invisible_characters_in_the_repl_pager() {
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
         use mtui_hosts::Prompter;
 
         // SAFETY: `ACCTEST_*` is process-global, hence `#[serial(env)]`.
@@ -1593,8 +1611,9 @@ a literal <U+ is shown as <U+003C>U+"
     /// nothing to act on: neither the marker after it nor the code after that
     /// can disappear.
     #[tokio::test]
-    #[serial_test::serial(env)]
+    #[serial_test::serial(env, osc_config_env)]
     async fn show_diff_reveals_control_characters_in_the_repl_pager() {
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
         for (diff, shown) in [
             (
                 "+safe\u{9d}\u{202e}evil();\n",
@@ -1611,7 +1630,9 @@ a literal <U+ is shown as <U+003C>U+"
 
     /// A tab and a line-final carriage return are layout, not hidden text.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn show_diff_leaves_tabs_and_line_final_carriage_returns_alone() {
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
         let out = show_diff_output("+a\tb\r\n").await;
         assert!(out.starts_with("+a\tb"), "{out:?}");
         assert!(!out.contains("<U+") && !out.contains("hidden"), "{out:?}");
@@ -1619,7 +1640,9 @@ a literal <U+ is shown as <U+003C>U+"
 
     /// A carriage return inside a line would let a terminal overprint it.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn show_diff_reveals_a_mid_line_carriage_return() {
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
         let out = show_diff_output("+evil();\r+safe();\n").await;
         assert!(out.contains("\n+evil();<U+000D>+safe();\n"), "{out:?}");
         assert!(
@@ -1629,7 +1652,9 @@ a literal <U+ is shown as <U+003C>U+"
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn analyze_diff_reports_invisible_characters_per_section() {
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
         let diff = format!(
             "old:\n-----\n  foo-1.0\u{200b}.tar.gz\n{INVISIBLE_DIFF}+Patch1:  fix\u{202e}.patch\n-Patch2:  old\u{2066}.patch\n+Version:  1.1\u{200e}\nchanges files:\n-----\n+- fix\u{200b}\n+- ok\n+- also\u{202e}\n"
         );
@@ -1648,7 +1673,9 @@ a literal <U+ is shown as <U+003C>U+"
     /// The finding does not depend on there being a spec file to analyse, nor
     /// on the diff having sections at all, as a Gitea pull request's does not.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn analyze_diff_reports_invisible_characters_without_a_spec() {
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
         let out = analyze_diff_output("changes files:\n-----\n+- a\u{e0041}\n").await;
         assert!(out.contains("No spec mentioned in source.diff"), "{out}");
         assert!(
@@ -1667,7 +1694,9 @@ a literal <U+ is shown as <U+003C>U+"
     /// The parsers read the diff as it is, so revealing a character neither
     /// adds nor removes a finding; only what is printed shows `<U+200D>`.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn analyze_diff_parses_the_diff_as_it_is() {
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
         let spec = "spec files:\n-----\n+Patch2:  b.patch\n";
         // `\w` takes the joiner, so these still match...
         let out = analyze_diff_output(&format!(
@@ -1688,7 +1717,9 @@ a literal <U+ is shown as <U+003C>U+"
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn analyze_diff_no_spec_reports_message() {
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
         let (mut session, buf, _dir) = session_with_diff("preamble only\n");
         let args = matches(&AnalyzeDiff, &[]);
         AnalyzeDiff.call(&mut session, &args).await.unwrap();
@@ -1700,7 +1731,9 @@ a literal <U+ is shown as <U+003C>U+"
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn analyze_diff_full_report() {
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
         let diff = "\
 old:
 -----
@@ -1738,7 +1771,9 @@ changes files:
     /// A `Version:`-only bump, with no `%define`/`%global`, must still produce
     /// the "Version / macro changes:" block.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn analyze_diff_surfaces_plain_version_tag_bump() {
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
         let diff = "\
 spec files:
 -----
@@ -1757,7 +1792,9 @@ spec files:
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn analyze_diff_removed_and_automacro_and_unmentioned() {
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
         let diff = "\
 spec files:
 -----

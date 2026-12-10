@@ -1454,7 +1454,9 @@ mod tests {
         use crate::commands::saved_edits_testkit::*;
 
         #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
         async fn openqa_overview_export_is_refused_while_a_copy_is_pending() {
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
             let tmp = tempfile::tempdir().unwrap();
             let server = serving().await;
             edit_in_a_session_that_ends(tmp.path(), &server, None).await;

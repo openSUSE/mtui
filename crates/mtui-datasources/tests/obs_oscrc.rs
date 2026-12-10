@@ -4,7 +4,7 @@
 //! The reader locates oscrc exactly like `osc` (`$OSC_CONFIG` →
 //! `$XDG_CONFIG_HOME/osc/oscrc` → `~/.oscrc`), so each case writes a throwaway
 //! oscrc under a `TempDir`, points `$OSC_CONFIG` at it, and asserts the resolved
-//! [`ObsCredentials`] or the fail-closed [`ObsError::Config`] substring. No
+//! [`ObsCredentials`] or the fail-closed `ObsError` text. No
 //! network, no real `~/.oscrc`, no interactive prompt.
 //!
 //! `$OSC_CONFIG`/`$HOME`/`$XDG_CONFIG_HOME` are process-global, so every test
@@ -396,6 +396,44 @@ fn read_user_faults_are_told_apart() {
             "no oscrc section for it",
             "no user in its oscrc section",
         ]
+    );
+}
+
+/// Nothing configured is `NoCredentials`; a broken oscrc or key is `Config`.
+/// Mutation caught: any fault mapped to the other variant.
+#[test]
+#[serial(osc_config_env)]
+fn missing_and_broken_credentials_are_distinct_variants() {
+    use mtui_datasources::obs::ObsError;
+
+    let guard = EnvGuard::new();
+    let dir = TempDir::new().unwrap();
+    guard.set_osc_config(&dir.path().join("nope"));
+    let mut kinds = Vec::new();
+    for body in [
+        None,
+        Some("not = ini = at = all\n[unclosed\n".to_owned()),
+        Some("[https://api.opensuse.org]\nuser = bob\n".to_owned()),
+        Some(format!("[{API}]\nsshkey = SHA256:abc\n")),
+        Some(format!("[{API}]\nuser = bob\n")),
+        Some(format!(
+            "[{API}]\nuser = bob\nsshkey = {}\n",
+            dir.path().join("id_missing").display()
+        )),
+    ] {
+        if let Some(body) = &body {
+            write_oscrc(&guard, dir.path(), body, None);
+        }
+        kinds.push(match read().unwrap_err() {
+            ObsError::NoCredentials(_) => "none",
+            ObsError::Config(_) => "broken",
+            other => panic!("{other:?}"),
+        });
+    }
+    assert_eq!(
+        kinds,
+        ["none", "broken", "none", "none", "none", "broken"],
+        "file, parse, section, user, sshkey, key file"
     );
 }
 

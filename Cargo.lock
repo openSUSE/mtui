@@ -4683,6 +4683,7 @@ version = "26.5.0"
 dependencies = [
  "anyhow",
  "mtui-cli",
+ "mtui-core",
  "mtui-mcp",
  "serde_json",
  "tokio",

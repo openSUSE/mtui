@@ -11,8 +11,10 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use mtui_config::options::Config;
+use mtui_datasources::obs::gate::ReviewOverview;
 use mtui_datasources::openqa::kernel::KernelOpenQA;
 use mtui_datasources::oqa_search::results::OpenQAOverviewResult;
 use mtui_datasources::qem_dashboard::dashboard_openqa::DashboardAutoOpenQA;
@@ -81,6 +83,9 @@ pub struct TestReportBase {
     /// caller (`mtui-mcp`) never sees the `warn!` line, so it surfaces this from
     /// the tool result instead.
     pub stale_hash_warning: Option<String>,
+    /// The request's QA reviews as last read from OBS this session; `None`
+    /// until a read succeeds, and again after one fails.
+    pub review_snapshot: Option<ReviewSnapshot>,
     /// Bugzilla `id -> title` map.
     pub bugs: HashMap<String, String>,
     /// Jira `id -> title` map.
@@ -191,6 +196,7 @@ impl TestReportBase {
             autoconnect_pending: false,
             load_error: None,
             stale_hash_warning: None,
+            review_snapshot: None,
             bugs: HashMap::new(),
             jira: HashMap::new(),
             testplatforms: Vec::new(),
@@ -282,6 +288,15 @@ impl TestReportBase {
         std::fs::create_dir_all(dir)?;
         Ok(dir.to_path_buf())
     }
+}
+
+/// An OBS review read and when it was taken.
+#[derive(Debug, Clone)]
+pub struct ReviewSnapshot {
+    /// What the read found.
+    pub overview: ReviewOverview,
+    /// When it was read.
+    pub at: Instant,
 }
 
 /// The packages connected hosts are seeded with, chosen at ingest by

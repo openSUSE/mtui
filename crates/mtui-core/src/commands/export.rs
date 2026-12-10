@@ -1751,7 +1751,9 @@ mod tests {
         use crate::commands::saved_edits_testkit::*;
 
         #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
         async fn a_discard_after_a_refused_export_uploads_nothing_edited() {
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
             let tmp = tempfile::tempdir().unwrap();
             let server = serving().await;
             edit_in_a_session_that_ends(tmp.path(), &server, None).await;

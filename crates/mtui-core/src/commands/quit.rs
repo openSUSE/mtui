@@ -540,7 +540,9 @@ mod tests {
         use crate::commands::saved_edits_testkit::*;
 
         #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
         async fn quit_names_the_saved_copy() {
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
             let tmp = tempfile::tempdir().unwrap();
             let server = serving().await;
             let (mut session, buf) = session_in(tmp.path(), &server);
@@ -567,7 +569,9 @@ mod tests {
         /// are memory-only: `quit` must say they are lost, not point at a
         /// copy that is not theirs.
         #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
         async fn quit_says_edits_a_held_copy_kept_off_disk_are_lost() {
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
             let tmp = tempfile::tempdir().unwrap();
             let server = serving().await;
             let (mut owner, _owner_buf) = session_in(tmp.path(), &server);

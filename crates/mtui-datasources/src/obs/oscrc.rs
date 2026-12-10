@@ -8,8 +8,9 @@
 //! mtui authenticates by SSH signature, so this reader deliberately does **not**
 //! read `pass`/`passx` for that Signature-only target: pulling a plaintext
 //! password into memory for a code path that never fires would be pure exposure.
-//! Every failure is a typed, fail-closed [`ObsError::Config`] naming the real
-//! oscrc file/section, and there is no interactive prompt.
+//! Every failure is a typed, fail-closed [`ObsError::NoCredentials`] (nothing
+//! configured) or [`ObsError::Config`] (a broken setup) naming the real oscrc
+//! file/section, and there is no interactive prompt.
 
 use std::path::{Path, PathBuf};
 
@@ -246,7 +247,10 @@ impl OscrcError {
 
 impl From<OscrcError> for ObsError {
     fn from(e: OscrcError) -> Self {
-        Self::Config(e.to_string())
+        match e {
+            OscrcError::Unparseable { .. } => Self::Config(e.to_string()),
+            _ => Self::NoCredentials(e.to_string()),
+        }
     }
 }
 
@@ -330,10 +334,11 @@ pub fn read_user(apiurl: &str) -> Result<String, OscrcError> {
 /// [`default_conffile`]): `$OSC_CONFIG` → `$XDG_CONFIG_HOME/osc/oscrc` →
 /// `~/.oscrc`.
 ///
-/// Errors with [`ObsError::Config`] for any fault — missing/unreadable oscrc,
-/// missing section/user/sshkey, an unsupported credentials manager, a missing
-/// key file — naming the real failing file/section. Never prompts, never leaks
-/// the offending source line.
+/// Errors with [`ObsError::NoCredentials`] when nothing is configured (no
+/// oscrc, no section, `user` or `sshkey`, including a credentials manager
+/// mtui cannot read) and [`ObsError::Config`] for a broken setup (an
+/// unparseable oscrc, a missing key file), naming the real failing
+/// file/section. Never prompts, never leaks the offending source line.
 pub fn read_credentials(apiurl: &str) -> Result<ObsCredentials, ObsError> {
     let UserSection {
         path,
@@ -374,7 +379,7 @@ pub fn read_credentials(apiurl: &str) -> Result<ObsCredentials, ObsError> {
         if !mgr.is_empty() {
             let lower = mgr.to_lowercase();
             if UNSUPPORTED_MGR.iter().any(|bad| lower.contains(bad)) {
-                return Err(ObsError::Config(format!(
+                return Err(ObsError::NoCredentials(format!(
                     "oscrc [{apiurl}] has no 'sshkey' and uses \
                      credentials_mgr_class={mgr:?}, whose secret is not stored in \
                      the file; the native OBS backend cannot read it and never \
@@ -382,7 +387,7 @@ pub fn read_credentials(apiurl: &str) -> Result<ObsCredentials, ObsError> {
                 )));
             }
         }
-        return Err(ObsError::Config(format!(
+        return Err(ObsError::NoCredentials(format!(
             "oscrc [{apiurl}] has no 'sshkey' (in the section or [general]); the \
              native OBS backend requires SSH-signature auth (plaintext-password \
              auth is not supported)"
