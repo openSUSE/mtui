@@ -315,6 +315,7 @@ pub(crate) struct ConnectionSection {
     pub connect_timeout: Option<u64>,
     pub reboot_timeout: Option<u64>,
     pub reboot_retries: Option<u64>,
+    pub reboot_poll_interval: Option<u64>,
     pub max_parallel: Option<u64>,
     pub max_oqa_parallel: Option<u64>,
     pub probe_timeout: Option<u64>,
@@ -514,6 +515,7 @@ impl RawConfig {
         take!(connection, connect_timeout);
         take!(connection, reboot_timeout);
         take!(connection, reboot_retries);
+        take!(connection, reboot_poll_interval);
         take!(connection, max_parallel);
         take!(connection, max_oqa_parallel);
         take!(connection, probe_timeout);
@@ -605,6 +607,10 @@ pub struct Config {
     pub reboot_timeout: u64,
     /// Number of post-reboot reconnect attempts beyond the first probe.
     pub reboot_retries: u64,
+    /// Seconds between post-reboot redials once `reboot_timeout` has elapsed;
+    /// `0` keeps the growing `reboot_timeout` backoff. Bounded by the same total
+    /// wait as that backoff.
+    pub reboot_poll_interval: u64,
     /// Maximum number of hosts to fan out to concurrently (SSH command, SFTP,
     /// lock-probe and connect batches), capping peak sockets/tasks/RSS and remote
     /// load; serial-host semantics are unaffected. `0` falls back to the default.
@@ -851,6 +857,7 @@ impl Default for Config {
             connect_timeout: 60,
             reboot_timeout: 10,
             reboot_retries: 10,
+            reboot_poll_interval: 0,
             max_parallel: 50,
             max_oqa_parallel: 8,
             probe_timeout: 30,
@@ -995,6 +1002,10 @@ impl Config {
                 "reboot_retries",
                 d.reboot_retries
             ),
+            reboot_poll_interval: raw
+                .connection
+                .reboot_poll_interval
+                .unwrap_or(d.reboot_poll_interval),
             max_parallel: validated_positive!(
                 raw.connection.max_parallel,
                 "max_parallel",
@@ -1221,6 +1232,7 @@ pub(crate) mod tests {
         assert_eq!(c.connect_timeout, 60);
         assert_eq!(c.reboot_timeout, 10);
         assert_eq!(c.reboot_retries, 10);
+        assert_eq!(c.reboot_poll_interval, 0);
         assert_eq!(c.max_parallel, 50);
         assert_eq!(c.max_oqa_parallel, 8);
         assert_eq!(c.refhosts_https_expiration, 3600 * 12);
@@ -1868,6 +1880,7 @@ pub(crate) mod tests {
         raw.connection.connect_timeout = Some(90);
         raw.connection.reboot_timeout = Some(20);
         raw.connection.reboot_retries = Some(5);
+        raw.connection.reboot_poll_interval = Some(7);
         raw.connection.max_parallel = Some(8);
         raw.connection.max_oqa_parallel = Some(3);
         raw.url.bugzilla = Some("https://bugzilla.example.com".to_owned());
@@ -1876,6 +1889,7 @@ pub(crate) mod tests {
         assert_eq!(c.connect_timeout, 90);
         assert_eq!(c.reboot_timeout, 20);
         assert_eq!(c.reboot_retries, 5);
+        assert_eq!(c.reboot_poll_interval, 7);
         assert_eq!(c.max_parallel, 8);
         assert_eq!(c.max_oqa_parallel, 3);
         assert_eq!(c.bugzilla_url, "https://bugzilla.example.com");
@@ -1887,13 +1901,16 @@ pub(crate) mod tests {
         let mut base = RawConfig::default();
         base.connection.connection_timeout = Some(100);
         base.connection.reboot_timeout = Some(10);
+        base.connection.reboot_poll_interval = Some(2);
         base.url.bugzilla = Some("base".to_owned());
         let mut over = RawConfig::default();
         over.connection.connection_timeout = Some(999);
         over.connection.reboot_timeout = Some(30);
+        over.connection.reboot_poll_interval = Some(6);
         base.merge(over);
         assert_eq!(base.connection.connection_timeout, Some(999));
         assert_eq!(base.connection.reboot_timeout, Some(30));
+        assert_eq!(base.connection.reboot_poll_interval, Some(6));
         assert_eq!(base.url.bugzilla.as_deref(), Some("base"));
     }
 
