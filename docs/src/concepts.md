@@ -313,6 +313,46 @@ one, so the guard can refuse a downgrade none of them would make harmful, and
 can miss a protected package that one of them removes while the combined
 solve keeps it.
 
+## Review hold check
+
+`update`, `prepare`, `install`, `downgrade` and `add_host` refuse on a loaded
+update whose review you do not hold, before any host is touched. `update`
+checks once; the prepare it runs does not check again.
+
+Who holds the review is read fresh on every call, at most 30 seconds, the way
+`approve` reads it, so a pass here means `approve`'s assignment check passes
+too. TeReGen's `assignees` are never consulted, and no earlier answer is
+reused.
+
+- **Gitea** (an SLFO update on the Gitea workflow): you hold the review when
+  the group's last assign marker names your Gitea login (the token's owner).
+- **OBS** (Maintenance and Product Increment updates, and an SLFO update on
+  the OBS workflow): every open qam group review of a group you belong to must
+  be held by you, and you must hold at least one. The refusal names each group
+  you do not hold, as `qam-sle (unassigned)`, `qam-teradata (held by alice)`
+  or `qam-x (holder unclear)`. An open review of a group you are not in is
+  ignored. When your OBS groups cannot be read, every open group counts and
+  the refusal says so. A request no longer in review is refused too. After
+  your own `approve` you hold nothing, so later host work needs the override.
+
+A read that fails, times out, or cannot be made (no oscrc credentials, no
+Gitea token) refuses: a failed read never counts as held. A cancel during the
+read stops the command as cancelled, with no host touched.
+
+With several templates loaded, each is checked on its own: a refused template
+fails the fan-out by name and the others carry on.
+
+`--allow-unassigned` (the `allow_unassigned` property of the MCP tools;
+`--not-assigned-ok` is accepted too) skips the check without a read, so it
+also works with the server down. Its use is logged as a warning (`review-hold
+check skipped`) and, over MCP, recorded in the audit log. No configuration
+key turns the check off.
+
+Not checked: `uninstall`, `run`, `reboot`, `set_repo`, `commit`, the host
+connect at load, and `add_host` with no template loaded. `mtui -a <RRID> -s
+<host>` on an update you do not hold has its `add_host` refused and logged,
+and the REPL starts without the host: assign, then add it.
+
 ## Locking
 
 Two independent locks coordinate concurrent testers on a shared fleet. Both use

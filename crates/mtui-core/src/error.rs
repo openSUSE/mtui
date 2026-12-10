@@ -127,6 +127,11 @@ pub enum CommandError {
     #[error(transparent)]
     ReportCheck(#[from] crate::commands::ReportCheckError),
 
+    /// Host work refused on a loaded update whose review the caller does not
+    /// hold, or whose holder could not be read.
+    #[error(transparent)]
+    ReviewNotHeld(#[from] crate::commands::HoldRefusal),
+
     /// A command-specific failure whose message the command supplies directly.
     #[error("{0}")]
     Other(String),
@@ -146,6 +151,22 @@ mod tests {
         assert_eq!(
             CommandError::Cancelled("prepare cancelled after 3/10 packages".to_owned()).to_string(),
             "cancelled: prepare cancelled after 3/10 packages"
+        );
+    }
+
+    #[test]
+    fn review_not_held_renders_the_refusal() {
+        let e = CommandError::from(crate::commands::HoldRefusal::Unreadable {
+            verb: "install",
+            rrid: "SUSE:Maintenance:1:1".into(),
+            cause: "no answer within 30s".into(),
+        });
+        assert_eq!(
+            e.to_string(),
+            "install refused: could not read who holds the review of SUSE:Maintenance:1:1 \
+             (no answer within 30s); a failed read never counts as held: retry, or pass \
+             --allow-unassigned (allow_unassigned=true over MCP) to run install without holding \
+             it"
         );
     }
 

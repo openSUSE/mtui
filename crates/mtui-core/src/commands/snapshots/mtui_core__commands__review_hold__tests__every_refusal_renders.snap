@@ -1,0 +1,11 @@
+---
+source: crates/mtui-core/src/commands/review_hold.rs
+expression: text
+---
+update refused: nobody holds the qam-sle review of SUSE:SLFO:1.2:77; assign it first (run assign), or pass --allow-unassigned (allow_unassigned=true over MCP) to run update without holding it
+update refused: the qam-sle review of SUSE:SLFO:1.2:77 is held by bob, not by me; have it unassigned or take it over with assign --force, or pass --allow-unassigned (allow_unassigned=true over MCP) to run update without holding it
+install refused: me does not hold every open QAM review of SUSE:Maintenance:42:4242: qam-sle (unassigned), qam-teradata (held by alice); assign it first (assign --all-groups takes every open group of yours), or pass --allow-unassigned (allow_unassigned=true over MCP) to run install without holding it
+install refused: me does not hold every open QAM review of SUSE:Maintenance:42:4242: qam-x (holder unclear) (your OBS groups could not be read, so every open group counts); have it unassigned or take it over with assign -g <group> --force, or pass --allow-unassigned (allow_unassigned=true over MCP) to run install without holding it
+prepare refused: me holds no QAM review of SUSE:Maintenance:42:4242, and no open one is in a group of yours (QAM reviews: qam-sle (accepted)); assign it first with assign -g <group>, or pass --allow-unassigned (allow_unassigned=true over MCP) to run prepare without holding it
+downgrade refused: request 4242 (SUSE:Maintenance:42:4242) is accepted, so no review of it can be held; pass --allow-unassigned (allow_unassigned=true over MCP) to run downgrade without holding it
+add_host refused: could not read who holds the review of SUSE:Maintenance:42:4242 (no answer within 30s); a failed read never counts as held: retry, or pass --allow-unassigned (allow_unassigned=true over MCP) to run add_host without holding it

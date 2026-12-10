@@ -37,6 +37,9 @@ Options:
       --allow-removal
           commit the transaction even when its dry run would remove a protected package (kernel, systemd, glibc, rpm, zypper, openssh, grub2, ...) or cannot be read
 
+      --allow-unassigned
+          run although you do not hold the update's review (nobody assigned, held by another user, or unreadable); every use is logged
+
       --newpackage
           Install new packages after update
 
@@ -64,6 +67,9 @@ Options:
 
       --allow-removal
           commit the transaction even when its dry run would remove a protected package (kernel, systemd, glibc, rpm, zypper, openssh, grub2, ...) or cannot be read
+
+      --allow-unassigned
+          run although you do not hold the update's review (nobody assigned, held by another user, or unreadable); every use is logged
 
   -h, --help
           Print help
@@ -105,6 +111,9 @@ Options:
       --allow-removal
           commit the transaction even when its dry run would remove a protected package (kernel, systemd, glibc, rpm, zypper, openssh, grub2, ...) or cannot be read
 
+      --allow-unassigned
+          run although you do not hold the update's review (nobody assigned, held by another user, or unreadable); every use is logged
+
   -f, --force
           force package installation
 
@@ -131,6 +140,9 @@ Options:
 
       --allow-removal
           commit the transaction even when its dry run would remove a protected package (kernel, systemd, glibc, rpm, zypper, openssh, grub2, ...) or cannot be read
+
+      --allow-unassigned
+          run although you do not hold the update's review (nobody assigned, held by another user, or unreadable); every use is logged
 
   -h, --help
           Print help
@@ -198,6 +210,9 @@ Adds one or more reference hosts to the target host list.
 Usage: add_host [OPTIONS]
 
 Options:
+      --allow-unassigned
+          run although you do not hold the update's review (nobody assigned, held by another user, or unreadable); every use is logged
+
   -t, --target <HOST>
           Address of the target host (FQDN). Can be repeated
 

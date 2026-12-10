@@ -218,6 +218,23 @@ mod tests {
     }
 
     #[test]
+    fn allow_unassigned_emits_its_flag_only_when_true() {
+        for command in ["update", "prepare", "install", "downgrade", "add_host"] {
+            let out = argv(command, json!({ "allow_unassigned": true }));
+            assert_eq!(out, vec!["--allow-unassigned"], "{command}");
+            let mut tokens = out.clone();
+            if command == "install" {
+                tokens.push("pkg".to_owned());
+            }
+            assert_reparses(command, &tokens);
+            assert!(
+                argv(command, json!({ "allow_unassigned": false })).is_empty(),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
     fn store_false_off_side_emits_flag() {
         // No mtui command uses SetFalse; pin the branch on a bespoke parser.
         let parser = clap::Command::new("probe").no_binary_name(true).arg(

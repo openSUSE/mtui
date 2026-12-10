@@ -5,6 +5,7 @@ use clap::{Arg, ArgAction, ArgMatches};
 use mtui_types::Workflow;
 use tracing::info;
 
+use super::review_hold::{add_allow_unassigned_arg, allow_unassigned, require_hold};
 use super::support::complete_with_templates;
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
@@ -35,27 +36,32 @@ impl Command for AddHost {
     }
 
     fn configure(&self, cmd: clap::Command) -> clap::Command {
-        cmd.arg(
-            Arg::new("target")
-                .short('t')
-                .long("target")
-                .value_name("HOST")
-                .action(ArgAction::Append)
-                .help("Address of the target host (FQDN). Can be repeated"),
-        )
-        .arg(
-            Arg::new("keep_mode")
-                .short('k')
-                .long("keep-mode")
-                .action(ArgAction::SetTrue)
-                .help("Do not switch to the manual workflow when in automatic mode"),
-        )
+        add_allow_unassigned_arg(cmd)
+            .arg(
+                Arg::new("target")
+                    .short('t')
+                    .long("target")
+                    .value_name("HOST")
+                    .action(ArgAction::Append)
+                    .help("Address of the target host (FQDN). Can be repeated"),
+            )
+            .arg(
+                Arg::new("keep_mode")
+                    .short('k')
+                    .long("keep-mode")
+                    .action(ArgAction::SetTrue)
+                    .help("Do not switch to the manual workflow when in automatic mode"),
+            )
     }
 
     fn complete(&self, session: &Session, text: &str, line: &str) -> Vec<String> {
         complete_with_templates(
             session,
-            &[&["-t", "--target"], &["-k", "--keep-mode"]],
+            &[
+                &["-t", "--target"],
+                &["-k", "--keep-mode"],
+                &["--allow-unassigned"],
+            ],
             Vec::new(),
             line,
             text,
@@ -63,6 +69,7 @@ impl Command for AddHost {
     }
 
     async fn call(&self, session: &mut Session, args: &ArgMatches) -> CommandResult {
+        require_hold(session, "add_host", allow_unassigned(args)).await?;
         // An automatic workflow here almost certainly means the switch to manual
         // was forgotten. `set_workflow` is a no-op without an active guard, so it
         // gates the log: the message must describe a switch that landed.

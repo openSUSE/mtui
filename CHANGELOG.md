@@ -523,6 +523,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- `update`, `prepare`, `install`, `downgrade` and `add_host` refuse on a
+  loaded update whose review you do not hold, before any host is touched:
+  nobody holds it (`assign it first`), another user does (`held by
+  <user>`), or it could not be read, which never counts as held. The
+  review is read fresh on each call (30 s at most): on Gitea the group's
+  last assign marker, on OBS every open qam group review of a group you
+  belong to, all of which you must hold; the refusal names the ones you
+  do not. `--allow-unassigned` skips the check and is logged. `uninstall`
+  and `add_host` with nothing loaded are not checked. After your own OBS
+  approval you hold nothing, so later host work needs the flag.
+  **MCP schema note:** the five tools gain `allow_unassigned`; its use
+  is in the audit record's `args`.
 - MCP `get` reads at most the per-host share of `max_output_bytes` from each
   host, instead of up to `max_input_bytes`, so a large log no longer crosses
   the wire in full to return a few kilobytes. A file whose first non-UTF-8 byte

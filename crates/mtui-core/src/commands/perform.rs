@@ -88,6 +88,19 @@ pub(super) enum PerformOp {
     Update { noprepare: bool, newpackage: bool },
 }
 
+impl PerformOp {
+    /// The command the review-hold check names, or `None` when it is exempt.
+    fn guard_verb(&self) -> Option<&'static str> {
+        match self {
+            Self::Install(_) => Some("install"),
+            Self::Uninstall(_) => None,
+            Self::Prepare { .. } => Some("prepare"),
+            Self::Downgrade(_) => Some("downgrade"),
+            Self::Update { .. } => Some("update"),
+        }
+    }
+}
+
 /// The confirmation shared by every non-`update` [`drive`] op for the hosts
 /// [`confirmed_hosts`] names, so no successful dispatch is an empty MCP result
 /// and a partial one does not read as a total failure. Qualified with the
@@ -182,6 +195,10 @@ pub(super) async fn drive(
     // Guard before touching hosts, so these commands refuse when no report is
     // loaded instead of driving the null report's no-op flow.
     super::support::require_update(session)?;
+    if let Some(verb) = op.guard_verb() {
+        let allow = super::review_hold::allow_unassigned(args);
+        super::review_hold::require_hold(session, verb, allow).await?;
+    }
 
     let hosts = super::support::hosts_arg(args);
     // Like `-t`, shared by the ops' commands.

@@ -107,16 +107,26 @@ async fn await_terminal(session: &McpSession, job_id: &str) -> JobState {
 
 /// The five workflow fan-outs and the argv that drives each to a clean success.
 /// The mock hosts answer only the install dry run, which `update`'s prepare
-/// runs; the other flows skip the removal guard.
+/// runs; the other flows skip the removal guard. No OBS here, so the review
+/// hold is overridden, which prints nothing.
 fn cases() -> Vec<(&'static str, Vec<String>)> {
     let argv = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
     vec![
-        ("update", argv(&[])),
-        ("update", argv(&["--allow-removal"])),
-        ("prepare", argv(&["-u", "--allow-removal"])),
-        ("install", argv(&["--allow-removal", "pkg-a"])),
+        ("update", argv(&["--allow-unassigned"])),
+        ("update", argv(&["--allow-removal", "--allow-unassigned"])),
+        (
+            "prepare",
+            argv(&["-u", "--allow-removal", "--allow-unassigned"]),
+        ),
+        (
+            "install",
+            argv(&["--allow-removal", "--allow-unassigned", "pkg-a"]),
+        ),
         ("uninstall", argv(&["--allow-removal", "pkg-a"])),
-        ("downgrade", argv(&["--allow-removal"])),
+        (
+            "downgrade",
+            argv(&["--allow-removal", "--allow-unassigned"]),
+        ),
     ]
 }
 
@@ -198,7 +208,11 @@ async fn an_update_finding_reaches_the_tool_result() {
     let (sess, _tmp) = session_with_targets(vec![target]).await;
 
     let out = sess
-        .run_command(&register_all(), "update", &["--noprepare".to_owned()])
+        .run_command(
+            &register_all(),
+            "update",
+            &["--noprepare".to_owned(), "--allow-unassigned".to_owned()],
+        )
         .await
         .expect("the patch passed its checks");
 
@@ -218,4 +232,26 @@ async fn an_update_finding_reaches_the_tool_result() {
         ),
         "{out}"
     );
+}
+
+/// Outside the unit-test seam the hold is read: with no oscrc to read it
+/// with, `install` on a loaded Maintenance update is refused before any host.
+#[tokio::test]
+#[serial_test::serial(osc_config_env)]
+async fn install_without_credentials_is_refused() {
+    let probe = MockConnection::new("h1").with_default(CommandLog::new("", "", "", 0, 0));
+    let target = Target::with_connection("h1", TargetState::Enabled, Box::new(probe.clone()));
+    let (sess, _tmp) = session_with_targets(vec![target]).await;
+    let _oscrc = mtui_core::test_support::NoOscrc::set();
+
+    let out = sess
+        .run_command(&register_all(), "install", &["pkg-a".to_owned()])
+        .await;
+
+    let err = format!("{:?}", out.expect_err("an unreadable hold must refuse"));
+    assert!(
+        err.contains("install refused: could not read who holds the review of"),
+        "{err}"
+    );
+    assert!(probe.commands().is_empty(), "{:?}", probe.commands());
 }

@@ -47,6 +47,7 @@ mod reload_openqa;
 mod report_artifact_put;
 mod report_check;
 mod request_review;
+mod review_hold;
 mod review_state;
 pub(crate) mod row_budget;
 mod simpleset;
@@ -117,6 +118,7 @@ pub use reload_openqa::ReloadOpenQA;
 pub use report_artifact_put::{ReportArtifactPut, ReproducerNameError};
 pub use report_check::{ReportCheck, ReportCheckError};
 pub use request_review::RequestReview;
+pub use review_hold::HoldRefusal;
 pub use review_state::ReviewState;
 pub use simpleset::{SetLogLevel, SetWorkflow};
 pub use updates::Updates;
@@ -685,6 +687,12 @@ pub(crate) mod testkit {
 
     pub(crate) use crate::test_support::NoOscrc;
 
+    /// Turns the review-hold check back on for a session a builder seeded as
+    /// held.
+    pub(crate) fn hold_live(session: &mut Session) {
+        session.hold_assumed = false;
+    }
+
     /// A minimal loaded report with a settable RRID and host group.
     pub struct FakeReport {
         base: TestReportBase,
@@ -1113,6 +1121,7 @@ pub(crate) mod testkit {
             set_repo_enabled: flags.set_repo_enabled,
             set_repo_repos: flags.set_repo_repos,
         }));
+        session.hold_assumed = true;
         // Install the active handle so direct `command.call()` tests (which
         // bypass the fan-out driver) read the report through `metadata()`.
         assert!(

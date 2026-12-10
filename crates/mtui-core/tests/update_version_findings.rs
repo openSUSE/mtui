@@ -61,9 +61,13 @@ fn session(buf: &Buffer, installed: &str) -> Session {
 async fn an_unchanged_package_qualifies_the_confirmation_and_is_named() {
     let buf = Buffer::default();
     let mut session = session(&buf, "1.0-1");
-    dispatch_line(&register_all(), &mut session, "update --noprepare")
-        .await
-        .expect("the patch passed its checks");
+    dispatch_line(
+        &register_all(),
+        &mut session,
+        "update --noprepare --allow-unassigned",
+    )
+    .await
+    .expect("the patch passed its checks");
     let out = buf.contents();
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(
@@ -88,9 +92,13 @@ async fn an_unchanged_package_qualifies_the_confirmation_and_is_named() {
 async fn a_package_already_at_the_updates_version_is_named_too() {
     let buf = Buffer::default();
     let mut session = session(&buf, "2.0-1");
-    dispatch_line(&register_all(), &mut session, "update --noprepare")
-        .await
-        .expect("the patch passed its checks");
+    dispatch_line(
+        &register_all(),
+        &mut session,
+        "update --noprepare --allow-unassigned",
+    )
+    .await
+    .expect("the patch passed its checks");
     assert!(
         buf.contents()
             .contains("h1: pkg-a was already at the update's version before the patch"),
