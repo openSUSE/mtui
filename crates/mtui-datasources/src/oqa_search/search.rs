@@ -590,7 +590,10 @@ pub struct JobGroups(Vec<serde_json::Value>);
 /// an error status, or its response exceeds the client's size cap.
 pub async fn fetch_job_groups(oqa: &ruoqa::Client) -> Result<JobGroups, OqaSearchError> {
     let data = oqa_request(oqa, "/api/v1/job_groups").await?;
-    Ok(JobGroups(data.as_array().cloned().unwrap_or_default()))
+    Ok(JobGroups(match data {
+        serde_json::Value::Array(groups) => groups,
+        _ => Vec::new(),
+    }))
 }
 
 /// A job-group has a usable template that is not a SLE-Micro one.
