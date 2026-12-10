@@ -393,6 +393,26 @@ fn fork_activated(
     }
 }
 
+/// An equal per-host share of the wire budget; `0` disables the wire cap, matching
+/// `cap_output`'s contract.
+fn wire_share(wire_budget: usize, hosts: usize) -> usize {
+    if wire_budget == 0 {
+        0
+    } else {
+        std::cmp::max(1, wire_budget / hosts)
+    }
+}
+
+/// The wire share plus one UTF-8 code point, so text/binary is decided on every
+/// returnable byte; an unlimited source cap (`0`) stays unlimited.
+fn read_budget(max_input: usize, share: usize) -> usize {
+    match (max_input, share) {
+        (m, 0) => m,
+        (0, _) => 0,
+        (m, s) => m.min(s.saturating_add(4)),
+    }
+}
+
 /// The in-band `get` body.
 async fn transfer_get(
     session: &McpSession,
@@ -414,27 +434,39 @@ async fn transfer_get(
     // hold the canonical session mutex.
     let (scope, mut call_session) = transfer_session(session, template, ran_under).await?;
 
-    let outcome = {
+    let (outcome, share) = {
         let targets = call_session.get_mut().targets_mut();
         if let Some(ref names) = hosts {
             check_hosts(targets, names, "no content returned")?;
         }
-        let map = targets
-            .sftp_read_capped(Path::new(remote), max_input, hosts.as_ref())
-            .await;
-        // Release the call session (the fork's entry guard, or the canonical
-        // session mutex) and then the gate before formatting — both only
-        // guarded the fan-out, and the rest works on owned data.
-        drop(call_session);
-        drop(scope);
-
-        if map.is_empty() {
+        let attempted = targets
+            .targets()
+            .filter(|t| {
+                t.state() == mtui_types::TargetState::Enabled
+                    && hosts.as_ref().is_none_or(|n| n.contains(t.hostname()))
+            })
+            .count();
+        if attempted == 0 {
             return Err(refuse(
                 "no enabled hosts connected — load a template with hosts, add_host, or \
                  enable a host first",
             ));
         }
-        map
+        let share = wire_share(session.max_output_bytes(), attempted);
+        let map = targets
+            .sftp_read_capped(
+                Path::new(remote),
+                read_budget(max_input, share),
+                hosts.as_ref(),
+            )
+            .await;
+        debug_assert_eq!(map.len(), attempted);
+        // Release the call session (the fork's entry guard, or the canonical
+        // session mutex) and then the gate before formatting — both only
+        // guarded the fan-out, and the rest works on owned data.
+        drop(call_session);
+        drop(scope);
+        (map, share)
     };
 
     // Partial content is never returned as success (any per-host
@@ -450,16 +482,7 @@ async fn transfer_get(
         )));
     }
 
-    // The source cap was applied while reading; now an equal per-host share of
-    // the wire budget. Cap the content string BEFORE embedding it in JSON, never
-    // the serialised JSON.
-    let wire_budget = session.max_output_bytes();
-    let share = if wire_budget == 0 {
-        0 // 0 disables the wire cap, matching cap_output's contract.
-    } else {
-        std::cmp::max(1, wire_budget / outcome.len())
-    };
-
+    // Cap the content string BEFORE embedding it in JSON, never the serialised JSON.
     let mut hosts_json = Map::new();
     for (host, res) in &outcome {
         let read = res.as_ref().expect("failures already returned above");
@@ -1261,6 +1284,139 @@ mod tests {
                 "{host}: equal share of the wire budget"
             );
         }
+    }
+
+    fn read_capped(max_bytes: usize) -> [MockSftpOp; 1] {
+        [MockSftpOp::ReadCapped {
+            path: "/f".into(),
+            max_bytes,
+        }]
+    }
+
+    #[tokio::test]
+    async fn get_reads_only_the_wire_share_per_host() {
+        let m1 = MockConnection::new("h1").with_file("/f", vec![b'a'; 500]);
+        let m2 = MockConnection::new("h2").with_file("/f", vec![b'b'; 500]);
+        let m3 = MockConnection::new("h3").with_file("/f", vec![b'c'; 500]);
+        let (h1, h2, h3) = (m1.clone(), m2.clone(), m3.clone());
+        let (session, tmp) = session_with(|c| {
+            c.mcp_max_input_bytes = 1000;
+            c.mcp_max_output_bytes = 40;
+        });
+        let disabled = Target::with_connection("h3", TargetState::Disabled, Box::new(m3));
+        load_with_targets(
+            &session,
+            &tmp,
+            RRID,
+            vec![enabled("h1", m1), enabled("h2", m2), disabled],
+        )
+        .await;
+
+        let v = call(&session, "get", json!({ "remote": "/f" }))
+            .await
+            .unwrap();
+
+        assert_eq!(h1.sftp_ops(), read_capped(24));
+        assert_eq!(h2.sftp_ops(), read_capped(24));
+        assert!(h3.sftp_ops().is_empty(), "{:?}", h3.sftp_ops());
+        for host in ["h1", "h2"] {
+            let e = &v["hosts"][host];
+            assert_eq!(e["content"].as_str().unwrap().len(), 20, "{host}");
+            assert_eq!(e["size"], 500, "{host}");
+            assert_eq!(e["truncated"], true, "{host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_hosts_subset_share_counts_only_selected() {
+        let conns: Vec<_> = ["h1", "h2", "h3"]
+            .map(|h| MockConnection::new(h).with_file("/f", vec![b'a'; 500]))
+            .into();
+        let handles: Vec<_> = conns.to_vec();
+        let (session, tmp) = session_with(|c| c.mcp_max_output_bytes = 40);
+        let targets = conns
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| enabled(&format!("h{}", i + 1), c))
+            .collect();
+        load_with_targets(&session, &tmp, RRID, targets).await;
+
+        call(&session, "get", json!({ "remote": "/f", "hosts": ["h1"] }))
+            .await
+            .unwrap();
+
+        assert_eq!(handles[0].sftp_ops(), read_capped(44));
+        assert!(handles[1].sftp_ops().is_empty());
+        assert!(handles[2].sftp_ops().is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_zero_wire_budget_reads_up_to_source_cap() {
+        let m1 = MockConnection::new("h1").with_file("/f", vec![b'a'; 20]);
+        let h1 = m1.clone();
+        let (session, tmp) = session_with(|c| {
+            c.mcp_max_input_bytes = 8;
+            c.mcp_max_output_bytes = 0;
+        });
+        load_with_targets(&session, &tmp, RRID, vec![enabled("h1", m1)]).await;
+
+        call(&session, "get", json!({ "remote": "/f" }))
+            .await
+            .unwrap();
+
+        assert_eq!(h1.sftp_ops(), read_capped(8));
+    }
+
+    #[tokio::test]
+    async fn get_zero_source_cap_stays_unlimited() {
+        let m1 = MockConnection::new("h1").with_file("/f", vec![b'a'; 20]);
+        let h1 = m1.clone();
+        let (session, tmp) = session_with(|c| {
+            c.mcp_max_input_bytes = 0;
+            c.mcp_max_output_bytes = 40;
+        });
+        load_with_targets(&session, &tmp, RRID, vec![enabled("h1", m1)]).await;
+
+        call(&session, "get", json!({ "remote": "/f" }))
+            .await
+            .unwrap();
+
+        assert_eq!(h1.sftp_ops(), read_capped(0));
+    }
+
+    #[tokio::test]
+    async fn get_late_invalid_byte_returns_text_window() {
+        let mut file = vec![b'a'; 100];
+        file.push(0xff);
+        file.extend_from_slice(b"tail");
+        let m1 = MockConnection::new("h1").with_file("/f", file);
+        let (session, tmp) = session_with(|c| c.mcp_max_output_bytes = 20);
+        load_with_targets(&session, &tmp, RRID, vec![enabled("h1", m1)]).await;
+
+        let v = call(&session, "get", json!({ "remote": "/f" }))
+            .await
+            .unwrap();
+
+        let e = &v["hosts"]["h1"];
+        assert_eq!(e["content"], "a".repeat(20));
+        assert!(e.get("content_b64").is_none(), "{e}");
+        assert_eq!(e["truncated"], true);
+        assert_eq!(e["size"], 105);
+    }
+
+    #[tokio::test]
+    async fn get_invalid_sequence_straddling_share_stays_binary() {
+        let m1 = MockConnection::new("h1").with_file("/f", b"aaaa\xE2Azzzz".to_vec());
+        let (session, tmp) = session_with(|c| c.mcp_max_output_bytes = 5);
+        load_with_targets(&session, &tmp, RRID, vec![enabled("h1", m1)]).await;
+
+        let v = call(&session, "get", json!({ "remote": "/f" }))
+            .await
+            .unwrap();
+
+        let e = &v["hosts"]["h1"];
+        assert_eq!(e["content_b64"], "YWFh");
+        assert!(e.get("content").is_none(), "{e}");
     }
 
     #[tokio::test]
