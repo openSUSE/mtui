@@ -7,7 +7,7 @@ Config {
     connect_timeout: 71,
     reboot_timeout: 21,
     reboot_retries: 22,
-    reboot_poll_interval: 23,
+    reboot_poll_interval: 53,
     max_parallel: 23,
     max_oqa_parallel: 24,
     probe_timeout: 42,

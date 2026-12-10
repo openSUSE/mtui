@@ -853,14 +853,19 @@ impl Target {
         self.config.reboot_retries as usize
     }
 
-    /// The post-reboot redial interval (`[connection] reboot_poll_interval`);
-    /// `0` keeps the growing backoff.
+    /// The post-reboot reconnect pacing as `(backoff base, poll interval)`
+    /// (`[connection] reboot_timeout` / `reboot_poll_interval`); a `0` poll
+    /// interval keeps the growing backoff.
     #[must_use]
-    fn reboot_poll(&self) -> Option<std::time::Duration> {
-        match self.config.reboot_poll_interval {
+    fn reboot_budget(&self) -> (std::time::Duration, Option<std::time::Duration>) {
+        let poll = match self.config.reboot_poll_interval {
             0 => None,
             secs => Some(std::time::Duration::from_secs(secs)),
-        }
+        };
+        (
+            std::time::Duration::from_secs(self.config.reboot_timeout),
+            poll,
+        )
     }
 
     /// Re-establishes the transport after a reboot dropped it via
@@ -1281,10 +1286,8 @@ impl Target {
                 Some(prompt) => conn.with_timeout_prompt(prompt.clone()),
                 None => conn,
             };
-            let conn = conn.with_reboot_budget(
-                std::time::Duration::from_secs(self.config.reboot_timeout),
-                self.reboot_poll(),
-            );
+            let (base, poll) = self.reboot_budget();
+            let conn = conn.with_reboot_budget(base, poll);
             self.attach(Box::new(conn));
         } else {
             tracing::debug!(host = %self.hostname, "already connected; skipping re-dial");
@@ -2610,15 +2613,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn zero_poll_interval_keeps_backoff() {
+    async fn reboot_budget_pairs_the_backoff_base_with_the_poll_interval() {
+        use std::time::Duration;
         let mut cfg = Config::default();
+        cfg.reboot_timeout = 7;
         assert_eq!(
-            Target::new(&cfg, "h1", TargetState::Enabled).reboot_poll(),
-            None
+            Target::new(&cfg, "h1", TargetState::Enabled).reboot_budget(),
+            (Duration::from_secs(7), None)
         );
-        cfg.reboot_poll_interval = 5;
-        let t = Target::new(&cfg, "h1", TargetState::Enabled);
-        assert_eq!(t.reboot_poll(), Some(std::time::Duration::from_secs(5)));
+        cfg.reboot_poll_interval = 3;
+        assert_eq!(
+            Target::new(&cfg, "h1", TargetState::Enabled).reboot_budget(),
+            (Duration::from_secs(7), Some(Duration::from_secs(3)))
+        );
     }
 
     #[tokio::test]
