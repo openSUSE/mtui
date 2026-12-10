@@ -853,6 +853,16 @@ impl Target {
         self.config.reboot_retries as usize
     }
 
+    /// The post-reboot redial interval (`[connection] reboot_poll_interval`);
+    /// `0` keeps the growing backoff.
+    #[must_use]
+    fn reboot_poll(&self) -> Option<std::time::Duration> {
+        match self.config.reboot_poll_interval {
+            0 => None,
+            secs => Some(std::time::Duration::from_secs(secs)),
+        }
+    }
+
     /// Re-establishes the transport after a reboot dropped it via
     /// [`Connection::reconnect`] (bounded retry + backoff). A no-op when not connected.
     ///
@@ -1271,8 +1281,10 @@ impl Target {
                 Some(prompt) => conn.with_timeout_prompt(prompt.clone()),
                 None => conn,
             };
-            let conn =
-                conn.with_reboot_budget(std::time::Duration::from_secs(self.config.reboot_timeout));
+            let conn = conn.with_reboot_budget(
+                std::time::Duration::from_secs(self.config.reboot_timeout),
+                self.reboot_poll(),
+            );
             self.attach(Box::new(conn));
         } else {
             tracing::debug!(host = %self.hostname, "already connected; skipping re-dial");
@@ -2595,6 +2607,18 @@ mod tests {
         cfg.reboot_retries = 3;
         let t = Target::new(&cfg, "h1", TargetState::Enabled);
         assert_eq!(t.reboot_retries(), 3);
+    }
+
+    #[tokio::test]
+    async fn zero_poll_interval_keeps_backoff() {
+        let mut cfg = Config::default();
+        assert_eq!(
+            Target::new(&cfg, "h1", TargetState::Enabled).reboot_poll(),
+            None
+        );
+        cfg.reboot_poll_interval = 5;
+        let t = Target::new(&cfg, "h1", TargetState::Enabled);
+        assert_eq!(t.reboot_poll(), Some(std::time::Duration::from_secs(5)));
     }
 
     #[tokio::test]

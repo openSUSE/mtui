@@ -38,6 +38,10 @@
 # Number of post-reboot reconnect attempts beyond the first. With the
 # defaults this gives a rebooting host up to ~12.7 minutes to come back.
 # reboot_retries = 10
+# Seconds between redials once `reboot_timeout` has elapsed, instead of the
+# growing backoff; the total wait stays the same. 0 keeps the backoff. Values
+# under ~3 hammer a booting host's sshd.
+# reboot_poll_interval = 0
 # Max hosts to fan out to concurrently (SSH/SFTP/lock/connect batches).
 # max_parallel = 50
 # Max concurrent openQA/QAM HTTP requests in the overview search.

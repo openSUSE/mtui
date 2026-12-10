@@ -40,6 +40,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   the same. **MCP schema note:** `load_template` gains the boolean
   `restore_uncommitted`; the `report_*` write tools' descriptions now say
   the edit is saved to disk and what `unsaved` means.
+
+- `[connection] reboot_poll_interval` (seconds, default `0` = off) polls for a
+  rebooted host every N seconds after `reboot_timeout` instead of the growing
+  backoff. The total wait is unchanged. `config set reboot_poll_interval N`
+  changes it at runtime.
+
 - Operation locks and pool claims carry a lease, `lease=<instance>` as the
   comment's last word, renewed every `[lock] lease_age / 5` seconds by a
   `touch` on the host (new key, default 900; `0` turns leasing off). A lease

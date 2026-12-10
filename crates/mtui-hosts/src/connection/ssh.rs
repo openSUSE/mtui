@@ -405,6 +405,9 @@ pub struct SshConnection {
     ///
     /// [`with_reboot_budget`]: Self::with_reboot_budget
     reconnect_backoff_base: Duration,
+    /// Fixed redial interval after the `reconnect_backoff_base` sleep (config
+    /// `reboot_poll_interval`); `None` keeps the growing backoff.
+    reboot_poll: Option<Duration>,
     /// The SFTP subsystem, opened lazily and reused across every `sftp_*` verb
     /// instead of one channel+handshake per call. `RusshSftpSession` routes
     /// request/reply by atomically allocated id, so concurrent verbs (e.g.
@@ -520,6 +523,7 @@ impl SshConnection {
             connect_timeout,
             known_hosts.clone(),
             transport,
+            None,
         )
         .await?;
         Ok(Self {
@@ -533,6 +537,7 @@ impl SshConnection {
             timeout_prompt: None,
             known_hosts,
             reconnect_backoff_base: Duration::from_secs(10),
+            reboot_poll: None,
             sftp: None,
             transport,
         })
@@ -582,10 +587,13 @@ impl SshConnection {
     /// Sets the backoff base [`reconnect`](Connection::reconnect) uses when a
     /// caller passes `backoff = true` (the post-reboot recovery path).
     /// Mirrors config `[connection] reboot_timeout`; unset callers keep the
-    /// 10s default set in [`connect`](Self::connect).
+    /// 10s default set in [`connect`](Self::connect). `poll` (config
+    /// `[connection] reboot_poll_interval`) replaces the growing backoff after
+    /// the first sleep with a fixed redial interval.
     #[must_use]
-    pub(crate) fn with_reboot_budget(mut self, base: Duration) -> Self {
+    pub(crate) fn with_reboot_budget(mut self, base: Duration, poll: Option<Duration>) -> Self {
         self.reconnect_backoff_base = base;
+        self.reboot_poll = poll;
         self
     }
 
@@ -1141,9 +1149,118 @@ fn reconnect_delay(count: usize, base: Duration) -> Duration {
     (base + Duration::from_secs(5 * count as u64)) * 2
 }
 
+/// Total sleep of the growing backoff for `retry` retries:
+/// `base + Σ reconnect_delay(1..=retry)`.
+fn backoff_budget(retry: usize, base: Duration) -> Duration {
+    (1..=retry).fold(base, |total, count| total + reconnect_delay(count, base))
+}
+
+/// How [`Connection::reconnect`] spaces its dial attempts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconnectPlan {
+    /// `retry + 1` back-to-back attempts, no sleep.
+    FailFast { retry: usize },
+    /// Sleep before each of `retry + 1` attempts: `base`, then `reconnect_delay(1..)`.
+    Backoff { base: Duration, retry: usize },
+    /// Sleep `base`, then dial every `every` until `deadline` since the start.
+    /// `tcp` bounds each attempt's TCP connect.
+    Poll {
+        base: Duration,
+        every: Duration,
+        tcp: Duration,
+        deadline: Duration,
+    },
+}
+
+fn reconnect_plan(
+    retry: usize,
+    backoff: bool,
+    base: Duration,
+    poll: Option<Duration>,
+    connect_timeout: Duration,
+) -> ReconnectPlan {
+    match (backoff, poll) {
+        (false, _) => ReconnectPlan::FailFast { retry },
+        (true, None) => ReconnectPlan::Backoff { base, retry },
+        (true, Some(every)) => ReconnectPlan::Poll {
+            base,
+            every,
+            tcp: every.min(connect_timeout),
+            deadline: backoff_budget(retry, base),
+        },
+    }
+}
+
+/// Runs `attempt` on the schedule `plan` describes until it succeeds. The
+/// argument is the TCP-connect bound for that attempt (`None` = unbounded by
+/// the plan). `Err` carries the last attempt's error.
+async fn drive_reconnect<T, F, Fut>(
+    host: &str,
+    plan: ReconnectPlan,
+    mut attempt: F,
+) -> std::result::Result<T, Option<HostError>>
+where
+    F: FnMut(Option<Duration>) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let mut last_err = None;
+    let mut tries = 0usize;
+    let mut dial = async |tcp: Option<Duration>| {
+        tries += 1;
+        match attempt(tcp).await {
+            Ok(value) => Some(value),
+            Err(e) => {
+                tracing::debug!(host = %host, attempt = tries, "reconnect attempt failed: {e}");
+                last_err = Some(e);
+                None
+            }
+        }
+    };
+    match plan {
+        ReconnectPlan::FailFast { retry } => {
+            for _ in 0..=retry {
+                if let Some(value) = dial(None).await {
+                    return Ok(value);
+                }
+            }
+        }
+        ReconnectPlan::Backoff { base, retry } => {
+            let mut wait = base;
+            for count in 1..=retry + 1 {
+                tokio::time::sleep(wait).await;
+                wait = reconnect_delay(count, base);
+                if let Some(value) = dial(None).await {
+                    return Ok(value);
+                }
+            }
+        }
+        ReconnectPlan::Poll {
+            base,
+            every,
+            tcp,
+            deadline,
+        } => {
+            let start = tokio::time::Instant::now();
+            tokio::time::sleep(base).await;
+            loop {
+                if let Some(value) = dial(Some(tcp)).await {
+                    return Ok(value);
+                }
+                if start.elapsed() + every > deadline {
+                    break;
+                }
+                tokio::time::sleep(every).await;
+            }
+        }
+    }
+    Err(last_err)
+}
+
 /// Establishes the transport and authenticates. `connect_timeout` bounds the
 /// TCP connect / banner wait **and** the authentication — one budget for the
-/// whole handshake.
+/// whole handshake. `tcp_timeout` bounds the TCP connect alone (leaving the
+/// banner/kex stage the full `connect_timeout`) so a polling reconnect does not
+/// sit in SYN retransmits; `None` keeps the single combined budget.
 async fn establish(
     hostname: &str,
     resolved: &Resolved,
@@ -1151,6 +1268,7 @@ async fn establish(
     connect_timeout: CommandTimeout,
     known_hosts: Option<PathBuf>,
     transport: TransportTimers,
+    tcp_timeout: Option<Duration>,
 ) -> Result<Handle<ClientHandler>> {
     let config = Arc::new(ClientConfig {
         inactivity_timeout: transport.inactivity,
@@ -1167,8 +1285,41 @@ async fn establish(
     };
 
     let addr = (resolved.connect_host.as_str(), resolved.port);
-    let connect_fut = client::connect(config, addr, handler);
-    let mut handle = match timeout(connect_timeout.as_duration(), connect_fut).await {
+    let handshake = match tcp_timeout {
+        None => {
+            timeout(
+                connect_timeout.as_duration(),
+                client::connect(config, addr, handler),
+            )
+            .await
+        }
+        Some(tcp) => {
+            let stream = match timeout(tcp, tokio::net::TcpStream::connect(addr)).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(e)) => {
+                    return Err(HostError::Connect {
+                        host: hostname.to_owned(),
+                        reason: e.to_string(),
+                    });
+                }
+                Err(_) => {
+                    return Err(HostError::Connect {
+                        host: hostname.to_owned(),
+                        reason: format!("tcp connect timed out after {}ms", tcp.as_millis()),
+                    });
+                }
+            };
+            if config.nodelay {
+                let _ = stream.set_nodelay(true);
+            }
+            timeout(
+                connect_timeout.as_duration(),
+                client::connect_stream(config, stream, handler),
+            )
+            .await
+        }
+    };
+    let mut handle = match handshake {
         Ok(Ok(handle)) => handle,
         Ok(Err(e)) => {
             return Err(HostError::Connect {
@@ -1379,6 +1530,7 @@ impl Connection for SshConnection {
             timeout_prompt: self.timeout_prompt.clone(),
             known_hosts: self.known_hosts.clone(),
             reconnect_backoff_base: self.reconnect_backoff_base,
+            reboot_poll: self.reboot_poll,
             sftp: None,
             transport: self.transport,
         })
@@ -1532,44 +1684,40 @@ impl Connection for SshConnection {
         }
         // A new SSH session invalidates any subsystem cached on the old one.
         self.sftp = None;
-        let mut count = 0usize;
-        let mut rtimeout = self.reconnect_backoff_base;
-        let mut last_err = None;
-        while !self.is_active() && count <= retry {
-            count += 1;
-            // The pre-sleep is gated on `backoff`: non-reboot callers pass
-            // `(0, false)` and must fail fast on a dead link mid-command, so
-            // only the reboot-recovery budget pays the wait.
-            if backoff {
-                tokio::time::sleep(rtimeout).await;
-                rtimeout = reconnect_delay(count, self.reconnect_backoff_base);
-            }
-            match establish(
+        // The pre-sleep is gated on `backoff`: non-reboot callers pass
+        // `(0, false)` and must fail fast on a dead link mid-command, so
+        // only the reboot-recovery budget pays the wait.
+        let plan = reconnect_plan(
+            retry,
+            backoff,
+            self.reconnect_backoff_base,
+            self.reboot_poll,
+            self.connect_timeout.as_duration(),
+        );
+        let dialed = drive_reconnect(&self.hostname, plan, |tcp| {
+            establish(
                 &self.hostname,
                 &self.resolved,
                 self.policy,
                 self.connect_timeout,
                 self.known_hosts.clone(),
                 self.transport,
+                tcp,
             )
-            .await
-            {
-                Ok(handle) => {
-                    self.handle = Some(handle);
-                }
-                Err(e) => {
-                    tracing::debug!(host = %self.hostname, attempt = count, "reconnect attempt failed: {e}");
-                    last_err = Some(e);
-                }
+        })
+        .await;
+        match dialed {
+            Ok(handle) => {
+                self.handle = Some(handle);
+                Ok(())
+            }
+            Err(last_err) => {
+                tracing::debug!(host = %self.hostname, "reconnect gave up: {last_err:?}");
+                Err(HostError::ReconnectFailed {
+                    host: self.hostname.clone(),
+                })
             }
         }
-        if self.is_active() {
-            return Ok(());
-        }
-        tracing::debug!(host = %self.hostname, "reconnect gave up: {last_err:?}");
-        Err(HostError::ReconnectFailed {
-            host: self.hostname.clone(),
-        })
     }
 
     async fn fire_and_forget(&mut self, command: &str) -> Result<()> {
@@ -2289,6 +2437,7 @@ mod tests {
             timeout_prompt: None,
             known_hosts: None,
             reconnect_backoff_base: Duration::from_secs(10),
+            reboot_poll: None,
             sftp: None,
             transport: TransportTimers::default(),
         };
@@ -2323,6 +2472,7 @@ mod tests {
             timeout_prompt: None,
             known_hosts: None,
             reconnect_backoff_base: base,
+            reboot_poll: None,
             sftp: None,
             transport: TransportTimers::default(),
         }
@@ -2408,6 +2558,177 @@ mod tests {
             "expected ~4 attempts (retry+1) with sleeps base, then reconnect_delay(1..=3): \
              elapsed={elapsed:?}, expected={expected:?}"
         );
+    }
+
+    // --- reconnect schedule (pure timing seam; no sockets) ---
+
+    type Dials = Vec<(Duration, Option<Duration>)>;
+
+    /// Drives `plan` against an attempt that fails until the `succeed_on`th call
+    /// (1-based), recording each call's offset from the start and its TCP bound.
+    async fn dial_log(plan: ReconnectPlan, succeed_on: Option<usize>) -> (Dials, bool) {
+        let start = tokio::time::Instant::now();
+        let log = std::cell::RefCell::new(Dials::new());
+        let outcome = drive_reconnect("h", plan, |tcp| {
+            let n = {
+                let mut log = log.borrow_mut();
+                log.push((start.elapsed(), tcp));
+                log.len()
+            };
+            std::future::ready(if Some(n) == succeed_on {
+                Ok(())
+            } else {
+                Err(HostError::Connect {
+                    host: "h".to_owned(),
+                    reason: "down".to_owned(),
+                })
+            })
+        })
+        .await;
+        (log.into_inner(), outcome.is_ok())
+    }
+
+    const BASE: Duration = Duration::from_secs(10);
+
+    fn poll_plan(every: u64, retry: usize) -> ReconnectPlan {
+        reconnect_plan(
+            retry,
+            true,
+            BASE,
+            Some(Duration::from_secs(every)),
+            Duration::from_secs(60),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backoff_plan_is_unchanged() {
+        let (dials, ok) = dial_log(
+            reconnect_plan(3, true, BASE, None, Duration::from_secs(60)),
+            None,
+        )
+        .await;
+        assert!(!ok);
+        let offsets: Vec<_> = dials.iter().map(|(at, _)| *at).collect();
+        let d1 = reconnect_delay(1, BASE);
+        let d2 = reconnect_delay(2, BASE);
+        let d3 = reconnect_delay(3, BASE);
+        assert_eq!(
+            offsets,
+            vec![BASE, BASE + d1, BASE + d1 + d2, BASE + d1 + d2 + d3]
+        );
+        assert!(dials.iter().all(|(_, tcp)| tcp.is_none()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fail_fast_plan_dials_without_sleeping() {
+        let (dials, ok) = dial_log(
+            reconnect_plan(0, false, BASE, Some(Duration::from_secs(5)), BASE),
+            None,
+        )
+        .await;
+        assert!(!ok);
+        assert_eq!(dials, vec![(Duration::ZERO, None)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn poll_plan_first_attempt_waits_the_full_reboot_timeout() {
+        let (dials, _) = dial_log(poll_plan(5, 10), Some(1)).await;
+        assert_eq!(dials[0].0, BASE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn poll_plan_polls_at_the_fixed_interval() {
+        let (dials, _) = dial_log(poll_plan(5, 10), None).await;
+        assert!(dials.len() > 2);
+        for pair in dials.windows(2) {
+            assert_eq!(pair[1].0 - pair[0].0, Duration::from_secs(5));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn poll_plan_gives_up_by_the_backoff_budget() {
+        for (every, retry) in [(5_u64, 10_usize), (7, 3), (400, 10)] {
+            let budget = backoff_budget(retry, BASE);
+            let (dials, ok) = dial_log(poll_plan(every, retry), None).await;
+            assert!(!ok);
+            let every = Duration::from_secs(every);
+            let expected = 1 + ((budget - BASE).as_nanos() / every.as_nanos()) as usize;
+            assert_eq!(dials.len(), expected, "every={every:?} retry={retry}");
+            assert!(dials.last().expect("dialed").0 <= budget);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn poll_plan_bounds_each_attempt_by_the_short_tcp_timeout() {
+        let (dials, _) = dial_log(poll_plan(5, 10), None).await;
+        assert!(
+            dials
+                .iter()
+                .all(|(_, tcp)| *tcp == Some(Duration::from_secs(5)))
+        );
+        let (dials, _) = dial_log(poll_plan(400, 10), None).await;
+        assert!(
+            dials
+                .iter()
+                .all(|(_, tcp)| *tcp == Some(Duration::from_secs(60)))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn poll_plan_stops_at_first_success() {
+        let (dials, ok) = dial_log(poll_plan(5, 10), Some(3)).await;
+        assert!(ok);
+        assert_eq!(dials.len(), 3);
+    }
+
+    #[test]
+    fn backoff_budget_matches_the_documented_760s() {
+        assert_eq!(backoff_budget(10, BASE), Duration::from_secs(760));
+        assert_eq!(backoff_budget(0, BASE), BASE);
+    }
+
+    #[tokio::test]
+    async fn establish_with_a_tcp_bound_still_gives_the_handshake_its_own_budget() {
+        // Accepted by the kernel backlog but never answered: the TCP stage
+        // succeeds within its bound, so the failure must come from the banner
+        // wait, not from the tcp bound.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        let resolved = Resolved {
+            connect_host: "127.0.0.1".to_owned(),
+            port,
+            user: "root".to_owned(),
+            identity_files: Vec::new(),
+        };
+        let err = establish(
+            "127.0.0.1",
+            &resolved,
+            HostKeyPolicy::AutoAdd,
+            CommandTimeout::new(Duration::from_millis(300)),
+            None,
+            TransportTimers::default(),
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .err()
+        .expect("no banner arrives");
+        assert!(
+            matches!(&err, HostError::Connect { reason, .. } if reason.starts_with("connection timed out")),
+            "{err:?}"
+        );
+        drop(listener);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn poll_mode_reconnect_fails_after_the_budget_on_a_dead_port() {
+        let mut conn =
+            dead_port_connection(BASE).with_reboot_budget(BASE, Some(Duration::from_secs(5)));
+        let started = tokio::time::Instant::now();
+        let err = conn.reconnect(2, true).await.expect_err("dead port fails");
+        assert!(matches!(err, HostError::ReconnectFailed { host } if host == "127.0.0.1"));
+        let budget = backoff_budget(2, BASE);
+        assert!(started.elapsed() >= BASE);
+        assert!(started.elapsed() < budget + Duration::from_secs(5));
     }
 
     // --- host-key verification (th4o.4) ---
