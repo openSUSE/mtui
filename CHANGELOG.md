@@ -8,6 +8,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [26.4.3] - 2026-12-10
+
 ### Security
 
 - The lockfile moves `serde_json` to 1.0.157, fixing `RUSTSEC-2026-0649` and
