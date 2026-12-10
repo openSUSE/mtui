@@ -332,6 +332,7 @@ pub async fn make_testreport(
     // is built headless and reconciled here, once, never toggled afterwards.
     report.base_mut().targets.set_is_repl(ctx.is_repl);
     report.base_mut().targets.set_max_parallel(max_parallel);
+    report.base_mut().detect_uncommitted();
 
     Ok(report)
 }

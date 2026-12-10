@@ -59,6 +59,9 @@ pub async fn seed_session(
             tracing::error!(update = %update.id, "requested update could not be loaded");
             return ControlFlow::Break(ExitStatus::Failure);
         }
+        if let Some(line) = mtui_core::commands::saved_edits_notice(session, &rrid) {
+            session.display.println(&line);
+        }
     }
 
     for sut in &args.sut {
@@ -128,6 +131,68 @@ mod tests {
         config.template_dir =
             std::env::temp_dir().join("mtui-p67-empty-template-dir-that-does-not-exist");
         (Session::with_display(config, true, display), buf)
+    }
+
+    /// A startup load that finds uncommitted edits an earlier run saved says
+    /// so, as `load_template` does.
+    #[tokio::test]
+    async fn a_saved_copy_found_at_startup_is_announced() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        const RRID: &str = "SUSE:Maintenance:46455:423390";
+        let fixture = mtui_types::fixtures::MAINTENANCE_OBS;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/reports/{RRID}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(fixture)
+                    .insert_header("etag", "\"fx\""),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/schema"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(mtui_types::report_document::SCHEMA_JSON),
+            )
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut edited: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        edited["verdict"] = "PASSED".into();
+        let copy = tmp
+            .path()
+            .join(RRID)
+            .join(mtui_testreport::uncommitted::FILE_NAME);
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(
+            &copy,
+            serde_json::to_vec(&serde_json::json!({
+                "format": 2, "saved_at": "2026-12-09T10:00:00Z", "etag": "\"fx\"",
+                "writer": {"pid": 7, "host": "h", "started": "2026-12-09T09:00:00Z"},
+                "document": edited,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let registry = register_all();
+        let (mut session, buf) = session_with_buffer();
+        session.config.teregen_api_v2 = server.uri();
+        session.config.template_dir = tmp.path().to_path_buf();
+        let mut a = args();
+        a.kernel_review_id = Some(RRID.parse().unwrap());
+
+        let flow = seed_session(&registry, &mut session, &a).await;
+
+        assert_eq!(flow, ControlFlow::Continue(()));
+        let out = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            out.contains("uncommitted edits from 2026-12-09T10:00:00Z by pid 7 on h")
+                && out.contains("found (1 section: verdict)"),
+            "{out}"
+        );
     }
 
     /// With no `-a/-k` and no `--sut`, seeding is a no-op that continues to the

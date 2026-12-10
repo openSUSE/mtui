@@ -10,7 +10,9 @@ use mtui_types::report_document::{ReportDocument, Req, policy};
 
 use super::apicall::teregen_v2_writer;
 use super::report_check::{ReportCheckError, local_findings};
-use super::support::{complete_with_templates, one_line, require_document, stale_hash_gate};
+use super::support::{
+    complete_with_templates, one_line, pending_edits_guard, require_document, stale_hash_gate,
+};
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
@@ -186,6 +188,9 @@ pub(crate) async fn upload_and_report(
     let report = upload_current(base, client, collected.files)
         .await
         .map_err(|e| CommandError::Other(format!("uploading to teregen failed: {e}")))?;
+    if let Some(line) = super::support::delete_failure_line(session, "committed, but ") {
+        session.display.println(&line);
+    }
 
     session.display.println(&format!(
         "document stored in teregen (etag {}); SVN mirror pending — teregen commits it itself \
@@ -246,6 +251,9 @@ pub(crate) async fn record_onto_document(
     edit: impl FnOnce(&mut ReportDocument),
 ) -> Result<(), RecordError> {
     stale_hash_gate(session, allow_stale).map_err(RecordError::Refused)?;
+    if let Some(rrid) = session.metadata().rrid().map(ToString::to_string) {
+        pending_edits_guard(session, &rrid).map_err(RecordError::Refused)?;
+    }
     let base = session.metadata_mut().base_mut();
     let saved = base.document.clone();
     let was_dirty = base.document_dirty;
@@ -255,7 +263,14 @@ pub(crate) async fn record_onto_document(
         )));
     };
     edit(document);
-    base.mark_document_authored(touched);
+    // Uploaded next, so a failed save only matters if the upload fails too.
+    if let Ok(Some(job)) = base.mark_document_authored_deferred(touched)
+        && let Err(e) = tokio::task::spawn_blocking(move || job.run())
+            .await
+            .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+    {
+        tracing::warn!(error = %e, "uncommitted document edits not saved");
+    }
 
     match upload_and_report(session, client).await {
         Ok(summary) if summary.failed == 0 => Ok(()),
@@ -264,6 +279,7 @@ pub(crate) async fn record_onto_document(
             let base = session.metadata_mut().base_mut();
             base.document = saved;
             base.document_dirty = was_dirty;
+            base.sync_uncommitted().await;
             Err(RecordError::Upload(e))
         }
     }
@@ -1161,6 +1177,162 @@ mod tests {
                 );
                 assert_eq!(session.metadata().base().reviewer, "");
             }
+        }
+    }
+
+    /// `commit` and a reviewer record against the saved copy.
+    mod saved_edits {
+        use crate::commands::saved_edits_testkit::*;
+
+        /// A reviewer record over a pending saved copy is refused as that, before
+        /// TeReGen is asked, not reported as a failed upload.
+        #[tokio::test]
+        async fn a_reviewer_record_over_a_pending_copy_is_refused_before_teregen() {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = serving().await;
+            edit_in_a_session_that_ends(tmp.path(), &server, None).await;
+            let (mut session, _buf) = session_in(tmp.path(), &server);
+            load(&mut session, &[]).await.unwrap();
+            let (_store, store_file) = store_path();
+            let client = teregen_v2_client(&server, store_file);
+            let before = document(&session);
+
+            let err = crate::commands::commit::record_reviewer_document(
+                &mut session,
+                &client,
+                "rev",
+                crate::commands::commit::ReviewAction::Approve,
+                false,
+            )
+            .await
+            .unwrap_err();
+
+            let msg = err.to_string();
+            assert!(
+                msg.contains("--restore-uncommitted") && !msg.contains("teregen"),
+                "{msg}"
+            );
+            assert_eq!(document(&session), before);
+            assert!(
+                server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|r| r.method.as_str() == "GET")
+            );
+        }
+
+        /// A PUT of `RRID`'s document that fails with a 500.
+        async fn failing_upload(server: &MockServer) -> TeregenV2 {
+            let (store, store_file) = store_path();
+            std::mem::forget(store);
+            mount_auth_success(server).await;
+            Mock::given(method("PUT"))
+                .and(path(format!("/reports/{RRID}")))
+                .respond_with(ResponseTemplate::new(500))
+                .mount(server)
+                .await;
+            teregen_v2_client(server, store_file)
+        }
+
+        async fn record_reviewer(session: &mut Session, client: &TeregenV2) -> bool {
+            let out = crate::commands::commit::record_onto_document(
+                session,
+                client,
+                &["people.reviewer"],
+                false,
+                |doc| doc.people.reviewer.name = Req(Some("rev".to_owned())),
+            )
+            .await;
+            matches!(out, Err(crate::commands::commit::RecordError::Upload(_)))
+        }
+
+        #[tokio::test]
+        async fn a_failed_reviewer_upload_leaves_the_saved_copy_as_rolled_back() {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = serving().await;
+            let (mut session, _buf) = session_in(tmp.path(), &server);
+            load(&mut session, &[]).await.unwrap();
+            session
+                .with_report_mut(RRID, |r| {
+                    let base = r.base_mut();
+                    let edited = base
+                        .document
+                        .as_ref()
+                        .unwrap()
+                        .with_section(Section::Verdict, serde_json::json!("PASSED"))
+                        .unwrap();
+                    base.document = Some(edited);
+                    base.mark_document_authored(&["/verdict"]).expect("saved");
+                })
+                .unwrap();
+            let client = failing_upload(&server).await;
+
+            assert!(record_reviewer(&mut session, &client).await);
+
+            let saved: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(saved_file(tmp.path())).unwrap()).unwrap();
+            let memory = serde_json::to_value(document(&session)).unwrap();
+            assert_eq!(saved["document"], memory);
+            assert_eq!(
+                memory["people"]["reviewer"]["name"],
+                serde_json::Value::Null
+            );
+            assert_eq!(memory["verdict"], "PASSED");
+        }
+
+        #[tokio::test]
+        async fn a_failed_reviewer_upload_on_a_clean_report_leaves_no_copy() {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = serving().await;
+            let (mut session, _buf) = session_in(tmp.path(), &server);
+            load(&mut session, &[]).await.unwrap();
+            let client = failing_upload(&server).await;
+
+            assert!(record_reviewer(&mut session, &client).await);
+
+            assert!(!saved_file(tmp.path()).exists());
+            assert_eq!(session.document_dirty(RRID), Some(false));
+        }
+
+        #[tokio::test]
+        async fn a_failed_delete_after_a_commit_is_reported_and_the_commit_stands() {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = serving().await;
+            let (mut session, buf) = session_in(tmp.path(), &server);
+            load(&mut session, &[]).await.unwrap();
+            session
+                .with_report_mut(RRID, |r| r.base_mut().mark_document_authored(&["/comment"]))
+                .unwrap()
+                .expect("saved");
+            let path_ = saved_file(tmp.path());
+            std::fs::remove_file(&path_).unwrap();
+            std::fs::create_dir(&path_).unwrap();
+            std::fs::write(path_.join("keep"), b"x").unwrap();
+            let (_store, store_file) = store_path();
+            mount_auth_success(&server).await;
+            let fixture: ReportDocument = document_json(RRID, "maintenance").parse().unwrap();
+            Mock::given(method("PUT"))
+                .and(path(format!("/reports/{RRID}")))
+                .respond_with(
+                    ResponseTemplate::new(202)
+                        .set_body_string(serde_json::to_string(&fixture).unwrap())
+                        .insert_header("etag", "\"fresh\""),
+                )
+                .mount(&server)
+                .await;
+
+            let client = teregen_v2_client(&server, store_file);
+            crate::commands::commit::upload_and_report(&mut session, &client)
+                .await
+                .unwrap();
+
+            let want = format!(
+                "warning: committed, but could not delete the saved edits in {}",
+                path_.display()
+            );
+            assert!(buf.contents().contains(&want), "{}", buf.contents());
         }
     }
 }

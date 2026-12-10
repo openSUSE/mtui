@@ -2915,3 +2915,147 @@ async fn a_new_issue_write_of_the_stored_text_is_judged_as_written() {
     );
     assert_eq!(state(&session, RRID).await, (document, false));
 }
+
+/// A session whose one report keeps its working directory in `dir`.
+async fn loaded_in(dir: &std::path::Path) -> Arc<McpSession> {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    {
+        let mut guard = session.session().lock().await;
+        guard
+            .with_report_mut(RRID, |r| {
+                r.base_mut().path = Some(dir.join("log"));
+                r.base_mut().document_etag = Some("\"e1\"".to_owned());
+            })
+            .unwrap();
+    }
+    session
+}
+
+#[tokio::test]
+async fn a_write_saves_the_document_beside_the_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = loaded_in(tmp.path()).await;
+
+    let written = call(
+        &session,
+        "report_section_write",
+        json!({"section": "verdict", "value": "PASSED"}),
+    )
+    .await;
+
+    assert!(written.get("unsaved").is_none(), "{written}");
+    let saved: Value = serde_json::from_slice(
+        &std::fs::read(tmp.path().join(mtui_testreport::uncommitted::FILE_NAME)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(saved["etag"], "\"e1\"");
+    assert_eq!(saved["document"]["verdict"], "PASSED");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_write_that_cannot_be_saved_says_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(tmp.path().join(mtui_testreport::uncommitted::LOCK_NAME)).unwrap();
+    let session = loaded_in(tmp.path()).await;
+
+    let written = call(
+        &session,
+        "report_section_write",
+        json!({"section": "verdict", "value": "PASSED"}),
+    )
+    .await;
+
+    let unsaved = written["unsaved"].as_str().unwrap_or_default();
+    assert!(
+        unsaved.contains(mtui_testreport::uncommitted::LOCK_NAME)
+            && unsaved.contains("in memory only"),
+        "{written}"
+    );
+    assert_eq!(written["dirty"], true);
+}
+
+#[tokio::test]
+async fn a_write_over_a_pending_saved_copy_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = loaded_in(tmp.path()).await;
+    let path = tmp.path().join(mtui_testreport::uncommitted::FILE_NAME);
+    {
+        let mut guard = session.session().lock().await;
+        guard
+            .with_report_mut(RRID, |r| {
+                r.base_mut().pending_uncommitted = Some(mtui_testreport::PendingEdits {
+                    path: path.clone(),
+                    saved: Err("unread".to_owned()),
+                });
+            })
+            .unwrap();
+    }
+    let (before, _) = state(&session, RRID).await;
+
+    let msg = refusal(
+        &session,
+        "report_section_write",
+        json!({"section": "verdict", "value": "PASSED"}),
+    )
+    .await;
+
+    assert!(msg.contains("--restore-uncommitted"), "{msg}");
+    assert_eq!(state(&session, RRID).await.0, before);
+    assert!(!path.exists());
+}
+
+/// The save runs after the session mutex is released: while it is stuck on
+/// the lock file (a FIFO with no reader), the session can be locked.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_saves_with_the_session_unlocked() {
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let fifo = tmp.path().join(mtui_testreport::uncommitted::LOCK_NAME);
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let session = loaded_in(tmp.path()).await;
+
+    let writer = {
+        let session = Arc::clone(&session);
+        tokio::spawn(async move {
+            try_call(
+                &session,
+                "report_section_write",
+                json!({"section": "verdict", "value": "PASSED"}),
+            )
+            .await
+        })
+    };
+    // Applied (dirty) while the save still waits on the FIFO, and the session
+    // lockable meanwhile.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut unlocked_while_saving = false;
+    while Instant::now() < deadline && !writer.is_finished() {
+        if let Ok(guard) =
+            tokio::time::timeout(Duration::from_millis(50), session.session().lock()).await
+        {
+            let dirty = guard
+                .with_report(RRID, |r| r.base().document_dirty)
+                .unwrap();
+            drop(guard);
+            if dirty && !writer.is_finished() {
+                unlocked_while_saving = true;
+                break;
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+    // Lets the stuck open finish, so the save and the test end either way.
+    let reader = std::thread::spawn(move || std::fs::File::open(&fifo));
+    let reply = tokio::time::timeout(Duration::from_secs(10), writer)
+        .await
+        .expect("the write finishes once the FIFO has a reader");
+    drop(reader.join());
+
+    assert!(
+        unlocked_while_saving,
+        "the session stayed locked during the save"
+    );
+    assert!(reply.unwrap().is_ok());
+}

@@ -1758,6 +1758,21 @@ impl McpSession {
             let left = deadline.saturating_duration_since(Instant::now());
             let unit = async {
                 let mut report = entry.lock().await;
+                if report.base().document_dirty {
+                    let rrid = report.base().rrid.as_ref().map(ToString::to_string);
+                    let saved = report.base().saved_uncommitted().await;
+                    match saved {
+                        Some(saved) => tracing::warn!(
+                            ?rrid,
+                            saved = %saved.display(),
+                            "close: uncommitted document edits left in the saved copy load_template restores"
+                        ),
+                        None => tracing::warn!(
+                            ?rrid,
+                            "close: uncommitted document edits were never saved to disk and are lost"
+                        ),
+                    }
+                }
                 // Half the remainder, so a hung release still leaves the close a share.
                 let budget = left / 2;
                 let secs = budget.as_secs();

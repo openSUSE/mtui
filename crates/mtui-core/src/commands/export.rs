@@ -13,8 +13,8 @@ use mtui_types::package::VersionCheck;
 use super::commit::document_check_line;
 use super::openqa_overview::{OverviewOpts, OverviewParams, fetch_overview};
 use super::support::{
-    OpenqaCtx, add_hosts_arg, named_hosts, require_document, require_update, select_hosts,
-    selects_hosts, session_http, stale_hash_gate, template_completion,
+    OpenqaCtx, add_hosts_arg, named_hosts, pending_edits_guard, require_document, require_update,
+    select_hosts, selects_hosts, session_http, stale_hash_gate, template_completion,
 };
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
@@ -114,6 +114,7 @@ impl Command for Export {
         stale_hash_gate(session, args.get_flag("allow_stale"))?;
 
         let rrid = require_update(session)?;
+        pending_edits_guard(session, &rrid.to_string())?;
         let workflow = session.metadata().workflow();
         let force = args.get_flag("force");
         let allow_unverified = args.get_flag("allow_unverified");
@@ -443,14 +444,19 @@ fn author_onto_document(
     overview: Option<&mtui_datasources::OpenQAOverviewResult>,
     hosts: Option<(&[ManualHost], ChecksScope)>,
 ) -> Vec<&'static str> {
-    if session.metadata().base().document.is_none() {
+    let base = session.metadata().base();
+    if base.document.is_none() || base.pending_uncommitted.is_some() {
         return Vec::new();
     }
     let tester = build_tester_entry(session);
     let base = session.metadata_mut().base_mut();
     let touched =
         mtui_testreport::author_export(&mut base.document, hosts, auto, kernel, overview, tester);
-    base.mark_document_authored(&touched);
+    if let Err(e) = base.mark_document_authored(&touched) {
+        session
+            .display
+            .println(&format!("warning: edits held in memory only: {e}"));
+    }
     touched
 }
 
@@ -709,6 +715,26 @@ mod tests {
         pkg.set_before(Some("5.1-1")).unwrap();
         pkg.set_after(Some("5.1-2")).unwrap();
         t.set_packages(vec![pkg]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_export_that_cannot_be_kept_on_disk_warns() {
+        let (mut session, buf, _dir, _server) = manual_export_fixture(&["h1"]).await;
+        record_versions(&mut session, "h1");
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(mtui_testreport::uncommitted::LOCK_NAME)).unwrap();
+        session.metadata_mut().base_mut().path = Some(tmp.path().join("log"));
+
+        let args = matches(&Export, &[]);
+        Export.call(&mut session, &args).await.unwrap();
+
+        let out = buf.contents();
+        assert!(
+            out.contains("warning: edits held in memory only: "),
+            "{out}"
+        );
+        assert!(session.metadata().base().document_dirty);
     }
 
     #[tokio::test]
@@ -1630,6 +1656,33 @@ mod tests {
         assert!(!session.metadata().base().document_dirty);
     }
 
+    /// Behind the command's own refusal, the authoring itself leaves a report
+    /// with a pending saved copy alone.
+    #[tokio::test]
+    async fn author_onto_document_leaves_a_pending_report_untouched() {
+        let (mut session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        let base = session.metadata_mut().base_mut();
+        base.document = Some(minimal_document());
+        base.pending_uncommitted = Some(mtui_testreport::PendingEdits {
+            path: "/nowhere/document.uncommitted.json".into(),
+            saved: Err("unread".to_owned()),
+        });
+        let before = base.document.clone();
+        let overview = mtui_datasources::OpenQAOverviewResult {
+            single_incidents: vec![mtui_datasources::VersionResult {
+                version: "15-SP6".to_owned(),
+                status: "passed".to_owned(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let touched = author_onto_document(&mut session, None, &[], Some(&overview), None);
+
+        assert!(touched.is_empty());
+        assert_eq!(session.metadata().base().document, before);
+    }
+
     #[test]
     fn document_line_is_none_when_nothing_was_touched() {
         assert_eq!(document_line(&[]), None);
@@ -1691,5 +1744,61 @@ mod tests {
         unsafe { std::env::remove_var("OSC_CONFIG") };
 
         assert!(tester.is_none());
+    }
+
+    /// `export` while a saved copy is pending.
+    mod saved_edits {
+        use crate::commands::saved_edits_testkit::*;
+
+        #[tokio::test]
+        async fn a_discard_after_a_refused_export_uploads_nothing_edited() {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = serving().await;
+            edit_in_a_session_that_ends(tmp.path(), &server, None).await;
+            let (mut session, _buf) = session_in(tmp.path(), &server);
+            load(&mut session, &[]).await.unwrap();
+            let before = document(&session);
+
+            let args = matches(&crate::commands::Export, &[]);
+            let err = crate::commands::Export
+                .call(&mut session, &args)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, CommandError::Other(m) if m.contains("--restore-uncommitted")),
+                "{err:?}"
+            );
+            assert_eq!(document(&session), before);
+
+            load(&mut session, &["--discard-authored"]).await.unwrap();
+            let (_store, store_file) = store_path();
+            mount_auth_success(&server).await;
+            let fixture: ReportDocument = document_json(RRID, "maintenance").parse().unwrap();
+            Mock::given(method("PUT"))
+                .and(path(format!("/reports/{RRID}")))
+                .respond_with(
+                    ResponseTemplate::new(202)
+                        .set_body_string(serde_json::to_string(&fixture).unwrap())
+                        .insert_header("etag", "\"fresh\""),
+                )
+                .mount(&server)
+                .await;
+            assert_eq!(session.document_dirty(RRID), Some(false));
+            assert_eq!(document(&session), fixture);
+            let client = teregen_v2_client(&server, store_file);
+            crate::commands::commit::upload_and_report(&mut session, &client)
+                .await
+                .unwrap();
+            let puts: Vec<serde_json::Value> = server
+                .received_requests()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.method.as_str() == "PUT")
+                .map(|r| serde_json::from_slice(&r.body).unwrap())
+                .collect();
+            assert_eq!(puts.len(), 1);
+            assert_eq!(puts[0], serde_json::to_value(&fixture).unwrap());
+        }
     }
 }

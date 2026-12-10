@@ -97,10 +97,20 @@ impl Command for Quit {
             // Never blocks: refusing to quit would strand the locks below.
             if report.base().document_dirty {
                 let rrid = report.base().rrid.as_ref().map(ToString::to_string);
-                session.display.println(&format!(
-                    "warning: uncommitted document edits for {} discarded",
-                    rrid.as_deref().unwrap_or("the loaded report")
-                ));
+                let rrid = rrid.as_deref().unwrap_or("the loaded report");
+                let line = match report.base().saved_uncommitted().await {
+                    Some(path) => format!(
+                        "warning: uncommitted document edits for {rrid} kept in {}; \
+                         load_template --restore-uncommitted brings them back",
+                        path.display()
+                    ),
+                    None => format!(
+                        "warning: uncommitted document edits for {rrid} were never saved to \
+                         disk and are lost"
+                    ),
+                };
+                tracing::info!("{line}");
+                session.display.println(&line);
             }
             // Best-effort, and a no-op without pooling.
             for host in report.release_pool_claims(timeout).await {
@@ -218,7 +228,7 @@ mod tests {
 
         assert!(
             buf.contents()
-                .contains("warning: uncommitted document edits for SUSE:Maintenance:1:1 discarded"),
+                .contains("warning: uncommitted document edits for SUSE:Maintenance:1:1 were never saved to disk and are lost"),
             "{:?}",
             buf.contents()
         );
@@ -523,5 +533,68 @@ mod tests {
             vec!["pool-claim release on dead unfinished after 0 seconds"],
             "only the hung host is named"
         );
+    }
+
+    /// What `quit` says about uncommitted edits.
+    mod saved_edits {
+        use crate::commands::saved_edits_testkit::*;
+
+        #[tokio::test]
+        async fn quit_names_the_saved_copy() {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = serving().await;
+            let (mut session, buf) = session_in(tmp.path(), &server);
+            load(&mut session, &[]).await.unwrap();
+            session
+                .with_report_mut(RRID, |r| r.base_mut().mark_document_authored(&["/comment"]))
+                .unwrap()
+                .expect("saved");
+
+            let args = matches(&crate::commands::Quit, &[]);
+            crate::commands::Quit
+                .call(&mut session, &args)
+                .await
+                .unwrap();
+
+            let want = format!(
+                "warning: uncommitted document edits for {RRID} kept in {}",
+                saved_file(tmp.path()).display()
+            );
+            assert!(buf.contents().contains(&want), "{}", buf.contents());
+        }
+
+        /// Edits a report could not save because another mtui holds the copy
+        /// are memory-only: `quit` must say they are lost, not point at a
+        /// copy that is not theirs.
+        #[tokio::test]
+        async fn quit_says_edits_a_held_copy_kept_off_disk_are_lost() {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = serving().await;
+            let (mut owner, _owner_buf) = session_in(tmp.path(), &server);
+            load(&mut owner, &[]).await.unwrap();
+            owner
+                .with_report_mut(RRID, |r| r.base_mut().mark_document_authored(&["/comment"]))
+                .unwrap()
+                .expect("saved");
+            let (mut other, buf) = session_in(tmp.path(), &server);
+            load(&mut other, &[]).await.unwrap();
+            let save = other
+                .with_report_mut(RRID, |r| r.base_mut().mark_document_authored(&["/verdict"]))
+                .unwrap();
+            assert!(save.is_err(), "the held copy refuses this report's save");
+
+            let args = matches(&crate::commands::Quit, &[]);
+            crate::commands::Quit.call(&mut other, &args).await.unwrap();
+
+            let out = buf.contents();
+            assert!(
+                out.contains(&format!(
+                    "warning: uncommitted document edits for {RRID} were never saved to disk \
+                     and are lost"
+                )),
+                "{out}"
+            );
+            assert!(!out.contains("kept in"), "{out}");
+        }
     }
 }

@@ -381,12 +381,75 @@ pub(crate) fn document_edits_guard(
     }
     match session.document_dirty(rrid) {
         Some(false) => Ok(()),
-        Some(true) => Err(CommandError::Other(format!(
-            "{rrid} has document edits not yet committed; run `commit` first, \
-             or pass --discard-authored"
-        ))),
+        Some(true) => Err(CommandError::Other(
+            saved_edits_pending(session, rrid).unwrap_or_else(|| {
+                format!(
+                    "{rrid} has document edits not yet committed; run `commit` first, \
+                     or pass --discard-authored"
+                )
+            }),
+        )),
         None => Err(CommandError::TemplateBusy(rrid.to_owned())),
     }
+}
+
+/// Refuses a document write to `rrid` while a copy an earlier run saved is
+/// pending: the restore or discard that must come first would drop it.
+pub(crate) fn pending_edits_guard(session: &Session, rrid: &str) -> Result<(), CommandError> {
+    match saved_edits_pending(session, rrid) {
+        Some(why) => Err(CommandError::Other(why)),
+        None => Ok(()),
+    }
+}
+
+/// Discards `rrid`'s saved uncommitted edits through its loaded report, which
+/// may hold the copy's lock, on a blocking thread, and applies the outcome to
+/// the report. `None` when the report is not loaded or is held elsewhere;
+/// otherwise the copy's path and the outcome.
+pub(crate) async fn discard_saved_copy(
+    session: &mut Session,
+    rrid: &str,
+) -> Option<(
+    Option<std::path::PathBuf>,
+    Result<mtui_testreport::Discarded, mtui_testreport::DiscardError>,
+)> {
+    let (path, handle) = session
+        .with_report(rrid, |r| {
+            (r.base().uncommitted_path(), r.base().disk_handle())
+        })
+        .ok()?;
+    let outcome = handle
+        .off_thread(mtui_testreport::uncommitted::DiskHandle::discard)
+        .await;
+    if let Ok(done) = &outcome {
+        let _ = session.with_report_mut(rrid, |r| r.base_mut().apply_discard(*done));
+    }
+    Some((path, outcome))
+}
+
+/// `warning: <prefix>could not delete …; load_template --discard-authored
+/// removes them` when removing the saved copy after an upload or refresh
+/// failed.
+pub(crate) fn delete_failure_line(session: &mut Session, prefix: &str) -> Option<String> {
+    let failed = session
+        .metadata_mut()
+        .base_mut()
+        .uncommitted_delete_failed
+        .take()?;
+    Some(format!(
+        "warning: {prefix}{failed}; load_template --discard-authored removes them"
+    ))
+}
+
+/// The refusal for `rrid` while a copy an earlier run saved is pending, as
+/// `commit` cannot upload it before a restore or a discard.
+fn saved_edits_pending(session: &Session, rrid: &str) -> Option<String> {
+    let path = session.pending_uncommitted(rrid).flatten()?;
+    Some(format!(
+        "{rrid} holds uncommitted edits an earlier run saved at {}; load_template \
+         --restore-uncommitted restores them, --discard-authored deletes them",
+        path.display()
+    ))
 }
 
 /// Refuses `verb` (`approve`/`reject`), before any request, while `rrid`'s
@@ -402,11 +465,17 @@ pub(crate) fn uncommitted_report_guard(
 ) -> Result<(), CommandError> {
     match session.document_dirty(rrid) {
         Some(false) => Ok(()),
-        Some(true) => Err(CommandError::Other(format!(
-            "{rrid} has document edits not yet committed, and {verb} reads the server's copy; \
-             run `commit` first, or pass --reviewer NAME (who reviewed this report) to record \
-             them and upload"
-        ))),
+        Some(true) => Err(CommandError::Other(
+            saved_edits_pending(session, rrid)
+                .map(|why| format!("{why}; {verb} reads the server's copy"))
+                .unwrap_or_else(|| {
+                    format!(
+                        "{rrid} has document edits not yet committed, and {verb} reads the \
+                         server's copy; run `commit` first, or pass --reviewer NAME (who \
+                         reviewed this report) to record them and upload"
+                    )
+                }),
+        )),
         None => Err(CommandError::TemplateBusy(rrid.to_owned())),
     }
 }

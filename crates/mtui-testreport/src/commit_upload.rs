@@ -233,6 +233,10 @@ pub enum CommitUploadError {
     /// falls back to an unconditional write).
     #[error("no document ETag on this report — reload before committing")]
     NoEtag,
+    /// Uncommitted edits an earlier run saved are pending; uploading the
+    /// loaded copy would drop them.
+    #[error(transparent)]
+    SavedEditsPending(crate::uncommitted::SaveError),
     /// The document upload itself failed.
     #[error(transparent)]
     Document(#[from] TeregenV2WriteError),
@@ -256,6 +260,9 @@ pub async fn upload_current(
     client: &TeregenV2,
     artifacts: Vec<(String, PathBuf)>,
 ) -> Result<CommitReport, CommitUploadError> {
+    if let Some(refusal) = base.pending_refusal() {
+        return Err(CommitUploadError::SavedEditsPending(refusal));
+    }
     let Some(document) = base.document.clone() else {
         return Err(CommitUploadError::NoEtag);
     };
@@ -270,7 +277,7 @@ pub async fn upload_current(
     let new_etag = outcome.etag;
     base.document = Some(*outcome.document);
     base.document_etag = new_etag.clone();
-    base.document_dirty = false;
+    base.clear_uncommitted().await;
 
     let mut results = Vec::with_capacity(artifacts.len());
     for (name, path) in artifacts {

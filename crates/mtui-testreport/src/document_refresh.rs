@@ -41,7 +41,7 @@ pub enum RefreshError {
 /// unconditionally when `force` is set — the caller is discarding local edits,
 /// so a `304` ("the server's copy is unchanged") must not keep them. On a newer
 /// document, adopts it and its `ETag`, re-applies it onto the report,
-/// re-derives `update_repos`, and clears `document_dirty`.
+/// re-derives `update_repos`, and clears `document_dirty` and the saved copy.
 ///
 /// # Errors
 ///
@@ -67,7 +67,7 @@ pub async fn refresh_document(
             let base = report.base_mut();
             base.document = Some(*document);
             base.document_etag.clone_from(&etag);
-            base.document_dirty = false;
+            base.clear_uncommitted().await;
             let repos = report.update_repos_parser();
             report.base_mut().update_repos = repos;
             Ok(Refreshed::Updated { etag })

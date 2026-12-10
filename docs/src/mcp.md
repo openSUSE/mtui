@@ -464,6 +464,55 @@ prompt at the REPL never blocks waiting for input:
   while `mtui-mcp` still holds it loaded) passes them silently — `commit` is
   the one where that gap is most likely to matter, since it is the publish
   step.
+- **Uncommitted edits are saved to disk.** Each `report_*` write saves the
+  whole document, the ETag it was made on, the time and the writing process
+  (pid, host) to `<template_dir>/<RRID>/document.uncommitted.json` (atomic,
+  mode 0600). The save runs after the session lock is released, and the
+  reply is sent only once it finished: a reply without `unsaved` means a
+  document holding that edit was fsynced and renamed into place, so after a
+  panic or `SIGKILL` the file holds every acknowledged edit (and perhaps a
+  later one whose reply was never sent), and is never torn. The directory is
+  not fsynced, so a power loss can lose the last rename and leave the
+  previous complete version. A write that cannot be saved still applies in
+  memory, and its reply carries `unsaved` with the reason: the directory is
+  owned by another user, or another running mtui owns the copy. mtui clears
+  the group and other write bits of a report directory it owns before
+  saving, so a umask of 002 does not stop the save. A saved copy (or its
+  directory) that is group- or world-writable, or another user's, is not
+  read back. Temp files a writer killed mid-save left beside the copy are
+  removed by the next process that takes its lock.
+- **One owner per saved copy.** The process that writes or restores a copy
+  holds an advisory lock on `document.uncommitted.lock` beside it, which the
+  kernel releases when the process ends; this also separates two sessions of
+  one server. A copy whose owner is still running is never overwritten or
+  deleted by anyone else, and `load_template` names it (`belong to another
+  running mtui by pid …`) instead of offering it; edits made meanwhile carry
+  `unsaved`. On a filesystem without `flock` the lock is skipped, with one
+  warning, and two writers can overwrite each other's copy; any other
+  locking failure fails that save or discard instead. `regenerate` with
+  `discard_authored` never deletes a copy another running mtui owns: it
+  says so and wipes the rest of the report directory around it.
+- **Restoring after a restart.** A successful `commit`, and `checkout`,
+  `unload`, `regenerate` (waiting or `--no-wait`) or `load_template` with
+  `discard_authored`, delete the copy this process owns. After a restart,
+  `load_template` of that RRID says `uncommitted edits from <time> by <pid …>
+  found (<n> sections: …)`, and the report reads as uncommitted, so
+  `approve`, `reject` and `commit` refuse, until `restore_uncommitted=true`
+  restores the saved document (still uncommitted; `commit` uploads it) or
+  `discard_authored=true` deletes it. Meanwhile every `report_*` write, the
+  REPL `edit`, `export`, `openqa_overview --export` and a `reviewer` record
+  are refused, and `regenerate` refuses the RRID unless `discard_authored`.
+  The REPL's `mtui -a/-k` startup load prints the same notice as
+  `load_template`. Edits made on a
+  server copy that has changed since (another ETag, or none) are never
+  restored: `restore_uncommitted=true` then fails with `loaded <RRID>, but
+  not restored: …`, naming the sections that differ, so they can be
+  re-applied by hand after the discard; it fails the same way when there is
+  nothing to restore or the copy cannot be read. A copy is read like a
+  server document (its schema errors name the pointer), at most 8 MiB. The
+  MCP close logs each template it leaves with uncommitted edits, with the
+  saved path when this process's last save of them reached the disk, and
+  otherwise that they were never saved and are lost.
 - A **command timeout** aborts immediately instead of offering the REPL's
   wait/retry prompt.
 - **`comment`** and **`commit`** take their text/message as a required argument

@@ -2,11 +2,15 @@
 
 use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgGroup, ArgMatches};
-use mtui_testreport::{LoadCancelled, UpdateKind};
+use mtui_testreport::uncommitted::DiskHandle;
+use mtui_testreport::{
+    Discarded, LoadCancelled, RestoreError, SavedEdits, TestReportBase, UpdateKind,
+    restore_uncommitted,
+};
 use mtui_types::UpdateID;
 
 use crate::command::{Command, Scope};
-use crate::commands::support::document_edits_guard;
+use crate::commands::support::{discard_saved_copy, document_edits_guard, one_line};
 use crate::error::{CommandError, CommandResult};
 use crate::session::{LoadStopped, Session};
 
@@ -33,6 +37,11 @@ use crate::session::{LoadStopped, Session};
 /// Re-loading an RRID whose document holds edits no `commit` has uploaded
 /// would silently replace them, so it is refused before any I/O unless
 /// `--discard-authored` is passed.
+///
+/// Uncommitted edits an earlier run saved for the RRID are reported and leave
+/// the report dirty until `--restore-uncommitted` restores them (only when
+/// they were made on the server's current copy) or `--discard-authored`
+/// deletes them.
 pub struct LoadTemplate;
 
 #[async_trait]
@@ -110,7 +119,18 @@ impl Command for LoadTemplate {
                 .action(ArgAction::SetTrue)
                 .help(
                     "re-load an already-loaded template even though its report document \
-                     holds edits that were never committed",
+                     holds edits that were never committed, and delete the uncommitted \
+                     edits an earlier run saved for it",
+                ),
+        )
+        .arg(
+            Arg::new("restore_uncommitted")
+                .long("restore-uncommitted")
+                .action(ArgAction::SetTrue)
+                .conflicts_with("discard_authored")
+                .help(
+                    "restore the uncommitted edits an earlier run saved for this template, \
+                     when they were made on the server's current copy",
                 ),
         )
     }
@@ -125,6 +145,7 @@ impl Command for LoadTemplate {
             "--kernel-review-id",
             "--force-continue",
             "--discard-authored",
+            "--restore-uncommitted",
         ]
         .into_iter()
         .filter(|c| c.starts_with(text))
@@ -148,27 +169,45 @@ impl Command for LoadTemplate {
             .map_err(|e| CommandError::Other(format!("invalid RRID {rrid:?}: {e}")))?;
 
         let force_continue = args.get_flag("force_continue");
-        document_edits_guard(
-            session,
-            &update.to_string(),
-            args.get_flag("discard_authored"),
-        )?;
+        let discard = args.get_flag("discard_authored");
+        let restore = args.get_flag("restore_uncommitted");
+        let key = update.to_string();
+        // The reload re-reads the pending copy, so restoring it drops nothing.
+        let restoring = restore && matches!(session.pending_uncommitted(&key), Some(Some(_)));
+        document_edits_guard(session, &key, discard || restoring)?;
+        // The reload must be able to take the saved copy's lock this report
+        // holds; a reload that does not replace the report hands it back.
+        let handle = session.with_report(&key, |r| r.base().disk_handle()).ok();
+        let released = match &handle {
+            Some(handle) => handle.clone().off_thread(DiskHandle::release).await,
+            None => false,
+        };
 
         // Autoconnect is always *requested*; the update kind decides whether a
         // connect actually happens.
-        let (loaded, reason) = session
+        let outcome = session
             .load_update_reported(&update, true, kind, force_continue)
-            .await
-            .map_err(|e| match e {
-                LoadStopped::Cancelled(e) => load_cancelled(&update, e),
-                LoadStopped::Busy(rrid) => CommandError::TemplateBusy(rrid),
-                closed @ LoadStopped::Closed(_) => CommandError::Other(closed.to_string()),
-            })?;
+            .await;
+        if released
+            && !matches!(&outcome, Ok((loaded, _)) if !loaded.is_empty())
+            && let Some(handle) = handle
+        {
+            handle.off_thread(DiskHandle::retake).await;
+        }
+        let (loaded, reason) = outcome.map_err(|e| match e {
+            LoadStopped::Cancelled(e) => load_cancelled(&update, e),
+            LoadStopped::Busy(rrid) => CommandError::TemplateBusy(rrid),
+            closed @ LoadStopped::Closed(_) => CommandError::Other(closed.to_string()),
+        })?;
         if loaded.is_empty() {
             return Err(CommandError::Other(match reason {
                 Some(why) => format!("could not load template for {update}: {why}"),
                 None => format!("could not load template for {update}"),
             }));
+        }
+        let saved_edits = resolve_saved_edits(session, &loaded, discard, restore).await?;
+        if let Some(line) = saved_edits {
+            session.display.println(&line);
         }
         let connected = session.targets().len();
         // Surface a force-continued stale hash in the tool result, not just
@@ -183,6 +222,145 @@ impl Command for LoadTemplate {
             .display
             .println(&format!("loaded {loaded} ({connected} hosts connected)"));
         Ok(())
+    }
+}
+
+/// Acts on the uncommitted edits an earlier run saved for `rrid`, found by the
+/// load: deletes them with `discard`, restores them with `restore` when they
+/// were made on the server's current copy, and otherwise describes them. The
+/// line to print, if any. A restore that restores nothing is an error naming
+/// why; the template stays loaded.
+async fn resolve_saved_edits(
+    session: &mut Session,
+    rrid: &str,
+    discard: bool,
+    restore: bool,
+) -> Result<Option<String>, CommandError> {
+    let busy = |_| CommandError::TemplateBusy(rrid.to_owned());
+    if discard {
+        let (path, outcome) = discard_saved_copy(session, rrid)
+            .await
+            .ok_or_else(|| CommandError::TemplateBusy(rrid.to_owned()))?;
+        let path = path.map(|p| p.display().to_string()).unwrap_or_default();
+        return match outcome {
+            Ok(Discarded::Deleted) => Ok(Some(format!(
+                "deleted the uncommitted edits saved in {path}"
+            ))),
+            Ok(Discarded::Absent) => Ok(None),
+            Ok(Discarded::Held) => Ok(Some(format!(
+                "warning: the uncommitted edits in {path} belong to another running mtui and \
+                 were not deleted"
+            ))),
+            Err(e) => Err(CommandError::Other(e.to_string())),
+        };
+    }
+    if restore {
+        let restored = session
+            .with_report_mut(rrid, restore_uncommitted)
+            .map_err(busy)?;
+        let why = match restored {
+            Ok(r) => {
+                return Ok(Some(format!(
+                    "restored uncommitted edits from {} ({}); commit uploads them",
+                    one_line(&r.saved_at, Some(64)),
+                    sections_text(&r.sections)
+                )));
+            }
+            Err(RestoreError::BaseChanged) => session
+                .with_report(rrid, |r| describe_pending(r.base()))
+                .map_err(busy)?
+                .unwrap_or_else(|| RestoreError::BaseChanged.to_string()),
+            Err(e) => one_line(&e.to_string(), Some(500)),
+        };
+        return Err(CommandError::Other(format!(
+            "loaded {rrid}, but not restored: {}",
+            why.trim_start_matches("warning: ")
+        )));
+    }
+    session
+        .with_report(rrid, |r| describe_pending(r.base()))
+        .map_err(busy)
+}
+
+/// What a load of `rrid` found saved, for a caller that loaded it without
+/// `load_template` (the `mtui -a/-k` startup), or `None`.
+#[must_use]
+pub fn saved_edits_notice(session: &Session, rrid: &str) -> Option<String> {
+    session
+        .with_report(rrid, |r| describe_pending(r.base()))
+        .ok()
+        .flatten()
+}
+
+/// `pid … on …` for a copy's writer, or nothing for one that named none.
+fn by_writer(saved: &SavedEdits) -> String {
+    format!(" by {}", one_line(&saved.writer.to_string(), Some(200)))
+}
+
+/// What the load found saved, and what the tester can do about it.
+fn describe_pending(base: &TestReportBase) -> Option<String> {
+    if let Some(held) = &base.held_uncommitted {
+        let by = held
+            .saved
+            .as_ref()
+            .map(|s| by_writer(s))
+            .unwrap_or_default();
+        return Some(format!(
+            "warning: the uncommitted edits in {} belong to another running mtui{by}; they \
+             are not offered for restore, and edits made here are not saved to disk until \
+             that mtui commits or discards them",
+            held.path.display()
+        ));
+    }
+    let pending = base.pending_uncommitted.as_ref()?;
+    let path = pending.path.display();
+    let saved = match &pending.saved {
+        Ok(saved) => saved,
+        Err(reason) => {
+            return Some(format!(
+                "warning: uncommitted edits saved in {path} cannot be read ({}); \
+                 --discard-authored deletes them",
+                one_line(reason, Some(200))
+            ));
+        }
+    };
+    let when = one_line(&saved.saved_at, Some(64));
+    let by = by_writer(saved);
+    let sections = base
+        .document
+        .as_ref()
+        .map(|doc| pending.sections_differing(doc))
+        .unwrap_or_default();
+    if pending.base_matches(base.document_etag.as_deref()) {
+        return Some(format!(
+            "uncommitted edits from {when}{by} found ({}) in {path}; --restore-uncommitted \
+             restores them, --discard-authored deletes them",
+            sections_text(&sections)
+        ));
+    }
+    Some(format!(
+        "warning: uncommitted edits from {when}{by} in {path} were made on an older copy \
+         of the document, and the server's has changed since; sections that differ: {}; \
+         re-apply them by hand, after --discard-authored deletes the saved copy",
+        if sections.is_empty() {
+            "none".to_owned()
+        } else {
+            sections.join(", ")
+        }
+    ))
+}
+
+/// `<n> section(s): a, b`.
+fn sections_text(sections: &[&str]) -> String {
+    let noun = if sections.len() == 1 {
+        "section"
+    } else {
+        "sections"
+    };
+    if sections.is_empty() {
+        format!("0 {noun}")
+    } else {
+        format!("{} {noun}: {}", sections.len(), sections.join(", "))
     }
 }
 
@@ -707,5 +885,250 @@ mod tests {
             "the tool result must flag the stale hash, not just silently load: {out:?}"
         );
         assert!(out.contains(&format!("loaded {rrid}")), "{out:?}");
+    }
+
+    /// Uncommitted edits saved to disk and what a later load does with them.
+    mod saved_edits {
+        use crate::commands::saved_edits_testkit::*;
+
+        #[tokio::test]
+        async fn edits_outlive_the_session_and_restore_dirty_for_commit() {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = serving().await;
+            let edited = edit_in_a_session_that_ends(tmp.path(), &server, None).await;
+
+            let (mut second, buf) = session_in(tmp.path(), &server);
+            load(&mut second, &[]).await.unwrap();
+            let out = buf.contents();
+            assert!(
+                out.contains("uncommitted edits from ")
+                    && out.contains(" found (1 section: verdict) in "),
+                "{out}"
+            );
+            assert_ne!(document(&second), edited, "not restored unasked");
+            assert_eq!(second.document_dirty(RRID), Some(true));
+            assert!(uncommitted_report_guard(&second, RRID, "approve").is_err());
+
+            load(&mut second, &["--restore-uncommitted"]).await.unwrap();
+            assert!(
+                buf.contents().contains("restored uncommitted edits from "),
+                "{}",
+                buf.contents()
+            );
+            assert_eq!(document(&second), edited);
+            assert_eq!(second.document_dirty(RRID), Some(true));
+
+            let (_store, store_file) = store_path();
+            mount_auth_success(&server).await;
+            Mock::given(method("PUT"))
+                .and(path(format!("/reports/{RRID}")))
+                .and(header("if-match", "\"fixture\""))
+                .and(body_partial_json(serde_json::json!({"verdict": "PASSED"})))
+                .respond_with(
+                    ResponseTemplate::new(202)
+                        .set_body_string(serde_json::to_string(&edited).unwrap())
+                        .insert_header("etag", "\"fresh\""),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let client = teregen_v2_client(&server, store_file);
+            crate::commands::commit::upload_and_report(&mut second, &client)
+                .await
+                .unwrap();
+            assert!(!saved_file(tmp.path()).exists(), "commit removes the copy");
+            assert_eq!(second.document_dirty(RRID), Some(false));
+        }
+
+        #[tokio::test]
+        async fn a_changed_server_copy_refuses_the_restore_and_names_the_sections() {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = serving().await;
+            edit_in_a_session_that_ends(tmp.path(), &server, Some("\"older\"")).await;
+
+            let (mut second, _buf) = session_in(tmp.path(), &server);
+            let err = load(&mut second, &["--restore-uncommitted"])
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::Other(m)
+                    if m.starts_with(&format!("loaded {RRID}, but not restored: "))
+                        && m.contains("sections that differ: verdict")),
+                "{err:?}"
+            );
+            assert!(document(&second).verdict.is_none());
+            assert_eq!(second.document_dirty(RRID), Some(true));
+            assert!(saved_file(tmp.path()).is_file());
+        }
+
+        #[tokio::test]
+        async fn discard_deletes_the_copy_and_loads_clean() {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = serving().await;
+            edit_in_a_session_that_ends(tmp.path(), &server, None).await;
+
+            let (mut second, buf) = session_in(tmp.path(), &server);
+            load(&mut second, &["--discard-authored"]).await.unwrap();
+
+            assert!(!saved_file(tmp.path()).exists());
+            assert_eq!(second.document_dirty(RRID), Some(false));
+            assert!(
+                buf.contents()
+                    .contains("deleted the uncommitted edits saved in"),
+                "{}",
+                buf.contents()
+            );
+        }
+
+        #[tokio::test]
+        async fn a_pending_copy_refuses_a_plain_reload_and_commit() {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = serving().await;
+            edit_in_a_session_that_ends(tmp.path(), &server, None).await;
+            let (mut second, _buf) = session_in(tmp.path(), &server);
+            load(&mut second, &[]).await.unwrap();
+
+            let err = load(&mut second, &[]).await.unwrap_err();
+            assert!(
+                matches!(&err, CommandError::Other(m) if m.contains("--restore-uncommitted")),
+                "{err:?}"
+            );
+
+            let (_store, store_file) = store_path();
+            let client = teregen_v2_client(&server, store_file);
+            let Err(err) = crate::commands::commit::upload_and_report(&mut second, &client).await
+            else {
+                panic!("commit must refuse a pending copy");
+            };
+            assert!(
+                matches!(&err, CommandError::Other(m) if m.contains("an earlier run are waiting")),
+                "{err:?}"
+            );
+            assert!(saved_file(tmp.path()).is_file());
+        }
+
+        #[test]
+        fn restore_and_discard_cannot_be_combined() {
+            let cmd = LoadTemplate.configure(clap::Command::new("load_template"));
+            assert!(
+                cmd.try_get_matches_from([
+                    "load_template",
+                    "-k",
+                    RRID,
+                    "--restore-uncommitted",
+                    "--discard-authored",
+                ])
+                .is_err()
+            );
+        }
+
+        #[tokio::test]
+        async fn a_failed_reload_keeps_the_loaded_report_saving() {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = serving().await;
+            let (mut session, _buf) = session_in(tmp.path(), &server);
+            load(&mut session, &[]).await.unwrap();
+            let mark = |session: &mut Session| {
+                session
+                    .with_report_mut(RRID, |r| r.base_mut().mark_document_authored(&["/comment"]))
+                    .unwrap()
+            };
+            mark(&mut session).expect("saved");
+            let gone = MockServer::start().await;
+            session.config.teregen_api_v2 = gone.uri();
+
+            load(&mut session, &["--discard-authored"])
+                .await
+                .unwrap_err();
+
+            mark(&mut session).expect("still saving after the failed reload");
+            assert!(mtui_testreport::uncommitted::held_by_other(
+                &tmp.path().join(RRID)
+            ));
+        }
+
+        #[tokio::test]
+        async fn a_copy_a_live_session_owns_is_named_and_not_offered() {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = serving().await;
+            let (mut owner, _owner_buf) = session_in(tmp.path(), &server);
+            load(&mut owner, &[]).await.unwrap();
+            owner
+                .with_report_mut(RRID, |r| r.base_mut().mark_document_authored(&["/comment"]))
+                .unwrap()
+                .expect("saved");
+            let before = std::fs::read(saved_file(tmp.path())).unwrap();
+
+            let (mut other, buf) = session_in(tmp.path(), &server);
+            load(&mut other, &[]).await.unwrap();
+
+            let out = buf.contents();
+            assert!(
+                out.contains("belong to another running mtui by pid ")
+                    && out.contains("edits made here are not saved to disk"),
+                "{out}"
+            );
+            assert_eq!(other.document_dirty(RRID), Some(false));
+            let err = load(&mut other, &["--restore-uncommitted"])
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, CommandError::Other(m) if m.contains("belong to another running mtui")),
+                "{err:?}"
+            );
+            assert_eq!(std::fs::read(saved_file(tmp.path())).unwrap(), before);
+        }
+
+        #[tokio::test]
+        async fn a_restore_over_an_unparseable_copy_fails_and_changes_nothing() {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = serving().await;
+            plant(tmp.path(), b"{not json");
+
+            let (mut session, _buf) = session_in(tmp.path(), &server);
+            let err = load(&mut session, &["--restore-uncommitted"])
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::Other(m)
+                    if m.starts_with(&format!("loaded {RRID}, but not restored: "))),
+                "{err:?}"
+            );
+            assert!(document(&session).verdict.is_none());
+            assert_eq!(std::fs::read(saved_file(tmp.path())).unwrap(), b"{not json");
+        }
+
+        #[tokio::test]
+        async fn a_restore_of_a_document_no_report_can_drive_fails_and_changes_nothing() {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = serving().await;
+            let mut doc: serde_json::Value =
+                serde_json::from_str(&document_json(RRID, "maintenance")).unwrap();
+            doc["kind"] = "slfo".into();
+            doc["workflow"] = "obs".into();
+            doc["verdict"] = "PASSED".into();
+            let raw = serde_json::to_vec(&serde_json::json!({
+                "format": 2, "saved_at": "2026-12-09T10:00:00Z", "etag": "\"fixture\"",
+                "writer": mtui_testreport::uncommitted::this_writer(), "document": doc,
+            }))
+            .unwrap();
+            plant(tmp.path(), &raw);
+
+            let (mut session, _buf) = session_in(tmp.path(), &server);
+            let err = load(&mut session, &["--restore-uncommitted"])
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::Other(m)
+                    if m.starts_with(&format!("loaded {RRID}, but not restored: "))
+                        && m.contains("SLFO")),
+                "{err:?}"
+            );
+            assert!(document(&session).verdict.is_none());
+            assert_eq!(std::fs::read(saved_file(tmp.path())).unwrap(), raw);
+        }
     }
 }
