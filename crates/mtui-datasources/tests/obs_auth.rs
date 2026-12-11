@@ -5,19 +5,21 @@
 //! (`wiremock`), the "no Signature scheme → no retry" / "non-401 passes through"
 //! branches, and the ssh-agent selection paths (SHA256 fingerprint,
 //! `.pub`-matched counterpart, `.pub`-only on disk) plus their fail-closed
-//! cases — all offline via a mock [`AgentKeys`]. Also asserts the Authorization
-//! header/signature is never logged.
+//! cases — all offline via a mock [`AgentKeys`]. Also covers signing up front
+//! once a realm is learned, and asserts the Authorization header/signature is
+//! never logged.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use mtui_datasources::obs::{ObsClient, ObsError, ObsSignatureAuth};
+use mtui_datasources::obs::{ObsAuth, ObsClient, ObsError, ObsRealmCache, ObsSignatureAuth};
 use mtui_datasources::{HttpClient, VerifyPolicy};
 use ssh_key::{HashAlg, PrivateKey};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{header_exists, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+use crate::log_capture::capture_logs;
 use crate::mock_agent::MockAgent;
 
 const REALM: &str = "Use your developer account";
@@ -179,6 +181,213 @@ async fn non_401_passes_through() {
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
+/// A server answering `200` to a signed request and a Signature challenge to
+/// an unsigned one.
+async fn challenging_server() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/request/1"))
+        .and(header_exists("authorization"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<ok/>"))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/request/1"))
+        .respond_with(ResponseTemplate::new(401).append_header(
+            "WWW-Authenticate",
+            format!("Signature realm=\"{REALM}\"").as_str(),
+        ))
+        .mount(&server)
+        .await;
+    server
+}
+
+fn signing_client(uri: &str) -> ObsClient {
+    ObsClient::with_http(
+        HttpClient::new(VerifyPolicy::Default(true)).unwrap(),
+        uri,
+        Duration::from_secs(180),
+        Arc::new(ObsSignatureAuth::new(
+            "qamuser".to_owned(),
+            Some(fixture("id_ed25519")),
+            None,
+        )),
+    )
+}
+
+#[tokio::test]
+async fn second_call_is_signed_up_front() {
+    let server = challenging_server().await;
+    let client = signing_client(&server.uri());
+
+    client.get("request/1", &[]).await.unwrap();
+    client.get("request/1", &[]).await.unwrap();
+
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 3, "challenge + signed resend + one presigned");
+    assert!(reqs[0].headers.get("Authorization").is_none());
+    assert!(reqs[2].headers.get("Authorization").is_some());
+}
+
+/// Learn the realm on `client`, then swap the server's behaviour.
+async fn learned(server: &MockServer, client: &ObsClient) {
+    client.get("request/1", &[]).await.unwrap();
+    server.reset().await;
+}
+
+fn challenge() -> ResponseTemplate {
+    ResponseTemplate::new(401).append_header(
+        "WWW-Authenticate",
+        format!("Signature realm=\"{REALM}\"").as_str(),
+    )
+}
+
+#[tokio::test]
+async fn presigned_401_falls_back_once() {
+    let server = challenging_server().await;
+    let client = signing_client(&server.uri());
+    learned(&server, &client).await;
+    // The presigned request is refused once (a rotated realm); the re-sign is accepted.
+    Mock::given(method("GET"))
+        .and(path("/request/1"))
+        .respond_with(challenge())
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/request/1"))
+        .and(header_exists("authorization"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<ok/>"))
+        .mount(&server)
+        .await;
+
+    assert_eq!(client.get("request/1", &[]).await.unwrap(), "<ok/>");
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert!(
+        reqs[0].headers.get("Authorization").is_some(),
+        "the first request is presigned"
+    );
+    assert!(reqs[1].headers.get("Authorization").is_some());
+}
+
+#[tokio::test]
+async fn always_401_stops_after_two() {
+    let server = challenging_server().await;
+    let client = signing_client(&server.uri());
+    learned(&server, &client).await;
+    Mock::given(method("GET"))
+        .and(path("/request/1"))
+        .respond_with(challenge())
+        .mount(&server)
+        .await;
+
+    let err = client.get("request/1", &[]).await.unwrap_err();
+    assert!(matches!(err, ObsError::Api { status: 401, .. }), "{err:?}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_realm_refused_twice_is_forgotten() {
+    let server = challenging_server().await;
+    let client = signing_client(&server.uri());
+    learned(&server, &client).await;
+    Mock::given(method("GET"))
+        .and(path("/request/1"))
+        .respond_with(challenge())
+        .mount(&server)
+        .await;
+
+    client.get("request/1", &[]).await.unwrap_err();
+    client.get("request/1", &[]).await.unwrap_err();
+
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 4, "presign + re-sign, then challenge + re-sign");
+    assert!(reqs[0].headers.get("Authorization").is_some());
+    assert!(
+        reqs[2].headers.get("Authorization").is_none(),
+        "the refused realm is not presigned again"
+    );
+}
+
+#[tokio::test]
+async fn a_shared_cache_never_presigns_to_another_base() {
+    let (a, b) = (challenging_server().await, challenging_server().await);
+    let cache = Arc::new(ObsRealmCache::default());
+    let client_a = signing_client(&a.uri()).with_realm_cache(cache.clone());
+    let client_b = signing_client(&b.uri()).with_realm_cache(cache);
+
+    client_a.get("request/1", &[]).await.unwrap();
+    client_b.get("request/1", &[]).await.unwrap();
+
+    let reqs = b.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 2, "B is challenged itself, then re-signs");
+    assert!(
+        reqs[0].headers.get("Authorization").is_none(),
+        "B's first request carries no Authorization"
+    );
+}
+
+#[tokio::test]
+async fn a_realm_the_server_refuses_is_not_remembered() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/request/1"))
+        .respond_with(challenge())
+        .mount(&server)
+        .await;
+    let client = signing_client(&server.uri());
+
+    for _ in 0..2 {
+        client.get("request/1", &[]).await.unwrap_err();
+    }
+
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 4, "two calls, each challenge + one resend");
+    assert!(reqs[2].headers.get("Authorization").is_none());
+}
+
+/// A signer that never signs, counting how often it is asked.
+struct CountingNone(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl ObsAuth for CountingNone {
+    async fn authorization(&self, _realm: &str) -> Result<Option<String>, ObsError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn an_unsigned_challenge_is_never_cached() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/request/1"))
+        .respond_with(challenge())
+        .mount(&server)
+        .await;
+    let auth = Arc::new(CountingNone(std::sync::atomic::AtomicUsize::new(0)));
+    let client = ObsClient::with_http(
+        HttpClient::new(VerifyPolicy::Default(true)).unwrap(),
+        &server.uri(),
+        Duration::from_secs(180),
+        auth.clone(),
+    );
+
+    for _ in 0..2 {
+        client.get("request/1", &[]).await.unwrap_err();
+    }
+
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    assert_eq!(
+        auth.0.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "one ask per challenge, none up front"
+    );
+}
+
 // ---- key-file signing -----------------------------------------------------
 
 #[tokio::test]
@@ -311,75 +520,29 @@ async fn encrypted_key_pub_not_in_agent_fails_closed() {
 }
 
 #[tokio::test]
-async fn authorization_and_signature_are_never_logged() {
-    use std::sync::{Arc as StdArc, Mutex};
-    use tracing_subscriber::fmt::MakeWriter;
+async fn presigned_authorization_is_never_logged() {
+    let server = challenging_server().await;
+    let client = signing_client(&server.uri());
 
-    #[derive(Clone)]
-    struct BufMaker(StdArc<Mutex<Vec<u8>>>);
-    struct BufWriter(StdArc<Mutex<Vec<u8>>>);
-    impl std::io::Write for BufWriter {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(b);
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
+    let logs = capture_logs(|| async {
+        client.get("request/1", &[]).await.unwrap();
+        client.get("request/1", &[]).await.unwrap();
+    })
+    .await;
+
+    assert!(logs.contains("OBS GET"), "capture saw nothing: {logs:?}");
+    let reqs = server.received_requests().await.unwrap();
+    for req in reqs
+        .iter()
+        .filter(|r| r.headers.get("Authorization").is_some())
+    {
+        let authz = req.headers.get("Authorization").unwrap().to_str().unwrap();
+        let signature = authz.split("signature=\"").nth(1).unwrap();
+        assert!(
+            !logs.contains(&signature[..40]),
+            "signature leaked into logs: {logs}"
+        );
     }
-    impl<'a> MakeWriter<'a> for BufMaker {
-        type Writer = BufWriter;
-        fn make_writer(&'a self) -> Self::Writer {
-            BufWriter(self.0.clone())
-        }
-    }
-
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/request/1"))
-        .respond_with(ResponseTemplate::new(401).append_header(
-            "WWW-Authenticate",
-            format!("Signature realm=\"{REALM}\"").as_str(),
-        ))
-        .up_to_n_times(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/request/1"))
-        .respond_with(ResponseTemplate::new(200).set_body_string("<ok/>"))
-        .mount(&server)
-        .await;
-
-    let buf = StdArc::new(Mutex::new(Vec::new()));
-    let sub = tracing_subscriber::fmt()
-        .with_writer(BufMaker(buf.clone()))
-        .with_max_level(tracing::Level::DEBUG)
-        .finish();
-    let _guard = tracing::subscriber::set_default(sub);
-
-    // Capture the header we produced, then run the signed request under the
-    // subscriber; the header/signature must appear in neither the logs.
-    let auth = ObsSignatureAuth::new("qamuser".to_owned(), Some(fixture("id_ed25519")), None);
-    let header = auth.authorization(REALM).await.unwrap();
-    let signature = header.split("signature=\"").nth(1).unwrap();
-
-    let client = ObsClient::with_http(
-        HttpClient::new(VerifyPolicy::Default(true)).unwrap(),
-        &server.uri(),
-        Duration::from_secs(180),
-        Arc::new(ObsSignatureAuth::new(
-            "qamuser".to_owned(),
-            Some(fixture("id_ed25519")),
-            None,
-        )),
-    );
-    client.get("request/1", &[]).await.unwrap();
-
-    let logs = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
-    assert!(
-        !logs.contains(&signature[..40]),
-        "signature leaked into logs: {logs}"
-    );
     assert!(
         !logs.contains("Authorization"),
         "Authorization header name leaked into logs: {logs}"

@@ -20,7 +20,7 @@ pub mod qam;
 pub mod sshsig;
 
 pub use auth::{AgentKeys, ObsSignatureAuth};
-pub use client::{NoAuth, ObsAuth, ObsClient};
+pub use client::{NoAuth, ObsAuth, ObsClient, ObsRealmCache};
 pub use errors::ObsError;
 pub use facade::Osc;
 pub use oscrc::{ObsCredentials, read_credentials};

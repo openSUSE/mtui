@@ -33,7 +33,7 @@ pub use gitea::{
     gitlinks, is_commit_id, open_pulls_page, package_prs, submodule_bumps,
 };
 pub use http::{HttpClient, MAX_API_BODY, VerifyPolicy, sanitize_url};
-pub use obs::{NoAuth, ObsAuth, ObsClient, ObsError, Osc};
+pub use obs::{NoAuth, ObsAuth, ObsClient, ObsError, ObsRealmCache, Osc};
 pub use openqa::{IncidentName, Job, KernelOpenQA, OpenQABase, build_openqa_client_with_transport};
 pub use oqa_search::{
     BuildCheckResult, GroupResult, JobGroups, JobResult, OVERVIEW_BEGIN_MARKER,
