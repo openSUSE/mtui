@@ -5,13 +5,14 @@
 
 use std::fmt;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use mtui_config::Config;
 use mtui_datasources::obs::gate::{GroupOwner, GroupVerdict, RequestGate};
 use mtui_datasources::{
-    DocumentFetch, Gitea, GiteaError, HttpClient, Osc, PullReviewGate, PullState, PullVerdict,
-    TeReGen, TemplateStatus, TeregenV2, TeregenV2Error, sanitize_url,
+    DocumentFetch, Gitea, GiteaError, HttpClient, ObsRealmCache, Osc, PullReviewGate, PullState,
+    PullVerdict, TeReGen, TemplateStatus, TeregenV2, TeregenV2Error, sanitize_url,
 };
 use mtui_types::report_document::{DocWorkflow, ReportDocument};
 use mtui_types::{RequestKind, RequestReviewID};
@@ -380,6 +381,8 @@ pub struct ReadContext {
     pub http: HttpClient,
     /// The wall-clock budget of one source's read for one update.
     pub budget: Duration,
+    /// The OBS realm learned by one read, shared so the others sign up front.
+    pub obs_realm: Arc<ObsRealmCache>,
 }
 
 /// `fut`, bounded by `budget`; its error or the timeout as one line.
@@ -452,7 +455,8 @@ async fn read_pulls(
 }
 
 async fn read_obs(ctx: &ReadContext, rrid: &RequestReviewID) -> Result<RequestGate, String> {
-    let osc = Osc::new(ctx.config.clone(), rrid.clone(), ctx.http.clone());
+    let osc = Osc::new(ctx.config.clone(), rrid.clone(), ctx.http.clone())
+        .with_realm_cache(ctx.obs_realm.clone());
     bounded(ctx.budget, osc.request_gate()).await
 }
 
@@ -1054,5 +1058,59 @@ mod tests {
         let out = obs_review(request_gate(Some("C"), Some("W")));
         assert_eq!(out.created, Field::Known("C".to_owned()));
         assert_eq!(out.state_since, Field::Known("W".to_owned()));
+    }
+
+    /// One read's challenge answer signs the next read's first OBS request.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn reads_on_one_context_share_the_obs_realm() {
+        use crate::commands::testkit::{NoOscrc, teregen::write_oscrc};
+        use mtui_datasources::VerifyPolicy;
+        use wiremock::matchers::{header_exists, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let obs = MockServer::start().await;
+        let request = "<request id='70000'><state name='review'/>\
+             <action type='maintenance_release'>\
+             <source project='SUSE:PI:1.1' package='p'/></action>\
+             <review state='accepted' by_group='qam-sle'/></request>";
+        Mock::given(method("GET"))
+            .and(path("/request/70000"))
+            .and(header_exists("authorization"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(request))
+            .with_priority(1)
+            .mount(&obs)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/request/70000"))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .insert_header("WWW-Authenticate", "Signature realm=\"OBS\""),
+            )
+            .mount(&obs)
+            .await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &obs));
+        let mut config = Config::default();
+        config.obs_api_url = obs.uri();
+        let ctx = ReadContext {
+            config,
+            http: HttpClient::new(VerifyPolicy::Default(true)).unwrap(),
+            budget: Duration::from_secs(30),
+            obs_realm: Arc::default(),
+        };
+        let rrid = RequestReviewID::parse("SUSE:PI:1.1:70000").unwrap();
+
+        read_obs(&ctx, &rrid).await.unwrap();
+        read_obs(&ctx, &rrid).await.unwrap();
+
+        let unsigned = obs
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.headers.get("Authorization").is_none())
+            .count();
+        assert_eq!(unsigned, 1, "only the first read is challenged");
     }
 }

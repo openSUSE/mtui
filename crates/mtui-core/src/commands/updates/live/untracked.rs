@@ -7,6 +7,7 @@
 //! and a queue row names none.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use mtui_datasources::gitea::{DEFAULT_GROUP, OpenPull, open_pulls_page};
@@ -433,6 +434,7 @@ pub(super) async fn find(
         config: session.config.clone(),
         http,
         budget: limits.budget,
+        obs_realm: Arc::default(),
     };
     let base = gitea_url.trim_end_matches('/').to_owned();
     let (reads, cancelled) =
