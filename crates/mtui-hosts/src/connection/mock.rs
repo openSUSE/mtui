@@ -183,6 +183,10 @@ pub struct MockConnection {
     sftp_sessions: Arc<Mutex<usize>>,
     /// See [`with_sftp_session_delay`](Self::with_sftp_session_delay).
     sftp_session_delay: std::time::Duration,
+    /// See [`with_sftp_read_delay`](Self::with_sftp_read_delay).
+    sftp_read_delay: std::time::Duration,
+    /// See [`with_sftp_path_delay`](Self::with_sftp_path_delay).
+    sftp_path_delays: HashMap<PathBuf, std::time::Duration>,
     /// See [`with_cancel_on_sftp_session`](Self::with_cancel_on_sftp_session).
     cancel_on_sftp_session: Option<tokio_util::sync::CancellationToken>,
     /// See [`with_cancel_on_command`](Self::with_cancel_on_command).
@@ -286,6 +290,8 @@ impl MockConnection {
             events: Arc::new(Mutex::new(Vec::new())),
             sftp_sessions: Arc::new(Mutex::new(0)),
             sftp_session_delay: std::time::Duration::ZERO,
+            sftp_read_delay: std::time::Duration::ZERO,
+            sftp_path_delays: HashMap::new(),
             cancel_on_sftp_session: None,
             cancel_on_command: None,
             listings: HashMap::new(),
@@ -485,6 +491,26 @@ impl MockConnection {
     #[must_use]
     pub fn with_sftp_session_delay(mut self, delay: std::time::Duration) -> Self {
         self.sftp_session_delay = delay;
+        self
+    }
+
+    /// Delays every read of a batched [`SftpSession`] by `delay`, charged
+    /// before the op is recorded: the round-trip time of one request.
+    #[must_use]
+    pub fn with_sftp_read_delay(mut self, delay: std::time::Duration) -> Self {
+        self.sftp_read_delay = delay;
+        self
+    }
+
+    /// Delays reads of `path` through a batched [`SftpSession`] by `delay`
+    /// instead of the [`with_sftp_read_delay`](Self::with_sftp_read_delay) one.
+    #[must_use]
+    pub fn with_sftp_path_delay(
+        mut self,
+        path: impl Into<PathBuf>,
+        delay: std::time::Duration,
+    ) -> Self {
+        self.sftp_path_delays.insert(path.into(), delay);
         self
     }
 
@@ -904,6 +930,17 @@ impl MockConnection {
         *self.sftp_sessions.lock().expect("mock sftp sessions lock")
     }
 
+    async fn read_latency(&self, path: &Path) {
+        let delay = self
+            .sftp_path_delays
+            .get(path)
+            .copied()
+            .unwrap_or(self.sftp_read_delay);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
     fn record_sftp(&self, op: MockSftpOp) {
         let fired: Vec<Plant> = {
             let mut plants = self.plants.lock().expect("mock plants lock");
@@ -1128,14 +1165,17 @@ struct MockSftpSession {
 impl SftpSession for MockSftpSession {
     async fn open(&self, path: &Path) -> Result<Vec<u8>> {
         // No per-read handshake: the session already paid it once at open.
+        self.conn.read_latency(path).await;
         self.conn.open_no_handshake(path)
     }
 
     async fn listdir(&self, path: &Path) -> Result<Vec<String>> {
+        self.conn.read_latency(path).await;
         self.conn.listdir(path)
     }
 
     async fn readlink(&self, path: &Path) -> Result<String> {
+        self.conn.read_latency(path).await;
         self.conn.readlink(path)
     }
 
