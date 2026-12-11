@@ -1,8 +1,9 @@
 //! The `list_locks` command.
 
+use std::collections::BTreeSet;
+
 use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
-use mtui_types::system::System;
 
 use super::support::{add_hosts_arg, select_hosts};
 use crate::command::{Command, Scope};
@@ -16,11 +17,10 @@ use crate::session::Session;
 /// install/update/prepare/downgrade flows); `-p`/`--pool` lists the host *pool*
 /// claims taken during pool selection instead.
 ///
-/// The enabled hosts (honouring `-t`) resolve through
-/// [`Target::lock_status`](mtui_hosts::Target::lock_status) into
-/// `display.list_locks`. Those accessors are async `&mut self`, so the sync
-/// [`LockStatus`] values are collected before driving `display`, which itself
-/// borrows the session mutably.
+/// The enabled hosts (honouring `-t`) are read concurrently through
+/// [`HostsGroup::lock_rows`](mtui_hosts::HostsGroup::lock_rows) and printed in
+/// selection order. The reads need `&mut` targets, so they finish before
+/// `display`, which borrows the session mutably, is driven.
 pub struct ListLocks;
 
 #[async_trait]
@@ -64,27 +64,24 @@ impl Command for ListLocks {
             return Err(CommandError::NoRefhostsDefined);
         }
 
-        let mut rows: Vec<(String, System, LockStatus)> = Vec::with_capacity(hosts.len());
+        let scope: BTreeSet<String> = hosts.iter().cloned().collect();
+        let rows = targets.lock_rows(pool, Some(&scope)).await;
+
         for name in &hosts {
-            let Some(target) = targets.get_mut(name) else {
+            let Some((system, row)) = rows.get(name) else {
                 continue;
             };
-            let row = target.lock_status(pool).await;
             let status = LockStatus {
                 is_locked: row.is_locked,
                 is_mine: row.is_mine,
-                locked_by: row.locked_by,
-                time: row.time,
-                comment: row.comment,
-                sibling: row.sibling,
+                locked_by: row.locked_by.clone(),
+                time: row.time.clone(),
+                comment: row.comment.clone(),
+                sibling: row.sibling.clone(),
                 invalid: row.invalid,
                 lease: row.lease,
             };
-            rows.push((name.clone(), target.system().clone(), status));
-        }
-
-        for (name, system, status) in rows {
-            session.display.list_locks(&name, &system, &status);
+            session.display.list_locks(name, system, &status);
         }
         Ok(())
     }
@@ -135,6 +132,77 @@ mod tests {
             );
             assert!(!out.contains("not locked"), "{out}");
         }
+    }
+
+    fn delayed_targets(names: &[&str], delay: std::time::Duration) -> Vec<mtui_hosts::Target> {
+        use mtui_hosts::{MockConnection, Target};
+        use mtui_types::enums::TargetState;
+
+        names
+            .iter()
+            .map(|&n| {
+                let conn = MockConnection::new(n).with_sftp_session_delay(delay);
+                Target::with_connection(n, TargetState::Enabled, Box::new(conn))
+            })
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reads_hosts_in_parallel() {
+        let delay = std::time::Duration::from_secs(10);
+        let (mut session, buf) = crate::commands::testkit::session_with_targets(
+            "SUSE:Maintenance:1:1",
+            delayed_targets(&["h1", "h2", "h3"], delay),
+        );
+        let args = matches(&ListLocks, &[]);
+
+        let start = tokio::time::Instant::now();
+        ListLocks.call(&mut session, &args).await.unwrap();
+
+        assert!(start.elapsed() < delay * 2, "{:?}", start.elapsed());
+        let out = buf.contents();
+        for host in ["h1", "h2", "h3"] {
+            assert!(out.contains(host), "{out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn keeps_target_order() {
+        let (mut session, buf) =
+            session_with_hosts("SUSE:Maintenance:1:1", &["h1", "h2", "h3"], "ok");
+        let args = matches(&ListLocks, &["-t", "h3", "-t", "h1"]);
+        ListLocks.call(&mut session, &args).await.unwrap();
+        let out = buf.contents();
+        let (h3, h1) = (out.find("h3").expect(&out), out.find("h1").expect(&out));
+        assert!(h3 < h1, "{out}");
+        assert!(!out.contains("h2"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn never_reads_a_disabled_host() {
+        use mtui_hosts::{MockConnection, TARGET_LOCK_PATH, Target};
+        use mtui_types::enums::TargetState;
+
+        let foreign = MockConnection::new("h2")
+            .with_file(TARGET_LOCK_PATH, b"1700000000:alice:4242:busy".to_vec());
+        let (mut session, buf) = crate::commands::testkit::session_with_targets(
+            "SUSE:Maintenance:1:1",
+            vec![
+                Target::with_connection(
+                    "h1",
+                    TargetState::Enabled,
+                    Box::new(MockConnection::new("h1")),
+                ),
+                Target::with_connection("h2", TargetState::Disabled, Box::new(foreign.clone())),
+            ],
+        );
+        let args = matches(&ListLocks, &[]);
+        ListLocks.call(&mut session, &args).await.unwrap();
+
+        assert!(foreign.sftp_ops().is_empty(), "{:?}", foreign.sftp_ops());
+        let out = buf.contents();
+        assert!(!out.contains("h2"), "{out}");
+        assert!(!out.contains("alice"), "{out}");
     }
 
     #[tokio::test]
