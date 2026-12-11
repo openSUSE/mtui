@@ -15,6 +15,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use futures::{StreamExt, stream};
 use mtui_types::system::{System, SystemProduct};
 use tracing::warn;
 
@@ -34,6 +35,9 @@ const TRANSACTIONAL_CONFS: [&str; 2] = [
 /// does; under a `ChrootDirectory` or another namespace it may not, and the
 /// parse then falls back as described in [`parse_system`].
 const MOUNTS: &str = "/proc/self/mounts";
+/// Product files read at once; a host carries a handful, so this only bounds a
+/// pathological `/etc/products.d`.
+const MAX_CONCURRENT_READS: usize = 16;
 
 /// Whether a host is transactional (a read-only root managed by
 /// `transactional-update`), as [`parse_system`] could establish it.
@@ -82,7 +86,7 @@ pub async fn parse_system(conn: &mut dyn Connection) -> Result<(System, Transact
     let sftp = conn.sftp_session().await?;
 
     // Step 1: list /etc/products.d to decide SUSE vs non-SUSE.
-    let (suse, mut files) = match sftp.listdir(Path::new(PRODUCTS_DIR)).await {
+    let (suse, files) = match sftp.listdir(Path::new(PRODUCTS_DIR)).await {
         Ok(entries) => {
             let prod_files: Vec<String> = entries
                 .into_iter()
@@ -101,53 +105,15 @@ pub async fn parse_system(conn: &mut dyn Connection) -> Result<(System, Transact
             .map(|(system, transactional)| (system, transactional.into()));
     }
 
-    // Step 3: resolve the base product via the baseproduct symlink.
-    let basefile = resolve_basefile(sftp.as_ref()).await?;
-    if let Some(name) = &basefile {
-        files.retain(|f| f != name);
-    }
-
-    let mut dangling_base = false;
-    let base = match &basefile {
-        None => {
-            warn!(
-                host = %hostname,
-                "{PRODUCTS_DIR}/baseproduct is missing or not a symlink"
-            );
-            dangling_base = true;
-            SystemProduct::new("unknown", "", "")
-        }
-        Some(basefile) => {
-            let base_path = format!("{PRODUCTS_DIR}/{basefile}");
-            match sftp.open(Path::new(&base_path)).await {
-                Ok(bytes) => {
-                    let (name, version, arch) = product::parse_product(&bytes)?;
-                    SystemProduct::new(name, version, arch)
-                }
-                Err(_) => {
-                    // Dangling symlink: the target product file is gone. Warn
-                    // and fall back to a best-effort base from the link name.
-                    warn!(
-                        host = %hostname,
-                        "{BASEPRODUCT_LINK} -> {basefile} is a dangling symlink \
-                         (target product file missing)"
-                    );
-                    dangling_base = true;
-                    let stem = basefile.strip_suffix(".prod").unwrap_or(basefile);
-                    SystemProduct::new(stem, "", "")
-                }
-            }
-        }
-    };
-
-    // Step 4: collect the remaining product files as addons.
-    let mut addons: BTreeSet<SystemProduct> = BTreeSet::new();
-    for x in &files {
-        let path = format!("{PRODUCTS_DIR}/{x}");
-        let bytes = sftp.open(Path::new(&path)).await?;
-        let (name, version, arch) = product::parse_product(&bytes)?;
-        addons.insert(SystemProduct::new(name, version, arch));
-    }
+    // Steps 3-4 (the baseproduct link, then the product files) and step 5 (the
+    // transactional probes) do not depend on one another, so they run
+    // together; a product error outranks a probe error.
+    let (products, transactional) = futures::join!(
+        read_products(sftp.as_ref(), &hostname, files),
+        probe_transactional(sftp.as_ref(), &hostname),
+    );
+    let (base, mut addons, dangling_base) = products?;
+    let transactional = transactional?;
 
     // SLES4SAP on sle12 also carries SLES + sle-ha repos.
     if base.name == "SLES_SAP" && base.version.starts_with("12") {
@@ -159,8 +125,80 @@ pub async fn parse_system(conn: &mut dyn Connection) -> Result<(System, Transact
         addons.insert(SystemProduct::new("sle-ha", &base.version, &base.arch));
     }
 
-    // Step 5: transactional-update.conf may live in /usr/etc (newer) or /etc
-    // (older). Probe both so the older layout is not misdetected.
+    Ok((System::new(base, addons, dangling_base), transactional))
+}
+
+/// Resolves the base product through the `baseproduct` symlink, then reads it
+/// and every remaining product file at once.
+///
+/// Every read completes even when one fails: dropping an in-flight `open`
+/// would leak a server-side handle on the long-lived SFTP subsystem. The
+/// results are then folded in order — base first, then the addons in listing
+/// order — so the reported error does not depend on which read finished first.
+async fn read_products(
+    sftp: &dyn SftpSession,
+    hostname: &str,
+    mut files: Vec<String>,
+) -> Result<(SystemProduct, BTreeSet<SystemProduct>, bool)> {
+    let basefile = resolve_basefile(sftp).await?;
+    if let Some(name) = &basefile {
+        files.retain(|f| f != name);
+    }
+
+    let paths: Vec<String> = basefile
+        .iter()
+        .chain(&files)
+        .map(|f| format!("{PRODUCTS_DIR}/{f}"))
+        .collect();
+    let mut reads = stream::iter(paths)
+        .map(|path| async move { sftp.open(Path::new(&path)).await })
+        .buffered(MAX_CONCURRENT_READS)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter();
+
+    let mut dangling_base = false;
+    let base = match &basefile {
+        None => {
+            warn!(
+                host = %hostname,
+                "{PRODUCTS_DIR}/baseproduct is missing or not a symlink"
+            );
+            dangling_base = true;
+            SystemProduct::new("unknown", "", "")
+        }
+        Some(basefile) => match reads.next().expect("one read per path") {
+            Ok(bytes) => {
+                let (name, version, arch) = product::parse_product(&bytes)?;
+                SystemProduct::new(name, version, arch)
+            }
+            Err(_) => {
+                // Dangling symlink: the target product file is gone. Warn
+                // and fall back to a best-effort base from the link name.
+                warn!(
+                    host = %hostname,
+                    "{BASEPRODUCT_LINK} -> {basefile} is a dangling symlink \
+                     (target product file missing)"
+                );
+                dangling_base = true;
+                let stem = basefile.strip_suffix(".prod").unwrap_or(basefile);
+                SystemProduct::new(stem, "", "")
+            }
+        },
+    };
+
+    let mut addons: BTreeSet<SystemProduct> = BTreeSet::new();
+    for read in reads {
+        let (name, version, arch) = product::parse_product(&read?)?;
+        addons.insert(SystemProduct::new(name, version, arch));
+    }
+    Ok((base, addons, dangling_base))
+}
+
+/// Whether the host is transactional. `transactional-update.conf` may live in
+/// `/usr/etc` (newer) or `/etc` (older); both are probed so the older layout is
+/// not misdetected.
+async fn probe_transactional(sftp: &dyn SftpSession, hostname: &str) -> Result<Transactional> {
     let mut has_conf = false;
     for conf in TRANSACTIONAL_CONFS {
         match sftp.open(Path::new(conf)).await {
@@ -207,8 +245,7 @@ pub async fn parse_system(conn: &mut dyn Connection) -> Result<(System, Transact
         ),
         _ => {}
     }
-
-    Ok((System::new(base, addons, dangling_base), transactional))
+    Ok(transactional)
 }
 
 /// Whether `/` is mounted read-only according to a mount table in the format
@@ -395,6 +432,76 @@ mod tests {
         assert!(matches!(err, crate::error::HostError::Sftp { .. }));
         // Still only one session was opened (the failure was mid-batch).
         assert_eq!(conn.sftp_session_count(), 1);
+    }
+
+    const RTT: std::time::Duration = std::time::Duration::from_millis(100);
+
+    fn sftp_reason(err: crate::error::HostError) -> String {
+        match err {
+            crate::error::HostError::Sftp { reason, .. } => reason,
+            other => panic!("expected an SFTP error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn parse_system_reads_in_three_rounds() {
+        // listdir, then readlink, then base + every addon at once; the conf
+        // probes run beside the readlink/open rounds instead of after them.
+        let mut conn = sles_with_two_addons().with_sftp_read_delay(RTT);
+        let started = tokio::time::Instant::now();
+        super::parse_system(&mut conn).await.expect("parse ok");
+        assert_eq!(started.elapsed(), 3 * RTT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_failing_addon_in_listing_order_is_reported() {
+        // sle-we fails first in time, sle-ha first in listing order.
+        let mut conn = sles_with_two_addons()
+            .with_open_error("/etc/products.d/sle-ha.prod")
+            .with_open_error("/etc/products.d/sle-we.prod")
+            .with_sftp_path_delay("/etc/products.d/sle-we.prod", RTT)
+            .with_sftp_path_delay("/etc/products.d/sle-ha.prod", 3 * RTT);
+        let err = super::parse_system(&mut conn)
+            .await
+            .expect_err("addon fails");
+        assert_eq!(sftp_reason(err), "open failed: /etc/products.d/sle-ha.prod");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_product_error_outranks_a_conf_probe_error() {
+        // The conf probe fails first in time; the product error still wins.
+        let mut conn = sles_with_two_addons()
+            .with_open_error("/etc/products.d/sle-ha.prod")
+            .with_open_error("/usr/etc/transactional-update.conf")
+            .with_sftp_path_delay("/usr/etc/transactional-update.conf", RTT)
+            .with_sftp_path_delay("/etc/products.d/sle-ha.prod", 5 * RTT);
+        let err = super::parse_system(&mut conn).await.expect_err("both fail");
+        assert_eq!(sftp_reason(err), "open failed: /etc/products.d/sle-ha.prod");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_read_completes_even_after_one_fails() {
+        // An abandoned open would leak a server-side handle, so a failing
+        // addon must not cut the sibling reads short.
+        let mut conn = sles_with_two_addons()
+            .with_open_error("/etc/products.d/sle-ha.prod")
+            .with_sftp_path_delay("/etc/products.d/sle-ha.prod", RTT)
+            .with_sftp_path_delay("/etc/products.d/sle-we.prod", 4 * RTT);
+        super::parse_system(&mut conn)
+            .await
+            .expect_err("addon fails");
+        let ops = conn.sftp_ops();
+        for name in ["SLES", "sle-ha", "sle-we"] {
+            let open =
+                crate::connection::MockSftpOp::Open(format!("/etc/products.d/{name}.prod").into());
+            assert!(ops.contains(&open), "{name} never opened: {ops:?}");
+        }
+        assert!(
+            ops.contains(&crate::connection::MockSftpOp::Open(
+                "/etc/transactional-update.conf".into()
+            )),
+            "conf probe never ran: {ops:?}"
+        );
     }
 
     #[test]

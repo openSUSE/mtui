@@ -23,6 +23,9 @@
 //!   (0mop.3) pays one SFTP handshake regardless of K, while the per-op read
 //!   path pays one per read — the batched curve stays flat in K, the per-op
 //!   curve grows linearly.
+//! - `discovery/parse_system_read_latency`: the same probe on a host where every
+//!   SFTP *request* (not the handshake) takes a round trip. The independent
+//!   reads overlap, so the curve stays flat in K up to the read concurrency cap.
 //!
 //! Wall-clock here is advisory (async scheduling is noisy); the deterministic
 //! regression oracle is the per-host Connection call count, asserted in the
@@ -240,6 +243,9 @@ const PRODUCT_COUNTS: &[usize] = &[1, 4, 16, 64];
 /// pays it once per probe, per-op pays it once per read).
 const HANDSHAKE_LATENCY: Duration = Duration::from_millis(2);
 
+/// A per-request round trip on an already-open SFTP session.
+const READ_LATENCY: Duration = Duration::from_millis(2);
+
 /// Builds a SLES host with `k` addon product files, each read during discovery,
 /// with a per-SFTP-session handshake `delay`.
 fn discovery_host(k: usize, delay: Duration) -> MockConnection {
@@ -273,6 +279,27 @@ fn bench_discovery_parse_system(c: &mut Criterion) {
         g.bench_with_input(BenchmarkId::from_parameter(k), &k, |b, &k| {
             b.to_async(&rt).iter_batched(
                 || discovery_host(k, HANDSHAKE_LATENCY),
+                |mut conn| async move {
+                    let _ = parse_system(black_box(&mut conn)).await;
+                    conn
+                },
+                criterion::BatchSize::SmallInput,
+            );
+        });
+    }
+    g.finish();
+}
+
+/// The reads of one probe over an open session, each paying a round trip: the
+/// product files are read together, so the curve is flat in K (until the
+/// concurrency cap) instead of growing with every addon.
+fn bench_discovery_parse_system_read_latency(c: &mut Criterion) {
+    let rt = rt();
+    let mut g = c.benchmark_group("discovery/parse_system_read_latency");
+    for &k in PRODUCT_COUNTS {
+        g.bench_with_input(BenchmarkId::from_parameter(k), &k, |b, &k| {
+            b.to_async(&rt).iter_batched(
+                || discovery_host(k, Duration::ZERO).with_sftp_read_delay(READ_LATENCY),
                 |mut conn| async move {
                     let _ = parse_system(black_box(&mut conn)).await;
                     conn
@@ -360,6 +387,7 @@ criterion_group!(
     bench_lock,
     bench_lock_rows,
     bench_discovery_parse_system,
+    bench_discovery_parse_system_read_latency,
     bench_discovery_per_op_reads,
     bench_history_append
 );
