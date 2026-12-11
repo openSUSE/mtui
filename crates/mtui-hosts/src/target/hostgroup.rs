@@ -927,33 +927,22 @@ impl HostsGroup {
             .collect()
     }
 
-    /// Reports the lock state of every host to `sink`, in sorted hostname order: the
+    /// Reads the lock state of the hosts in `scope` concurrently, keyed by hostname: the
     /// operation lock, or the pool-claim lock when `pool` is `true`, via
     /// [`Target::lock_status`](Target::lock_status). Best-effort per host: a read failure
     /// resolves to the unlocked row.
-    pub async fn report_locks<F>(&mut self, mut sink: F, pool: bool)
-    where
-        F: FnMut(&str, &System, &LockRow),
-    {
-        // Phase 1 (I/O): resolve every host's lock row concurrently; the
-        // drain below is sorted by hostname regardless of completion order.
-        let collected = self
-            .collect_fanout(
-                "report_locks",
-                |_t| true,
-                |t| {
-                    boxed(async move {
-                        let row = t.lock_status(pool).await;
-                        Some((t.system().clone(), row))
-                    })
-                },
-            )
-            .await;
-
-        // Phase 2 (pure): forward each host to the sink in sorted hostname order.
-        for (hostname, (system, row)) in collected {
-            sink(&hostname, &system, &row);
-        }
+    pub async fn lock_rows(
+        &mut self,
+        pool: bool,
+        scope: Scope<'_>,
+    ) -> BTreeMap<String, (System, LockRow)> {
+        self.collect_fanout("list_locks", in_scope(scope), |t| {
+            boxed(async move {
+                let row = t.lock_status(pool).await;
+                Some((t.system().clone(), row))
+            })
+        })
+        .await
     }
 
     /// Installs the session-level serialised [`Prompter`](crate::Prompter) on the group
@@ -4706,11 +4695,11 @@ mod tests {
         );
     }
 
-    // --- report_locks (list_locks fan-out) ----------------------------------
+    // --- lock_rows (list_locks fan-out) -------------------------------------
 
     #[tokio::test]
-    async fn report_locks_forwards_each_host_in_sorted_order() {
-        // h2 is foreign-locked, h1 is free: the sink sees both, sorted by name.
+    async fn lock_rows_reads_each_host_keyed_by_name() {
+        // h2 is foreign-locked, h1 is free.
         let c2 = echo("h2").with_file(TARGET_LOCK_PATH, b"1700000000:alice:4242:busy".to_vec());
         let mut g = HostsGroup::new(
             vec![
@@ -4719,25 +4708,18 @@ mod tests {
             ],
             false,
         );
-        let mut rows: Vec<(String, LockRow)> = Vec::new();
-        g.report_locks(
-            |host, _system, row| rows.push((host.to_owned(), row.clone())),
-            false,
-        )
-        .await;
-        assert_eq!(rows.len(), 2);
-        // BTreeMap → sorted: h1 first (free), then h2 (foreign-locked).
-        assert_eq!(rows[0].0, "h1");
-        assert!(!rows[0].1.is_locked);
-        assert_eq!(rows[1].0, "h2");
-        assert!(rows[1].1.is_locked);
-        assert!(!rows[1].1.is_mine);
-        assert_eq!(rows[1].1.locked_by, "alice");
-        assert_eq!(rows[1].1.comment, "busy");
+        let rows = g.lock_rows(false, None).await;
+        assert_eq!(rows.keys().collect::<Vec<_>>(), ["h1", "h2"]);
+        assert!(!rows["h1"].1.is_locked);
+        let h2 = &rows["h2"].1;
+        assert!(h2.is_locked);
+        assert!(!h2.is_mine);
+        assert_eq!(h2.locked_by, "alice");
+        assert_eq!(h2.comment, "busy");
     }
 
     #[tokio::test]
-    async fn report_locks_pool_variant_reads_pool_claims() {
+    async fn lock_rows_pool_variant_reads_pool_claims() {
         use crate::target::POOL_LOCK_PATH;
         let c1 = echo("h1").with_file(
             POOL_LOCK_PATH,
@@ -4751,25 +4733,36 @@ mod tests {
             )],
             false,
         );
-        let mut rows: Vec<(String, LockRow)> = Vec::new();
-        g.report_locks(
-            |host, _system, row| rows.push((host.to_owned(), row.clone())),
-            true,
-        )
-        .await;
+        let rows = g.lock_rows(true, None).await;
         assert_eq!(rows.len(), 1);
-        assert!(rows[0].1.is_locked);
-        assert_eq!(rows[0].1.locked_by, "bob");
+        let row = &rows["h1"].1;
+        assert!(row.is_locked);
+        assert_eq!(row.locked_by, "bob");
         // The pool path surfaces the parsed RRID in the detail slot.
-        assert_eq!(rows[0].1.comment, "SUSE:Maintenance:9:9");
+        assert_eq!(row.comment, "SUSE:Maintenance:9:9");
     }
 
     #[tokio::test]
-    async fn report_locks_empty_group_calls_sink_zero_times() {
+    async fn lock_rows_empty_group_is_empty() {
         let mut g = HostsGroup::new(vec![], false);
-        let mut n = 0;
-        g.report_locks(|_, _, _| n += 1, false).await;
-        assert_eq!(n, 0);
+        assert!(g.lock_rows(false, None).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lock_rows_only_reads_the_scope() {
+        let outside =
+            echo("h2").with_file(TARGET_LOCK_PATH, b"1700000000:alice:4242:busy".to_vec());
+        let mut g = HostsGroup::new(
+            vec![
+                enabled("h1"),
+                Target::with_connection("h2", TargetState::Enabled, Box::new(outside.clone())),
+            ],
+            false,
+        );
+        let scope: BTreeSet<String> = ["h1".to_owned(), "ghost".to_owned()].into();
+        let rows = g.lock_rows(false, Some(&scope)).await;
+        assert_eq!(rows.keys().collect::<Vec<_>>(), ["h1"]);
+        assert!(outside.sftp_ops().is_empty(), "{:?}", outside.sftp_ops());
     }
 
     #[tokio::test]

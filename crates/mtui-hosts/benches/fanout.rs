@@ -16,7 +16,7 @@
 //! - `history/append`: cost of recording one history entry vs. the size the log
 //!   already holds. Flat = the append primitive (0mop.5); a rising curve would
 //!   be the old read-rewrite emulation.
-//! - `locks/report`: `report_locks` re-reads each host's lock file over SSH; the
+//! - `locks/report`: `lock_rows` re-reads each host's lock file over SSH; the
 //!   per-host read count is the baseline for eliminating repeated reads (0mop.4).
 //! - `discovery/parse_system` vs `discovery/per_op_reads`: on a high-latency
 //!   host with K product files, the batched single-session `parse_system`
@@ -210,7 +210,7 @@ fn bench_lock(c: &mut Criterion) {
     scoped.finish();
 }
 
-fn bench_report_locks(c: &mut Criterion) {
+fn bench_lock_rows(c: &mut Criterion) {
     let rt = rt();
     let mut g = c.benchmark_group("locks/report");
     for &n in FLEET_SIZES {
@@ -219,9 +219,8 @@ fn bench_report_locks(c: &mut Criterion) {
             b.to_async(&rt).iter_batched(
                 || build_group(n, PER_HOST_DELAY),
                 |mut group| async move {
-                    group
-                        .report_locks(|_host, _sys, _row| { /* drain */ }, false)
-                        .await;
+                    let rows = group.lock_rows(false, None).await;
+                    black_box(rows);
                     group
                 },
                 criterion::BatchSize::SmallInput,
@@ -359,7 +358,7 @@ criterion_group!(
     bench_fanout_run_bounded,
     bench_sftp,
     bench_lock,
-    bench_report_locks,
+    bench_lock_rows,
     bench_discovery_parse_system,
     bench_discovery_per_op_reads,
     bench_history_append
