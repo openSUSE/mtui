@@ -33,12 +33,14 @@ thread_local! {
 
 struct CaptureLayer;
 
-struct MessageVisitor(String);
+struct FieldVisitor(String);
 
-impl Visit for MessageVisitor {
+impl Visit for FieldVisitor {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
         if field.name() == "message" {
             let _ = write!(self.0, "{value:?}");
+        } else {
+            let _ = write!(self.0, " {}={value:?}", field.name());
         }
     }
 }
@@ -47,7 +49,7 @@ impl<S: tracing::Subscriber> Layer<S> for CaptureLayer {
     fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
         SINK.with(|s| {
             if let Some(buf) = s.borrow_mut().as_mut() {
-                let mut v = MessageVisitor(String::new());
+                let mut v = FieldVisitor(String::new());
                 event.record(&mut v);
                 buf.push(v.0);
             }
@@ -66,8 +68,8 @@ fn install() {
     });
 }
 
-/// Capture the `message` field of every tracing event emitted by `f` on this
-/// thread, newline-joined.
+/// Capture the message and every other field (as ` name=value`) of each
+/// tracing event emitted by `f` on this thread, newline-joined.
 pub async fn capture_logs<F, Fut>(f: F) -> String
 where
     F: FnOnce() -> Fut,

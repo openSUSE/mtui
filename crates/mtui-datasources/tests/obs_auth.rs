@@ -520,6 +520,17 @@ async fn encrypted_key_pub_not_in_agent_fails_closed() {
 }
 
 #[tokio::test]
+async fn the_capture_sees_structured_fields() {
+    let logs = capture_logs(|| async {
+        tracing::debug!(auth = "field-secret", "message-text");
+    })
+    .await;
+
+    assert!(logs.contains("message-text"), "{logs:?}");
+    assert!(logs.contains("field-secret"), "{logs:?}");
+}
+
+#[tokio::test]
 async fn presigned_authorization_is_never_logged() {
     let server = challenging_server().await;
     let client = signing_client(&server.uri());
