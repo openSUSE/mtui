@@ -580,6 +580,59 @@ async fn configured_write_timeout_bounds_a_write() {
     assert!(err.to_string().contains("(read timeout)"), "{err}");
 }
 
+/// Operations on one `Osc` share the learned realm: only the first call pays
+/// the challenge. Mutation caught: `run` not attaching the cache (4 requests).
+#[tokio::test]
+#[serial_test::serial(osc_config_env)]
+// `std::env::set_var`/`remove_var` are `unsafe` in edition 2024; the
+// `#[serial(osc_config_env)]` guard makes the mutation exclusive.
+#[allow(unsafe_code)]
+async fn osc_ops_share_the_realm() {
+    use wiremock::matchers::header_exists;
+
+    let server = MockServer::start().await;
+    let request = "<request id='70000'><state name='review'/>\
+         <action type='maintenance_release'>\
+         <source project='SUSE:PI:1.1' package='p'/></action>\
+         <review state='accepted' by_group='qam-sle'>\
+         <history who='qamuser' when='2020-01-01T00:00:00'>\
+         <description>Review got accepted</description></history></review></request>";
+    Mock::given(method("GET"))
+        .and(path("/request/70000"))
+        .and(header_exists("authorization"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(request))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/request/70000"))
+        .respond_with(
+            ResponseTemplate::new(401).insert_header("WWW-Authenticate", "Signature realm=\"OBS\""),
+        )
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let apiurl = server.uri();
+    let key =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/obs/id_ed25519");
+    let oscrc = write_oscrc(dir.path(), &apiurl, &key);
+
+    let mut config = Config::default();
+    config.obs_api_url = apiurl;
+    // SAFETY: serialised via `#[serial(osc_config_env)]`.
+    unsafe { std::env::set_var("OSC_CONFIG", &oscrc) };
+    let osc = Osc::new(config, pi_rrid(), http());
+    let first = osc.approve_preflight(&[]).await;
+    let second = osc.request_gate().await;
+    // SAFETY: still inside the `#[serial(osc_config_env)]` critical section.
+    unsafe { std::env::remove_var("OSC_CONFIG") };
+
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+}
+
 #[test]
 fn lone_surrogate_body_is_rejected_at_the_json_boundary() {
     // Escape hatch #3 (PR#323): a lone surrogate in an MCP-supplied body cannot

@@ -33,7 +33,7 @@ use mtui_types::{RequestReviewID, Workflow};
 
 use crate::http::HttpClient;
 use crate::obs::auth::ObsSignatureAuth;
-use crate::obs::client::ObsClient;
+use crate::obs::client::{ObsClient, ObsRealmCache};
 use crate::obs::errors::ObsError;
 use crate::obs::gate;
 use crate::obs::oscrc::read_credentials;
@@ -64,6 +64,7 @@ pub struct Osc {
     config: Config,
     rrid: RequestReviewID,
     factory: ClientFactory,
+    realm: Arc<ObsRealmCache>,
     cancel: Option<CancellationToken>,
 }
 
@@ -79,6 +80,7 @@ impl Osc {
             config,
             rrid,
             factory: Arc::new(move |cfg: &Config| build_client(cfg, &http)),
+            realm: Arc::default(),
             cancel: None,
         }
     }
@@ -87,6 +89,14 @@ impl Osc {
     #[must_use]
     pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
         self.cancel = Some(cancel);
+        self
+    }
+
+    /// Share `realm` with other seams, so one challenge answer signs the first
+    /// request of every operation on them.
+    #[must_use]
+    pub fn with_realm_cache(mut self, realm: Arc<ObsRealmCache>) -> Self {
+        self.realm = realm;
         self
     }
 
@@ -100,6 +110,7 @@ impl Osc {
             config,
             rrid,
             factory,
+            realm: Arc::default(),
             cancel: None,
         }
     }
@@ -150,7 +161,8 @@ impl Osc {
         F: FnOnce(ObsClient, String) -> Fut,
         Fut: std::future::Future<Output = Result<T, ObsError>>,
     {
-        let (mut client, user) = (self.factory)(&self.config)?;
+        let (client, user) = (self.factory)(&self.config)?;
+        let mut client = client.with_realm_cache(self.realm.clone());
         if let Some(cancel) = &self.cancel {
             client = client.with_cancel(cancel.clone());
         }
