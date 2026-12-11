@@ -17,7 +17,7 @@
 //!   rides its own client with the `[obs] write_timeout` read timeout, since a
 //!   slow OBS may still apply a write the shared 30 s timeout gave up on.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
@@ -35,10 +35,12 @@ use crate::obs::errors::ObsError;
 
 /// The SSH-signature auth seam for the OBS transport.
 ///
-/// The first request goes out unauthenticated and is only signed on a `401`
-/// `WWW-Authenticate: Signature` challenge, then resent **exactly once** with
-/// the `Authorization: Signature` header. reqwest has no response hook, so that
-/// retry-once loop lives in `ObsClient::request` and drives this trait.
+/// Until a challenge has been answered, a request goes out unauthenticated and
+/// is only signed on a `401` `WWW-Authenticate: Signature` challenge, then
+/// resent **exactly once** with the `Authorization: Signature` header. Once a
+/// realm has been accepted, later requests are signed up front for it. reqwest
+/// has no response hook, so that loop lives in `ObsClient::request` and drives
+/// this trait.
 ///
 /// An implementation must **never** cause the auth material to be logged: it
 /// only ever *returns* it to the transport, which logs method + URL alone.
@@ -111,6 +113,39 @@ fn error_summary(body: &str) -> String {
     summary.trim().to_owned()
 }
 
+/// The challenge realm a signed request was last accepted under, so later calls
+/// sign up front instead of paying a `401` round trip each.
+///
+/// The realm is remembered together with the API base that issued the
+/// challenge and offered only to that base: the signature is not tied to a host,
+/// so presigning anywhere else would hand a replayable header to a server that
+/// never asked for it. One slot, so caches shared across bases only relearn.
+///
+/// Shared by clone through an [`Arc`]; one per operation chain, never a global.
+#[derive(Debug, Default)]
+pub struct ObsRealmCache(Mutex<Option<(String, String)>>);
+
+impl ObsRealmCache {
+    fn get(&self, api_url: &str) -> Option<String> {
+        let slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.as_ref()
+            .filter(|(url, _)| url == api_url)
+            .map(|(_, realm)| realm.clone())
+    }
+
+    fn set(&self, api_url: &str, realm: &str) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((api_url.to_owned(), realm.to_owned()));
+    }
+
+    fn forget(&self, api_url: &str) {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.as_ref().is_some_and(|(url, _)| url == api_url) {
+            *slot = None;
+        }
+    }
+}
+
 /// The default read timeout of [`ObsClient::post_write`] (`[obs] write_timeout`).
 pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -141,6 +176,7 @@ pub struct ObsClient {
     http: HttpClient,
     api_url: String,
     auth: Arc<dyn ObsAuth>,
+    realm: Arc<ObsRealmCache>,
     deadline: Instant,
     write_timeout: Duration,
     cancel: CancellationToken,
@@ -167,12 +203,21 @@ impl ObsClient {
             http,
             api_url: api_url.trim_end_matches('/').to_owned(),
             auth,
+            realm: Arc::default(),
             deadline: Instant::now() + request_timeout,
             write_timeout: DEFAULT_WRITE_TIMEOUT,
             cancel: CancellationToken::new(),
             wait: Arc::new(|d| Box::pin(tokio::time::sleep(d))),
             clock: Arc::new(Instant::now),
         }
+    }
+
+    /// Share `realm` with other clients, so a challenge answered by one signs
+    /// the first request of the rest.
+    #[must_use]
+    pub fn with_realm_cache(mut self, realm: Arc<ObsRealmCache>) -> Self {
+        self.realm = realm;
+        self
     }
 
     /// The token whose cancel stops a write retry: no write is sent after it.
@@ -258,8 +303,8 @@ impl ObsClient {
     }
 
     /// Build a fresh request builder for `url` with the standard OBS headers and
-    /// optional body. `auth` is deliberately *not* applied: the first request
-    /// goes out unauthenticated and the retry attaches the signed header itself.
+    /// optional body. `auth` is deliberately *not* applied: [`request`](Self::request)
+    /// attaches the signed header itself.
     fn builder(
         client: &reqwest::Client,
         method: &Method,
@@ -293,10 +338,12 @@ impl ObsClient {
 
     /// The shared request path for GET/POST.
     ///
-    /// Sends the first request unauthenticated; on a `401` offering a
-    /// `Signature` challenge, signs `(created)` over the challenge realm and
-    /// resends **exactly once**. The header is never logged — only method + URL,
-    /// at `debug`.
+    /// Until a challenge has been answered the first request goes out
+    /// unauthenticated; on a `401` offering a `Signature` challenge, signs
+    /// `(created)` over the challenge realm and resends **exactly once**. The
+    /// accepted realm is remembered, so later calls sign up front and fall back
+    /// to that one resend only when the server rejects it. At most two requests
+    /// per call. The header is never logged — only method + URL, at `debug`.
     async fn request(
         &self,
         method: Method,
@@ -312,9 +359,13 @@ impl ObsClient {
         let client = self.client_for(hop)?;
 
         tracing::debug!("OBS {method} {}", sanitize_url(&url));
-        let response = self
-            .send(&method, &url, Self::builder(&client, &method, &url, body))
-            .await?;
+        let mut builder = Self::builder(&client, &method, &url, body);
+        if let Some(realm) = self.realm.get(&self.api_url)
+            && let Some(header) = self.auth.authorization(&realm).await?
+        {
+            builder = builder.header("Authorization", header);
+        }
+        let response = self.send(&method, &url, builder).await?;
 
         let response = if response.status() == reqwest::StatusCode::UNAUTHORIZED {
             self.retry_signed(&client, &method, &url, body, response)
@@ -362,7 +413,13 @@ impl ObsClient {
         drop(response);
 
         let builder = Self::builder(client, method, url, body).header("Authorization", header);
-        self.send(method, url, builder).await
+        let response = self.send(method, url, builder).await?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            self.realm.forget(&self.api_url);
+        } else {
+            self.realm.set(&self.api_url, &realm);
+        }
+        Ok(response)
     }
 
     /// Turn a final (non-retryable) response into its body or an [`ObsError`].

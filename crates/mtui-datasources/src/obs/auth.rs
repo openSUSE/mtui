@@ -1,11 +1,12 @@
 //! OBS "Signature" (SSH) authentication for the native OBS backend.
 //!
 //! Implements the OBS Signature challenge/response in-process (no `osc`, no
-//! subprocess): the first request goes out unauthenticated (the session may
-//! already hold a cookie); on a `401` the `WWW-Authenticate: Signature` realm is
+//! subprocess): until a challenge has been answered the first request goes out
+//! unauthenticated; on a `401` the `WWW-Authenticate: Signature` realm is
 //! read, an SSHSIG over `(created): <epoch>` is built (see
 //! [`crate::obs::sshsig`]), and the request is resent exactly once with the
-//! `Authorization: Signature` header — which is **never logged**, since this
+//! `Authorization: Signature` header. The accepted realm is remembered, so later
+//! requests are signed up front. The header is **never logged**, since this
 //! module only returns it to the transport ([`crate::obs::client`]).
 //!
 //! Any OpenSSH key type works — Ed25519, ECDSA, and RSA private-key files, plus
