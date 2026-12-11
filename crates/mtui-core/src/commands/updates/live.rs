@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 use mtui_datasources::obs::models::{is_qam_automation_group, is_qam_group};
 use mtui_datasources::qem_dashboard::{Embargo, EmbargoUnknown};
@@ -349,6 +350,7 @@ async fn read_rows(
         config: session.config.clone(),
         http,
         budget: SOURCE_BUDGET,
+        obs_realm: Arc::default(),
     };
     Ok(run_reads(ctx, out, targets, session.cancel_token()).await)
 }

@@ -1,6 +1,7 @@
 //! The `review_state` command — renders [`crate::review`] for one or more
 //! updates, without loading them.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -201,6 +202,7 @@ impl ReviewState {
             config: session.config.clone(),
             http,
             budget,
+            obs_realm: Arc::default(),
         };
         let total = targets.len();
         // Eager, with owned inputs: a lazy `map` trips a higher-ranked-lifetime limit.
