@@ -915,8 +915,13 @@ impl Target {
             // Best-effort release of our own locks before disconnecting; a lock
             // held by another owner is left untouched (force = false).
             self.lock_release = CloseRelease::of(&self.unlock_reporting(LockKind::Op, false).await);
-            self.pool_release =
-                CloseRelease::of(&self.unlock_reporting(LockKind::Pool, false).await);
+            // Only a claim this session took is its to release; a same-RRID claim
+            // by another session of the same user is indistinguishable on the host.
+            self.pool_release = if self.held_comment(LockKind::Pool).is_some() {
+                CloseRelease::of(&self.unlock_reporting(LockKind::Pool, false).await)
+            } else {
+                CloseRelease::Attempted
+            };
         } else {
             self.lock_release = CloseRelease::LinkDown;
             self.pool_release = CloseRelease::LinkDown;
@@ -2591,6 +2596,74 @@ mod tests {
         assert!(
             !t.is_locked().await.expect("is_locked after"),
             "close() must release the operation lock it held"
+        );
+    }
+
+    /// A pool claim in the lock wire format, stamped by the session user.
+    fn own_pool_claim(rrid: &str) -> Vec<u8> {
+        let me = Config::default().session_user;
+        format!("1700000000:{me}:1:mtui pool {rrid} [{rrid}]").into_bytes()
+    }
+
+    fn pool_lock_opens(handle: &MockConnection) -> usize {
+        handle
+            .sftp_ops()
+            .iter()
+            .filter(|op| matches!(op, MockSftpOp::Open(p) if p == Path::new(POOL_LOCK_PATH)))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn close_leaves_a_pool_claim_this_session_never_took() {
+        let rrid = "SUSE:Maintenance:1:2";
+        let conn = MockConnection::new("h1").with_file(POOL_LOCK_PATH, own_pool_claim(rrid));
+        let handle = conn.clone();
+        let mut t = enabled_with(conn);
+        t.set_rrid(rrid);
+
+        t.close(None).await.expect("close ok");
+
+        assert!(
+            handle.file_contents(POOL_LOCK_PATH).is_some(),
+            "another session's claim for the same RRID must survive this close"
+        );
+        assert_eq!(pool_lock_opens(&handle), 0, "close must not even read it");
+    }
+
+    #[tokio::test]
+    async fn close_releases_a_pool_claim_it_took() {
+        let rrid = "SUSE:Maintenance:1:2";
+        let conn = MockConnection::new("h1");
+        let handle = conn.clone();
+        let mut t = enabled_with(conn);
+        t.set_rrid(rrid);
+        assert!(
+            t.pool_claim(&format!("mtui pool {rrid} [{rrid}]"))
+                .await
+                .expect("claim")
+        );
+        assert!(handle.file_contents(POOL_LOCK_PATH).is_some());
+
+        t.close(None).await.expect("close ok");
+
+        assert!(
+            handle.file_contents(POOL_LOCK_PATH).is_none(),
+            "close must release the claim this session took"
+        );
+    }
+
+    #[tokio::test]
+    async fn close_without_an_rrid_leaves_another_sessions_claim() {
+        let conn = MockConnection::new("h1")
+            .with_file(POOL_LOCK_PATH, own_pool_claim("SUSE:Maintenance:9:9"));
+        let handle = conn.clone();
+        let mut t = enabled_with(conn);
+
+        t.close(None).await.expect("close ok");
+
+        assert!(
+            handle.file_contents(POOL_LOCK_PATH).is_some(),
+            "a target with no RRID must not treat any same-user claim as its own"
         );
     }
 
