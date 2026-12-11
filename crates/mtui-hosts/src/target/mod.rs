@@ -1156,45 +1156,13 @@ impl Target {
         }
     }
 
-    /// Runs the connect-time check on the operation lock: if a prior session holds it,
-    /// reap it when old enough ([`TargetLock::reap_if_stale`]), otherwise warn who holds
-    /// it. Independent of the session RRID (the pool lock's concern).
-    ///
-    /// Best-effort: a transport error is logged and swallowed, since an unreadable lock
-    /// must not block the host.
-    async fn check_stale_lock(&mut self) {
-        let Some(lock) = self.lock.as_mut() else {
-            return;
-        };
-        match lock.is_locked().await {
-            Ok(false) => {}
-            Ok(true) => match lock.reap_if_stale().await {
-                Ok(true) => {} // reaped; `reap_if_stale` already warned.
-                Ok(false) => match lock.locked_by_msg().await {
-                    Ok(msg) => tracing::warn!("{msg}"),
-                    Err(e) => tracing::warn!(
-                        host = %self.hostname, error = %e,
-                        "connect: reading lock owner failed"
-                    ),
-                },
-                Err(e) => tracing::warn!(
-                    host = %self.hostname, error = %e,
-                    "connect: stale-lock reap failed"
-                ),
-            },
-            Err(e) => tracing::warn!(
-                host = %self.hostname, error = %e,
-                "connect: lock check failed"
-            ),
-        }
-    }
-
     /// Establishes the SSH transport for this target and parses its system.
     ///
     /// Builds an [`SshConnection`] from the host/port/timeout/policy resolved at
     /// construction, builds the two remote locks over it, runs the connect-time lock check
-    /// (`check_stale_lock`), then parses the system/product ([`parse_system`]) and
-    /// queries installed package versions ([`Target::query_versions`]). If a connection
+    /// (`check_stale_lock`) concurrently with parsing the system/product
+    /// ([`parse_system`]), then queries installed package versions
+    /// ([`Target::query_versions`]). If a connection
     /// is already attached (e.g. a test-injected
     /// [`MockConnection`](crate::MockConnection)), only the dial and lock building are
     /// skipped, so the whole flow is testable offline.
@@ -1213,45 +1181,20 @@ impl Target {
     pub async fn connect(&mut self) -> Result<()> {
         self.dial().await?;
 
-        // Check the operation lock and reap it if stale, otherwise warn who holds it;
-        // runs whether the connection was just dialed or already attached.
-        self.check_stale_lock().await;
-
-        // Post-dial: parse the system/product, then query versions, whether the
-        // connection was just dialed or already attached (a re-`connect()` still picks up
-        // the real system rather than the `unknown` sentinel).
-        // //
-        // `parse_system` already resolves the non-SUSE branch internally, so an `Err` here
-        // is unexpected: in practice a transient SFTP timeout on a fresh session, which
-        // would otherwise leave the host `unknown--` for the whole session. Retry a few
-        // times with a short backoff. A persistent failure propagates and the caller drops
-        // the host: with no system there is no seed and no doer/repo resolution.
-        if let Some(conn) = self.connection.as_mut() {
-            const PARSE_RETRIES: u32 = 3;
-            let mut attempt = 0;
-            loop {
-                match parsers::parse_system(conn.as_mut()).await {
-                    Ok((system, transactional)) => {
-                        self.set_system(system, transactional);
-                        break;
-                    }
-                    Err(e) if attempt < PARSE_RETRIES => {
-                        attempt += 1;
-                        tracing::warn!(
-                            host = %self.hostname, error = %e, attempt,
-                            "connect: system parse failed; retrying"
-                        );
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            host = %self.hostname, error = %e, attempts = attempt + 1,
-                            "connect: system parse failed after retries; dropping host"
-                        );
-                        return Err(e);
-                    }
-                }
+        // The lock check and the system parse touch independent state over separate
+        // connections, so their round trips overlap. Both run whether the connection
+        // was just dialed or already attached (a re-`connect()` still picks up the real
+        // system rather than the `unknown` sentinel).
+        let lock_check = check_stale_lock(self.lock.as_mut(), &self.hostname);
+        let parse = async {
+            match self.connection.as_deref_mut() {
+                Some(conn) => parse_with_retries(conn, &self.hostname).await.map(Some),
+                None => Ok(None),
             }
+        };
+        let ((), parsed) = tokio::join!(lock_check, parse);
+        if let Some((system, transactional)) = parsed? {
+            self.set_system(system, transactional);
         }
         self.query_versions().await;
 
@@ -1632,6 +1575,74 @@ fn split_host_port(hostname: &str) -> (String, String) {
     match hostname.split_once(':') {
         Some((h, p)) => (h.to_owned(), p.to_owned()),
         None => (hostname.to_owned(), String::new()),
+    }
+}
+
+/// Runs the connect-time check on the operation lock: if a prior session holds it,
+/// reap it when old enough ([`TargetLock::reap_if_stale`]), otherwise warn who holds
+/// it. Independent of the session RRID (the pool lock's concern).
+///
+/// Best-effort: a transport error is logged and swallowed, since an unreadable lock
+/// must not block the host. A no-op without a lock (not connected).
+async fn check_stale_lock(lock: Option<&mut TargetLock>, hostname: &str) {
+    let Some(lock) = lock else {
+        return;
+    };
+    match lock.is_locked().await {
+        Ok(false) => {}
+        Ok(true) => match lock.reap_if_stale().await {
+            Ok(true) => {} // reaped; `reap_if_stale` already warned.
+            Ok(false) => match lock.locked_by_msg().await {
+                Ok(msg) => tracing::warn!("{msg}"),
+                Err(e) => tracing::warn!(
+                    host = %hostname, error = %e,
+                    "connect: reading lock owner failed"
+                ),
+            },
+            Err(e) => tracing::warn!(
+                host = %hostname, error = %e,
+                "connect: stale-lock reap failed"
+            ),
+        },
+        Err(e) => tracing::warn!(
+            host = %hostname, error = %e,
+            "connect: lock check failed"
+        ),
+    }
+}
+
+/// Parses the host's system/product over `conn`, retrying a transient failure.
+///
+/// `parse_system` already resolves the non-SUSE branch internally, so an `Err` is
+/// unexpected: in practice a transient SFTP timeout on a fresh session, which would
+/// otherwise leave the host `unknown--` for the whole session. A persistent failure
+/// propagates and the caller drops the host: with no system there is no seed and no
+/// doer/repo resolution.
+async fn parse_with_retries(
+    conn: &mut dyn Connection,
+    hostname: &str,
+) -> Result<(System, Transactional)> {
+    const PARSE_RETRIES: u32 = 3;
+    let mut attempt = 0;
+    loop {
+        match parsers::parse_system(conn).await {
+            Ok(parsed) => return Ok(parsed),
+            Err(e) if attempt < PARSE_RETRIES => {
+                attempt += 1;
+                tracing::warn!(
+                    host = %hostname, error = %e, attempt,
+                    "connect: system parse failed; retrying"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            Err(e) => {
+                tracing::error!(
+                    host = %hostname, error = %e, attempts = attempt + 1,
+                    "connect: system parse failed after retries; dropping host"
+                );
+                return Err(e);
+            }
+        }
     }
 }
 
@@ -2259,6 +2270,28 @@ mod tests {
         assert_eq!(t.system().get_base().version, "15-SP5");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn connect_overlaps_the_lock_check_with_the_system_parse() {
+        let prod = br#"<product><name>SLES</name><baseversion>15</baseversion><patchlevel>5</patchlevel><arch>x86_64</arch></product>"#;
+        let conn = MockConnection::new("h1")
+            .with_listing("/etc/products.d", ["SLES.prod"])
+            .with_link("/etc/products.d/baseproduct", "SLES.prod")
+            .with_file("/etc/products.d/SLES.prod", prod.to_vec())
+            .with_sftp_session_delay(std::time::Duration::from_secs(10));
+        let mut t = enabled_with(conn);
+
+        let start = tokio::time::Instant::now();
+        t.connect().await.expect("connect");
+        let elapsed = start.elapsed();
+
+        assert_eq!(t.system().get_base().name, "SLES");
+        assert!(
+            elapsed >= std::time::Duration::from_secs(10)
+                && elapsed < std::time::Duration::from_secs(15),
+            "lock check and system parse must overlap, took {elapsed:?}"
+        );
+    }
+
     #[tokio::test]
     async fn connect_errors_on_unrecoverable_parse_failure() {
         // A SUSE host whose base product file is present but has malformed XML:
@@ -2438,7 +2471,7 @@ mod tests {
     async fn check_stale_lock_is_noop_when_unconnected() {
         // No connection ⇒ no lock object built ⇒ the check returns early.
         let mut t = Target::new(&cfg(), "h1", TargetState::Enabled);
-        t.check_stale_lock().await;
+        check_stale_lock(t.lock.as_mut(), "h1").await;
     }
 
     // --- reboot / reconnect / boot_id lifecycle -----------------------------
