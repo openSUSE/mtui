@@ -1629,7 +1629,7 @@ and nothing is written there.
 
 ## Report document tools
 
-Eleven hand-written tools work on the loaded report as a **document**: nine read
+Twelve hand-written tools work on the loaded report as a **document**: ten read
 and edit it as named sections and issues rather than lines of text, and two list
 and read its files. Each accepts an optional
 **`template="<RRID>"`** selecting which loaded template to act on; with more than
@@ -1728,6 +1728,14 @@ text output only. The placeholder is that reference in double braces:
 
 - Parameters (required): `section`. Plus optional `template`.
 - Returns `{ "id", "section", "data" }`. A section the report lacks refuses.
+- A reply over `[mcp] max_output_bytes` keeps this shape. Its largest text
+  fields, largest first, are replaced by stubs
+  `{"elided": true, "pointer", "bytes", "lines"}` until it fits, and it gains
+  `"truncated": true`, `size` (the full reply's bytes), `elided` (the stubs'
+  pointers) and a `note`. Read each elided field with `report_field_read`. A
+  stub sent back to `report_section_write` or `report_issue_write` is refused,
+  naming its pointer. Only when no stub can make the reply fit is it cut into
+  `{ "truncated": true, "size", "content" }`.
 
 ### `report_section_write`
 
@@ -1828,12 +1836,56 @@ report_field_write pointer=/testing/install/checks/1/verdict value="PASSED"
   marks the report dirty; `commit` uploads it.
 - Returns `{ "id", "pointer", "section", "dirty": true }`.
 
+### `report_field_read` (read-only)
+
+Reads one field of the report document by its RFC 6901 pointer, such as one an
+over-budget `report_section_read` or `report_issue_read` reply lists under
+`elided`.
+
+```
+report_field_read pointer=/testing/regression/comment
+report_field_read pointer=/testing/regression/comment offset=1201 limit=400
+```
+
+- Parameters (required): `pointer`. Optional: `offset` (1-based first line,
+  default 1), `byte` (the byte inside line `offset` to start at, default 0),
+  `limit` (most lines to return), `template`.
+- A text field returns `{ "id", "pointer", "size", "total_lines", "offset",
+  "returned_lines", "content" }`. `size` is the field's byte length, lines
+  end after each `\n`, and `content` is the stored text exactly, with no
+  notice appended. The window stops at `limit` or at the last whole line
+  whose JSON-escaped text fits `[mcp] max_output_bytes` less the reply's
+  other keys (measured with every paging key present); a reply that stops before the last line carries `next_offset`, so pages read
+  from `offset=1` concatenate to the field byte for byte. A line over that
+  budget is cut at a character boundary and flagged with `"cut_line": <n>`
+  and `"truncated": true`; the reply's `next_offset` is that same line and
+  `next_byte` the byte to resume it at, so the next call passes both back
+  (`offset=<n> byte=<b>`) and a field that is one long line still reads
+  whole. A page starting at `byte` returns the rest of that line, then whole
+  lines as usual; a reply that ends at a line end carries no `next_byte`.
+  An `offset` past the end returns empty `content` and `returned_lines: 0`.
+- Any other field returns `{ "id", "pointer", "value" }`. A container (such
+  as `/review` or `/issues`) over `[mcp] max_output_bytes` has its largest
+  text fields replaced by stubs, as for `report_section_read`; each stub's
+  `pointer` is read with this tool.
+- A pointer that does not start with `/` (the empty pointer included) is
+  refused as not a field pointer, and one that names nothing with `no value
+  at <pointer> in this report`. `offset=0` and `limit=0` refuse, and so does
+  a `byte` inside a multi-byte character (`byte <n> is not on a character
+  boundary of line <offset>`) or at or past the line's end (`byte <n> is at
+  or past the end of line <offset> (<len> bytes)`). A cap too small to hold
+  the reply's other keys and one character refuses with
+  `max_output_bytes=<cap> cannot hold a page of <pointer>; raise [mcp]
+  max_output_bytes` rather than lose its paging keys.
+
 ### `report_issue_read` (read-only)
 
 - Parameters (all optional): `issue_id` (such as `bsc#1234567`), `template`.
 - Without `issue_id`, returns `{ "id", "issues": [{"id","title","status",
   "severity","new"}] }`, where `new` is `true` for a bug a tester filed and
-  `null` otherwise; with it, `{ "id", "issue_id", "issue" }`.
+  `null` otherwise; with it, `{ "id", "issue_id", "issue" }`. A single issue
+  over `[mcp] max_output_bytes` has its largest text fields replaced by
+  stubs, as for `report_section_read`.
 
 ### `report_issue_write`
 

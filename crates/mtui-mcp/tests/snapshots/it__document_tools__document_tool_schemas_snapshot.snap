@@ -158,6 +158,45 @@ expression: pretty
     "read_only": false
   },
   {
+    "description": "Read one field of the report document by its RFC 6901 `pointer`, such as one an over-budget report_section_read or report_issue_read reply lists under `elided`. A text field returns `size` (bytes), `total_lines`, `offset`, `returned_lines` and `content`, its stored text exactly; `offset`/`limit` page a 1-indexed line window, and a reply that stops early, at `limit` or at the `[mcp] max_output_bytes` budget, carries `next_offset`, so concatenated pages are the whole field. A line over the budget is cut and flagged with `cut_line` and `truncated`; its reply's `next_offset` names the same line and `next_byte` the byte to resume it at, passed back as `byte`. Any other field returns `value`; over the budget its largest text fields come back as `elided` stubs, each read here by its pointer. Needs a loaded report document; without one it refuses (run load_template or regenerate). Pass `template=<rrid>` to target a specific loaded template; required when more than one is loaded.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "byte": {
+          "default": 0,
+          "description": "Byte inside line `offset` to start at: a cut reply's `next_byte`.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limit": {
+          "description": "Max lines to return (default: to the end, within the output budget).",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "default": 1,
+          "description": "1-based first line to return.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "pointer": {
+          "description": "RFC 6901 pointer of the field, such as `/testing/regression/comment`.",
+          "type": "string"
+        },
+        "template": {
+          "description": "RRID of a loaded template to target (required when >1 loaded).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pointer"
+      ],
+      "type": "object"
+    },
+    "name": "report_field_read",
+    "read_only": true
+  },
+  {
     "description": "Without `issue_id`, list the report's issues (`id`, `title`, `status`, `severity`, `new` — true for a tester-filed bug); with it, read that issue in full. Needs a loaded report document; without one it refuses (run load_template or regenerate). Pass `template=<rrid>` to target a specific loaded template; required when more than one is loaded.",
     "input_schema": {
       "additionalProperties": false,

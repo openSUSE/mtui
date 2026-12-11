@@ -10,6 +10,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- MCP: new read-only `report_field_read` reads one field of the report
+  document by its RFC 6901 `pointer`; `offset`/`limit` page a text field by
+  line, and a reply that stops early carries `next_offset` (and `next_byte`,
+  passed back as `byte`, when it stops inside a long line), so a field
+  larger than `[mcp] max_output_bytes` is read whole in pages, byte for
+  byte. The `core` profile keeps it.
 - `assign --all-groups` takes, on an OBS request, every open qam group
   review of a group you belong to in one call and names what it took;
   run again it takes only what is still open, and a failure part-way
@@ -523,6 +529,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- MCP: a `report_section_read` or single-issue `report_issue_read` reply
+  over `[mcp] max_output_bytes` keeps its JSON shape (the issue index is
+  still cut), as does a `report_field_read` of a section or other
+  container. The largest text fields are replaced by
+  `{"elided": true, "pointer", "bytes", "lines"}` stubs, listed under
+  `elided` beside `truncated` and `size`, instead of the reply being cut
+  mid-JSON into `content`. `report_section_write` and `report_issue_write`
+  refuse a value holding a stub.
 - `update`, `prepare`, `install`, `downgrade` and `add_host` refuse on a
   loaded update whose review you do not hold, before any host is touched:
   nobody holds it (`assign it first`), another user does (`held by

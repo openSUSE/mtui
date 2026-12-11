@@ -224,6 +224,49 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
         read_only: false,
     };
 
+    let field_read = ToolDescriptor {
+        name: "report_field_read".to_owned(),
+        description: format!(
+            "Read one field of the report document by its RFC 6901 `pointer`, such as one an \
+             over-budget report_section_read or report_issue_read reply lists under `elided`. A \
+             text field returns `size` (bytes), `total_lines`, `offset`, `returned_lines` and \
+             `content`, its stored text exactly; `offset`/`limit` page a 1-indexed line window, \
+             and a reply that stops early, at `limit` or at the `[mcp] max_output_bytes` budget, \
+             carries `next_offset`, so concatenated pages are the whole field. A line over the \
+             budget is cut and flagged with `cut_line` and `truncated`; its reply's \
+             `next_offset` names the same line and `next_byte` the byte to resume it at, passed \
+             back as `byte`. Any other field returns `value`; over the budget its largest text \
+             fields come back as `elided` stubs, each read here by its pointer. {DOCUMENT_NOTE} \
+             {TEMPLATE_NOTE}"
+        ),
+        input_schema: schema(
+            vec![
+                (
+                    "pointer",
+                    json!({
+                        "type": "string",
+                        "description": "RFC 6901 pointer of the field, such as `/testing/regression/comment`.",
+                    }),
+                ),
+                (
+                    "offset",
+                    json!({ "type": "integer", "minimum": 1, "default": 1, "description": "1-based first line to return." }),
+                ),
+                (
+                    "byte",
+                    json!({ "type": "integer", "minimum": 0, "default": 0, "description": "Byte inside line `offset` to start at: a cut reply's `next_byte`." }),
+                ),
+                (
+                    "limit",
+                    json!({ "type": "integer", "minimum": 1, "description": "Max lines to return (default: to the end, within the output budget)." }),
+                ),
+                ("template", template_prop()),
+            ],
+            &["pointer"],
+        ),
+        read_only: true,
+    };
+
     let issue_read = ToolDescriptor {
         name: "report_issue_read".to_owned(),
         description: format!(
@@ -374,6 +417,7 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
         section_write,
         section_clear,
         field_write,
+        field_read,
         issue_read,
         issue_write,
         new_issue_write,
@@ -450,7 +494,13 @@ async fn dispatch_document_tool_inner(
         "report_sections" => report_sections(session, template, ran_under).await?,
         "report_section_read" => {
             let section = section_arg(kwargs)?;
-            report_section_read(session, section, template, ran_under).await?
+            let out = report_section_read(session, section, template, ran_under).await?;
+            elide_to_fit(
+                out,
+                "data",
+                &format!("/{section}"),
+                session.max_output_bytes(),
+            )
         }
         "report_section_write" => {
             let section = section_arg(kwargs)?;
@@ -478,8 +528,29 @@ async fn dispatch_document_tool_inner(
             let value = value_arg(kwargs, false)?;
             report_field_write(session, pointer, value, template, ran_under).await?
         }
+        "report_field_read" => {
+            let pointer =
+                opt_str(kwargs, "pointer")?.ok_or_else(|| refuse("`pointer` is required"))?;
+            let offset = uint_arg(kwargs, "offset")?.unwrap_or(1);
+            if offset < 1 {
+                return Err(refuse(format!("offset must be >= 1 (got {offset})")));
+            }
+            let byte = uint_arg(kwargs, "byte")?.unwrap_or(0);
+            let limit = uint_arg(kwargs, "limit")?;
+            if limit == Some(0) {
+                return Err(refuse("limit must be >= 1 (got 0)"));
+            }
+            report_field_read(session, pointer, offset, byte, limit, template, ran_under).await?
+        }
         "report_issue_read" => {
-            report_issue_read(session, opt_str(kwargs, "issue_id")?, template, ran_under).await?
+            let issue_id = opt_str(kwargs, "issue_id")?;
+            let out = report_issue_read(session, issue_id, template, ran_under).await?;
+            match issue_id {
+                Some(id) => {
+                    elide_to_fit(out, "issue", &issue_pointer(id), session.max_output_bytes())
+                }
+                None => out,
+            }
         }
         "report_issue_write" => {
             let issue_id =
@@ -973,6 +1044,279 @@ async fn report_issue_read(
     .await
 }
 
+/// The most bytes one escaped char takes (`\u001f`), so a page can always advance.
+const MAX_ESCAPED_CHAR: usize = 6;
+
+/// The JSON-escaped length of `text`, without its quotes.
+fn escaped_len(text: &str) -> usize {
+    serde_json::to_string(text).map_or(text.len(), |s| s.len() - 2)
+}
+
+async fn report_field_read(
+    session: &McpSession,
+    pointer: &str,
+    offset: usize,
+    byte: usize,
+    limit: Option<usize>,
+    template: Option<&str>,
+    ran_under: Option<&ScopeSlot>,
+) -> Result<Value, McpCommandError> {
+    if !pointer.starts_with('/') {
+        return Err(refuse(format!(
+            "pointer {pointer:?} is not a field pointer: give an RFC 6901 pointer starting with \
+             /, such as /testing/regression/comment"
+        )));
+    }
+    let cap = session.max_output_bytes();
+    read_base(session, template, ran_under, |base| {
+        let doc = base.document.as_ref().ok_or_else(no_document)?;
+        let whole = serde_json::to_value(doc).map_err(|e| refuse(e.to_string()))?;
+        let value = whole
+            .pointer(pointer)
+            .ok_or_else(|| refuse(format!("no value at {pointer} in this report")))?;
+        let Value::String(text) = value else {
+            let out = json!({ "id": doc.id, "pointer": pointer, "value": value });
+            return Ok(elide_to_fit(out, "value", pointer, cap));
+        };
+        field_page(&doc.id, pointer, text, offset, byte, limit, cap)
+    })
+    .await
+}
+
+/// The window of `text`'s lines from 1-based `offset`, starting `byte` bytes
+/// into that line, at most `limit` lines whose reply fits `cap`; a first line
+/// over it is cut and resumes at `next_byte`.
+fn field_page(
+    id: &str,
+    pointer: &str,
+    text: &str,
+    offset: usize,
+    byte: usize,
+    limit: Option<usize>,
+    cap: usize,
+) -> Result<Value, McpCommandError> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let start = (offset - 1).min(lines.len());
+    // The reply without content, every paging key at its widest.
+    let skeleton = json!({
+        "id": id,
+        "pointer": pointer,
+        "size": text.len(),
+        "total_lines": lines.len(),
+        "offset": offset,
+        "returned_lines": lines.len(),
+        "content": "",
+        "cut_line": offset,
+        "truncated": true,
+        "next_offset": offset.max(lines.len()),
+        "next_byte": text.len(),
+    })
+    .to_string()
+    .len();
+    let budget = match cap {
+        0 => usize::MAX,
+        cap => cap
+            .checked_sub(skeleton)
+            .filter(|room| *room >= MAX_ESCAPED_CHAR)
+            .ok_or_else(|| {
+                refuse(format!(
+                    "max_output_bytes={cap} cannot hold a page of {pointer}; raise [mcp] \
+                     max_output_bytes"
+                ))
+            })?,
+    };
+    if byte > 0 {
+        let line = lines.get(offset - 1).copied().unwrap_or_default();
+        if byte >= line.len() {
+            return Err(refuse(format!(
+                "byte {byte} is at or past the end of line {offset} ({} bytes)",
+                line.len()
+            )));
+        }
+        if !line.is_char_boundary(byte) {
+            return Err(refuse(format!(
+                "byte {byte} is not on a character boundary of line {offset}"
+            )));
+        }
+    }
+    let end = limit.map_or(lines.len(), |l| start.saturating_add(l).min(lines.len()));
+    let mut content = String::new();
+    let mut used = 0;
+    let mut taken = 0;
+    let mut next_byte = None;
+    for (i, line) in lines[start..end].iter().enumerate() {
+        let from = if i == 0 { byte } else { 0 };
+        let rest = &line[from..];
+        let size = escaped_len(rest);
+        if used + size > budget {
+            if i == 0 {
+                let mut room = budget;
+                let mut cut = 0;
+                for c in rest.chars() {
+                    let n = escaped_len(c.encode_utf8(&mut [0; 4]));
+                    // At least one char, so paging always advances.
+                    if n > room && cut > 0 {
+                        break;
+                    }
+                    room = room.saturating_sub(n);
+                    cut += c.len_utf8();
+                }
+                content.push_str(&rest[..cut]);
+                next_byte = Some(from + cut);
+            }
+            break;
+        }
+        used += size;
+        content.push_str(rest);
+        taken += 1;
+    }
+    let mut out = json!({
+        "id": id,
+        "pointer": pointer,
+        "size": text.len(),
+        "total_lines": lines.len(),
+        "offset": offset,
+        "returned_lines": taken,
+        "content": content,
+    });
+    if let Some(next) = next_byte {
+        out["cut_line"] = json!(offset);
+        out["truncated"] = json!(true);
+        out["next_offset"] = json!(offset);
+        out["next_byte"] = json!(next);
+    } else if start + taken < lines.len() {
+        out["next_offset"] = json!(offset + taken);
+    }
+    Ok(out)
+}
+
+/// Fits an over-cap read under `cap` by replacing the string leaves of
+/// `reply[key]`, largest first, with stubs naming their document pointer under
+/// `base`; returns `reply` as it is when that cannot fit it.
+fn elide_to_fit(reply: Value, key: &str, base: &str, cap: usize) -> Value {
+    let size = reply.to_string().len();
+    if cap == 0 || size <= cap {
+        return reply;
+    }
+    let mut leaves = Vec::new();
+    if let Some(value) = reply.get(key) {
+        string_leaves(value, &mut base.to_owned(), &mut leaves);
+    }
+    leaves.sort_by_key(|leaf| std::cmp::Reverse(leaf.1));
+    let mut out = reply.clone();
+    let mut elided = Vec::new();
+    let mut estimate = size;
+    for (pointer, escaped, bytes, lines) in leaves {
+        let stub = json!({ "elided": true, "pointer": pointer, "bytes": bytes, "lines": lines });
+        let stub_len = stub.to_string().len();
+        if stub_len >= escaped + 2 {
+            continue;
+        }
+        let rel = &pointer[base.len()..];
+        if let Some(slot) = out.get_mut(key).and_then(|v| v.pointer_mut(rel)) {
+            *slot = stub;
+        }
+        estimate = estimate - (escaped + 2) + stub_len + escaped_len(&pointer) + 3;
+        elided.push(pointer);
+        if estimate + elision_overhead(elided.len(), size, cap) <= cap {
+            let fitted = with_elision(out.clone(), &elided, size, cap);
+            if fitted.to_string().len() <= cap {
+                return fitted;
+            }
+        }
+    }
+    reply
+}
+
+fn elision_note(count: usize, cap: usize) -> String {
+    format!(
+        "{count} field(s) over the [mcp] max_output_bytes={cap} budget are replaced by stubs; \
+         read each with report_field_read (offset/limit page by line). A stub written back is \
+         refused."
+    )
+}
+
+/// Bytes the elision keys add to a reply, `elided`'s entries aside.
+fn elision_overhead(count: usize, size: usize, cap: usize) -> usize {
+    r#","truncated":true,"size":,"elided":[],"note":"#.len()
+        + size.to_string().len()
+        + escaped_len(&elision_note(count, cap))
+        + 2
+}
+
+fn with_elision(mut out: Value, elided: &[String], size: usize, cap: usize) -> Value {
+    out["truncated"] = json!(true);
+    out["size"] = json!(size);
+    out["note"] = json!(elision_note(elided.len(), cap));
+    out["elided"] = json!(elided);
+    out
+}
+
+/// `(pointer, escaped length, bytes, lines)` of every string leaf under `value`.
+fn string_leaves(value: &Value, path: &mut String, out: &mut Vec<(String, usize, usize, usize)>) {
+    match value {
+        Value::String(text) => out.push((
+            path.clone(),
+            escaped_len(text),
+            text.len(),
+            text.split_inclusive('\n').count(),
+        )),
+        Value::Object(map) => {
+            for (key, item) in map {
+                let mark = path.len();
+                path.push('/');
+                path.push_str(&key.replace('~', "~0").replace('/', "~1"));
+                string_leaves(item, path, out);
+                path.truncate(mark);
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                let mark = path.len();
+                path.push('/');
+                path.push_str(&index.to_string());
+                string_leaves(item, path, out);
+                path.truncate(mark);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The document pointer of the first elided-field stub inside `value`.
+fn stub_in(value: &Value, path: &mut String) -> Option<String> {
+    match value {
+        Value::Object(map) if map.get("elided") == Some(&Value::Bool(true)) => Some(path.clone()),
+        Value::Object(map) => map.iter().find_map(|(key, item)| {
+            let mark = path.len();
+            path.push('/');
+            path.push_str(&key.replace('~', "~0").replace('/', "~1"));
+            let found = stub_in(item, path);
+            path.truncate(mark);
+            found
+        }),
+        Value::Array(items) => items.iter().enumerate().find_map(|(index, item)| {
+            let mark = path.len();
+            path.push('/');
+            path.push_str(&index.to_string());
+            let found = stub_in(item, path);
+            path.truncate(mark);
+            found
+        }),
+        _ => None,
+    }
+}
+
+fn refuse_stub(value: &Value, at: &str) -> Result<(), McpCommandError> {
+    match stub_in(value, &mut at.to_owned()) {
+        Some(pointer) => Err(refuse(format!(
+            "value holds the stub of an elided field at {pointer} from a truncated read; send \
+             the field's text, or change that one field with report_field_write"
+        ))),
+        None => Ok(()),
+    }
+}
+
 async fn report_section_write(
     session: &McpSession,
     section: Section,
@@ -981,6 +1325,7 @@ async fn report_section_write(
     ran_under: Option<&ScopeSlot>,
 ) -> Result<Value, McpCommandError> {
     let at = format!("/{}", section.as_str());
+    refuse_stub(&value, &at)?;
     write_expanded(
         session,
         template,
@@ -1044,6 +1389,7 @@ async fn report_issue_write(
     ran_under: Option<&ScopeSlot>,
 ) -> Result<Value, McpCommandError> {
     let at = issue_pointer(issue_id);
+    refuse_stub(&value, &at)?;
     write_expanded(
         session,
         template,
@@ -1131,4 +1477,33 @@ async fn report_new_issue_delete(
 
 fn write_refusal(err: SectionWriteError) -> McpCommandError {
     refuse(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_leaf_whose_stub_is_no_smaller_does_not_stop_the_elision() {
+        let long_key = "k".repeat(300);
+        let mut data = Map::new();
+        data.insert(long_key, json!("a".repeat(200)));
+        for i in 0..10 {
+            data.insert(format!("b{i}"), json!("b".repeat(150)));
+        }
+        let reply = json!({ "id": "x", "data": data });
+        let cap = reply.to_string().len() - 200;
+
+        let out = elide_to_fit(reply, "data", "/s", cap);
+        assert!(out.to_string().len() <= cap, "{out}");
+        let elided = out["elided"]
+            .as_array()
+            .expect("elided, not returned as is");
+        assert!(
+            elided
+                .iter()
+                .all(|p| p.as_str().unwrap().starts_with("/s/b")),
+            "{elided:?}"
+        );
+    }
 }
