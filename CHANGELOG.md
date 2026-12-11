@@ -883,6 +883,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- Closing a host no longer removes a pool claim another session holds for the
+  same update. A stale claim this session never took is now left to the next
+  pool claim, `pool_stale_age` or `unlock --pool`.
+
 - `mtui-mcp`: a shutdown (stdin EOF, `SIGINT`, `SIGTERM`, `SIGHUP`) no
   longer waits out running jobs and calls before releasing the hosts. It
   refuses every new call, job and HTTP session, gives running jobs and
