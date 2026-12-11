@@ -9206,7 +9206,9 @@ mod tests {
     /// A load waiting for TeReGen when the shutdown begins is refused on
     /// publish, during the job grace and before the teardown retires the session.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn a_load_publishing_after_shutdown_began_is_refused() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let (server, _dir, config) = slow_teregen(RRID_B, Duration::from_millis(300)).await;
         let sess = session(config);
         let load = tokio::spawn({
