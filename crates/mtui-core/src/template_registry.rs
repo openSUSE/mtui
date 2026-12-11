@@ -385,6 +385,31 @@ pub(crate) mod tests {
         assert_eq!(reg.active_rrid(), None);
     }
 
+    #[tokio::test]
+    async fn remove_and_replace_never_refuse_an_update_left_applied() {
+        let loaded = || {
+            let mut t = healthy("h1");
+            t.note_update_applied(None, &["pkg-a".to_owned()], mtui_hosts::Applied::Confirmed);
+            let mut base = mtui_testreport::TestReportBase::new(Config::default());
+            base.rrid = "SUSE:Maintenance:1:1".parse().ok();
+            base.targets = mtui_hosts::HostsGroup::new(vec![t], false);
+            fake_report_from_base(base)
+        };
+        let mut reg = registry();
+        reg.add(loaded());
+        let removed = reg
+            .remove("SUSE:Maintenance:1:1")
+            .await
+            .expect("not refused");
+        assert!(!reg.contains("SUSE:Maintenance:1:1"));
+        assert!(removed.leftovers["h1"].applied.is_some(), "{removed:?}");
+
+        reg.add(loaded());
+        let replaced = reg.add_or_replace(loaded()).await.expect("not refused");
+        assert!(reg.contains("SUSE:Maintenance:1:1"));
+        assert!(replaced.leftovers["h1"].applied.is_some(), "{replaced:?}");
+    }
+
     /// Claims `hosts` through the process-global arbiter under the owner key
     /// `add` assigned (`(registry.id, rrid)`) and records them as the report's
     /// pool claims, returning the owner so callers can assert release. Callers

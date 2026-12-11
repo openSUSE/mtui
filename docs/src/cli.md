@@ -234,6 +234,9 @@ Options:
   -t, --target <HOST>
           Host to act on. Can be used multiple times. If omitted all hosts are used
 
+      --force
+          remove a host even though an update this session applied, or packages its prepare ran for, were not rolled back on it
+
   -h, --help
           Print help
 ```
@@ -331,6 +334,9 @@ Arguments:
 Options:
       --discard-authored
           unload even though the report document holds edits that were never committed
+
+      --force
+          unload even though an update this session applied, or packages its prepare ran for, were not rolled back on one of its hosts
 
   -h, --help
           Print help

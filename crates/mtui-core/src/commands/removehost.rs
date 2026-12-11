@@ -3,10 +3,11 @@
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
-use clap::ArgMatches;
+use clap::{Arg, ArgAction, ArgMatches};
 
 use super::support::{
-    add_hosts_arg, host_completion, host_op_budget, leftover_notices, select_hosts,
+    Removal, add_hosts_arg, host_completion, host_op_budget, leftover_notices, select_hosts,
+    update_left_guard,
 };
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
@@ -25,8 +26,10 @@ use crate::session::Session;
 /// [`HostArbiter`](mtui_hosts::HostArbiter) for the life of an MCP session. Only
 /// hosts the budget cut short are named. With no `-t` every host is removed.
 ///
-/// The removal is never refused, but the reply warns about anything this
-/// session left on a removed host (see
+/// Unless `--force` is passed, the whole call is refused, before anything is
+/// torn down, while an update this session applied, or packages its `prepare`
+/// ran for, are not rolled back on a selected host. The reply warns about
+/// anything this session left on a removed host (see
 /// [`HostLeftovers`](mtui_hosts::HostLeftovers)).
 pub struct RemoveHost;
 
@@ -45,7 +48,15 @@ impl Command for RemoveHost {
     }
 
     fn configure(&self, cmd: clap::Command) -> clap::Command {
-        add_hosts_arg(cmd)
+        add_hosts_arg(cmd).arg(
+            Arg::new("force")
+                .long("force")
+                .action(ArgAction::SetTrue)
+                .help(
+                    "remove a host even though an update this session applied, or packages its \
+                     prepare ran for, were not rolled back on it",
+                ),
+        )
     }
 
     fn complete(&self, session: &Session, text: &str, _line: &str) -> Vec<String> {
@@ -55,6 +66,9 @@ impl Command for RemoveHost {
     async fn call(&self, session: &mut Session, args: &ArgMatches) -> CommandResult {
         // enabled=false: remove disabled hosts too.
         let hosts = select_hosts(session.targets_mut(), args, false)?;
+        let mut leftovers = session.targets().leftovers();
+        leftovers.retain(|h, _| hosts.contains(h));
+        update_left_guard(session, &leftovers, Removal::Hosts, args.get_flag("force"))?;
         // Dropping a target alone never runs `close`, so the doomed hosts need
         // their own group to be torn down in — concurrently. The `Err` is
         // unreachable, `select_hosts` having validated membership already.
@@ -330,22 +344,181 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn names_an_update_left_applied() {
-        let mut t = target_with("h1", MockConnection::new("h1"));
+    fn applied(host: &str, conn: MockConnection) -> Target {
+        let mut t = target_with(host, conn);
         t.note_update_applied(
             Some("SUSE:Maintenance:1:1"),
             &["pkg-a".to_owned()],
             mtui_hosts::Applied::Confirmed,
         );
-        let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", vec![t]);
-        remove_all(&mut session).await;
+        t
+    }
+
+    const APPLIED_LINE: &str = "h1: SUSE:Maintenance:1:1 applied (pkg-a) and not rolled back";
+
+    fn refusal(hosts: &str) -> String {
+        format!(
+            "remove_host refused, nothing was removed: this session's update or `prepare` is \
+             still on {hosts}; run `downgrade` there first (`uninstall` also settles packages \
+             only `prepare` ran for), or pass --force (force=true over MCP) to remove anyway"
+        )
+    }
+
+    #[tokio::test]
+    async fn refuses_a_host_with_an_update_left_applied() {
+        let probe = MockConnection::new("h1");
+        let (mut session, buf) =
+            session_with_targets("SUSE:Maintenance:1:1", vec![applied("h1", probe.clone())]);
+        let args = matches(&RemoveHost, &[]);
+        let err = RemoveHost.call(&mut session, &args).await.unwrap_err();
         assert!(
-            buf.contents()
-                .contains("warning: h1: SUSE:Maintenance:1:1 applied (pkg-a) and not rolled back"),
-            "{:?}",
-            buf.contents()
+            matches!(&err, CommandError::Other(m) if *m == refusal("h1")),
+            "{err:?}"
         );
+        assert!(session.targets().contains("h1"));
+        assert!(!probe.is_closed(), "nothing was torn down");
+        assert_eq!(buf.contents().trim_end(), APPLIED_LINE);
+    }
+
+    #[tokio::test]
+    async fn refuses_a_host_whose_prepare_was_not_undone() {
+        let mut t = target_with("h1", MockConnection::new("h1"));
+        t.note_prepared(&["pkg-a".to_owned()]);
+        let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", vec![t]);
+        let args = matches(&RemoveHost, &[]);
+        let err = RemoveHost.call(&mut session, &args).await.unwrap_err();
+        assert!(
+            matches!(&err, CommandError::Other(m) if *m == refusal("h1")),
+            "{err:?}"
+        );
+        assert!(session.targets().contains("h1"));
+        assert_eq!(
+            buf.contents().trim_end(),
+            "h1: `prepare` ran for pkg-a and neither a `downgrade` nor an `uninstall` followed \
+             (it may have been installed before)"
+        );
+    }
+
+    #[tokio::test]
+    async fn force_removes_and_still_warns() {
+        let (mut session, buf) = session_with_targets(
+            "SUSE:Maintenance:1:1",
+            vec![applied("h1", MockConnection::new("h1"))],
+        );
+        let args = matches(&RemoveHost, &["--force"]);
+        RemoveHost.call(&mut session, &args).await.unwrap();
+        assert!(!session.targets().contains("h1"));
+        assert_eq!(
+            buf.contents(),
+            format!("Removed h1\nwarning: {APPLIED_LINE}\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn one_unsettled_host_refuses_the_whole_call() {
+        let p1 = MockConnection::new("h1");
+        let p2 = MockConnection::new("h2");
+        let (mut session, _buf) = session_with_targets(
+            "SUSE:Maintenance:1:1",
+            vec![target_with("h1", p1.clone()), applied("h2", p2.clone())],
+        );
+        let args = matches(&RemoveHost, &[]);
+        let err = RemoveHost.call(&mut session, &args).await.unwrap_err();
+        assert!(
+            matches!(&err, CommandError::Other(m) if *m == refusal("h2")),
+            "{err:?}"
+        );
+        assert!(session.targets().contains("h1") && session.targets().contains("h2"));
+        assert!(!p1.is_closed() && !p2.is_closed(), "nothing was torn down");
+    }
+
+    #[tokio::test]
+    async fn a_named_clean_host_is_removed_beside_an_unsettled_one() {
+        let (mut session, buf) = session_with_targets(
+            "SUSE:Maintenance:1:1",
+            vec![
+                applied("h1", MockConnection::new("h1")),
+                target_with("h2", MockConnection::new("h2")),
+            ],
+        );
+        let args = matches(&RemoveHost, &["-t", "h2"]);
+        RemoveHost.call(&mut session, &args).await.unwrap();
+        assert!(!session.targets().contains("h2"));
+        assert!(session.targets().contains("h1"));
+        assert_eq!(buf.contents().trim_end(), "Removed h2");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_disabled_host_with_an_update() {
+        let mut t = Target::with_connection(
+            "h1",
+            TargetState::Disabled,
+            Box::new(MockConnection::new("h1")),
+        );
+        t.note_update_applied(
+            Some("SUSE:Maintenance:1:1"),
+            &["pkg-a".to_owned()],
+            mtui_hosts::Applied::Confirmed,
+        );
+        let (mut session, _buf) = session_with_targets("SUSE:Maintenance:1:1", vec![t]);
+        let args = matches(&RemoveHost, &["-t", "h1"]);
+        let err = RemoveHost.call(&mut session, &args).await.unwrap_err();
+        assert!(
+            matches!(&err, CommandError::Other(m) if *m == refusal("h1")),
+            "{err:?}"
+        );
+        assert!(session.targets().contains("h1"));
+    }
+
+    #[tokio::test]
+    async fn a_completed_downgrade_or_uninstall_lifts_the_refusal() {
+        let mut down = applied("h1", MockConnection::new("h1"));
+        down.note_prepared(&["pkg-b".to_owned()]);
+        let mut gone = target_with("h2", MockConnection::new("h2"));
+        gone.note_prepared(&["pkg-c".to_owned()]);
+        assert!(down.leftovers().applied.is_some() && !gone.leftovers().prepared.is_empty());
+        down.note_downgraded();
+        gone.note_uninstalled(&["pkg-c".to_owned()]);
+        let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", vec![down, gone]);
+        remove_all(&mut session).await;
+        assert!(session.targets().is_empty());
+        assert_eq!(buf.contents().trim_end(), "Removed h1, h2");
+    }
+
+    #[tokio::test]
+    async fn a_history_finding_never_refuses() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let row = format!("{now}:someone:update:SUSE:Maintenance:2:2:pkg-a\n");
+        let mut t = target_with(
+            "h1",
+            MockConnection::new("h1")
+                .with_default(mtui_types::hostlog::CommandLog::new("", &row, "", 0, 0)),
+        );
+        t.read_earlier_updates().await;
+        assert!(
+            !t.earlier_updates().is_empty(),
+            "fixture must arm the check"
+        );
+        let (mut session, _buf) = session_with_targets("SUSE:Maintenance:1:1", vec![t]);
+        remove_all(&mut session).await;
+        assert!(session.targets().is_empty());
+    }
+
+    #[test]
+    fn force_flag_parses_long_only() {
+        let cmd = RemoveHost.configure(clap::Command::new("remove_host").no_binary_name(true));
+        let m = cmd.clone().try_get_matches_from(["--force"]).unwrap();
+        assert!(m.get_flag("force"));
+        assert!(
+            !cmd.clone()
+                .try_get_matches_from::<_, &str>([])
+                .unwrap()
+                .get_flag("force")
+        );
+        assert!(cmd.try_get_matches_from(["-f"]).is_err());
     }
 
     /// `remove_host` passes `enabled = false` to `split_targets` precisely so a

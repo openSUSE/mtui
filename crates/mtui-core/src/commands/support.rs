@@ -938,8 +938,94 @@ pub fn one_line(text: &str, limit: Option<usize>) -> String {
     crate::display::sanitize_external(text, limit).replace(['\n', '\t'], " ")
 }
 
+/// What this session's `update` or `prepare` left on `host` and no completed
+/// rollback settled, or `None`: the `warning:` line [`leftover_notices`] prints
+/// without its prefix, and what [`update_left_guard`] refuses on.
+fn update_left(host: &str, left: &mtui_hosts::HostLeftovers) -> Option<String> {
+    let clean = |s: &str| one_line(s, None);
+    let host = clean(host);
+    if let Some(update) = &left.applied {
+        let packages: std::collections::BTreeSet<String> = update
+            .packages
+            .iter()
+            .chain(&left.prepared)
+            .map(|p| clean(p))
+            .collect();
+        let rrid = update
+            .rrid
+            .as_deref()
+            .map_or_else(|| "the update".to_owned(), clean);
+        let how = match update.applied {
+            mtui_hosts::Applied::Confirmed => "applied",
+            mtui_hosts::Applied::Partly => "may be partly applied",
+        };
+        Some(format!(
+            "{host}: {rrid} {how} ({}) and not rolled back",
+            packages.into_iter().collect::<Vec<_>>().join(", ")
+        ))
+    } else if !left.prepared.is_empty() {
+        let packages: std::collections::BTreeSet<String> =
+            left.prepared.iter().map(|p| clean(p)).collect();
+        let some = if packages.len() == 1 { "it" } else { "some" };
+        Some(format!(
+            "{host}: `prepare` ran for {} and neither a `downgrade` nor an `uninstall` \
+             followed ({some} may have been installed before)",
+            packages.into_iter().collect::<Vec<_>>().join(", ")
+        ))
+    } else {
+        None
+    }
+}
+
+/// What a refused removal would have dropped.
+pub(crate) enum Removal<'a> {
+    /// `remove_host`'s selected hosts.
+    Hosts,
+    /// `unload` of the template loaded under this RRID.
+    Template(&'a str),
+}
+
+/// Refuses, before anything is torn down, a removal that would drop a host
+/// still carrying this session's un-rolled-back update or `prepare`, unless
+/// `force` is set. Each such host's line goes to the display first.
+pub(crate) fn update_left_guard(
+    session: &mut Session,
+    leftovers: &std::collections::BTreeMap<String, mtui_hosts::HostLeftovers>,
+    removal: Removal<'_>,
+    force: bool,
+) -> Result<(), CommandError> {
+    if force {
+        return Ok(());
+    }
+    let mut hosts = Vec::new();
+    for (host, left) in leftovers {
+        if let Some(line) = update_left(host, left) {
+            session.display.println(&line);
+            hosts.push(one_line(host, None));
+        }
+    }
+    if hosts.is_empty() {
+        return Ok(());
+    }
+    let (refused, anyway) = match removal {
+        Removal::Hosts => (
+            "remove_host refused, nothing was removed".to_owned(),
+            "remove",
+        ),
+        Removal::Template(rrid) => (format!("unload refused, {rrid} stays loaded"), "unload"),
+    };
+    Err(CommandError::Other(format!(
+        "{refused}: this session's update or `prepare` is still on {}; run `downgrade` there \
+         first (`uninstall` also settles packages only `prepare` ran for), or pass --force \
+         (force=true over MCP) to {anyway} anyway",
+        hosts.join(", ")
+    )))
+}
+
 /// One `warning:` line per item this session left on a closed host, shared by
-/// `remove_host`, `unload`, `quit` and a reload that replaces a template.
+/// `remove_host`, `unload`, `quit` and a reload that replaces a template. The
+/// update line is the one `remove_host` and `unload` refuse on unless
+/// `--force` is passed.
 pub fn leftover_notices(
     leftovers: &std::collections::BTreeMap<String, mtui_hosts::HostLeftovers>,
 ) -> Vec<String> {
@@ -948,36 +1034,10 @@ pub fn leftover_notices(
     let clean = |s: &str| one_line(s, None);
     let mut lines = Vec::new();
     for (host, left) in leftovers {
-        let host = clean(host);
-        if let Some(update) = &left.applied {
-            let packages: std::collections::BTreeSet<String> = update
-                .packages
-                .iter()
-                .chain(&left.prepared)
-                .map(|p| clean(p))
-                .collect();
-            let rrid = update
-                .rrid
-                .as_deref()
-                .map_or_else(|| "the update".to_owned(), clean);
-            let how = match update.applied {
-                mtui_hosts::Applied::Confirmed => "applied",
-                mtui_hosts::Applied::Partly => "may be partly applied",
-            };
-            lines.push(format!(
-                "warning: {host}: {rrid} {how} ({}) and not rolled back",
-                packages.into_iter().collect::<Vec<_>>().join(", ")
-            ));
-        } else if !left.prepared.is_empty() {
-            let packages: std::collections::BTreeSet<String> =
-                left.prepared.iter().map(|p| clean(p)).collect();
-            let some = if packages.len() == 1 { "it" } else { "some" };
-            lines.push(format!(
-                "warning: {host}: `prepare` ran for {} and neither a `downgrade` nor an \
-                 `uninstall` followed ({some} may have been installed before)",
-                packages.into_iter().collect::<Vec<_>>().join(", ")
-            ));
+        if let Some(line) = update_left(host, left) {
+            lines.push(format!("warning: {line}"));
         }
+        let host = clean(host);
         let holds = [
             (
                 left.operation_lock,
@@ -1336,6 +1396,88 @@ mod tests {
               `uninstall` followed (some may have been installed before)"
             ]
         );
+    }
+
+    #[test]
+    fn update_left_is_the_warning_without_its_prefix() {
+        use mtui_hosts::{Applied, AppliedUpdate, CloseRelease, HostLeftovers};
+
+        let cases = [
+            HostLeftovers {
+                applied: Some(AppliedUpdate {
+                    rrid: Some("SUSE:Maintenance:1:1".to_owned()),
+                    packages: vec!["pkg-a".to_owned()],
+                    applied: Applied::Confirmed,
+                }),
+                prepared: vec!["pkg-b".to_owned()],
+                ..Default::default()
+            },
+            HostLeftovers {
+                prepared: vec!["pkg-b".to_owned()],
+                ..Default::default()
+            },
+        ];
+        for left in cases {
+            let line = update_left("h\n1", &left).expect("an update is left");
+            let map = std::collections::BTreeMap::from([("h\n1".to_owned(), left)]);
+            assert_eq!(leftover_notices(&map)[0], format!("warning: {line}"));
+            assert!(line.starts_with("h 1: "), "{line}");
+        }
+        let other = HostLeftovers {
+            operation_lock: Some(CloseRelease::LinkDown),
+            installed: vec!["pkg-a".to_owned()],
+            test_repos: mtui_hosts::TestRepos::Configured,
+            ..Default::default()
+        };
+        assert_eq!(update_left("h1", &other), None);
+    }
+
+    #[test]
+    fn update_left_guard_text_is_pinned() {
+        use mtui_hosts::HostLeftovers;
+
+        let left = |prepared: &[&str]| HostLeftovers {
+            prepared: prepared.iter().map(|&p| p.to_owned()).collect(),
+            ..Default::default()
+        };
+        let leftovers = std::collections::BTreeMap::from([
+            ("h1".to_owned(), left(&["pkg-a"])),
+            ("h2".to_owned(), left(&[])),
+            ("h\t3".to_owned(), left(&["pkg-b"])),
+        ]);
+        let (mut session, buf) = crate::commands::testkit::empty_session();
+        let err = update_left_guard(&mut session, &leftovers, Removal::Hosts, false).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "remove_host refused, nothing was removed: this session's update or `prepare` is \
+             still on h 3, h1; run `downgrade` there first (`uninstall` also settles packages \
+             only `prepare` ran for), or pass --force (force=true over MCP) to remove anyway"
+        );
+        assert_eq!(
+            buf.contents(),
+            "h 3: `prepare` ran for pkg-b and neither a `downgrade` nor an `uninstall` followed \
+             (it may have been installed before)\nh1: `prepare` ran for pkg-a and neither a \
+             `downgrade` nor an `uninstall` followed (it may have been installed before)\n"
+        );
+        let err = update_left_guard(
+            &mut session,
+            &leftovers,
+            Removal::Template("SUSE:Maintenance:1:1"),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().starts_with(
+                "unload refused, SUSE:Maintenance:1:1 stays loaded: this session's update"
+            ) && err.to_string().ends_with("to unload anyway"),
+            "{err}"
+        );
+
+        let (mut session, buf) = crate::commands::testkit::empty_session();
+        update_left_guard(&mut session, &leftovers, Removal::Hosts, true).unwrap();
+        let clean = std::collections::BTreeMap::from([("h2".to_owned(), left(&[]))]);
+        update_left_guard(&mut session, &clean, Removal::Hosts, false).unwrap();
+        assert_eq!(buf.contents(), "");
     }
 
     #[test]

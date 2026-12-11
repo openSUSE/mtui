@@ -250,6 +250,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quit_is_not_refused_by_an_update_left_applied() {
+        let mut t = target_with("h1", |c| c);
+        t.note_update_applied(
+            Some("SUSE:Maintenance:1:1"),
+            &["pkg-a".to_owned()],
+            mtui_hosts::Applied::Confirmed,
+        );
+        let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", vec![t]);
+
+        let args = matches(&Quit, &[]);
+        Quit.call(&mut session, &args).await.unwrap();
+
+        assert!(session.should_exit());
+        assert_eq!(
+            buf.contents().trim_end(),
+            "warning: h1: SUSE:Maintenance:1:1 applied (pkg-a) and not rolled back"
+        );
+    }
+
+    #[tokio::test]
     async fn quit_reboot_sets_exit() {
         let (mut session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
         let args = matches(&Quit, &["reboot"]);
