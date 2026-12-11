@@ -1126,20 +1126,20 @@ struct MockSftpSession {
 
 #[async_trait]
 impl SftpSession for MockSftpSession {
-    async fn open(&mut self, path: &Path) -> Result<Vec<u8>> {
+    async fn open(&self, path: &Path) -> Result<Vec<u8>> {
         // No per-read handshake: the session already paid it once at open.
         self.conn.open_no_handshake(path)
     }
 
-    async fn listdir(&mut self, path: &Path) -> Result<Vec<String>> {
+    async fn listdir(&self, path: &Path) -> Result<Vec<String>> {
         self.conn.listdir(path)
     }
 
-    async fn readlink(&mut self, path: &Path) -> Result<String> {
+    async fn readlink(&self, path: &Path) -> Result<String> {
         self.conn.readlink(path)
     }
 
-    async fn close(&mut self) -> Result<()> {
+    async fn close(&self) -> Result<()> {
         Ok(())
     }
 }
@@ -2046,7 +2046,7 @@ mod tests {
             .with_listing("/d", ["a", "b"])
             .with_file("/d/a", b"A".to_vec());
         {
-            let mut sess = conn.sftp_session().await.expect("session opens");
+            let sess = conn.sftp_session().await.expect("session opens");
             assert_eq!(
                 sess.listdir(Path::new("/d")).await.expect("listdir"),
                 ["a", "b"]
@@ -2076,11 +2076,11 @@ mod tests {
         let mut clone = conn.clone_box();
 
         {
-            let mut s1 = conn.sftp_session().await.expect("open on original");
+            let s1 = conn.sftp_session().await.expect("open on original");
             let _ = s1.open(Path::new("/f")).await;
         }
         {
-            let mut s2 = clone.sftp_session().await.expect("open on clone");
+            let s2 = clone.sftp_session().await.expect("open on clone");
             let _ = s2.open(Path::new("/f")).await;
         }
         // Both opens counted against the one shared counter.

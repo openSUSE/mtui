@@ -1491,14 +1491,14 @@ struct SshSftpSession {
 
 #[async_trait]
 impl SftpSession for SshSftpSession {
-    async fn open(&mut self, path: &Path) -> Result<Vec<u8>> {
+    async fn open(&self, path: &Path) -> Result<Vec<u8>> {
         self.sftp
             .read(path.to_string_lossy().to_string())
             .await
             .map_err(|e| sftp_err_at_for(&self.hostname, e, path))
     }
 
-    async fn listdir(&mut self, path: &Path) -> Result<Vec<String>> {
+    async fn listdir(&self, path: &Path) -> Result<Vec<String>> {
         let dir = self
             .sftp
             .read_dir(path.to_string_lossy().to_string())
@@ -1507,14 +1507,14 @@ impl SftpSession for SshSftpSession {
         Ok(dir.map(|e| e.file_name()).collect())
     }
 
-    async fn readlink(&mut self, path: &Path) -> Result<String> {
+    async fn readlink(&self, path: &Path) -> Result<String> {
         self.sftp
             .read_link(path.to_string_lossy().to_string())
             .await
             .map_err(|e| sftp_err_at_for(&self.hostname, e, path))
     }
 
-    async fn close(&mut self) -> Result<()> {
+    async fn close(&self) -> Result<()> {
         // The subsystem is shared, so dropping this `Arc` clone releases only
         // this handle's share; real teardown is `SshConnection::close` /
         // `reconnect` or invalidation on a session-fatal error.

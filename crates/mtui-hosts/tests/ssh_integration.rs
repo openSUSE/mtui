@@ -1582,7 +1582,7 @@ async fn sftp_listdir_returns_entries() {
     let port = start_server(fs).await;
     let mut conn = connect(port, CommandTimeout::from_secs(5)).await;
 
-    let mut session = conn.sftp_session().await.expect("session");
+    let session = conn.sftp_session().await.expect("session");
     let mut entries = session
         .listdir(std::path::Path::new("/var/log"))
         .await

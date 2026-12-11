@@ -20,7 +20,7 @@ use crate::error::Result;
 /// retry wraps the whole batch (as [`Target::connect`](crate::Target) does).
 /// Object-safe, so the russh-backed session and the test double are interchangeable.
 #[async_trait]
-pub trait SftpSession: Send {
+pub trait SftpSession: Send + Sync {
     /// Reads a remote file's full contents over the shared session.
     ///
     /// # Errors
@@ -28,7 +28,7 @@ pub trait SftpSession: Send {
     /// Returns [`HostError::SftpNotFound`](crate::HostError::SftpNotFound) when
     /// the file is missing, or [`HostError::Sftp`](crate::HostError::Sftp) for
     /// any other SFTP/transport failure — identical mapping to the per-op path.
-    async fn open(&mut self, path: &Path) -> Result<Vec<u8>>;
+    async fn open(&self, path: &Path) -> Result<Vec<u8>>;
 
     /// Lists the entries of a remote directory over the shared session.
     ///
@@ -37,7 +37,7 @@ pub trait SftpSession: Send {
     /// Returns [`HostError::SftpNotFound`](crate::HostError::SftpNotFound) when
     /// the directory is missing, or [`HostError::Sftp`](crate::HostError::Sftp)
     /// otherwise.
-    async fn listdir(&mut self, path: &Path) -> Result<Vec<String>>;
+    async fn listdir(&self, path: &Path) -> Result<Vec<String>>;
 
     /// Returns the target of a remote symbolic link over the shared session.
     ///
@@ -46,7 +46,7 @@ pub trait SftpSession: Send {
     /// Returns [`HostError::SftpNotFound`](crate::HostError::SftpNotFound) when
     /// the link is missing, or [`HostError::Sftp`](crate::HostError::Sftp)
     /// otherwise.
-    async fn readlink(&mut self, path: &Path) -> Result<String>;
+    async fn readlink(&self, path: &Path) -> Result<String>;
 
     /// Closes the shared SFTP session.
     ///
@@ -54,5 +54,5 @@ pub trait SftpSession: Send {
     ///
     /// Returns an SFTP/transport error only if an orderly close fails; an
     /// already-closed session is success.
-    async fn close(&mut self) -> Result<()>;
+    async fn close(&self) -> Result<()>;
 }
