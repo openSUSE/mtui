@@ -46,15 +46,16 @@ pub(crate) fn cap_output(text: String, limit: usize) -> String {
 ///
 /// Shared by [`cap_output`] and the write-time
 /// [`SharedBuf`](crate::capture::SharedBuf) path, so both emit byte-identical
-/// text. `dropped` is the budget overrun. Only `show_log` and `report_file_read`
-/// offer paging, so that recourse is stated as tool-conditional.
+/// text. `dropped` is the budget overrun. Only `show_log`, `report_file_read`
+/// and `report_field_read` offer paging, so that recourse is stated as
+/// tool-conditional.
 #[must_use]
 pub(crate) fn truncation_notice(dropped: usize, limit: usize) -> String {
     format!(
         "\n…[truncated {dropped} bytes; output exceeded the \
          [mcp] max_output_bytes={limit} budget — narrow the call (fewer hosts, \
          a less verbose command), page with offset/limit where the tool offers \
-         it (show_log, report_file_read), or raise [mcp] max_output_bytes]"
+         it (show_log, report_file_read, report_field_read), or raise [mcp] max_output_bytes]"
     )
 }
 
@@ -402,7 +403,9 @@ mod tests {
         // The dropped tail is gone.
         assert!(!out.contains("efghij"), "tail dropped: {out:?}");
         assert!(
-            out.contains("where the tool offers it (show_log, report_file_read)"),
+            out.contains(
+                "where the tool offers it (show_log, report_file_read, report_field_read)"
+            ),
             "paging is framed as tool-conditional, not universal: {out:?}"
         );
         assert!(

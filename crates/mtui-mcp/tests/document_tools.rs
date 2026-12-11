@@ -229,7 +229,7 @@ async fn sections_report_completeness_with_a_pointer_per_null_leaf() {
 }
 
 /// One valid call per document tool.
-fn every_tool_call() -> [(&'static str, Value); 11] {
+fn every_tool_call() -> [(&'static str, Value); 12] {
     [
         ("report_sections", json!({})),
         ("report_section_read", json!({"section": "verdict"})),
@@ -242,6 +242,7 @@ fn every_tool_call() -> [(&'static str, Value); 11] {
             "report_field_write",
             json!({"pointer": "/verdict", "value": null}),
         ),
+        ("report_field_read", json!({"pointer": "/verdict"})),
         ("report_issue_read", json!({})),
         (
             "report_issue_write",
@@ -3058,4 +3059,510 @@ async fn a_write_saves_with_the_session_unlocked() {
         "the session stayed locked during the save"
     );
     assert!(reply.unwrap().is_ok());
+}
+
+// ---- report_field_read / over-cap section and issue reads -------------- //
+
+/// A session with the `MAINTENANCE_OBS` report active under output cap `cap`.
+async fn loaded_capped(cap: usize) -> Arc<McpSession> {
+    let mut config = Config::default();
+    config.mcp_max_output_bytes = cap;
+    let session = McpSession::new(config);
+    {
+        let mut guard = session.session().lock().await;
+        let report = report(&guard, RRID, Some(MAINTENANCE_OBS));
+        guard.templates.add(Box::new(report));
+        guard.templates.set_active(RRID);
+    }
+    session
+}
+
+async fn set_field(session: &McpSession, pointer: &str, text: &str) {
+    call(
+        session,
+        "report_field_write",
+        json!({"pointer": pointer, "value": text}),
+    )
+    .await;
+}
+
+/// Reads `pointer` page by page from line 1, returning the pages.
+async fn pages(session: &McpSession, pointer: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut offset = 1;
+    loop {
+        let page = call(
+            session,
+            "report_field_read",
+            json!({"pointer": pointer, "offset": offset}),
+        )
+        .await;
+        let next = page.get("next_offset").and_then(Value::as_u64);
+        out.push(page);
+        match next {
+            Some(n) => offset = n,
+            None => return out,
+        }
+        assert!(out.len() < 100, "paging does not end");
+    }
+}
+
+#[tokio::test]
+async fn field_pages_concatenate_to_the_stored_text() {
+    let session = loaded_capped(100_000).await;
+    let mut text: String = (0..9000)
+        .map(|i| format!("žluťoučký kůň {i:05} úpěl ďábelské ódy\n"))
+        .collect();
+    text.push_str("no final newline");
+    assert!(text.len() > 250_000);
+    set_field(&session, "/review/build_log/comment", &text).await;
+
+    let pages = pages(&session, "/review/build_log/comment").await;
+    assert!(pages.len() > 2, "{} page(s)", pages.len());
+    let mut joined = String::new();
+    let mut expected_offset = 1;
+    for page in &pages {
+        assert_eq!(page["offset"], expected_offset);
+        assert_eq!(page["total_lines"], 9001);
+        assert_eq!(page["size"], text.len());
+        assert!(page.get("truncated").is_none(), "{page}");
+        assert!(page.to_string().len() <= 100_000);
+        joined.push_str(page["content"].as_str().unwrap());
+        expected_offset += page["returned_lines"].as_u64().unwrap();
+    }
+    assert_eq!(expected_offset, 9002);
+    assert_eq!(joined, text);
+}
+
+#[tokio::test]
+async fn the_field_page_budget_counts_escaped_bytes() {
+    let cap = 4096;
+    let session = loaded_capped(cap).await;
+    let text = "\"\n".repeat(5000);
+    set_field(&session, "/review/source/comment", &text).await;
+
+    let pages = pages(&session, "/review/source/comment").await;
+    let joined: String = pages
+        .iter()
+        .map(|p| {
+            assert!(p.to_string().len() <= cap, "{} bytes", p.to_string().len());
+            p["content"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(joined, text);
+}
+
+#[tokio::test]
+async fn a_field_line_over_the_budget_is_cut_at_a_char_boundary() {
+    let cap = 4096;
+    let session = loaded_capped(cap).await;
+    let text = format!("short\na{}\ntail", "ř".repeat(5000));
+    set_field(&session, "/review/source/comment", &text).await;
+
+    let page = call(
+        &session,
+        "report_field_read",
+        json!({"pointer": "/review/source/comment", "offset": 2}),
+    )
+    .await;
+    assert_eq!(page["cut_line"], 2);
+    assert_eq!(page["truncated"], true);
+    assert_eq!(page["returned_lines"], 0);
+    assert_eq!(page["next_offset"], 2);
+    let content = page["content"].as_str().unwrap();
+    assert_eq!(page["next_byte"], content.len());
+    let rest = content.strip_prefix('a').expect("the line's start");
+    assert!(rest.len() > 1000, "{} bytes", rest.len());
+    assert!(rest.chars().all(|c| c == 'ř'), "{content:?}");
+    assert!(page.to_string().len() <= cap);
+}
+
+/// Reads `pointer` from line 1 byte 0, following `next_offset`/`next_byte`.
+async fn byte_pages(session: &McpSession, pointer: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let (mut offset, mut byte) = (1, 0);
+    loop {
+        let page = call(
+            session,
+            "report_field_read",
+            json!({"pointer": pointer, "offset": offset, "byte": byte}),
+        )
+        .await;
+        let next = page.get("next_offset").and_then(Value::as_u64);
+        byte = page.get("next_byte").and_then(Value::as_u64).unwrap_or(0);
+        out.push(page);
+        match next {
+            Some(n) => offset = n,
+            None => return out,
+        }
+        assert!(out.len() < 200, "paging does not end");
+    }
+}
+
+#[tokio::test]
+async fn a_single_line_field_pages_whole_by_byte() {
+    let cap = 16_384;
+    let session = loaded_capped(cap).await;
+    let text = "příliš \"žluťoučký\" kůň úpěl ďábelské ódy; ".repeat(6000);
+    assert!(text.len() > 300_000 && !text.contains('\n'));
+    set_field(&session, "/review/build_log/comment", &text).await;
+
+    let pages = byte_pages(&session, "/review/build_log/comment").await;
+    assert!(pages.len() > 10, "{} page(s)", pages.len());
+    let mut joined = String::new();
+    for page in &pages {
+        assert!(
+            page.to_string().len() <= cap,
+            "{} bytes",
+            page.to_string().len()
+        );
+        let content = page["content"].as_str().unwrap();
+        // A cut page stops within one escaped char of its budget.
+        if page.get("next_byte").is_some() {
+            let escaped = serde_json::to_string(content).unwrap().len() - 2;
+            assert!(escaped + 6 > cap - 512, "{escaped} escaped bytes");
+        }
+        joined.push_str(content);
+    }
+    let last = pages.last().unwrap();
+    assert!(last.get("next_byte").is_none(), "{last}");
+    assert_eq!(last["returned_lines"], 1);
+    assert_eq!(joined, text);
+}
+
+#[tokio::test]
+async fn a_byte_off_a_char_boundary_or_past_the_line_is_refused() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    set_field(&session, "/review/source/comment", "ab\nřř").await;
+
+    let msg = refusal(
+        &session,
+        "report_field_read",
+        json!({"pointer": "/review/source/comment", "offset": 2, "byte": 1}),
+    )
+    .await;
+    assert!(
+        msg.contains("byte 1 is not on a character boundary of line 2"),
+        "{msg}"
+    );
+    let msg = refusal(
+        &session,
+        "report_field_read",
+        json!({"pointer": "/review/source/comment", "offset": 1, "byte": 4}),
+    )
+    .await;
+    assert!(
+        msg.contains("byte 4 is at or past the end of line 1 (3 bytes)"),
+        "{msg}"
+    );
+    let msg = refusal(
+        &session,
+        "report_field_read",
+        json!({"pointer": "/review/source/comment", "offset": 1, "byte": 3}),
+    )
+    .await;
+    assert!(
+        msg.contains("byte 3 is at or past the end of line 1 (3 bytes)"),
+        "{msg}"
+    );
+    let page = call(
+        &session,
+        "report_field_read",
+        json!({"pointer": "/review/source/comment", "offset": 2, "byte": 2}),
+    )
+    .await;
+    assert_eq!(page["content"], "ř");
+    assert!(page.get("next_offset").is_none(), "{page}");
+}
+
+#[tokio::test]
+async fn a_field_read_windows_and_refusals() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    set_field(&session, "/review/source/comment", "a\nb\nc\n").await;
+
+    let page = call(
+        &session,
+        "report_field_read",
+        json!({"pointer": "/review/source/comment", "offset": 2, "limit": 1}),
+    )
+    .await;
+    assert_eq!(page["content"], "b\n");
+    assert_eq!(page["returned_lines"], 1);
+    assert_eq!(page["total_lines"], 3);
+    assert_eq!(page["next_offset"], 3);
+
+    let last = call(
+        &session,
+        "report_field_read",
+        json!({"pointer": "/review/source/comment", "offset": 3}),
+    )
+    .await;
+    assert_eq!(last["content"], "c\n");
+    assert!(last.get("next_offset").is_none(), "{last}");
+
+    let past = call(
+        &session,
+        "report_field_read",
+        json!({"pointer": "/review/source/comment", "offset": 9}),
+    )
+    .await;
+    assert_eq!(past["content"], "");
+    assert_eq!(past["returned_lines"], 0);
+    assert!(past.get("next_offset").is_none(), "{past}");
+
+    let flag = call(
+        &session,
+        "report_field_read",
+        json!({"pointer": "/review/source/new_version_or_package"}),
+    )
+    .await;
+    assert_eq!(flag["value"], true);
+    assert!(flag.get("content").is_none(), "{flag}");
+
+    let msg = refusal(
+        &session,
+        "report_field_read",
+        json!({"pointer": "/review/nope"}),
+    )
+    .await;
+    assert!(
+        msg.contains("no value at /review/nope in this report"),
+        "{msg}"
+    );
+    let msg = refusal(
+        &session,
+        "report_field_read",
+        json!({"pointer": "/review/source/comment", "offset": 0}),
+    )
+    .await;
+    assert!(msg.contains("offset must be >= 1 (got 0)"), "{msg}");
+}
+
+#[tokio::test]
+async fn an_over_cap_section_read_keeps_its_json_and_stubs_only_the_largest_field() {
+    let session = loaded_capped(100_000).await;
+    let big = "x".repeat(120_000);
+    let small = "y".repeat(10_000);
+    set_field(&session, "/review/build_log/comment", &big).await;
+    set_field(&session, "/review/source/comment", &small).await;
+
+    let out = call(
+        &session,
+        "report_section_read",
+        json!({"section": "review"}),
+    )
+    .await;
+    assert!(
+        out.to_string().len() <= 100_000,
+        "{} bytes",
+        out.to_string().len()
+    );
+    assert_eq!(out["section"], "review");
+    assert_eq!(out["truncated"], true);
+    assert!(out["size"].as_u64().unwrap() > 130_000);
+    assert_eq!(out["elided"], json!(["/review/build_log/comment"]));
+    assert_eq!(
+        out["data"]["build_log"]["comment"],
+        json!({"elided": true, "pointer": "/review/build_log/comment", "bytes": 120_000, "lines": 1})
+    );
+    assert_eq!(out["data"]["source"]["comment"], small);
+    assert_eq!(out["data"]["build_log"]["test_suite_passed"], true);
+    let note = out["note"].as_str().unwrap();
+    assert!(note.contains("report_field_read"), "{note}");
+    assert!(note.contains("max_output_bytes=100000"), "{note}");
+}
+
+#[tokio::test]
+async fn an_over_cap_issue_read_stubs_the_large_comment() {
+    let session = loaded_capped(100_000).await;
+    set_field(
+        &session,
+        "/issues/bnc#1276308/comment",
+        &"z".repeat(120_000),
+    )
+    .await;
+
+    let out = call(
+        &session,
+        "report_issue_read",
+        json!({"issue_id": "bnc#1276308"}),
+    )
+    .await;
+    assert_eq!(out["truncated"], true);
+    assert_eq!(out["elided"], json!(["/issues/bnc#1276308/comment"]));
+    assert_eq!(out["issue"]["comment"]["elided"], true);
+    assert_eq!(
+        out["issue"]["title"],
+        "SLES 15 SP7 - Add patches from smc-tools 1.8.8"
+    );
+}
+
+#[tokio::test]
+async fn a_stub_written_back_is_refused_and_the_document_is_unchanged() {
+    let session = loaded_capped(100_000).await;
+    set_field(&session, "/review/build_log/comment", &"x".repeat(120_000)).await;
+    set_field(
+        &session,
+        "/issues/bnc#1276308/comment",
+        &"z".repeat(120_000),
+    )
+    .await;
+    let (before, _) = state(&session, RRID).await;
+
+    let section = call(
+        &session,
+        "report_section_read",
+        json!({"section": "review"}),
+    )
+    .await;
+    let msg = refusal(
+        &session,
+        "report_section_write",
+        json!({"section": "review", "value": section["data"]}),
+    )
+    .await;
+    assert!(
+        msg.contains(
+            "value holds the stub of an elided field at /review/build_log/comment from a truncated read"
+        ),
+        "{msg}"
+    );
+
+    let issue = call(
+        &session,
+        "report_issue_read",
+        json!({"issue_id": "bnc#1276308"}),
+    )
+    .await;
+    let msg = refusal(
+        &session,
+        "report_issue_write",
+        json!({"issue_id": "bnc#1276308", "value": issue["issue"]}),
+    )
+    .await;
+    assert!(
+        msg.contains("value holds the stub of an elided field at /issues/bnc#1276308/comment"),
+        "{msg}"
+    );
+    assert_eq!(state(&session, RRID).await.0, before);
+}
+
+#[tokio::test]
+async fn an_under_cap_section_read_is_unchanged() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    // A leaf longer than its stub, so an elision that ignored the cap would stub it.
+    let comment = "looks fine ".repeat(50);
+    set_field(&session, "/review/source/comment", &comment).await;
+    let out = call(
+        &session,
+        "report_section_read",
+        json!({"section": "review"}),
+    )
+    .await;
+    let mut doc: Value = serde_json::from_str(MAINTENANCE_OBS).unwrap();
+    doc["review"]["source"]["comment"] = json!(comment);
+    let expected = json!({"id": doc["id"], "section": "review", "data": doc["review"]});
+    assert_eq!(out.to_string(), expected.to_string());
+}
+
+#[tokio::test]
+async fn a_field_read_refuses_a_non_field_pointer_and_an_empty_window() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    for pointer in ["", "review/source/comment"] {
+        let msg = refusal(&session, "report_field_read", json!({"pointer": pointer})).await;
+        assert!(msg.contains("is not a field pointer"), "{pointer:?}: {msg}");
+    }
+    let msg = refusal(
+        &session,
+        "report_field_read",
+        json!({"pointer": "/review/source/comment", "limit": 0}),
+    )
+    .await;
+    assert!(msg.contains("limit must be >= 1 (got 0)"), "{msg}");
+}
+
+#[tokio::test]
+async fn every_field_page_under_a_small_cap_keeps_its_paging_keys() {
+    let cap = 400;
+    let session = loaded_capped(cap).await;
+    let text: String = (0..100)
+        .map(|i| format!("line {i:03} of the field\n"))
+        .collect();
+    set_field(&session, "/review/source/comment", &text).await;
+
+    let pages = pages(&session, "/review/source/comment").await;
+    let mut joined = String::new();
+    for (i, page) in pages.iter().enumerate() {
+        assert!(page.to_string().len() <= cap, "{page}");
+        if i + 1 < pages.len() {
+            assert!(page.get("next_offset").is_some(), "{page}");
+        }
+        joined.push_str(page["content"].as_str().unwrap());
+    }
+    assert_eq!(joined, text);
+
+    // A cut page fills its budget, so it is the one that needs the paging keys' room.
+    let line = "ř".repeat(3000);
+    set_field(&session, "/review/build_log/comment", &line).await;
+    let pages = byte_pages(&session, "/review/build_log/comment").await;
+    let mut joined = String::new();
+    for (i, page) in pages.iter().enumerate() {
+        assert!(page.to_string().len() <= cap, "{page}");
+        if i + 1 < pages.len() {
+            assert!(page.get("next_byte").is_some(), "{page}");
+        }
+        joined.push_str(page["content"].as_str().unwrap());
+    }
+    assert_eq!(joined, line);
+
+    let tiny = loaded_capped(150).await;
+    set_field(&tiny, "/review/source/comment", &text).await;
+    let msg = refusal(
+        &tiny,
+        "report_field_read",
+        json!({"pointer": "/review/source/comment"}),
+    )
+    .await;
+    assert!(
+        msg.contains(
+            "max_output_bytes=150 cannot hold a page of /review/source/comment; raise [mcp] max_output_bytes"
+        ),
+        "{msg}"
+    );
+}
+
+#[tokio::test]
+async fn a_read_that_cannot_be_elided_to_fit_is_truncated_once() {
+    let uncapped = loaded(Some(MAINTENANCE_OBS)).await;
+    let full = call(
+        &uncapped,
+        "report_section_read",
+        json!({"section": "update"}),
+    )
+    .await
+    .to_string()
+    .len();
+    let capped = loaded_capped(200).await;
+    let out = call(&capped, "report_section_read", json!({"section": "update"})).await;
+    assert_eq!(out["size"], full);
+    let content = out["content"].as_str().unwrap();
+    assert_eq!(content.matches("…[truncated").count(), 1, "{content}");
+}
+
+#[tokio::test]
+async fn an_over_cap_container_field_read_stubs_its_largest_text() {
+    let cap = 20_000;
+    let session = loaded_capped(cap).await;
+    set_field(&session, "/review/source/comment", &"c".repeat(60_000)).await;
+
+    let out = call(&session, "report_field_read", json!({"pointer": "/review"})).await;
+    assert!(
+        out.to_string().len() <= cap,
+        "{} bytes",
+        out.to_string().len()
+    );
+    assert_eq!(out["truncated"], true);
+    assert_eq!(out["elided"], json!(["/review/source/comment"]));
+    assert_eq!(out["value"]["source"]["comment"]["elided"], true);
+    assert_eq!(out["value"]["source"]["new_version_or_package"], true);
 }
