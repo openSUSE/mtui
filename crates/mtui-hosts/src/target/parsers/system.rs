@@ -79,7 +79,7 @@ pub async fn parse_system(conn: &mut dyn Connection) -> Result<(System, Transact
     // whole parse instead of per file. `hostname` is captured before the
     // borrow so error/warn context survives while `sftp` holds `&mut conn`.
     let hostname = conn.hostname().to_owned();
-    let mut sftp = conn.sftp_session().await?;
+    let sftp = conn.sftp_session().await?;
 
     // Step 1: list /etc/products.d to decide SUSE vs non-SUSE.
     let (suse, mut files) = match sftp.listdir(Path::new(PRODUCTS_DIR)).await {
@@ -96,13 +96,13 @@ pub async fn parse_system(conn: &mut dyn Connection) -> Result<(System, Transact
 
     // Step 2: non-SUSE hosts fall back to /etc/os-release, then to RHEL 6.
     if !suse {
-        return parse_non_suse(sftp.as_mut())
+        return parse_non_suse(sftp.as_ref())
             .await
             .map(|(system, transactional)| (system, transactional.into()));
     }
 
     // Step 3: resolve the base product via the baseproduct symlink.
-    let basefile = resolve_basefile(sftp.as_mut()).await?;
+    let basefile = resolve_basefile(sftp.as_ref()).await?;
     if let Some(name) = &basefile {
         files.retain(|f| f != name);
     }
@@ -234,7 +234,7 @@ fn root_is_read_only(mounts: &[u8]) -> Option<bool> {
 
 /// Handles the non-SUSE path: `/etc/os-release` → parsed product, or RHEL 6 when
 /// that file is absent.
-async fn parse_non_suse(sftp: &mut dyn SftpSession) -> Result<(System, bool)> {
+async fn parse_non_suse(sftp: &dyn SftpSession) -> Result<(System, bool)> {
     match sftp.open(Path::new(OS_RELEASE)).await {
         Ok(bytes) => {
             let (name, version, arch) = product::parse_os_release(&bytes)?;
@@ -268,7 +268,7 @@ async fn parse_non_suse(sftp: &mut dyn SftpSession) -> Result<(System, bool)> {
 /// (`SLES.prod`); both normalize to the basename so the product file is looked
 /// up under `/etc/products.d`. A missing/empty target yields `None` (treated as
 /// a dangling base).
-async fn resolve_basefile(sftp: &mut dyn SftpSession) -> Result<Option<String>> {
+async fn resolve_basefile(sftp: &dyn SftpSession) -> Result<Option<String>> {
     let target = match sftp.readlink(Path::new(BASEPRODUCT_LINK)).await {
         Ok(t) => t,
         Err(HostError::SftpNotFound { .. }) => return Ok(None),
