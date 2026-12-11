@@ -4,9 +4,11 @@ use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 
 use crate::command::{Command, Scope};
-use crate::commands::support::{discard_saved_copy, document_edits_guard, leftover_notices};
+use crate::commands::support::{
+    Removal, discard_saved_copy, document_edits_guard, leftover_notices, update_left_guard,
+};
 use crate::error::{CommandError, CommandResult};
-use crate::session::Session;
+use crate::session::{ReportAccess, Session};
 use crate::template_registry::RemoveReport;
 use crate::template_scope::canonical_template_name;
 
@@ -18,7 +20,9 @@ use crate::template_scope::canonical_template_name;
 /// not-loaded error.
 ///
 /// A template whose report document holds edits no `commit` has uploaded is
-/// refused before anything is torn down, unless `--discard-authored` is passed.
+/// refused before anything is torn down, unless `--discard-authored` is passed;
+/// so is one whose update this session applied, or packages its `prepare` ran
+/// for, are not rolled back on one of its hosts, unless `--force` is passed.
 pub struct Unload;
 
 #[async_trait]
@@ -59,10 +63,19 @@ impl Command for Unload {
                     "unload even though the report document holds edits that were never committed",
                 ),
         )
+        .arg(
+            Arg::new("force")
+                .long("force")
+                .action(ArgAction::SetTrue)
+                .help(
+                    "unload even though an update this session applied, or packages its prepare \
+                     ran for, were not rolled back on one of its hosts",
+                ),
+        )
     }
 
     fn complete(&self, session: &Session, text: &str, _line: &str) -> Vec<String> {
-        let mut out: Vec<String> = ["--discard-authored"]
+        let mut out: Vec<String> = ["--discard-authored", "--force"]
             .iter()
             .filter(|f| f.starts_with(text))
             .map(|s| (*s).to_owned())
@@ -85,6 +98,15 @@ impl Command for Unload {
         }
         let discard = args.get_flag("discard_authored");
         document_edits_guard(session, &rrid, discard)?;
+        if !args.get_flag("force") {
+            match session.with_report(&rrid, |r| r.base().targets.leftovers()) {
+                Ok(leftovers) => {
+                    update_left_guard(session, &leftovers, Removal::Template(&rrid), false)?;
+                }
+                Err(ReportAccess::Busy) => return Err(CommandError::TemplateBusy(rrid)),
+                Err(ReportAccess::NotLoaded) => return Err(CommandError::TemplateNotLoaded(rrid)),
+            }
+        }
         // Through the report, which holds the saved copy's lock if it owns one.
         let discarded = if discard {
             discard_saved_copy(session, &rrid).await
@@ -319,35 +341,115 @@ mod tests {
         assert!(!out.contains("h2:"), "h2 released its lock: {out}");
     }
 
-    #[tokio::test]
-    async fn unload_names_an_update_left_applied() {
-        use mtui_hosts::{Applied, MockConnection, Target};
-        use mtui_types::enums::TargetState;
-
-        let mut t = Target::with_connection(
-            "h1",
-            TargetState::Enabled,
-            Box::new(MockConnection::new("h1")),
+    fn applied(host: &str) -> mtui_hosts::Target {
+        let mut t = mtui_hosts::Target::with_connection(
+            host,
+            mtui_types::enums::TargetState::Enabled,
+            Box::new(mtui_hosts::MockConnection::new(host)),
         );
         t.note_update_applied(
             Some("SUSE:Maintenance:1:1"),
             &["pkg-a".to_owned()],
-            Applied::Partly,
+            mtui_hosts::Applied::Partly,
         );
-        let (mut session, buf) =
-            crate::commands::testkit::session_with_targets("SUSE:Maintenance:1:1", vec![t]);
+        t
+    }
+
+    fn refusal(rrid: &str, hosts: &str) -> String {
+        format!(
+            "unload refused, {rrid} stays loaded: this session's update or `prepare` is still \
+             on {hosts}; run `downgrade` there first (`uninstall` also settles packages only \
+             `prepare` ran for), or pass --force (force=true over MCP) to unload anyway"
+        )
+    }
+
+    const PARTLY_LINE: &str =
+        "h1: SUSE:Maintenance:1:1 may be partly applied (pkg-a) and not rolled back";
+
+    #[tokio::test]
+    async fn unload_refuses_a_template_with_an_update_left_applied() {
+        let (mut session, buf) = crate::commands::testkit::session_with_targets(
+            "SUSE:Maintenance:1:1",
+            vec![applied("h1")],
+        );
+        let args = matches(&Unload, &["SUSE:Maintenance:1:1"]);
+        let err = Unload.call(&mut session, &args).await.unwrap_err();
+        assert!(
+            matches!(&err, CommandError::Other(m) if *m == refusal("SUSE:Maintenance:1:1", "h1")),
+            "{err:?}"
+        );
+        assert!(session.templates.contains("SUSE:Maintenance:1:1"));
+        assert!(session.targets().contains("h1"));
+        assert_eq!(buf.contents().trim_end(), PARTLY_LINE);
+    }
+
+    #[tokio::test]
+    async fn force_unloads_and_still_warns() {
+        let (mut session, buf) = crate::commands::testkit::session_with_targets(
+            "SUSE:Maintenance:1:1",
+            vec![applied("h1")],
+        );
+        let args = matches(&Unload, &["SUSE:Maintenance:1:1", "--force"]);
+        Unload.call(&mut session, &args).await.unwrap();
+        assert!(!session.templates.contains("SUSE:Maintenance:1:1"));
+        assert_eq!(
+            buf.contents(),
+            format!("unloaded SUSE:Maintenance:1:1\nwarning: {PARTLY_LINE}\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_non_active_template_is_judged_by_its_own_hosts() {
+        let (mut session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        session
+            .templates
+            .add(fake_report("SUSE:Maintenance:2:2", &["h2"], "ok"));
+        session
+            .with_report_mut("SUSE:Maintenance:2:2", |r| {
+                r.base_mut().targets.targets_mut().for_each(|t| {
+                    t.note_update_applied(
+                        None,
+                        &["pkg-a".to_owned()],
+                        mtui_hosts::Applied::Confirmed,
+                    );
+                });
+            })
+            .unwrap();
+
+        let args = matches(&Unload, &["SUSE:Maintenance:2:2"]);
+        let err = Unload.call(&mut session, &args).await.unwrap_err();
+        assert!(
+            matches!(&err, CommandError::Other(m) if *m == refusal("SUSE:Maintenance:2:2", "h2")),
+            "{err:?}"
+        );
+        assert!(session.templates.contains("SUSE:Maintenance:2:2"));
 
         let args = matches(&Unload, &["SUSE:Maintenance:1:1"]);
         Unload.call(&mut session, &args).await.unwrap();
+        assert!(!session.templates.contains("SUSE:Maintenance:1:1"));
+    }
 
-        let out = buf.contents();
+    /// `--discard-authored` skips the edits check, so only this guard reads the
+    /// entry: a held one must refuse at once rather than pass as clean and wait
+    /// out the teardown budget.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_template_is_busy_not_clean() {
+        let (mut session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        session
+            .templates
+            .add(fake_report("SUSE:Maintenance:2:2", &["h2"], "ok"));
+        let entry = session.templates.handle("SUSE:Maintenance:2:2").unwrap();
+        let _held = entry.lock().await;
+
+        let start = tokio::time::Instant::now();
+        let args = matches(&Unload, &["SUSE:Maintenance:2:2", "--discard-authored"]);
+        let err = Unload.call(&mut session, &args).await.unwrap_err();
         assert!(
-            out.contains(
-                "warning: h1: SUSE:Maintenance:1:1 may be partly applied (pkg-a) and not rolled \
-                 back"
-            ),
-            "{out}"
+            matches!(&err, CommandError::TemplateBusy(r) if r == "SUSE:Maintenance:2:2"),
+            "{err:?}"
         );
+        assert_eq!(tokio::time::Instant::now(), start, "refused at once");
+        assert!(session.templates.contains("SUSE:Maintenance:2:2"));
     }
 
     #[tokio::test]
@@ -396,6 +498,13 @@ mod tests {
     }
 
     #[test]
+    fn complete_offers_the_force_flag() {
+        let (session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        let candidates = Unload.complete(&session, "--f", "unload --f");
+        assert_eq!(candidates, vec!["--force".to_owned()]);
+    }
+
+    #[test]
     fn complete_offers_the_discard_flag() {
         let (session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
         let candidates = Unload.complete(&session, "--d", "unload --d");
@@ -437,6 +546,42 @@ mod tests {
                 .await
                 .unwrap();
             assert!(!saved_file(tmp.path()).exists(), "unload");
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn the_refusal_precedes_the_discard() {
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
+            let tmp = tempfile::tempdir().unwrap();
+            let server = serving().await;
+            let (mut session, _buf) = session_in(tmp.path(), &server);
+            load(&mut session, &[]).await.unwrap();
+            session
+                .with_report_mut(RRID, |r| {
+                    let base = r.base_mut();
+                    base.mark_document_authored(&["/comment"]).expect("saved");
+                    let mut t = mtui_hosts::Target::with_connection(
+                        "h1",
+                        mtui_types::enums::TargetState::Enabled,
+                        Box::new(mtui_hosts::MockConnection::new("h1")),
+                    );
+                    t.note_prepared(&["pkg-a".to_owned()]);
+                    base.targets.add(t);
+                })
+                .unwrap();
+            assert!(saved_file(tmp.path()).is_file());
+
+            let args = matches(&crate::commands::Unload, &[RRID, "--discard-authored"]);
+            let err = crate::commands::Unload
+                .call(&mut session, &args)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, CommandError::Other(m) if m.starts_with("unload refused")),
+                "{err:?}"
+            );
+            assert!(saved_file(tmp.path()).is_file(), "the saved copy is kept");
+            assert!(session.templates.contains(RRID));
         }
 
         #[tokio::test]

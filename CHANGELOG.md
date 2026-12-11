@@ -529,6 +529,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- `remove_host` and `unload` now refuse while an update this session
+  applied, or packages its `prepare` ran for, are still recorded on a host
+  they would drop: no completed `downgrade` (or, for `prepare` packages,
+  `uninstall`) followed. Nothing is removed, on any host; the reply names
+  each host and what is on it, as the warning did (`<host>: <RRID> applied
+  (<packages>) and not rolled back`), and how to go on: `downgrade` first,
+  or the new `--force`, which removes anyway and still prints the warning.
+  Where a `downgrade` cannot complete (a new or multiversion package, a
+  host that is down or disabled), `--force` is the way out. Other
+  leftovers (locks, test repositories, `install` packages) and an update
+  the host's history records from an earlier session still only warn;
+  `quit`, Ctrl-D, a reload and an MCP shutdown or session close are never
+  refused. `unload --discard-authored` on a template another call holds
+  now answers `template busy` at once unless `--force` is given too.
+  **MCP schema note:** `remove_host` and `unload` gain the optional
+  boolean `force`.
 - MCP: a `report_section_read` or single-issue `report_issue_read` reply
   over `[mcp] max_output_bytes` keeps its JSON shape (the issue index is
   still cut), as does a `report_field_read` of a section or other

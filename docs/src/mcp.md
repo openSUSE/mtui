@@ -166,7 +166,7 @@ the session ends: on stdin EOF, `SIGINT`, `SIGTERM` or `SIGHUP` under stdio;
 under HTTP when the client ends the session (`DELETE`, or `session_close` for a
 handle session), when the transport's keep-alive gives up on it, at the idle sweep, and for every session at server
 shutdown on the same signals. A teardown other than a shutdown gives up after 45
-seconds; a shutdown has its own budget (see [Shutdown](#shutdown)). Every
+seconds; a shutdown has its own budget (see [Shutdown](#shutdown)). None of these is ever refused. Every
 teardown logs at WARN, prefixed `close:` or `shutdown:`, what it left on a host
 and each template with uncommitted document edits: where the saved copy is, or
 that they were never saved and are lost. Nothing runs
@@ -411,10 +411,12 @@ end.
 - `unload`, `load_template`, `regenerate`, `checkout`, `approve` and `reject`
   on a template another call holds are refused with `template busy: <RRID>`,
   naming the holder when the lock view knows it. Their check for uncommitted
-  edits refuses at once; with `discard_authored`, or when the template is
-  taken after that check, `unload` and a reload wait at most the host-close
-  budget (45 seconds) for it. Either way a refused template stays loaded
-  with its hosts and locks as they were; a `regenerate` refused this way
+  edits refuses at once, and so does `unload`'s check for an update this
+  session did not roll back (`unload` and `remove_host` take `force=true` to
+  remove anyway; see [Locking](concepts.md#locking)); with `discard_authored`
+  and `force`, or when the template is taken after those checks, `unload` and
+  a reload wait at most the host-close budget (45 seconds) for it. Either way
+  a refused template stays loaded with its hosts and locks as they were; a `regenerate` refused this way
   after TeReGen rebuilt the template says so first (`regenerated <RRID>, but
   another call holds it, …`). Once they have the template, releasing its pool
   claims and closing its hosts get 45 seconds each, so their exclusive hold

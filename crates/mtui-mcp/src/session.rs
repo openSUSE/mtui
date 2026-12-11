@@ -9073,6 +9073,80 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn shutdown_and_close_complete_with_an_update_left_applied() {
+        let seed = |sess: Arc<McpSession>, probe: MockConnection| async move {
+            load_with_hosts(&sess, LOCK_RRID_A, &[("h1", probe)]).await;
+            let guard = sess.session().lock().await;
+            let entry = guard.templates.handle(LOCK_RRID_A).unwrap();
+            let mut report = entry.lock().await;
+            report.base_mut().targets.targets_mut().for_each(|t| {
+                t.note_update_applied(
+                    Some(LOCK_RRID_A),
+                    &["pkg-a".to_owned()],
+                    mtui_hosts::Applied::Confirmed,
+                );
+            });
+        };
+        let leftover = format!("{LOCK_RRID_A} applied (pkg-a) and not rolled back");
+
+        let probe = MockConnection::new("h1");
+        let sess = session(Config::default());
+        seed(Arc::clone(&sess), probe.clone()).await;
+        let report = sess.shutdown(SHUTDOWN_BUDGET).await;
+        assert_eq!(report.lines(), [format!("shutdown: h1: {leftover}")]);
+        assert!(probe.is_closed(), "shutdown closed the host");
+
+        let probe = MockConnection::new("h1");
+        let sess = session(Config::default());
+        seed(Arc::clone(&sess), probe.clone()).await;
+        let (_, logs) = crate::test_log::capture_logs(sess.close()).await;
+        assert!(
+            logs.lines().any(|l| l == format!("close: h1: {leftover}")),
+            "{logs}"
+        );
+        assert!(probe.is_closed(), "close closed the host");
+    }
+
+    #[tokio::test]
+    async fn unload_refuses_then_force_unloads() {
+        let sess = session(Config::default());
+        load_with_hosts(&sess, LOCK_RRID_A, &[("h1", MockConnection::new("h1"))]).await;
+        {
+            let guard = sess.session().lock().await;
+            let entry = guard.templates.handle(LOCK_RRID_A).unwrap();
+            let mut report = entry.lock().await;
+            report
+                .base_mut()
+                .targets
+                .targets_mut()
+                .for_each(|t| t.note_prepared(&["pkg-a".to_owned()]));
+        }
+
+        let err = sess
+            .run_command(&register_all(), "unload", &[LOCK_RRID_A.to_owned()])
+            .await
+            .expect_err("an unsettled prepare refuses the unload");
+        assert!(err.stderr.contains("force=true over MCP"), "{}", err.stderr);
+        assert!(
+            err.stdout.contains("h1: `prepare` ran for pkg-a"),
+            "{}",
+            err.stdout
+        );
+        assert!(sess.session().lock().await.templates.contains(LOCK_RRID_A));
+
+        let out = sess
+            .run_command(
+                &register_all(),
+                "unload",
+                &[LOCK_RRID_A.to_owned(), "--force".to_owned()],
+            )
+            .await
+            .expect("--force unloads");
+        assert!(out.contains(&format!("unloaded {LOCK_RRID_A}")), "{out}");
+        assert!(!sess.session().lock().await.templates.contains(LOCK_RRID_A));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn shutdown_names_where_saved_uncommitted_edits_were_left() {
         let seed = |sess: Arc<McpSession>, dir: std::path::PathBuf| async move {
             load_with_hosts(&sess, LOCK_RRID_A, &[("h1", MockConnection::new("h1"))]).await;

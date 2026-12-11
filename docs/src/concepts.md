@@ -410,10 +410,20 @@ the way out (`unlock -f` is only right if no other mtui is claiming the host). `
 the file's modification time, since there is no timestamp inside; a file whose
 modification time is missing or in the future is never reaped.
 
-`remove_host`, `unload`, `quit`, and a `load_template` (or `regenerate`) that
-reloads an already-loaded update never refuse to tear a host down, but they
-warn about what this session left on it, one `warning: <host>: …` line per
-item, in the command's reply (so an MCP client sees it too):
+`remove_host` and `unload` refuse while an update this session applied, or
+packages its `prepare` ran for, are still recorded on a host they would drop
+(the last two items below). Nothing is removed, on any host: the reply names
+each such host and what is on it, then how to go on. A completed `downgrade`
+there (or, for packages only a `prepare` ran for, an `uninstall` of them)
+lifts the refusal; `--force` (`force=true` over MCP) removes anyway and still
+prints the warning, and is the way out where a `downgrade` cannot complete (a
+new or multiversion package, a host that is down or disabled). `quit`,
+Ctrl-D, a `load_template` (or `regenerate`) that reloads an already-loaded
+update, and an MCP session close or shutdown never refuse; a reload drops the
+record with the old report. The other items, and an update the host's history
+records from an earlier session, only warn. Each of these teardowns warns about
+what this session left on a host, one `warning: <host>: …` line per item, in
+the command's reply (so an MCP client sees it too):
 
 - an operation lock or pool claim this session still holds after the close,
   with why — `link down` (the release was skipped), `release failed`, or
@@ -461,7 +471,7 @@ item, in the command's reply (so an MCP client sees it too):
   installed unnamed.
 
 This record lives in the session's memory only: a later session cannot read it
-(after a killed session, say), and an MCP session that ends with its
+(after a killed session, say), so it is never refused on one, and an MCP session that ends with its
 connection closes its hosts without reporting any of this.
 
 A later session sees part of it in the host's history instead. When a host
