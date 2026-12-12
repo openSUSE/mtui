@@ -36,6 +36,21 @@ use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
+/// Ends the process on a panic, after the previous hook has reported it.
+///
+/// Release builds unwind so `mtui-mcp` can contain a panicking tool call; the
+/// REPL keeps the release abort it had, and debug builds keep unwinding.
+fn abort_on_panic() {
+    #[cfg(not(debug_assertions))]
+    {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            previous(info);
+            std::process::abort();
+        }));
+    }
+}
+
 /// The `mtui` REPL entry point.
 ///
 /// Parses the top-level [`Args`] (clap handles `--help`/`--version` and usage errors,
@@ -47,6 +62,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 /// [`Args::resolve_config`]: the file layers via
 /// [`Config::load`](mtui_config::Config::load), then the CLI overrides on top.
 pub fn run() -> anyhow::Result<()> {
+    abort_on_panic();
     let args = Args::parse();
     let _ = mtui_core::Instance::current();
 

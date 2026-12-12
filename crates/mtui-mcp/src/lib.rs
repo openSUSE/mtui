@@ -27,6 +27,8 @@ pub(crate) mod lock_board;
 #[cfg(feature = "mcp")]
 pub(crate) mod otel;
 #[cfg(feature = "mcp")]
+pub(crate) mod panic_guard;
+#[cfg(feature = "mcp")]
 pub mod profiles;
 #[cfg(feature = "mcp")]
 pub mod provider;

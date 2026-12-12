@@ -529,7 +529,9 @@ impl ServerHandler for McpServer {
                 });
         let sink = sink.as_ref().map(|s| s as &dyn ProgressSink);
 
-        self.call_resolved(
+        // rmcp runs each handler on a detached task: a panic escaping here
+        // would leave the client waiting for a reply that never comes.
+        crate::panic_guard::contain(Box::pin(self.call_resolved(
             &name,
             kwargs,
             &context.meta,
@@ -537,8 +539,13 @@ impl ServerHandler for McpServer {
             &context.ct,
             traceparent,
             tracestate,
-        )
+        )))
         .await
+        .unwrap_or_else(|panicked| {
+            Ok(refusal(crate::panic_guard::panicked_text(
+                &name, &panicked, None,
+            )))
+        })
     }
 }
 
@@ -703,138 +710,162 @@ impl McpServer {
         let mut scope = CallScope::None;
         let mut job_ids: Vec<String> = Vec::new();
         let mut upload: Option<Value> = None;
-        let outcome: AuditOutcome;
-        let mut result: Result<CallToolResponse, McpError>;
+        // A document or transfer tool fills this once it resolved its template
+        // (or chose its session) under its locks; outside the containment so a
+        // panic after that keeps the scope in the outcome record.
+        let tool_scope = auditing.then(ScopeSlot::new);
 
-        // A job-control tool: poll/control the session's background-job table.
-        if self.surface.job_tools.contains(name) {
-            // A `wait_seconds` park holds no lock, so a plain drop on cancel
-            // strands nothing; with a `progressToken` it also gets heartbeats.
-            // A plain poll, `job_list` and `job_cancel` stay fast and unwrapped —
-            // cancelling `job_cancel` makes no sense.
-            if !job_call_waits(name, kwargs) {
-                let dispatched = dispatch_job_tool(session, name, kwargs, None).await;
-                outcome = outcome_of(&dispatched);
-                result = Ok(render(dispatched).into());
-            } else {
-                match cancellable(dispatch_job_tool(session, name, kwargs, sink), client_ct).await {
+        // Contained so a panic outside the engine dispatch still gets its
+        // outcome record and a reply.
+        // Boxed: the branch futures are large enough to overflow a test
+        // thread's stack once wrapped inline.
+        let contained = crate::panic_guard::contain(Box::pin(async {
+            let outcome: AuditOutcome;
+            let result: Result<CallToolResponse, McpError>;
+            // A job-control tool: poll/control the session's background-job table.
+            if self.surface.job_tools.contains(name) {
+                // A `wait_seconds` park holds no lock, so a plain drop on cancel
+                // strands nothing; with a `progressToken` it also gets heartbeats.
+                // A plain poll, `job_list` and `job_cancel` stay fast and unwrapped —
+                // cancelling `job_cancel` makes no sense.
+                if !job_call_waits(name, kwargs) {
+                    let dispatched = dispatch_job_tool(session, name, kwargs, None).await;
+                    outcome = outcome_of(&dispatched);
+                    result = Ok(render(dispatched).into());
+                } else {
+                    match cancellable(dispatch_job_tool(session, name, kwargs, sink), client_ct)
+                        .await
+                    {
+                        None => {
+                            outcome = AuditOutcome::Error;
+                            result = Err(cancelled_error(None));
+                        }
+                        Some(dispatched) => {
+                            outcome = outcome_of(&dispatched);
+                            result = Ok(render(dispatched).into());
+                        }
+                    }
+                }
+            }
+            // A hand-written report-document or in-band transfer (get/put)
+            // tool. The document tools edit the loaded document in memory, never the
+            // engine or a host, so a plain drop on cancel strands nothing; a transfer
+            // holds only per-call locks.
+            else if self.surface.document_tools.contains(name)
+                || self.surface.transfer_tools.contains(name)
+            {
+                let is_document = self.surface.document_tools.contains(name);
+                let dispatched = cancellable(
+                    async {
+                        if is_document {
+                            crate::document_tools::dispatch_document_tool_scoped(
+                                session,
+                                name,
+                                kwargs,
+                                sink,
+                                tool_scope.as_ref(),
+                                Some(client_ct),
+                            )
+                            .await
+                        } else {
+                            crate::transfer_tools::dispatch_transfer_tool_scoped(
+                                session,
+                                name,
+                                kwargs,
+                                sink,
+                                tool_scope.as_ref(),
+                            )
+                            .await
+                        }
+                    },
+                    client_ct,
+                )
+                .await;
+                match dispatched {
                     None => {
                         outcome = AuditOutcome::Error;
                         result = Err(cancelled_error(None));
                     }
                     Some(dispatched) => {
                         outcome = outcome_of(&dispatched);
-                        result = Ok(render(dispatched).into());
+                        if auditing && !is_document && name == "put" {
+                            upload = dispatched
+                                .as_ref()
+                                .ok()
+                                .and_then(|v| v.get("source"))
+                                .cloned();
+                        }
+                        result = Ok(render(dispatched.map(|v| v.to_string())).into());
                     }
                 }
             }
-        }
-        // A hand-written report-document or in-band transfer (get/put)
-        // tool. The document tools edit the loaded document in memory, never the
-        // engine or a host, so a plain drop on cancel strands nothing; a transfer
-        // holds only per-call locks.
-        else if self.surface.document_tools.contains(name)
-            || self.surface.transfer_tools.contains(name)
-        {
-            // Filled only once the tool resolved its template (or chose its
-            // session) under its locks.
-            let ran_under = auditing.then(ScopeSlot::new);
-            let is_document = self.surface.document_tools.contains(name);
-            let dispatched = cancellable(
-                async {
-                    if is_document {
-                        crate::document_tools::dispatch_document_tool_scoped(
-                            session,
-                            name,
-                            kwargs,
-                            sink,
-                            ran_under.as_ref(),
-                            Some(client_ct),
-                        )
-                        .await
-                    } else {
-                        crate::transfer_tools::dispatch_transfer_tool_scoped(
-                            session,
-                            name,
-                            kwargs,
-                            sink,
-                            ran_under.as_ref(),
-                        )
-                        .await
+            // A session-lifecycle tool: acts on the resolved session itself, never
+            // on the engine or a host.
+            else if self.surface.session_tools.contains(name) {
+                let ctx = SessionToolCtx {
+                    session,
+                    sessions: self.sessions(),
+                };
+                let dispatched =
+                    crate::session_tools::dispatch_session_tool(ctx, name, kwargs).await;
+                outcome = outcome_of(&dispatched);
+                result = Ok(render(dispatched.map(|v| v.to_string())).into());
+            }
+            // Dispatch through the shared engine. The one branch that can hold
+            // `/var/lock/mtui.lock` on a real host, so a plain `cancellable` drop
+            // would strand it: `dispatch_tool` gets the client's own token and runs
+            // the two-stage cancel/abort/unlock sequence `job_cancel` uses.
+            else if let Some(route) = self.surface.routes.get(name) {
+                let dispatched = dispatch_tool(
+                    &self.registry,
+                    session,
+                    route,
+                    kwargs,
+                    sink,
+                    Some(client_ct),
+                )
+                .await;
+                scope = dispatched.scope;
+                match dispatched.outcome {
+                    ToolOutcome::Completed(inner) => {
+                        outcome = outcome_of(&inner);
+                        if !dispatched.jobs.is_empty() {
+                            event = AuditEvent::Dispatch;
+                            job_ids = dispatched.jobs;
+                        }
+                        result = Ok(render(inner).into());
                     }
-                },
-                client_ct,
+                    ToolOutcome::Aborted(unlock) => {
+                        outcome = AuditOutcome::Error;
+                        result = Err(cancelled_error(Some(&unlock)));
+                    }
+                    ToolOutcome::Panicked(err) => {
+                        outcome = AuditOutcome::Panic;
+                        result = Ok(render(Err(err)).into());
+                    }
+                }
+            }
+            // Unknown / deny-listed name: no route was synthesised for it.
+            else {
+                outcome = AuditOutcome::UnknownTool;
+                result = Err(McpError::method_not_found::<
+                    rmcp::model::CallToolRequestMethod,
+                >());
+            }
+            (outcome, result)
+        }))
+        .await;
+        if let Some(resolved) = tool_scope.and_then(ScopeSlot::into_inner) {
+            scope = resolved;
+        }
+        let (outcome, mut result) = contained.unwrap_or_else(|panicked| {
+            (
+                AuditOutcome::Panic,
+                Ok(refusal(crate::panic_guard::panicked_text(
+                    name, &panicked, None,
+                ))),
             )
-            .await;
-            scope = ran_under
-                .and_then(ScopeSlot::into_inner)
-                .unwrap_or_default();
-            match dispatched {
-                None => {
-                    outcome = AuditOutcome::Error;
-                    result = Err(cancelled_error(None));
-                }
-                Some(dispatched) => {
-                    outcome = outcome_of(&dispatched);
-                    if auditing && !is_document && name == "put" {
-                        upload = dispatched
-                            .as_ref()
-                            .ok()
-                            .and_then(|v| v.get("source"))
-                            .cloned();
-                    }
-                    result = Ok(render(dispatched.map(|v| v.to_string())).into());
-                }
-            }
-        }
-        // A session-lifecycle tool: acts on the resolved session itself, never
-        // on the engine or a host.
-        else if self.surface.session_tools.contains(name) {
-            let ctx = SessionToolCtx {
-                session,
-                sessions: self.sessions(),
-            };
-            let dispatched = crate::session_tools::dispatch_session_tool(ctx, name, kwargs).await;
-            outcome = outcome_of(&dispatched);
-            result = Ok(render(dispatched.map(|v| v.to_string())).into());
-        }
-        // Dispatch through the shared engine. The one branch that can hold
-        // `/var/lock/mtui.lock` on a real host, so a plain `cancellable` drop
-        // would strand it: `dispatch_tool` gets the client's own token and runs
-        // the two-stage cancel/abort/unlock sequence `job_cancel` uses.
-        else if let Some(route) = self.surface.routes.get(name) {
-            let dispatched = dispatch_tool(
-                &self.registry,
-                session,
-                route,
-                kwargs,
-                sink,
-                Some(client_ct),
-            )
-            .await;
-            scope = dispatched.scope;
-            match dispatched.outcome {
-                ToolOutcome::Completed(inner) => {
-                    outcome = outcome_of(&inner);
-                    if !dispatched.jobs.is_empty() {
-                        event = AuditEvent::Dispatch;
-                        job_ids = dispatched.jobs;
-                    }
-                    result = Ok(render(inner).into());
-                }
-                ToolOutcome::Aborted(unlock) => {
-                    outcome = AuditOutcome::Error;
-                    result = Err(cancelled_error(Some(&unlock)));
-                }
-            }
-        }
-        // Unknown / deny-listed name: no route was synthesised for it.
-        else {
-            outcome = AuditOutcome::UnknownTool;
-            result = Err(McpError::method_not_found::<
-                rmcp::model::CallToolRequestMethod,
-            >());
-        }
+        });
 
         if auditing {
             // Minted here, after the intent record, so `intent < outcome` holds
@@ -1001,7 +1032,7 @@ fn render(result: Result<String, crate::session::McpCommandError>) -> CallToolRe
 mod tests {
     use super::*;
     use crate::provider::SessionRegistry;
-    use crate::testkit::{Probe, registry_with, test_config};
+    use crate::testkit::{PANIC_MARKER, Probe, registry_with, test_config};
     use mtui_config::Config;
     use mtui_core::register_all;
     use mtui_hosts::{HostsGroup, MockConnection, Target};
@@ -4543,5 +4574,106 @@ mod tests {
         assert_eq!(terminal["outcome"], json!("interrupted"));
         assert_eq!(terminal["rrids"], json!([AUDIT_RRID]));
         assert_eq!(terminal["hosts"], json!([AUDIT_HOST]));
+    }
+
+    /// An audited server over the real commands plus `probe`.
+    fn audited_server_over(probe: Probe) -> (McpServer, tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audit.jsonl");
+        let mut config = test_config();
+        config.mcp_audit_log = Some(path.clone());
+        let server = McpServer::new(registry_with(probe), McpSession::new(config));
+        (server, dir, path)
+    }
+
+    /// The reply and outcome record of a call to the panicking `panic_probe`.
+    async fn panicked_call(probe: Probe) {
+        let (server, _dir, path) = audited_server_over(probe);
+        let response = audited_call(&server, "panic_probe", json!({}))
+            .await
+            .expect("a panicked call is answered");
+
+        assert_eq!(complete_result(&response).is_error, Some(true));
+        let text = response_text(&response);
+        assert!(
+            text.contains(
+                "internal error: `panic_probe` panicked at crates/mtui-mcp/src/testkit.rs:"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains(PANIC_MARKER), "{text}");
+        let records = audit_records(&path);
+        let intent = only_event(&records, "intent");
+        let call = only_event(&records, "call");
+        assert_eq!(call["outcome"], json!("panic"));
+        assert_eq!(call["intent"], intent["seq"]);
+        assert!(!call.to_string().contains(PANIC_MARKER), "{call}");
+    }
+
+    #[tokio::test]
+    async fn a_panicking_command_tool_is_audited_as_panic_with_its_intent() {
+        panicked_call(Probe::panicking("panic_probe").session_level()).await;
+    }
+
+    #[tokio::test]
+    async fn a_panic_outside_the_dispatch_still_writes_the_outcome_record() {
+        panicked_call(Probe::panicking_before_dispatch("panic_probe").session_level()).await;
+    }
+
+    /// An `ObsReport` whose next `base()` borrow panics once armed: a
+    /// document tool that has recorded its scope and then dies reading.
+    struct PanickingReport {
+        inner: ObsReport,
+        armed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl TestReport for PanickingReport {
+        fn base(&self) -> &mtui_testreport::TestReportBase {
+            assert!(
+                !self.armed.swap(false, std::sync::atomic::Ordering::SeqCst),
+                "{PANIC_MARKER} reading the report"
+            );
+            self.inner.base()
+        }
+        fn base_mut(&mut self) -> &mut mtui_testreport::TestReportBase {
+            self.inner.base_mut()
+        }
+        fn update_repos_parser(
+            &self,
+        ) -> std::collections::HashMap<mtui_types::SystemProduct, String> {
+            self.inner.update_repos_parser()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_document_tool_that_panics_keeps_its_scope_in_the_outcome_record() {
+        let (server, session, _dir, path) = audited_server();
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let mut guard = session.session().lock().await;
+            let mut inner = ObsReport::new(guard.config.clone());
+            inner.base_mut().rrid = Some(RequestReviewID::parse(AUDIT_RRID).expect("rrid"));
+            guard.templates.add(Box::new(PanickingReport {
+                inner,
+                armed: Arc::clone(&armed),
+            }));
+            guard.templates.set_active(AUDIT_RRID);
+        }
+        armed.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let response = audited_call(&server, "report_sections", json!({}))
+            .await
+            .expect("a panicked call is answered");
+
+        assert!(
+            !armed.load(std::sync::atomic::Ordering::SeqCst),
+            "fixture: the report was read"
+        );
+        let text = response_text(&response);
+        assert!(text.contains("`report_sections` panicked"), "{text}");
+        let call = only_event(&audit_records(&path), "call").clone();
+        assert_eq!(call["outcome"], json!("panic"), "{call}");
+        assert_eq!(call["rrids"], json!([AUDIT_RRID]), "{call}");
     }
 }

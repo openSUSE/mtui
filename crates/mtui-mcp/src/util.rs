@@ -1,4 +1,4 @@
-//! Small encoding and clock helpers shared across the crate.
+//! Small encoding, clock and locking helpers shared across the crate.
 
 /// Lower-case hex of `bytes`.
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {
@@ -33,6 +33,15 @@ pub(crate) fn epoch_nanos() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos().min(u128::from(u64::MAX)) as u64)
         .unwrap_or(0)
+}
+
+/// Locks `mutex`, taking the data over from a holder that panicked: every
+/// write under these locks leaves the data valid, so one contained panic must
+/// not fail every later caller.
+pub(crate) fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]

@@ -99,7 +99,9 @@ use tokio_util::sync::CancellationToken;
 use crate::audit::AuditLog;
 use crate::capture::{self, SharedBuf};
 use crate::otel::OtelExporter;
+use crate::panic_guard::{self, Panicked, panicked_text};
 use crate::slim::{cap_output, truncation_notice};
+use crate::util::lock_unpoisoned;
 
 /// Default interval between `notifications/progress` heartbeat frames.
 ///
@@ -246,6 +248,9 @@ pub(crate) enum ToolOutcome {
     /// The grace elapsed and the dispatch was force-aborted; carries the
     /// post-abort operation-lock release's outcome.
     Aborted(AbortUnlock),
+    /// The dispatch panicked; carries the reply, which already names the
+    /// post-panic release's outcome.
+    Panicked(McpCommandError),
 }
 
 impl From<Result<String, McpCommandError>> for ToolOutcome {
@@ -398,7 +403,7 @@ async fn wait_terminal(job: &StdMutex<Job>, budget: Duration) {
         return;
     }
     let done = {
-        let j = job.lock().expect("job record poisoned");
+        let j = lock_unpoisoned(job);
         if j.state != JobState::Running {
             return;
         }
@@ -598,6 +603,33 @@ pub(crate) fn forced_abort_note(unlocked: &AbortUnlock) -> String {
         note.push_str(&clause);
     }
     note
+}
+
+/// Whether a post-abort release takes each template's holds itself, or runs
+/// under holds its caller already took.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Holds {
+    Retake,
+    Held,
+}
+
+/// A dispatch that panicked: where, what the post-panic release did, and the
+/// output captured before the panic.
+pub(crate) struct PanickedCall {
+    panicked: Panicked,
+    unlock: Box<AbortUnlock>,
+    stdout: String,
+}
+
+impl PanickedCall {
+    /// The failure envelope `tool`'s client gets; never the panic payload.
+    fn into_error(self, tool: &str) -> McpCommandError {
+        McpCommandError {
+            stdout: self.stdout,
+            stderr: panicked_text(tool, &self.panicked, self.unlock.clause().as_deref()),
+            exit_code: 1,
+        }
+    }
 }
 
 /// Pins `argv` to `rrid` by **prepending** `-T <rrid>`.
@@ -1883,12 +1915,9 @@ impl McpSession {
         self.begin_shutdown(grace);
         // After the cancel and under the jobs lock, where `admit` checks it: no
         // job can be minted that this snapshot misses.
-        let running: Vec<Arc<StdMutex<Job>>> = self
-            .jobs
-            .lock()
-            .expect("jobs table poisoned")
+        let running: Vec<Arc<StdMutex<Job>>> = lock_unpoisoned(&self.jobs)
             .values()
-            .filter(|j| j.lock().expect("job record poisoned").state == JobState::Running)
+            .filter(|j| lock_unpoisoned(j).state == JobState::Running)
             .cloned()
             .collect();
 
@@ -1960,7 +1989,7 @@ impl McpSession {
         job: &StdMutex<Job>,
         grace: Duration,
     ) -> Option<(String, String, Stopped, Option<Vec<String>>)> {
-        let id = job.lock().expect("job record poisoned").id.clone();
+        let id = lock_unpoisoned(job).id.clone();
         let stopped = self.stop_job(job, grace).await.ok()?;
         let hosts = self
             .audit_hosts_within(&stopped.unlock, SHUTDOWN_HOSTS_WAIT)
@@ -2075,7 +2104,8 @@ impl McpSession {
     /// The background-job worker passes its job's token so
     /// [`job_cancel`](Self::job_cancel) can cancel exactly that dispatch;
     /// foreground calls pass `None`. `ran_under`, when given, is filled with the
-    /// scope the dispatch resolves once it holds its lock.
+    /// scope the dispatch resolves once it holds its lock. A panic in the
+    /// dispatch is folded into the failure envelope.
     async fn run_command_cancellable(
         &self,
         registry: &Registry,
@@ -2084,17 +2114,39 @@ impl McpSession {
         cancel: Option<CancellationToken>,
         ran_under: Option<&ScopeSlot>,
     ) -> Result<String, McpCommandError> {
+        self.run_command_contained(registry, name, argv, cancel, ran_under)
+            .await
+            .unwrap_or_else(|panicked| Err(panicked.into_error(name)))
+    }
+
+    /// [`run_command_cancellable`](Self::run_command_cancellable), keeping a
+    /// panic in the dispatch apart from an ordinary failure.
+    ///
+    /// The panicked call's own operation locks are released before its holds
+    /// drop, so a queued successor never finds them taken.
+    async fn run_command_contained(
+        &self,
+        registry: &Registry,
+        name: &str,
+        argv: &[String],
+        cancel: Option<CancellationToken>,
+        ran_under: Option<&ScopeSlot>,
+    ) -> Result<Result<String, McpCommandError>, PanickedCall> {
         if self.is_shutting_down() {
-            return Err(shutting_down());
+            return Ok(Err(shutting_down()));
         }
         // Per-call output isolation: overlapping calls never share stdout.
         let call_buf = SharedBuf::with_limit(self.max_output_bytes);
         let call_cancel = cancel.clone().unwrap_or_default();
         // Taken *before* touching the session, so same-RRID and unscoped calls
         // serialise and canonical-session commands drain in-flight per-RRID work.
-        let (lock, fork) = self
+        let (lock, fork) = match self
             .command_lock_forking(registry, name, argv, Some((&call_buf, &call_cancel)))
-            .await?;
+            .await
+        {
+            Ok(held) => held,
+            Err(err) => return Ok(Err(err)),
+        };
         let claim_id = lock.claim_id();
         let loading = match &lock {
             CommandLock::Scoped { loads, .. } => loads.clone(),
@@ -2107,6 +2159,8 @@ impl McpSession {
             loads: loading.clone(),
         };
         let lock = hold.lock.as_ref().expect("held until the hold drops");
+        let exclusive = matches!(lock, CommandLock::Exclusive(..));
+        let mut scope = CallScope::None;
 
         let result = match lock {
             // Concurrent path. The fork *shares* the reports' per-entry locks and
@@ -2132,20 +2186,20 @@ impl McpSession {
                     let _ = call_session.activate("");
                     call_session.set_load_publisher(self.load_publisher());
                 }
-                record_scope(ran_under, || {
-                    call_scope(registry, &call_session, name, argv)
-                });
+                scope = call_scope(registry, &call_session, name, argv);
+                record_scope(ran_under, || scope.clone());
                 let argv_owned = argv.to_vec();
                 let mut handle = AbortOnDrop(tokio::spawn(async move {
-                    dispatch_command(command.as_ref(), &mut call_session, &argv_owned).await
+                    panic_guard::contain(dispatch_command(
+                        command.as_ref(),
+                        &mut call_session,
+                        &argv_owned,
+                    ))
+                    .await
                 }));
                 match (&mut handle.0).await {
-                    Ok(result) => result,
-                    // A panic in the spawned dispatch surfaces as an engine
-                    // command error rather than tearing the session down.
-                    Err(join_err) => Err(EngineError::Command(CommandError::Other(format!(
-                        "dispatch task failed: {join_err}"
-                    )))),
+                    Ok(contained) => contained,
+                    Err(_join_err) => Err(Panicked::default()),
                 }
             }
             // Exclusive path: no concurrent readers, so dispatch against the
@@ -2155,20 +2209,41 @@ impl McpSession {
             // and a lingering guard would fail a later concurrent forked call's
             // `try_lock_owned` in `activate`. Each call re-establishes its own.
             CommandLock::Exclusive(..) => {
-                let mut session = self.session.lock().await;
-                let prev_display = std::mem::replace(&mut session.display, display_into(&call_buf));
-                // Installed unconditionally rather than swapped-and-restored, for
-                // the same self-healing reason as the scoped path above.
-                session.set_cancel_token(cancel.clone().unwrap_or_default());
-                record_scope(ran_under, || call_scope(registry, &session, name, argv));
-                let result = dispatch_argv(registry, &mut session, name, argv).await;
-                // Best-effort; skipped when the worker future is dropped
-                // mid-dispatch, which is what the install above heals.
-                session.set_cancel_token(CancellationToken::new());
-                session.display = prev_display;
-                session.release_active_guard();
-                result
+                panic_guard::contain(async {
+                    let mut session = self.session.lock().await;
+                    let prev_display =
+                        std::mem::replace(&mut session.display, display_into(&call_buf));
+                    // Installed unconditionally rather than swapped-and-restored, for
+                    // the same self-healing reason as the scoped path above.
+                    session.set_cancel_token(cancel.clone().unwrap_or_default());
+                    scope = call_scope(registry, &session, name, argv);
+                    record_scope(ran_under, || scope.clone());
+                    let result = dispatch_argv(registry, &mut session, name, argv).await;
+                    // Best-effort; skipped when the worker future is dropped
+                    // mid-dispatch, which is what the install above heals.
+                    session.set_cancel_token(CancellationToken::new());
+                    session.display = prev_display;
+                    session.release_active_guard();
+                    result
+                })
+                .await
             }
+        };
+        let unlock = match &result {
+            Err(panicked) => {
+                tracing::error!(
+                    tool = name,
+                    location = panicked.location.as_deref().unwrap_or("unknown"),
+                    "tool call panicked; releasing its operation locks"
+                );
+                // The shutdown's teardown releases every lock and claim right after.
+                if self.is_shutting_down() {
+                    AbortUnlock::default()
+                } else {
+                    self.release_after_panic(&scope, exclusive).await
+                }
+            }
+            Ok(_) => AbortUnlock::default(),
         };
         drop(hold);
 
@@ -2185,7 +2260,17 @@ impl McpSession {
             cap_output(captured, self.max_output_bytes)
         };
 
-        match result {
+        let result = match result {
+            Ok(result) => result,
+            Err(panicked) => {
+                return Err(PanickedCall {
+                    panicked,
+                    unlock: Box::new(unlock),
+                    stdout: text,
+                });
+            }
+        };
+        Ok(match result {
             Ok(()) => Ok(text),
             // argparse-exit-0. clap renders help into the `Parse` message rather
             // than the display sink, so surface that; a genuine usage error is
@@ -2208,7 +2293,7 @@ impl McpSession {
                     exit_code,
                 })
             }
-        }
+        })
     }
 
     /// [`run_command`](Self::run_command) with optional progress heartbeats.
@@ -2273,26 +2358,24 @@ impl McpSession {
         let ran_under = ran_under.unwrap_or(&own);
         let token = CancellationToken::new();
         let mut fut = Box::pin(run_with_heartbeat(
-            self.run_command_cancellable(
-                registry,
-                name,
-                argv,
-                Some(token.clone()),
-                Some(ran_under),
-            ),
+            self.run_command_contained(registry, name, argv, Some(token.clone()), Some(ran_under)),
             sink,
             name,
             interval,
         ));
+        let settled = |r: Result<Result<String, McpCommandError>, PanickedCall>| match r {
+            Ok(r) => ToolOutcome::Completed(r),
+            Err(panicked) => ToolOutcome::Panicked(panicked.into_error(name)),
+        };
         tokio::select! {
             biased;
-            r = &mut fut => return ToolOutcome::Completed(r),
+            r = &mut fut => return settled(r),
             () = client_ct.cancelled() => {}
         }
         // Cooperative stage: signal the seam before touching the future.
         token.cancel();
         if let Ok(r) = tokio::time::timeout(self.cancel_grace(), &mut fut).await {
-            return ToolOutcome::Completed(r);
+            return settled(r);
         }
         // Forced stage. The future is dropped *before* the unlock pass because on
         // the exclusive path it holds the canonical session mutex for its whole
@@ -2364,7 +2447,7 @@ impl McpSession {
         }
         let active = jobs_guard
             .values()
-            .filter(|j| j.lock().expect("job record poisoned").state == JobState::Running)
+            .filter(|j| lock_unpoisoned(j).state == JobState::Running)
             .count();
         if active + n > self.max_active_jobs {
             return Err(McpCommandError {
@@ -2427,17 +2510,32 @@ impl McpSession {
                 tool: name.clone(),
                 job: Some(terminal_job_id.clone()),
             };
+            // The worker is contained too: a panic outside the dispatch must
+            // still settle the record, wake its waiters and free its slot.
             let outcome = caller
-                .scope(session.run_command_cancellable(
+                .scope(panic_guard::contain(session.run_command_contained(
                     &registry,
                     &name,
                     &argv,
                     Some(cancel),
                     Some(&dispatched),
-                ))
+                )))
                 .await;
+            let (outcome, panicked) = match outcome {
+                Ok(Ok(outcome)) => (outcome, false),
+                Ok(Err(call)) => (Err(call.into_error(&name)), true),
+                Err(panicked) => (
+                    Err(PanickedCall {
+                        panicked,
+                        unlock: Box::default(),
+                        stdout: String::new(),
+                    }
+                    .into_error(&name)),
+                    true,
+                ),
+            };
             let settled = {
-                let mut j = worker_job.lock().expect("job record poisoned");
+                let mut j = lock_unpoisoned(&worker_job);
                 // A cancel may have already marked the record terminal; if so, do
                 // not overwrite it with the (aborted) worker's outcome — the
                 // cancel path owns that job's terminal audit record.
@@ -2482,6 +2580,8 @@ impl McpSession {
             if let Some((state, command, scope, started, finished)) = settled {
                 let outcome = if state == JobState::Done {
                     crate::audit::AuditOutcome::Ok
+                } else if panicked {
+                    crate::audit::AuditOutcome::Panic
                 } else {
                     crate::audit::AuditOutcome::Error
                 };
@@ -2500,7 +2600,7 @@ impl McpSession {
             }
             session.evict_completed();
         });
-        job.lock().expect("job record poisoned").handle = Some(handle);
+        lock_unpoisoned(&job).handle = Some(handle);
         job_id
     }
 
@@ -2512,11 +2612,11 @@ impl McpSession {
         if self.max_completed_jobs == 0 {
             return;
         }
-        let mut jobs = self.jobs.lock().expect("jobs table poisoned");
+        let mut jobs = lock_unpoisoned(&self.jobs);
         let mut terminal: Vec<(Instant, String)> = jobs
             .values()
             .filter_map(|j| {
-                let j = j.lock().expect("job record poisoned");
+                let j = lock_unpoisoned(j);
                 j.finished
                     .filter(|_| j.state != JobState::Running)
                     .map(|f| (f, j.id.clone()))
@@ -2527,7 +2627,7 @@ impl McpSession {
         }
         terminal.sort_by_key(|(finished, _)| *finished);
         let evict = terminal.len() - self.max_completed_jobs;
-        let mut evicted = self.evicted.lock().expect("evicted ids poisoned");
+        let mut evicted = lock_unpoisoned(&self.evicted);
         for (_, id) in terminal.into_iter().take(evict) {
             jobs.remove(&id);
             evicted.push_back(id);
@@ -2573,7 +2673,7 @@ impl McpSession {
         argv: Vec<String>,
         scope: CallScope,
     ) -> Result<String, McpCommandError> {
-        let mut jobs = self.jobs.lock().expect("jobs table poisoned");
+        let mut jobs = lock_unpoisoned(&self.jobs);
         self.admit(&jobs, 1)?;
         let n = self.job_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let job_id = crate::instance_ids::job_id(name, n, &self.instance);
@@ -2622,7 +2722,7 @@ impl McpSession {
     ) -> Result<Vec<String>, McpCommandError> {
         match scope {
             CallScope::Templates(rrids) if rrids.len() > 1 => {
-                let mut jobs = self.jobs.lock().expect("jobs table poisoned");
+                let mut jobs = lock_unpoisoned(&self.jobs);
                 self.admit(&jobs, rrids.len())?;
                 Ok(rrids
                     .into_iter()
@@ -2680,11 +2780,9 @@ impl McpSession {
     /// Return a view of every job started in this session.
     #[must_use]
     pub fn job_list(&self) -> Vec<JobView> {
-        self.jobs
-            .lock()
-            .expect("jobs table poisoned")
+        lock_unpoisoned(&self.jobs)
             .values()
-            .map(|j| Self::view(&j.lock().expect("job record poisoned")))
+            .map(|j| Self::view(&lock_unpoisoned(j)))
             .collect()
     }
 
@@ -2706,7 +2804,7 @@ impl McpSession {
     ) -> Result<JobView, McpCommandError> {
         let job = self.job(job_id)?;
         wait_terminal(&job, budget).await;
-        Ok(Self::view(&job.lock().expect("job record poisoned")))
+        Ok(Self::view(&lock_unpoisoned(&job)))
     }
 
     /// Return a finished job's stdout, first parking up to `budget` for the job
@@ -2730,7 +2828,7 @@ impl McpSession {
     ) -> Result<String, McpCommandError> {
         let job = self.job(job_id)?;
         wait_terminal(&job, budget).await;
-        result_of(job_id, &job.lock().expect("job record poisoned"))
+        result_of(job_id, &lock_unpoisoned(&job))
     }
 
     /// Cancel a running job; error if the id is unknown.
@@ -2823,7 +2921,7 @@ impl McpSession {
     /// The job's state when it was no longer running.
     async fn stop_job(&self, job: &StdMutex<Job>, grace: Duration) -> Result<Stopped, JobState> {
         let (handle, token, command, scope, dispatched, started, finished) = {
-            let mut j = job.lock().expect("job record poisoned");
+            let mut j = lock_unpoisoned(job);
             if j.state != JobState::Running {
                 return Err(j.state);
             }
@@ -2884,6 +2982,30 @@ impl McpSession {
     /// Per template it only releases the group's own held locks — no
     /// disconnect, no pool release, no history row.
     async fn unlock_after_abort(&self, scope: &CallScope, budget: Duration) -> AbortUnlock {
+        self.release_own_locks(scope, budget, Holds::Retake).await
+    }
+
+    /// The forced-abort release for a dispatch that panicked, run under the
+    /// panicked call's own holds so a queued successor cannot lock first.
+    ///
+    /// Only an exclusive hold covers the unscoped fallback; a scoped one covers
+    /// its own template, and a session-level one no template at all.
+    async fn release_after_panic(&self, scope: &CallScope, exclusive: bool) -> AbortUnlock {
+        if !exclusive && !matches!(scope, CallScope::Templates(_)) {
+            return AbortUnlock::default();
+        }
+        self.release_own_locks(scope, ABORT_UNLOCK_BUDGET, Holds::Held)
+            .await
+    }
+
+    /// [`unlock_after_abort`](Self::unlock_after_abort)'s pass, taking each
+    /// template's holds itself or running under the caller's.
+    async fn release_own_locks(
+        &self,
+        scope: &CallScope,
+        budget: Duration,
+        holds: Holds,
+    ) -> AbortUnlock {
         let mut summary = AbortUnlock::default();
         // Armed before the first await: the preamble takes the session mutex,
         // which an exclusive dispatch holds for minutes, so it must be inside
@@ -2905,6 +3027,11 @@ impl McpSession {
         let preamble = async {
             let mut session = self.session.lock().await;
             session.release_active_guard();
+            if holds == Holds::Held {
+                // A panicked exclusive dispatch never restored what it installed.
+                session.set_cancel_token(CancellationToken::new());
+                session.display = capture::discard_display();
+            }
             let session_user = session.config.session_user.clone();
             match scope {
                 // An explicit RRID scope names templates in the registry; the
@@ -2972,7 +3099,13 @@ impl McpSession {
 
         for rrid in targets {
             let left = deadline.saturating_duration_since(Instant::now());
-            match tokio::time::timeout(left, self.unlock_template(&rrid)).await {
+            let unlock = async {
+                match holds {
+                    Holds::Retake => self.unlock_template(&rrid).await,
+                    Holds::Held => self.unlock_template_held(&rrid).await,
+                }
+            };
+            match tokio::time::timeout(left, unlock).await {
                 Ok(outcomes) => summary.absorb(outcomes),
                 Err(_) => {
                     tracing::warn!(rrid = %rrid, ?budget, "post-abort unlock timed out");
@@ -3005,7 +3138,12 @@ impl McpSession {
         let _holds = Caller::current_or("job_cancel")
             .scope(self.scoped_lock(Some(rrid)))
             .await;
+        self.unlock_template_held(rrid).await
+    }
 
+    /// [`unlock_template`](Self::unlock_template) under holds the caller
+    /// already took.
+    async fn unlock_template_held(&self, rrid: &str) -> BTreeMap<String, LockOutcome> {
         // The preamble already dropped any guard the aborted dispatch left.
         let entry = self.session.lock().await.templates.handle(rrid);
         // Unloaded since the job was minted: nothing of ours to release.
@@ -3021,17 +3159,13 @@ impl McpSession {
     /// Look up a job record by id, or the refusal naming why it is not here:
     /// another instance's, evicted, or `"no such job"`.
     fn job(&self, job_id: &str) -> Result<Arc<StdMutex<Job>>, McpCommandError> {
-        let jobs = self.jobs.lock().expect("jobs table poisoned");
+        let jobs = lock_unpoisoned(&self.jobs);
         jobs.get(job_id).cloned().ok_or_else(|| McpCommandError {
             stdout: String::new(),
             stderr: crate::instance_ids::unknown_job(
                 job_id,
                 &self.instance,
-                self.evicted
-                    .lock()
-                    .expect("evicted ids poisoned")
-                    .iter()
-                    .any(|id| id == job_id),
+                lock_unpoisoned(&self.evicted).iter().any(|id| id == job_id),
                 self.max_completed_jobs,
             ),
             exit_code: 1,
@@ -3322,7 +3456,7 @@ mod tests {
     use mtui_hosts::{MockConnection, MockSftpOp, TARGET_LOCK_PATH};
 
     use super::*;
-    use crate::testkit::{Probe, registry_with, test_config};
+    use crate::testkit::{PANIC_MARKER, Probe, registry_with, test_config};
 
     fn session(config: Config) -> Arc<McpSession> {
         McpSession::new(config)
@@ -9303,6 +9437,401 @@ mod tests {
             err.stderr
         );
         assert!(sess.session().lock().await.templates.is_empty());
+    }
+
+    // ---- a panicking dispatch (#998) ---------------------------------------- //
+
+    /// Takes the group's operation lock, waits for a permit when given one,
+    /// then panics with [`PANIC_MARKER`].
+    struct LockAndPanic {
+        gate: Option<Arc<tokio::sync::Semaphore>>,
+    }
+
+    #[async_trait::async_trait]
+    impl mtui_core::Command for LockAndPanic {
+        fn name(&self) -> &'static str {
+            "lock_and_panic_probe"
+        }
+        fn scope(&self) -> mtui_core::Scope {
+            mtui_core::Scope::Fanout
+        }
+        async fn call(
+            &self,
+            session: &mut Session,
+            _args: &clap::ArgMatches,
+        ) -> mtui_core::CommandResult {
+            session.targets_mut().lock("", None).await;
+            if let Some(gate) = &self.gate {
+                let _permit = gate.acquire().await.expect("gate not closed");
+            }
+            panic!("{PANIC_MARKER} under the operation lock");
+        }
+    }
+
+    /// The exclusive lockfile creates and removals on `mock`, in order.
+    fn lock_ops(mock: &MockConnection) -> Vec<&'static str> {
+        mock.sftp_ops()
+            .iter()
+            .filter_map(|op| match op {
+                MockSftpOp::Write {
+                    path,
+                    exclusive: true,
+                } if path == &PathBuf::from(TARGET_LOCK_PATH) => Some("lock"),
+                MockSftpOp::Remove(path) if path == &PathBuf::from(TARGET_LOCK_PATH) => {
+                    Some("unlock")
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_panicking_forked_dispatch_fails_the_call_without_echoing_the_payload() {
+        let sess = session(test_config());
+        let registry = registry_with(Probe::panicking("panic_probe").session_level());
+
+        let err = sess
+            .run_command(&registry, "panic_probe", &[])
+            .await
+            .expect_err("a panicked call fails");
+
+        assert!(
+            err.stderr.starts_with(&format!(
+                "internal error: `panic_probe` panicked at {}:",
+                file!().replace("session.rs", "testkit.rs")
+            )),
+            "{err:?}"
+        );
+        assert!(
+            err.stderr
+                .ends_with("Check the hosts with `list_locks` before retrying"),
+            "{err:?}"
+        );
+        assert!(!err.to_string().contains(PANIC_MARKER), "{err:?}");
+        assert_eq!(err.exit_code, 1);
+        sess.run_command(&registry, "whoami", &[])
+            .await
+            .expect("the session still serves calls");
+    }
+
+    #[tokio::test]
+    async fn a_panicking_exclusive_dispatch_frees_the_session_and_its_template() {
+        let sess = session(test_config());
+        load_with_hosts(
+            &sess,
+            LOCK_RRID_A,
+            &[("host-alpha", MockConnection::new("host-alpha"))],
+        )
+        .await;
+        load_with_hosts(
+            &sess,
+            LOCK_RRID_B,
+            &[("host-beta", MockConnection::new("host-beta"))],
+        )
+        .await;
+        let registry = registry_with(Probe::panicking("panic_probe"));
+
+        // A fan-out over two templates takes the exclusive path.
+        let err = sess
+            .run_command(&registry, "panic_probe", &[])
+            .await
+            .expect_err("a panicked call fails");
+        assert!(err.stderr.contains("`panic_probe` panicked"), "{err:?}");
+
+        let argv = ["-T".to_owned(), LOCK_RRID_A.to_owned()];
+        let out = sess
+            .run_command(&registry, "list_hosts", &argv)
+            .await
+            .expect("the panicked call left no guard on the template");
+        assert!(out.contains("host-alpha"), "{out}");
+    }
+
+    /// Installs a display the test can see dropped, then panics, as a dispatch
+    /// that dies before restoring the canonical display would.
+    struct SwapDisplayAndPanic {
+        tracker: Arc<()>,
+    }
+
+    /// A sink that keeps its tracker alive for as long as a display holds it.
+    struct Tracked(#[allow(dead_code)] Arc<()>);
+
+    impl std::io::Write for Tracked {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl mtui_core::Command for SwapDisplayAndPanic {
+        fn name(&self) -> &'static str {
+            "swap_display_probe"
+        }
+        fn scope(&self) -> mtui_core::Scope {
+            mtui_core::Scope::Fanout
+        }
+        async fn call(
+            &self,
+            session: &mut Session,
+            _args: &clap::ArgMatches,
+        ) -> mtui_core::CommandResult {
+            session.display = CommandPromptDisplay::with_sink(
+                Box::new(Tracked(Arc::clone(&self.tracker))),
+                ColorMode::Never,
+            );
+            panic!("{PANIC_MARKER} with the display swapped");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panicking_exclusive_dispatch_leaves_the_canonical_display_on_the_discard_sink() {
+        let sess = session(test_config());
+        load_with_hosts(
+            &sess,
+            LOCK_RRID_A,
+            &[("host-alpha", MockConnection::new("host-alpha"))],
+        )
+        .await;
+        load_with_hosts(
+            &sess,
+            LOCK_RRID_B,
+            &[("host-beta", MockConnection::new("host-beta"))],
+        )
+        .await;
+        let tracker = Arc::new(());
+        let registry = Arc::new({
+            let mut registry = register_all();
+            registry.register(Arc::new(SwapDisplayAndPanic {
+                tracker: Arc::clone(&tracker),
+            }));
+            registry
+        });
+
+        // The test's and the probe's own handles.
+        let held = Arc::strong_count(&tracker);
+
+        // A fan-out over two templates takes the exclusive path.
+        let err = sess
+            .run_command(&registry, "swap_display_probe", &[])
+            .await
+            .expect_err("a panicked call fails");
+        assert!(
+            err.stderr.contains("`swap_display_probe` panicked"),
+            "{err:?}"
+        );
+        // Exclusive too; its own verdict is beside the point.
+        let _ = sess
+            .run_command(&registry, "set_log_level", &["warning".to_owned()])
+            .await;
+
+        assert_eq!(
+            Arc::strong_count(&tracker),
+            held,
+            "the canonical display still holds what the dead call installed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_panic_under_the_operation_lock_releases_it_and_names_the_host() {
+        let alpha = MockConnection::new("host-alpha");
+        let sess = session(Config::default());
+        load_with_hosts(&sess, LOCK_RRID_A, &[("host-alpha", alpha.clone())]).await;
+        let registry = Arc::new({
+            let mut registry = register_all();
+            registry.register(Arc::new(LockAndPanic { gate: None }));
+            registry
+        });
+
+        let err = sess
+            .run_command(&registry, "lock_and_panic_probe", &[])
+            .await
+            .expect_err("a panicked call fails");
+
+        assert_eq!(lock_ops(&alpha), ["lock", "unlock"], "{err:?}");
+        assert!(!still_locked(&alpha));
+        assert!(err.stderr.contains("(unlocked: host-alpha)"), "{err:?}");
+        assert!(!err.to_string().contains(PANIC_MARKER), "{err:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_post_panic_release_runs_before_a_queued_successor_locks() {
+        let alpha = MockConnection::new("host-alpha");
+        let sess = session(Config::default());
+        load_with_hosts(&sess, LOCK_RRID_A, &[("host-alpha", alpha.clone())]).await;
+        let panic_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let park_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let registry = Arc::new({
+            let mut registry = register_all();
+            registry.register(Arc::new(LockAndPanic {
+                gate: Some(Arc::clone(&panic_gate)),
+            }));
+            registry.register(Arc::new(LockAndPark::new(Park::Gate(Arc::clone(
+                &park_gate,
+            )))));
+            registry
+        });
+
+        let panicking = tokio::spawn({
+            let (sess, registry) = (Arc::clone(&sess), Arc::clone(&registry));
+            async move {
+                sess.run_command(&registry, "lock_and_panic_probe", &[])
+                    .await
+            }
+        });
+        await_locked(&alpha, "the panicking call").await;
+        let successor = tokio::spawn({
+            let (sess, registry) = (Arc::clone(&sess), Arc::clone(&registry));
+            async move {
+                Caller::tool("lock_and_park_probe")
+                    .scope(sess.run_command(&registry, "lock_and_park_probe", &[]))
+                    .await
+            }
+        });
+        let queued = |r: &serde_json::Value| {
+            r["tool"] == "lock_and_park_probe" && r["state"] == "waiting_template"
+        };
+        await_lock_row(&sess, queued).await;
+        // Holding the session parks the post-panic release in its preamble: the
+        // successor must still be queued then, not running ahead of it.
+        let parked = sess.session().lock().await;
+        panic_gate.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            sess.lock_view()
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(queued)),
+            "the successor ran before the release: {}",
+            sess.lock_view()
+        );
+        drop(parked);
+
+        let err = panicking
+            .await
+            .expect("contained")
+            .expect_err("a panicked call fails");
+        assert!(err.stderr.contains("(unlocked: host-alpha)"), "{err:?}");
+        for _ in 0..400 {
+            if lock_ops(&alpha).len() == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(lock_ops(&alpha), ["lock", "unlock", "lock"]);
+        assert!(still_locked(&alpha), "the successor's lock survives");
+
+        park_gate.add_permits(1);
+        successor
+            .await
+            .expect("no panic")
+            .expect("the successor runs to completion");
+    }
+
+    #[tokio::test]
+    async fn a_panicking_job_ends_failed_wakes_waiters_and_frees_its_slot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let audit = dir.path().join("audit.jsonl");
+        let mut config = test_config();
+        config.mcp_max_active_jobs = 1;
+        config.mcp_audit_log = Some(audit.clone());
+        let sess = session(config);
+        // Panics before the dispatch, so only the worker's own containment sees it.
+        let registry = registry_with(Probe::panicking_before_dispatch("panic_probe"));
+
+        let id = sess
+            .start_job(Arc::clone(&registry), "panic_probe", Vec::new())
+            .expect("admitted");
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            sess.job_result_wait(&id, Duration::from_secs(60)),
+        )
+        .await
+        .expect("the waiter is woken")
+        .expect_err("the job failed");
+
+        assert!(
+            err.stderr
+                .starts_with("internal error: `panic_probe` panicked at"),
+            "{err:?}"
+        );
+        assert!(!err.to_string().contains(PANIC_MARKER), "{err:?}");
+        let view = sess
+            .job_status_wait(&id, Duration::ZERO)
+            .await
+            .expect("known");
+        assert_eq!(view.state, JobState::Failed);
+        sess.start_job(registry, "whoami", Vec::new())
+            .expect("the slot was freed");
+
+        let mut terminal = None;
+        for _ in 0..400 {
+            terminal = std::fs::read_to_string(&audit)
+                .unwrap_or_default()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("json"))
+                .find(|r| r["event"] == "terminal" && r["job_id"] == id.as_str());
+            if terminal.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let terminal = terminal.expect("the job's terminal record");
+        assert_eq!(terminal["outcome"], "panic", "{terminal}");
+        assert_eq!(terminal["job_state"], "failed", "{terminal}");
+        assert!(!terminal.to_string().contains(PANIC_MARKER), "{terminal}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_shutdown_skips_the_post_panic_release() {
+        let alpha = MockConnection::new("host-alpha");
+        let sess = session(Config::default());
+        load_with_hosts(&sess, LOCK_RRID_A, &[("host-alpha", alpha.clone())]).await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let registry = Arc::new({
+            let mut registry = register_all();
+            registry.register(Arc::new(LockAndPanic {
+                gate: Some(Arc::clone(&gate)),
+            }));
+            registry
+        });
+
+        let call = tokio::spawn({
+            let (sess, registry) = (Arc::clone(&sess), Arc::clone(&registry));
+            async move {
+                sess.run_command(&registry, "lock_and_panic_probe", &[])
+                    .await
+            }
+        });
+        await_locked(&alpha, "the panicking call").await;
+        sess.begin_shutdown(Duration::from_secs(1));
+        gate.add_permits(1);
+
+        let err = call
+            .await
+            .expect("contained")
+            .expect_err("a panicked call fails");
+        assert!(
+            err.stderr.contains("`lock_and_panic_probe` panicked"),
+            "{err:?}"
+        );
+        assert!(!err.stderr.contains("unlocked:"), "{err:?}");
+        assert_eq!(lock_ops(&alpha), ["lock"], "the teardown releases it");
+    }
+
+    #[test]
+    fn a_poisoned_jobs_table_is_still_usable() {
+        let sess = session(test_config());
+        let poisoner = Arc::clone(&sess);
+        std::thread::spawn(move || {
+            let _held = poisoner.jobs.lock().unwrap();
+            panic!("{PANIC_MARKER} holding the jobs table");
+        })
+        .join()
+        .expect_err("the thread panicked");
+        assert!(sess.jobs.is_poisoned(), "fixture: poisoned");
+
+        assert!(sess.job_list().is_empty());
     }
 }
 

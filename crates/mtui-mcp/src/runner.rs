@@ -42,6 +42,7 @@ use crate::session::McpSession;
 /// disconnect / Ctrl-C (treated as a clean exit), or — under `--transport http` —
 /// if the listener cannot bind `--host`/`--port`.
 pub async fn run() -> anyhow::Result<()> {
+    crate::panic_guard::install_hook();
     let args = McpArgs::parse();
     let _ = mtui_core::Instance::current();
 
@@ -219,14 +220,15 @@ impl Signals {
     /// both read.
     fn forward(mut self) -> tokio::sync::mpsc::UnboundedReceiver<&'static str> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(async move {
+        // Fatal: without it no signal would ever reach the shutdown.
+        tokio::spawn(crate::panic_guard::fatal("signal forwarder", async move {
             loop {
                 let name = self.recv().await;
                 if tx.send(name).is_err() {
                     return;
                 }
             }
-        });
+        }));
         rx
     }
 }

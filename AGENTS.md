@@ -246,6 +246,9 @@ next actionable task before working on a subsystem.
   The `mtui-mcp` shutdown is the third producer: it cancels every running job
   and call of every session, then tears them down, skipping
   `unlock_after_abort` because that teardown releases the same locks.
+  A tool call that panics is contained and treated as a forced abort, but its
+  release runs under the panicked call's own holds, before they drop, so a
+  queued successor never loses its lock to it.
   A new interrupt hook belongs on this seam,
   never on its own `tokio::signal::ctrl_c` — the REPL arms SIGINT process-wide
   from the first prompt onward (startup seeding is still outside that window),

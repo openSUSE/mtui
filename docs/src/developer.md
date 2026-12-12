@@ -288,6 +288,13 @@ lock, and the response envelope. The `report_*` tools refuse cleanly with a
 "no report document loaded" message until a `load_template` call has run, which is the
 correct refusal path.
 
+Release builds unwind on a panic (no `panic = "abort"` in `[profile.release]`)
+so the server can contain one to the tool call that raised it
+([A call that panics](mcp.md#a-call-that-panics)); a `compile_error!` in
+`mtui-mcp` and a test on the root `Cargo.toml` keep it that way. A release `mtui`
+REPL still aborts: its panic hook calls `std::process::abort` after the default
+report (debug builds unwind, as before).
+
 Common issues:
 
 - **A new command is missing from the tool surface** — check `MCP_DENYLIST`; if it

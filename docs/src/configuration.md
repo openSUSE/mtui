@@ -265,7 +265,7 @@ Remote-lock behaviour on target hosts, so concurrent testers can share a fleet.
 |-----|------|---------|---------|
 | `reap_stale` | bool | `true` | On connect, force-remove a pre-existing operation lock older than `stale_age`, regardless of owner. |
 | `stale_age` | seconds | `86400` | Age beyond which an operation lock is stale and reapable. `0` disables reaping. |
-| `pool_reap_stale` | bool | `true` | On a pool claim attempt, force-remove a pre-existing pool claim older than `pool_stale_age`, regardless of owner. The only automatic recovery for a claim orphaned by an uncatchable exit (SIGKILL/panic/power loss). |
+| `pool_reap_stale` | bool | `true` | On a pool claim attempt, force-remove a pre-existing pool claim older than `pool_stale_age`, regardless of owner. The only automatic recovery for a claim orphaned by an uncatchable exit (SIGKILL, an `mtui` panic, power loss). |
 | `pool_stale_age` | seconds | `86400` | Age beyond which a pool claim is stale and reapable. `0` disables pool-claim reaping. |
 | `pi_autolock` | bool | `true` | When testing a Product Increment (PI), lock each refhost as it connects while the report is loaded, released on unload/quit. |
 | `wait` | seconds | `0` | Queueing budget for pool arbitration: `0` fails fast on a busy host. It also applies when an operation-lock create loses a race to another tester; a host already held by someone else when `install`/`update` probe it is refused at once. |
