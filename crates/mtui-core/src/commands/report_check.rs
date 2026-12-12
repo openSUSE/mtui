@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -104,7 +105,7 @@ pub enum ReportCheckError {
 enum NotCompared {
     /// On the server copy, they carry no seal.
     ServerCopy,
-    /// Their hosts have no command log in this session.
+    /// Their hosts have no command log, live or kept.
     NoSessionLog,
     /// No block of the host matches its log.
     OtherSession,
@@ -120,11 +121,11 @@ impl NotCompared {
                  cannot tell them from what ran"
             }
             Self::NoSessionLog => {
-                "their hosts have no command log in this session, so what ran is unknown"
+                "their hosts have no command log, in this session or kept from an earlier one, \
+                 so what ran is unknown"
             }
             Self::OtherSession => {
-                "the host's log does not hold these entries; it was restarted or the blocks are \
-                 from another session"
+                "none of the host's logs, this session's or kept ones, holds these entries"
             }
             Self::UnknownHost => "their hosts are unknown to this template",
         }
@@ -135,17 +136,16 @@ impl NotCompared {
         match self {
             Self::ServerCopy => format!(
                 "{host}: {n} quoted block(s) carry no seal (written by an older mtui, or typed), \
-                 so the server copy cannot tell them from what ran; check --source local in the \
-                 session that ran them"
+                 so the server copy cannot tell them from what ran; check --source local where \
+                 they were run"
             ),
             Self::NoSessionLog => format!(
-                "{host}: the host has no command log in this session, so its {n} quoted \
-                 block(s) cannot be compared with what ran"
+                "{host}: the host has no command log, in this session or kept from an earlier \
+                 one, so its {n} quoted block(s) cannot be compared with what ran"
             ),
             Self::OtherSession => format!(
-                "{host}: the host's log holds none of its {n} quoted block(s), as after a \
-                 restart or for blocks from another session, so they cannot be compared with \
-                 what ran"
+                "{host}: none of the host's logs, this session's or kept ones, holds any of its \
+                 {n} quoted block(s), so they cannot be compared with what ran"
             ),
             Self::UnknownHost => format!(
                 "{host}: the host is unknown to this template (never attached, no retained \
@@ -163,6 +163,9 @@ struct LogBlocks {
     quoted: usize,
     sealed: usize,
     compared: usize,
+    /// Of `compared`, the blocks matched in a log kept from an earlier host
+    /// generation or session.
+    from_kept: usize,
     not_compared: usize,
     reasons: BTreeSet<NotCompared>,
 }
@@ -236,7 +239,7 @@ impl Command for ReportCheck {
                 .help(
                     "print one JSON object {ok, errors, warnings, notes, id, source, workflow, \
                      verdict, etag, dirty, log_blocks: {quoted, sealed, compared, \
-                     not_compared, reasons}, gap_reasons: {stated, checked, not_checked: \
+                     from_kept, not_compared, reasons}, gap_reasons: {stated, checked, not_checked: \
                      [{slot, why}]}, not_evaluated: [code], listed, omitted: {errors, warnings, notes}, findings: [{code, \
                      severity, pointer, message}]} for one template, at most 50 findings \
                      listed, errors first: with --json the command never fans out, so \
@@ -589,12 +592,13 @@ fn local_check(
 /// The hosts whose blocks the protocol compared.
 type Compared = BTreeSet<String>;
 
-/// Compares every quoted block with the entry of the loaded template's
-/// command protocol it names. The protocol lives in memory, so after a
-/// restart a host's log is empty or holds other commands: a host with an
-/// empty log, or whose log matches none of its blocks, is not compared and
-/// is one `log-unverified` warning. A host that matches one block has every
-/// block judged, a block with a broken seal aside; those hosts come third.
+/// Compares every quoted block with the entry it names in the host's live
+/// log or, failing that, in one of its kept logs, newest first. A host with
+/// no log, or whose logs match none of its blocks, is not compared and is one
+/// `log-unverified` warning. A host that matches one block has every block
+/// judged, a block with a broken seal aside, one no log holds against the
+/// host's live log (its newest kept one when it is not attached); those hosts
+/// come third.
 fn protocol_findings(
     session: &Session,
     doc: &ReportDocument,
@@ -619,7 +623,7 @@ fn protocol_findings(
     let mut builds: BTreeMap<&str, Vec<Option<Build>>> = BTreeMap::new();
     let mut by_host: BTreeMap<&str, Vec<&QuotedBlock>> = BTreeMap::new();
     let mut skipped: BTreeMap<(&str, NotCompared), Vec<&QuotedBlock>> = BTreeMap::new();
-    let mut marked: BTreeSet<(&str, usize)> = BTreeSet::new();
+    let mut marked: BTreeSet<(&str, usize, *const HostLog)> = BTreeSet::new();
     let mut compared = BTreeSet::new();
     for b in &quoted {
         // The lint reported it; it is judged by its seal, as on the server copy.
@@ -635,7 +639,9 @@ fn protocol_findings(
             // No host at all yet: nothing to tell a forged header from.
             None if logs.is_empty() => (b.host.as_str(), NotCompared::NoSessionLog),
             None => (b.host.as_str(), NotCompared::UnknownHost),
-            Some((host, log)) if log.is_empty() => (host.as_str(), NotCompared::NoSessionLog),
+            Some((host, gens)) if gens.iter().all(|(log, _)| log.is_empty()) => {
+                (host.as_str(), NotCompared::NoSessionLog)
+            }
             Some((host, _)) => {
                 by_host.entry(host).or_default().push(b);
                 continue;
@@ -644,34 +650,41 @@ fn protocol_findings(
         skipped.entry((host, reason)).or_default().push(b);
     }
     for (host, mine) in by_host {
-        let log = &logs[host];
-        let judged: Vec<_> = mine
+        let gens = &logs[host];
+        // The first log, live before kept and newer before older, that holds
+        // the block as quoted.
+        let hits: Vec<_> = mine
             .iter()
             .map(|b| {
-                let entry = log.get(b.entry - 1);
-                (
-                    b,
-                    entry.map(|e| (compare_quote(&b.host, b.entry, &b.body, e), e)),
-                )
+                gens.iter().find(|(log, _)| {
+                    log.get(b.entry - 1).is_some_and(|e| {
+                        matches!(compare_quote(&b.host, b.entry, &b.body, e), Quote::Matches)
+                    })
+                })
             })
             .collect();
-        if !judged
-            .iter()
-            .any(|(_, j)| matches!(j, Some((Quote::Matches, _))))
-        {
+        if hits.iter().all(Option::is_none) {
             skipped.insert((host, NotCompared::OtherSession), mine);
             continue;
         }
         blocks.compared += mine.len();
         compared.insert(host.to_owned());
-        for (b, judgement) in judged {
-            let build =
-                matches!(judgement, Some((Quote::Matches, _))).then(|| log.build_of(b.entry - 1));
-            if build.is_some() && marked.insert((host, b.entry)) {
-                findings.extend(mark_finding(b, log));
-                findings.extend(vacuous_finding(b, log));
+        // A block no log holds is judged against the one the host quotes now.
+        let (current, current_kept) = &gens[0];
+        for (b, hit) in mine.into_iter().zip(hits) {
+            if let Some((log, kept)) = hit {
+                blocks.from_kept += usize::from(*kept);
+                if marked.insert((host, b.entry, Arc::as_ptr(log))) {
+                    findings.extend(mark_finding(b, log));
+                    findings.extend(vacuous_finding(b, log));
+                }
+                builds
+                    .entry(b.pointer.as_str())
+                    .or_default()
+                    .push(Some(log.build_of(b.entry - 1)));
+                continue;
             }
-            builds.entry(b.pointer.as_str()).or_default().push(build);
+            builds.entry(b.pointer.as_str()).or_default().push(None);
             let mismatch = |why: String| {
                 Finding::new(
                     FindingCode::LogMismatch,
@@ -679,20 +692,27 @@ fn protocol_findings(
                     format!("{} entry {}: {why}", b.host, b.entry),
                 )
             };
-            match judgement {
-                None => findings.push(Finding::new(
+            let Some(entry) = current.get(b.entry - 1) else {
+                findings.push(Finding::new(
                     FindingCode::LogUnverified,
                     b.pointer.clone(),
                     format!(
-                        "{} entry {}: this session's protocol holds {} entries for the host; \
-                         quote it again from this session's protocol",
+                        "{} entry {}: {} holds {} entries; quote the entry again from it",
                         b.host,
                         b.entry,
-                        log.len()
+                        if *current_kept {
+                            "the newest log kept for the host"
+                        } else {
+                            "the host's log in this session"
+                        },
+                        current.len()
                     ),
-                )),
-                Some((Quote::Matches, _)) => {}
-                Some((Quote::NothingRun, _)) => findings.push(Finding::new(
+                ));
+                continue;
+            };
+            match compare_quote(&b.host, b.entry, &b.body, entry) {
+                Quote::Matches => {}
+                Quote::NothingRun => findings.push(Finding::new(
                     FindingCode::LogUnverified,
                     b.pointer.clone(),
                     format!(
@@ -701,11 +721,11 @@ fn protocol_findings(
                         b.host, b.entry
                     ),
                 )),
-                Some((Quote::OtherCommand, _)) => findings.push(mismatch(
+                Quote::OtherCommand => findings.push(mismatch(
                     "the quoted command differs from the one the command protocol records there"
                         .to_owned(),
                 )),
-                Some((Quote::Differs, entry)) => findings.push(mismatch(format!(
+                Quote::Differs => findings.push(mismatch(format!(
                     "the quoted output, exit code, runtime or start time differ from the command \
                      protocol, which records exit code {}",
                     entry.exitcode
@@ -1664,13 +1684,13 @@ mod tests {
                 "message": format!(
                     "{HOST}: 4 quoted block(s) carry no seal (written by an older mtui, or \
                      typed), so the server copy cannot tell them from what ran; check --source \
-                     local in the session that ran them"
+                     local where they were run"
                 ),
             }])
         );
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 4, "sealed": 0, "compared": 0, "not_compared": 4, "reasons": ["server-copy"]})
+            json!({"quoted": 4, "sealed": 0, "compared": 0, "from_kept": 0, "not_compared": 4, "reasons": ["server-copy"]})
         );
     }
 
@@ -1720,7 +1740,7 @@ mod tests {
         );
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 4, "sealed": 2, "compared": 2, "not_compared": 2, "reasons": ["server-copy"]})
+            json!({"quoted": 4, "sealed": 2, "compared": 2, "from_kept": 0, "not_compared": 2, "reasons": ["server-copy"]})
         );
     }
 
@@ -1745,7 +1765,7 @@ mod tests {
         assert_eq!(out["findings"][0]["code"], "log-mismatch", "{out}");
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 4, "sealed": 0, "compared": 1, "not_compared": 3, "reasons": ["server-copy"]})
+            json!({"quoted": 4, "sealed": 0, "compared": 1, "from_kept": 0, "not_compared": 3, "reasons": ["server-copy"]})
         );
     }
 
@@ -1794,7 +1814,7 @@ mod tests {
         );
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 4, "sealed": 3, "compared": 3, "not_compared": 1, "reasons": ["server-copy"]})
+            json!({"quoted": 4, "sealed": 3, "compared": 3, "from_kept": 0, "not_compared": 1, "reasons": ["server-copy"]})
         );
 
         let (mut s, buf, _wd) = session_with_protocol(&v).await;
@@ -2325,7 +2345,7 @@ mod tests {
         assert_eq!(out["findings"], json!([]), "{out}");
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 4, "sealed": 0, "compared": 4, "not_compared": 0, "reasons": []})
+            json!({"quoted": 4, "sealed": 0, "compared": 4, "from_kept": 0, "not_compared": 0, "reasons": []})
         );
     }
 
@@ -2438,7 +2458,7 @@ mod tests {
         assert!(!codes.iter().any(|c| *c == "log-unverified"), "{out}");
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 4, "sealed": 0, "compared": 4, "not_compared": 0, "reasons": []})
+            json!({"quoted": 4, "sealed": 0, "compared": 4, "from_kept": 0, "not_compared": 0, "reasons": []})
         );
     }
 
@@ -3476,8 +3496,8 @@ mod tests {
                 "severity": "warning",
                 "pointer": "/testing/regression/comment",
                 "message": format!(
-                    "{HOST} entry 9: this session's protocol holds 4 entries for the host; \
-                     quote it again from this session's protocol"
+                    "{HOST} entry 9: the host's log in this session holds 4 entries; quote the \
+                     entry again from it"
                 ),
             }]),
             "{out}"
@@ -3514,7 +3534,7 @@ mod tests {
         );
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 4, "sealed": 0, "compared": 4, "not_compared": 0, "reasons": []})
+            json!({"quoted": 4, "sealed": 0, "compared": 4, "from_kept": 0, "not_compared": 0, "reasons": []})
         );
     }
 
@@ -3564,15 +3584,15 @@ mod tests {
                 "severity": "warning",
                 "pointer": "/testing/regression/comment",
                 "message": format!(
-                    "{HOST}: the host has no command log in this session, so its 4 quoted \
-                     block(s) cannot be compared with what ran"
+                    "{HOST}: the host has no command log, in this session or kept from an \
+                     earlier one, so its 4 quoted block(s) cannot be compared with what ran"
                 ),
             }]),
             "{out}"
         );
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 4, "sealed": 0, "compared": 0, "not_compared": 4, "reasons": ["no-session-log"]})
+            json!({"quoted": 4, "sealed": 0, "compared": 0, "from_kept": 0, "not_compared": 4, "reasons": ["no-session-log"]})
         );
         let (mut s, buf, _wd) = session_with_log(&finished_manual(), Vec::new()).await;
         run(&mut s, &[]).await.unwrap();
@@ -3581,7 +3601,8 @@ mod tests {
             out.lines().nth(1),
             Some(
                 "note: 4 of 4 log-referenced blocks not compared with the command protocol: \
-                 their hosts have no command log in this session, so what ran is unknown"
+                 their hosts have no command log, in this session or kept from an earlier \
+                 one, so what ran is unknown"
             ),
             "{out}"
         );
@@ -3606,16 +3627,15 @@ mod tests {
                 "severity": "warning",
                 "pointer": "/testing/regression/comment",
                 "message": format!(
-                    "{HOST}: the host's log holds none of its 4 quoted block(s), as after a \
-                     restart or for blocks from another session, so they cannot be compared \
-                     with what ran"
+                    "{HOST}: none of the host's logs, this session's or kept ones, holds any \
+                     of its 4 quoted block(s), so they cannot be compared with what ran"
                 ),
             }]),
             "{out}"
         );
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 4, "sealed": 0, "compared": 0, "not_compared": 4, "reasons": ["other-session"]})
+            json!({"quoted": 4, "sealed": 0, "compared": 0, "from_kept": 0, "not_compared": 4, "reasons": ["other-session"]})
         );
         let (mut s, buf, _wd) =
             session_with_log(&finished_manual(), protocol()[..1].to_vec()).await;
@@ -3662,7 +3682,7 @@ mod tests {
         );
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 4, "sealed": 0, "compared": 0, "not_compared": 4, "reasons": ["unknown-host"]})
+            json!({"quoted": 4, "sealed": 0, "compared": 0, "from_kept": 0, "not_compared": 4, "reasons": ["unknown-host"]})
         );
     }
 
@@ -3686,14 +3706,14 @@ mod tests {
         assert_eq!(
             out["findings"][0]["message"],
             format!(
-                "{HOST}: the host has no command log in this session, so its 4 quoted \
-                 block(s) cannot be compared with what ran"
+                "{HOST}: the host has no command log, in this session or kept from an \
+                 earlier one, so its 4 quoted block(s) cannot be compared with what ran"
             ),
             "{out}"
         );
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 4, "sealed": 0, "compared": 0, "not_compared": 4, "reasons": ["no-session-log"]})
+            json!({"quoted": 4, "sealed": 0, "compared": 0, "from_kept": 0, "not_compared": 4, "reasons": ["no-session-log"]})
         );
     }
 
@@ -3707,7 +3727,7 @@ mod tests {
         assert_eq!(out["findings"], json!([]), "{out}");
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 4, "sealed": 0, "compared": 4, "not_compared": 0, "reasons": []})
+            json!({"quoted": 4, "sealed": 0, "compared": 4, "from_kept": 0, "not_compared": 0, "reasons": []})
         );
     }
 
@@ -4265,5 +4285,184 @@ mod tests {
             "`no host` does not hold now: host-default-aarch64 serves SLES 15-SP5 aarch64: Not \
              on host: SLES 15-SP5 aarch64 — no host; cover: none"
         );
+    }
+
+    /// The `--json` document, past what earlier commands printed.
+    fn last_json(buf: &Buffer) -> Value {
+        serde_json::from_str(buf.contents().trim().lines().last().unwrap()).unwrap()
+    }
+
+    /// A session holding `doc` whose [`HOST`] is not attached, its kept
+    /// logs read from `dir` as a load reads them.
+    async fn session_with_kept_logs(
+        doc: &Value,
+        dir: &std::path::Path,
+    ) -> (Session, Buffer, tempfile::TempDir) {
+        let (mut s, buf, wd) = session_with_log(doc, Vec::new()).await;
+        s.config.command_log_dir = Some(dir.to_path_buf());
+        crate::commands::removehost::RemoveHost
+            .call(
+                &mut s,
+                &matches(&crate::commands::removehost::RemoveHost, &[]),
+            )
+            .await
+            .unwrap();
+        let kept = crate::protocol_store::read_kept(Some(dir.to_path_buf()), RRID).await;
+        s.install_kept_logs(RRID, kept.unwrap());
+        (s, buf, wd)
+    }
+
+    /// Logs written by one session answer the next one's references and
+    /// block comparison, builds included. Mutations caught: the kept logs not
+    /// consulted, `from_kept` not counted, or their builds dropped (the
+    /// FIXED pair would then read as released only).
+    #[tokio::test]
+    async fn blocks_compare_against_logs_kept_from_an_earlier_session() {
+        let store = tempfile::tempdir().unwrap();
+        let doc = issue_quoting("FIXED", &[1, 2]);
+        let marks = [(2, Build::Update)];
+        let (mut first, _buf, _wd) = session_with_marked_log(&doc, protocol(), &marks).await;
+        first.config.command_log_dir = Some(store.path().to_path_buf());
+        first.unsaved_logs(RRID).write().await;
+        let reference = json!(format!("{{{{log:{HOST}:2}}}}"));
+        let live = first
+            .expand_written_log_refs(RRID, ISSUE, reference.clone(), 0)
+            .unwrap();
+        crate::commands::Unload
+            .call(&mut first, &matches(&crate::commands::Unload, &[RRID]))
+            .await
+            .unwrap();
+
+        let (mut s, buf, _wd) = session_with_kept_logs(&doc, store.path()).await;
+        assert!(s.targets().is_empty());
+        assert_eq!(
+            s.expand_written_log_refs(RRID, ISSUE, reference, 0)
+                .unwrap(),
+            live
+        );
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = last_json(&buf);
+        assert_eq!(out["findings"], json!([]), "{out}");
+        assert_eq!(
+            out["log_blocks"],
+            json!({"quoted": 6, "sealed": 0, "compared": 6, "from_kept": 6, "not_compared": 0, "reasons": []})
+        );
+    }
+
+    /// A host attached again starts a new log: a block of the earlier one
+    /// matches the kept log, one of the new log the live one. Mutation
+    /// caught: a re-added host's blocks read against its live log only.
+    #[tokio::test]
+    async fn a_re_added_host_quotes_both_its_logs() {
+        use crate::commands::removehost::RemoveHost;
+        use mtui_hosts::{MockConnection, Target};
+        use mtui_types::enums::TargetState;
+        let store = tempfile::tempdir().unwrap();
+        let ran = protocol();
+        let old = quoted(1, &ran[0]);
+        let new = quoted(1, &ran[2]);
+        let mut doc = finished_manual();
+        doc["testing"]["regression"]["comment"] = json!(format!("{old}\n\n{new}\n"));
+        let (mut s, buf, _wd) = session_with_log(&doc, vec![ran[0].clone()]).await;
+        s.config.command_log_dir = Some(store.path().to_path_buf());
+        RemoveHost
+            .call(&mut s, &matches(&RemoveHost, &[]))
+            .await
+            .unwrap();
+        let conn = MockConnection::new(HOST).with_response(ran[2].command.clone(), ran[2].clone());
+        s.targets_mut().add(Target::with_connection(
+            HOST,
+            TargetState::Enabled,
+            Box::new(conn),
+        ));
+        s.targets_mut().run(ran[2].command.as_str()).await;
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = last_json(&buf);
+        let codes = codes(&out);
+        assert!(
+            !codes.contains(&"log-mismatch") && !codes.contains(&"log-unverified"),
+            "{out}"
+        );
+        assert_eq!(
+            out["log_blocks"],
+            json!({"quoted": 2, "sealed": 0, "compared": 2, "from_kept": 1, "not_compared": 0, "reasons": []})
+        );
+    }
+
+    /// The same entry number quoted from a kept log and from the live one is
+    /// two entries, each judged. Mutation caught: the per-entry rules
+    /// deduplicated by host and entry number across logs.
+    #[tokio::test]
+    async fn an_entry_number_quoted_from_two_logs_is_judged_in_each() {
+        use crate::commands::removehost::RemoveHost;
+        use mtui_hosts::{MockConnection, Target};
+        use mtui_types::enums::TargetState;
+        let old = vec![mark_run("/var/tmp/m1"), leftover_run("unknown")];
+        let both = CommandLog::new(
+            "sh h.sh --mark /var/tmp/m1; sh host_baseline_check.sh --leftover /var/tmp/m1",
+            "leftover mark: 812 lines in /var/tmp/m1\nmark taken unknown\n\
+             leftover since the mark: none\n",
+            "",
+            0,
+            6,
+        );
+        let new = vec![CommandLog::new("uname -r", "6.4\n", "", 0, 1), both];
+        let mut doc = finished_manual();
+        doc["testing"]["regression"]["comment"] = json!(format!(
+            "{}\n\n{}\n",
+            quoted(2, &old[1]),
+            quoted(2, &new[1])
+        ));
+        let (mut s, buf, _wd) = session_with_log(&doc, old).await;
+        RemoveHost
+            .call(&mut s, &matches(&RemoveHost, &[]))
+            .await
+            .unwrap();
+        let conn = new.iter().cloned().fold(MockConnection::new(HOST), |c, e| {
+            c.with_response(e.command.clone(), e)
+        });
+        s.targets_mut().add(Target::with_connection(
+            HOST,
+            TargetState::Enabled,
+            Box::new(conn),
+        ));
+        for e in &new {
+            s.targets_mut().run(e.command.as_str()).await;
+        }
+        let _ = run(&mut s, &["--json"]).await;
+        let out = last_json(&buf);
+        assert_eq!(out["log_blocks"]["compared"], 2, "{out}");
+        let mut found: Vec<Value> = out["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["code"] == "leftover-vacuous")
+            .cloned()
+            .collect();
+        found.sort_by_key(|f| f["message"].as_str().unwrap().to_owned());
+        assert_eq!(found, vec![vacuous(2, Some(1)), vacuous(2, None)], "{out}");
+    }
+
+    /// A log read back from disk keeps where the host was first prepared.
+    /// Mutation caught: the stamp not written or not restored.
+    #[tokio::test]
+    async fn a_log_read_back_from_disk_keeps_its_first_install() {
+        let store = tempfile::tempdir().unwrap();
+        let ran = vec![
+            prepare_run(),
+            mark_run("/var/tmp/m1"),
+            leftover_run("2025-12-31T00:00:00Z"),
+        ];
+        let doc = quoting(&ran, &[1, 2, 3]);
+        let (mut first, _buf, _wd) =
+            session_with_stamped_log(&doc, ran, &[], &[(1, INSTALLED)]).await;
+        first.config.command_log_dir = Some(store.path().to_path_buf());
+        first.unsaved_logs(RRID).write().await;
+
+        let (mut s, buf, _wd) = session_with_kept_logs(&doc, store.path()).await;
+        let _ = run(&mut s, &["--json"]).await;
+        let out = last_json(&buf);
+        assert_eq!(out["log_blocks"]["from_kept"], 3, "{out}");
+        assert_eq!(leftover_only(&out), leftover_finding(&by_order(3, 2, 1)));
     }
 }

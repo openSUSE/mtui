@@ -141,6 +141,12 @@ impl Command for Quit {
             for line in leftover_notices(&report.base().targets.leftovers()) {
                 session.display.println(&line);
             }
+            if let Some(rrid) = report.base().rrid.as_ref().map(ToString::to_string) {
+                session
+                    .unsaved_group_logs(&rrid, &report.base().targets)
+                    .write()
+                    .await;
+            }
         }
 
         session.request_exit();
@@ -195,6 +201,40 @@ mod tests {
     async fn rejects_unknown_bootarg() {
         let cmd = Quit.configure(clap::Command::new("quit"));
         assert!(cmd.try_get_matches_from(["quit", "restart"]).is_err());
+    }
+
+    /// The driver saves again after `quit`'s own save. Mutation caught:
+    /// `quit` ending the generations, so that save writes every entry again
+    /// as a second generation.
+    #[tokio::test]
+    async fn quit_keeps_one_generation_per_host() {
+        const RRID: &str = "SUSE:Maintenance:1:1";
+        let store = tempfile::tempdir().unwrap();
+        let (mut session, _buf) = session_with_hosts(RRID, &["h1"], "out\n");
+        session.targets_mut().run("true").await;
+        session.config.command_log_dir = Some(store.path().to_path_buf());
+        Quit.run(&mut session, &matches(&Quit, &[])).await.unwrap();
+        let text = std::fs::read_to_string(store.path().join(format!("{RRID}.jsonl"))).unwrap();
+        let gens: std::collections::BTreeSet<String> = text
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["gen"].to_string())
+            .collect();
+        assert_eq!(gens.len(), 1, "{text}");
+        assert_eq!(text.lines().count(), session_entries(&text), "{text}");
+    }
+
+    /// Entries numbered 1..=n once each.
+    fn session_entries(text: &str) -> usize {
+        let ns: Vec<u64> = text
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<serde_json::Value>(l).unwrap()["n"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(ns, (1..=ns.len() as u64).collect::<Vec<_>>());
+        ns.len()
     }
 
     #[tokio::test]

@@ -30,6 +30,9 @@ use crate::session::{ReportAccess, Session};
 /// What opens a reference; text holding it is read as one.
 const OPEN: &str = policy::LOG_REF_OPEN;
 const CLOSE: &str = "}}";
+/// Per host, the logs a quoted block may come from; `true` marks a kept one.
+pub(crate) type ProtocolLogs = BTreeMap<String, Vec<(Arc<HostLog>, bool)>>;
+
 /// How much of a malformed reference an error quotes.
 const QUOTE_LIMIT: usize = 80;
 
@@ -586,29 +589,26 @@ fn first_reference(
 }
 
 impl Session {
-    /// The command log of every host of template `rrid` as `show_log` reads
-    /// it, a disabled host's too: an attached host's live log, a removed
-    /// one's retained log.
+    /// Every log a quoted block of template `rrid` may come from, per host:
+    /// an attached host's live log first (a disabled host's too), then the
+    /// host's kept logs newest first, each flagged `true`.
     ///
     /// # Errors
     /// [`ReportAccess`] when the template cannot be reached.
-    pub(crate) fn protocol_logs(
-        &self,
-        rrid: &str,
-    ) -> Result<BTreeMap<String, HostLog>, ReportAccess> {
+    pub(crate) fn protocol_logs(&self, rrid: &str) -> Result<ProtocolLogs, ReportAccess> {
         self.with_report(rrid, |report| {
             let targets = &report.base().targets;
-            let mut logs: BTreeMap<String, HostLog> = targets
+            let mut logs: ProtocolLogs = targets
                 .names()
                 .into_iter()
-                .filter_map(|h| targets.get(&h).map(|t| (h, t.out().clone())))
+                .filter_map(|h| {
+                    let live = Arc::new(targets.get(&h)?.out().clone());
+                    Some((h, vec![(live, false)]))
+                })
                 .collect();
             for host in self.detached_hosts(rrid) {
-                if !logs.contains_key(&host)
-                    && let Some(log) = self.detached_log(rrid, &host)
-                {
-                    logs.insert(host, (*log).clone());
-                }
+                let kept = self.kept_logs(rrid, &host).into_iter().map(|l| (l, true));
+                logs.entry(host).or_default().extend(kept);
             }
             logs
         })
@@ -1295,7 +1295,8 @@ mod tests {
         RemoveHost.call(&mut session, &args).await.unwrap();
         let logs = session.protocol_logs(RRID).unwrap();
         assert_eq!(logs.keys().collect::<Vec<_>>(), ["h1", "h2"]);
-        assert_eq!(logs["h2"][1].stdout, "other\n");
+        assert!(logs["h2"][0].1, "a removed host's log is a kept one");
+        assert_eq!(logs["h2"][0].0[1].stdout, "other\n");
         assert_eq!(
             session.protocol_logs("SUSE:Maintenance:7:7"),
             Err(ReportAccess::NotLoaded)

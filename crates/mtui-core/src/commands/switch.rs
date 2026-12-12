@@ -161,6 +161,26 @@ mod tests {
         );
     }
 
+    /// The guard still holds the old report when the driver saves after the
+    /// call. Mutation caught: saving under the moved pointer, which writes
+    /// the old report's log as the new one's.
+    #[tokio::test]
+    async fn switch_through_run_keeps_each_log_under_its_own_template() {
+        let store = tempfile::tempdir().unwrap();
+        let (mut session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        session.targets_mut().run("true").await;
+        session
+            .templates
+            .add(fake_report("SUSE:Maintenance:2:2", &["h1"], "ok"));
+        session.config.command_log_dir = Some(store.path().to_path_buf());
+        let args = matches(&Switch, &["SUSE:Maintenance:2:2"]);
+        Switch.run(&mut session, &args).await.unwrap();
+        assert!(
+            !store.path().join("SUSE:Maintenance:2:2.jsonl").exists(),
+            "the other template's log was written as this one's"
+        );
+    }
+
     #[tokio::test]
     async fn switch_through_run_to_unloaded_leaves_active_intact() {
         let (mut session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");

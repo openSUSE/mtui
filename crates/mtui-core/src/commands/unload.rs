@@ -116,6 +116,7 @@ impl Command for Unload {
         } else {
             None
         };
+        session.unsaved_logs(&rrid).write().await;
         // `remove` locks the target entry to tear it down, self-deadlocking when
         // that is the entry this session's guard holds. The registry pointer is
         // left alone, so `remove` still promotes the survivor.
@@ -125,6 +126,7 @@ impl Command for Unload {
         // teardown failures are logged and unload still succeeds; an entry
         // another call holds past the budget is refused and stays loaded.
         let removed = session.templates.remove(&rrid).await?;
+        session.close_command_logs(&rrid);
         session.forget_detached_logs(&rrid);
         match discarded {
             Some((_, Err(e))) => session.display.println(&format!("warning: {e}")),

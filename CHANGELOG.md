@@ -95,6 +95,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   relays its refusal, and review_state takes the pull request URL (#1085).
   **MCP schema note:** no property changes; review_state's descriptions
   mention the new form.
+- Command logs are kept per RRID in `command_logs/<RRID>.jsonl` under the
+  data directory (mode 0600, appended after each command) and read back on
+  load, so `show_log`, `{{log:}}` references and `report_check`'s block
+  comparison still answer for a host after `unload`, a reload, `regenerate`
+  or a restart. A host attached again starts a new log; its earlier ones
+  stay comparable, and are quoted while it is not attached.
+  `report_check --json` gains `log_blocks.from_kept`. Command output is
+  kept on disk for 90 days after the file's last write, and only
+  `scheme://user:pass@` URL userinfo is masked in it; any other secret a
+  command prints is stored as printed.
+  **MCP schema note:** the `report_check` `json` description names
+  `from_kept`.
 - `openqa_jobs --summary` prints, instead of the job rows, one line per
   result with its count and every job id, e.g. `failed (9): 101, 102, …`,
   and a `still pending` line, so a count and the ids it names come from one

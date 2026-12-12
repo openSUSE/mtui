@@ -34,6 +34,7 @@ use tracing::{info, warn};
 
 use crate::display::CommandPromptDisplay;
 use crate::error::CommandError;
+use crate::protocol_store::LogArchive;
 use crate::template_registry::{ReportEntry, TemplateRegistry, TemplateRow};
 
 /// Why [`Session::load_update`] stopped without registering the report.
@@ -88,10 +89,6 @@ type HttpClientCache = Arc<Mutex<Option<(VerifyPolicy, HttpClient)>>>;
 /// Cache slot for [`Session::openqa_transport`], shared across
 /// [`fork_for_call`](Session::fork_for_call).
 type OpenqaTransportCache = Arc<Mutex<Option<(VerifyPolicy, reqwest::Client)>>>;
-
-/// Command logs kept after their host was removed, keyed by
-/// `(rrid, hostname)`.
-type DetachedLogs = BTreeMap<(String, String), Arc<HostLog>>;
 
 /// One command-log entry as show_log renders it.
 pub(crate) type LogEntry = mtui_types::hostlog::CommandLog;
@@ -182,14 +179,14 @@ pub struct Session {
     /// no-reqwest-retry `reqwest::Client`), cached and shared across forks like
     /// [`http_client`](Self::http_client) so back-to-back connectors share a pool.
     openqa_transport: OpenqaTransportCache,
-    /// Command logs kept after their host was removed, keyed by
-    /// `(rrid, hostname)`, so `show_log` still answers until `unload`.
+    /// Command logs kept past their host, and how far the live ones are
+    /// written to disk ([`crate::protocol_store`]).
     ///
     /// A `Target` owns the only verbatim record of what ran on it, so dropping it
     /// (via `remove_host`) must not destroy the session's copy. Shared with every
-    /// [`fork_for_call`](Self::fork_for_call), and dropped with its template by
-    /// [`forget_detached_logs`](Self::forget_detached_logs).
-    detached_logs: Arc<Mutex<DetachedLogs>>,
+    /// [`fork_for_call`](Self::fork_for_call), and dropped from memory with its
+    /// template by [`forget_detached_logs`](Self::forget_detached_logs).
+    pub(crate) log_archive: Arc<Mutex<LogArchive>>,
     /// The registry through which every target in this process sees the
     /// operation locks its siblings hold.
     ///
@@ -678,7 +675,7 @@ impl Session {
             cancel: CancellationToken::new(),
             http_client: Arc::new(Mutex::new(None)),
             openqa_transport: Arc::new(Mutex::new(None)),
-            detached_logs: Arc::new(Mutex::new(BTreeMap::new())),
+            log_archive: Arc::new(Mutex::new(LogArchive::default())),
             op_lock_holders: OpLockHolders::default(),
             load_publisher: None,
             #[cfg(test)]
@@ -741,7 +738,7 @@ impl Session {
             cancel: self.cancel.clone(),
             http_client: Arc::clone(&self.http_client),
             openqa_transport: Arc::clone(&self.openqa_transport),
-            detached_logs: Arc::clone(&self.detached_logs),
+            log_archive: Arc::clone(&self.log_archive),
             op_lock_holders: self.op_lock_holders.clone(),
             load_publisher: None,
             #[cfg(test)]
@@ -1232,14 +1229,14 @@ impl Session {
     /// a `-t` fan-out pays one lock, not one per host.
     #[must_use]
     pub(crate) fn detached_snapshot(&self, rrids: &[String]) -> BTreeMap<String, BTreeSet<String>> {
-        let logs = self.logs_or_recovered();
+        let archive = self.archive();
         let mut snapshot: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (rrid, host) in logs.keys() {
+        for (rrid, host) in archive.all_hosts() {
             if rrids.iter().any(|r| r == rrid) {
                 snapshot
-                    .entry(rrid.clone())
+                    .entry(rrid.to_owned())
                     .or_default()
-                    .insert(host.clone());
+                    .insert(host.to_owned());
             }
         }
         snapshot
@@ -1369,40 +1366,12 @@ impl Session {
         self.restore_targets(selected);
     }
 
-    /// Keeps the command logs of `group`'s hosts under `rrid` after the group
-    /// is dropped, so `show_log` still answers for removed hosts.
-    ///
-    /// Called with the doomed group before it drops. An empty log drops its key
-    /// instead of retaining, so a remove → re-add → remove cycle cannot resurrect
-    /// a prior generation's protocol; a non-empty one overwrites. The lock is
-    /// never held across an await.
-    pub(crate) fn retain_detached_logs(&self, rrid: &str, group: &HostsGroup) {
-        let mut keep = Vec::new();
-        let mut drop_keys = Vec::new();
-        for target in group.targets() {
-            let name = target.hostname().to_owned();
-            if target.out().is_empty() {
-                drop_keys.push(name);
-            } else {
-                keep.push((name, Arc::new(target.out().clone())));
-            }
-        }
-        let mut logs = self.logs_or_recovered();
-        for (name, log) in keep {
-            logs.insert((rrid.to_owned(), name), log);
-        }
-        for name in drop_keys {
-            logs.remove(&(rrid.to_owned(), name));
-        }
-    }
-
     /// Names of removed hosts with a retained log under `rrid`, sorted.
     #[must_use]
     pub(crate) fn detached_hosts(&self, rrid: &str) -> Vec<String> {
-        self.logs_or_recovered()
-            .keys()
-            .filter(|(r, _)| r == rrid)
-            .map(|(_, h)| h.clone())
+        self.archive()
+            .hosts(rrid)
+            .map(|(_, h)| h.to_owned())
             .collect()
     }
 
@@ -1425,24 +1394,16 @@ impl Session {
         Some((total, entries))
     }
 
-    /// The retained log of removed host `host` under `rrid`.
+    /// The newest kept log of `host` under `rrid`.
     #[must_use]
     pub(crate) fn detached_log(&self, rrid: &str, host: &str) -> Option<Arc<HostLog>> {
-        self.logs_or_recovered()
-            .get(&(rrid.to_owned(), host.to_owned()))
-            .cloned()
+        self.archive().newest(rrid, host)
     }
 
-    /// Drops every retained log under `rrid` (after `unload` or a reload).
-    pub(crate) fn forget_detached_logs(&self, rrid: &str) {
-        self.logs_or_recovered().retain(|(r, _), _| r != rrid);
-    }
-
-    /// The detached-log map, recovering from a poisoned mutex.
-    fn logs_or_recovered(&self) -> std::sync::MutexGuard<'_, DetachedLogs> {
-        self.detached_logs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// Every kept log of `host` under `rrid`, newest first.
+    #[must_use]
+    pub(crate) fn kept_logs(&self, rrid: &str, host: &str) -> Vec<Arc<HostLog>> {
+        self.archive().generations(rrid, host)
     }
 
     /// Loads a template into the registry and, when requested, connects its
@@ -1518,6 +1479,20 @@ impl Session {
             None
         };
 
+        // The replaced report's hosts drop with it: write what they ran, and
+        // hold on to it for memory to keep what the file may lack.
+        let mut replaced = Vec::new();
+        if !rrid.is_empty()
+            && self.templates.contains(&rrid)
+            && self.config.command_log_dir.is_some()
+        {
+            self.unsaved_logs(&rrid).write().await;
+            replaced = self
+                .with_report(&rrid, |old| {
+                    crate::protocol_store::live_logs(&old.base().targets)
+                })
+                .unwrap_or_default();
+        }
         // `add_or_replace` locks the old entry, which would self-deadlock against
         // a guard still held here (e.g. `regenerate`). Re-installed below, or on
         // a refusal by the dispatch driver once the command returns.
@@ -1537,8 +1512,14 @@ impl Session {
             self.display.println(&line);
         }
         if !rrid.is_empty() {
-            // A reload starts a fresh generation.
-            self.forget_detached_logs(&rrid);
+            // A reload starts a fresh generation; the earlier ones are read
+            // back, and an unreadable file leaves memory as it is.
+            self.keep_logs(&rrid, replaced);
+            self.close_command_logs(&rrid);
+            let dir = self.config.command_log_dir.clone();
+            if let Some(kept) = crate::protocol_store::read_kept(dir, &rrid).await {
+                self.install_kept_logs(&rrid, kept);
+            }
             self.templates.set_active(&rrid);
         }
         // Restores the guard released above, onto the new template or (on a

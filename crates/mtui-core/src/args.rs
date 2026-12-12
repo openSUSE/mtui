@@ -177,6 +177,7 @@ impl Args {
     pub fn resolve_config(&self) -> Config {
         let mut config = Config::load(self.config.clone());
         self.apply_to(&mut config);
+        config.command_log_dir = mtui_config::data_dir().map(|d| d.join("command_logs"));
         config
     }
 }
@@ -510,6 +511,10 @@ mod tests {
         // exercises the load→apply composition against the default baseline.
         let cfg = parse(&["--ssl-verify", "false"]).unwrap().resolve_config();
         assert_eq!(cfg.ssl_verify, SslVerify::Disabled);
+        assert_eq!(
+            cfg.command_log_dir,
+            mtui_config::data_dir().map(|d| d.join("command_logs"))
+        );
     }
 
     #[test]

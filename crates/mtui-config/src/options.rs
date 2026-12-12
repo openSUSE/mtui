@@ -867,6 +867,11 @@ pub struct Config {
     /// accept/decline, assign, comment); reads keep the shared 30 s. Default 120.
     pub obs_write_timeout: u64,
 
+    /// Directory the command logs are kept in, one `<RRID>.jsonl` per update.
+    /// Not a config key: the binaries set it to `command_logs` in the data directory,
+    /// and `None` (the default) keeps logs in memory only.
+    pub command_log_dir: Option<PathBuf>,
+
     /// What loading the files ignored: an unknown key or table (named, never
     /// its value) and an unread legacy `~/.mtuirc`. `config show` prints them.
     pub notices: Vec<ConfigNotice>,
@@ -951,6 +956,7 @@ impl Default for Config {
             obs_api_url: "https://api.suse.de".to_owned(),
             obs_request_timeout: 600,
             obs_write_timeout: 120,
+            command_log_dir: None,
             notices: Vec::new(),
             source: ConfigSource::default(),
         }
@@ -1264,6 +1270,7 @@ impl Config {
                 "obs_write_timeout",
                 d.obs_write_timeout
             ),
+            command_log_dir: d.command_log_dir,
             notices: d.notices,
             source: d.source,
         }
