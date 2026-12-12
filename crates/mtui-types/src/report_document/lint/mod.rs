@@ -18,6 +18,7 @@ mod testkit;
 
 pub use blocks::{QuotedBlock, quoted_blocks};
 pub use evidence::same_host;
+pub use slots::{UnlistedArch, unlisted_arches};
 
 use crate::report_document::check::{Finding, FindingCode};
 use crate::report_document::testing::{KERNEL_BLOCK_BEGIN, KERNEL_BLOCK_END};
@@ -25,7 +26,7 @@ use crate::report_document::{ReportDocument, escape_token};
 use evidence::{evidence_rules, host_rules};
 use policy::{gap_rules, issue_rules, placeholder_rules, script_rules, softfail_rules};
 use secrets::{masked_secrets, secret_rules};
-use slots::{Slot, slot_rules};
+use slots::{Slot, arch_rules, slot_rules};
 use std::collections::BTreeSet;
 
 /// What the configuration lets [`lint`] accept.
@@ -146,6 +147,7 @@ pub fn lint(doc: &ReportDocument, policy: &LintPolicy) -> Vec<Finding> {
     evidence_rules(doc, &fields, &mut out);
     host_rules(doc, &mut out);
     slot_rules(doc, &fields, &tested, policy, &mut out);
+    arch_rules(doc, &fields, &tested, &mut out);
     flag_rules(doc, &mut out);
     issue_rules(doc, &mut out);
     gap_rules(doc, &fields, &tested, &mut out);

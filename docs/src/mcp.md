@@ -1343,7 +1343,17 @@ and nothing is written there.
   nor an error, unless an install check row names a reference host on that
   architecture, for another version, which keeps the slot owed. A report
   without `testing.install`, or a kernel report with no install check row,
-  owes no slot. `flag-conflict` (a warning) is `test_suite_sufficient` true
+  owes no slot. `arch-not-in-template` (a warning) is an architecture an
+  entry of `install.targets` or a row of `review.build_log.results` names
+  while no entry of `install.test_platforms` lists it, one per
+  architecture, pointing at its first target, else its first build row,
+  whatever the verdict; an install check row or a `Not on host:` line on
+  that architecture, for any version, clears it. `noarch`, `src` and
+  `nosrc` are no architecture, `i586` and `i686` count as `x86_64`, and a
+  document with no test platform, or whose targets carry only `noarch`
+  binaries, is not judged. `[lint] accepted_gap_arches` does not apply.
+  `load_template` prints each as a `note:` line, and `review_state` adds
+  it to an SLFO update's notes. `flag-conflict` (a warning) is `test_suite_sufficient` true
   while `test_suite_present` is false; `test_suite_passed` is not judged,
   since generated documents set it `true` with no suite present. These rules
   read text: they say a block or line is missing or out of place, never that

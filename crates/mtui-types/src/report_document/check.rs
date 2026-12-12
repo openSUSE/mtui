@@ -84,6 +84,9 @@ pub enum FindingCode {
     SlotOwed,
     /// [`SlotOwed`](Self::SlotOwed) on an architecture the configuration accepts.
     SlotGapAccepted,
+    /// An architecture the build log or a composed target names while no test
+    /// platform lists it.
+    ArchNotInTemplate,
     /// Review flags that contradict each other.
     FlagConflict,
     /// A `FIXED` bug of a security update with no run before and after.
@@ -144,7 +147,7 @@ pub enum FindingCode {
 impl FindingCode {
     /// Every code, errors first.
     #[cfg(test)]
-    const ALL: [Self; 40] = [
+    const ALL: [Self; 41] = [
         Self::Unanswered,
         Self::MissingSection,
         Self::Contradiction,
@@ -164,6 +167,7 @@ impl FindingCode {
         Self::BorrowedEvidence,
         Self::SlotOwed,
         Self::SlotGapAccepted,
+        Self::ArchNotInTemplate,
         Self::FlagConflict,
         Self::FixedWithoutBeforeAfter,
         Self::FixEvidenceOneBuild,
@@ -209,6 +213,7 @@ impl FindingCode {
             | Self::TeardownEvidence
             | Self::BorrowedEvidence
             | Self::SlotOwed
+            | Self::ArchNotInTemplate
             | Self::FlagConflict
             | Self::FixedWithoutBeforeAfter
             | Self::FixEvidenceOneBuild
@@ -255,6 +260,7 @@ impl FindingCode {
             Self::BorrowedEvidence => "borrowed-evidence",
             Self::SlotOwed => "slot-owed",
             Self::SlotGapAccepted => "slot-gap-accepted",
+            Self::ArchNotInTemplate => "arch-not-in-template",
             Self::FlagConflict => "flag-conflict",
             Self::FixedWithoutBeforeAfter => "fixed-without-before-after",
             Self::FixEvidenceOneBuild => "fix-evidence-one-build",
@@ -1515,5 +1521,13 @@ mod tests {
             FindingSeverity::Warning
         );
         assert_eq!(FindingCode::ReproducerName.as_str(), "reproducer-name");
+        assert_eq!(
+            FindingCode::ArchNotInTemplate.severity(),
+            FindingSeverity::Warning
+        );
+        assert_eq!(
+            FindingCode::ArchNotInTemplate.as_str(),
+            "arch-not-in-template"
+        );
     }
 }

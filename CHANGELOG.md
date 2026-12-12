@@ -526,6 +526,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   stay out of the exported install logs, and `show_log` omits the XML of
   a successful dry run. See "Removal guard" in the docs (#873). **MCP schema
   note:** the four tools gain an optional boolean `allow_removal`.
+- `report_check` warns `arch-not-in-template` for an architecture the
+  build log (`review.build_log.results`) or a composed target
+  (`install.targets`) names while no entry of `install.test_platforms`
+  lists it: one finding per architecture, naming where it was seen. An
+  install check row or a `Not on host:` line on that architecture clears
+  it. `noarch`, `src` and `nosrc` are not architectures, an `i586` or
+  `i686` build counts as `x86_64`, and a build whose every binary is
+  `noarch`, or a document with no test platform, is not judged.
+  `load_template` prints the same as a `note:` line, and `review_state`
+  as a note for an SLFO update, whose document it already reads. The
+  rule reads the document only: whether the template generator dropped
+  the architecture is TeReGen's to answer.
 
 ### Changed
 

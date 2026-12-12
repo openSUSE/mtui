@@ -18,7 +18,7 @@ use mtui_types::report_document::{DocWorkflow, ReportDocument};
 use mtui_types::{RequestKind, RequestReviewID};
 use serde::Serialize;
 
-use crate::commands::support::one_line;
+use crate::commands::support::{arch_notes, one_line};
 
 /// Cap on a reason or value taken from a server.
 pub(crate) const TEXT_LIMIT: usize = 300;
@@ -498,6 +498,7 @@ pub async fn read_update(
                 let commit = match doc {
                     DocRead::Doc(doc) if matches!(doc.workflow, DocWorkflow::Gitea) => {
                         out.workflow = Field::Known(Workflow::Gitea);
+                        note_arches(&mut out, &doc);
                         match pull_of(&doc, &rrid) {
                             Ok(api) => {
                                 let pulls = read_pulls(ctx, &api, groups).await;
@@ -527,8 +528,9 @@ pub async fn read_update(
                             }
                         }
                     }
-                    DocRead::Doc(_) => {
+                    DocRead::Doc(doc) => {
                         out.workflow = Field::Known(Workflow::Obs);
+                        note_arches(&mut out, &doc);
                         fill_obs(&mut out, &rrid, read_obs(ctx, &rrid).await);
                         Commit::NotNeeded
                     }
@@ -561,6 +563,12 @@ pub async fn read_update(
         }
     }
     out
+}
+
+fn note_arches(out: &mut UpdateReview, doc: &ReportDocument) {
+    for line in arch_notes(doc) {
+        out.notes.push(format!("{}: {line}", out.update));
+    }
 }
 
 /// The document's pull request API URL, refused unless it is the RRID's.
