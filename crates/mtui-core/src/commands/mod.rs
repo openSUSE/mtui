@@ -2266,6 +2266,135 @@ mod cancellation_seam {
         ran: Arc<Mutex<Vec<String>>>,
     }
 
+    /// A probe that runs one host command, so the driver's origin mark (or
+    /// its absence) is observable in the log.
+    struct MarkProbe {
+        name: &'static str,
+        exempt: bool,
+    }
+
+    #[async_trait]
+    impl Command for MarkProbe {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn scope(&self) -> Scope {
+            if self.exempt {
+                Scope::Single
+            } else {
+                Scope::Active
+            }
+        }
+        fn reads_resolved_report(&self) -> bool {
+            !self.exempt
+        }
+        async fn call(&self, session: &mut Session, _args: &ArgMatches) -> CommandResult {
+            session.targets_mut().run("true").await;
+            Ok(())
+        }
+    }
+
+    /// A fan-out probe recording each template's hosts' first-entry origin.
+    struct FanoutMarkProbe {
+        seen: Arc<Mutex<Vec<TemplateOrigins>>>,
+    }
+
+    /// One template's hosts with the origin of each host's first log entry.
+    type TemplateOrigins = (String, Vec<(String, Option<&'static str>)>);
+
+    #[async_trait]
+    impl Command for FanoutMarkProbe {
+        fn name(&self) -> &'static str {
+            "fanout_mark_probe"
+        }
+        fn scope(&self) -> Scope {
+            Scope::Fanout
+        }
+        async fn call(&self, session: &mut Session, _args: &ArgMatches) -> CommandResult {
+            session.targets_mut().run("true").await;
+            let rrid = session.templates.active_rrid().unwrap_or("").to_owned();
+            let origins = session
+                .targets()
+                .names()
+                .into_iter()
+                .map(|h| {
+                    let origin = session.targets().get(&h).and_then(|t| t.out().origin_of(0));
+                    (h, origin)
+                })
+                .collect();
+            self.seen
+                .lock()
+                .expect("probe log poisoned")
+                .push((rrid, origins));
+            Ok(())
+        }
+    }
+
+    /// The driver marks the claimed template's hosts before `call`; an
+    /// exempt command leaves no mark.
+    /// Mutations caught: the mark placed after `call`, or marking exempt commands.
+    #[tokio::test]
+    async fn driver_marks_the_claimed_templates_hosts() {
+        let (mut session, _buf) = session_with_hosts(RRID_A, &["h1"], "ok");
+        let cmd = MarkProbe {
+            name: "mark_probe",
+            exempt: false,
+        };
+        cmd.run(&mut session, &matches(&cmd, &[])).await.unwrap();
+        assert_eq!(
+            session
+                .targets()
+                .get("h1")
+                .expect("h1 connected")
+                .out()
+                .origin_of(0),
+            Some("mark_probe")
+        );
+
+        let (mut session, _buf) = session_with_hosts(RRID_A, &["h1"], "ok");
+        let cmd = MarkProbe {
+            name: "mark_probe",
+            exempt: true,
+        };
+        cmd.run(&mut session, &matches(&cmd, &[])).await.unwrap();
+        assert_eq!(
+            session
+                .targets()
+                .get("h1")
+                .expect("h1 connected")
+                .out()
+                .origin_of(0),
+            None
+        );
+    }
+
+    /// The fan-out path marks every template it dispatches.
+    /// Mutation caught: the fan-out path not marked.
+    #[tokio::test]
+    async fn fanout_marks_each_template() {
+        let (mut session, _buf) = session_with_hosts(RRID_A, &["h1"], "ok");
+        session.templates.add(fake_report(RRID_B, &["h2"], "ok"));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let cmd = FanoutMarkProbe {
+            seen: Arc::clone(&seen),
+        };
+        cmd.run(&mut session, &matches(&cmd, &[])).await.unwrap();
+        let mut seen = seen.lock().expect("probe log poisoned").clone();
+        seen.sort();
+        assert_eq!(
+            seen,
+            [
+                (
+                    RRID_A.to_owned(),
+                    vec![("h1".to_owned(), Some("fanout_mark_probe"))],
+                ),
+                (
+                    RRID_B.to_owned(),
+                    vec![("h2".to_owned(), Some("fanout_mark_probe"))],
+                ),
+            ]
+        );
+    }
     #[async_trait]
     impl Command for CancelAfterFirst {
         fn name(&self) -> &'static str {

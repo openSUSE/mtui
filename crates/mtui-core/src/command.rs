@@ -226,6 +226,9 @@ pub trait Command: Send + Sync {
     /// detail, never collect it as a template failure. A real failure banked
     /// before the cancel outranks it and surfaces as [`CommandError::FanOut`],
     /// with the stop in that aggregate's `stop` note.
+    ///
+    /// Marks each host log with the command before `call`, for
+    /// `show_log --timing`.
     async fn run(&self, session: &mut Session, args: &ArgMatches) -> CommandResult {
         session.check_cancelled()?;
         if self.unloaded_target(args).is_some() {
@@ -257,6 +260,9 @@ pub trait Command: Send + Sync {
             // would fail concurrent calls with `template busy`.
             if exempt && !self.repoints_active() {
                 session.release_active_guard();
+            }
+            if !exempt {
+                session.targets_mut().mark_origin_all(self.name());
             }
             let out = self.call(session, args).await;
             restore_active(session, restore);
@@ -330,6 +336,7 @@ pub trait Command: Send + Sync {
                 failures.push((rrid.clone(), exc));
                 continue;
             }
+            session.targets_mut().mark_origin_all(self.name());
             session.display.template_banner(rrid);
             match self.call(session, args).await {
                 Ok(()) => completed.push(rrid.as_str()),

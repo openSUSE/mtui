@@ -47,6 +47,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `[mcp] max_output_bytes` keeps the entries that fit and adds `truncated:
   true` and `next: [{host, offset}]` instead of being cut mid-document.
   **MCP schema note:** `show_log` gains `timing`.
+- `show_log --timing` names each entry's mtui command (`via`) and phase and
+  sums each host's runtime per phase (`host_time`: install =
+  prepare/install/set_repo, update, test = run, cleanup =
+  downgrade/uninstall, reboot, other), over the whole log regardless of
+  `--offset`/`--limit`, timed-out entries included since the host was held
+  for the wait. `host_time` is kept in a reply cut at `[mcp]
+  max_output_bytes`. A reboot logs one entry measured from dispatch to the
+  confirmed reconnect.
+  **MCP schema note:** `show_log`'s `timing` description changes.
 - MCP: new read-only `report_field_read` reads one field of the report
   document by its RFC 6901 `pointer`; `offset`/`limit` page a text field by
   line, and a reply that stops early carries `next_offset` (and `next_byte`,

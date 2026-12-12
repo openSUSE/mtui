@@ -10,6 +10,7 @@ use crate::display::CommandPromptDisplay;
 use crate::error::{CommandError, CommandResult};
 use crate::session::{LogEntry, Session};
 use mtui_types::enums::TargetState;
+use mtui_types::hostlog::{HostLog, Phase, PhaseSeconds, host_time, phase_of};
 
 /// Prints the command protocol (issued commands + output) from the hosts.
 ///
@@ -85,13 +86,17 @@ impl Command for ShowLog {
                     .action(ArgAction::SetTrue)
                     .help(
                         "print one JSON document {command, template, entries: [{host, n, cmd, \
-                         started, runtime, exit, timed_out, truncated, detached}]} instead of \
-                         the log: no output, for one template (-T, else the only one loaded; in \
-                         the REPL the active one); refuses --all-templates. exit is null when \
-                         the command did not finish: timed_out tells a timeout, whose runtime is \
-                         the wait, from a transport failure. A reply cut at [mcp] \
-                         max_output_bytes has truncated: true and next: [{host, offset}], each \
-                         resumed with -t <host> --offset <offset>.",
+                         started, runtime, exit, timed_out, truncated, detached, via, phase}], \
+                         host_time: {<host>: {install, update, test, cleanup, reboot, other}}} \
+                         instead of the log: no output, for one template (-T, else the only one \
+                         loaded; in the REPL the active one); refuses --all-templates. exit is \
+                         null when the command did not finish: timed_out tells a timeout, whose \
+                         runtime is the wait, from a transport failure. `via` is the mtui \
+                         command that ran the entry, `phase` its validation step; `host_time` \
+                         sums each host's entry runtimes per phase over the whole log, past any \
+                         --offset/--limit window, timed-out waits included. A reply cut at \
+                         [mcp] max_output_bytes keeps host_time and has truncated: true and \
+                         next: [{host, offset}], each resumed with -t <host> --offset <offset>.",
                     ),
             )
     }
@@ -213,7 +218,20 @@ impl Command for ShowLog {
             // Over MCP the reply must stay JSON within the output cap.
             let cap = session.config.mcp_max_output_bytes;
             let budget = (!session.is_repl && cap > 0).then(|| cap - 1);
-            let doc = timing_doc(&rrid, &per_host, offset, budget);
+            let attribution: Vec<Attribution> = per_host
+                .iter()
+                .map(|w| {
+                    let len = w.entries.len();
+                    if w.detached {
+                        let log = session.detached_log(&rrid, &w.host);
+                        Attribution::of(log.as_deref(), offset, len)
+                    } else {
+                        let log = session.targets().get(&w.host).map(|t| t.out());
+                        Attribution::of(log, offset, len)
+                    }
+                })
+                .collect();
+            let doc = timing_doc(&rrid, &per_host, &attribution, offset, budget);
             session.display.println(&doc);
             return Ok(());
         }
@@ -243,29 +261,78 @@ struct HostWindow {
     entries: Vec<LogEntry>,
 }
 
-/// The `--timing` document: [`fit_entries`] over one row per entry.
-fn timing_doc(rrid: &str, per_host: &[HostWindow], offset: usize, budget: Option<usize>) -> String {
+/// Which mtui command ran each entry of a [`HostWindow`], and the host's
+/// whole-log [`host_time`].
+struct Attribution {
+    via: Vec<Option<&'static str>>,
+    host_time: Option<PhaseSeconds>,
+}
+
+impl Attribution {
+    /// `len` entries from 1-based `offset` of `log`.
+    fn of(log: Option<&HostLog>, offset: usize, len: usize) -> Self {
+        let start = offset.saturating_sub(1);
+        Self {
+            via: (start..start + len)
+                .map(|i| log.and_then(|l| l.origin_of(i)))
+                .collect(),
+            host_time: log.filter(|l| !l.is_empty()).map(host_time),
+        }
+    }
+}
+
+/// The `--timing` document: [`fit_entries`] over one row per entry, with
+/// `host_time` in the always-emitted head.
+fn timing_doc(
+    rrid: &str,
+    per_host: &[HostWindow],
+    attribution: &[Attribution],
+    offset: usize,
+    budget: Option<usize>,
+) -> String {
     let rows: Vec<(usize, usize, String)> = per_host
         .iter()
+        .zip(attribution)
         .enumerate()
-        .flat_map(|(h, w)| {
-            (offset..).zip(&w.entries).map(move |(n, e)| {
-                let row = json!({
-                    "host": w.host,
-                    "n": n,
-                    "cmd": e.command,
-                    "started": e.started_utc(),
-                    "runtime": e.runtime,
-                    "exit": (e.exitcode >= 0).then_some(e.exitcode),
-                    "timed_out": e.timed_out,
-                    "truncated": e.truncated,
-                    "detached": w.detached,
-                });
-                (h, n, row.to_string())
-            })
+        .flat_map(|(h, (w, a))| {
+            (offset..)
+                .zip(&w.entries)
+                .zip(&a.via)
+                .map(move |((n, e), via)| {
+                    let row = json!({
+                        "host": w.host,
+                        "n": n,
+                        "cmd": e.command,
+                        "started": e.started_utc(),
+                        "runtime": e.runtime,
+                        "exit": (e.exitcode >= 0).then_some(e.exitcode),
+                        "timed_out": e.timed_out,
+                        "truncated": e.truncated,
+                        "detached": w.detached,
+                        "via": via,
+                        "phase": via.and_then(phase_of).map(Phase::as_str),
+                    });
+                    (h, n, row.to_string())
+                })
         })
         .collect();
-    let head = json!({"command": "show_log", "template": (!rrid.is_empty()).then_some(rrid)});
+    let times: serde_json::Map<String, Value> = per_host
+        .iter()
+        .zip(attribution)
+        .filter_map(|(w, a)| {
+            let s = a.host_time?;
+            Some((
+                w.host.clone(),
+                json!({"install": s.install, "update": s.update, "test": s.test,
+                       "cleanup": s.cleanup, "reboot": s.reboot, "other": s.other}),
+            ))
+        })
+        .collect();
+    let head = json!({
+        "command": "show_log",
+        "template": (!rrid.is_empty()).then_some(rrid),
+        "host_time": times,
+    });
     let next = |shown: usize| {
         let (cut, n, _) = rows[shown];
         let later = per_host
@@ -641,17 +708,20 @@ mod tests {
             doc["entries"][0],
             json!({"host": "h1", "n": 1, "cmd": "a",
                    "started": "2026-12-12T10:31:07.412Z", "runtime": 4, "exit": 0,
-                   "timed_out": false, "truncated": true, "detached": false}),
+                   "timed_out": false, "truncated": true, "detached": false,
+                   "via": null, "phase": null}),
         );
         assert_eq!(
             doc["entries"][1],
             json!({"host": "h1", "n": 2, "cmd": "b", "started": null, "runtime": 2,
-                   "exit": null, "timed_out": false, "truncated": false, "detached": false}),
+                   "exit": null, "timed_out": false, "truncated": false, "detached": false,
+                   "via": null, "phase": null}),
         );
         assert_eq!(
             doc["entries"][2],
             json!({"host": "h1", "n": 3, "cmd": "c", "started": null, "runtime": 30,
-                   "exit": null, "timed_out": true, "truncated": false, "detached": false}),
+                   "exit": null, "timed_out": true, "truncated": false, "detached": false,
+                   "via": null, "phase": null}),
         );
         assert_eq!(doc.get("truncated"), None, "{doc}");
         assert!(!out.contains("stdout:"), "{out}");
@@ -667,7 +737,8 @@ mod tests {
         assert_eq!(
             doc["entries"],
             json!([{"host": "h1", "n": 2, "cmd": "b", "started": null, "runtime": 2,
-                    "exit": null, "timed_out": false, "truncated": false, "detached": false}]),
+                    "exit": null, "timed_out": false, "truncated": false, "detached": false,
+                   "via": null, "phase": null}]),
             "{doc}"
         );
 
@@ -681,6 +752,126 @@ mod tests {
             serde_json::from_str(buf.contents()[seen..].trim()).expect("one JSON document");
         assert_eq!(doc["entries"][0]["detached"], true, "{doc}");
         assert_eq!(doc["entries"][0]["n"], 1, "{doc}");
+    }
+
+    /// A command-shaped probe: runs one scripted host command, so the driver
+    /// marks the log with `name` exactly as it would for the real command.
+    struct PhaseProbe {
+        name: &'static str,
+        cmd: &'static str,
+    }
+
+    #[async_trait]
+    impl Command for PhaseProbe {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        async fn call(&self, session: &mut Session, _args: &ArgMatches) -> CommandResult {
+            session.targets_mut().run(self.cmd).await;
+            Ok(())
+        }
+    }
+
+    /// A real `reboot` logs one entry attributed to the reboot phase, and
+    /// `host_time` measures it from dispatch to the confirmed reconnect.
+    /// Mutations caught: no entry pushed for reboots (the bucket stays 0);
+    /// the runtime read from a clock the paused test time does not drive.
+    #[tokio::test(start_paused = true)]
+    async fn timing_attributes_a_real_reboot() {
+        use mtui_hosts::{MockConnection, Target};
+        use mtui_types::enums::TargetState;
+        use std::time::Duration;
+
+        use crate::commands::reboot::Reboot;
+        let conn = MockConnection::new("h1")
+            .with_changing_boot_id()
+            .with_reconnect_delay(Duration::from_secs(90));
+        let (mut session, buf) = session_with_targets(
+            "SUSE:Maintenance:1:1",
+            vec![Target::with_connection(
+                "h1",
+                TargetState::Enabled,
+                Box::new(conn),
+            )],
+        );
+        let reboot = Reboot;
+        reboot
+            .run(&mut session, &matches(&reboot, &[]))
+            .await
+            .unwrap();
+        let seen = buf.contents().len();
+        let args = matches(&ShowLog, &["--timing"]);
+        ShowLog.call(&mut session, &args).await.unwrap();
+        let doc: Value =
+            serde_json::from_str(buf.contents()[seen..].trim()).expect("one JSON document");
+        assert_eq!(doc["entries"].as_array().map(Vec::len), Some(1));
+        let entry = &doc["entries"][0];
+        for (key, want) in [
+            ("host", json!("h1")),
+            ("n", json!(1)),
+            ("cmd", json!("reboot")),
+            ("exit", json!(0)),
+            ("detached", json!(false)),
+            ("via", json!("reboot")),
+            ("phase", json!("reboot")),
+        ] {
+            assert_eq!(entry[key], want, "{doc}");
+        }
+        assert!(doc["entries"][0]["started"].is_string(), "{doc}");
+        assert_eq!(doc["entries"][0]["runtime"], json!(90), "{doc}");
+        assert_eq!(doc["host_time"]["h1"]["reboot"], json!(90), "{doc}");
+    }
+
+    /// `--timing` names each entry's mtui command (`via`) and phase, and
+    /// `host_time` sums the whole log even past the `--offset` window.
+    /// Mutations caught: `host_time` computed from the window, a missing `via`.
+    #[tokio::test]
+    async fn timing_names_via_phase_and_host_time() {
+        use mtui_hosts::{MockConnection, Target};
+        use mtui_types::enums::TargetState;
+        use mtui_types::hostlog::CommandLog;
+        let conn = MockConnection::new("h1")
+            .with_response("do-update", CommandLog::new("do-update", "", "", 0, 10))
+            .with_response("do-run", CommandLog::new("do-run", "", "", 0, 4));
+        let (mut session, buf) = session_with_targets(
+            "SUSE:Maintenance:1:1",
+            vec![Target::with_connection(
+                "h1",
+                TargetState::Enabled,
+                Box::new(conn),
+            )],
+        );
+        let update = PhaseProbe {
+            name: "update",
+            cmd: "do-update",
+        };
+        update
+            .run(&mut session, &matches(&update, &[]))
+            .await
+            .unwrap();
+        let run = PhaseProbe {
+            name: "run",
+            cmd: "do-run",
+        };
+        run.run(&mut session, &matches(&run, &[])).await.unwrap();
+
+        let args = matches(&ShowLog, &["--timing", "--offset", "2"]);
+        ShowLog.call(&mut session, &args).await.unwrap();
+        let doc: Value = serde_json::from_str(buf.contents().trim()).expect("one JSON document");
+        assert_eq!(
+            doc["entries"],
+            json!([{"host": "h1", "n": 2, "cmd": "do-run",
+                    "started": null, "runtime": 4, "exit": 0, "timed_out": false,
+                    "truncated": false, "detached": false,
+                    "via": "run", "phase": "test"}]),
+            "{doc}"
+        );
+        assert_eq!(
+            doc["host_time"],
+            json!({"h1": {"install": 0, "update": 10, "test": 4, "cleanup": 0,
+                           "reboot": 0, "other": 0}}),
+            "{doc}"
+        );
     }
 
     /// h1 and h2 each ran `cmd-1`..`cmd-4`; headless with output capped at `cap`.
@@ -702,6 +893,57 @@ mod tests {
         buf.contents()
     }
 
+    /// `update` then `run`, two entries each, on h1 (3 s per entry) and h2
+    /// (5 s); headless with output capped at `cap`.
+    async fn attributed_timing(cap: usize) -> String {
+        use mtui_hosts::{MockConnection, Target};
+        use mtui_types::enums::TargetState;
+        use mtui_types::hostlog::CommandLog;
+        let target = |h: &str, runtime| {
+            let conn = MockConnection::new(h).with_default(CommandLog::new("", "", "", 0, runtime));
+            Target::with_connection(h, TargetState::Enabled, Box::new(conn))
+        };
+        let (mut session, buf) = session_with_targets(
+            "SUSE:Maintenance:1:1",
+            vec![target("h1", 3), target("h2", 5)],
+        );
+        session.config.mcp_max_output_bytes = cap;
+        for name in ["update", "update", "run", "run"] {
+            let probe = PhaseProbe { name, cmd: "step" };
+            probe
+                .run(&mut session, &matches(&probe, &[]))
+                .await
+                .unwrap();
+        }
+        let args = matches(&ShowLog, &["--timing", "-t", "h1", "-t", "h2"]);
+        ShowLog.call(&mut session, &args).await.unwrap();
+        buf.contents()
+    }
+
+    /// A multi-host reply cut at the MCP output cap still parses and carries
+    /// every host's whole-log `host_time`, within the cap.
+    /// Mutations caught: `host_time` added after fitting (the reply passes
+    /// the cap), or dropped from a cut reply.
+    #[tokio::test]
+    async fn timing_keeps_host_time_within_the_output_cap() {
+        use serde_json::{Value, json};
+        let whole = attributed_timing(0).await;
+        let all: Value = serde_json::from_str(whole.trim()).expect("one JSON document");
+        assert_eq!(all["entries"].as_array().map(Vec::len), Some(8), "{all}");
+        let want = json!({
+            "h1": {"install": 0, "update": 6, "test": 6, "cleanup": 0, "reboot": 0, "other": 0},
+            "h2": {"install": 0, "update": 10, "test": 10, "cleanup": 0, "reboot": 0, "other": 0},
+        });
+        assert_eq!(all["host_time"], want, "{all}");
+        let cap = whole.len() / 2;
+        let out = attributed_timing(cap).await;
+        assert!(out.len() <= cap, "{} > {cap}: {out}", out.len());
+        let doc: Value = serde_json::from_str(out.trim()).expect("still one JSON document");
+        assert_eq!(doc["truncated"], true, "{doc}");
+        assert!(doc["entries"].as_array().unwrap().len() < 8, "{doc}");
+        assert_eq!(doc["host_time"], want, "{doc}");
+    }
+
     /// Over the MCP output cap the reply stays one JSON document: the entries
     /// that fit, `truncated`, and in `next` where each cut host resumes.
     /// Mutations caught: no budget, the newline not counted, a prefix shorter
@@ -717,7 +959,7 @@ mod tests {
         assert_eq!(capped_timing(whole.len() - 1, true).await, whole);
 
         let mut shown_before = 0;
-        let caps = (200..whole.len()).step_by(7).chain([whole.len() - 1]);
+        let caps = (400..whole.len()).step_by(7).chain([whole.len() - 1]);
         for cap in caps {
             let out = capped_timing(cap, false).await;
             assert!(out.len() <= cap, "{} > {cap}: {out}", out.len());

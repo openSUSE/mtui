@@ -1716,13 +1716,19 @@ is one line or a fixed word, and a reference there refuses the write. `show_log`
 `(log:<host>:<n>)`; `<n>` counts the host's whole log from 1, the number
 `--offset` takes. `show_log --timing` prints the entries' host, number,
 command, start time, runtime, exit code and `timed_out`/`truncated` flags
-as JSON, without output; the reference is in the text output. A null exit
-with `timed_out` is a timeout whose runtime is the wait; without it, a
-transport failure. A reply that would pass `[mcp] max_output_bytes` stays
-valid JSON: it keeps the entries that fit and adds `truncated: true` and
-`next`, the `{host, offset}` each cut host resumes at with `-t`/`--offset`.
-Narrow a large log with `--offset`/`--limit`. The placeholder is that
-reference in double braces:
+as JSON, without output, plus each entry's `via` (the mtui command that ran
+it) and `phase`, and a per-host `host_time`: seconds summed by phase over the
+whole log. `host_time` is logged-command busy time in whole seconds, floored
+per entry; a timed-out entry counts its wait, since the host was held, while
+SFTP transfers, boot-id probes and connects are not counted. Phase judgment
+calls: `run` is test even for a setup command, `install` is install while
+`uninstall` is cleanup, and `set_repo --remove` stays install. The reference
+is in the text output. A null exit with `timed_out` is a timeout whose
+runtime is the wait; without it, a transport failure. A reply that would
+pass `[mcp] max_output_bytes` stays valid JSON: it keeps `host_time` and the
+entries that fit and adds `truncated: true` and `next`, the `{host, offset}`
+each cut host resumes at with `-t`/`--offset`. Narrow a large log with
+`--offset`/`--limit`. The placeholder is that reference in double braces:
 
 ```
 {{log:h1:3}}                 entry 3 of h1, as recorded

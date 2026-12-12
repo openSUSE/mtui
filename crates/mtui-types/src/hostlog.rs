@@ -156,6 +156,9 @@ pub struct HostLog {
     entries: Vec<CommandLog>,
     /// Where each build starts: the index of the first entry run on it.
     builds: Vec<(usize, Build)>,
+    /// Which mtui command each entry came from: the index of the first entry
+    /// it produced, so `show_log --timing` can attribute host time to a phase.
+    origins: Vec<(usize, &'static str)>,
     first_install: Option<FirstInstall>,
 }
 
@@ -187,6 +190,29 @@ impl HostLog {
             .map_or(Build::Released, |(_, build)| *build)
     }
 
+    /// Records that every entry pushed from now on comes from mtui command
+    /// `command`. A mark with no entry since the last one re-labels that
+    /// slot instead of growing the list: commands that run nothing on a
+    /// host must not lengthen its log's marks on every dispatch.
+    pub fn mark_origin(&mut self, command: &'static str) {
+        let now = self.entries.len();
+        match self.origins.last_mut() {
+            Some((at, slot)) if *at == now => *slot = command,
+            _ => self.origins.push((now, command)),
+        }
+    }
+
+    /// The mtui command that produced the entry at 0-based `index`: the last
+    /// mark at or before it, `None` before any mark.
+    #[must_use]
+    pub fn origin_of(&self, index: usize) -> Option<&'static str> {
+        self.origins
+            .iter()
+            .rev()
+            .find(|(at, _)| *at <= index)
+            .map(|(_, command)| *command)
+    }
+
     /// Records that the entry at 0-based `at` is a `prepare` or `update`
     /// dispatched at `when`; only the first call counts.
     pub fn mark_install(&mut self, at: usize, when: u64) {
@@ -198,6 +224,95 @@ impl HostLog {
     pub fn first_install(&self) -> Option<FirstInstall> {
         self.first_install
     }
+}
+
+/// The validation step an mtui command belongs to, for per-host host time.
+///
+/// Attribution follows the outermost driver mark: a transactional reboot
+/// inside prepare/update/downgrade counts with that command — as does the
+/// automatic rollback inside a failed `update` — and only an explicit
+/// `reboot` command counts as reboot. A `set_repo` removal is teardown but
+/// counts as install.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Phase {
+    /// `prepare`, `install`, `set_repo` (removal included).
+    Install,
+    /// `update`: its own entries and anything it pushes (the internal
+    /// rollback, the transactional reboot).
+    Update,
+    /// `run`.
+    Test,
+    /// `downgrade`, `uninstall`.
+    Cleanup,
+    /// An explicit `reboot` command.
+    Reboot,
+}
+
+impl Phase {
+    /// The word `show_log --timing` names it with.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Install => "install",
+            Self::Update => "update",
+            Self::Test => "test",
+            Self::Cleanup => "cleanup",
+            Self::Reboot => "reboot",
+        }
+    }
+}
+
+/// Maps an mtui command name to its [`Phase`], `None` for commands outside
+/// every phase (`add_host` probes, `check_hosts`, `show_log` itself, …).
+#[must_use]
+pub fn phase_of(command: &str) -> Option<Phase> {
+    match command {
+        "prepare" | "install" | "set_repo" => Some(Phase::Install),
+        "update" => Some(Phase::Update),
+        "run" => Some(Phase::Test),
+        "downgrade" | "uninstall" => Some(Phase::Cleanup),
+        "reboot" => Some(Phase::Reboot),
+        _ => None,
+    }
+}
+
+/// A host's summed entry runtimes in seconds by [`Phase`], plus `other` for
+/// entries from commands outside every phase or before any origin mark.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PhaseSeconds {
+    /// `prepare`, `install`, `set_repo`.
+    pub install: u64,
+    /// `update`, including its internal rollback.
+    pub update: u64,
+    /// `run`.
+    pub test: u64,
+    /// `downgrade`, `uninstall`.
+    pub cleanup: u64,
+    /// An explicit `reboot`.
+    pub reboot: u64,
+    /// Everything unattributed.
+    pub other: u64,
+}
+
+/// Sums `log`'s entry runtimes by [`Phase`], over the whole log: host busy
+/// time, not a wall span. Each entry contributes its whole seconds (floored);
+/// only logged commands count — SFTP transfers, boot-id probes and connects
+/// are not entries. Negative runtimes clamp to 0.
+#[must_use]
+pub fn host_time(log: &HostLog) -> PhaseSeconds {
+    let mut out = PhaseSeconds::default();
+    for (index, entry) in log.entries.iter().enumerate() {
+        let seconds = u64::try_from(entry.runtime).unwrap_or(0);
+        match log.origin_of(index).and_then(phase_of) {
+            Some(Phase::Install) => out.install = out.install.saturating_add(seconds),
+            Some(Phase::Update) => out.update = out.update.saturating_add(seconds),
+            Some(Phase::Test) => out.test = out.test.saturating_add(seconds),
+            Some(Phase::Cleanup) => out.cleanup = out.cleanup.saturating_add(seconds),
+            Some(Phase::Reboot) => out.reboot = out.reboot.saturating_add(seconds),
+            None => out.other = out.other.saturating_add(seconds),
+        }
+    }
+    out
 }
 
 impl Deref for HostLog {
@@ -213,6 +328,7 @@ impl FromIterator<CommandLog> for HostLog {
         Self {
             entries: iter.into_iter().collect(),
             builds: Vec::new(),
+            origins: Vec::new(),
             first_install: None,
         }
     }
@@ -363,6 +479,111 @@ mod tests {
         assert_eq!(log.len(), 2);
         assert_eq!(log[0].command, "a");
         assert_eq!(log[1].exitcode, 1);
+    }
+
+    /// Mutations caught: `<` vs `<=` on the boundary, or the first mark
+    /// winning over the last.
+    #[test]
+    fn origin_of_follows_the_last_mark() {
+        let mut log = HostLog::new();
+        log.push(entry("a", 0));
+        assert_eq!(log.origin_of(0), None);
+        log.mark_origin("update");
+        log.push(entry("b", 0));
+        log.push(entry("c", 0));
+        log.mark_origin("run");
+        log.push(entry("d", 0));
+        let origins: Vec<Option<&str>> = (0..log.len()).map(|i| log.origin_of(i)).collect();
+        assert_eq!(origins, [None, Some("update"), Some("update"), Some("run")]);
+    }
+
+    /// A mark with no entry since the last one re-labels the slot instead
+    /// of growing the list. Mutation caught: pushing every mark.
+    #[test]
+    fn a_repeated_mark_at_the_same_index_overwrites() {
+        let mut relabelled = HostLog::new();
+        relabelled.mark_origin("update");
+        relabelled.mark_origin("run");
+        relabelled.push(entry("a", 0));
+        let mut once = HostLog::new();
+        once.mark_origin("run");
+        once.push(entry("a", 0));
+        assert_eq!(relabelled, once);
+        assert_eq!(relabelled.origin_of(0), Some("run"));
+    }
+
+    /// Mutations caught: a command in the wrong bucket, or `reboot` lost
+    /// to `other`.
+    #[test]
+    fn phase_map_table() {
+        for cmd in ["prepare", "install", "set_repo"] {
+            assert_eq!(phase_of(cmd), Some(Phase::Install), "{cmd}");
+        }
+        assert_eq!(phase_of("update"), Some(Phase::Update));
+        assert_eq!(phase_of("run"), Some(Phase::Test));
+        for cmd in ["downgrade", "uninstall"] {
+            assert_eq!(phase_of(cmd), Some(Phase::Cleanup), "{cmd}");
+        }
+        assert_eq!(phase_of("reboot"), Some(Phase::Reboot));
+        for cmd in ["add_host", "check_hosts", "list_versions", "show_log", ""] {
+            assert_eq!(phase_of(cmd), None, "{cmd}");
+        }
+        assert_eq!(Phase::Install.as_str(), "install");
+        assert_eq!(Phase::Update.as_str(), "update");
+        assert_eq!(Phase::Test.as_str(), "test");
+        assert_eq!(Phase::Cleanup.as_str(), "cleanup");
+        assert_eq!(Phase::Reboot.as_str(), "reboot");
+    }
+
+    /// Mutations caught: summing the count instead of the runtime, a
+    /// negative runtime unclamped, or an unmarked entry dropped.
+    #[test]
+    fn host_time_sums_runtime_by_phase() {
+        fn rt(cmd: &str, runtime: i64) -> CommandLog {
+            CommandLog::new(cmd, "", "", 0, runtime)
+        }
+        let mut log = HostLog::new();
+        log.push(rt("probe", 2));
+        log.mark_origin("prepare");
+        log.push(rt("prep", 3));
+        log.mark_origin("update");
+        log.push(rt("patch", 10));
+        log.mark_origin("run");
+        log.push(rt("t1", 4));
+        log.push(rt("t2", 5));
+        log.mark_origin("downgrade");
+        log.push(rt("down", 7));
+        log.mark_origin("reboot");
+        log.push(rt("boot", 6));
+        log.mark_origin("list_versions");
+        log.push(rt("lv", -1));
+        assert_eq!(
+            host_time(&log),
+            PhaseSeconds {
+                install: 3,
+                update: 10,
+                test: 9,
+                cleanup: 7,
+                reboot: 6,
+                other: 2,
+            }
+        );
+        assert_eq!(host_time(&HostLog::new()), PhaseSeconds::default());
+    }
+
+    /// A flooded bucket saturates instead of overflowing. Mutation caught:
+    /// plain `+=`, which panics in debug on two `i64::MAX` runtimes.
+    #[test]
+    fn host_time_sums_saturate() {
+        fn rt(cmd: &str, runtime: i64) -> CommandLog {
+            CommandLog::new(cmd, "", "", 0, runtime)
+        }
+        let mut log = HostLog::new();
+        log.mark_origin("run");
+        log.push(rt("t1", i64::MAX));
+        log.push(rt("t2", i64::MAX));
+        log.push(rt("t3", i64::MAX));
+        assert_eq!(host_time(&log).test, u64::MAX);
     }
 
     /// Mutations caught: ignoring a mark, starting a build at the entry

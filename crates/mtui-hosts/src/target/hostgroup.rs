@@ -19,15 +19,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::SystemTime;
 
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::connection::SftpRead;
 use crate::error::{HostError, LockRefusal, Result};
 
-use mtui_types::hostlog::Build;
+use mtui_types::hostlog::{Build, CommandLog};
 use mtui_types::package::VersionCheck;
 use mtui_types::system::System;
+use mtui_types::url_redaction::sanitize_urls_in_text;
 
 use super::actions::{self, BoxTargetFut, Command, boxed};
 use super::operation::{
@@ -1001,6 +1004,13 @@ impl HostsGroup {
         }
     }
 
+    /// Records that every host's later entries come from mtui command `command`.
+    pub fn mark_origin_all(&mut self, command: &'static str) {
+        for t in self.data.values_mut() {
+            t.out.mark_origin(command);
+        }
+    }
+
     /// The index the next entry of each of `hosts` will take in its log.
     /// Names not in the group, and hosts not enabled, which run nothing, are
     /// left out.
@@ -1220,7 +1230,9 @@ impl HostsGroup {
     /// (boot id changed, or could not be confirmed) and reconnected; `Err(HostError)`
     /// when the reconnect failed or the boot id was **unchanged**. A reconnect failure
     /// takes precedence over a later boot-id verdict. The report also carries the holds
-    /// the reboot wiped that could not be re-taken.
+    /// the reboot wiped that could not be re-taken. Each host that reaches the
+    /// reconnect phase gains one host-log entry for the reboot, like any
+    /// command's entries.
     pub async fn reboot_selected(
         &mut self,
         command: &str,
@@ -1433,6 +1445,12 @@ impl HostsGroup {
     /// are collected per phase so the map is deterministic. A host that could not be sent
     /// the reboot is reported as such unless its reconnect also failed, which outranks
     /// it; a verify verdict never replaces an earlier failure.
+    ///
+    /// Every host that reaches the reconnect phase gains one host-log entry for
+    /// the reboot — the masked command, started at dispatch, running to the
+    /// confirmed reconnect — pushed after verification with the exit from the
+    /// final outcome (0 only if the reboot was confirmed), so `show_log` and
+    /// host time attribute it like any command.
     async fn reboot_phases<S, C>(
         &mut self,
         select: S,
@@ -1441,7 +1459,7 @@ impl HostsGroup {
     ) -> RebootReport
     where
         S: Fn(&Target) -> bool + Send + Sync,
-        C: Fn(&str) -> String,
+        C: Fn(&str) -> String + Send + Sync,
     {
         use std::sync::Mutex;
 
@@ -1459,13 +1477,26 @@ impl HostsGroup {
 
         let outcomes: Mutex<BTreeMap<String, Result<()>>> = Mutex::new(BTreeMap::new());
 
+        let dispatched: Mutex<BTreeMap<String, (SystemTime, Instant, String)>> =
+            Mutex::new(BTreeMap::new());
+
+        let logged: Mutex<BTreeMap<String, (SystemTime, String, i64)>> =
+            Mutex::new(BTreeMap::new());
+
         // Fire the reboot on every host. A failed dispatch leaves the session live, so
         // the reconnect would succeed trivially and report a reboot never received.
         self.fanout("reboot", &select, |t| {
             let command = command_for(t.hostname());
             let outcomes = &outcomes;
+            let dispatched = &dispatched;
             boxed(async move {
-                if let Err(e) = t.reboot(&command).await {
+                let (at, since) = (SystemTime::now(), Instant::now());
+                let outcome = t.reboot(&command).await;
+                dispatched.lock().unwrap().insert(
+                    t.hostname().to_owned(),
+                    (at, since, sanitize_urls_in_text(&command)),
+                );
+                if let Err(e) = outcome {
                     outcomes
                         .lock()
                         .unwrap()
@@ -1482,6 +1513,9 @@ impl HostsGroup {
         self.fanout("reconnect", &select, |t| {
             let outcomes = &outcomes;
             let reconnected = &reconnected;
+            let dispatched = &dispatched;
+            let logged = &logged;
+            let command_for = &command_for;
             boxed(async move {
                 let hostname = t.hostname().to_owned();
                 let retry = t.reboot_retries();
@@ -1505,10 +1539,24 @@ impl HostsGroup {
                 // succeeded only because the session was never torn down.
                 match (&outcome, map.get(&hostname)) {
                     (Err(_), _) | (Ok(()), None) => {
-                        map.insert(hostname, outcome);
+                        map.insert(hostname.clone(), outcome);
                     }
                     (Ok(()), Some(_)) => {}
                 }
+                drop(map);
+                let (at, since, shown) =
+                    dispatched.lock().unwrap().remove(&hostname).unwrap_or_else(|| {
+                        (
+                            SystemTime::now(),
+                            Instant::now(),
+                            sanitize_urls_in_text(&command_for(&hostname)),
+                        )
+                    });
+                let runtime = i64::try_from(since.elapsed().as_secs()).unwrap_or(i64::MAX);
+                logged
+                    .lock()
+                    .unwrap()
+                    .insert(hostname, (at, shown, runtime));
             })
         })
         .await;
@@ -1533,6 +1581,28 @@ impl HostsGroup {
             })
         })
         .await;
+
+        // Exit from the final outcome, so a verify failure logs -1 too.
+        let logged = std::mem::take(&mut *logged.lock().unwrap());
+        let exits: Vec<(String, SystemTime, String, i64, i16)> = {
+            let final_outcomes = outcomes.lock().unwrap();
+            logged
+                .into_iter()
+                .map(|(hostname, (at, shown, runtime))| {
+                    let exit = match final_outcomes.get(&hostname) {
+                        Some(Ok(())) => 0,
+                        _ => -1,
+                    };
+                    (hostname, at, shown, runtime, exit)
+                })
+                .collect()
+        };
+        for (hostname, at, shown, runtime, exit) in exits {
+            if let Some(t) = self.data.get_mut(&hostname) {
+                t.out
+                    .push(CommandLog::new(shown, "", "", exit, runtime).with_started(at));
+            }
+        }
 
         if !relock_comment.is_empty() {
             tracing::info!("Re-applying lock after reboot");
@@ -1785,6 +1855,15 @@ mod tests {
                 "h{i:02} should have run once"
             );
         }
+    }
+
+    /// Mutation caught: marking only the first host.
+    #[test]
+    fn mark_origin_all_marks_every_host() {
+        let mut g = HostsGroup::new(vec![enabled("h1"), enabled("h2")], true);
+        g.mark_origin_all("update");
+        assert_eq!(g.get("h1").unwrap().out().origin_of(0), Some("update"));
+        assert_eq!(g.get("h2").unwrap().out().origin_of(0), Some("update"));
     }
 
     /// Mutation caught: stamping the whole group.
@@ -2531,6 +2610,58 @@ mod tests {
         // `(0, false)` used by run/shell/sftp.
         assert_eq!(h1.last_reconnect_args(), Some((10, true)));
         assert_eq!(h2.last_reconnect_args(), Some((10, true)));
+    }
+
+    /// Every host that reaches the reconnect phase gains one host-log entry
+    /// for the reboot — the masked dispatch, started at dispatch, exit 0
+    /// only when the reboot was confirmed and `-1` on a dispatch, reconnect
+    /// or verify failure.
+    /// Mutation caught: no entry pushed for reboots; exit from the
+    /// reconnect outcome instead of the final one.
+    #[tokio::test]
+    async fn reboot_selected_logs_one_entry_per_host() {
+        let mut g = HostsGroup::new(
+            vec![
+                Target::with_connection("h1", TargetState::Enabled, Box::new(rebooted_mock("h1"))),
+                Target::with_connection(
+                    "h2",
+                    TargetState::Enabled,
+                    Box::new(
+                        MockConnection::new("h2")
+                            .with_default(CommandLog::new("", "ok", "", 0, 0))
+                            .failing_reconnect(),
+                    ),
+                ),
+                // A fixed boot id reads as never rebooted: the reconnect
+                // succeeds but verification fails.
+                Target::with_connection(
+                    "h3",
+                    TargetState::Enabled,
+                    Box::new(
+                        MockConnection::new("h3").with_default(CommandLog::new("", "ok", "", 0, 0)),
+                    ),
+                ),
+            ],
+            false,
+        );
+        g.mark_origin_all("reboot");
+        let all: std::collections::BTreeSet<String> =
+            ["h1".to_owned(), "h2".to_owned(), "h3".to_owned()]
+                .into_iter()
+                .collect();
+        let report = g.reboot_selected("systemctl reboot", "", &all).await;
+        assert!(report.outcomes["h1"].is_ok());
+        assert!(report.outcomes["h2"].is_err());
+        assert!(report.outcomes["h3"].is_err());
+        for (host, exit) in [("h1", 0), ("h2", -1), ("h3", -1)] {
+            let log = g.get(host).unwrap().out();
+            assert_eq!(log.len(), 1, "{host} logs exactly the reboot");
+            assert_eq!(log[0].command, "systemctl reboot");
+            assert_eq!(log[0].exitcode, exit);
+            assert_eq!((log[0].stdout.as_str(), log[0].stderr.as_str()), ("", ""));
+            assert!(log[0].started.is_some(), "{host} entry is stamped");
+            assert_eq!(log.origin_of(0), Some("reboot"));
+        }
     }
 
     #[tokio::test]
