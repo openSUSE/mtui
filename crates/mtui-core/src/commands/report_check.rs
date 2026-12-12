@@ -1370,6 +1370,30 @@ mod tests {
         );
     }
 
+    /// A control finding's pointer renders a key verbatim, so a line break in
+    /// the key must not split the row or forge a second one.
+    #[tokio::test]
+    async fn a_line_break_in_a_controls_key_keeps_its_row_one_line() {
+        let nul = char::from_u32(0).unwrap();
+        let mut v: Value = serde_json::from_str(MAINTENANCE_OBS).unwrap();
+        let key = format!("k\nerror control-character /forged: {}", "x".repeat(1000));
+        v["testing"][key.as_str()] = json!(format!("v{nul}"));
+        let (mut s, buf) = session(Some(parse(&v.to_string())), Workflow::Auto);
+        run(&mut s, &[]).await.unwrap_err();
+        let text = buf.contents();
+        let rows: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("control-character"))
+            .collect();
+        assert_eq!(rows.len(), 1, "{text}");
+        assert!(rows[0].contains("/testing/k error"), "{}", rows[0]);
+        assert!(
+            rows[0].chars().count() < 2 * MESSAGE_LIMIT + 50,
+            "{}",
+            rows[0]
+        );
+    }
+
     #[tokio::test]
     async fn findings_past_the_cap_are_counted_not_listed() {
         let mut v: Value = serde_json::from_str(MAINTENANCE_OBS).unwrap();
@@ -1447,7 +1471,7 @@ mod tests {
         let (mut s, buf) = session(Some(parse(&v.to_string())), Workflow::Manual);
         let wd = tempfile::tempdir().unwrap();
         s.metadata_mut().base_mut().path = Some(wd.path().join("log"));
-        run(&mut s, &[]).await.unwrap();
+        run(&mut s, &[]).await.unwrap_err();
         let out = buf.contents();
         let row = out
             .lines()
@@ -1456,10 +1480,15 @@ mod tests {
         assert!(!row.contains('\u{1b}'), "{row}");
         assert!(row.ends_with("row verdict not answered"), "{row}");
         assert!(!out.contains('\u{1b}'), "{out}");
+        let control = out
+            .lines()
+            .find(|l| l.starts_with("error control-character /testing/install/checks/0/refhost"))
+            .expect(&out);
+        assert!(!control.contains('\u{1b}'), "{control}");
         // The summary, the not-compared note, the row, its host's missing
-        // teardown evidence, its blocks no log holds and the missing install
-        // log.
-        assert_eq!(out.lines().count(), 6, "{out}");
+        // teardown evidence, its blocks no log holds, the missing install
+        // log, and the refhost's control character.
+        assert_eq!(out.lines().count(), 7, "{out}");
     }
 
     #[test]
@@ -2353,6 +2382,74 @@ mod tests {
         assert_eq!(
             out["log_blocks"],
             json!({"quoted": 4, "sealed": 0, "compared": 4, "not_compared": 0, "reasons": []})
+        );
+    }
+
+    /// Mutations caught: rendering in `block_body` but not in a pre-filter
+    /// gives no failure here; rendering only at expansion and not in the
+    /// compare gives `log-mismatch`.
+    #[tokio::test]
+    async fn a_block_quoting_output_with_a_nul_matches_its_entry() {
+        let nul = char::from_u32(0).unwrap();
+        let mut ran = protocol();
+        ran[1] = CommandLog::new(
+            "zypper -n rm examplepkg-devel",
+            format!("removed{nul}\n"),
+            "",
+            0,
+            1,
+        );
+        let v = with_regression(|t| t.replacen("removed\n", "removed\\x00\n", 1));
+        let (mut s, buf, _wd) = session_with_log(&v, ran.clone()).await;
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = json_out(&buf);
+        assert_eq!(out["findings"], json!([]));
+        assert_eq!(out["log_blocks"]["compared"], 4);
+
+        // The block as mtui writes it now: sealed over the rendered text.
+        let mut rendered = ran[1].clone();
+        rendered.stdout = "removed\\x00\n".to_owned();
+        let block = sealed_quoted(2, &rendered);
+        let v = with_regression(|t| t.replacen(&quoted(2, &protocol()[1]), &block, 1));
+        let (mut s, buf, _wd) = session_with_log(&v, ran).await;
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = json_out(&buf);
+        assert_eq!(out["findings"], json!([]), "{out}");
+        assert_eq!(out["log_blocks"]["sealed"], 1, "{out}");
+        assert_eq!(out["log_blocks"]["compared"], 4, "{out}");
+    }
+
+    /// Mutations caught: running the walk only in `local_check` instead of
+    /// `check()`; pipeline text raised as an error ("2 errors").
+    #[tokio::test]
+    async fn the_server_copy_holding_a_control_character_is_an_error() {
+        let nul = char::from_u32(0).unwrap();
+        let mut v = finished_manual();
+        v["comment"] = json!(format!("ok{nul}"));
+        v["update"]["packager"] = json!(format!("p{nul}"));
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            ResponseTemplate::new(200).set_body_string(v.to_string()),
+        )
+        .await;
+        let (mut s, buf) = server_session(server.uri().as_str()).await;
+        run_owing(&mut s, &["--source", "server", "--json"], "1 errors").await;
+        let out = json_out(&buf);
+        let findings = out["findings"].as_array().unwrap();
+        assert!(
+            findings.iter().any(|f| f["code"] == "control-character"
+                && f["severity"] == "error"
+                && f["pointer"] == "/comment"),
+            "{out}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f["code"] == "pipeline-control-character"
+                    && f["severity"] == "warning"
+                    && f["pointer"] == "/update/packager"),
+            "{out}"
         );
     }
 

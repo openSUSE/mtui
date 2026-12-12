@@ -11,7 +11,8 @@
 //! every block or nothing. A string equal to the one stored at its place
 //! (array items carrying an `id` are paired by it) is not the writer's text:
 //! it is kept as it is, neither judged nor expanded, unless the caller hands
-//! in a whole written value ([`Session::expand_written_log_refs`]).
+//! in a whole written value ([`Session::expand_written_log_refs`]). A C0
+//! control other than tab, newline and carriage return shows as `\xNN`.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -20,7 +21,7 @@ use std::sync::Arc;
 use mtui_types::enums::TargetState;
 use mtui_types::hostlog::{CommandLog, HostLog};
 use mtui_types::report_document::lint::{sealed, split_seal};
-use mtui_types::report_document::policy;
+use mtui_types::report_document::{control, policy};
 use serde_json::Value;
 
 use crate::commands::support::one_line;
@@ -313,14 +314,19 @@ fn unsealed_body(r: &LogRef<'_>, entry: &CommandLog) -> Result<String, LogRefErr
             reference: quote(r.text),
         });
     }
+    let stdout = control::render(&stdout);
+    let stderr = control::render(&entry.stderr);
     let mut body = format!(
         "{} (log:{}:{})\n$ {}\n",
-        r.host, r.host, r.entry, entry.command
+        r.host,
+        r.host,
+        r.entry,
+        control::render(&entry.command)
     );
     push_block_text(&mut body, &stdout);
-    if !entry.stderr.is_empty() {
+    if !stderr.is_empty() {
         body.push_str("[stderr]\n");
-        push_block_text(&mut body, &entry.stderr);
+        push_block_text(&mut body, &stderr);
     }
     let mut footer = if entry.exitcode < 0 {
         format!("[no exit code recorded, runtime {} s", entry.runtime)
@@ -371,7 +377,10 @@ pub(crate) fn compare_quote(host: &str, n: usize, body: &str, entry: &CommandLog
     if entry.command.is_empty() {
         return Quote::NothingRun;
     }
-    let head = format!("{host} (log:{host}:{n})\n$ {}\n", entry.command);
+    let head = format!(
+        "{host} (log:{host}:{n})\n$ {}\n",
+        control::render(&entry.command)
+    );
     let (body, _) = split_seal(body);
     let Some(rest) = body.strip_prefix(&head) else {
         return Quote::OtherCommand;
@@ -410,7 +419,7 @@ fn quote_trims(rest: &str, entry: &CommandLog) -> Vec<Option<Trim>> {
     let mut stdout = &rest[..footer];
     if !entry.stderr.is_empty() {
         let mut stderr = String::from("[stderr]\n");
-        push_block_text(&mut stderr, &entry.stderr);
+        push_block_text(&mut stderr, &control::render(&entry.stderr));
         stdout = stdout.strip_suffix(stderr.as_str()).unwrap_or(stdout);
     }
     let tail = stdout.lines().next_back().and_then(cut_marker).unwrap_or(0);
@@ -1412,5 +1421,76 @@ mod tests {
             expand(&session, "{{log:h1:1}}").unwrap_err().to_string(),
             "log reference {{log:h1:1}}: the entry records no command, so nothing was run"
         );
+    }
+
+    /// Mutations caught: no rendering in `block_body`, which leaves a raw NUL
+    /// in the text; sealing the body before rendering it, which breaks the seal.
+    #[tokio::test]
+    async fn output_ending_in_nul_expands_as_hex_and_compares_as_its_entry() {
+        let nul = char::from_u32(0).unwrap();
+        let out = format!("unconfined{nul}");
+        let (mut session, _buf) = session_with_targets(
+            RRID,
+            vec![target(
+                "h1",
+                &[("cat /proc/self/attr/current", out.as_str(), "", 0)],
+            )],
+        );
+        session
+            .targets_mut()
+            .run("cat /proc/self/attr/current")
+            .await;
+        let block = expand(&session, "{{log:h1:1}}").unwrap();
+        assert_eq!(
+            block,
+            format!(
+                "```text\n{}```",
+                sealed(
+                    "h1 (log:h1:1)\n$ cat /proc/self/attr/current\nunconfined\\x00\n\
+                     [exit code 0, runtime 4 s]\n"
+                )
+            )
+        );
+        assert!(control::all(&json!(block), "").is_empty());
+        assert_eq!(
+            split_seal(&body_of(&block)).1,
+            mtui_types::report_document::lint::Seal::Valid
+        );
+        let entry = session.targets().get("h1").unwrap().out()[0].clone();
+        assert_eq!(
+            compare_quote("h1", 1, &body_of(&block), &entry),
+            Quote::Matches
+        );
+    }
+
+    /// Mutations caught: a raw command in `compare_quote`'s head, raw stderr
+    /// in `quote_trims`, or no rendering of command or stderr in `block_body`.
+    #[tokio::test]
+    async fn controls_in_command_and_stderr_render_and_still_compare() {
+        let esc = char::from_u32(0x1b).unwrap();
+        let cmd = format!("printf 'a{esc}'");
+        let stdout = "1\n2\n3\n".to_owned();
+        let stderr = format!("warn{esc}[31m\n");
+        let (mut session, _buf) = session_with_targets(
+            RRID,
+            vec![target(
+                "h1",
+                &[(cmd.as_str(), stdout.as_str(), stderr.as_str(), 0)],
+            )],
+        );
+        session.targets_mut().run(cmd.as_str()).await;
+        let entry = session.targets().get("h1").unwrap().out()[0].clone();
+        for reference in ["{{log:h1:1}}", "{{log:h1:1:tail=1}}", "{{log:h1:1:head=1}}"] {
+            let block = expand(&session, reference).unwrap();
+            assert!(
+                !block.chars().any(control::is_refused),
+                "{reference}: {block}"
+            );
+            assert_eq!(
+                compare_quote("h1", 1, &body_of(&block), &entry),
+                Quote::Matches,
+                "{reference}"
+            );
+        }
     }
 }

@@ -143,6 +143,68 @@ async fn a_rejected_write_leaves_the_document_untouched_and_clean() {
 }
 
 #[tokio::test]
+async fn a_control_character_write_is_refused_and_leaves_the_report_clean() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    let before = state(&session, RRID).await;
+    let nul = char::from_u32(0).unwrap();
+
+    let msg = refusal(
+        &session,
+        "report_field_write",
+        json!({"pointer": "/issues/bnc#1276308/comment", "value": format!("a{nul}b")}),
+    )
+    .await;
+    assert!(
+        msg.contains("/issues/bnc#1276308/comment line 1: U+0000"),
+        "{msg}"
+    );
+    assert!(!msg.contains(nul), "{msg}");
+
+    let msg = refusal(
+        &session,
+        "report_section_write",
+        json!({"section": "comment", "value": format!("a{nul}b")}),
+    )
+    .await;
+    assert!(msg.contains("/comment line 1: U+0000"), "{msg}");
+    assert!(!msg.contains(nul), "{msg}");
+
+    let mut issue = call(
+        &session,
+        "report_issue_read",
+        json!({"issue_id": "bnc#1276308"}),
+    )
+    .await["issue"]
+        .clone();
+    issue["comment"] = json!(format!("a{nul}b"));
+    let msg = refusal(
+        &session,
+        "report_issue_write",
+        json!({"issue_id": "bnc#1276308", "value": issue}),
+    )
+    .await;
+    assert!(
+        msg.contains("/issues/bnc#1276308/comment line 1: U+0000"),
+        "{msg}"
+    );
+    assert!(!msg.contains(nul), "{msg}");
+
+    let msg = refusal(
+        &session,
+        "report_new_issue_write",
+        json!({"issue_id": "bsc#1234567", "title": "t", "comment": format!("a{nul}b")}),
+    )
+    .await;
+    assert!(
+        msg.contains("/issues/bsc#1234567/comment line 1: U+0000"),
+        "{msg}"
+    );
+    assert!(!msg.contains(nul), "{msg}");
+
+    assert_eq!(state(&session, RRID).await, before);
+}
+
+#[tokio::test]
 async fn a_pipeline_owned_section_write_is_refused() {
     let session = loaded(Some(MAINTENANCE_OBS)).await;
     let (document, _) = state(&session, RRID).await;
@@ -2438,6 +2500,35 @@ async fn a_log_reference_quotes_the_start_time() {
 }
 
 #[tokio::test]
+async fn a_log_reference_to_output_holding_a_nul_writes_it_as_hex() {
+    let nul = char::from_u32(0).unwrap();
+    let out = format!("unconfined{nul}");
+    let session = loaded_with_logs(
+        vec![
+            logged_target(
+                "h1",
+                &[("cat /proc/self/attr/current", out.as_str(), "", 0)],
+            )
+            .await,
+        ],
+        false,
+    )
+    .await;
+    call(
+        &session,
+        "report_field_write",
+        json!({"pointer": "/testing/regression/comment", "value": "{{log:h1:1}}"}),
+    )
+    .await;
+
+    let comment = regression_comment(&session).await;
+    let text = comment.as_str().unwrap();
+    assert!(text.contains("unconfined\\x00\n"), "{text}");
+    assert!(!text.contains(nul), "{text}");
+    assert!(state(&session, RRID).await.1);
+}
+
+#[tokio::test]
 async fn a_trimmed_reference_marks_the_cut_lines() {
     let session = loaded_with_logs(two_logged_hosts().await, false).await;
     for (reference, kept, seal) in [
@@ -4594,6 +4685,53 @@ async fn a_patch_the_schema_rejects_changes_nothing() {
         "{msg}"
     );
     assert_eq!(state(&session, RRID).await, before);
+}
+
+/// Mutation caught: the patch path skipping the write check `with_field` runs.
+#[tokio::test]
+async fn a_patch_adding_a_control_character_is_refused_and_changes_nothing() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    set_field(&session, REGRESSION, "ok\nlabel: x\n").await;
+    let before = state(&session, RRID).await;
+    let nul = char::from_u32(0).unwrap();
+    let msg = refusal(
+        &session,
+        "report_field_patch",
+        json!({"pointer": REGRESSION, "old_text": "x", "new_text": format!("x{nul}")}),
+    )
+    .await;
+    assert!(
+        msg.contains(&format!("{REGRESSION} line 2: U+0000")),
+        "{msg}"
+    );
+    assert!(!msg.contains(nul), "{msg}");
+    assert_eq!(state(&session, RRID).await, before);
+}
+
+/// A field already holding a control is judged whole, as `report_field_write`
+/// judges it: a patch elsewhere is refused, one taking the control out passes.
+/// Mutation caught: passing a changed string whose stored copy held a control.
+#[tokio::test]
+async fn a_patch_to_a_field_holding_a_control_must_take_it_out() {
+    let nul = char::from_u32(0).unwrap();
+    let session = loaded_with_document(MAINTENANCE_OBS, |doc| {
+        doc["comment"] = json!(format!("attr: a{nul}\nnote: x\n"));
+    })
+    .await;
+    let msg = refusal(
+        &session,
+        "report_field_patch",
+        json!({"pointer": "/comment", "old_text": "x", "new_text": "y"}),
+    )
+    .await;
+    assert!(msg.contains("/comment line 1: U+0000"), "{msg}");
+    call(
+        &session,
+        "report_field_patch",
+        json!({"pointer": "/comment", "old_text": format!("a{nul}"), "new_text": "a"}),
+    )
+    .await;
+    assert_eq!(field_text(&session, "/comment").await, "attr: a\nnote: x\n");
 }
 
 #[tokio::test]

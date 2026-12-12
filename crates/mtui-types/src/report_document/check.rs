@@ -146,12 +146,18 @@ pub enum FindingCode {
     /// An attached reproducer whose name breaks the name standard, or whose
     /// bug is not one of the report's.
     ReproducerName,
+    /// A C0 control character other than tab, newline and carriage return in
+    /// text the tester can write; TeReGen cannot read the report back.
+    ControlCharacter,
+    /// [`ControlCharacter`](Self::ControlCharacter) in pipeline-owned text,
+    /// which no mtui write can change.
+    PipelineControlCharacter,
 }
 
 impl FindingCode {
     /// Every code, errors first.
     #[cfg(test)]
-    const ALL: [Self; 41] = [
+    const ALL: [Self; 43] = [
         Self::Unanswered,
         Self::MissingSection,
         Self::Contradiction,
@@ -160,6 +166,7 @@ impl FindingCode {
         Self::UnreferencedEvidence,
         Self::ReproducerUnshown,
         Self::RollbackIncomplete,
+        Self::ControlCharacter,
         Self::InstallRow,
         Self::ExportOnly,
         Self::OpenqaRunning,
@@ -193,6 +200,7 @@ impl FindingCode {
         Self::PlaceholderBugId,
         Self::HostUnaccounted,
         Self::ReproducerName,
+        Self::PipelineControlCharacter,
     ];
 
     /// The code's severity.
@@ -206,7 +214,8 @@ impl FindingCode {
             | Self::LogMismatch
             | Self::UnreferencedEvidence
             | Self::ReproducerUnshown
-            | Self::RollbackIncomplete => FindingSeverity::Error,
+            | Self::RollbackIncomplete
+            | Self::ControlCharacter => FindingSeverity::Error,
             Self::InstallRow
             | Self::ExportOnly
             | Self::OpenqaRunning
@@ -238,7 +247,8 @@ impl FindingCode {
             | Self::SecretInText
             | Self::PlaceholderBugId
             | Self::HostUnaccounted
-            | Self::ReproducerName => FindingSeverity::Warning,
+            | Self::ReproducerName
+            | Self::PipelineControlCharacter => FindingSeverity::Warning,
             Self::SlotGapAccepted => FindingSeverity::Note,
         }
     }
@@ -288,6 +298,8 @@ impl FindingCode {
             Self::PlaceholderBugId => "placeholder-bug-id",
             Self::HostUnaccounted => "host-unaccounted",
             Self::ReproducerName => "reproducer-name",
+            Self::ControlCharacter => "control-character",
+            Self::PipelineControlCharacter => "pipeline-control-character",
         }
     }
 }
@@ -609,6 +621,31 @@ pub fn check(doc: &ReportDocument, workflow: Workflow) -> Vec<Finding> {
             ));
         }
     }
+    if let Ok(value) = serde_json::to_value(doc) {
+        out.extend(super::control::in_document(&value).into_iter().map(|found| {
+            let c = found.at;
+            let at = format!("line {}: U+{:04X} is a control character", c.line, u32::from(c.ch));
+            match found.owner {
+                super::control::Owner::Tester => Finding::new(
+                    FindingCode::ControlCharacter,
+                    c.pointer,
+                    format!(
+                        "{at}, which makes the report unreadable on TeReGen; commit refuses it. \
+                         Remove it with report_field_write (report_section_write where that \
+                         refuses the field, report_new_issue_write for a bug you filed)"
+                    ),
+                ),
+                super::control::Owner::Pipeline => Finding::new(
+                    FindingCode::PipelineControlCharacter,
+                    c.pointer,
+                    format!(
+                        "{at} in pipeline-owned text, which makes the report unreadable on \
+                         TeReGen; mtui cannot change this field, so report it to TeReGen"
+                    ),
+                ),
+            }
+        }));
+    }
     out.sort_by_key(|f| f.code.severity());
     out
 }
@@ -790,7 +827,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::fixtures::{MAINTENANCE_OBS, MAINTENANCE_OPENQA_L3, MAXIMAL, PI, SLFO_GITEA};
+    use crate::fixtures::{
+        MAINTENANCE_NEW_ISSUES, MAINTENANCE_OBS, MAINTENANCE_OPENQA_L3, MAXIMAL, PI, SLFO_GITEA,
+    };
 
     fn value(raw: &str) -> Value {
         serde_json::from_str(raw).unwrap()
@@ -1511,7 +1550,8 @@ mod tests {
                 "log-mismatch",
                 "unreferenced-evidence",
                 "reproducer-unshown",
-                "rollback-incomplete"
+                "rollback-incomplete",
+                "control-character"
             ]
         );
         let notes: Vec<&str> = FindingCode::ALL
@@ -1533,6 +1573,119 @@ mod tests {
         assert_eq!(
             FindingCode::ArchNotInTemplate.as_str(),
             "arch-not-in-template"
+        );
+        assert_eq!(
+            FindingCode::PipelineControlCharacter.severity(),
+            FindingSeverity::Warning
+        );
+        assert_eq!(
+            FindingCode::PipelineControlCharacter.as_str(),
+            "pipeline-control-character"
+        );
+    }
+    #[test]
+    fn a_control_in_tester_text_is_an_error_and_in_pipeline_text_a_warning() {
+        let nul = char::from_u32(0).unwrap();
+        let esc = char::from_u32(0x1b).unwrap();
+        let mut v = value(MAINTENANCE_OBS);
+        v["comment"] = json!(format!("ok{nul}"));
+        v["issues"]["bnc#1276308"]["title"] = json!(format!("t{esc}"));
+        v["update"]["packager"] = json!(format!("p{nul}"));
+        let got: Vec<Finding> = check(&doc(&v), Workflow::Auto)
+            .into_iter()
+            .filter(|f| {
+                matches!(
+                    f.code,
+                    FindingCode::ControlCharacter | FindingCode::PipelineControlCharacter
+                )
+            })
+            .collect();
+        let pairs: Vec<(&str, &str)> = got
+            .iter()
+            .map(|f| (f.code.as_str(), f.pointer.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ("control-character", "/comment"),
+                ("pipeline-control-character", "/issues/bnc#1276308/title"),
+                ("pipeline-control-character", "/update/packager"),
+            ]
+        );
+        assert!(
+            got[0].message.starts_with("line 1: U+0000"),
+            "{}",
+            got[0].message
+        );
+        assert!(
+            got[2]
+                .message
+                .ends_with("mtui cannot change this field, so report it to TeReGen"),
+            "{}",
+            got[2].message
+        );
+    }
+
+    #[test]
+    fn a_filed_bugs_control_is_one_finding_under_new_issues() {
+        let nul = char::from_u32(0).unwrap();
+        let mut v = value(MAINTENANCE_NEW_ISSUES);
+        v["issues"]["bsc#999"]["comment"] = json!(format!("seen{nul}"));
+        v["new_issues"][0]["comment"] = json!(format!("seen{nul}"));
+        let parsed = doc(&v);
+        let raw = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(
+            raw["issues"]["bsc#999"]["comment"],
+            json!(format!("seen{nul}"))
+        );
+        assert_eq!(raw["new_issues"][0]["comment"], json!(format!("seen{nul}")));
+        let all = check(&parsed, Workflow::Auto);
+        let got: Vec<&Finding> = all
+            .iter()
+            .filter(|f| f.code == FindingCode::ControlCharacter)
+            .collect();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].pointer, "/new_issues/0/comment");
+        assert_eq!(got[0].severity(), FindingSeverity::Error);
+    }
+
+    /// `testing` and `testing.openqa` keep unknown keys in the typed document,
+    /// so their controls are judged; a key only the upload graft keeps is not.
+    #[test]
+    fn a_control_in_a_kept_unknown_key_is_judged_and_in_a_grafted_one_is_not() {
+        let nul = char::from_u32(0).unwrap();
+        let mut v = value(MAXIMAL);
+        v["testing"]["an_unknown_testing_key"] = json!(format!("t{nul}"));
+        v["testing"]["openqa"]["an_unknown_openqa_key"] = json!(format!("o{nul}"));
+        v["update"]["an_unknown_update_key"] = json!(format!("u{nul}"));
+        let raw = v.to_string();
+        let parsed = super::super::parse_and_log_dropped_keys(&raw).unwrap();
+        assert_eq!(
+            super::super::Unmodelled::of(&raw, &parsed).pointers(),
+            ["/update/an_unknown_update_key"]
+        );
+        let got: Vec<(FindingCode, String)> = check(&parsed, Workflow::Manual)
+            .into_iter()
+            .filter(|f| {
+                matches!(
+                    f.code,
+                    FindingCode::ControlCharacter | FindingCode::PipelineControlCharacter
+                )
+            })
+            .map(|f| (f.code, f.pointer))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    FindingCode::ControlCharacter,
+                    "/testing/an_unknown_testing_key".to_owned()
+                ),
+                (
+                    FindingCode::ControlCharacter,
+                    "/testing/openqa/an_unknown_openqa_key".to_owned()
+                ),
+            ]
         );
     }
 }
