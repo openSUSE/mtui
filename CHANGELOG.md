@@ -902,12 +902,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - MCP: the report document tools' refusals no longer echo a caller's
   text raw or whole. A `pointer`, `issue_id`, `section`, `path` or
   `template` that is refused, the keys a section write is refused for,
-  and a value of the wrong type are now printed on one line, without
-  terminal control sequences or invisible characters, and cut with
-  `…[truncated]` (80 characters for an id or path, 200 for a pointer,
-  300 for a schema message; a list names its first 10 entries and counts
-  the rest). Ordinary refusals read as before. The report editor's
-  "invalid issue key" message is bounded the same way (#1059).
+  the reference and host of a `{{log:…}}` reference that does not
+  expand, and a value of the wrong type are now printed on one line,
+  without terminal control sequences or invisible characters, and cut
+  with `…[truncated]` (80 characters for an id, path, host or log
+  reference, 200 for a pointer, 300 for a schema message; a list names
+  its first 10 entries and counts the rest). Ordinary refusals read as
+  before. The report editor's "invalid issue key" message is bounded
+  the same way (#1059).
 
 - Closing a host no longer removes a pool claim another session holds for the
   same update. A stale claim this session never took is now left to the next
