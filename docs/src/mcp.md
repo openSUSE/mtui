@@ -1930,7 +1930,13 @@ report_field_patch pointer=/testing/regression/comment old_text="n/a" new_text="
   `<found>` to replace every one), or `<pointer> quotes no block of <host>
   entry <n>; it quotes: <h:n, …>`. An empty `old_text`, one equal to
   `new_text`, and a field that holds no text (unanswered, or not a string)
-  refuse too; `report_field_write` sets those.
+  refuse too; `report_field_write` sets those. A result over `[mcp]
+  max_input_bytes` (64 MiB when that is `0`) refuses unless it is no larger
+  than the stored field, and the size is checked before the result is built.
+- The call is not idempotent. Retried after a lost reply, it applies again
+  wherever `old_text` still occurs: replacing `foo` with `foo bar` twice gives
+  `foo bar bar`. Anchor `old_text` with context the replacement removes, or
+  read the field (its `size`) before retrying.
 - Only `new_text` is read for log references, as `report_field_write` reads
   `value`; `old_text` and the rest of the field are taken literally, so
   quoted blocks of hosts no longer attached stay as they are. A reference
@@ -1940,7 +1946,8 @@ report_field_patch pointer=/testing/regression/comment old_text="n/a" new_text="
   document is validated the same way.
 - Returns `{ "id", "pointer", "section", "dirty": true, "replaced",
   "at_lines", "size", "total_lines", "blocks_removed", "blocks_added" }`:
-  `at_lines` is the line of the new text where each replacement starts,
+  `at_lines` is the line of the new text where each replacement starts (the
+  first 100; `"at_lines_truncated": true` is added when there are more),
   `size` and `total_lines` are the whole field's, and the two block lists
   name, as `<host>:<n>`, the quoted blocks a replacement touched before and
   after it, so a block edited in place is in both.

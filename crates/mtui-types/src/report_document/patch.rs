@@ -15,6 +15,10 @@ use super::sections::SectionWriteError;
 const LINES_LISTED: usize = 10;
 /// How many quoted blocks a missing-block refusal lists.
 const BLOCKS_LISTED: usize = 20;
+/// How many replacement lines a reply lists.
+pub const AT_LINES_LISTED: usize = 100;
+/// The largest field a patch may make when no input cap is configured.
+pub const FIELD_CAP: usize = 64 * 1024 * 1024;
 
 /// What a patch replaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +70,8 @@ pub struct Patched {
     pub text: String,
     /// How many occurrences were replaced.
     pub replaced: usize,
-    /// The 1-based line of the new text where each replacement starts.
+    /// The 1-based line of the new text where each replacement starts, the
+    /// first [`AT_LINES_LISTED`] of them.
     pub at_lines: Vec<usize>,
     /// `<host>:<n>` of each quoted block a replacement touched in the old text.
     pub blocks_removed: Vec<String>,
@@ -118,6 +123,17 @@ pub enum PatchError {
         expected: usize,
         lines: Vec<usize>,
     },
+    #[error(
+        "the patched {pointer} would be {} bytes, over the {limit}-byte limit ([mcp] \
+         max_input_bytes); nothing was changed",
+        size.map_or_else(|| format!("more than {}", usize::MAX), |n| n.to_string())
+    )]
+    TooLarge {
+        pointer: String,
+        /// `None` when the size does not fit a `usize`.
+        size: Option<usize>,
+        limit: usize,
+    },
     #[error("old_block must be <host>:<n>, as the block's header names it (log:<host>:<n>)")]
     BadBlock,
     #[error("{pointer} quotes no block of {host} entry {entry}; it quotes: {}", quoted_list(.quoted))]
@@ -158,13 +174,33 @@ fn quoted_list(quoted: &[String]) -> String {
     out.join(", ")
 }
 
-/// The 1-based line of byte `at` in `text`.
-fn line_of(text: &str, at: usize) -> usize {
-    text.as_bytes()[..at]
-        .iter()
-        .filter(|b| **b == b'\n')
-        .count()
-        + 1
+/// The 1-based line of each byte offset in `starts`, which ascend, counted
+/// in one pass over `text`.
+fn lines_at(text: &str, starts: impl Iterator<Item = usize>) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    let (mut pos, mut line) = (0, 1);
+    starts
+        .map(|at| {
+            line += bytes[pos..at].iter().filter(|b| **b == b'\n').count();
+            pos = at;
+            line
+        })
+        .collect()
+}
+
+/// The length of `stored` with `removed` bytes cut out and `count` copies of
+/// `new_len` bytes plus `seam_bytes` line breaks put in; `None` on overflow.
+fn patched_size(
+    stored_len: usize,
+    removed: usize,
+    count: usize,
+    new_len: usize,
+    seam_bytes: usize,
+) -> Option<usize> {
+    count
+        .checked_mul(new_len)?
+        .checked_add(seam_bytes)?
+        .checked_add(stored_len.checked_sub(removed)?)
 }
 
 /// Whether `block` overlaps `range`; an empty range overlaps the block it
@@ -177,22 +213,46 @@ fn touches(block: &Range<usize>, range: &Range<usize>) -> bool {
     }
 }
 
+/// The quoted blocks of `text` that `ranges`, ascending and disjoint, touch.
 fn touched(text: &str, ranges: &[Range<usize>]) -> Vec<String> {
+    let mut next = 0;
     block_spans(text)
         .into_iter()
-        .filter(|(span, ..)| ranges.iter().any(|r| touches(span, r)))
+        .filter(|(span, ..)| {
+            while ranges.get(next).is_some_and(|r| {
+                if r.is_empty() {
+                    r.start <= span.start
+                } else {
+                    r.end <= span.start
+                }
+            }) {
+                next += 1;
+            }
+            ranges.get(next).is_some_and(|r| touches(span, r))
+        })
         .map(|(_, host, entry)| format!("{host}:{entry}"))
         .collect()
+}
+
+/// Whether a seam line break goes before and after replacing `m` in `stored`.
+fn seam_breaks(stored: &str, m: &Range<usize>, seams: Seams) -> (bool, bool) {
+    (
+        seams.start && !(m.start == 0 || stored[..m.start].ends_with('\n')),
+        seams.end && !(m.end == stored.len() || stored[m.end..].starts_with('\n')),
+    )
 }
 
 /// Replaces what `selector` names in `stored`, the text at `pointer`, with
 /// `new`, refusing unless it occurs exactly `expected` times. A line break is
 /// added at a seam `seams` names where the neighbouring text does not already
 /// break the line; a block replaced by nothing takes its line break with it.
+/// The result may not exceed `max_bytes` (`0`: [`FIELD_CAP`]) unless it is
+/// no larger than `stored`.
 ///
 /// # Errors
 /// [`PatchError`] for an empty or unchanged `old_text`, a selector that does
-/// not occur `expected` times, or a block `stored` does not quote.
+/// not occur `expected` times, a block `stored` does not quote, or a result
+/// over the limit.
 pub fn apply(
     pointer: &str,
     stored: &str,
@@ -200,6 +260,7 @@ pub fn apply(
     new: &str,
     expected: usize,
     seams: Seams,
+    max_bytes: usize,
 ) -> Result<Patched, PatchError> {
     let matches: Vec<Range<usize>> = match selector {
         Selector::Text("") => return Err(PatchError::EmptyOld),
@@ -240,7 +301,10 @@ pub fn apply(
         });
     }
     if matches.len() != expected {
-        let lines = matches.iter().map(|m| line_of(stored, m.start)).collect();
+        let lines = lines_at(
+            stored,
+            matches.iter().take(LINES_LISTED + 1).map(|m| m.start),
+        );
         return Err(match selector {
             Selector::Text(_) => PatchError::TextCount {
                 pointer: pointer.to_owned(),
@@ -258,17 +322,36 @@ pub fn apply(
         });
     }
 
-    let mut text = String::with_capacity(stored.len() + new.len() * matches.len());
+    let removed: usize = matches.iter().map(|m| m.end - m.start).sum();
+    let seam_bytes: usize = matches
+        .iter()
+        .map(|m| {
+            let (before, after) = seam_breaks(stored, m, seams);
+            usize::from(before) + usize::from(after)
+        })
+        .sum();
+    let limit = if max_bytes == 0 { FIELD_CAP } else { max_bytes };
+    let size = patched_size(stored.len(), removed, matches.len(), new.len(), seam_bytes);
+    if size.is_none_or(|n| n > limit && n > stored.len()) {
+        return Err(PatchError::TooLarge {
+            pointer: pointer.to_owned(),
+            size,
+            limit,
+        });
+    }
+
+    let mut text = String::with_capacity(size.unwrap_or_default());
     let mut inserted = Vec::with_capacity(matches.len());
     let mut last = 0;
     for m in &matches {
         text.push_str(&stored[last..m.start]);
-        let start = text.len();
-        if seams.start && !(m.start == 0 || stored[..m.start].ends_with('\n')) {
+        let (before, after) = seam_breaks(stored, m, seams);
+        if before {
             text.push('\n');
         }
+        let start = text.len();
         text.push_str(new);
-        if seams.end && !(m.end == stored.len() || stored[m.end..].starts_with('\n')) {
+        if after {
             text.push('\n');
         }
         inserted.push(start..text.len());
@@ -278,7 +361,10 @@ pub fn apply(
 
     Ok(Patched {
         replaced: matches.len(),
-        at_lines: inserted.iter().map(|r| line_of(&text, r.start)).collect(),
+        at_lines: lines_at(
+            &text,
+            inserted.iter().take(AT_LINES_LISTED).map(|r| r.start),
+        ),
         blocks_removed: touched(stored, &matches),
         blocks_added: touched(&text, &inserted),
         text,
@@ -298,17 +384,17 @@ mod tests {
     }
 
     fn patch(stored: &str, sel: Selector<'_>, new: &str, expected: usize) -> Patched {
-        apply(P, stored, sel, new, expected, Seams::default()).unwrap()
+        apply(P, stored, sel, new, expected, Seams::default(), 0).unwrap()
     }
 
     fn refused(stored: &str, sel: Selector<'_>, new: &str, expected: usize) -> String {
-        apply(P, stored, sel, new, expected, Seams::default())
+        apply(P, stored, sel, new, expected, Seams::default(), 0)
             .unwrap_err()
             .to_string()
     }
 
-    /// Mutations caught: replacing every occurrence, or splicing at an
-    /// offset off by one.
+    /// Mutation caught: splicing at an offset off by one. The match is
+    /// unique, so replacing every occurrence is the count tests' to catch.
     #[test]
     fn a_unique_match_in_a_large_field_leaves_the_rest_byte_identical() {
         let line = "Ran the glibc testsuite on every host — no regressions. ñ\n";
@@ -494,12 +580,13 @@ mod tests {
             start: true,
             end: true,
         };
-        let out = apply(P, "see HERE then", Selector::Text("HERE"), &b, 1, seams).unwrap();
+        let out = apply(P, "see HERE then", Selector::Text("HERE"), &b, 1, seams, 0).unwrap();
         assert_eq!(out.text, format!("see \n{b}\n then"));
         assert_eq!(out.blocks_added, ["h1:1"]);
-        assert_eq!(out.at_lines, [1]);
+        // The block starts on the line the seam opens, not the one it splits.
+        assert_eq!(out.at_lines, [2]);
 
-        let out = apply(P, "a\nHERE\nb", Selector::Text("HERE"), &b, 1, seams).unwrap();
+        let out = apply(P, "a\nHERE\nb", Selector::Text("HERE"), &b, 1, seams, 0).unwrap();
         assert_eq!(out.text, format!("a\n{b}\nb"));
     }
 
@@ -509,5 +596,139 @@ mod tests {
         let out = patch(&stored, Selector::Text("out"), "OUT", 1);
         assert_eq!(out.blocks_removed, ["h1:1"]);
         assert_eq!(out.blocks_added, ["h1:1"]);
+    }
+
+    /// Mutation caught: the size check gone, so the result is built at
+    /// whatever size the matches multiply to.
+    #[test]
+    fn a_result_over_the_limit_is_refused_before_it_is_built() {
+        let stored = "e".repeat(1000);
+        let new = "x".repeat(1000);
+        let err = apply(
+            P,
+            &stored,
+            Selector::Text("e"),
+            &new,
+            1000,
+            Seams::default(),
+            100_000,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "the patched {P} would be 1000000 bytes, over the 100000-byte limit ([mcp] \
+                 max_input_bytes); nothing was changed"
+            )
+        );
+        assert!(
+            apply(
+                P,
+                &stored,
+                Selector::Text("e"),
+                &new,
+                1000,
+                Seams::default(),
+                1_000_000
+            )
+            .is_ok()
+        );
+    }
+
+    /// A field already over the limit can still be shrunk. Mutation caught:
+    /// refusing on the limit alone.
+    #[test]
+    fn a_patch_that_does_not_grow_a_field_over_the_limit_is_kept() {
+        let stored = format!("{}tail", "a".repeat(200));
+        let out = apply(
+            P,
+            &stored,
+            Selector::Text("tail"),
+            "t",
+            1,
+            Seams::default(),
+            100,
+        )
+        .unwrap();
+        assert_eq!(out.text.len(), 201);
+    }
+
+    /// Mutation caught: an unchecked multiplication or addition, which
+    /// wraps in release and panics in debug.
+    #[test]
+    fn a_size_past_usize_is_none_not_a_wrap() {
+        assert_eq!(patched_size(10, 2, usize::MAX, 2, 0), None);
+        assert_eq!(patched_size(10, 2, 1, usize::MAX, 1), None);
+        assert_eq!(patched_size(usize::MAX, 0, 1, 1, 0), None);
+        assert_eq!(patched_size(10, 2, 3, 4, 1), Some(21));
+        let err = PatchError::TooLarge {
+            pointer: P.to_owned(),
+            size: None,
+            limit: 5,
+        };
+        assert!(
+            err.to_string()
+                .contains(&format!("would be more than {} bytes", usize::MAX)),
+            "{err}"
+        );
+    }
+
+    /// Many matches: the refusal lists ten lines and the reply the first
+    /// hundred, each at its own line. Mutations caught: no cap on
+    /// `at_lines`, or a line count that does not carry over between matches.
+    #[test]
+    fn many_matches_list_bounded_lines() {
+        let stored = "n\n".repeat(200_000);
+        let msg = refused(&stored, Selector::Text("n"), "m", 1);
+        assert!(
+            msg.contains("occurs 200000 times in /testing/regression/comment, at lines 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, …, not 1"),
+            "{msg}"
+        );
+        let out = patch(&stored, Selector::Text("n"), "mm", 200_000);
+        assert_eq!(out.replaced, 200_000);
+        assert_eq!(out.at_lines, (1..=AT_LINES_LISTED).collect::<Vec<_>>());
+        assert_eq!(out.text, "mm\n".repeat(200_000));
+    }
+
+    #[test]
+    fn line_numbers_carry_over_between_offsets() {
+        let text = "a\nb\n\nc\nd";
+        assert_eq!(lines_at(text, [0, 2, 4, 5, 7].into_iter()), [1, 2, 3, 4, 5]);
+    }
+
+    /// The `end` seam alone: the text opens on its own line already. Mutation
+    /// caught: the closing seam never added.
+    #[test]
+    fn only_the_closing_seam_is_added_when_only_it_is_missing() {
+        let b = block("h1", 1, "```", "out\n");
+        let only_end = Seams {
+            start: false,
+            end: true,
+        };
+        let out = apply(
+            P,
+            "a\nHERE then",
+            Selector::Text("HERE"),
+            &b,
+            1,
+            only_end,
+            0,
+        )
+        .unwrap();
+        assert_eq!(out.text, format!("a\n{b}\n then"));
+        assert_eq!(out.blocks_added, ["h1:1"]);
+    }
+
+    /// Mutation caught: `touched` losing its place, so a block after the
+    /// first replacement is missed or one between them is listed.
+    #[test]
+    fn touched_blocks_are_found_across_many_ranges() {
+        let b1 = block("h1", 1, "```", "x\n");
+        let b2 = block("h2", 2, "```", "x\n");
+        let b3 = block("h3", 3, "```", "y\n");
+        let stored = format!("{b1}\n{b2}\n{b3}\n");
+        let out = patch(&stored, Selector::Text("x\n"), "z\n", 2);
+        assert_eq!(out.blocks_removed, ["h1:1", "h2:2"]);
+        assert_eq!(out.blocks_added, ["h1:1", "h2:2"]);
     }
 }

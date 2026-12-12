@@ -581,7 +581,6 @@ fn check_issue_keys(current: &Value, proposed: &Value) -> Result<(), SectionWrit
     }
 }
 
-/// `/issues/<key>` when `pointer` lies under one entry of `issues`.
 /// The section of the field `pointer` names in `document`, refused unless
 /// a tester may edit it.
 fn field_section(document: &Value, pointer: &str) -> Result<Section, SectionWriteError> {
@@ -616,6 +615,7 @@ fn field_section(document: &Value, pointer: &str) -> Result<Section, SectionWrit
     Ok(section)
 }
 
+/// `/issues/<key>` when `pointer` lies under one entry of `issues`.
 fn issue_entry(pointer: &str) -> Option<String> {
     let key = pointer.strip_prefix("/issues/")?.split('/').next()?;
     Some(format!("/issues/{key}"))
