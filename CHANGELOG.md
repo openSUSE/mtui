@@ -35,6 +35,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   running mtui owns is refused. A restore refused over a changed server
   copy now says to read the saved values before the discard. **MCP schema
   note:** both tools gain the optional enum `source` (#1027).
+- Host log entries record when each command started (UTC, RFC 3339 with
+  milliseconds). `{{log:}}` blocks end `[exit code N, runtime S s, started
+  <ts>]`, `show_log` prints `[runtime S s, started <ts>]` under each
+  command, and `install_logs/<host>.log` headers read `# [<ts>] <command>`.
+  Blocks quoted before keep passing `report_check`. `show_log --timing`
+  prints one JSON document `{command, template, entries: [{host, n, cmd,
+  started, runtime, exit, timed_out, truncated, detached}]}` for one
+  template and refuses `--all-templates`; `timed_out` tells a timeout from
+  a transport failure, both `exit: null`. Over MCP a reply that would pass
+  `[mcp] max_output_bytes` keeps the entries that fit and adds `truncated:
+  true` and `next: [{host, offset}]` instead of being cut mid-document.
+  **MCP schema note:** `show_log` gains `timing`.
 - MCP: new read-only `report_field_read` reads one field of the report
   document by its RFC 6901 `pointer`; `offset`/`limit` page a text field by
   line, and a reply that stops early carries `next_offset` (and `next_byte`,

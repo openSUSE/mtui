@@ -1,7 +1,8 @@
 //! The `show_log` command.
 
 use async_trait::async_trait;
-use clap::{Arg, ArgMatches};
+use clap::{Arg, ArgAction, ArgMatches};
+use serde_json::{Value, json};
 
 use super::support::{add_hosts_arg, complete_fanout, hosts_arg, page_output, select_hosts};
 use crate::command::{Command, Scope};
@@ -30,6 +31,21 @@ impl Command for ShowLog {
 
     fn scope(&self) -> Scope {
         Scope::Fanout
+    }
+
+    fn invocation_scope(&self, args: &ArgMatches) -> Result<Scope, CommandError> {
+        if !timing_flag(args) {
+            return Ok(self.scope());
+        }
+        if args.try_get_one::<bool>("all_templates").ok().flatten() == Some(&true) {
+            return Err(CommandError::Other(
+                "show_log --timing reports one template; name it with -T instead of \
+                 --all-templates"
+                    .to_owned(),
+            ));
+        }
+        // One JSON document per call: never fan out implicitly.
+        Ok(Scope::Explicit)
     }
 
     /// Opts out of the driver's host-less skip: it reads the *in-memory*
@@ -63,13 +79,28 @@ impl Command for ShowLog {
                     .value_parser(clap::value_parser!(usize))
                     .help("Max log entries per host (0: headers with entry totals only)"),
             )
+            .arg(
+                Arg::new("timing")
+                    .long("timing")
+                    .action(ArgAction::SetTrue)
+                    .help(
+                        "print one JSON document {command, template, entries: [{host, n, cmd, \
+                         started, runtime, exit, timed_out, truncated, detached}]} instead of \
+                         the log: no output, for one template (-T, else the only one loaded; in \
+                         the REPL the active one); refuses --all-templates. exit is null when \
+                         the command did not finish: timed_out tells a timeout, whose runtime is \
+                         the wait, from a transport failure. A reply cut at [mcp] \
+                         max_output_bytes has truncated: true and next: [{host, offset}], each \
+                         resumed with -t <host> --offset <offset>.",
+                    ),
+            )
     }
 
     fn complete(&self, session: &Session, text: &str, line: &str) -> Vec<String> {
         let rrid = session.templates.active_rrid().unwrap_or_default();
         complete_fanout(
             session,
-            &[&["--offset"], &["--limit"]],
+            &[&["--offset"], &["--limit"], &["--timing"]],
             session.detached_hosts(rrid),
             line,
             text,
@@ -178,6 +209,14 @@ impl Command for ShowLog {
         }
 
         let mut output: Vec<String> = Vec::new();
+        if timing_flag(args) {
+            // Over MCP the reply must stay JSON within the output cap.
+            let cap = session.config.mcp_max_output_bytes;
+            let budget = (!session.is_repl && cap > 0).then(|| cap - 1);
+            let doc = timing_doc(&rrid, &per_host, offset, budget);
+            session.display.println(&doc);
+            return Ok(());
+        }
         for window in &per_host {
             let mut sink = |line: &str| output.push(line.to_owned());
             CommandPromptDisplay::show_log(
@@ -204,6 +243,91 @@ struct HostWindow {
     entries: Vec<LogEntry>,
 }
 
+/// The `--timing` document: [`fit_entries`] over one row per entry.
+fn timing_doc(rrid: &str, per_host: &[HostWindow], offset: usize, budget: Option<usize>) -> String {
+    let rows: Vec<(usize, usize, String)> = per_host
+        .iter()
+        .enumerate()
+        .flat_map(|(h, w)| {
+            (offset..).zip(&w.entries).map(move |(n, e)| {
+                let row = json!({
+                    "host": w.host,
+                    "n": n,
+                    "cmd": e.command,
+                    "started": e.started_utc(),
+                    "runtime": e.runtime,
+                    "exit": (e.exitcode >= 0).then_some(e.exitcode),
+                    "timed_out": e.timed_out,
+                    "truncated": e.truncated,
+                    "detached": w.detached,
+                });
+                (h, n, row.to_string())
+            })
+        })
+        .collect();
+    let head = json!({"command": "show_log", "template": (!rrid.is_empty()).then_some(rrid)});
+    let next = |shown: usize| {
+        let (cut, n, _) = rows[shown];
+        let later = per_host
+            .iter()
+            .skip(cut + 1)
+            .filter(|w| !w.entries.is_empty())
+            .map(|w| json!({"host": w.host, "offset": offset}));
+        Value::Array(
+            std::iter::once(json!({"host": per_host[cut].host, "offset": n}))
+                .chain(later)
+                .collect(),
+        )
+    };
+    let rows: Vec<&str> = rows.iter().map(|(_, _, r)| r.as_str()).collect();
+    fit_entries(head, &rows, budget, next)
+}
+
+/// `head` (an object, always emitted whole) plus `"entries"`: the serialised
+/// `rows`. Past `budget` bytes it keeps the longest prefix of rows that fits
+/// and adds `truncated` and `next(shown)`, where the rows not shown resume.
+fn fit_entries(
+    head: Value,
+    rows: &[&str],
+    budget: Option<usize>,
+    next: impl Fn(usize) -> Value,
+) -> String {
+    let render = |shown: usize, next: Option<Value>| {
+        let mut head = head.clone();
+        if let Some(next) = next {
+            head["truncated"] = json!(true);
+            head["next"] = next;
+        }
+        let head = head.to_string();
+        let entries = rows[..shown].join(",");
+        format!("{},\"entries\":[{entries}]}}", &head[..head.len() - 1])
+    };
+    let whole = render(rows.len(), None);
+    let Some(budget) = budget.filter(|&b| whole.len() > b && !rows.is_empty()) else {
+        return whole;
+    };
+    // The longest prefix that fits; with none, `next` still names every row.
+    let mut fit = 0;
+    let mut used = 0;
+    for (k, row) in rows.iter().enumerate().take(rows.len() - 1) {
+        used += row.len() + usize::from(k > 0);
+        if render(0, Some(next(k + 1))).len() + used > budget {
+            break;
+        }
+        fit = k + 1;
+    }
+    render(fit, Some(next(fit)))
+}
+
+/// Whether `--timing` was given; tolerates a parser that never declared it.
+fn timing_flag(args: &ArgMatches) -> bool {
+    args.try_get_one::<bool>("timing")
+        .ok()
+        .flatten()
+        .copied()
+        .unwrap_or(false)
+}
+
 /// Slice a host log to the `--offset`/`--limit` window, returning the
 /// pre-window total for the header plus the cloned entries.
 fn windowed_log(
@@ -214,17 +338,7 @@ fn windowed_log(
     let total = log.len();
     let start = offset.saturating_sub(1).min(total);
     let end = limit.map_or(total, |l| start.saturating_add(l).min(total));
-    let entries = log[start..end]
-        .iter()
-        .map(|c| {
-            (
-                c.command.clone(),
-                c.stdout.clone(),
-                c.stderr.clone(),
-                i32::from(c.exitcode),
-            )
-        })
-        .collect();
+    let entries = log[start..end].to_vec();
     (total, entries)
 }
 
@@ -235,7 +349,7 @@ mod tests {
     use crate::commands::removehost::RemoveHost;
     use crate::commands::testkit::{
         Buffer, empty_session, fake_report, matches, session_scripting, session_scripting_hosts,
-        session_scripting_multi, session_with_hosts,
+        session_scripting_multi, session_with_hosts, session_with_targets,
     };
     use crate::commands::unload::Unload;
 
@@ -475,6 +589,215 @@ mod tests {
         );
     }
 
+    /// h1 ran `a` (stamped, exit 0, 4 s, output cut), `b` (exit -1,
+    /// unstamped: a transport failure) and `c` (timed out after 30 s).
+    async fn timed_session() -> (Session, Buffer) {
+        use mtui_hosts::{MockConnection, Target};
+        use mtui_types::enums::TargetState;
+        use mtui_types::hostlog::CommandLog;
+        use std::time::{Duration, UNIX_EPOCH};
+        let at = UNIX_EPOCH + Duration::from_millis(1_797_071_467_412);
+        let conn = MockConnection::new("h1")
+            .with_response(
+                "a",
+                CommandLog::new("a", "a-out\n", "", 0, 4)
+                    .with_started(at)
+                    .with_flags(true, false),
+            )
+            .with_response("b", CommandLog::new("b", "b-out\n", "", -1, 2))
+            .with_response(
+                "c",
+                CommandLog::new("c", "", "", -1, 30).with_flags(false, true),
+            );
+        let (mut session, buf) = session_with_targets(
+            "SUSE:Maintenance:1:1",
+            vec![Target::with_connection(
+                "h1",
+                TargetState::Enabled,
+                Box::new(conn),
+            )],
+        );
+        session.targets_mut().run("a").await;
+        session.targets_mut().run("b").await;
+        session.targets_mut().run("c").await;
+        (session, buf)
+    }
+
+    /// `--timing` prints one JSON document of entry metadata, no output.
+    /// Mutations caught: `n` counted from 0 or from the window, a missing
+    /// `started`, a negative exit not mapped to null, `timed_out` or
+    /// `truncated` dropped or swapped, text output printed.
+    #[tokio::test]
+    async fn timing_prints_one_json_document() {
+        use serde_json::{Value, json};
+        let (mut session, buf) = timed_session().await;
+        let args = matches(&ShowLog, &["--timing"]);
+        ShowLog.call(&mut session, &args).await.unwrap();
+        let out = buf.contents();
+        let doc: Value = serde_json::from_str(out.trim()).expect("one JSON document");
+        assert_eq!(doc["command"], "show_log");
+        assert_eq!(doc["template"], "SUSE:Maintenance:1:1");
+        assert_eq!(
+            doc["entries"][0],
+            json!({"host": "h1", "n": 1, "cmd": "a",
+                   "started": "2026-12-12T10:31:07.412Z", "runtime": 4, "exit": 0,
+                   "timed_out": false, "truncated": true, "detached": false}),
+        );
+        assert_eq!(
+            doc["entries"][1],
+            json!({"host": "h1", "n": 2, "cmd": "b", "started": null, "runtime": 2,
+                   "exit": null, "timed_out": false, "truncated": false, "detached": false}),
+        );
+        assert_eq!(
+            doc["entries"][2],
+            json!({"host": "h1", "n": 3, "cmd": "c", "started": null, "runtime": 30,
+                   "exit": null, "timed_out": true, "truncated": false, "detached": false}),
+        );
+        assert_eq!(doc.get("truncated"), None, "{doc}");
+        assert!(!out.contains("stdout:"), "{out}");
+        assert!(!out.contains("a-out"), "{out}");
+
+        let (mut session, buf) = timed_session().await;
+        let args = matches(
+            &ShowLog,
+            &["--timing", "--offset", "2", "--limit", "1", "-t", "h1"],
+        );
+        ShowLog.call(&mut session, &args).await.unwrap();
+        let doc: Value = serde_json::from_str(buf.contents().trim()).expect("one JSON document");
+        assert_eq!(
+            doc["entries"],
+            json!([{"host": "h1", "n": 2, "cmd": "b", "started": null, "runtime": 2,
+                    "exit": null, "timed_out": false, "truncated": false, "detached": false}]),
+            "{doc}"
+        );
+
+        let (mut session, buf) = timed_session().await;
+        let args = matches(&RemoveHost, &["-t", "h1"]);
+        RemoveHost.call(&mut session, &args).await.unwrap();
+        let seen = buf.contents().len();
+        let args = matches(&ShowLog, &["--timing", "-t", "h1"]);
+        ShowLog.call(&mut session, &args).await.unwrap();
+        let doc: Value =
+            serde_json::from_str(buf.contents()[seen..].trim()).expect("one JSON document");
+        assert_eq!(doc["entries"][0]["detached"], true, "{doc}");
+        assert_eq!(doc["entries"][0]["n"], 1, "{doc}");
+    }
+
+    /// h1 and h2 each ran `cmd-1`..`cmd-4`; headless with output capped at `cap`.
+    async fn capped_timing(cap: usize, is_repl: bool) -> String {
+        use mtui_hosts::{MockConnection, Target};
+        use mtui_types::enums::TargetState;
+        let target = |h: &str| {
+            Target::with_connection(h, TargetState::Enabled, Box::new(MockConnection::new(h)))
+        };
+        let (mut session, buf) =
+            session_with_targets("SUSE:Maintenance:1:1", vec![target("h1"), target("h2")]);
+        session.is_repl = is_repl;
+        session.config.mcp_max_output_bytes = cap;
+        for n in 1..=4 {
+            session.targets_mut().run(format!("cmd-{n}").as_str()).await;
+        }
+        let args = matches(&ShowLog, &["--timing", "-t", "h1", "-t", "h2"]);
+        ShowLog.call(&mut session, &args).await.unwrap();
+        buf.contents()
+    }
+
+    /// Over the MCP output cap the reply stays one JSON document: the entries
+    /// that fit, `truncated`, and in `next` where each cut host resumes.
+    /// Mutations caught: no budget, the newline not counted, a prefix shorter
+    /// than fits, `next` naming the wrong entry or dropping a later host.
+    #[tokio::test]
+    async fn timing_stays_json_within_the_output_cap() {
+        use serde_json::{Value, json};
+        let whole = capped_timing(0, false).await;
+        let all: Value = serde_json::from_str(whole.trim()).expect("one JSON document");
+        let rows = all["entries"].as_array().unwrap().clone();
+        assert_eq!(rows.len(), 8, "{all}");
+        assert_eq!(capped_timing(whole.len(), false).await, whole);
+        assert_eq!(capped_timing(whole.len() - 1, true).await, whole);
+
+        let mut shown_before = 0;
+        let caps = (200..whole.len()).step_by(7).chain([whole.len() - 1]);
+        for cap in caps {
+            let out = capped_timing(cap, false).await;
+            assert!(out.len() <= cap, "{} > {cap}: {out}", out.len());
+            let doc: Value = serde_json::from_str(out.trim()).expect("still one JSON document");
+            assert_eq!(doc["truncated"], true, "{doc}");
+            let shown = doc["entries"].as_array().unwrap().len();
+            assert_eq!(
+                doc["entries"].as_array().unwrap()[..],
+                rows[..shown],
+                "{doc}"
+            );
+            assert!(shown >= shown_before, "cap {cap}: {doc}");
+            shown_before = shown;
+            let next = |k: usize| {
+                let first = &rows[k];
+                let mut v = vec![json!({"host": first["host"], "offset": first["n"]})];
+                if first["host"] == "h1" {
+                    v.push(json!({"host": "h2", "offset": 1}));
+                }
+                Value::Array(v)
+            };
+            assert_eq!(doc["next"], next(shown), "cap {cap}: {doc}");
+            // Key order aside, the serialised length is the reply's.
+            assert_eq!(doc.to_string().len() + 1, out.len());
+            if shown + 1 < rows.len() {
+                let mut more = doc.clone();
+                more["entries"] = Value::Array(rows[..=shown].to_vec());
+                more["next"] = next(shown + 1);
+                assert!(
+                    more.to_string().len() + 1 > cap,
+                    "cap {cap} fits one more: {doc}"
+                );
+            }
+        }
+        assert_eq!(
+            shown_before,
+            rows.len() - 1,
+            "the largest cap shows all but one"
+        );
+    }
+
+    #[tokio::test]
+    async fn timing_refuses_all_templates() {
+        let (mut session, _buf) = timed_session().await;
+        let args = crate::command_parser(&ShowLog)
+            .try_get_matches_from(["--timing", "--all-templates"])
+            .expect("--timing --all-templates parses");
+        let err = ShowLog.run(&mut session, &args).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "show_log --timing reports one template; name it with -T instead of \
+             --all-templates"
+        );
+    }
+
+    /// `--timing` resolves one template like `check_hosts --json`; plain
+    /// `show_log` still fans out.
+    #[test]
+    fn timing_template_resolution_follows_the_json_rule() {
+        use crate::command::{ResolvedTemplates, resolve_command_templates};
+        const RRID_B: &str = "SUSE:Maintenance:2:2";
+        let (mut session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "linux");
+        session.templates.add(fake_report(RRID_B, &["h2"], "linux"));
+        let argv = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            resolve_command_templates(&ShowLog, &session, &argv(&["--timing"])),
+            ResolvedTemplates::Unresolved
+        );
+        assert_eq!(
+            resolve_command_templates(&ShowLog, &session, &argv(&["--timing", "-T", RRID_B])),
+            ResolvedTemplates::Loaded(vec![RRID_B.to_owned()])
+        );
+        let ResolvedTemplates::Loaded(all) =
+            resolve_command_templates(&ShowLog, &session, &argv(&[]))
+        else {
+            panic!("plain show_log fans out over every template");
+        };
+        assert_eq!(all.len(), 2);
+    }
+
     /// The reference is the host's unwindowed entry number, so a window
     /// starting at 2 labels its first entry 2, and a detached host's
     /// reference names the host without the `(detached)` marker.
@@ -519,6 +842,7 @@ mod tests {
             "--target",
             "--offset",
             "--limit",
+            "--timing",
             "-T",
             "--template",
             "--all-templates",

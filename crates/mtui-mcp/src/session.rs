@@ -6171,6 +6171,56 @@ mod tests {
         assert!(!err.stdout.contains(" on diff line 1"), "{out:?}");
     }
 
+    /// Over the output cap, `show_log --timing` still replies with one JSON
+    /// document naming where the cut entries resume. Mutation caught: the
+    /// command's budget ignored, so the capture cuts it mid-document.
+    #[tokio::test]
+    async fn show_log_timing_stays_json_under_the_output_cap() {
+        let mut config = Config::default();
+        config.mcp_max_output_bytes = 600;
+        let sess = session(config);
+        load_with_hosts(
+            &sess,
+            LOCK_RRID_A,
+            &[
+                ("host-alpha", MockConnection::new("host-alpha")),
+                ("host-beta", MockConnection::new("host-beta")),
+            ],
+        )
+        .await;
+        let entry = sess
+            .session()
+            .lock()
+            .await
+            .templates
+            .handle(LOCK_RRID_A)
+            .expect("A is loaded");
+        for n in 1..=10 {
+            entry
+                .lock()
+                .await
+                .base_mut()
+                .targets
+                .run(format!("zypper -n info package-{n}").as_str())
+                .await;
+        }
+
+        let out = sess
+            .run_command(
+                &Arc::new(register_all()),
+                "show_log",
+                &["--timing".to_owned()],
+            )
+            .await
+            .expect("show_log --timing");
+
+        assert!(out.len() <= 600, "{out}");
+        let doc: serde_json::Value = serde_json::from_str(out.trim()).expect("one JSON document");
+        assert_eq!(doc["truncated"], true, "{doc}");
+        assert!(!doc["entries"].as_array().unwrap().is_empty(), "{doc}");
+        assert_eq!(doc["next"][0]["host"], "host-alpha", "{doc}");
+    }
+
     /// Runs `show_diff` over MCP on `diff`, with output capped at `cap` bytes.
     async fn show_diff_over_mcp(diff: &str, cap: usize) -> String {
         let mut config = Config::default();

@@ -713,6 +713,9 @@ Options:
       --limit <N>
           Max log entries per host (0: headers with entry totals only)
 
+      --timing
+          print one JSON document {command, template, entries: [{host, n, cmd, started, runtime, exit, timed_out, truncated, detached}]} instead of the log: no output, for one template (-T, else the only one loaded; in the REPL the active one); refuses --all-templates. exit is null when the command did not finish: timed_out tells a timeout, whose runtime is the wait, from a transport failure. A reply cut at [mcp] max_output_bytes has truncated: true and next: [{host, offset}], each resumed with -t <host> --offset <offset>.
+
   -h, --help
           Print help
 ```

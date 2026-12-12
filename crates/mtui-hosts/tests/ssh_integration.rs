@@ -891,6 +891,7 @@ async fn connect_and_run_captures_stdout_and_exit_code() {
     assert_eq!(log.stdout, "hello\n");
     assert_eq!(log.exitcode, 0);
     assert_eq!(log.command, "echo hello");
+    assert!(log.started.is_some());
 
     conn.close().await.expect("close");
     assert!(!conn.is_active());
