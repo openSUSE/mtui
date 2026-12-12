@@ -515,9 +515,11 @@ impl SessionRegistry {
         let live = Arc::clone(&self.live);
         let timeout = self.idle_timeout;
         let parallel = self.sweep_parallel;
-        Some(tokio::spawn(async move {
-            sweep_loop(live, timeout, parallel, cancel).await;
-        }))
+        // Fatal: without it idle sessions would hold their hosts for good.
+        Some(tokio::spawn(crate::panic_guard::fatal(
+            "idle-session sweeper",
+            sweep_loop(live, timeout, parallel, cancel),
+        )))
     }
 
     /// Whether the server's shutdown has begun.

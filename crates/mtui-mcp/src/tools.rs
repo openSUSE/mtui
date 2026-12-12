@@ -713,7 +713,9 @@ mod tests {
     fn completed(outcome: ToolOutcome) -> Result<String, McpCommandError> {
         match outcome {
             ToolOutcome::Completed(result) => result,
-            ToolOutcome::Aborted(_) => panic!("client_ct was None; expected Completed"),
+            ToolOutcome::Aborted(_) | ToolOutcome::Panicked(_) => {
+                panic!("client_ct was None; expected Completed")
+            }
         }
     }
 

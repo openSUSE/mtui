@@ -27,7 +27,7 @@
 //! process-global singleton uses [`std::sync::OnceLock`].
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use tokio::sync::Notify;
 
@@ -77,6 +77,12 @@ impl<C: Clock> HostArbiter<C> {
             notify: Notify::new(),
             clock,
         }
+    }
+
+    /// The owner map, taken over from a holder that panicked: every write
+    /// leaves it valid, and this arbiter is process-global.
+    fn owners(&self) -> MutexGuard<'_, HashMap<String, Owner>> {
+        self.owners.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Claim `host` for `owner` if it is free or already ours.
@@ -155,7 +161,7 @@ impl<C: Clock> HostArbiter<C> {
     /// Try to claim the first free (or already-ours) candidate. Holds the lock
     /// for the whole scan so the claim is atomic.
     fn try_claim_first(&self, candidates: &[String], owner: &Owner) -> Option<String> {
-        let mut owners = self.owners.lock().expect("arbiter mutex poisoned");
+        let mut owners = self.owners();
         for host in candidates {
             match owners.get(host) {
                 Some(held) if held != owner => {}
@@ -171,16 +177,12 @@ impl<C: Clock> HostArbiter<C> {
     /// Return the owner currently holding `host`, or `None`.
     #[must_use]
     pub fn owner_of(&self, host: &str) -> Option<Owner> {
-        self.owners
-            .lock()
-            .expect("arbiter mutex poisoned")
-            .get(host)
-            .cloned()
+        self.owners().get(host).cloned()
     }
 
     /// Release `host` if held by `owner`, waking any waiters.
     pub fn release(&self, host: &str, owner: &Owner) {
-        let mut owners = self.owners.lock().expect("arbiter mutex poisoned");
+        let mut owners = self.owners();
         if owners.get(host) == Some(owner) {
             owners.remove(host);
             drop(owners);
@@ -190,7 +192,7 @@ impl<C: Clock> HostArbiter<C> {
 
     /// Release every host held by `owner`, waking any waiters.
     pub fn release_owner(&self, owner: &Owner) {
-        let mut owners = self.owners.lock().expect("arbiter mutex poisoned");
+        let mut owners = self.owners();
         let freed: Vec<String> = owners
             .iter()
             .filter(|(_, o)| *o == owner)
@@ -239,6 +241,24 @@ mod tests {
 
     fn fake_arb() -> HostArbiter<FakeClock> {
         HostArbiter::with_clock(FakeClock::new(1_700_000_000))
+    }
+
+    #[test]
+    fn a_poisoned_arbiter_is_still_usable() {
+        let arb = Arc::new(fake_arb());
+        let poisoner = Arc::clone(&arb);
+        std::thread::spawn(move || {
+            let _held = poisoner.owners.lock().unwrap();
+            panic!("poisoning the arbiter");
+        })
+        .join()
+        .expect_err("the thread panicked");
+        assert!(arb.owners.is_poisoned(), "fixture: poisoned");
+
+        assert!(arb.try_acquire("host1", &owner_a()));
+        assert_eq!(arb.owner_of("host1"), Some(owner_a()));
+        arb.release("host1", &owner_a());
+        assert_eq!(arb.owner_of("host1"), None);
     }
 
     #[tokio::test]

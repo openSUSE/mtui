@@ -15,3 +15,5 @@ mod mcp_otel_startup;
 mod mcp_signal;
 #[path = "mcp_version.rs"]
 mod mcp_version;
+#[path = "release_profile.rs"]
+mod release_profile;

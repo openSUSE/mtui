@@ -56,7 +56,7 @@
 //!   "started, outcome not recorded" — a crash or kill, or a lost outcome
 //!   write the client was told about in band.
 //! * `call`: a foreground call — `v`, `ts` (epoch millis), `session`,
-//!   `principal`, `tool`, `args`, `outcome` (`ok`/`error`/`unknown-tool`),
+//!   `principal`, `tool`, `args`, `outcome` (`ok`/`error`/`unknown-tool`/`panic`),
 //!   `duration_ms`, `rrids`, `hosts`, plus `intent` (the seq of its intent
 //!   record) when one was written, plus `trace`/`tracestate` when the client
 //!   supplied valid ones. `duration_ms` is measured from arrival like `ts`,
@@ -68,7 +68,8 @@
 //!   `session`, `principal`, `tool`, `job_id`, `job_state`, `outcome`,
 //!   `duration_ms`, `rrids`, `hosts`. A job the server's shutdown stopped is
 //!   `job_state: "cancelled"` with `outcome: "interrupted"`, an outcome only
-//!   this record kind carries. No `args`: the dispatch record already carries
+//!   this record kind carries; a job that panicked is `failed` with
+//!   `outcome: "panic"`. No `args`: the dispatch record already carries
 //!   them, and omitting them keeps a secret out of reach by construction. No
 //!   `intent` either: it joins its dispatch by `job_id`. No trace context
 //!   either: the job outlives the call whose `_meta` supplied it. A terminal
@@ -137,6 +138,8 @@ pub(crate) enum AuditOutcome {
     UnknownTool,
     /// A job the server's shutdown stopped.
     Interrupted,
+    /// A call or job that panicked.
+    Panic,
 }
 
 impl AuditOutcome {
@@ -146,6 +149,7 @@ impl AuditOutcome {
             AuditOutcome::Error => "error",
             AuditOutcome::UnknownTool => "unknown-tool",
             AuditOutcome::Interrupted => "interrupted",
+            AuditOutcome::Panic => "panic",
         }
     }
 }

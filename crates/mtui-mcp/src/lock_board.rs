@@ -17,6 +17,8 @@ use mtui_core::commands::support::one_line;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
+use crate::util::lock_unpoisoned;
+
 /// How long a lock wait runs before it is logged at WARN with the holders.
 pub(crate) const LOCK_WAIT_WARN: Duration = Duration::from_secs(30);
 
@@ -182,7 +184,7 @@ impl LockBoard {
     /// Files a request by `caller` that has yet to resolve which locks it needs.
     pub(crate) fn open_resolving(&self, caller: Caller) -> Ticket {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        self.claims.lock().expect("lock board poisoned").insert(
+        lock_unpoisoned(&self.claims).insert(
             id,
             Claim {
                 caller,
@@ -202,7 +204,7 @@ impl LockBoard {
     /// Every live request, oldest first, as `session_info` reports it.
     pub(crate) fn view(&self) -> Value {
         let now = Instant::now();
-        let claims = self.claims.lock().expect("lock board poisoned");
+        let claims = lock_unpoisoned(&self.claims);
         Value::Array(
             claims
                 .values()
@@ -260,7 +262,7 @@ impl LockBoard {
     /// capped at [`HOLDERS_LISTED`], or `None` when there are none.
     fn describe_holding(&self, own: u64, keep: impl Fn(&Claim) -> bool) -> Option<String> {
         let now = Instant::now();
-        let claims = self.claims.lock().expect("lock board poisoned");
+        let claims = lock_unpoisoned(&self.claims);
         let named: Vec<String> = claims
             .iter()
             .filter(|(id, c)| **id != own && keep(c))
@@ -278,11 +280,7 @@ impl LockBoard {
     }
 
     fn with<R>(&self, id: u64, f: impl FnOnce(&mut Claim) -> R) -> Option<R> {
-        self.claims
-            .lock()
-            .expect("lock board poisoned")
-            .get_mut(&id)
-            .map(f)
+        lock_unpoisoned(&self.claims).get_mut(&id).map(f)
     }
 }
 
@@ -360,15 +358,33 @@ impl Ticket {
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        if let Ok(mut claims) = self.board.claims.lock() {
-            claims.remove(&self.id);
-        }
+        lock_unpoisoned(&self.board.claims).remove(&self.id);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_poisoned_lock_board_is_still_usable() {
+        let board = LockBoard::default();
+        let poisoner = board.clone();
+        std::thread::spawn(move || {
+            let _held = poisoner.claims.lock().unwrap();
+            panic!("poisoning the lock board");
+        })
+        .join()
+        .expect_err("the thread panicked");
+        assert!(board.claims.is_poisoned(), "fixture: poisoned");
+
+        let ticket = Caller::tool("run")
+            .scope(async { board.open(Caller::current(), Some("S:M:1:1"), GateMode::Shared) })
+            .await;
+        assert_eq!(board.view()[0]["tool"], "run");
+        drop(ticket);
+        assert_eq!(board.view(), json!([]));
+    }
 
     #[tokio::test]
     async fn a_dropped_ticket_leaves_the_view() {

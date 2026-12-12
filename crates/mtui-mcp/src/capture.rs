@@ -22,6 +22,8 @@ use std::sync::{Arc, Mutex};
 use mtui_config::Config;
 use mtui_core::{ColorMode, CommandPromptDisplay, Session};
 
+use crate::util::lock_unpoisoned;
+
 /// The shared, bounded capture state behind a [`SharedBuf`].
 #[derive(Default)]
 struct Inner {
@@ -67,7 +69,7 @@ impl SharedBuf {
     /// `total − limit` accounting.
     #[must_use]
     pub(crate) fn take_with_dropped(&self) -> (String, usize) {
-        let mut guard = self.0.lock().expect("capture buffer poisoned");
+        let mut guard = lock_unpoisoned(&self.0);
         let bytes = std::mem::take(&mut guard.bytes);
         let dropped = std::mem::replace(&mut guard.dropped, 0);
         (String::from_utf8_lossy(&bytes).into_owned(), dropped)
@@ -76,7 +78,7 @@ impl SharedBuf {
 
 impl Write for SharedBuf {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        let mut guard = self.0.lock().expect("capture buffer poisoned");
+        let mut guard = lock_unpoisoned(&self.0);
         if guard.limit == 0 {
             guard.bytes.extend_from_slice(data);
             return Ok(data.len());
@@ -106,13 +108,33 @@ impl Write for SharedBuf {
 /// display only has to keep stdout (the JSON-RPC transport under stdio) clean.
 #[must_use]
 pub(crate) fn session(config: Config) -> Session {
-    let display = CommandPromptDisplay::with_sink(Box::new(std::io::sink()), ColorMode::Never);
-    Session::with_display(config, false, display)
+    Session::with_display(config, false, discard_display())
+}
+
+/// The display a session keeps between calls: each call installs its own.
+pub(crate) fn discard_display() -> CommandPromptDisplay {
+    CommandPromptDisplay::with_sink(Box::new(std::io::sink()), ColorMode::Never)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_poisoned_capture_buffer_is_still_usable() {
+        let mut buf = SharedBuf::with_limit(0);
+        let poisoner = buf.clone();
+        std::thread::spawn(move || {
+            let _held = poisoner.0.lock().unwrap();
+            panic!("poisoning the capture buffer");
+        })
+        .join()
+        .expect_err("the thread panicked");
+        assert!(buf.0.is_poisoned(), "fixture: poisoned");
+
+        buf.write_all(b"still captured").unwrap();
+        assert_eq!(buf.take(), "still captured");
+    }
 
     #[test]
     fn unbounded_captures_everything() {

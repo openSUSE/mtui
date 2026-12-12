@@ -1,0 +1,132 @@
+//! Containing a panic to the tool call that raised it.
+//!
+//! One panicking call must not end the process and every session it serves, so
+//! a tool call runs under [`contain`], which turns an unwinding panic into
+//! [`Panicked`]. The reply carries only where it panicked, never the payload:
+//! a panic message can quote client text.
+
+use std::cell::RefCell;
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::sync::Once;
+
+use futures::FutureExt;
+
+#[cfg(all(panic = "abort", not(test)))]
+compile_error!(
+    "mtui-mcp contains a panicking tool call by unwinding it; build it with \
+     `panic = \"unwind\"`"
+);
+
+thread_local! {
+    /// Where the latest panic on this thread was raised, set by the hook.
+    static LOCATION: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// A tool call that panicked, by where it panicked.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Panicked {
+    /// `file:line:col` of the panic, when the hook saw it.
+    pub(crate) location: Option<String>,
+}
+
+/// Records each panic's location for [`contain`], then runs the previous hook.
+///
+/// Idempotent; the payload still reaches the previous hook, so it lands in the
+/// server's own log.
+pub(crate) fn install_hook() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let location = info.location().map(ToString::to_string);
+            LOCATION.with(|slot| *slot.borrow_mut() = location);
+            previous(info);
+        }));
+    });
+}
+
+/// Runs `fut`, turning a panic in any of its polls into [`Panicked`].
+///
+/// # Errors
+///
+/// [`Panicked`] when `fut` panicked; the future is dropped by then.
+pub(crate) async fn contain<F: Future>(fut: F) -> Result<F::Output, Panicked> {
+    install_hook();
+    // The hook runs on the panicking thread, the one this poll runs on.
+    LOCATION.with(|slot| slot.borrow_mut().take());
+    AssertUnwindSafe(fut)
+        .catch_unwind()
+        .await
+        .map_err(|_payload| Panicked {
+            location: LOCATION.with(|slot| slot.borrow_mut().take()),
+        })
+}
+
+/// The reply to a call that panicked: no payload, only where, and what the
+/// post-panic release did.
+pub(crate) fn panicked_text(tool: &str, panicked: &Panicked, unlock: Option<&str>) -> String {
+    let at = panicked
+        .location
+        .as_deref()
+        .map(|location| format!(" at {location}"))
+        .unwrap_or_default();
+    let clause = unlock
+        .map(|clause| format!(" ({clause})"))
+        .unwrap_or_default();
+    format!(
+        "internal error: `{tool}` panicked{at}; the call did not complete{clause}. \
+         Check the hosts with `list_locks` before retrying"
+    )
+}
+
+/// Runs a task the whole process depends on; a panic in it aborts the process
+/// rather than leaving it running without the task.
+pub(crate) async fn fatal<F: Future<Output = ()>>(name: &'static str, fut: F) {
+    if let Err(panicked) = contain(fut).await {
+        tracing::error!(
+            task = name,
+            location = panicked.location.as_deref().unwrap_or("unknown"),
+            "background task panicked; aborting"
+        );
+        std::process::abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn contain_returns_the_output_or_the_panic_location() {
+        install_hook();
+        assert_eq!(contain(async { 7 }).await, Ok(7));
+
+        let panicked = contain(async {
+            tokio::task::yield_now().await;
+            panic!("secret-marker");
+        })
+        .await
+        .expect_err("the second poll panics");
+        let location = panicked.location.expect("the hook saw it");
+        assert!(location.starts_with(file!()), "{location}");
+        assert!(!location.contains("secret-marker"));
+    }
+
+    #[test]
+    fn panicked_text_names_the_tool_and_location_and_the_release() {
+        let panicked = Panicked {
+            location: Some("src/x.rs:1:2".to_owned()),
+        };
+        assert_eq!(
+            panicked_text("run", &panicked, Some("unlocked: h1")),
+            "internal error: `run` panicked at src/x.rs:1:2; the call did not complete \
+             (unlocked: h1). Check the hosts with `list_locks` before retrying"
+        );
+        assert_eq!(
+            panicked_text("run", &Panicked::default(), None),
+            "internal error: `run` panicked; the call did not complete. Check the hosts \
+             with `list_locks` before retrying"
+        );
+    }
+}

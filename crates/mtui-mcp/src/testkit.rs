@@ -24,6 +24,20 @@ pub(crate) fn registry_with(probe: impl Command + 'static) -> Arc<Registry> {
     Arc::new(registry)
 }
 
+/// Carried by every test panic's message, so a test can check it never reaches
+/// a reply, a job record or an audit record.
+pub(crate) const PANIC_MARKER: &str = "panic-payload-marker";
+
+/// Where a [`Probe`] panics, if it does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Panics {
+    Never,
+    /// In its body, inside the engine dispatch.
+    InBody,
+    /// While the server plans its locks, before any dispatch.
+    BeforeDispatch,
+}
+
 /// A test command that parks without observing cancellation, so only a forced
 /// abort ends it.
 pub(crate) struct Probe {
@@ -31,6 +45,7 @@ pub(crate) struct Probe {
     scope: Scope,
     hold: Option<Duration>,
     started: StdMutex<Option<oneshot::Sender<()>>>,
+    panics: Panics,
 }
 
 impl Probe {
@@ -41,6 +56,23 @@ impl Probe {
             scope: Scope::Fanout,
             hold: None,
             started: StdMutex::new(None),
+            panics: Panics::Never,
+        }
+    }
+
+    /// Panics in its body with a message carrying [`PANIC_MARKER`].
+    pub(crate) fn panicking(name: &'static str) -> Self {
+        Self {
+            panics: Panics::InBody,
+            ..Self::forever(name)
+        }
+    }
+
+    /// Panics before the dispatch, so the engine's containment never sees it.
+    pub(crate) fn panicking_before_dispatch(name: &'static str) -> Self {
+        Self {
+            panics: Panics::BeforeDispatch,
+            ..Self::forever(name)
         }
     }
 
@@ -52,6 +84,7 @@ impl Probe {
             scope: Scope::Fanout,
             hold: Some(Duration::from_secs(600)),
             started: StdMutex::new(Some(started)),
+            panics: Panics::Never,
         }
     }
 
@@ -77,7 +110,16 @@ impl Command for Probe {
         !matches!(self.scope, Scope::Single)
     }
 
+    fn requires_canonical_session(&self, _argv: &[String]) -> bool {
+        assert!(
+            self.panics != Panics::BeforeDispatch,
+            "{PANIC_MARKER} before dispatch"
+        );
+        false
+    }
+
     async fn call(&self, _session: &mut Session, _args: &ArgMatches) -> CommandResult {
+        assert!(self.panics != Panics::InBody, "{PANIC_MARKER} in the body");
         if let Some(tx) = self.started.lock().expect("probe channel poisoned").take() {
             let _ = tx.send(());
         }

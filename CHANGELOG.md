@@ -964,6 +964,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   before. The report editor's "invalid issue key" message is bounded
   the same way (#1059).
 
+- MCP: a panic inside one tool call no longer ends the `mtui-mcp` process
+  and every session it serves. The call fails with `internal error:
+  <tool> panicked at <file:line>`, the operation lock it held is released
+  and the reply names the hosts, a background job ends `failed`, and the
+  audit record's `outcome` is `panic`. Release binaries now unwind on a
+  panic instead of aborting and are larger for it; `mtui` itself still
+  aborts on one, as before (#998).
 - `report_check` no longer reports `reproducer-unshown` or `unshown-script`
   for a program whose quoted compile ran after a `cd`: a relative `-o`
   output, source or script path is read against a `cd <dir>` earlier in

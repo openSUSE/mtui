@@ -391,9 +391,7 @@ workspace = true
 [profile.release]
 strip = true
 lto = "thin"
-# Abort on panic: no unwinding tables, smaller binary. Release-only — the `test`
-# profile keeps unwinding (Cargo forbids `panic = "abort"` there and the suite
-# relies on it).
-panic = "abort"
+# Unwinds on panic so `mtui-mcp` can contain one in a tool call (#998); `mtui`
+# still aborts, through its panic hook.
 # One codegen unit trades slower release builds for a smaller/faster binary.
 codegen-units = 1

@@ -430,6 +430,29 @@ end.
 - A wait for a busy template is not bounded: it lasts as long as the call
   before it on that template.
 
+### A call that panics
+
+A panic inside one tool call ends that call only; the server and its other
+sessions keep running. The call fails with ``internal error: `<tool>` panicked
+at <file:line:col>; the call did not complete (<release>). Check the hosts
+with `list_locks` before retrying``. The panic's own message stays in the
+server log and never reaches the reply, a job record or the audit log, since
+it can quote client text.
+
+A panic is handled like a forced [`job_cancel`](#background-jobs): before the
+call's locks are given up, the operation locks the call held on its own hosts
+are released and named in `(<release>)`, as `unlocked: <hosts>` or the
+`still locked`/`unlock FAILED`/`lock state unknown` clauses a forced cancel
+uses. Pool claims, connections and history stay as they are, and a call
+interrupted by the server's shutdown leaves the release to the shutdown. A
+background job that panics ends `failed` with the same text. The audit
+record's `outcome` is `panic`, for a call and for a job's `terminal` record.
+
+A panic cannot always be contained: a stack overflow, running out of memory
+or a panic inside the server's own transport still end the process, and a
+lock taken on a host in the instant before the panic may not be known yet;
+`list_locks` shows it.
+
 ### Diagnosing a stuck process
 
 `session_info` (`locks`) and the WARN lines above are the supported tools. Two
@@ -2308,7 +2331,8 @@ argument, an `initialize` client name) may ever populate it. An **outcome**
 record carries the schema version, the arrival timestamp, the sequence
 number, the session id, the transport, the reserved principal, the tool
 name, the (redacted, see below) arguments, the outcome (`ok` / `error` /
-`unknown-tool`, plus `interrupted`, which only a `terminal` record carries),
+`unknown-tool` / `panic`, plus `interrupted`, which only a `terminal` record
+carries),
 the duration, and the RRIDs and host names the call resolved to. An **`intent`** record carries the same header and the same
 arguments, and nothing that only exists afterwards. A **`terminal`** record
 carries no arguments at all. A call that overrode the [review hold
