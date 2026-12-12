@@ -10,6 +10,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `openqa_jobs --summary` prints, instead of the job rows, one line per
+  result with its count and every job id, e.g. `failed (9): 101, 102, …`,
+  and a `still pending` line, so a count and the ids it names come from one
+  list. It honours `--failed`, `--all` and the setting filters, is never cut
+  by the row budget, and refuses `--limit`, `--offset` and `--history`.
+  `softfailed` is not a failure: read its line without `--failed`.
+  **MCP schema note:** `openqa_jobs` gains the boolean `summary`.
 - MCP: new read-only `report_field_read` reads one field of the report
   document by its RFC 6901 `pointer`; `offset`/`limit` page a text field by
   line, and a reply that stops early carries `next_offset` (and `next_byte`,

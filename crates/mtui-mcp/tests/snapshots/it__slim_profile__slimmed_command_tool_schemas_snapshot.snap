@@ -951,6 +951,11 @@ expression: pretty
           "description": "skip the first N rows (0 = from the start); with --limit, page any middle slice",
           "type": "integer"
         },
+        "summary": {
+          "default": false,
+          "description": "instead of the rows, one line per result with its count and every job id, e.g. \"failed (2): 11, 12\"; not with --limit/--offset/--history",
+          "type": "boolean"
+        },
         "template": {
           "description": "RRID of a single loaded template to act on",
           "type": "string"

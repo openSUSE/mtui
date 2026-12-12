@@ -62,7 +62,7 @@ pub struct BuildCheckResult {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct JobResult {
     /// The openQA job id.
-    pub(crate) job_id: i64,
+    pub job_id: i64,
     /// The test/scenario name.
     pub test: String,
     /// The job architecture.

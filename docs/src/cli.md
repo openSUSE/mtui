@@ -976,6 +976,9 @@ Options:
           
           [default: 0]
 
+      --summary
+          instead of the rows, one line per result with its count and every job id, e.g. "failed (2): 11, 12"; not with --limit/--offset/--history
+
       --limit <N>
           cap the number of rows after --offset (0 = all)
           
