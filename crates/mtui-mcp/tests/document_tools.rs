@@ -2369,6 +2369,41 @@ async fn a_log_reference_writes_each_hosts_entry_verbatim_and_in_order() {
 }
 
 #[tokio::test]
+async fn a_log_reference_quotes_the_start_time() {
+    use mtui_hosts::{MockConnection, Target};
+    use mtui_types::enums::TargetState;
+    use mtui_types::hostlog::CommandLog;
+    use std::time::{Duration, UNIX_EPOCH};
+    let at = UNIX_EPOCH + Duration::from_millis(1_797_071_467_412);
+    let conn = MockConnection::new("h1").with_response(
+        "uname -m",
+        CommandLog::new("uname -m", "x86_64\n", "", 0, 2).with_started(at),
+    );
+    let mut group = mtui_hosts::HostsGroup::new(
+        vec![Target::with_connection(
+            "h1",
+            TargetState::Enabled,
+            Box::new(conn),
+        )],
+        false,
+    );
+    group.run("uname -m").await;
+    let session = loaded_with_logs(vec![group.remove("h1").unwrap()], false).await;
+    call(
+        &session,
+        "report_section_write",
+        json!({"section": "testing", "value": {"regression": {"verdict": "PASSED", "comment": "see {{log:h1:1}}"}}}),
+    )
+    .await;
+    let comment = regression_comment(&session).await;
+    let text = comment.as_str().unwrap();
+    assert!(
+        text.ends_with("[exit code 0, runtime 2 s, started 2026-12-12T10:31:07.412Z]\n```"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
 async fn a_trimmed_reference_marks_the_cut_lines() {
     let session = loaded_with_logs(two_logged_hosts().await, false).await;
     for (reference, kept) in [

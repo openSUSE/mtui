@@ -428,7 +428,7 @@ impl CommandPromptDisplay {
 
     /// Displays the command log for a host through an arbitrary `sink`.
     ///
-    /// Each entry is `(cmdline, stdout, stderr, exitcode)`; the sink is called
+    /// Each entry is a [`CommandLog`](mtui_types::hostlog::CommandLog); the sink is called
     /// once per output line (appending its own newline). `window` is
     /// `Some((1-based first entry, total before windowing))` when paged. Each
     /// command line ends with its `log:<host>:<n>` reference, `n` counting the
@@ -436,7 +436,7 @@ impl CommandPromptDisplay {
     pub(crate) fn show_log(
         host: &str,
         detached: bool,
-        hostlog: &[(String, String, String, i32)],
+        hostlog: &[mtui_types::hostlog::CommandLog],
         window: Option<(usize, usize)>,
         sink: &mut dyn FnMut(&str),
     ) {
@@ -457,24 +457,31 @@ impl CommandPromptDisplay {
             ),
         };
         sink(&header);
-        for (n, (cmdline, stdout, stderr, exitcode)) in (first..).zip(hostlog) {
+        for (n, entry) in (first..).zip(hostlog) {
             sink(&format!(
-                "{hostname}:~> {cmdline} [{exitcode}] (log:{host}:{n})"
+                "{hostname}:~> {} [{}] (log:{host}:{n})",
+                entry.command, entry.exitcode
             ));
+            if let Some(at) = entry.started_utc() {
+                sink(&format!("[runtime {} s, started {at}]", entry.runtime));
+            }
             sink("stdout:");
             // A successful dry run's XML runs to hundreds of KB; a failed one
             // holds zypper's reason, so it is shown.
-            if mtui_testreport::update_workflow::is_dry_run(cmdline)
-                && mtui_hosts::target::removal::dry_run_succeeded(*exitcode, stdout)
+            if mtui_testreport::update_workflow::is_dry_run(&entry.command)
+                && mtui_hosts::target::removal::dry_run_succeeded(
+                    i32::from(entry.exitcode),
+                    &entry.stdout,
+                )
             {
                 sink("(dry-run XML omitted)");
             } else {
-                for line in stdout.split('\n') {
+                for line in entry.stdout.split('\n') {
                     sink(line);
                 }
             }
             sink("stderr:");
-            for line in stderr.split('\n') {
+            for line in entry.stderr.split('\n') {
                 sink(line);
             }
         }
@@ -1033,13 +1040,14 @@ mod tests {
 
     #[test]
     fn show_log_forwards_to_sink() {
+        use mtui_types::hostlog::CommandLog;
         let mut captured: Vec<String> = Vec::new();
         {
             let mut sink = |m: &str| captured.push(m.to_owned());
             CommandPromptDisplay::show_log(
                 "test_host",
                 false,
-                &[("cmd".to_owned(), "out".to_owned(), "err".to_owned(), 0)],
+                &[CommandLog::new("cmd", "out", "err", 0, 0)],
                 None,
                 &mut sink,
             );
@@ -1051,23 +1059,47 @@ mod tests {
         assert!(joined.contains("err"));
     }
 
+    /// The start line sits between the command line and `stdout:`, and only
+    /// when the entry carries one. Mutation caught: no line, or a line
+    /// printed for `None`.
+    #[test]
+    fn show_log_prints_runtime_and_start_when_recorded() {
+        use mtui_types::hostlog::CommandLog;
+        use std::time::{Duration, UNIX_EPOCH};
+        let show = |entry: CommandLog| {
+            let mut captured: Vec<String> = Vec::new();
+            {
+                let mut sink = |m: &str| captured.push(m.to_owned());
+                CommandPromptDisplay::show_log("h1", false, &[entry], None, &mut sink);
+            }
+            captured
+        };
+        let stamped = show(
+            CommandLog::new("t", "out\n", "", 0, 4)
+                .with_started(UNIX_EPOCH + Duration::from_millis(1_797_071_467_412)),
+        );
+        assert_eq!(
+            stamped[2], "[runtime 4 s, started 2026-12-12T10:31:07.412Z]",
+            "{stamped:?}"
+        );
+        assert_eq!(stamped[3], "stdout:", "{stamped:?}");
+        let plain = show(CommandLog::new("t", "out\n", "", 0, 4));
+        assert_eq!(plain[2], "stdout:", "{plain:?}");
+    }
+
     #[test]
     fn show_log_omits_only_a_successful_dry_runs_xml() {
         let ok = "<?xml version='1.0'?>\n<stream>\n</stream>";
         let failed = "<?xml version='1.0'?>\n<stream>\n<message type=\"error\">Problem: x</message>\n</stream>";
         let show_command = |cmdline: &str, stdout: &str, exitcode: i32| {
+            use mtui_types::hostlog::CommandLog;
             let mut captured: Vec<String> = Vec::new();
             {
                 let mut sink = |m: &str| captured.push(m.to_owned());
                 CommandPromptDisplay::show_log(
                     "test_host",
                     false,
-                    &[(
-                        cmdline.to_owned(),
-                        stdout.to_owned(),
-                        String::new(),
-                        exitcode,
-                    )],
+                    &[CommandLog::new(cmdline, stdout, "", exitcode as i16, 0)],
                     None,
                     &mut sink,
                 );
@@ -1111,7 +1143,8 @@ mod tests {
 
     #[test]
     fn show_log_windowed_header() {
-        let entry = ("cmd".to_owned(), "out".to_owned(), "err".to_owned(), 0);
+        use mtui_types::hostlog::CommandLog;
+        let entry = CommandLog::new("cmd", "out", "err", 0, 0);
 
         let mut captured: Vec<String> = Vec::new();
         {

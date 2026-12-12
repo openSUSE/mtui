@@ -713,6 +713,9 @@ Options:
       --limit <N>
           Max log entries per host (0: headers with entry totals only)
 
+      --timing
+          print one JSON document {command, template, entries: [{host, n, cmd, started, runtime, exit, detached}]} instead of the log: no output, for one template (-T, else the only one loaded; in the REPL the active one); refuses --all-templates. Narrow a large log with --offset/--limit.
+
   -h, --help
           Print help
 ```

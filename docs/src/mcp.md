@@ -1221,8 +1221,8 @@ and nothing is written there.
   host's too; a short host name without a dot finds the full name it
   begins, while two dotted names or IP addresses must be equal): `log-mismatch` (an
   **error**: the block's `$` line is not the entry's command, or its output,
-  stderr, exit code or runtime differ from the entry under every trim its own
-  `[... <n> lines cut by mtui ...]` markers describe) and `log-unverified` (a
+  stderr, exit code, runtime or start time differ from the entry under every trim its own
+  `[... <n> lines cut by mtui ...]` markers describe; a block without a start time, as written before mtui recorded one, is compared without it) and `log-unverified` (a
   warning: the host's protocol holds no such entry, or one that records no
   command, as a disabled host ran nothing; or, once the template
   has a host or a retained log at all, the host is none of them, never
@@ -1655,8 +1655,10 @@ recorded protocol entry, so evidence is never retyped. The comment fields are
 `/review/source/comment` and `/review/build_log/comment`; every other string
 is one line or a fixed word, and a reference there refuses the write. `show_log` ends each command line with the entry's reference,
 `(log:<host>:<n>)`; `<n>` counts the host's whole log from 1, the number
-`--offset` takes. `show_log` has no JSON form, so the reference is in its
-text output only. The placeholder is that reference in double braces:
+`--offset` takes. `show_log --timing` prints the entries' host, number,
+command, start time, runtime and exit code as JSON, without output; the
+reference is in the text output. Narrow a large log with `--offset`/
+`--limit`. The placeholder is that reference in double braces:
 
 ```
 {{log:h1:3}}                 entry 3 of h1, as recorded
@@ -1668,13 +1670,15 @@ text output only. The placeholder is that reference in double braces:
 - The placeholder becomes a fenced `text` block, on lines of its own: the host
   and reference, `$ ` and the command as mtui issued it, stdout, a `[stderr]`
   section when stderr is not empty, and a closing
-  `[exit code <n>, runtime <s> s]` line with the code mtui recorded, or
-  `[no exit code recorded, runtime <s> s]` when the exit status never
-  arrived (`show_log` prints that as `[-1]`), plus `timed out`, or
-  `output capped by mtui's capture limit`, when the record says so. mtui records how long a command ran, not when it started, so the
-  block carries the runtime only. Output may itself hold lines that look like
-  these markers; only the footer line before the closing fence is mtui's
-  statement of exit code and runtime. Without a trim, stdout and stderr are
+  `[exit code <n>, runtime <s> s, started <UTC, RFC 3339 with milliseconds>]`
+  line with the code mtui recorded (the `started` part is present when mtui
+  recorded it), or `[no exit code recorded, runtime <s> s, started <UTC,
+  RFC 3339 with milliseconds>]` when the exit status never arrived
+  (`show_log` prints that as `[-1]`), plus `timed out`, or `output capped
+  by mtui's capture limit`, when the record says so. Output may itself
+  hold lines that look like these markers; only the footer line before
+  the closing fence is mtui's statement of exit code, runtime and start
+  time. Without a trim, stdout and stderr are
   the recorded bytes, plus a final newline where one is missing; a trim
   cuts stdout only and writes a `[... <n> lines cut by mtui ...]` line
   wherever it cut. The fence is one

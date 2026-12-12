@@ -830,7 +830,7 @@ mod tests {
         let (_, entries) = session
             .detached_window(RRID, "h1", 0, usize::MAX)
             .expect("retained log survives the second removal");
-        let cmds: Vec<&str> = entries.iter().map(|(c, _, _, _)| c.as_str()).collect();
+        let cmds: Vec<&str> = entries.iter().map(|c| c.command.as_str()).collect();
         assert_eq!(cmds, ["cmd-two"], "the newest generation wins");
     }
 

@@ -57,7 +57,7 @@ impl ManualExport {
     ///
     /// Always emits a `log from <target>:` header. If a matching host ran any
     /// `zypper `/`transactional-update` command other than the removal guard's
-    /// dry run, each contributes a `# <command>` line plus its stdout; a command that ran always leaves that
+    /// dry run, each contributes a `# [<start>] <command>` line plus its stdout; a command that ran always leaves that
     /// line, so a header followed only by [`NO_UPDATE_RECORDED`] is unambiguous
     /// — nothing that looked like an update ever executed on this host,
     /// whether because it is unknown to `results` or its `hostlog` had no
@@ -71,7 +71,11 @@ impl ManualExport {
                 if (cmd.contains("zypper ") || cmd.contains("transactional-update"))
                     && !is_dry_run(cmd)
                 {
-                    t.push(format!("# {cmd}\n{}\n", cmd_log.stdout));
+                    let head = match cmd_log.started_utc() {
+                        Some(at) => format!("# [{at}] {cmd}"),
+                        None => format!("# {cmd}"),
+                    };
+                    t.push(format!("{head}\n{}\n", cmd_log.stdout));
                 }
             }
         } else {
@@ -191,6 +195,28 @@ mod tests {
     /// End-to-end: the *written* `install_logs/h1.log` file, not just the
     /// in-memory helper output, carries the marker for a host with no
     /// matching command.
+    #[test]
+    fn install_log_headers_carry_the_start_time() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let mut h = host(vec![]);
+        h.hostlog.push(
+            CommandLog::new("zypper -n up", "ok\n", "", 0, 1)
+                .with_started(UNIX_EPOCH + Duration::from_millis(1_797_071_467_412)),
+        );
+        h.hostlog
+            .push(CommandLog::new("zypper -n rm libfoo", "done", "", 0, 1));
+        let ex = ManualExport::new(ctx(), vec![h]);
+        let out = ex.host_installog_to_template("h1");
+        assert_eq!(
+            out,
+            [
+                "log from h1:\n",
+                "# [2026-12-12T10:31:07.412Z] zypper -n up\nok\n\n",
+                "# zypper -n rm libfoo\ndone\n",
+            ]
+        );
+    }
+
     #[test]
     fn get_logs_writes_marker_when_no_update_ran() {
         let dir = tempfile::tempdir().unwrap();

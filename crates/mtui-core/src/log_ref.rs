@@ -4,8 +4,9 @@
 //! `show_log` prints next to it (`log:<host>:<n>`, the same number its
 //! `--offset` counts). [`Session::expand_log_refs`] replaces each reference in
 //! the comment fields of a JSON value with a fenced block holding the entry as
-//! recorded: the host, `$ <command>`, stdout, stderr, the exit code and the
-//! runtime. Any reference that does not resolve, or that stands anywhere but
+//! recorded: the host, `$ <command>`, stdout, stderr, the exit code,
+//! the runtime and the start time. Any reference that does not resolve,
+//! or that stands anywhere but
 //! in a comment field, fails the whole expansion, so a caller writes either
 //! every block or nothing. A string equal to the one stored at its place
 //! (array items carrying an `id` are paired by it) is not the writer's text:
@@ -315,6 +316,9 @@ fn block_body(r: &LogRef<'_>, entry: &CommandLog) -> Result<String, LogRefError>
     } else {
         format!("[exit code {}, runtime {} s", entry.exitcode, entry.runtime)
     };
+    if let Some(at) = entry.started_utc() {
+        let _ = write!(footer, ", started {at}");
+    }
     if entry.timed_out {
         footer.push_str(", timed out");
     }
@@ -331,7 +335,7 @@ fn block_body(r: &LogRef<'_>, entry: &CommandLog) -> Result<String, LogRefError>
 pub(crate) enum Quote {
     /// The block is the entry, whole or trimmed as a reference trims it.
     Matches,
-    /// Same command, but the output, exit code or runtime differ.
+    /// Same command, but the output, exit code, runtime or start time differ.
     Differs,
     /// The entry holds another command: written from another protocol.
     OtherCommand,
@@ -367,13 +371,21 @@ pub(crate) fn compare_quote(host: &str, n: usize, body: &str, entry: &CommandLog
             entry: n,
             trim,
         };
-        block_body(&r, entry).is_ok_and(|b| b == body)
+        block_body(&r, entry)
+            .is_ok_and(|b| b == body || unstamped(&b, entry).is_some_and(|u| u == body))
     });
     if matches {
         Quote::Matches
     } else {
         Quote::Differs
     }
+}
+
+/// `block` as written before entries carried a start time, so such a block still matches.
+fn unstamped(block: &str, entry: &CommandLog) -> Option<String> {
+    let stamp = format!(", started {}", entry.started_utc()?);
+    let at = block.rfind(&stamp)?;
+    Some(format!("{}{}", &block[..at], &block[at + stamp.len()..]))
 }
 
 /// The trims `rest`, a block's text after its `$` line, can have been
@@ -971,6 +983,63 @@ mod tests {
             "```text\nh1 (log:h1:2)\n$ c\nx\n\
              [exit code 0, runtime 1 s, output capped by mtui's capture limit]\n```"
         );
+    }
+
+    /// The footer carries the start time after the runtime, before the flags.
+    #[tokio::test]
+    async fn the_footer_carries_the_start_time() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let at = UNIX_EPOCH + Duration::from_millis(1_797_071_467_412);
+        let conn = MockConnection::new("h1")
+            .with_response(
+                "t",
+                CommandLog::new("t", "out\n", "", 0, 4).with_started(at),
+            )
+            .with_response(
+                "u",
+                CommandLog::new("u", "", "", -1, 9)
+                    .with_flags(false, true)
+                    .with_started(at),
+            );
+        let (mut session, _buf) = session_with_targets(
+            RRID,
+            vec![Target::with_connection(
+                "h1",
+                TargetState::Enabled,
+                Box::new(conn),
+            )],
+        );
+        session.targets_mut().run("t").await;
+        session.targets_mut().run("u").await;
+        assert_eq!(
+            expand(&session, "{{log:h1:1}}").unwrap(),
+            "```text\nh1 (log:h1:1)\n$ t\nout\n\
+             [exit code 0, runtime 4 s, started 2026-12-12T10:31:07.412Z]\n```"
+        );
+        assert_eq!(
+            expand(&session, "{{log:h1:2}}").unwrap(),
+            "```text\nh1 (log:h1:2)\n$ u\n\
+             [no exit code recorded, runtime 9 s, started 2026-12-12T10:31:07.412Z, timed out]\n```"
+        );
+    }
+
+    /// A block quoted before entries carried a start time still matches.
+    #[test]
+    fn a_block_quoted_without_the_start_time_still_matches() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let at = UNIX_EPOCH + Duration::from_millis(1_797_071_467_412);
+        let entry = CommandLog::new("t", "1\n2\n", "", 0, 4).with_started(at);
+        let stamped = "h1 (log:h1:1)\n$ t\n1\n2\n[exit code 0, runtime 4 s, started 2026-12-12T10:31:07.412Z]\n";
+        let legacy = "h1 (log:h1:1)\n$ t\n1\n2\n[exit code 0, runtime 4 s]\n";
+        assert_eq!(compare_quote("h1", 1, stamped, &entry), Quote::Matches);
+        assert_eq!(compare_quote("h1", 1, legacy, &entry), Quote::Matches);
+        let trimmed =
+            "h1 (log:h1:1)\n$ t\n[... 1 line cut by mtui ...]\n2\n[exit code 0, runtime 4 s]\n";
+        assert_eq!(compare_quote("h1", 1, trimmed, &entry), Quote::Matches);
+        let wrong_ts = stamped.replace("07.412Z", "08.000Z");
+        assert_eq!(compare_quote("h1", 1, &wrong_ts, &entry), Quote::Differs);
+        let changed = legacy.replace("2\n[exit", "9\n[exit");
+        assert_eq!(compare_quote("h1", 1, &changed, &entry), Quote::Differs);
     }
 
     /// Every negative exit code is a sentinel, not only -1. Mutation caught:
