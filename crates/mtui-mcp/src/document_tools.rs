@@ -44,7 +44,7 @@ const WRITE_NOTE: &str = "Validated against the report schema locally, refused w
 
 const LOG_REF_NOTE: &str = "In a `comment` field, `{{log:<host>:<n>}}` is replaced by entry <n> of <host>'s \
      command log as show_log numbers it (`log:<host>:<n>`): a fenced block with the command, its \
-     output, exit code and runtime. `:lines=<a>-<b>`, `:head=<n>` or `:tail=<n>` after <n> trims \
+     output, exit code, runtime and start time. `:lines=<a>-<b>`, `:head=<n>` or `:tail=<n>` after <n> trims \
      stdout.";
 
 const LOG_REF_KEPT: &str = "Text sent back as stored is kept as it is; a reference newly written in any \

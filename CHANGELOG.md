@@ -10,6 +10,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- Host log entries record when each command started (UTC, RFC 3339 with
+  milliseconds). `{{log:}}` blocks end `[exit code N, runtime S s, started
+  <ts>]`, `show_log` prints `[runtime S s, started <ts>]` under each
+  command, and `install_logs/<host>.log` headers read `# [<ts>] <command>`.
+  Blocks quoted before keep passing `report_check`. `show_log --timing`
+  prints one JSON document `{command, template, entries: [{host, n, cmd,
+  started, runtime, exit, detached}]}` for one template and refuses
+  `--all-templates`. **MCP schema note:** `show_log` gains `timing`.
 - MCP: new read-only `report_field_read` reads one field of the report
   document by its RFC 6901 `pointer`; `offset`/`limit` page a text field by
   line, and a reply that stops early carries `next_offset` (and `next_byte`,
@@ -899,6 +907,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- A timed-out (or otherwise failed) command's log entry records the real
+  wait in whole seconds as its runtime, as `show_log --timing` and the
+  `{{log:}}` footer report it, instead of `0`.
 - Closing a host no longer removes a pool claim another session holds for the
   same update. A stale claim this session never took is now left to the next
   pool claim, `pool_stale_age` or `unlock --pool`.

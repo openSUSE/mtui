@@ -1293,6 +1293,11 @@ impl Target {
         // The command may embed repository credentials: it runs as
         // given, but only this masked copy is logged or stored.
         let shown = sanitize_urls_in_text(command);
+        let dispatched = std::time::SystemTime::now();
+        // Whole seconds since dispatch, like the SSH path's runtime.
+        let waited = || {
+            i64::try_from(dispatched.elapsed().unwrap_or_default().as_secs()).unwrap_or(i64::MAX)
+        };
         tracing::debug!(host = %self.hostname, command = %shown, "running");
         match self.connection.as_mut() {
             Some(conn) => match conn.run(command).await {
@@ -1301,7 +1306,9 @@ impl Target {
                     tracing::error!(
                         host = %self.hostname, command = %shown, "command timed out"
                     );
-                    CommandLog::new(shown, "", "", -1, 0).with_flags(false, true)
+                    CommandLog::new(shown, "", "", -1, waited())
+                        .with_flags(false, true)
+                        .with_started(dispatched)
                 }
                 Err(e) => {
                     tracing::error!(
@@ -1309,7 +1316,7 @@ impl Target {
                         error = %sanitize_urls_in_text(&e.to_string()),
                         "failed to run command"
                     );
-                    CommandLog::new(shown, "", "", -1, 0)
+                    CommandLog::new(shown, "", "", -1, waited()).with_started(dispatched)
                 }
             },
             None => {
@@ -1317,7 +1324,7 @@ impl Target {
                     host = %self.hostname, command = %shown,
                     "run on unconnected target"
                 );
-                CommandLog::new(shown, "", "", -1, 0)
+                CommandLog::new(shown, "", "", -1, waited()).with_started(dispatched)
             }
         }
     }
@@ -1785,6 +1792,58 @@ mod tests {
 
         t.run("echo hi").await;
 
+        assert_eq!(t.lastexit(), Some(-1));
+    }
+
+    #[tokio::test]
+    async fn a_synthesised_entry_is_stamped_at_dispatch() {
+        for mut t in [
+            enabled_with(MockConnection::new("h1").with_timeout("sleep 999")),
+            Target::new(&cfg(), "h1", TargetState::Enabled),
+        ] {
+            let before = std::time::SystemTime::now();
+            t.run("sleep 999").await;
+            let after = std::time::SystemTime::now();
+            let stamped = t.out()[0].started.expect("a synthesised log is stamped");
+            assert!(before <= stamped && stamped <= after);
+            assert_eq!(t.lastexit(), Some(-1));
+        }
+    }
+
+    #[tokio::test]
+    async fn run_keeps_the_connections_stamp() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let at = UNIX_EPOCH + Duration::from_millis(1_797_071_467_412);
+        let scripted = CommandLog::new("a", "out\n", "", 0, 4).with_started(at);
+        let mut t = enabled_with(MockConnection::new("h1").with_response("a", scripted));
+        t.run("a").await;
+        assert_eq!(t.out()[0].started, Some(at));
+
+        let mut t = enabled_with(MockConnection::new("h1"));
+        t.run("missing").await;
+        assert_eq!(t.out()[0].started, None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_run_is_stamped_at_dispatch() {
+        let mut t = enabled_with(MockConnection::new("h1").with_run_error("boom"));
+        let before = std::time::SystemTime::now();
+        t.run("boom").await;
+        let after = std::time::SystemTime::now();
+        let stamped = t.out()[0].started.expect("a failed run is stamped");
+        assert!(before <= stamped && stamped <= after);
+        assert_eq!(t.lastexit(), Some(-1));
+    }
+
+    #[tokio::test]
+    async fn a_failed_run_records_the_wait_as_runtime() {
+        let mut t = enabled_with(
+            MockConnection::new("h1")
+                .with_run_error("boom")
+                .with_run_delay(std::time::Duration::from_millis(1100)),
+        );
+        t.run("boom").await;
+        assert!(t.out()[0].runtime >= 1);
         assert_eq!(t.lastexit(), Some(-1));
     }
 

@@ -2677,6 +2677,7 @@ name = "mtui-types"
 version = "26.5.0"
 dependencies = [
  "boon",
+ "chrono",
  "insta",
  "sandogasa-rpmvercmp",
  "serde",

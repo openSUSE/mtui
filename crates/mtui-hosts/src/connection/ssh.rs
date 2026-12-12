@@ -1555,6 +1555,7 @@ impl Connection for SshConnection {
 
     async fn run(&mut self, command: &str) -> Result<CommandLog> {
         let started = Instant::now();
+        let dispatched = std::time::SystemTime::now();
         // `command` is executed as given; every log, prompt, error and stored
         // log below carries this copy with URL credentials masked.
         let shown = sanitize_urls_in_text(command);
@@ -1673,7 +1674,8 @@ impl Connection for SshConnection {
             runtime,
         )
         .with_urls_masked()
-        .with_flags(capture.truncated, false))
+        .with_flags(capture.truncated, false)
+        .with_started(dispatched))
     }
 
     fn is_active(&self) -> bool {

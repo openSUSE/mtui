@@ -93,8 +93,8 @@ type OpenqaTransportCache = Arc<Mutex<Option<(VerifyPolicy, reqwest::Client)>>>;
 /// `(rrid, hostname)`.
 type DetachedLogs = BTreeMap<(String, String), Arc<HostLog>>;
 
-/// One command-log entry mapped for display: `(command, stdout, stderr, exit)`.
-pub(crate) type LogEntry = (String, String, String, i32);
+/// One command-log entry as show_log renders it.
+pub(crate) type LogEntry = mtui_types::hostlog::CommandLog;
 
 /// The explicitly-passed state every command operates on.
 pub struct Session {
@@ -1421,17 +1421,7 @@ impl Session {
         let total = log.len();
         let end = end.min(total);
         let start = start.min(total).min(end);
-        let entries = log[start..end]
-            .iter()
-            .map(|c| {
-                (
-                    c.command.clone(),
-                    c.stdout.clone(),
-                    c.stderr.clone(),
-                    i32::from(c.exitcode),
-                )
-            })
-            .collect();
+        let entries = log[start..end].to_vec();
         Some((total, entries))
     }
 
