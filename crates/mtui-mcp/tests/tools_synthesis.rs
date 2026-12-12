@@ -95,7 +95,7 @@ fn openqa_override_args_are_absent_from_schemas() {
             "openqa_jobs.{denied} exposed: {jobs:?}"
         );
     }
-    for kept in ["arch", "test", "failed", "limit", "offset"] {
+    for kept in ["arch", "test", "failed", "limit", "offset", "summary"] {
         assert!(
             jobs.contains(&kept.to_owned()),
             "openqa_jobs.{kept} missing: {jobs:?}"

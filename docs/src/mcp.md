@@ -869,6 +869,11 @@ and nothing is written there.
   ahead of the summary, and fails the call after the listing, so a missing
   history never reads as "fails nowhere else". A `job_cancel` keeps the
   listing printed and marks the unread scenarios `not read: cancelled`.
+- `openqa_jobs` with `summary: true` returns, instead of the rows, one
+  `result (n): id, id, …` line per result and a `still pending (n): …` line;
+  `n` is always the number of ids on its line. It is refused with a non-zero
+  `limit`, `offset` or `history`. `softfailed` is not a failure, so its line
+  needs a call without `failed`.
 - `install`, `uninstall`, `prepare` and `downgrade` resolve each checked
   host's transaction with a dry run first and fail by name a host where it
   would remove a protected package the call did not name, or where the dry run

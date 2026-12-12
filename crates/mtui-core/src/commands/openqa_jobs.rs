@@ -103,6 +103,62 @@ fn fetch_notes(superseded: usize, complete: bool) -> Vec<String> {
     notes
 }
 
+/// Job ids grouped by result, in `--summary` print order.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct IdSummary {
+    /// Red results first, then passing, then neutral; alphabetical within each.
+    results: Vec<(String, Vec<i64>)>,
+    pending: Vec<i64>,
+}
+
+/// Groups `jobs` by result; ids ascend. `only_failed` drops finished non-red
+/// jobs, never pending ones.
+fn id_summary(jobs: &[oqa::JobResult], only_failed: bool) -> IdSummary {
+    let mut by_result: BTreeMap<(u8, &str), Vec<i64>> = BTreeMap::new();
+    let mut pending = Vec::new();
+    for j in jobs {
+        if is_pending(j) {
+            pending.push(j.job_id);
+            continue;
+        }
+        let class = if is_failed(j) {
+            0
+        } else if PASSING.contains(&j.result.as_str()) {
+            1
+        } else {
+            2
+        };
+        if only_failed && class != 0 {
+            continue;
+        }
+        by_result
+            .entry((class, j.result.as_str()))
+            .or_default()
+            .push(j.job_id);
+    }
+    pending.sort_unstable();
+    let results = by_result
+        .into_iter()
+        .map(|((_, result), mut ids)| {
+            ids.sort_unstable();
+            (result.to_owned(), ids)
+        })
+        .collect();
+    IdSummary { results, pending }
+}
+
+/// `label (n): id, id, …` — `n` is always the number of ids on the line.
+fn id_line(label: &str, ids: &[i64]) -> String {
+    let label = sanitize_line(label);
+    let label = if label.is_empty() { "?" } else { &label };
+    let list = ids
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{label} ({}): {list}", ids.len())
+}
+
 /// Lists the individual openQA jobs for the loaded update's incident build.
 ///
 /// It lists the newest non-obsoleted job of each scenario by default, as
@@ -114,6 +170,7 @@ fn fetch_notes(superseded: usize, complete: bool) -> Vec<String> {
 /// then pending jobs ahead of passing ones. Each red row ends with its failed
 /// modules from the same listing; `--history N` adds a line under each printed
 /// red row telling how its scenario did on the newest `N` other builds.
+/// `--summary` prints, instead of the rows, every listed job id grouped by result.
 /// Requires a loaded update.
 pub struct OpenQAJobs;
 
@@ -181,6 +238,15 @@ impl Command for OpenQAJobs {
                         "under each listed red job, how its scenario did on the newest N \
                          other builds (0-50, default 0: off)",
                     ),
+            )
+            .arg(
+                Arg::new("summary")
+                    .long("summary")
+                    .action(ArgAction::SetTrue)
+                    .help(
+                        "instead of the rows, one line per result with its count and every \
+                         job id, e.g. \"failed (2): 11, 12\"; not with --limit/--offset/--history",
+                    ),
             );
         add_window_args(cmd)
             .arg(
@@ -206,6 +272,7 @@ impl Command for OpenQAJobs {
             "--flavor",
             "--version",
             "--history",
+            "--summary",
             "--limit",
             "--offset",
             "--url-openqa",
@@ -235,6 +302,17 @@ impl Command for OpenQAJobs {
         let flavor_filter = args.get_one::<String>("flavor").cloned();
         let version_filter = args.get_one::<String>("version").cloned();
         let history = args.get_one::<usize>("history").copied().unwrap_or(0);
+        let summary = args.get_flag("summary");
+        let windowed = ["limit", "offset"]
+            .iter()
+            .any(|a| args.get_one::<usize>(a).is_some_and(|n| *n > 0));
+        if summary && (windowed || history > 0) {
+            return Err(CommandError::Other(
+                "--summary names every job id; it cannot be combined with --limit, --offset \
+                 or --history"
+                    .to_owned(),
+            ));
+        }
 
         let url_openqa = args
             .get_one::<String>("url_openqa")
@@ -308,6 +386,15 @@ impl Command for OpenQAJobs {
         // Counted before `--failed` filters them out, so the message reflects
         // reality regardless of the active filter.
         let pending_count = jobs.iter().filter(|j| is_pending(j)).count();
+        let ids = summary.then(|| {
+            let prefix = jobs.first().map(|j| {
+                j.url
+                    .strip_suffix(&j.job_id.to_string())
+                    .unwrap_or(&j.url)
+                    .to_owned()
+            });
+            (id_summary(&jobs, only_failed), prefix)
+        });
         if only_failed {
             jobs.retain(is_failed);
         }
@@ -318,6 +405,11 @@ impl Command for OpenQAJobs {
             .filter(|j| matches(j) && (!only_failed || is_failed(j)))
             .count();
         let notes = fetch_notes(superseded, fetched.complete);
+
+        if let Some((ids, prefix)) = ids {
+            print_id_summary(session, &build, &ids, prefix.as_deref(), &notes);
+            return Ok(());
+        }
 
         if jobs.is_empty() {
             let msg = session.display.yellow(&format!(
@@ -431,6 +523,47 @@ impl Command for OpenQAJobs {
             session.display.println(&notice);
         }
         verdict
+    }
+}
+
+/// Prints the `--summary` report: header and `notes`, one line per result, then
+/// the pending line.
+fn print_id_summary(
+    session: &mut Session,
+    build: &str,
+    ids: &IdSummary,
+    prefix: Option<&str>,
+    notes: &[String],
+) {
+    let build = sanitize_line(build);
+    let pending = (!ids.pending.is_empty()).then(|| id_line("still pending", &ids.pending));
+    if ids.results.is_empty() {
+        let what = if pending.is_some() { "finished " } else { "" };
+        let msg = session
+            .display
+            .yellow(&format!("No {what}openQA jobs for build \"{build}\""));
+        session.display.println(&msg);
+        for line in pending.iter().chain(notes) {
+            session.display.println(line);
+        }
+        return;
+    }
+    let total: usize = ids.results.iter().map(|(_, v)| v.len()).sum();
+    let results = ids.results.len();
+    session.display.println(&format!(
+        "openQA job ids for build {build}: {total} finished job{} in {results} result{}; job URL: {}<id>",
+        if total == 1 { "" } else { "s" },
+        if results == 1 { "" } else { "s" },
+        prefix.unwrap_or_default()
+    ));
+    for note in notes {
+        session.display.println(note);
+    }
+    for (result, job_ids) in &ids.results {
+        session.display.println(&id_line(result, job_ids));
+    }
+    if let Some(line) = pending {
+        session.display.println(&line);
     }
 }
 
@@ -2660,5 +2793,299 @@ mod tests {
             "      history: lookup failed: openQA/Dashboard request failed: \
              openQA listed no job of the scenario"
         );
+    }
+
+    /// Runs `openqa_jobs` with `extra` flags against `jobs`; returns the
+    /// result and every request the server saw.
+    async fn try_run_with(
+        jobs: Vec<serde_json::Value>,
+        extra: &[&str],
+    ) -> (CommandResult, Vec<wiremock::Request>) {
+        let server = server_with_jobs(serde_json::json!({ "jobs": jobs })).await;
+        let uri = server.uri();
+        let mut argv: Vec<&str> = extra.to_vec();
+        argv.extend(["--url-dashboard-qam", &uri, "--url-openqa", &uri]);
+        let (mut session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        let args = matches(&OpenQAJobs, &argv);
+        let res = OpenQAJobs.call(&mut session, &args).await;
+        (res, server.received_requests().await.unwrap())
+    }
+
+    /// Splits `label (n): a, b` into its label, stated count and ids.
+    fn parse_id_line(line: &str) -> (String, usize, Vec<i64>) {
+        let (head, list) = line.split_once("): ").expect(line);
+        let (label, n) = head.rsplit_once(" (").expect(line);
+        let ids = if list.is_empty() {
+            Vec::new()
+        } else {
+            list.split(", ").map(|i| i.parse().expect(line)).collect()
+        };
+        (label.to_owned(), n.parse().expect(line), ids)
+    }
+
+    #[test]
+    fn summary_count_equals_ids_on_every_line() {
+        const RESULTS: &[&str] = &[
+            "passed",
+            "softfailed",
+            "failed",
+            "parallel_failed",
+            "incomplete",
+            "timeout_exceeded",
+            "user_cancelled",
+            "user_restarted",
+            "skipped",
+            "obsoleted",
+            "none",
+            "",
+        ];
+        const STATES: &[&str] = &["done", "cancelled", "running", "scheduled"];
+        for seed in 1..=200u64 {
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut next = |n: usize| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                usize::try_from(x % n as u64).unwrap()
+            };
+            let count = next(61);
+            let mut ids: Vec<i64> = (1..=500).collect();
+            let jobs: Vec<oqa::JobResult> = (0..count)
+                .map(|_| {
+                    let mut job = oqa::JobResult::default();
+                    RESULTS[next(RESULTS.len())].clone_into(&mut job.result);
+                    STATES[next(STATES.len())].clone_into(&mut job.state);
+                    job.job_id = ids.swap_remove(next(ids.len()));
+                    job
+                })
+                .collect();
+            for only_failed in [false, true] {
+                let expected: std::collections::BTreeSet<i64> = jobs
+                    .iter()
+                    .filter(|j| {
+                        !matches!(j.state.as_str(), "done" | "cancelled")
+                            || !only_failed
+                            || ![PASSING, NEUTRAL].concat().contains(&j.result.as_str())
+                    })
+                    .map(|j| j.job_id)
+                    .collect();
+                let sum = id_summary(&jobs, only_failed);
+                let mut lines: Vec<String> =
+                    sum.results.iter().map(|(r, v)| id_line(r, v)).collect();
+                if !sum.pending.is_empty() {
+                    lines.push(id_line("still pending", &sum.pending));
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for line in &lines {
+                    let (_, n, line_ids) = parse_id_line(line);
+                    assert_eq!(n, line_ids.len(), "seed {seed}: {line}");
+                    for id in line_ids {
+                        assert!(seen.insert(id), "seed {seed}: {id} twice in {lines:?}");
+                    }
+                }
+                assert_eq!(seen, expected, "seed {seed} only_failed {only_failed}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn summary_prints_one_line_per_result_with_every_id() {
+        let jobs = vec![
+            job(30, "a", "failed", "done", DVD),
+            job(4, "b", "failed", "done", DVD),
+            job(17, "c", "failed", "done", DVD),
+            job(5, "d", "incomplete", "done", DVD),
+            job(6, "e", "parallel_failed", "done", DVD),
+            job(7, "f", "timeout_exceeded", "done", DVD),
+            job(8, "g", "softfailed", "done", DVD),
+            job(9, "h", "passed", "done", DVD),
+            job(10, "i", "skipped", "done", DVD),
+            job(11, "j", "none", "running", DVD),
+        ];
+        let server = server_with_jobs(serde_json::json!({ "jobs": jobs })).await;
+        let uri = server.uri();
+        let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        let args = matches(
+            &OpenQAJobs,
+            &[
+                "--summary",
+                "--url-dashboard-qam",
+                &uri,
+                "--url-openqa",
+                &uri,
+            ],
+        );
+        OpenQAJobs.call(&mut session, &args).await.unwrap();
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "openQA job ids for build BUILD-42: 9 finished jobs in 7 results; job URL: {uri}/t<id>\n\
+                 failed (3): 4, 17, 30\n\
+                 incomplete (1): 5\n\
+                 parallel_failed (1): 6\n\
+                 timeout_exceeded (1): 7\n\
+                 passed (1): 9\n\
+                 softfailed (1): 8\n\
+                 skipped (1): 10\n\
+                 still pending (1): 11\n"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_summary_names_nine_of_nine() {
+        let mut jobs: Vec<_> = (101..=109)
+            .map(|i| job(i, &format!("t{i}"), "failed", "done", DVD))
+            .collect();
+        jobs.push(job(110, "soft", "softfailed", "done", DVD));
+        jobs.push(job(111, "ok", "passed", "done", DVD));
+        jobs.push(job(112, "run", "none", "running", DVD));
+        let out = run_with(jobs, &["--failed", "--summary"]).await;
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        assert!(lines[0].contains(": 9 finished jobs in 1 result;"), "{out}");
+        assert_eq!(
+            lines[1],
+            "failed (9): 101, 102, 103, 104, 105, 106, 107, 108, 109"
+        );
+        assert_eq!(lines[2], "still pending (1): 112");
+    }
+
+    #[tokio::test]
+    async fn summary_is_not_cut_by_the_row_budget() {
+        let jobs: Vec<_> = (1..=150)
+            .map(|i| job(i, &format!("t{i}"), "failed", "done", DVD))
+            .collect();
+        let out = run_with(jobs, &["--summary"]).await;
+        let line = out.lines().nth(1).expect(&out);
+        let (label, n, ids) = parse_id_line(line);
+        assert_eq!((label.as_str(), n), ("failed", 150), "{out}");
+        assert_eq!(ids, (1..=150).collect::<Vec<i64>>());
+        assert!(!out.contains("truncated"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn summary_names_the_newest_attempt_and_all_names_every_one() {
+        let jobs = vec![
+            job(1, "kdump", "failed", "done", DVD),
+            job(2, "kdump", "failed", "done", DVD),
+            job(3, "boot", "obsoleted", "done", MICRO),
+        ];
+        let out = run_with(jobs.clone(), &["--summary"]).await;
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines[1..],
+            [
+                "1 earlier attempt not listed (--all lists every attempt)",
+                "failed (1): 2"
+            ],
+            "{out}"
+        );
+
+        let out = run_with(jobs, &["--summary", "--all"]).await;
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines[1..],
+            ["failed (2): 1, 2", "obsoleted (1): 3"],
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn summary_keeps_to_the_setting_filters() {
+        let mut arm = job(3, "kdump", "failed", "done", DVD);
+        arm["settings"]["ARCH"] = "aarch64".into();
+        let jobs = vec![
+            job(1, "kdump", "failed", "done", MICRO),
+            job(2, "boot", "failed", "done", DVD),
+            arm,
+        ];
+        let out = run_with(jobs.clone(), &["--summary", "--test", "kd*"]).await;
+        assert_eq!(out.lines().nth(1), Some("failed (2): 1, 3"), "{out}");
+        let out = run_with(jobs, &["--summary", "--arch", "aarch64"]).await;
+        assert_eq!(out.lines().nth(1), Some("failed (1): 3"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn summary_refuses_window_and_history() {
+        let jobs = || vec![job(1, "kdump", "failed", "done", DVD)];
+        for flag in [["--limit", "5"], ["--offset", "1"], ["--history", "2"]] {
+            let argv = ["--summary", flag[0], flag[1]];
+            let (res, requests) = try_run_with(jobs(), &argv).await;
+            assert!(
+                matches!(&res, Err(CommandError::Other(m)) if m == "--summary names every \
+                    job id; it cannot be combined with --limit, --offset or --history"),
+                "{argv:?}: {res:?}"
+            );
+            assert!(requests.is_empty(), "{argv:?}: {requests:?}");
+        }
+        let (res, _) = try_run_with(
+            jobs(),
+            &[
+                "--summary",
+                "--limit",
+                "0",
+                "--offset",
+                "0",
+                "--history",
+                "0",
+            ],
+        )
+        .await;
+        res.unwrap();
+    }
+
+    #[tokio::test]
+    async fn summary_without_results_still_names_pending() {
+        let jobs = vec![
+            job(2, "kdump", "none", "running", DVD),
+            job(1, "boot", "none", "scheduled", DVD),
+            job(3, "ok", "passed", "done", DVD),
+        ];
+        let out = run_with(jobs, &["--summary", "--failed"]).await;
+        assert_eq!(
+            out,
+            "No finished openQA jobs for build \"BUILD-42\"\nstill pending (2): 1, 2\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn summary_labels_are_sanitised_and_url_has_no_credential() {
+        let jobs = vec![
+            job(1, "a", "fa\u{1b}[31mil\u{202e}", "done", DVD),
+            job(2, "b", "", "done", DVD),
+        ];
+        let server = server_with_jobs(serde_json::json!({ "jobs": jobs })).await;
+        let uri = server.uri();
+        let secret_uri = uri.replacen("http://", "http://user:hunter2@", 1);
+        let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        let args = matches(
+            &OpenQAJobs,
+            &[
+                "--summary",
+                "--url-dashboard-qam",
+                &uri,
+                "--url-openqa",
+                &secret_uri,
+            ],
+        );
+        OpenQAJobs.call(&mut session, &args).await.unwrap();
+        let out = buf.contents();
+        assert!(!out.contains("hunter2"), "{out}");
+        assert!(out.contains(&format!("job URL: {uri}/t<id>\n")), "{out}");
+        assert!(out.contains("\n? (1): 2\n"), "{out}");
+        let label = sanitize_line("fa\u{1b}[31mil\u{202e}");
+        assert!(!label.contains('\u{1b}') && !label.contains('\u{202e}'));
+        assert!(out.contains(&format!("\n{label} (1): 1\n")), "{out}");
+        assert!(
+            !out.contains('\u{1b}') && !out.contains('\u{202e}'),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn completion_offers_summary() {
+        let (session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        assert_eq!(OpenQAJobs.complete(&session, "--s", ""), vec!["--summary"]);
     }
 }
