@@ -280,9 +280,14 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
              Each of the `expected_occurrences` (default 1) occurrences is replaced by \
              `new_text`; an `old_block` replaced by an empty `new_text` takes its line break \
              with it. A text that does not occur, or occurs another number of times, refuses \
-             naming the lines it is at, and nothing changes. The reply carries the field's new \
+             naming the lines it is at, and nothing changes; so does a result over `[mcp] \
+             max_input_bytes` that is larger than the stored field. The call is not \
+             idempotent: retried after a lost reply, it applies again wherever `old_text` still \
+             occurs, as when `new_text` contains it, so anchor `old_text` with text the \
+             replacement removes. The reply carries the field's new \
              `size` and `total_lines`, `replaced`, `at_lines` (where each replacement starts \
-             in the new text), and `blocks_removed`/`blocks_added`, the `<host>:<n>` of the \
+             in the new text, the first 100, with `at_lines_truncated` when there are more), \
+             and `blocks_removed`/`blocks_added`, the `<host>:<n>` of the \
              quoted blocks a replacement touched before and after it (a block edited in place \
              is in both). Only `new_text` is read for log references; `old_text` and the rest \
              of the field are taken literally, and a reference opening or closing `new_text` \
@@ -1513,6 +1518,7 @@ async fn report_field_patch(
     ran_under: Option<&ScopeSlot>,
 ) -> Result<Value, McpCommandError> {
     let seams = reference_seams(new_text);
+    let max_bytes = session.max_input_bytes();
     write_expanded(
         session,
         template,
@@ -1525,7 +1531,8 @@ async fn report_field_patch(
             let doc = base.document.as_ref().ok_or_else(no_document)?;
             let (updated, patched) = doc
                 .with_field_patched(pointer, |stored| {
-                    let patched = patch::apply(pointer, stored, selector, new, expected, seams)?;
+                    let patched =
+                        patch::apply(pointer, stored, selector, new, expected, seams, max_bytes)?;
                     Ok((patched.text.clone(), patched))
                 })
                 .map_err(|e| refuse(e.to_string()))?;
@@ -1533,21 +1540,22 @@ async fn report_field_patch(
             base.document = Some(updated);
             let section = pointer.split('/').nth(1).unwrap_or_default();
             let saved = base.mark_document_authored_deferred(&[&format!("/{section}")]);
-            Ok((
-                json!({
-                    "id": id,
-                    "pointer": pointer,
-                    "section": section,
-                    "dirty": true,
-                    "replaced": patched.replaced,
+            let mut reply = json!({
+                "id": id,
+                "pointer": pointer,
+                "section": section,
+                "dirty": true,
+                "replaced": patched.replaced,
                     "at_lines": patched.at_lines,
                     "size": patched.text.len(),
                     "total_lines": patched.text.split_inclusive('\n').count(),
                     "blocks_removed": patched.blocks_removed,
                     "blocks_added": patched.blocks_added,
-                }),
-                saved,
-            ))
+            });
+            if patched.replaced > patched.at_lines.len() {
+                reply["at_lines_truncated"] = json!(true);
+            }
+            Ok((reply, saved))
         },
     )
     .await
@@ -1654,6 +1662,22 @@ fn write_refusal(err: SectionWriteError) -> McpCommandError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mutations caught: either seam never set, or `end` set by a reference
+    /// that is not last.
+    #[test]
+    fn reference_seams_read_the_ends_of_new_text() {
+        let seams = |text| {
+            let s = reference_seams(text);
+            (s.start, s.end)
+        };
+        assert_eq!(seams("{{log:h1:1}}"), (true, true));
+        assert_eq!(seams("{{log:h1:1}} and {{log:h2:1}}"), (true, true));
+        assert_eq!(seams("see {{log:h1:1}}"), (false, true));
+        assert_eq!(seams("{{log:h1:1}} then"), (true, false));
+        assert_eq!(seams("{{log:h1:1}} and {{log:h2:1}} then"), (true, false));
+        assert_eq!(seams("plain }}"), (false, false));
+    }
 
     #[test]
     fn a_leaf_whose_stub_is_no_smaller_does_not_stop_the_elision() {

@@ -3747,8 +3747,8 @@ async fn field_text(session: &McpSession, pointer: &str) -> String {
 
 /// A field over 112 KB, quoting a block of a host this session never had,
 /// takes a one-sentence patch: the rest is byte-identical and no reference
-/// in it is resolved again. Mutations caught: replacing every occurrence,
-/// an offset slip, re-expanding the stored text.
+/// in it is resolved again. Mutation caught: an offset slip. The match is
+/// unique, so replacing every occurrence is the count tests' to catch.
 #[tokio::test]
 async fn a_sentence_in_a_large_field_is_patched_and_the_rest_kept_byte_for_byte() {
     let session = loaded(Some(MAINTENANCE_OBS)).await;
@@ -4007,4 +4007,264 @@ async fn a_reference_in_new_text_outside_a_comment_field_is_refused() {
         )
     );
     assert_eq!(state(&session, RRID).await, before);
+}
+
+async fn patch(session: &McpSession, kwargs: Value) -> Value {
+    call(session, "report_field_patch", kwargs).await
+}
+
+/// The `end` seam alone: `new_text` ends in a reference followed by stored
+/// text on the same line. Mutation caught: `reference_seams` never closing.
+#[tokio::test]
+async fn a_reference_closing_new_text_gets_a_line_break_after_it() {
+    let session = loaded_with_logs(two_logged_hosts().await, false).await;
+    set_field(&session, REGRESSION, "{{log:h2:1}}").await;
+    let block = field_text(&session, REGRESSION).await;
+    set_field(&session, REGRESSION, "a\nsee HERE then").await;
+
+    patch(
+        &session,
+        json!({"pointer": REGRESSION, "old_text": "HERE", "new_text": "log: {{log:h2:1}}"}),
+    )
+    .await;
+    assert_eq!(
+        field_text(&session, REGRESSION).await,
+        format!("a\nsee log: \n{block}\n then")
+    );
+}
+
+/// Two references in one `new_text` each become their own block.
+#[tokio::test]
+async fn two_references_in_new_text_are_both_quoted() {
+    let session = loaded_with_logs(two_logged_hosts().await, false).await;
+    set_field(&session, REGRESSION, "checked HERE done").await;
+    let out = patch(
+        &session,
+        json!({"pointer": REGRESSION, "old_text": "HERE", "new_text": "{{log:h1:1}} and {{log:h2:1}}"}),
+    )
+    .await;
+    assert_eq!(out["blocks_added"], json!(["h1:1", "h2:1"]));
+    let text = field_text(&session, REGRESSION).await;
+    assert!(
+        text.starts_with("checked \n```text\nh1 (log:h1:1)\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("```\n and \n```text\nh2 (log:h2:1)\n"),
+        "{text}"
+    );
+    assert!(text.ends_with("```\n done"), "{text}");
+}
+
+/// The blocks a reference in `new_text` expands to are budgeted by
+/// `[mcp] max_input_bytes`, as for report_field_write.
+#[tokio::test]
+async fn a_reference_in_new_text_over_the_input_budget_is_refused() {
+    let mut config = Config::default();
+    config.mcp_max_input_bytes = 64;
+    let session = McpSession::new(config);
+    {
+        let mut guard = session.session().lock().await;
+        let mut report = report(&guard, RRID, Some(MAINTENANCE_OBS));
+        report.base_mut().targets = mtui_hosts::HostsGroup::new(two_logged_hosts().await, false);
+        guard.templates.add(Box::new(report));
+        guard.templates.set_active(RRID);
+    }
+    set_field(&session, REGRESSION, "HERE").await;
+    let before = state(&session, RRID).await;
+    let msg = refusal(
+        &session,
+        "report_field_patch",
+        json!({"pointer": REGRESSION, "old_text": "HERE", "new_text": "{{log:h1:2}}"}),
+    )
+    .await;
+    assert!(
+        msg.contains("{{log:h1:2}}") && msg.contains("tail="),
+        "{msg}"
+    );
+    assert_eq!(state(&session, RRID).await, before);
+}
+
+/// Mutation caught: the result size not checked against
+/// `[mcp] max_input_bytes`.
+#[tokio::test]
+async fn a_patch_growing_a_field_over_the_input_cap_is_refused() {
+    let mut config = Config::default();
+    config.mcp_max_input_bytes = 1000;
+    let session = McpSession::new(config);
+    {
+        let mut guard = session.session().lock().await;
+        let report = report(&guard, RRID, Some(MAINTENANCE_OBS));
+        guard.templates.add(Box::new(report));
+        guard.templates.set_active(RRID);
+    }
+    set_field(&session, REGRESSION, &"e".repeat(100)).await;
+    let before = state(&session, RRID).await;
+    let msg = refusal(
+        &session,
+        "report_field_patch",
+        json!({"pointer": REGRESSION, "old_text": "e", "new_text": "xxxxxxxxxxxx", "expected_occurrences": 100}),
+    )
+    .await;
+    assert_eq!(
+        msg,
+        format!(
+            "the patched {REGRESSION} would be 1200 bytes, over the 1000-byte limit ([mcp] \
+             max_input_bytes); nothing was changed"
+        )
+    );
+    assert_eq!(state(&session, RRID).await, before);
+}
+
+/// More replacements than the reply lists are flagged.
+#[tokio::test]
+async fn at_lines_past_the_listed_hundred_are_flagged() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    set_field(&session, REGRESSION, &"n\n".repeat(150)).await;
+    let out = patch(
+        &session,
+        json!({"pointer": REGRESSION, "old_text": "n", "new_text": "m", "expected_occurrences": 150}),
+    )
+    .await;
+    assert_eq!(out["at_lines"].as_array().unwrap().len(), 100);
+    assert_eq!(out["at_lines_truncated"], true);
+    assert_eq!(out["replaced"], 150);
+}
+
+#[tokio::test]
+async fn a_patch_the_schema_rejects_changes_nothing() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    set_field(&session, "/verdict", "PASSED").await;
+    let before = state(&session, RRID).await;
+    let msg = refusal(
+        &session,
+        "report_field_patch",
+        json!({"pointer": "/verdict", "old_text": "PASSED", "new_text": "PASSES"}),
+    )
+    .await;
+    assert!(
+        msg.starts_with("value does not fit the report schema"),
+        "{msg}"
+    );
+    assert_eq!(state(&session, RRID).await, before);
+}
+
+#[tokio::test]
+async fn a_patch_goes_to_the_template_it_names() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    {
+        let mut guard = session.session().lock().await;
+        let second = report(&guard, OTHER, Some(MAINTENANCE_OBS));
+        guard.templates.add(Box::new(second));
+    }
+    for rrid in [RRID, OTHER] {
+        call(
+            &session,
+            "report_field_write",
+            json!({"pointer": REGRESSION, "value": "one two", "template": rrid}),
+        )
+        .await;
+    }
+    let msg = refusal(
+        &session,
+        "report_field_patch",
+        json!({"pointer": REGRESSION, "old_text": "one", "new_text": "1"}),
+    )
+    .await;
+    assert!(msg.contains("more than one template is loaded"), "{msg}");
+    let untouched = state(&session, RRID).await;
+
+    patch(
+        &session,
+        json!({"pointer": REGRESSION, "old_text": "one", "new_text": "1", "template": OTHER}),
+    )
+    .await;
+    assert_eq!(state(&session, RRID).await, untouched);
+    let text = |rrid: &'static str| {
+        let session = session.clone();
+        async move {
+            let guard = session.session().lock().await;
+            guard
+                .with_report(rrid, |r| {
+                    serde_json::to_value(r.base().document.as_ref().unwrap()).unwrap()
+                        ["testing"]["regression"]["comment"]
+                        .clone()
+                })
+                .unwrap()
+        }
+    };
+    assert_eq!(text(OTHER).await, "1 two");
+    assert_eq!(text(RRID).await, "one two");
+}
+
+#[tokio::test]
+async fn a_patch_over_a_pending_saved_copy_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = loaded_in(tmp.path()).await;
+    set_field(&session, REGRESSION, "one two").await;
+    let path = tmp.path().join(mtui_testreport::uncommitted::FILE_NAME);
+    std::fs::remove_file(&path).unwrap();
+    {
+        let mut guard = session.session().lock().await;
+        guard
+            .with_report_mut(RRID, |r| {
+                r.base_mut().pending_uncommitted = Some(mtui_testreport::PendingEdits {
+                    path: path.clone(),
+                    saved: Err("unread".to_owned()),
+                });
+            })
+            .unwrap();
+    }
+    let (before, _) = state(&session, RRID).await;
+    let msg = refusal(
+        &session,
+        "report_field_patch",
+        json!({"pointer": REGRESSION, "old_text": "one", "new_text": "1"}),
+    )
+    .await;
+    assert!(msg.contains("--restore-uncommitted"), "{msg}");
+    assert_eq!(state(&session, RRID).await.0, before);
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn a_patch_is_saved_beside_the_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = loaded_in(tmp.path()).await;
+    set_field(&session, REGRESSION, "one two").await;
+    let out = patch(
+        &session,
+        json!({"pointer": REGRESSION, "old_text": "one", "new_text": "1"}),
+    )
+    .await;
+    assert!(out.get("unsaved").is_none(), "{out}");
+    let saved: Value = serde_json::from_slice(
+        &std::fs::read(tmp.path().join(mtui_testreport::uncommitted::FILE_NAME)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        saved["document"]["testing"]["regression"]["comment"],
+        "1 two"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_patch_that_cannot_be_saved_says_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(tmp.path().join(mtui_testreport::uncommitted::LOCK_NAME)).unwrap();
+    let session = loaded_in(tmp.path()).await;
+    set_field(&session, REGRESSION, "one two").await;
+    let out = patch(
+        &session,
+        json!({"pointer": REGRESSION, "old_text": "one", "new_text": "1"}),
+    )
+    .await;
+    let unsaved = out["unsaved"].as_str().unwrap_or_default();
+    assert!(
+        unsaved.contains(mtui_testreport::uncommitted::LOCK_NAME)
+            && unsaved.contains("in memory only"),
+        "{out}"
+    );
+    assert_eq!(out["dirty"], true);
 }
