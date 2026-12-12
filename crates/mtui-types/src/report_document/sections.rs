@@ -13,6 +13,7 @@ use serde::Serialize;
 use serde_json::Value;
 use thiserror::Error;
 
+use super::patch::PatchError;
 use crate::sanitize::{MESSAGE_LIMIT, POINTER_LIMIT, QUOTE_LIMIT, one_line, one_line_list};
 
 use super::{
@@ -444,31 +445,8 @@ impl ReportDocument {
             pointer: pointer.to_owned(),
             reason,
         };
-        if pointer.is_empty() {
-            return Err(refused(FieldRefusal::NotAField));
-        }
-        let token = pointer
-            .strip_prefix('/')
-            .map(|rest| rest.split('/').next().unwrap_or_default())
-            .ok_or_else(|| refused(FieldRefusal::NotAPointer))?;
-        let section: Section = token
-            .parse()
-            .map_err(|_| refused(FieldRefusal::NoSection))?;
-        if !policy::is_editable(pointer) {
-            return Err(refused(if policy::is_editable_parent(pointer) {
-                FieldRefusal::NotAField
-            } else {
-                FieldRefusal::ReadOnly
-            }));
-        }
         let mut candidate = self.to_value();
-        // As in the editor: without a `new_issues` list a filed bug is edited in place.
-        if candidate.get("new_issues").is_some()
-            && let Some(issue) = issue_entry(pointer).and_then(|entry| candidate.pointer(&entry))
-            && policy::is_hidden_entry("/issues", issue)
-        {
-            return Err(refused(FieldRefusal::FiledBug));
-        }
+        let section = field_section(&candidate, pointer)?;
         for &root in policy::CREATABLE_ROOTS {
             if pointer.starts_with(&format!("{root}/")) && candidate.pointer(root).is_none() {
                 let skeleton = policy::creatable_skeleton(root)
@@ -497,6 +475,31 @@ impl ReportDocument {
             .cloned()
             .ok_or(SectionWriteError::Absent(section))?;
         self.with_section(section, section_value)
+    }
+
+    /// The document with the text at `pointer` replaced by what `patch`
+    /// makes of it, refused for the same reasons as
+    /// [`with_field`](Self::with_field), and before `patch` runs when the
+    /// field is not editable or holds no text.
+    ///
+    /// # Errors
+    /// [`PatchError::NotText`] for a field holding no text, else what
+    /// `patch` or [`with_field`](Self::with_field) refuses.
+    pub fn with_field_patched<T>(
+        &self,
+        pointer: &str,
+        patch: impl FnOnce(&str) -> Result<(String, T), PatchError>,
+    ) -> Result<(Self, T), PatchError> {
+        let value = self.to_value();
+        field_section(&value, pointer)?;
+        let stored = value
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .ok_or_else(|| PatchError::NotText {
+                pointer: pointer.to_owned(),
+            })?;
+        let (text, out) = patch(stored)?;
+        Ok((self.with_field(pointer, Value::String(text))?, out))
     }
 
     /// Keeps `new: true` on each issue this document has filed whose rewrite
@@ -579,6 +582,40 @@ fn check_issue_keys(current: &Value, proposed: &Value) -> Result<(), SectionWrit
 }
 
 /// `/issues/<key>` when `pointer` lies under one entry of `issues`.
+/// The section of the field `pointer` names in `document`, refused unless
+/// a tester may edit it.
+fn field_section(document: &Value, pointer: &str) -> Result<Section, SectionWriteError> {
+    let refused = |reason| SectionWriteError::Field {
+        pointer: pointer.to_owned(),
+        reason,
+    };
+    if pointer.is_empty() {
+        return Err(refused(FieldRefusal::NotAField));
+    }
+    let token = pointer
+        .strip_prefix('/')
+        .map(|rest| rest.split('/').next().unwrap_or_default())
+        .ok_or_else(|| refused(FieldRefusal::NotAPointer))?;
+    let section: Section = token
+        .parse()
+        .map_err(|_| refused(FieldRefusal::NoSection))?;
+    if !policy::is_editable(pointer) {
+        return Err(refused(if policy::is_editable_parent(pointer) {
+            FieldRefusal::NotAField
+        } else {
+            FieldRefusal::ReadOnly
+        }));
+    }
+    // As in the editor: without a `new_issues` list a filed bug is edited in place.
+    if document.get("new_issues").is_some()
+        && let Some(issue) = issue_entry(pointer).and_then(|entry| document.pointer(&entry))
+        && policy::is_hidden_entry("/issues", issue)
+    {
+        return Err(refused(FieldRefusal::FiledBug));
+    }
+    Ok(section)
+}
+
 fn issue_entry(pointer: &str) -> Option<String> {
     let key = pointer.strip_prefix("/issues/")?.split('/').next()?;
     Some(format!("/issues/{key}"))

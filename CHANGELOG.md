@@ -17,6 +17,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   by the row budget, and refuses `--limit`, `--offset` and `--history`.
   `softfailed` is not a failure: read its line without `--failed`.
   **MCP schema note:** `openqa_jobs` gains the boolean `summary`.
+- MCP: new `report_field_patch` changes part of one text field of the
+  report document: `old_text`, which must occur exactly
+  `expected_occurrences` times (default 1), or `old_block` (`<host>:<n>`,
+  a quoted log block as stored), is replaced by `new_text`, in which
+  `{{log:<host>:<n>}}` expands as in `report_field_write`. The rest of the
+  field is never sent or rewritten; a text that does not match, or matches
+  another number of times, refuses and changes nothing. The reply lists
+  the quoted blocks removed and added. The `core` profile keeps it.
 - MCP: new read-only `report_field_read` reads one field of the report
   document by its RFC 6901 `pointer`; `offset`/`limit` page a text field by
   line, and a reply that stops early carries `next_offset` (and `next_byte`,

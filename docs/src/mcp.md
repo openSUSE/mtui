@@ -1652,7 +1652,7 @@ and nothing is written there.
 
 ## Report document tools
 
-Twelve hand-written tools work on the loaded report as a **document**: ten read
+Thirteen hand-written tools work on the loaded report as a **document**: eleven read
 and edit it as named sections and issues rather than lines of text, and two list
 and read its files. Each accepts an optional
 **`template="<RRID>"`** selecting which loaded template to act on; with more than
@@ -1668,7 +1668,8 @@ the report.
 
 ### Quoting the command log
 
-`report_section_write`, `report_field_write`, `report_issue_write` and
+`report_section_write`, `report_field_write`, `report_field_patch`
+(in `new_text` only), `report_issue_write` and
 `report_new_issue_write` replace a log reference in a comment field with the
 recorded protocol entry, so evidence is never retyped. The comment fields are
 `/comment`, `/issues/*/comment`, `/new_issues/*/comment`,
@@ -1755,8 +1756,8 @@ text output only. The placeholder is that reference in double braces:
   fields, largest first, are replaced by stubs
   `{"elided": true, "pointer", "bytes", "lines"}` until it fits, and it gains
   `"truncated": true`, `size` (the full reply's bytes), `elided` (the stubs'
-  pointers) and a `note`. Read each elided field with `report_field_read`. A
-  stub sent back to `report_section_write` or `report_issue_write` is refused,
+  pointers) and a `note`. Read each elided field with `report_field_read`, and
+  change part of one with `report_field_patch`. A stub sent back to `report_section_write` or `report_issue_write` is refused,
   naming its pointer. Only when no stub can make the reply fit is it cut into
   `{ "truncated": true, "size", "content" }`.
 
@@ -1900,6 +1901,49 @@ report_field_read pointer=/testing/regression/comment offset=1201 limit=400
   the reply's other keys and one character refuses with
   `max_output_bytes=<cap> cannot hold a page of <pointer>; raise [mcp]
   max_output_bytes` rather than lose its paging keys.
+
+### `report_field_patch`
+
+Changes part of one text field without sending the rest of it, so a
+one-sentence fix in a field larger than a client can send whole is a call of
+a few hundred bytes.
+
+```
+report_field_patch pointer=/testing/regression/comment old_text="rebuilt before the run" new_text="rebuilt after the run"
+report_field_patch pointer=/testing/regression/comment old_block=h1:3 new_text="{{log:h1:5}}"
+report_field_patch pointer=/testing/regression/comment old_text="n/a" new_text="none" expected_occurrences=4
+```
+
+- Parameters (required): `pointer`, `new_text` (empty deletes). Exactly one
+  of `old_text` and `old_block`. Optional: `expected_occurrences` (default
+  1), `template`.
+- `old_text` is matched byte for byte, spaces and line ends included: read
+  the lines with `report_field_read` first. `old_block` is `<host>:<n>` and
+  names a block a log reference quoted, as its header line
+  `<host> (log:<host>:<n>)` does, fences included; an `old_block` replaced by
+  an empty `new_text` takes its line break with it.
+- What is named must occur exactly `expected_occurrences` times; each
+  occurrence is replaced. Otherwise the call refuses and nothing changes:
+  `old_text does not occur in <pointer> (<bytes> bytes, <lines> lines)`,
+  `old_text occurs <found> times in <pointer>, at lines <l1, l2, …>, not
+  <expected>` (at most ten lines listed; set `expected_occurrences` to
+  `<found>` to replace every one), or `<pointer> quotes no block of <host>
+  entry <n>; it quotes: <h:n, …>`. An empty `old_text`, one equal to
+  `new_text`, and a field that holds no text (unanswered, or not a string)
+  refuse too; `report_field_write` sets those.
+- Only `new_text` is read for log references, as `report_field_write` reads
+  `value`; `old_text` and the rest of the field are taken literally, so
+  quoted blocks of hosts no longer attached stay as they are. A reference
+  opening or closing `new_text` gets a line of its own where the
+  neighbouring text does not already end the line.
+- The field must be one `report_field_write` accepts, and the patched
+  document is validated the same way.
+- Returns `{ "id", "pointer", "section", "dirty": true, "replaced",
+  "at_lines", "size", "total_lines", "blocks_removed", "blocks_added" }`:
+  `at_lines` is the line of the new text where each replacement starts,
+  `size` and `total_lines` are the whole field's, and the two block lists
+  name, as `<host>:<n>`, the quoted blocks a replacement touched before and
+  after it, so a block edited in place is in both.
 
 ### `report_issue_read` (read-only)
 
@@ -2325,7 +2369,8 @@ failed on some host has no `upload`.
 No tool argument carrying a credential in bulk lands verbatim. File-body
 payloads (`put` `content`/`content_b64`,
 `report_section_write`/`report_issue_write`/`report_field_write` `value`,
-`report_new_issue_write` `title`/`comment`) each record
+`report_new_issue_write` `title`/`comment`, `report_field_patch`
+`old_text`/`new_text`) each record
 `{bytes, sha256}` over the original string, so a
 credentials file or SSH key uploaded via `put` stays correlatable without being
 persisted. Always fingerprinted, never inline, regardless of size — the same

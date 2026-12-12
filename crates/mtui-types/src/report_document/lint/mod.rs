@@ -16,6 +16,7 @@ mod slots;
 #[cfg(test)]
 mod testkit;
 
+pub(crate) use blocks::block_spans;
 pub use blocks::{QuotedBlock, quoted_blocks};
 pub use evidence::same_host;
 

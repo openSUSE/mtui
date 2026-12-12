@@ -229,7 +229,7 @@ async fn sections_report_completeness_with_a_pointer_per_null_leaf() {
 }
 
 /// One valid call per document tool.
-fn every_tool_call() -> [(&'static str, Value); 12] {
+fn every_tool_call() -> [(&'static str, Value); 13] {
     [
         ("report_sections", json!({})),
         ("report_section_read", json!({"section": "verdict"})),
@@ -243,6 +243,10 @@ fn every_tool_call() -> [(&'static str, Value); 12] {
             json!({"pointer": "/verdict", "value": null}),
         ),
         ("report_field_read", json!({"pointer": "/verdict"})),
+        (
+            "report_field_patch",
+            json!({"pointer": "/comment", "old_text": "a", "new_text": "b"}),
+        ),
         ("report_issue_read", json!({})),
         (
             "report_issue_write",
@@ -3725,4 +3729,282 @@ async fn an_unloaded_template_name_is_bounded() {
     .await;
     assert!(msg.starts_with("template x"), "{msg}");
     assert_bounded(&msg);
+}
+
+// ---- report_field_patch ------------------------------------------------- //
+
+const REGRESSION: &str = "/testing/regression/comment";
+
+async fn field_text(session: &McpSession, pointer: &str) -> String {
+    let guard = session.session().lock().await;
+    guard
+        .with_report(RRID, |r| {
+            let doc = serde_json::to_value(r.base().document.as_ref().unwrap()).unwrap();
+            doc.pointer(pointer).unwrap().as_str().unwrap().to_owned()
+        })
+        .expect("report reachable")
+}
+
+/// A field over 112 KB, quoting a block of a host this session never had,
+/// takes a one-sentence patch: the rest is byte-identical and no reference
+/// in it is resolved again. Mutations caught: replacing every occurrence,
+/// an offset slip, re-expanding the stored text.
+#[tokio::test]
+async fn a_sentence_in_a_large_field_is_patched_and_the_rest_kept_byte_for_byte() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    let line = "glibc testsuite: no regressions on this host — ok.\n";
+    let gone = "```text\ngone (log:gone:7)\n$ make check\nPASS\n[exit code 0, runtime 9 s]\n```\n";
+    let sentence = "The locale archive was rebuilt before the run.";
+    let prefix = format!("{gone}{}", line.repeat(1100));
+    let suffix = line.repeat(1100);
+    let stored = format!("{prefix}{sentence}\n{suffix}");
+    assert!(stored.len() > 112_000, "{}", stored.len());
+    set_field(&session, REGRESSION, &stored).await;
+
+    let new = "The locale archive was rebuilt after the run.";
+    let out = call(
+        &session,
+        "report_field_patch",
+        json!({"pointer": REGRESSION, "old_text": sentence, "new_text": new}),
+    )
+    .await;
+
+    let want = format!("{prefix}{new}\n{suffix}");
+    assert_eq!(field_text(&session, REGRESSION).await, want);
+    assert_eq!(
+        out,
+        json!({
+            "id": out["id"],
+            "pointer": REGRESSION,
+            "section": "testing",
+            "dirty": true,
+            "replaced": 1,
+            "at_lines": [1107],
+            "size": want.len(),
+            "total_lines": 2207,
+            "blocks_removed": [],
+            "blocks_added": [],
+        })
+    );
+    assert!(state(&session, RRID).await.1);
+}
+
+/// Mutations caught: no count check, or a refusal that still writes.
+#[tokio::test]
+async fn an_absent_or_repeated_old_text_is_refused_and_nothing_changes() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    set_field(&session, REGRESSION, "needle a\nb\nneedle\nneedle c\n").await;
+    {
+        let mut guard = session.session().lock().await;
+        guard
+            .with_report_mut(RRID, |r| r.base_mut().document_dirty = false)
+            .unwrap();
+    }
+    let before = state(&session, RRID).await;
+
+    let cases = [
+        (
+            json!({"old_text": "needle", "new_text": "pin"}),
+            format!(
+                "old_text occurs 3 times in {REGRESSION}, at lines 1, 3, 4, not 1; nothing was \
+                 changed. Add surrounding text until it is unique, or set expected_occurrences \
+                 to 3 to replace every one"
+            ),
+        ),
+        (
+            json!({"old_text": "needle", "new_text": "pin", "expected_occurrences": 2}),
+            format!(
+                "old_text occurs 3 times in {REGRESSION}, at lines 1, 3, 4, not 2; nothing was \
+                 changed. Add surrounding text until it is unique, or set expected_occurrences \
+                 to 3 to replace every one"
+            ),
+        ),
+        (
+            json!({"old_text": "needle  a", "new_text": "pin"}),
+            format!(
+                "old_text does not occur in {REGRESSION} (27 bytes, 4 lines); nothing was \
+                 changed. It must match byte for byte, spaces and line ends included: read the \
+                 lines again with report_field_read"
+            ),
+        ),
+    ];
+    for (mut kwargs, want) in cases {
+        kwargs["pointer"] = json!(REGRESSION);
+        assert_eq!(refusal(&session, "report_field_patch", kwargs).await, want);
+        assert_eq!(state(&session, RRID).await, before);
+    }
+
+    let out = call(
+        &session,
+        "report_field_patch",
+        json!({"pointer": REGRESSION, "old_text": "needle", "new_text": "pin", "expected_occurrences": 3}),
+    )
+    .await;
+    assert_eq!(out["replaced"], 3);
+    assert_eq!(
+        field_text(&session, REGRESSION).await,
+        "pin a\nb\npin\npin c\n"
+    );
+}
+
+#[tokio::test]
+async fn patch_arguments_and_targets_are_checked() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    set_field(&session, REGRESSION, "text").await;
+    let before = state(&session, RRID).await;
+    let cases = [
+        (
+            json!({"pointer": REGRESSION, "new_text": "x"}),
+            "give exactly one of old_text and old_block".to_owned(),
+        ),
+        (
+            json!({"pointer": REGRESSION, "old_text": "t", "old_block": "h1:1", "new_text": "x"}),
+            "give exactly one of old_text and old_block".to_owned(),
+        ),
+        (
+            json!({"pointer": REGRESSION, "old_text": "t"}),
+            "`new_text` is required".to_owned(),
+        ),
+        (
+            json!({"pointer": REGRESSION, "old_text": "t", "new_text": "x", "expected_occurrences": 0}),
+            "expected_occurrences must be >= 1 (got 0)".to_owned(),
+        ),
+        (
+            json!({"pointer": REGRESSION, "old_block": "h1", "new_text": "x"}),
+            "old_block must be <host>:<n>, as the block's header names it (log:<host>:<n>)"
+                .to_owned(),
+        ),
+        (
+            json!({"pointer": REGRESSION, "old_text": "", "new_text": "x"}),
+            "old_text is empty; to set the whole field use report_field_write".to_owned(),
+        ),
+        (
+            json!({"pointer": REGRESSION, "old_text": "text", "new_text": "text"}),
+            "old_text and new_text are equal; nothing to change".to_owned(),
+        ),
+        (
+            json!({"pointer": "/testing/install/comment", "old_text": "t", "new_text": "x"}),
+            "/testing/install/comment holds no text to patch; set it with report_field_write"
+                .to_owned(),
+        ),
+        (
+            json!({"pointer": "/update/rating", "old_text": "t", "new_text": "x"}),
+            "/update/rating: read-only: the pipeline or export owns it, and the report editor \
+             shows it read-only"
+                .to_owned(),
+        ),
+        (
+            json!({"pointer": REGRESSION, "old_block": "h1:1", "new_text": ""}),
+            format!("{REGRESSION} quotes no block of h1 entry 1; it quotes: none"),
+        ),
+    ];
+    for (kwargs, want) in cases {
+        assert_eq!(
+            refusal(&session, "report_field_patch", kwargs.clone()).await,
+            want,
+            "{kwargs}"
+        );
+        assert_eq!(state(&session, RRID).await, before, "{kwargs}");
+    }
+}
+
+/// Mutations caught: a block span short of or past its fences, and the
+/// four-backtick fence read as closed by the ``` in its output.
+#[tokio::test]
+async fn old_block_removes_exactly_one_quoted_block() {
+    let session = loaded_with_logs(
+        vec![
+            logged_target(
+                "h1",
+                &[
+                    ("cat notes", "has ``` inside\n", "", 0),
+                    ("uname -m", "x86_64\n", "", 0),
+                ],
+            )
+            .await,
+        ],
+        false,
+    )
+    .await;
+    set_field(
+        &session,
+        REGRESSION,
+        "before\n{{log:h1:1}}\n{{log:h1:2}}\nafter",
+    )
+    .await;
+    let written = field_text(&session, REGRESSION).await;
+    assert!(written.contains("````text\nh1 (log:h1:1)"), "{written}");
+    let second = "```text\nh1 (log:h1:2)\n$ uname -m\nx86_64\n[exit code 0, runtime 2 s]\n```";
+
+    let out = call(
+        &session,
+        "report_field_patch",
+        json!({"pointer": REGRESSION, "old_block": "h1:1", "new_text": ""}),
+    )
+    .await;
+    assert_eq!(
+        field_text(&session, REGRESSION).await,
+        format!("before\n{second}\nafter")
+    );
+    assert_eq!(out["blocks_removed"], json!(["h1:1"]));
+    assert_eq!(out["blocks_added"], json!([]));
+}
+
+/// A reference spliced mid-line gets lines of its own, so the block reads
+/// back as the one a whole-field write stores. Mutation caught: no seam
+/// line break, which leaves the fence mid-line and no block found.
+#[tokio::test]
+async fn a_reference_patched_in_mid_line_is_quoted_as_a_whole_write_quotes_it() {
+    use mtui_types::report_document::lint::quoted_blocks;
+
+    let session = loaded_with_logs(two_logged_hosts().await, false).await;
+    set_field(&session, REGRESSION, "{{log:h2:1}}").await;
+    let whole = field_text(&session, REGRESSION).await;
+    set_field(&session, REGRESSION, "checked HERE on aarch64").await;
+
+    let out = call(
+        &session,
+        "report_field_patch",
+        json!({"pointer": REGRESSION, "old_text": "HERE", "new_text": "{{log:h2:1}}"}),
+    )
+    .await;
+    let patched = field_text(&session, REGRESSION).await;
+    assert_eq!(patched, format!("checked \n{whole}\n on aarch64"));
+    assert_eq!(out["blocks_added"], json!(["h2:1"]));
+
+    let guard = session.session().lock().await;
+    let blocks = guard
+        .with_report(RRID, |r| quoted_blocks(r.base().document.as_ref().unwrap()))
+        .unwrap();
+    let quoted: Vec<_> = blocks
+        .iter()
+        .filter(|b| b.pointer == REGRESSION)
+        .map(|b| (b.host.as_str(), b.entry))
+        .collect();
+    assert_eq!(quoted, [("h2", 1)]);
+}
+
+#[tokio::test]
+async fn a_reference_in_new_text_outside_a_comment_field_is_refused() {
+    let session = loaded_with_logs(two_logged_hosts().await, false).await;
+    let before = state(&session, RRID).await;
+    let pointer = "/issues/bnc#1276308/title";
+    let title = call(&session, "report_field_read", json!({"pointer": pointer})).await["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let old: String = title.chars().take(3).collect();
+    assert_eq!(
+        refusal(
+            &session,
+            "report_field_patch",
+            json!({"pointer": pointer, "old_text": old, "new_text": "{{log:h2:1}}"}),
+        )
+        .await,
+        format!(
+            "{pointer} contains `{{{{log:`; references are expanded in comment fields only, as a \
+             title, a name or a fixed word is one line"
+        )
+    );
+    assert_eq!(state(&session, RRID).await, before);
 }

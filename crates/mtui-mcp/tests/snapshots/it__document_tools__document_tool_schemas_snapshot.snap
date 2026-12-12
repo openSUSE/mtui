@@ -197,6 +197,47 @@ expression: pretty
     "read_only": true
   },
   {
+    "description": "Change part of one text field of the report document, addressed by its RFC 6901 `pointer` as report_field_write takes it, without sending the rest of the field. Give exactly one of `old_text`, matched byte for byte, spaces and line ends included (report_field_read shows them), and `old_block`, `<host>:<n>`, a block a log reference quoted, by its header `<host> (log:<host>:<n>)`, fences included. Each of the `expected_occurrences` (default 1) occurrences is replaced by `new_text`; an `old_block` replaced by an empty `new_text` takes its line break with it. A text that does not occur, or occurs another number of times, refuses naming the lines it is at, and nothing changes. The reply carries the field's new `size` and `total_lines`, `replaced`, `at_lines` (where each replacement starts in the new text), and `blocks_removed`/`blocks_added`, the `<host>:<n>` of the quoted blocks a replacement touched before and after it (a block edited in place is in both). Only `new_text` is read for log references; `old_text` and the rest of the field are taken literally, and a reference opening or closing `new_text` gets a line of its own. Validated against the report schema locally, refused with the offending pointers, applied to the loaded report, and saved to disk beside it so it survives a restart; `commit` uploads it. A reply carrying `unsaved` was applied but not saved (the reason follows), so commit soon. Refused while uncommitted edits an earlier run saved are waiting: run load_template with restore_uncommitted or discard_authored first. In a `comment` field, `{{log:<host>:<n>}}` is replaced by entry <n> of <host>'s command log as show_log numbers it (`log:<host>:<n>`): a fenced block with the command, its output, exit code and runtime. `:lines=<a>-<b>`, `:head=<n>` or `:tail=<n>` after <n> trims stdout. A reference in any other field, or one that does not resolve, refuses the patch. Needs a loaded report document; without one it refuses (run load_template or regenerate). Pass `template=<rrid>` to target a specific loaded template; required when more than one is loaded.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "expected_occurrences": {
+          "default": 1,
+          "description": "How many times the old text or block must occur; each is replaced.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "new_text": {
+          "description": "The replacement; empty deletes.",
+          "type": "string"
+        },
+        "old_block": {
+          "description": "`<host>:<n>`: the quoted log block to replace; not with `old_text`.",
+          "type": "string"
+        },
+        "old_text": {
+          "description": "The stored text to replace, byte for byte; not with `old_block`.",
+          "type": "string"
+        },
+        "pointer": {
+          "description": "RFC 6901 pointer of a text field, such as `/testing/regression/comment`.",
+          "type": "string"
+        },
+        "template": {
+          "description": "RRID of a loaded template to target (required when >1 loaded).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pointer",
+        "new_text"
+      ],
+      "type": "object"
+    },
+    "name": "report_field_patch",
+    "read_only": false
+  },
+  {
     "description": "Without `issue_id`, list the report's issues (`id`, `title`, `status`, `severity`, `new` — true for a tester-filed bug); with it, read that issue in full. Needs a loaded report document; without one it refuses (run load_template or regenerate). Pass `template=<rrid>` to target a specific loaded template; required when more than one is loaded.",
     "input_schema": {
       "additionalProperties": false,

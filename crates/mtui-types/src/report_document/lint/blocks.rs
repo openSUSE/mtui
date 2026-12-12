@@ -1,5 +1,7 @@
 //! The fenced blocks and command lines of the tester's text.
 
+use std::ops::Range;
+
 use super::fields;
 use crate::report_document::ReportDocument;
 
@@ -48,24 +50,55 @@ pub(super) fn fence_close(line: &str, ch: char, n: usize) -> bool {
 
 /// `text` as prose lines and fenced blocks; an unclosed fence runs to the end.
 pub(super) fn pieces(text: &str) -> Vec<Piece<'_>> {
-    let lines: Vec<&str> = text.split('\n').collect();
+    pieces_at(text)
+        .into_iter()
+        .map(|(_, piece)| piece)
+        .collect()
+}
+
+/// [`pieces`], each with its byte range in `text`: a block's spans its
+/// fences, without the line break after the closing one.
+fn pieces_at(text: &str) -> Vec<(Range<usize>, Piece<'_>)> {
+    let mut lines = Vec::new();
+    let mut at = 0;
+    for line in text.split('\n') {
+        lines.push((at, line));
+        at += line.len() + 1;
+    }
     let mut out = Vec::new();
     let mut i = 0;
     while i < lines.len() {
-        if let Some((ch, n)) = fence_open(lines[i]) {
+        let (start, line) = lines[i];
+        if let Some((ch, n)) = fence_open(line) {
             let body: Vec<&str> = lines[i + 1..]
                 .iter()
+                .map(|(_, l)| *l)
                 .take_while(|l| !fence_close(l, ch, n))
-                .copied()
                 .collect();
-            i += body.len() + 2;
-            out.push(Piece::Block(body));
+            let close = i + 1 + body.len();
+            let end = lines.get(close).map_or(text.len(), |(s, l)| s + l.len());
+            i = close + 1;
+            out.push((start..end, Piece::Block(body)));
         } else {
-            out.push(Piece::Line(lines[i]));
+            out.push((start..start + line.len(), Piece::Line(line)));
             i += 1;
         }
     }
     out
+}
+
+/// The byte range, host and entry of every block a log reference wrote in
+/// `text`, fences included.
+pub(crate) fn block_spans(text: &str) -> Vec<(Range<usize>, String, usize)> {
+    pieces_at(text)
+        .into_iter()
+        .filter_map(|(span, piece)| match piece {
+            Piece::Block(body) => {
+                block_header(&body).map(|(host, entry)| (span, host.to_owned(), entry))
+            }
+            Piece::Line(_) => None,
+        })
+        .collect()
 }
 
 /// The host and entry of a `<host> (log:<host>:<n>)` header line.
