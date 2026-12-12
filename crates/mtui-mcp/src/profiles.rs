@@ -83,6 +83,7 @@ pub const CORE: &[&str] = &[
     "session_open",
     "session_close",
     "session_info",
+    "call_log",
 ];
 
 /// The `core` profile as an owned set.

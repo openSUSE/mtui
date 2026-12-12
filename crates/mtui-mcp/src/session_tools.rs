@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 
 use crate::provider::SessionRegistry;
 use crate::session::{JobState, McpCommandError, McpSession, SessionKind};
-use crate::tool_args::{refuse, reject_unknown_for, schema};
+use crate::tool_args::{opt_str, refuse, reject_unknown_for, schema};
 use crate::tools::ToolDescriptor;
 
 /// The `_meta` key that carries a handle when a client cannot add a tool argument.
@@ -68,6 +68,66 @@ pub fn session_tool_descriptors() -> Vec<ToolDescriptor> {
             input_schema: schema(vec![], &[]),
             read_only: true,
         },
+        ToolDescriptor {
+            name: "call_log".to_owned(),
+            description: "Per-template log of this session's tool calls, kept in memory since \
+                          the session opened (each template's last 2048): `tool` (capped, \
+                          `\"<unknown>\"` for an unrecognised tool), `started` (UTC), \
+                          `duration_ms`, `result_bytes` (`null` for a protocol error), \
+                          `refused` (the call was refused as `session busy`/`template busy` \
+                          and never ran), `outcome`, plus `job_id`; a background job also \
+                          appends a terminal entry (`\"terminal\": true`) with the whole \
+                          job's duration. `fanout` marks a call that addressed several \
+                          templates. Without `template`, a per-tool summary of every \
+                          template (`calls`, errors and durations counting foreground \
+                          entries only, the `fanout` copy count, and background finishes \
+                          under `jobs`); with it, that template's calls in absolute \
+                          `[offset, offset + limit)` position (`next_offset` continues; \
+                          `\"gap\": true` marks a page starting past dropped entries) or \
+                          its summary with `summary`. `template: \"\"` is the calls that \
+                          resolved no template. Waits for nothing."
+                .to_owned(),
+            input_schema: schema(
+                vec![
+                    (
+                        "template",
+                        json!({
+                            "type": "string",
+                            "description": "RRID whose calls to show; `\"\"` shows the calls that resolved no template. Without it, a per-tool summary of every template.",
+                        }),
+                    ),
+                    (
+                        "summary",
+                        json!({
+                            "type": "boolean",
+                            "default": false,
+                            "description": "With `template`, show its per-tool summary instead of its calls.",
+                        }),
+                    ),
+                    (
+                        "offset",
+                        json!({
+                            "type": "integer",
+                            "minimum": 0,
+                            "default": 0,
+                            "description": "Absolute position of the first call (entry N of the ring, oldest first); pass back `next_offset` to continue. A page starting past dropped entries carries `\"gap\": true`.",
+                        }),
+                    ),
+                    (
+                        "limit",
+                        json!({
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 1000,
+                            "default": 200,
+                            "description": "Calls per page (at most 1000).",
+                        }),
+                    ),
+                ],
+                &[],
+            ),
+            read_only: true,
+        },
     ]
 }
 
@@ -96,6 +156,7 @@ pub(crate) async fn dispatch_session_tool(
         })),
         SESSION_CLOSE => close(ctx).await,
         "session_info" => Ok(info(session).await),
+        "call_log" => call_log(session, kwargs),
         other => Err(refuse(format!("unknown session tool: {other}"))),
     }
 }
@@ -117,6 +178,49 @@ async fn close(ctx: SessionToolCtx<'_>) -> Result<Value, McpCommandError> {
         _ => Err(refuse(
             "this is the connection's own session; it ends when the connection does",
         )),
+    }
+}
+
+/// Render the session's in-memory call log: one template's calls (or its
+/// per-tool summary with `summary`), or every template's summary without
+/// `template`.
+fn call_log(
+    session: &Arc<McpSession>,
+    kwargs: &Map<String, Value>,
+) -> Result<Value, McpCommandError> {
+    let template = opt_str(kwargs, "template")?;
+    let summary = bool_arg(kwargs, "summary")?;
+    let offset = uint_arg(kwargs, "offset")?.unwrap_or(0);
+    let limit = uint_arg(kwargs, "limit")?.unwrap_or(200);
+    if !(1..=1000).contains(&limit) {
+        return Err(refuse(format!("limit must be 1..=1000 (got {limit})")));
+    }
+    Ok(session.call_log_view(
+        template,
+        summary || template.is_none(),
+        offset,
+        limit as usize,
+    ))
+}
+
+/// `false` when absent/null; refuses anything but a boolean.
+fn bool_arg(kwargs: &Map<String, Value>, key: &str) -> Result<bool, McpCommandError> {
+    match kwargs.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(other) => Err(refuse(format!("{key} must be a boolean, got {other}"))),
+    }
+}
+
+/// `None` when absent/null; refuses anything but an integer.
+fn uint_arg(kwargs: &Map<String, Value>, key: &str) -> Result<Option<u64>, McpCommandError> {
+    match kwargs.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| refuse(format!("{key} must be an integer, got {n}"))),
+        Some(other) => Err(refuse(format!("{key} must be an integer, got {other}"))),
     }
 }
 
@@ -359,6 +463,34 @@ mod tests {
                 "{name}: {err:?}"
             );
         }
+    }
+
+    /// `call_log` validates its window: unknown arguments, a non-boolean
+    /// `summary`, a non-integer `offset`, and a `limit` outside 1..=1000.
+    #[tokio::test]
+    async fn call_log_validates_its_arguments() {
+        let session = McpSession::new(Config::default());
+        let ctx = || SessionToolCtx {
+            session: &session,
+            sessions: None,
+        };
+        for (kwargs, complaint) in [
+            (json!({"bogus": 1}), "unknown argument(s): bogus"),
+            (json!({"summary": "yes"}), "summary must be a boolean"),
+            (json!({"offset": -1}), "offset must be an integer"),
+            (json!({"limit": 0}), "limit must be 1..=1000"),
+            (json!({"limit": 1001}), "limit must be 1..=1000"),
+        ] {
+            let err = dispatch_session_tool(ctx(), "call_log", kwargs.as_object().unwrap())
+                .await
+                .expect_err("invalid arguments are refused");
+            assert!(err.stderr.contains(complaint), "{kwargs}: {err:?}");
+        }
+        let out = dispatch_session_tool(ctx(), "call_log", &none())
+            .await
+            .expect("defaults answer");
+        assert_eq!(out["evicted_templates"], 0);
+        assert_eq!(out["templates"], json!([]));
     }
 
     #[tokio::test(start_paused = true)]

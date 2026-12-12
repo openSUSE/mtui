@@ -287,6 +287,24 @@ The three lifecycle tools are always part of the `core` profile.
   `session_info` waits for none of them, so it answers while the session is
   stuck. See
   [Locking](#locking-and-busy-sessions).
+- **`call_log`** (read-only) renders the session's in-memory log of its tool
+  calls since the session opened, keyed per template: each entry's `tool`
+  (capped, `"<unknown>"` for an unrecognised tool), `started` (RFC 3339 UTC),
+  `duration_ms`, `result_bytes` (`null` for a protocol error), `refused` (the
+  call was refused as `session busy` or `template busy` and never ran),
+  `outcome`, plus `job_id`; a background job also appends a terminal entry
+  (`"terminal": true`) with the whole job's duration. `fanout` marks a call
+  that addressed several templates. Without `template`, a per-tool summary of
+  every template (`calls`, errors and durations counting foreground entries
+  only, the `fanout` copy count, and background finishes under `jobs`); with
+  it, that template's calls oldest first in absolute `[offset, offset +
+  limit)` position (`next_offset`, an absolute position, continues the page;
+  a page starting past dropped entries carries `"gap": true`) or its summary with `summary`. `template: ""` shows the calls that resolved
+  no template, and an unknown template is an empty ring, not an error — the
+  name is echoed canonicalised and capped. The log keeps each template's last
+  2048 calls and survives `unload`; the `call_log` tool itself is never
+  recorded, so polling it does not pollute the data. Like `session_info`, it
+  waits for nothing.
 
 Every other tool takes an optional **`session`** argument. A client that cannot
 add a tool argument may send the handle in the request's `_meta` under
@@ -424,6 +442,10 @@ end.
   claims and closing its hosts get 45 seconds each, so their exclusive hold
   can last up to 135 seconds, and every other call on the session waits with
   it.
+- A call refused as `session busy` or `template busy` is counted in the
+  `call_log` tool's `refused` count under the template it resolved to, or
+  under `template: ""` when it resolved none: a call that names no template,
+  a session-level tool, or a template neither loaded nor already logged.
 - Any wait for the gate, a template lock or the session that passes 30
   seconds is logged at WARN: `lock wait over 30s: <waiter> waits for <lock>,
   held by: <holders>` (at most five holders, then `and N more`).

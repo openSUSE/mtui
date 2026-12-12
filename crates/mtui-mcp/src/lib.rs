@@ -15,6 +15,8 @@ pub(crate) mod argv;
 #[cfg(feature = "mcp")]
 pub(crate) mod audit;
 #[cfg(feature = "mcp")]
+pub(crate) mod call_log;
+#[cfg(feature = "mcp")]
 pub mod capture;
 #[cfg(feature = "mcp")]
 pub mod deny;

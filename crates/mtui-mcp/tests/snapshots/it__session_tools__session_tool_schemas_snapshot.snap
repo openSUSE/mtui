@@ -32,5 +32,38 @@ expression: "serde_json::to_string_pretty(&Value::Array(rendered)).unwrap()"
     },
     "name": "session_info",
     "read_only": true
+  },
+  {
+    "description": "Per-template log of this session's tool calls, kept in memory since the session opened (each template's last 2048): `tool` (capped, `\"<unknown>\"` for an unrecognised tool), `started` (UTC), `duration_ms`, `result_bytes` (`null` for a protocol error), `refused` (the call was refused as `session busy`/`template busy` and never ran), `outcome`, plus `job_id`; a background job also appends a terminal entry (`\"terminal\": true`) with the whole job's duration. `fanout` marks a call that addressed several templates. Without `template`, a per-tool summary of every template (`calls`, errors and durations counting foreground entries only, the `fanout` copy count, and background finishes under `jobs`); with it, that template's calls in absolute `[offset, offset + limit)` position (`next_offset` continues; `\"gap\": true` marks a page starting past dropped entries) or its summary with `summary`. `template: \"\"` is the calls that resolved no template. Waits for nothing.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "default": 200,
+          "description": "Calls per page (at most 1000).",
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "default": 0,
+          "description": "Absolute position of the first call (entry N of the ring, oldest first); pass back `next_offset` to continue. A page starting past dropped entries carries `\"gap\": true`.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "summary": {
+          "default": false,
+          "description": "With `template`, show its per-tool summary instead of its calls.",
+          "type": "boolean"
+        },
+        "template": {
+          "description": "RRID whose calls to show; `\"\"` shows the calls that resolved no template. Without it, a per-tool summary of every template.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "call_log",
+    "read_only": true
   }
 ]

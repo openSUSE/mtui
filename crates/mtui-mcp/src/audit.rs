@@ -122,12 +122,17 @@ pub(crate) fn next_seq() -> u64 {
     NEXT_AUDIT_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Truncate to [`MAX_AUDIT_STRING_LEN`] chars on a char boundary.
-pub(crate) fn cap_str(raw: &str) -> String {
-    if raw.chars().count() <= MAX_AUDIT_STRING_LEN {
+/// Truncate to `max` chars on a char boundary.
+pub(crate) fn cap_len(raw: &str, max: usize) -> String {
+    if raw.chars().count() <= max {
         return raw.to_owned();
     }
-    raw.chars().take(MAX_AUDIT_STRING_LEN).collect()
+    raw.chars().take(max).collect()
+}
+
+/// Truncate to [`MAX_AUDIT_STRING_LEN`] chars on a char boundary.
+pub(crate) fn cap_str(raw: &str) -> String {
+    cap_len(raw, MAX_AUDIT_STRING_LEN)
 }
 
 /// The `outcome` token of a `call`/`dispatch`/`terminal` record.
