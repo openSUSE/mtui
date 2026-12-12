@@ -158,18 +158,19 @@ pub fn sanitize_log(text: &str, limit: Option<usize>) -> String {
     sanitize_external(text, limit).replace('\n', "\\n")
 }
 
-/// [`sanitize_external`] for a table cell or status line: `\n` and `\t`
-/// become a space, so the text can neither start a row nor shift a column.
+/// [`sanitize_external`] for a table cell or status line: `\n`, `\t` and
+/// the Unicode line and paragraph separators become a space, so the text can
+/// neither start a row nor shift a column.
 #[must_use]
 pub fn sanitize_line(text: &str) -> String {
     one_line(text, None)
 }
 
 /// External text as one printable line, bounded to `limit` characters: a
-/// newline or tab in it would forge a second line.
+/// newline, tab, U+2028 or U+2029 in it would forge a second line.
 #[must_use]
 pub fn one_line(text: &str, limit: Option<usize>) -> String {
-    sanitize_external(text, limit).replace(['\n', '\t'], " ")
+    sanitize_external(text, limit).replace(['\n', '\t', '\u{2028}', '\u{2029}'], " ")
 }
 
 /// `items` as one comma-separated line, each through [`one_line`] at `limit`:
@@ -370,8 +371,9 @@ mod tests {
     }
 
     #[test]
-    fn one_line_folds_newline_and_tab_and_bounds() {
+    fn one_line_folds_line_breaks_and_tab_and_bounds() {
         assert_eq!(one_line("a\u{1b}[2J\nb\tc", None), "a b c");
+        assert_eq!(one_line("a\u{2028}b\u{2029}c", None), "a b c");
         let long = one_line(&"x".repeat(5000), Some(QUOTE_LIMIT));
         assert_eq!(
             long,
