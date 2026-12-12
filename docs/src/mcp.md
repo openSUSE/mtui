@@ -1481,7 +1481,23 @@ and nothing is written there.
   `-iwithprefixbefore`, `-imultilib`, `-aux-info`, `-MJ`, `-rpath` or
   `-Xclang`, given apart or joined, nor a redirection's target, while a header
   `-include` pulls in is owed; a program a quoted compile built owes only its
-  sources; a compiler run through a wrapper such as `time` or `ccache`
+  sources, and a reproducer that runs it owes them, through any chain of
+  compiles, as its own; a relative
+  output, source, script or path-like command word (`./repro.sh`) is read
+  against a `cd <dir>` earlier in the same command line, `sh -c` scripts
+  included, and is not judged with no `cd` before it or after any other
+  (`cd`, `cd -` or another option, a directory the shell expands, or a
+  relative one with no directory known), a `cd` in a pipeline changing
+  nothing, nor when the
+  word itself expands (`~`, `$`, a backtick, a glob or brace), while such an
+  absolute word is judged as typed; a bare command word such as `make` is
+  never a path, nor is a `source` or `.` name without a `/`; an
+  interpreter's script is its first operand, past `--` and the values of
+  `sh`/`bash` `-o`, `+o`, `-O` and `+O`, `perl -I`/`-M`/`-m`, `ruby
+  -I`/`-r`/`-E`/`-C` and `python -W`/`-X`, and there is none after `sh`/`bash
+  -c`, `-s` or `-`, `python -c`, `-m` or `-`, `perl -e`/`-E` or `ruby -e`, each also
+  inside a cluster such as `-ne` or joined such as `-e'print'`; a compiler
+  run through a wrapper such as `time` or `ccache`
   (`sudo` and `env` are skipped), or named with a cross prefix such as
   `aarch64-linux-gnu-gcc`, is not recognised), with no quoted `cat` of a
   file of that name, no quoted `cat` heredoc writing a file of that name on

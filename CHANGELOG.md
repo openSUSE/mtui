@@ -934,6 +934,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   before. The report editor's "invalid issue key" message is bounded
   the same way (#1059).
 
+- `report_check` no longer reports `reproducer-unshown` or `unshown-script`
+  for a program whose quoted compile ran after a `cd`: a relative `-o`
+  output, source or script path is read against a `cd <dir>` earlier in
+  the same command line, `sh -c` scripts included, so `cd /tmp/x; gcc -o
+  probe probe.c` builds `/tmp/x/probe` from `/tmp/x/probe.c`, and a shown
+  or attached `probe.c` covers both. A relative run such as `cd /tmp/x &&
+  ./repro.sh` is now judged like `/tmp/x/repro.sh`, and the sources of a
+  program run in a reproducer are owed as that reproducer's, so a compile
+  quoted in another field no longer turns the error into a warning.
+
 - Closing a host no longer removes a pool claim another session holds for the
   same update. A stale claim this session never took is now left to the next
   pool claim, `pool_stale_age` or `unlock --pool`.

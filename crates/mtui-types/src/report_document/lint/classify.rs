@@ -591,7 +591,7 @@ mod tests {
         ] {
             let commands = parse_commands(cmd);
             assert_eq!(commands.len(), 1, "{cmd}");
-            let runs = super::super::policy::scratch_runs(&commands[0].words);
+            let runs = super::super::policy::scratch_runs(&commands[0].words, None);
             assert_eq!(runs.paths, ["/tmp/probe.c"], "{cmd}");
         }
     }
