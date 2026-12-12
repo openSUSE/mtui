@@ -282,21 +282,7 @@ pub fn restore_uncommitted(
     report: &mut (dyn TestReport + Send + Sync),
 ) -> Result<Restored, RestoreError> {
     let base = report.base();
-    let Some(pending) = base.pending_uncommitted.as_ref() else {
-        return Err(match &base.held_uncommitted {
-            Some(held) => RestoreError::Held(held.path.clone()),
-            None => RestoreError::NothingSaved,
-        });
-    };
-    let saved = match &pending.saved {
-        Ok(saved) => saved,
-        Err(reason) => {
-            return Err(RestoreError::Unreadable {
-                path: pending.path.clone(),
-                reason: reason.clone(),
-            });
-        }
-    };
+    let (pending, saved) = base.pending_saved()?;
     if !pending.base_matches(base.document_etag.as_deref()) {
         return Err(RestoreError::BaseChanged);
     }
@@ -826,6 +812,28 @@ impl TestReportBase {
                 .as_deref()
                 .and_then(Path::parent)
                 .map(Path::to_path_buf),
+        }
+    }
+
+    /// The copy an earlier run saved, for reading; touches no file and no lock.
+    ///
+    /// # Errors
+    ///
+    /// [`RestoreError::Held`], [`RestoreError::NothingSaved`] or
+    /// [`RestoreError::Unreadable`].
+    pub fn pending_saved(&self) -> Result<(&PendingEdits, &SavedEdits), RestoreError> {
+        let Some(pending) = self.pending_uncommitted.as_ref() else {
+            return Err(match &self.held_uncommitted {
+                Some(held) => RestoreError::Held(held.path.clone()),
+                None => RestoreError::NothingSaved,
+            });
+        };
+        match &pending.saved {
+            Ok(saved) => Ok((pending, saved)),
+            Err(reason) => Err(RestoreError::Unreadable {
+                path: pending.path.clone(),
+                reason: reason.clone(),
+            }),
         }
     }
 
@@ -1402,6 +1410,51 @@ mod tests {
         let mut report = ObsReport::new(Config::default());
         *report.base_mut() = found(dir, etag);
         report
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_saved_names_why_nothing_can_be_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            found(tmp.path(), Some("\"e1\"")).pending_saved(),
+            Err(RestoreError::NothingSaved)
+        ));
+
+        let mut owner = loaded(tmp.path(), Some("\"e1\""));
+        owner.mark_document_authored(&["/verdict"]).expect("saved");
+        let held = found(tmp.path(), Some("\"e1\""));
+        assert!(held.held_uncommitted.as_ref().unwrap().saved.is_ok());
+        assert!(
+            matches!(held.pending_saved(), Err(RestoreError::Held(p)) if p == file_in(tmp.path()))
+        );
+        drop(owner);
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        orphan(tmp.path(), "PASSED");
+        std::fs::set_permissions(file_in(tmp.path()), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        let base = found(tmp.path(), Some("\"e1\""));
+        let (pending, saved) = base.pending_saved().expect("readable");
+        assert_eq!(pending.path, file_in(tmp.path()));
+        assert_eq!(
+            saved.document.section(Section::Verdict),
+            Some(json!("PASSED"))
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        orphan(tmp.path(), "PASSED");
+        std::fs::set_permissions(file_in(tmp.path()), std::fs::Permissions::from_mode(0o664))
+            .unwrap();
+        let base = found(tmp.path(), Some("\"e1\""));
+        let err = base.pending_saved().expect_err("unreadable");
+        assert!(
+            matches!(&err, RestoreError::Unreadable { reason, .. } if reason.contains("writable by other users")),
+            "{err}"
+        );
     }
 
     #[test]

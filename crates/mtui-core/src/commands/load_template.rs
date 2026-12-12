@@ -389,7 +389,8 @@ fn describe_pending(base: &TestReportBase) -> Option<String> {
     Some(format!(
         "warning: uncommitted edits from {when}{by} in {path} were made on an older copy \
          of the document, and the server's has changed since; sections that differ: {}; \
-         re-apply them by hand, after --discard-authored deletes the saved copy",
+         read the saved values first (over MCP: report_section_read with source=uncommitted), \
+         then --discard-authored deletes the saved copy and they can be re-applied by hand",
         if sections.is_empty() {
             "none".to_owned()
         } else {
@@ -1087,6 +1088,10 @@ mod tests {
                         && m.contains("sections that differ: verdict")),
                 "{err:?}"
             );
+            let m = err.to_string();
+            let read = m.find("read the saved values first (over MCP: report_section_read with source=uncommitted)");
+            let discard = m.find("--discard-authored");
+            assert!(read.is_some() && read < discard, "{m}");
             assert!(document(&second).verdict.is_none());
             assert_eq!(second.document_dirty(RRID), Some(true));
             assert!(saved_file(tmp.path()).is_file());

@@ -3035,6 +3035,293 @@ async fn a_write_over_a_pending_saved_copy_is_refused() {
     assert!(!path.exists());
 }
 
+/// The loaded document of `session`'s report with `verdict` set to PASSED, as
+/// an earlier run saved it on the server copy `etag`.
+async fn saved_passed(session: &McpSession, etag: &str) -> mtui_testreport::SavedEdits {
+    let guard = session.session().lock().await;
+    let doc = guard
+        .with_report(RRID, |r| r.base().document.clone().unwrap())
+        .unwrap();
+    mtui_testreport::SavedEdits {
+        saved_at: "2026-12-09T10:00:00Z".to_owned(),
+        etag: Some(etag.to_owned()),
+        writer: mtui_testreport::uncommitted::this_writer().clone(),
+        document: doc
+            .with_section(
+                mtui_types::report_document::Section::Verdict,
+                json!("PASSED"),
+            )
+            .unwrap(),
+    }
+}
+
+/// Leaves `saved` waiting in `session`'s report, as a load that found it
+/// does: pending, or held by another running mtui.
+async fn waiting(
+    session: &McpSession,
+    path: &std::path::Path,
+    saved: Result<mtui_testreport::SavedEdits, &str>,
+    held: bool,
+) {
+    let pending = mtui_testreport::PendingEdits {
+        path: path.to_owned(),
+        saved: saved.map(Box::new).map_err(str::to_owned),
+    };
+    let mut guard = session.session().lock().await;
+    guard
+        .with_report_mut(RRID, |r| {
+            let base = r.base_mut();
+            if held {
+                base.held_uncommitted = Some(pending);
+            } else {
+                base.pending_uncommitted = Some(pending);
+                base.document_dirty = true;
+            }
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_saved_section_reads_beside_the_loaded_one() {
+    for (etag, restorable) in [("\"older\"", false), ("\"e1\"", true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = loaded_in(tmp.path()).await;
+        let path = tmp.path().join(mtui_testreport::uncommitted::FILE_NAME);
+        let saved = saved_passed(&session, etag).await;
+        waiting(&session, &path, Ok(saved), false).await;
+
+        let read = call(
+            &session,
+            "report_section_read",
+            json!({"section": "verdict", "source": "uncommitted"}),
+        )
+        .await;
+
+        assert_eq!(read["data"], "PASSED", "{read}");
+        assert_eq!(read["source"], "uncommitted");
+        assert_eq!(read["differs"], true);
+        assert_eq!(read["differing"], json!(["verdict"]));
+        assert_eq!(read["saved_at"], "2026-12-09T10:00:00Z");
+        assert_eq!(read["restorable"], restorable, "{etag}");
+
+        let local = call(
+            &session,
+            "report_section_read",
+            json!({"section": "verdict"}),
+        )
+        .await;
+        assert_eq!(local["data"], Value::Null);
+        assert!(local.get("source").is_none(), "{local}");
+    }
+}
+
+#[tokio::test]
+async fn reading_the_saved_copy_changes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = loaded_in(tmp.path()).await;
+    let path = tmp.path().join(mtui_testreport::uncommitted::FILE_NAME);
+    std::fs::write(&path, b"planted").unwrap();
+    let saved = saved_passed(&session, "\"older\"").await;
+    waiting(&session, &path, Ok(saved), false).await;
+    let before = state(&session, RRID).await;
+
+    call(
+        &session,
+        "report_section_read",
+        json!({"section": "verdict", "source": "uncommitted"}),
+    )
+    .await;
+    call(
+        &session,
+        "report_issue_read",
+        json!({"source": "uncommitted"}),
+    )
+    .await;
+
+    assert_eq!(state(&session, RRID).await, before);
+    let guard = session.session().lock().await;
+    assert!(
+        guard
+            .with_report(RRID, |r| r.base().pending_uncommitted.is_some())
+            .unwrap()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"planted");
+    assert!(
+        !tmp.path()
+            .join(mtui_testreport::uncommitted::LOCK_NAME)
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn an_unchanged_section_reads_as_not_differing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = loaded_in(tmp.path()).await;
+    let saved = saved_passed(&session, "\"older\"").await;
+    waiting(&session, &tmp.path().join("saved"), Ok(saved), false).await;
+
+    let read = call(
+        &session,
+        "report_section_read",
+        json!({"section": "comment", "source": "uncommitted"}),
+    )
+    .await;
+
+    assert_eq!(read["differs"], false, "{read}");
+    assert_eq!(read["differing"], json!(["verdict"]));
+}
+
+#[tokio::test]
+async fn no_saved_copy_refuses_the_uncommitted_source() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = loaded_in(tmp.path()).await;
+
+    for (tool, args) in [
+        (
+            "report_section_read",
+            json!({"section": "verdict", "source": "uncommitted"}),
+        ),
+        ("report_issue_read", json!({"source": "uncommitted"})),
+    ] {
+        let msg = refusal(&session, tool, args).await;
+        assert_eq!(
+            msg,
+            "no uncommitted edits from an earlier run are waiting for \
+             SUSE:Maintenance:46455:423390; the loaded document (source \"local\") is the only copy",
+            "{tool}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_held_copy_is_not_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = loaded_in(tmp.path()).await;
+    let path = tmp.path().join(mtui_testreport::uncommitted::FILE_NAME);
+    let saved = saved_passed(&session, "\"e1\"").await;
+    waiting(&session, &path, Ok(saved), true).await;
+
+    let msg = refusal(
+        &session,
+        "report_section_read",
+        json!({"section": "verdict", "source": "uncommitted"}),
+    )
+    .await;
+
+    assert!(msg.contains("belong to another running mtui"), "{msg}");
+    assert!(msg.contains(&path.display().to_string()), "{msg}");
+    assert!(!msg.contains("PASSED"), "{msg}");
+}
+
+#[tokio::test]
+async fn an_unreadable_copy_refuses_with_its_reason() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = loaded_in(tmp.path()).await;
+    let path = tmp.path().join(mtui_testreport::uncommitted::FILE_NAME);
+    waiting(&session, &path, Err("larger than 8 MiB"), false).await;
+
+    let msg = refusal(
+        &session,
+        "report_issue_read",
+        json!({"issue_id": "bnc#1276308", "source": "uncommitted"}),
+    )
+    .await;
+
+    assert!(msg.contains("larger than 8 MiB"), "{msg}");
+    assert!(msg.contains("discard_authored"), "{msg}");
+}
+
+#[tokio::test]
+async fn saved_issues_list_and_read_with_differs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = loaded_in(tmp.path()).await;
+    session
+        .session()
+        .lock()
+        .await
+        .with_report_mut(RRID, |r| {
+            r.base_mut().document = Some(MAINTENANCE_NEW_ISSUES.parse().unwrap());
+        })
+        .unwrap();
+    let mut saved = saved_passed(&session, "\"older\"").await;
+    let mut issue = saved
+        .document
+        .section(mtui_types::report_document::Section::Issues)
+        .unwrap()["bnc#1276308"]
+        .clone();
+    issue["comment"] = json!("reproduced, fixed");
+    saved.document = saved.document.with_issue("bnc#1276308", issue).unwrap();
+    waiting(&session, &tmp.path().join("saved"), Ok(saved), false).await;
+
+    let list = call(
+        &session,
+        "report_issue_read",
+        json!({"source": "uncommitted"}),
+    )
+    .await;
+    assert_eq!(list["source"], "uncommitted");
+    assert_eq!(list["saved_at"], "2026-12-09T10:00:00Z");
+    let differs: Vec<(String, bool)> = list["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            (
+                i["id"].as_str().unwrap().to_owned(),
+                i["differs"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        differs,
+        [
+            ("bnc#1276308".to_owned(), true),
+            ("bsc#999".to_owned(), false)
+        ]
+    );
+
+    let one = call(
+        &session,
+        "report_issue_read",
+        json!({"issue_id": "bnc#1276308", "source": "uncommitted"}),
+    )
+    .await;
+    assert_eq!(one["issue"]["comment"], "reproduced, fixed", "{one}");
+    assert_eq!(one["differs"], true);
+    let same = call(
+        &session,
+        "report_issue_read",
+        json!({"issue_id": "bsc#999", "source": "uncommitted"}),
+    )
+    .await;
+    assert_eq!(same["differs"], false, "{same}");
+
+    let msg = refusal(
+        &session,
+        "report_issue_read",
+        json!({"issue_id": "bsc#1", "source": "uncommitted"}),
+    )
+    .await;
+    assert_eq!(msg, "no issue \"bsc#1\" in the saved copy");
+}
+
+#[tokio::test]
+async fn an_unknown_source_is_refused() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+
+    let msg = refusal(
+        &session,
+        "report_section_read",
+        json!({"section": "verdict", "source": "server"}),
+    )
+    .await;
+
+    assert_eq!(
+        msg,
+        "`source` must be `local` or `uncommitted` (got \"server\")"
+    );
+}
+
 /// The save runs after the session mutex is released: while it is stuck on
 /// the lock file (a FIFO with no reader), the session can be locked.
 #[cfg(unix)]

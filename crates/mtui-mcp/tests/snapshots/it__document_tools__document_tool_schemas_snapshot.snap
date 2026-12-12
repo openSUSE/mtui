@@ -19,7 +19,7 @@ expression: pretty
     "read_only": true
   },
   {
-    "description": "Read one section of the report document as JSON (`data`). Needs a loaded report document; without one it refuses (run load_template or regenerate). Pass `template=<rrid>` to target a specific loaded template; required when more than one is loaded.",
+    "description": "Read one section of the report document as JSON (`data`). `source: \"uncommitted\"` reads the edits an earlier run saved instead (see load_template's notice), with `differs` against the loaded document, so they can be re-applied after `discard_authored`; it refuses when none is waiting. Needs a loaded report document; without one it refuses (run load_template or regenerate). Pass `template=<rrid>` to target a specific loaded template; required when more than one is loaded.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -35,6 +35,15 @@ expression: pretty
             "new_issues",
             "testing",
             "review"
+          ],
+          "type": "string"
+        },
+        "source": {
+          "default": "local",
+          "description": "`local`: the loaded document. `uncommitted`: the copy an earlier run saved, while load_template reports one waiting; read-only.",
+          "enum": [
+            "local",
+            "uncommitted"
           ],
           "type": "string"
         },
@@ -238,12 +247,21 @@ expression: pretty
     "read_only": false
   },
   {
-    "description": "Without `issue_id`, list the report's issues (`id`, `title`, `status`, `severity`, `new` — true for a tester-filed bug); with it, read that issue in full. Needs a loaded report document; without one it refuses (run load_template or regenerate). Pass `template=<rrid>` to target a specific loaded template; required when more than one is loaded.",
+    "description": "Without `issue_id`, list the report's issues (`id`, `title`, `status`, `severity`, `new` — true for a tester-filed bug); with it, read that issue in full. `source: \"uncommitted\"` reads the edits an earlier run saved instead (see load_template's notice), with `differs` against the loaded document, so they can be re-applied after `discard_authored`; it refuses when none is waiting. Needs a loaded report document; without one it refuses (run load_template or regenerate). Pass `template=<rrid>` to target a specific loaded template; required when more than one is loaded.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
         "issue_id": {
           "description": "Issue key such as `bsc#1234567`; omit to list all.",
+          "type": "string"
+        },
+        "source": {
+          "default": "local",
+          "description": "`local`: the loaded document. `uncommitted`: the copy an earlier run saved, while load_template reports one waiting; read-only.",
+          "enum": [
+            "local",
+            "uncommitted"
+          ],
           "type": "string"
         },
         "template": {

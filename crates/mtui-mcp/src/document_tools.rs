@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use mtui_config::Config;
 use mtui_core::ReportAccess;
 use mtui_datasources::teregen::{ArtifactEntry, TeregenV2, TeregenV2Error};
-use mtui_testreport::{SaveError, SaveJob, TestReportBase};
+use mtui_testreport::{PendingEdits, RestoreError, SaveError, SaveJob, SavedEdits, TestReportBase};
 use mtui_types::report_document::patch::{self, Seams, Selector};
 use mtui_types::report_document::{Section, SectionWriteError, policy};
 use mtui_types::sanitize::{MESSAGE_LIMIT, POINTER_LIMIT, QUOTE_LIMIT, one_line};
@@ -37,6 +37,10 @@ use crate::transfer_tools::resolve_rrid;
 
 const DOCUMENT_NOTE: &str =
     "Needs a loaded report document; without one it refuses (run load_template or regenerate).";
+
+const UNCOMMITTED_NOTE: &str = "`source: \"uncommitted\"` reads the edits an earlier run saved instead \
+     (see load_template's notice), with `differs` against the loaded document, so they can be \
+     re-applied after `discard_authored`; it refuses when none is waiting.";
 
 const WRITE_NOTE: &str = "Validated against the report schema locally, refused with the offending pointers, \
      applied to the loaded report, and saved to disk beside it so it survives a restart; `commit` \
@@ -80,6 +84,14 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
         })
     };
     let issue_id_prop = |what: &str| json!({ "type": "string", "description": what });
+    let source_prop = || {
+        json!({
+            "type": "string",
+            "enum": ["local", "uncommitted"],
+            "default": "local",
+            "description": "`local`: the loaded document. `uncommitted`: the copy an earlier run saved, while load_template reports one waiting; read-only.",
+        })
+    };
     let value_prop = |what: &str, types: Value| {
         let mut prop = types;
         prop["description"] = json!(what);
@@ -101,7 +113,8 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
     let section_read = ToolDescriptor {
         name: "report_section_read".to_owned(),
         description: format!(
-            "Read one section of the report document as JSON (`data`). {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
+            "Read one section of the report document as JSON (`data`). {UNCOMMITTED_NOTE} \
+             {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
         ),
         input_schema: schema(
             vec![
@@ -109,6 +122,7 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
                     "section",
                     section_prop(Section::ALL.to_vec(), "Section to read."),
                 ),
+                ("source", source_prop()),
                 ("template", template_prop()),
             ],
             &["section"],
@@ -340,7 +354,8 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
         name: "report_issue_read".to_owned(),
         description: format!(
             "Without `issue_id`, list the report's issues (`id`, `title`, `status`, \
-             `severity`, `new` — true for a tester-filed bug); with it, read that issue in full. {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
+             `severity`, `new` — true for a tester-filed bug); with it, read that issue in full. \
+             {UNCOMMITTED_NOTE} {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
         ),
         input_schema: schema(
             vec![
@@ -348,6 +363,7 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
                     "issue_id",
                     issue_id_prop("Issue key such as `bsc#1234567`; omit to list all."),
                 ),
+                ("source", source_prop()),
                 ("template", template_prop()),
             ],
             &[],
@@ -564,13 +580,18 @@ async fn dispatch_document_tool_inner(
         "report_sections" => report_sections(session, template, ran_under).await?,
         "report_section_read" => {
             let section = section_arg(kwargs)?;
-            let out = report_section_read(session, section, template, ran_under).await?;
-            elide_to_fit(
-                out,
-                "data",
-                &format!("/{section}"),
-                session.max_output_bytes(),
-            )
+            let source = source_arg(kwargs)?;
+            let out = report_section_read(session, section, source, template, ran_under).await?;
+            // Stubs name pointers report_field_read resolves in the loaded document.
+            match source {
+                Source::Local => elide_to_fit(
+                    out,
+                    "data",
+                    &format!("/{section}"),
+                    session.max_output_bytes(),
+                ),
+                Source::Uncommitted => out,
+            }
         }
         "report_section_write" => {
             let section = section_arg(kwargs)?;
@@ -635,12 +656,13 @@ async fn dispatch_document_tool_inner(
         }
         "report_issue_read" => {
             let issue_id = opt_str(kwargs, "issue_id")?;
-            let out = report_issue_read(session, issue_id, template, ran_under).await?;
-            match issue_id {
-                Some(id) => {
+            let source = source_arg(kwargs)?;
+            let out = report_issue_read(session, issue_id, source, template, ran_under).await?;
+            match (issue_id, source) {
+                (Some(id), Source::Local) => {
                     elide_to_fit(out, "issue", &issue_pointer(id), session.max_output_bytes())
                 }
-                None => out,
+                _ => out,
             }
         }
         "report_issue_write" => {
@@ -693,6 +715,49 @@ pub(crate) fn uint_arg(
             one_line(&other.to_string(), Some(QUOTE_LIMIT))
         ))),
     }
+}
+
+/// Which copy of the document a read serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// The loaded document.
+    Local,
+    /// The copy an earlier run saved, still waiting.
+    Uncommitted,
+}
+
+fn source_arg(kwargs: &Map<String, Value>) -> Result<Source, McpCommandError> {
+    match opt_str(kwargs, "source")? {
+        None | Some("local") => Ok(Source::Local),
+        Some("uncommitted") => Ok(Source::Uncommitted),
+        Some(other) => Err(refuse(format!(
+            "`source` must be `local` or `uncommitted` (got {other:?})"
+        ))),
+    }
+}
+
+/// The waiting saved copy of `id`'s report, as load_template checked it.
+fn saved_for_read<'a>(
+    base: &'a TestReportBase,
+    id: &str,
+) -> Result<(&'a PendingEdits, &'a SavedEdits), McpCommandError> {
+    base.pending_saved().map_err(|e| match e {
+        RestoreError::NothingSaved => refuse(format!(
+            "no uncommitted edits from an earlier run are waiting for {id}; the loaded \
+             document (source \"local\") is the only copy"
+        )),
+        RestoreError::Held(path) => refuse(format!(
+            "the uncommitted edits in {} belong to another running mtui; read them from that mtui",
+            path.display()
+        )),
+        RestoreError::Unreadable { path, reason } => refuse(format!(
+            "the saved edits in {} cannot be read: {}; load_template with discard_authored \
+             deletes them",
+            path.display(),
+            one_line(&reason, Some(200))
+        )),
+        e @ (RestoreError::BaseChanged | RestoreError::Refused(_)) => refuse(e.to_string()),
+    })
 }
 
 pub(crate) fn section_arg(kwargs: &Map<String, Value>) -> Result<Section, McpCommandError> {
@@ -1101,52 +1166,106 @@ async fn report_sections(
 async fn report_section_read(
     session: &McpSession,
     section: Section,
+    source: Source,
     template: Option<&str>,
     ran_under: Option<&ScopeSlot>,
 ) -> Result<Value, McpCommandError> {
     read_base(session, template, ran_under, |base| {
         let doc = base.document.as_ref().ok_or_else(no_document)?;
-        let data = doc
-            .section(section)
-            .ok_or_else(|| refuse(format!("section {section} is not present in this report")))?;
-        Ok(json!({ "id": doc.id, "section": section.as_str(), "data": data }))
+        if source == Source::Local {
+            let data = doc.section(section).ok_or_else(|| {
+                refuse(format!("section {section} is not present in this report"))
+            })?;
+            return Ok(json!({ "id": doc.id, "section": section.as_str(), "data": data }));
+        }
+        let (pending, saved) = saved_for_read(base, &doc.id)?;
+        let data = saved.document.section(section).ok_or_else(|| {
+            refuse(format!(
+                "section {section} is not present in the saved copy"
+            ))
+        })?;
+        Ok(json!({
+            "id": doc.id,
+            "section": section.as_str(),
+            "source": "uncommitted",
+            "differs": doc.section(section).as_ref() != Some(&data),
+            "data": data,
+            "differing": pending.sections_differing(doc),
+            "saved_at": one_line(&saved.saved_at, Some(64)),
+            "restorable": pending.base_matches(base.document_etag.as_deref()),
+        }))
     })
     .await
+}
+
+/// The `report_issue_read` listing entry of each issue in `issues`.
+fn issue_index(issues: &Value) -> impl Iterator<Item = (&String, Value)> {
+    issues.as_object().into_iter().flatten().map(|(id, issue)| {
+        let entry = json!({
+            "id": id,
+            "title": issue.get("title").unwrap_or(&Value::Null),
+            "status": issue.get("status").unwrap_or(&Value::Null),
+            "severity": issue.get("severity").unwrap_or(&Value::Null),
+            "new": issue.get("new").unwrap_or(&Value::Null),
+        });
+        (id, entry)
+    })
 }
 
 async fn report_issue_read(
     session: &McpSession,
     issue_id: Option<&str>,
+    source: Source,
     template: Option<&str>,
     ran_under: Option<&ScopeSlot>,
 ) -> Result<Value, McpCommandError> {
     read_base(session, template, ran_under, |base| {
         let doc = base.document.as_ref().ok_or_else(no_document)?;
         let issues = doc.section(Section::Issues).unwrap_or(Value::Null);
+        if source == Source::Local {
+            let Some(issue_id) = issue_id else {
+                let index: Vec<Value> = issue_index(&issues).map(|(_, entry)| entry).collect();
+                return Ok(json!({ "id": doc.id, "issues": index }));
+            };
+            let issue = issues.get(issue_id).ok_or_else(|| {
+                refuse(format!(
+                    "no issue {:?} in this report",
+                    one_line(issue_id, Some(QUOTE_LIMIT))
+                ))
+            })?;
+            return Ok(json!({ "id": doc.id, "issue_id": issue_id, "issue": issue }));
+        }
+        let (_, saved) = saved_for_read(base, &doc.id)?;
+        let saved_issues = saved
+            .document
+            .section(Section::Issues)
+            .unwrap_or(Value::Null);
+        let saved_at = one_line(&saved.saved_at, Some(64));
         let Some(issue_id) = issue_id else {
-            let index: Vec<Value> = issues
-                .as_object()
-                .into_iter()
-                .flatten()
-                .map(|(id, issue)| {
-                    json!({
-                        "id": id,
-                        "title": issue.get("title").unwrap_or(&Value::Null),
-                        "status": issue.get("status").unwrap_or(&Value::Null),
-                        "severity": issue.get("severity").unwrap_or(&Value::Null),
-                        "new": issue.get("new").unwrap_or(&Value::Null),
-                    })
+            let index: Vec<Value> = issue_index(&saved_issues)
+                .map(|(id, mut entry)| {
+                    entry["differs"] = json!(issues.get(id) != saved_issues.get(id));
+                    entry
                 })
                 .collect();
-            return Ok(json!({ "id": doc.id, "issues": index }));
+            return Ok(json!({
+                "id": doc.id,
+                "source": "uncommitted",
+                "saved_at": saved_at,
+                "issues": index,
+            }));
         };
-        let issue = issues.get(issue_id).ok_or_else(|| {
-            refuse(format!(
-                "no issue {:?} in this report",
-                one_line(issue_id, Some(QUOTE_LIMIT))
-            ))
-        })?;
-        Ok(json!({ "id": doc.id, "issue_id": issue_id, "issue": issue }))
+        let issue = saved_issues
+            .get(issue_id)
+            .ok_or_else(|| refuse(format!("no issue {issue_id:?} in the saved copy")))?;
+        Ok(json!({
+            "id": doc.id,
+            "issue_id": issue_id,
+            "source": "uncommitted",
+            "issue": issue,
+            "differs": issues.get(issue_id) != Some(issue),
+            "saved_at": saved_at,
+        }))
     })
     .await
 }
