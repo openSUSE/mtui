@@ -6,7 +6,7 @@ use clap::{Arg, ArgAction, ArgMatches};
 use mtui_datasources::teregen::{ArtifactStored, TeregenV2};
 use mtui_testreport::{RevisionError, collect_artifacts, upload_current};
 use mtui_types::report_document::check::{Finding, FindingCode, Tally};
-use mtui_types::report_document::{ReportDocument, Req, Unmodelled, policy};
+use mtui_types::report_document::{ReportDocument, Req, Unmodelled, control, policy};
 
 use super::apicall::teregen_v2_writer;
 use super::report_check::{ReportCheckError, local_findings};
@@ -178,10 +178,11 @@ pub(crate) struct UploadSummary {
 /// Uploads the loaded document and every local artifact, printing the
 /// "document stored", per-artifact and "skipped" lines. A document failure is
 /// an `Err`, and so are a report schema that drifted from this build's, an
-/// unreadable document with a schema addition or an unchecked schema, and a
-/// comment field holding an unexpanded `{{log:` reference, refused before
-/// anything is sent; an artifact failure is only counted, so every artifact is still
-/// attempted.
+/// unreadable document with a schema addition or an unchecked schema, a
+/// comment field holding an unexpanded `{{log:` reference, and a
+/// tester-writable field holding a C0 control character other than tab,
+/// newline and carriage return, refused before anything is sent; an artifact
+/// failure is only counted, so every artifact is still attempted.
 pub(crate) async fn upload_and_report(
     session: &mut Session,
     client: &TeregenV2,
@@ -212,6 +213,31 @@ pub(crate) async fn upload_and_report(
             "{} holds an unexpanded `{{{{log:` reference; remove it, or on MCP rewrite the \
              field with report_field_write, which expands the references it is sent",
             one_line(&pointer, Some(200))
+        )));
+    }
+    let controls: Vec<control::ControlChar> = session
+        .metadata()
+        .base()
+        .document
+        .as_ref()
+        .and_then(|doc| serde_json::to_value(doc).ok())
+        .map(|value| control::in_document(&value))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|found| found.owner == control::Owner::Tester)
+        .map(|found| found.at)
+        .collect();
+    if let Some(first) = controls.first() {
+        let more = match controls.len() {
+            1 => String::new(),
+            n => format!(" ({n} fields hold one; report_check lists each)"),
+        };
+        return Err(CommandError::Other(format!(
+            "{} is a control character, which makes the report unreadable on TeReGen, so \
+             nothing was sent{more}; remove it with the `edit` editor, or on MCP with \
+             report_field_write (report_section_write where that refuses the field, \
+             report_new_issue_write for a bug you filed). The edits stay saved",
+            one_line(&first.to_string(), Some(200))
         )));
     }
     let report_wd = session
@@ -368,6 +394,13 @@ pub(crate) fn prepare_reviewer(
     if name.is_empty() {
         return Err(CommandError::Other(format!(
             "reviewer must be a non-empty string; not {}",
+            action.gerund()
+        )));
+    }
+    if let Some(c) = name.chars().find(|c| control::is_refused(*c)) {
+        return Err(CommandError::Other(format!(
+            "--reviewer holds U+{:04X}, a control character the report cannot hold; not {}",
+            u32::from(c),
             action.gerund()
         )));
     }
@@ -774,6 +807,124 @@ mod tests {
                 if m == "/comment holds an unexpanded `{{log:` reference; remove it, or on \
                          MCP rewrite the field with report_field_write, which expands the \
                          references it is sent"),
+            "{err:?}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// A C0 control in tester-writable text refuses the commit before
+    /// anything is sent, keeping the document and the dirty flag.
+    /// Mutation caught: removing the gate sends the PUT.
+    #[tokio::test]
+    async fn document_path_control_character_sends_nothing() {
+        let server = MockServer::start().await;
+        let (_dir, store_file) = store_path();
+        mount_auth_success(&server).await;
+        let doc_id = "SUSE:Maintenance:1:1";
+        let nul = char::from_u32(0).unwrap();
+        let mut doc = minimal_document(doc_id);
+        Mock::given(method("PUT"))
+            .and(wpath(format!("/reports/{doc_id}")))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .set_body_string(serde_json::to_string(&doc).unwrap())
+                    .insert_header("etag", "\"fresh\""),
+            )
+            .mount(&server)
+            .await;
+        doc.comment = Req(Some(format!("a{nul}b")));
+        let (mut session, _buf) = session_with_hosts(doc_id, &["h1"], "ok");
+        let _tmp = set_bare_report_wd(&mut session);
+        let base = session.metadata_mut().base_mut();
+        base.document = Some(doc);
+        base.document_etag = Some("\"x\"".to_owned());
+        base.document_dirty = true;
+        let before = base.document.clone();
+
+        let client = teregen_v2_client(&server, store_file);
+        let err = commit_document(&mut session, &client).await.unwrap_err();
+
+        assert!(
+            matches!(&err, CommandError::Other(m) if m == "/comment line 1: U+0000 is a control character, which makes the report unreadable on TeReGen, so nothing was sent; remove it with the `edit` editor, or on MCP with report_field_write (report_section_write where that refuses the field, report_new_issue_write for a bug you filed). The edits stay saved"),
+            "{err:?}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert_eq!(session.metadata().base().document, before);
+        assert!(session.metadata().base().document_dirty);
+    }
+
+    /// A C0 control in pipeline-owned text does not stop the upload: no mtui
+    /// write can change that text. Mutations caught: gating on every control
+    /// refuses the commit; classifying the issue title as tester-owned does.
+    #[tokio::test]
+    async fn a_control_in_pipeline_text_uploads() {
+        let server = MockServer::start().await;
+        let (_dir, store_file) = store_path();
+        mount_auth_success(&server).await;
+        let doc_id = "SUSE:Maintenance:1:1";
+        let nul = char::from_u32(0).unwrap();
+        let esc = char::from_u32(0x1b).unwrap();
+        let mut raw = serde_json::to_value(minimal_document(doc_id)).unwrap();
+        raw["update"]["patches"][0]["title"] = serde_json::json!(format!("fix{esc}[31m parsing"));
+        raw["issues"]["bsc#1"] = serde_json::json!({"title": format!("crash on {nul}"), "severity": "major", "status": null, "reproducer": null, "comment": null});
+        let doc: ReportDocument = serde_json::from_value(raw).unwrap();
+        Mock::given(method("PUT"))
+            .and(wpath(format!("/reports/{doc_id}")))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .set_body_string(serde_json::to_string(&doc).unwrap())
+                    .insert_header("etag", "\"fresh\""),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (mut session, buf) = session_with_hosts(doc_id, &["h1"], "ok");
+        let _tmp = set_bare_report_wd(&mut session);
+        let base = session.metadata_mut().base_mut();
+        base.document = Some(doc);
+        base.document_etag = Some("\"x\"".to_owned());
+
+        let client = teregen_v2_client(&server, store_file);
+        commit_document(&mut session, &client).await.unwrap();
+
+        let sent = server.received_requests().await.unwrap();
+        let puts: Vec<_> = sent
+            .iter()
+            .filter(|r| r.method.as_str() == "PUT" && r.url.path() == format!("/reports/{doc_id}"))
+            .collect();
+        assert_eq!(puts.len(), 1);
+        assert!(
+            !buf.contents().contains("is a control character"),
+            "{}",
+            buf.contents()
+        );
+    }
+
+    /// A filed bug's control is named once, by its `new_issues` pointer: the
+    /// mirrored `/issues` copy is the same text. Mutation caught: no dedupe
+    /// in the gate names `/issues/bsc#999/comment` first.
+    #[tokio::test]
+    async fn a_filed_bugs_control_is_named_by_its_new_issues_pointer() {
+        let server = MockServer::start().await;
+        let (_dir, store_file) = store_path();
+        mount_auth_success(&server).await;
+        let doc_id = "SUSE:Maintenance:1:1";
+        let nul = char::from_u32(0).unwrap();
+        let mut raw = serde_json::to_value(minimal_document(doc_id)).unwrap();
+        raw["issues"]["bsc#999"] = serde_json::json!({"title": "regression in foo", "new": true, "status": null, "reproducer": null, "comment": format!("c{nul}")});
+        raw["new_issues"] = serde_json::json!([{"id": "bsc#999", "title": "regression in foo", "comment": format!("c{nul}")}]);
+        let doc: ReportDocument = serde_json::from_value(raw).unwrap();
+        let (mut session, _buf) = session_with_hosts(doc_id, &["h1"], "ok");
+        let _tmp = set_bare_report_wd(&mut session);
+        let base = session.metadata_mut().base_mut();
+        base.document = Some(doc);
+        base.document_etag = Some("\"x\"".to_owned());
+
+        let client = teregen_v2_client(&server, store_file);
+        let err = commit_document(&mut session, &client).await.unwrap_err();
+
+        assert!(
+            matches!(&err, CommandError::Other(m) if m.starts_with("/new_issues/0/comment line 1: U+0000 is a control character") && !m.contains("report_check lists each")),
             "{err:?}"
         );
         assert!(server.received_requests().await.unwrap().is_empty());
@@ -1558,6 +1709,57 @@ mod tests {
                 path_.display()
             );
             assert!(buf.contents().contains(&want), "{}", buf.contents());
+        }
+
+        /// A C0 control in tester text refuses the commit before anything is
+        /// sent, keeping the saved edits. Mutations caught: gating after
+        /// `upload_current`, or clearing the saved copy on refusal.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_control_character_refuses_the_commit_and_keeps_the_saved_edits() {
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
+            let nul = char::from_u32(0).unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            let server = serving().await;
+            let (mut session, _buf) = session_in(tmp.path(), &server);
+            load(&mut session, &[]).await.unwrap();
+            session
+                .with_report_mut(RRID, |r| {
+                    let base = r.base_mut();
+                    let mut v = serde_json::to_value(base.document.as_ref().unwrap()).unwrap();
+                    v["comment"] = serde_json::json!(format!("a{nul}b"));
+                    base.document = Some(serde_json::from_value(v).unwrap());
+                    base.mark_document_authored(&["/comment"]).expect("saved");
+                })
+                .unwrap();
+            let (_store, store_file) = store_path();
+            mount_auth_success(&server).await;
+            let client = teregen_v2_client(&server, store_file);
+
+            let err = match crate::commands::commit::upload_and_report(&mut session, &client).await
+            {
+                Ok(_) => panic!("a control must refuse the commit"),
+                Err(err) => err,
+            };
+            assert!(err.to_string().contains("control character"), "{err:?}");
+
+            let path_ = saved_file(tmp.path());
+            assert!(path_.exists());
+            let saved: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path_).unwrap()).unwrap();
+            assert_eq!(
+                saved["document"],
+                serde_json::to_value(document(&session)).unwrap()
+            );
+            assert_eq!(session.document_dirty(RRID), Some(true));
+            assert!(
+                server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|r| r.method.as_str() != "PUT")
+            );
         }
     }
 }

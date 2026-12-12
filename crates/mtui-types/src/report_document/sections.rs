@@ -18,7 +18,9 @@ use crate::sanitize::{MESSAGE_LIMIT, POINTER_LIMIT, QUOTE_LIMIT, one_line, one_l
 
 use super::{
     DocumentError, Issue, IssueKey, IssueKeyParseError, NewIssue, NotAFiledBugId, ReportDocument,
-    Req, dropped_pointers, policy, project_new_issues,
+    Req,
+    control::{self, ControlChar},
+    dropped_pointers, policy, project_new_issues,
 };
 
 /// A top-level section of the report document.
@@ -179,6 +181,11 @@ pub enum SectionWriteError {
         pointer: String,
         reason: FieldRefusal,
     },
+    #[error(
+        "{0} is a control character, which makes the report unreadable on TeReGen; \
+         text may hold tab, newline and carriage return, no other C0 control"
+    )]
+    ControlCharacter(ControlChar),
 }
 
 /// Why [`ReportDocument::with_field`] refused a pointer before validating.
@@ -308,7 +315,9 @@ impl ReportDocument {
     ///
     /// Refused when the section is read-only or absent, when an `issues`
     /// write adds or drops a key, when the candidate no longer parses as a
-    /// [`ReportDocument`], or when it carries keys the schema drops.
+    /// [`ReportDocument`], when it carries keys the schema drops, or when it
+    /// newly writes a C0 control character other than tab, newline or carriage
+    /// return.
     pub fn with_section(&self, section: Section, value: Value) -> Result<Self, SectionWriteError> {
         if !section.is_tester_writable() {
             return Err(SectionWriteError::ReadOnly(section));
@@ -322,6 +331,11 @@ impl ReportDocument {
         };
         if section == Section::Issues {
             check_issue_keys(current, &value)?;
+        }
+        if let Some(found) =
+            control::first_written(&value, Some(current), &format!("/{}", section.as_str()))
+        {
+            return Err(SectionWriteError::ControlCharacter(found));
         }
         map.insert(section.as_str().to_owned(), value);
         let mut document = validated(candidate)?;
@@ -351,6 +365,10 @@ impl ReportDocument {
         }
         let mut candidate = self.to_value();
         if let Some(issues) = candidate.get_mut("issues").and_then(Value::as_object_mut) {
+            let at = format!("/issues/{}", super::escape_token(key.as_str()));
+            if let Some(found) = control::first_written(&value, issues.get(key.as_str()), &at) {
+                return Err(SectionWriteError::ControlCharacter(found));
+            }
             issues.insert(key.as_str().to_owned(), value);
         }
         let mut document = validated(candidate)?;
@@ -366,9 +384,10 @@ impl ReportDocument {
     ///
     /// # Errors
     ///
-    /// Refused when `issue_id` is malformed or names a pipeline issue, or when
+    /// Refused when `issue_id` is malformed or names a pipeline issue, when
     /// it would file a new bug under an id that fails
-    /// [`IssueKey::check_filable`].
+    /// [`IssueKey::check_filable`], or when it newly writes a C0 control
+    /// character other than tab, newline or carriage return.
     pub fn with_new_issue(
         &self,
         issue_id: &str,
@@ -377,6 +396,15 @@ impl ReportDocument {
     ) -> Result<Self, SectionWriteError> {
         let key: IssueKey = issue_id.parse()?;
         let comment = Req(comment.filter(|c| !c.is_empty()).map(str::to_owned));
+        let at = format!("/issues/{}", super::escape_token(key.as_str()));
+        let stored = self
+            .issues
+            .get(&key)
+            .map(|i| serde_json::json!({"title": &i.title, "comment": i.comment.as_deref()}));
+        let written = serde_json::json!({"title": title, "comment": comment.as_deref()});
+        if let Some(found) = control::first_written(&written, stored.as_ref(), &at) {
+            return Err(SectionWriteError::ControlCharacter(found));
+        }
         let mut document = self.clone();
         match document.issues.get_mut(&key) {
             Some(issue) if issue.new != Some(true) => {
@@ -1069,7 +1097,7 @@ mod tests {
     #[test]
     fn dropped_keys_are_cleaned_and_counted() {
         let mut people = section_of(&doc(MAINTENANCE_OBS), Section::People);
-        people["reviewer"]["\u{1b}[2Jbad\nkey"] = json!(1);
+        people["reviewer"]["b\u{9b}2Jad\nkey"] = json!(1);
         for i in 0..11 {
             people["reviewer"][format!("k{i:02}")] = json!(1);
         }
@@ -1081,6 +1109,29 @@ mod tests {
         assert_one_clean_line(&text);
         assert!(text.contains("/people/reviewer/bad key"), "{text}");
         assert!(text.ends_with(", and 2 more"), "{text}");
+    }
+
+    /// Mutation caught: the control refusal printing its pointer raw.
+    #[test]
+    fn a_control_refusal_keeps_the_pointer_on_one_bounded_line() {
+        let mut people = section_of(&doc(MAINTENANCE_OBS), Section::People);
+        let key = format!("\u{1b}[2Jbad\nkey{}", "x".repeat(5000));
+        people["reviewer"][key.as_str()] = json!(1);
+        let err = doc(MAINTENANCE_OBS)
+            .with_section(Section::People, people)
+            .unwrap_err();
+        assert!(
+            matches!(err, SectionWriteError::ControlCharacter(_)),
+            "{err}"
+        );
+        let text = err.to_string();
+        assert_one_clean_line(&text);
+        assert!(
+            text.starts_with("/people/reviewer/\\x1b[2Jbad key"),
+            "{text}"
+        );
+        assert!(text.contains(MARK), "{text}");
+        assert!(text.len() < 600, "{}", text.len());
     }
 
     #[test]
@@ -1520,5 +1571,72 @@ mod tests {
         });
         let doc: ReportDocument = serde_json::from_value(value).unwrap();
         assert!(doc.has_tester_content());
+    }
+
+    fn ctl(n: u32) -> char {
+        char::from_u32(n).unwrap()
+    }
+
+    #[test]
+    fn every_writer_refuses_a_new_control_naming_pointer_line_and_code_point() {
+        let obs = doc(MAINTENANCE_OBS);
+        let nul = ctl(0);
+        let esc = ctl(0x1b);
+        let bel = ctl(7);
+
+        let err = obs
+            .with_field("/issues/bnc#1276308/comment", json!(format!("a{nul}b")))
+            .unwrap_err();
+        assert!(
+            matches!(&err, SectionWriteError::ControlCharacter(c)
+                if c.pointer == "/issues/bnc#1276308/comment" && c.line == 1 && c.ch == nul),
+            "{err:?}"
+        );
+        assert!(!err.to_string().contains(nul));
+
+        let err = obs
+            .with_section(Section::Comment, json!(format!("ok\n{esc}[31m")))
+            .unwrap_err();
+        assert!(
+            matches!(&err, SectionWriteError::ControlCharacter(c)
+                if c.pointer == "/comment" && c.line == 2 && c.ch == esc),
+            "{err:?}"
+        );
+
+        let mut issue = section_of(&obs, Section::Issues)["bnc#1276308"].clone();
+        issue["comment"] = json!(format!("x{bel}"));
+        let err = obs.with_issue("bnc#1276308", issue).unwrap_err();
+        assert!(
+            matches!(&err, SectionWriteError::ControlCharacter(c)
+                if c.pointer == "/issues/bnc#1276308/comment" && c.line == 1 && c.ch == bel),
+            "{err:?}"
+        );
+
+        let err = obs
+            .with_new_issue("bsc#1234567", &format!("t{nul}"), None)
+            .unwrap_err();
+        assert!(
+            matches!(&err, SectionWriteError::ControlCharacter(c)
+                if c.pointer == "/issues/bsc#1234567/title" && c.line == 1 && c.ch == nul),
+            "{err:?}"
+        );
+
+        obs.with_field("/issues/bnc#1276308/comment", json!("a\tb\r\nc"))
+            .expect("tab, LF and CR stay writable");
+    }
+
+    #[test]
+    fn a_stored_control_does_not_block_other_writes_and_can_be_removed() {
+        let nul = ctl(0);
+        let mut raw: Value = serde_json::from_str(MAINTENANCE_OBS).unwrap();
+        raw["issues"]["bnc#1276308"]["comment"] = json!(format!("bad{nul}"));
+        let dirty: ReportDocument = serde_json::from_value(raw).unwrap();
+        dirty
+            .with_field("/issues/bnc#1276308/reproducer", json!(true))
+            .expect("an unrelated write still passes");
+        let fixed = dirty
+            .with_field("/issues/bnc#1276308/comment", json!("fixed"))
+            .expect("removing the control passes");
+        assert!(!serde_json::to_string(&fixed).unwrap().contains(nul));
     }
 }

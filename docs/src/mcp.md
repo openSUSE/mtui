@@ -1240,7 +1240,10 @@ and nothing is written there.
   under any workflow, `review` on a maintenance or SLFO report, which the
   schema requires and only a PI report lacks),
   `contradiction` (a `PASSED` report over a `FAILED` install or regression
-  verdict) and `reject-reason` (a `FAILED` report with no comment). Warnings:
+  verdict), `reject-reason` (a `FAILED` report with no comment) and
+  `control-character` (tester-writable text holding a C0 control other than
+  tab, newline and carriage return, which TeReGen cannot read back; one per
+  string, a bug you filed named by its `new_issues` pointer). Warnings:
   `install-row` (a row whose verdict is not `PASSED`, that lists no package,
   changes no version or loses a package), `export-only` (a regression comment
   holding only the kernel export's block), `openqa-running` (one finding for
@@ -1252,7 +1255,10 @@ and nothing is written there.
   `testing.install.checks` row and no tester-written field names: a string
   the report editor lets the tester edit, such as a comment, or the title of
   an issue the tester filed; a name counts as a whole word, ignoring case,
-  and a short name without a dot matches the full name it begins). Rows and
+  and a short name without a dot matches the full name it begins),
+  `pipeline-control-character` (the same in pipeline-owned text, such as
+  `update` or an issue title, which no mtui write changes: report it to
+  TeReGen; it blocks neither `commit` nor `approve`). Rows and
   names are read, not judged: a mention in any comment accounts for the
   host. The `server` copy cannot see those logs, so with `source: "server"`
   on the manual workflow the reply lists `host-unaccounted` in
@@ -1422,7 +1428,10 @@ and nothing is written there.
   that line. Warnings and notes alone keep it successful. `commit` and
   `export` print the local copy's count as `report_check: <n> errors, <m>
   warnings` (or `report_check: could not run (<why>)`) and succeed whatever
-  it counts; `export` counts the document as it exported it. `approve`'s
+  it counts — except that `commit` first refuses a copy whose
+  tester-writable text holds a C0 control other than tab, newline and
+  carriage return, and sends nothing; `export` counts the document as it
+  exported it. `approve`'s
   `[report] approve_check` gate reads the server copy with its own check and
   is unchanged by these rules: none of them, `log-mismatch`,
   `unreferenced-evidence`, `rollback-incomplete` and `reproducer-unshown`
@@ -1832,7 +1841,9 @@ each cut host resumes at with `-t`/`--offset`. Narrow a large log with
   mtui's statement of exit code, runtime and start time. Without a trim, stdout and stderr are
   the recorded bytes, plus a final newline where one is missing; a trim
   cuts stdout only and writes a `[... <n> lines cut by mtui ...]` line
-  wherever it cut. The fence is one
+  wherever it cut. A C0 control other than tab, newline and carriage return,
+  in the command, stdout or stderr, is shown as `\xNN` (`\x00` for NUL), and
+  `report_check` compares the block the same way. The fence is one
   backtick longer than any backtick run in the entry, so the output cannot
   close it. A successful zypper dry run's XML, which `show_log` omits, is
   quoted in full; trim it.
@@ -1857,7 +1868,14 @@ each cut host resumes at with `-t`/`--offset`. Narrow a large log with
 - The REPL `edit` editor does not expand references, and refuses to save
   one typed into a field, naming it. `commit`, and the uploads of
   `approve --reviewer` and `request_review`, refuse a document whose comment
-  field still holds `{{log:`, naming its pointer, and send nothing.
+  field still holds `{{log:`, naming its pointer, and send nothing. `commit`
+  and those uploads also refuse a document whose tester-writable text holds
+  a C0 control other than tab, newline and carriage return, naming its
+  pointer, line and code point, send nothing and keep the saved edits; one
+  in pipeline-owned text does not stop them. Ownership follows the report's
+  sections rather than who wrote the text: pipeline pre-filled text in a
+  tester-writable section (such as `testing.openqa` or `review`) still
+  counts as tester text and is fixed with a section write that drops it.
 - The write is refused, naming the reference or the pointer, and nothing is
   written when any reference does not resolve: a `{{log:` outside a comment
   field (a title, a name or a fixed word, `report_new_issue_write`'s `title`
@@ -1935,7 +1953,10 @@ Replaces one tester section with `value`.
 - The whole candidate document is re-parsed against the typed schema, and a
   value carrying a key the schema would drop (an unknown key in a closed
   object, or `null` on an optional field) is refused. A refusal lists the
-  offending pointers and leaves the report untouched. String patterns and
+  offending pointers and leaves the report untouched. Text that newly holds
+  a C0 control other than tab, newline and carriage return is refused,
+  naming its pointer, line and code point (`/comment line 1: U+0000`); text
+  sent back as stored is not judged. String patterns and
   array minimums are **not** checked locally, so the server can still refuse
   at `commit`.
 - A write changes local state only and marks the report dirty; `commit`
@@ -2097,7 +2118,10 @@ report_field_patch pointer=/testing/regression/comment old_text="n/a" new_text="
   neighbouring text does not already end the line.
 - The field must be one `report_field_write` accepts, and the patched
   document is validated the same way. Takes `if_revision` like
-  `report_section_write`, and the reply carries `revision`.
+  `report_section_write`, and the reply carries `revision`. The patched field
+  is judged whole: one holding a C0 control other than tab, newline and
+  carriage return is refused, even a control stored before, until a patch
+  takes it out.
 - Returns `{ "id", "pointer", "section", "dirty": true, "replaced",
   "at_lines", "size", "total_lines", "blocks_removed", "blocks_added" }`:
   `at_lines` is the line of the new text where each replacement starts (the

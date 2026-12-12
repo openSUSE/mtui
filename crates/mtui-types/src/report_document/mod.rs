@@ -36,6 +36,7 @@
 pub const SCHEMA_JSON: &str = include_str!("../../schema/report-template-v1.json");
 
 pub mod check;
+pub mod control;
 pub mod install;
 pub mod issues;
 pub mod lint;

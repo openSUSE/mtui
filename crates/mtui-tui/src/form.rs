@@ -665,6 +665,7 @@ fn section_error(section: Section, err: &SectionWriteError) -> FieldError {
         SectionWriteError::NewIssueConflict { pointers } => {
             pointers.first().cloned().unwrap_or(whole)
         }
+        SectionWriteError::ControlCharacter(c) => c.pointer.clone(),
         _ => whole,
     };
     let message = match err {

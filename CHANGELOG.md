@@ -1101,6 +1101,26 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   program run in a reproducer are owed as that reproducer's, so a compile
   quoted in another field no longer turns the error into a warning.
 
+- NUL and other C0 controls (all but tab, newline, carriage return) no longer
+  reach TeReGen, which fails every read of a report holding one. The
+  `report_*_write` tools, `report_field_patch` and the REPL editor refuse a
+  write that adds one, naming the field, line and code point (a patched
+  field is judged whole, so a patch must take out a control it already
+  holds); `commit`, and the uploads of
+  `approve --reviewer` and `request_review`, refuse a document whose
+  tester-writable text holds one and send nothing, keeping the saved edits.
+  `report_check` reports it as a `control-character` error, or, in
+  pipeline-owned text no mtui write can change, a
+  `pipeline-control-character` warning to report to TeReGen (commit and
+  approve are not blocked by it); a bug you filed is named once, by its
+  `new_issues` pointer. Ownership follows the report's sections rather than
+  who wrote the text: pipeline pre-filled text in a tester-writable section
+  (such as `testing.openqa` or `review`) still counts as tester text,
+  refused and fixed with a section write that drops it. A `{{log:}}` block
+  shows such a byte as `\xNN`
+  (`\x00`), and `report_check` compares blocks the same way.
+  `approve`/`reject --reviewer` refuses a name holding one before sending
+  anything.
 - Closing a host no longer removes a pool claim another session holds for the
   same update. A stale claim this session never took is now left to the next
   pool claim, `pool_stale_age` or `unlock --pool`.
