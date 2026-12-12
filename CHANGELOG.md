@@ -529,6 +529,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- `downgrade` now appends two rows to a host's `/var/log/mtui.log`: a
+  `downgrade-sent` row once the command was sent (before a transactional
+  reboot, where the `downgrade` row used to go) and the `downgrade` row,
+  its bytes unchanged, only on a host whose rollback was verified. A
+  failed, cancelled or unverified downgrade, or a host that did not come
+  back from its reboot, no longer settles the connect-time warning about
+  an earlier update; the warning then reads `...; a downgrade was sent by
+  <user> on <time> UTC but none is recorded as completed; ...`. A new or
+  multiversion package (the kernel) never verifies, so that warning stays
+  for 14 days or until a later `update` of a shared package.
+  `list_history -e downgrade` lists both rows, on older releases too
+  (#1044). **MCP note:** no schema change.
+
 - `remove_host` and `unload` now refuse while an update this session
   applied, or packages its `prepare` ran for, are still recorded on a host
   they would drop: no completed `downgrade` (or, for `prepare` packages,
@@ -595,8 +608,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   killed session left applied is seen by the next one: `warning: <host>:
   history records an update of <RRID> by <user> on <time> UTC (<packages>)
   with no later downgrade; it may still be applied, unless that session is
-  still testing`. A row records a dispatch, not an outcome, and cannot tell a
-  dead session from a live one. Only the last 64 KiB and the last 14 days are
+  still testing`. An `update` row records a dispatch, not an outcome, and
+  cannot tell a dead session from a live one. Only the last 64 KiB and the last 14 days are
   read, at most three entries are named per host, and an unreadable history
   names nothing and never fails the connect. **MCP note:** the `add_host` and
   `load_template` tool results can carry these lines; no schema changed.

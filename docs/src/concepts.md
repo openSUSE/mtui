@@ -491,10 +491,21 @@ clock is dropped, and a host names at most three, newest first, then
 `(+N more)`. When the RRID is the loaded update's, the line ends
 `it may still be applied; \`downgrade\` rolls it back`.
 
-A row records that the command was sent, not how it ended: a failed `update`
-still opens an entry and a failed `downgrade` still closes one. Nor can the row
-tell a dead session from a live one still testing on the host, so the line
-names the user and the time and leaves the call to you. A history that cannot
+A `downgrade` writes two rows. Its `downgrade-sent` row, written once the
+command was sent (before a transactional reboot), settles nothing; its
+`downgrade` row is written only on a host whose rollback was verified. A
+failed, cancelled or unverified downgrade, or a host that did not come back
+from its reboot, therefore leaves the entry open, and the line then reads
+`...; a downgrade was sent by <user> on <YYYY-MM-DD HH:MM> UTC but none is
+recorded as completed; ...`. A new or multiversion package (the kernel) never
+verifies, so its entry stays until it ages out or a later `update` of a shared
+package replaces it. A `downgrade` row older than this rule settled its entry
+on dispatch.
+
+An `update` row records that the command was sent, not how it ended: a failed
+`update` still opens an entry. Nor can the row tell a dead session from a live
+one still testing on the host, so the line names the user and the time and
+leaves the call to you. A history that cannot
 be read (missing, a timeout) names nothing and never fails the connect.
 
 The leftover warnings at teardown read only what the session recorded and run

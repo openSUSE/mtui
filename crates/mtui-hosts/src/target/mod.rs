@@ -32,7 +32,7 @@ pub(crate) mod test_support;
 
 pub use actions::Command;
 pub use arbiter::{HostArbiter, Owner, get_arbiter};
-pub use history::EarlierUpdate;
+pub use history::{Attempt, EarlierUpdate};
 pub use hostgroup::{HostsGroup, LockOutcome, LostHold, LostHoldKind, LostHoldProof, RebootReport};
 pub use locks::{
     Clock, ContendedSurface, LeaseState, LockKind, LockOwner, LockRow, OpLockHolders,
