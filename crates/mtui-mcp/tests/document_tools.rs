@@ -3423,6 +3423,35 @@ async fn pages(session: &McpSession, pointer: &str) -> Vec<Value> {
     }
 }
 
+/// Elision stubs name pointers `report_field_read` resolves in the loaded
+/// document, so an over-budget saved section is cut instead.
+#[tokio::test]
+async fn an_over_budget_saved_section_is_cut_not_elided() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = loaded_capped(2_000).await;
+    let mut saved = saved_passed(&session, "\"older\"").await;
+    saved.document = saved
+        .document
+        .with_section(
+            mtui_types::report_document::Section::Comment,
+            json!("x".repeat(10_000)),
+        )
+        .unwrap();
+    waiting(&session, &tmp.path().join("saved"), Ok(saved), false).await;
+
+    let read = call(
+        &session,
+        "report_section_read",
+        json!({"section": "comment", "source": "uncommitted"}),
+    )
+    .await;
+
+    assert_eq!(read["truncated"], true, "{read}");
+    assert!(read["content"].is_string(), "{read}");
+    assert!(read.get("elided").is_none(), "{read}");
+    assert!(!read.to_string().contains("\\\"elided\\\""), "{read}");
+}
+
 #[tokio::test]
 async fn field_pages_concatenate_to_the_stored_text() {
     let session = loaded_capped(100_000).await;
