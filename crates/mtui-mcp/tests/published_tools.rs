@@ -668,6 +668,16 @@ async fn a_name_the_listing_does_not_hold_is_refused_without_fetching_it() {
         .await;
         assert!(msg.contains("lists no file"), "{missing}: {msg}");
     }
+    let long = format!("install_logs/{}.log", "x".repeat(5000));
+    let msg = refusal(
+        &for_server(&server),
+        "published_file_read",
+        json!({"rrid": CLASSIC, "path": long}),
+    )
+    .await;
+    assert!(msg.contains("lists no file install_logs/x"), "{msg}");
+    assert!(msg.contains(mtui_types::sanitize::TRUNCATION_MARK), "{msg}");
+    assert!(msg.len() < 300, "{}", msg.len());
     let requests = server.received_requests().await.unwrap();
     assert!(
         requests

@@ -932,11 +932,7 @@ pub fn unloaded_rrid(raw: &str) -> Result<mtui_types::RequestReviewID, String> {
     Ok(rrid)
 }
 
-/// External text as one printable line, bounded to `limit` characters: a
-/// newline or tab in it would forge a second line.
-pub fn one_line(text: &str, limit: Option<usize>) -> String {
-    crate::display::sanitize_external(text, limit).replace(['\n', '\t'], " ")
-}
+pub use mtui_types::sanitize::one_line;
 
 /// What this session's `update` or `prepare` left on `host` and no completed
 /// rollback settled, or `None`: the `warning:` line [`leftover_notices`] prints

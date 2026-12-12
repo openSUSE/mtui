@@ -2,6 +2,8 @@
 
 use serde_json::{Map, Value, json};
 
+use mtui_types::sanitize::{QUOTE_LIMIT, one_line};
+
 use crate::session::McpCommandError;
 use crate::tools::ToolDescriptor;
 
@@ -51,7 +53,10 @@ pub(crate) fn opt_str<'a>(
     match kwargs.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.as_str())),
-        Some(other) => Err(refuse(format!("{key} must be a string, got {other}"))),
+        Some(other) => Err(refuse(format!(
+            "{key} must be a string, got {}",
+            one_line(&other.to_string(), Some(QUOTE_LIMIT))
+        ))),
     }
 }
 

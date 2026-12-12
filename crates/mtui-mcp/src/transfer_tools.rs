@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use base64ct::{Base64, Encoding};
 use mtui_core::{Activation, SingleTemplate, ambiguous_template_message};
+use mtui_types::sanitize::{QUOTE_LIMIT, one_line};
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedMutexGuard;
 use tokio_util::sync::CancellationToken;
@@ -275,7 +276,8 @@ pub(crate) fn resolve_rrid(
         SingleTemplate::NotLoaded(t) => {
             let rrids = session.templates.rrids();
             Err(refuse(format!(
-                "template {t} is not loaded (loaded: {})",
+                "template {} is not loaded (loaded: {})",
+                one_line(&t, Some(QUOTE_LIMIT)),
                 if rrids.is_empty() {
                     "none".to_owned()
                 } else {
