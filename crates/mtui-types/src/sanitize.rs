@@ -4,6 +4,18 @@
 /// be mistaken for the whole of what the server sent.
 pub const TRUNCATION_MARK: &str = "…[truncated]";
 
+/// Characters of an id, key, section, template name or path a refusal echoes.
+pub const QUOTE_LIMIT: usize = 80;
+
+/// Characters of a JSON pointer a refusal echoes.
+pub const POINTER_LIMIT: usize = 200;
+
+/// Characters of a schema message a refusal echoes.
+pub const MESSAGE_LIMIT: usize = 300;
+
+/// Entries of a list a refusal names before counting the rest.
+const LIST_LIMIT: usize = 10;
+
 /// Renders externally-sourced `text` safe to print, optionally cut to `limit`
 /// **kept** characters.
 ///
@@ -150,7 +162,30 @@ pub fn sanitize_log(text: &str, limit: Option<usize>) -> String {
 /// become a space, so the text can neither start a row nor shift a column.
 #[must_use]
 pub fn sanitize_line(text: &str) -> String {
-    sanitize_external(text, None).replace(['\n', '\t'], " ")
+    one_line(text, None)
+}
+
+/// External text as one printable line, bounded to `limit` characters: a
+/// newline or tab in it would forge a second line.
+#[must_use]
+pub fn one_line(text: &str, limit: Option<usize>) -> String {
+    sanitize_external(text, limit).replace(['\n', '\t'], " ")
+}
+
+/// `items` as one comma-separated line, each through [`one_line`] at `limit`:
+/// the first ten, then how many more there were.
+#[must_use]
+pub fn one_line_list(items: &[String], limit: usize) -> String {
+    let mut out = items
+        .iter()
+        .take(LIST_LIMIT)
+        .map(|item| one_line(item, Some(limit)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if items.len() > LIST_LIMIT {
+        out.push_str(&format!(", and {} more", items.len() - LIST_LIMIT));
+    }
+    out
 }
 
 /// An ECMA-48 intermediate byte (0x20–0x2F).
@@ -331,6 +366,31 @@ mod tests {
         assert_eq!(
             sanitize_log("abc\ndef", Some(4)),
             format!("abc\\n{TRUNCATION_MARK}")
+        );
+    }
+
+    #[test]
+    fn one_line_folds_newline_and_tab_and_bounds() {
+        assert_eq!(one_line("a\u{1b}[2J\nb\tc", None), "a b c");
+        let long = one_line(&"x".repeat(5000), Some(QUOTE_LIMIT));
+        assert_eq!(
+            long,
+            format!("{}{TRUNCATION_MARK}", "x".repeat(QUOTE_LIMIT))
+        );
+    }
+
+    #[test]
+    fn one_line_list_cleans_each_item_and_counts_the_rest() {
+        let mut items: Vec<String> = (0..12).map(|i| format!("k{i}")).collect();
+        items[0] = "a\u{1b}[2J\nb".to_owned();
+        assert_eq!(
+            one_line_list(&items, QUOTE_LIMIT),
+            "a b, k1, k2, k3, k4, k5, k6, k7, k8, k9, and 2 more"
+        );
+        assert!(!one_line_list(&items[..10], QUOTE_LIMIT).contains("more"));
+        assert_eq!(
+            one_line_list(&items[1..3], 1),
+            format!("k{TRUNCATION_MARK}, k{TRUNCATION_MARK}")
         );
     }
 }

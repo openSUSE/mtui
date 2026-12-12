@@ -3566,3 +3566,121 @@ async fn an_over_cap_container_field_read_stubs_its_largest_text() {
     assert_eq!(out["value"]["source"]["comment"]["elided"], true);
     assert_eq!(out["value"]["source"]["new_version_or_package"], true);
 }
+
+// ---- refusal text ------------------------------------------------------- //
+
+const MARK: &str = mtui_types::sanitize::TRUNCATION_MARK;
+
+fn long() -> String {
+    "x".repeat(5000)
+}
+
+/// One line, no terminal control, and nowhere near the 5000 characters sent.
+fn assert_bounded(msg: &str) {
+    assert!(!msg.contains(['\u{1b}', '\n']), "{msg:?}");
+    assert!(msg.contains(MARK), "{msg}");
+    assert!(msg.len() < 600, "{}", msg.len());
+}
+
+#[tokio::test]
+async fn report_issue_read_bounds_the_unknown_issue_id() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    let id = format!("bsc#{}", "9".repeat(5000));
+    let msg = refusal(&session, "report_issue_read", json!({"issue_id": id})).await;
+    assert!(msg.starts_with("no issue \"bsc#9"), "{msg}");
+    assert_bounded(&msg);
+}
+
+#[tokio::test]
+async fn report_field_read_bounds_a_bad_pointer() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    let msg = refusal(&session, "report_field_read", json!({"pointer": long()})).await;
+    assert!(msg.contains("is not a field pointer"), "{msg}");
+    assert_bounded(&msg);
+
+    let msg = refusal(
+        &session,
+        "report_field_read",
+        json!({"pointer": "/review/\u{1b}[2J\nnope"}),
+    )
+    .await;
+    assert_eq!(msg, "no value at /review/ nope in this report");
+}
+
+#[tokio::test]
+async fn report_field_write_refusal_is_one_line() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    let msg = refusal(
+        &session,
+        "report_field_write",
+        json!({"pointer": "/bogus/\u{1b}[2J\nx", "value": 1}),
+    )
+    .await;
+    assert!(!msg.contains(['\u{1b}', '\n']), "{msg:?}");
+    assert!(msg.contains("/bogus/ x: names no section"), "{msg}");
+
+    let msg = refusal(
+        &session,
+        "report_field_write",
+        json!({"pointer": format!("/{}", long()), "value": 1}),
+    )
+    .await;
+    assert_bounded(&msg);
+}
+
+#[tokio::test]
+async fn a_non_string_argument_is_not_echoed_whole() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    let msg = refusal(&session, "report_field_read", json!({"pointer": [long()]})).await;
+    assert!(
+        msg.starts_with("pointer must be a string, got [\"x"),
+        "{msg}"
+    );
+    assert_bounded(&msg);
+
+    let msg = refusal(
+        &session,
+        "report_field_read",
+        json!({"pointer": "/review/source/comment", "offset": "9".repeat(5000)}),
+    )
+    .await;
+    assert!(
+        msg.starts_with("offset must be an integer, got \"9"),
+        "{msg}"
+    );
+    assert_bounded(&msg);
+}
+
+#[tokio::test]
+async fn report_file_read_bounds_the_path() {
+    let server = MockServer::start().await;
+    let f = Files::new(&server).await;
+    f.serve_artifacts(&server, 200, json!({"id": f.id, "artifacts": []}))
+        .await;
+
+    for (rel, prefix) in [
+        (format!("../{}", long()), "path \"../x"),
+        (long(), "\"xxx"),
+        (
+            format!("install_logs/{}", long()),
+            "no such file in the report directory: install_logs/x",
+        ),
+    ] {
+        let msg = refusal(&f.session, "report_file_read", json!({"path": rel})).await;
+        assert!(msg.starts_with(prefix), "{msg}");
+        assert_bounded(&msg);
+    }
+}
+
+#[tokio::test]
+async fn an_unloaded_template_name_is_bounded() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    let msg = refusal(
+        &session,
+        "report_section_read",
+        json!({"section": "testing", "template": long()}),
+    )
+    .await;
+    assert!(msg.starts_with("template x"), "{msg}");
+    assert_bounded(&msg);
+}

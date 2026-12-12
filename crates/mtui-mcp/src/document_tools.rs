@@ -17,6 +17,7 @@ use mtui_core::ReportAccess;
 use mtui_datasources::teregen::{ArtifactEntry, TeregenV2, TeregenV2Error};
 use mtui_testreport::{SaveError, SaveJob, TestReportBase};
 use mtui_types::report_document::{Section, SectionWriteError};
+use mtui_types::sanitize::{MESSAGE_LIMIT, POINTER_LIMIT, QUOTE_LIMIT, one_line};
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -597,7 +598,10 @@ pub(crate) fn uint_arg(
             Some(v) => Err(refuse(format!("{key} must be >= 0 (got {v})"))),
             None => Err(refuse(format!("{key} must be an integer"))),
         },
-        Some(other) => Err(refuse(format!("{key} must be an integer, got {other}"))),
+        Some(other) => Err(refuse(format!(
+            "{key} must be an integer, got {}",
+            one_line(&other.to_string(), Some(QUOTE_LIMIT))
+        ))),
     }
 }
 
@@ -801,7 +805,12 @@ async fn read_from_server(
     install_logs: &Path,
     max_bytes: usize,
 ) -> Result<Vec<u8>, McpCommandError> {
-    let missing = || refuse(format!("no such file in the report directory: {rel}"));
+    let missing = || {
+        refuse(format!(
+            "no such file in the report directory: {}",
+            one_line(rel, Some(QUOTE_LIMIT))
+        ))
+    };
     let name = rel.rsplit('/').next().unwrap_or(rel);
     let entries = server_listing(config, id)
         .await
@@ -811,7 +820,8 @@ async fn read_from_server(
         ListedDir::Missing => return Err(missing()),
         ListedDir::NoDir => {
             return Err(refuse(format!(
-                "{name} exists only on the server; TeReGen has no endpoint for a single server-only file"
+                "{} exists only on the server; TeReGen has no endpoint for a single server-only file",
+                one_line(name, Some(QUOTE_LIMIT))
             )));
         }
     };
@@ -827,7 +837,11 @@ async fn read_from_server(
             TeregenV2Error::Busy => {
                 refuse("the server is committing an earlier upload; retry shortly")
             }
-            other => refuse(format!("failed to read {rel} from the server: {other}")),
+            other => refuse(format!(
+                "failed to read {} from the server: {}",
+                one_line(rel, Some(QUOTE_LIMIT)),
+                one_line(&other.to_string(), Some(MESSAGE_LIMIT))
+            )),
         })
 }
 
@@ -1036,9 +1050,12 @@ async fn report_issue_read(
                 .collect();
             return Ok(json!({ "id": doc.id, "issues": index }));
         };
-        let issue = issues
-            .get(issue_id)
-            .ok_or_else(|| refuse(format!("no issue {issue_id:?} in this report")))?;
+        let issue = issues.get(issue_id).ok_or_else(|| {
+            refuse(format!(
+                "no issue {:?} in this report",
+                one_line(issue_id, Some(QUOTE_LIMIT))
+            ))
+        })?;
         Ok(json!({ "id": doc.id, "issue_id": issue_id, "issue": issue }))
     })
     .await
@@ -1063,17 +1080,21 @@ async fn report_field_read(
 ) -> Result<Value, McpCommandError> {
     if !pointer.starts_with('/') {
         return Err(refuse(format!(
-            "pointer {pointer:?} is not a field pointer: give an RFC 6901 pointer starting with \
-             /, such as /testing/regression/comment"
+            "pointer {:?} is not a field pointer: give an RFC 6901 pointer starting with \
+             /, such as /testing/regression/comment",
+            one_line(pointer, Some(POINTER_LIMIT))
         )));
     }
     let cap = session.max_output_bytes();
     read_base(session, template, ran_under, |base| {
         let doc = base.document.as_ref().ok_or_else(no_document)?;
         let whole = serde_json::to_value(doc).map_err(|e| refuse(e.to_string()))?;
-        let value = whole
-            .pointer(pointer)
-            .ok_or_else(|| refuse(format!("no value at {pointer} in this report")))?;
+        let value = whole.pointer(pointer).ok_or_else(|| {
+            refuse(format!(
+                "no value at {} in this report",
+                one_line(pointer, Some(POINTER_LIMIT))
+            ))
+        })?;
         let Value::String(text) = value else {
             let out = json!({ "id": doc.id, "pointer": pointer, "value": value });
             return Ok(elide_to_fit(out, "value", pointer, cap));
@@ -1120,8 +1141,9 @@ fn field_page(
             .filter(|room| *room >= MAX_ESCAPED_CHAR)
             .ok_or_else(|| {
                 refuse(format!(
-                    "max_output_bytes={cap} cannot hold a page of {pointer}; raise [mcp] \
-                     max_output_bytes"
+                    "max_output_bytes={cap} cannot hold a page of {}; raise [mcp] \
+                     max_output_bytes",
+                    one_line(pointer, Some(POINTER_LIMIT))
                 ))
             })?,
     };
@@ -1310,8 +1332,9 @@ fn stub_in(value: &Value, path: &mut String) -> Option<String> {
 fn refuse_stub(value: &Value, at: &str) -> Result<(), McpCommandError> {
     match stub_in(value, &mut at.to_owned()) {
         Some(pointer) => Err(refuse(format!(
-            "value holds the stub of an elided field at {pointer} from a truncated read; send \
-             the field's text, or change that one field with report_field_write"
+            "value holds the stub of an elided field at {} from a truncated read; send \
+             the field's text, or change that one field with report_field_write",
+            one_line(&pointer, Some(POINTER_LIMIT))
         ))),
         None => Ok(()),
     }

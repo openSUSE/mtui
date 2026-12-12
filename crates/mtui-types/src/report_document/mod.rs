@@ -359,7 +359,7 @@ pub struct DocumentError {
 impl fmt::Display for DocumentError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let raw = format!("{}: {}", self.pointer, self.source);
-        f.write_str(&crate::sanitize::sanitize_external(&raw, None).replace(['\n', '\t'], " "))
+        f.write_str(&crate::sanitize::one_line(&raw, None))
     }
 }
 

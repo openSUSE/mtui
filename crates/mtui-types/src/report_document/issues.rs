@@ -10,6 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 use super::Req;
+use crate::sanitize::{QUOTE_LIMIT, one_line};
 
 /// `issues`: bugs and Jira features keyed `<tracker>#<number>`, excluding
 /// CVEs.
@@ -69,8 +70,9 @@ fn is_bug_number(s: &str) -> bool {
 /// of a filed bug.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error(
-    "{id:?} is not a bug id to file: bsc#, bnc# and boo# take a bug number, \
-     jsc# and ijsc# a Jira key such as PED-1234"
+    "{:?} is not a bug id to file: bsc#, bnc# and boo# take a bug number, \
+     jsc# and ijsc# a Jira key such as PED-1234",
+    one_line(.id, Some(QUOTE_LIMIT))
 )]
 pub struct NotAFiledBugId {
     id: String,
@@ -87,7 +89,7 @@ impl NotAFiledBugId {
 /// Error returned when an issue key does not match
 /// `^(bsc|bnc|boo|jsc|ijsc)#[A-Za-z0-9-]+$`.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("invalid issue key: {raw:?}")]
+#[error("invalid issue key: {:?}", one_line(.raw, Some(QUOTE_LIMIT)))]
 pub struct IssueKeyParseError {
     raw: String,
 }
@@ -320,6 +322,27 @@ mod tests {
     fn issue_key_rejects_unknown_tracker_prefix() {
         let err = "cve#1234".parse::<IssueKey>().unwrap_err();
         assert_eq!(err.to_string(), "invalid issue key: \"cve#1234\"");
+    }
+
+    #[test]
+    fn issue_key_error_is_one_bounded_line() {
+        let long = "x"
+            .repeat(5000)
+            .parse::<IssueKey>()
+            .unwrap_err()
+            .to_string();
+        assert!(long.contains(crate::sanitize::TRUNCATION_MARK), "{long}");
+        assert!(long.len() < 200, "{long}");
+        let forged = "bsc#1\n2".parse::<IssueKey>().unwrap_err().to_string();
+        assert_eq!(forged, "invalid issue key: \"bsc#1 2\"");
+    }
+
+    #[test]
+    fn not_a_filed_bug_id_is_bounded() {
+        let key: IssueKey = format!("bsc#{}", "a".repeat(5000)).parse().unwrap();
+        let err = key.check_filable().unwrap_err().to_string();
+        assert!(err.contains(crate::sanitize::TRUNCATION_MARK), "{err}");
+        assert!(err.len() < 400, "{err}");
     }
 
     #[test]

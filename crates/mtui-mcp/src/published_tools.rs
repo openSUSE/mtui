@@ -11,6 +11,7 @@ use mtui_config::Config;
 use mtui_core::commands::support::{one_line, unloaded_rrid};
 use mtui_datasources::teregen::{ArtifactEntry, DocumentFetch, TeregenV2, TeregenV2Error};
 use mtui_types::report_document::{ReportDocument, Section};
+use mtui_types::sanitize::QUOTE_LIMIT;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -388,11 +389,15 @@ async fn published_file_read(
     let dir = match listed_dir(&rel, &entries, install_logs) {
         ListedDir::Dir(dir) => dir,
         ListedDir::Missing => {
-            return Err(refuse(format!("TeReGen lists no file {rel} for {rrid}")));
+            return Err(refuse(format!(
+                "TeReGen lists no file {} for {rrid}",
+                one_line(&rel, Some(QUOTE_LIMIT))
+            )));
         }
         ListedDir::NoDir => {
             return Err(refuse(format!(
-                "{name} is listed without a directory; this TeReGen has no endpoint for a single file"
+                "{} is listed without a directory; this TeReGen has no endpoint for a single file",
+                one_line(&name, Some(QUOTE_LIMIT))
             )));
         }
     };
