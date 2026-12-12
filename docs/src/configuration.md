@@ -55,8 +55,8 @@ Over MCP, `config_show` shows a path under your home directory as `~/…`.
 CA-bundle path of `ssl_verify`.
 
 The data directory (`$XDG_DATA_HOME/mtui`, or `~/Library/Application
-Support/mtui` on macOS) holds the REPL `history` and the cached
-`teregen-token.json`.
+Support/mtui` on macOS) holds the REPL `history`, the cached
+`teregen-token.json` and the kept command logs in `command_logs/`.
 
 ## Inspecting and changing config at runtime
 
@@ -372,6 +372,9 @@ oscrc.
   kept in the per-host log that `showlog` and `export` print — masks the userinfo
   to `***`, including a URL a remote tool echoes back in its output. A password
   that appears without a `scheme://…@` URL around it is not recognised.
+- Every command a host runs is kept with its output on disk, in
+  `command_logs/<RRID>.jsonl` under the data directory, for 90 days after the
+  file's last write, and only `scheme://user:pass@` URL userinfo is masked in it.
 
 ## Example
 

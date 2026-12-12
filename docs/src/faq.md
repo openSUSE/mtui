@@ -364,6 +364,18 @@ get `-job-<id>` inserted before the extension. The `install_logs`
 sub-directory name is configurable under `[mtui]`; see
 [Configuration](configuration.md).
 
+## Where are the command logs kept?
+
+In `command_logs/<RRID>.jsonl` under the data directory
+(`$XDG_DATA_HOME/mtui`, or `~/Library/Application Support/mtui` on macOS; see
+[Configuration](configuration.md#file-resolution)), one JSON line per command
+a host ran, appended after each command. Loading the update reads them back,
+so `show_log`, `{{log:}}` references and `report_check` still answer for a
+host after `remove_host`, `unload`, `regenerate` or a restart. The files are
+private (mode 0600), never uploaded, and deleted once untouched for 90 days.
+Command output is stored there as the host printed it, for 90 days after the
+last write, with only `scheme://user:pass@` URL userinfo masked.
+
 ## What does Ctrl-C do?
 
 It depends on whether a command is running.

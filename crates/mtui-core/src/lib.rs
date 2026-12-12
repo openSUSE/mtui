@@ -26,6 +26,7 @@ pub(crate) mod fold;
 pub mod instance;
 pub mod log_filter;
 pub mod log_ref;
+pub(crate) mod protocol_store;
 pub mod registry;
 pub mod review;
 pub mod session;

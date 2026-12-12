@@ -110,6 +110,7 @@ impl McpArgs {
         if let Some(raw) = &self.ssl_verify {
             config.ssl_verify = SslVerify::parse(raw);
         }
+        config.command_log_dir = mtui_config::data_dir().map(|d| d.join("command_logs"));
         config
     }
 }
@@ -213,6 +214,10 @@ mod tests {
     fn resolve_config_applies_cli_over_file_defaults() {
         let cfg = parse(&["--ssl-verify", "false"]).unwrap().resolve_config();
         assert_eq!(cfg.ssl_verify, SslVerify::Disabled);
+        assert_eq!(
+            cfg.command_log_dir,
+            mtui_config::data_dir().map(|d| d.join("command_logs"))
+        );
     }
 
     #[test]

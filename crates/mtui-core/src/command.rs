@@ -265,6 +265,10 @@ pub trait Command: Send + Sync {
                 session.targets_mut().mark_origin_all(self.name());
             }
             let out = self.call(session, args).await;
+            // A repointing body moved the pointer, not the guard; it ran nothing.
+            if !self.repoints_active() {
+                session.unsaved_logs(target_rrid).write().await;
+            }
             restore_active(session, restore);
             return out;
         }
@@ -338,7 +342,9 @@ pub trait Command: Send + Sync {
             }
             session.targets_mut().mark_origin_all(self.name());
             session.display.template_banner(rrid);
-            match self.call(session, args).await {
+            let out = self.call(session, args).await;
+            session.unsaved_logs(rrid).write().await;
+            match out {
                 Ok(()) => completed.push(rrid.as_str()),
                 // A body stopped at its own checkpoint
                 // (`commands::perform::map_flow_error`) *is* the cancel verdict,

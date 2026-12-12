@@ -1321,14 +1321,19 @@ and nothing is written there.
   `[... <n> lines cut by mtui ...]` markers describe; a block without a start time, as written before mtui recorded one, is compared without it) and `log-unverified` (a
   warning: the host's protocol holds no such entry, or one that records no
   command, as a disabled host ran nothing; or, once the template
-  has a host or a retained log at all, the host is none of them, never
-  attached and with no retained log, so a header nobody can check is never
-  read as clean: one finding per such host, counting its blocks). The
-  protocol lives in memory, so after a restart a host's log is empty or
-  holds other commands: the blocks of a host whose log is empty, every
-  block while the template has no host and no retained log yet, and every
-  block of a host whose log matches none of them, are not compared; once one block of a host
-  matches, every other block of that host is judged as above. Each host
+  has a host or a kept log at all, the host is none of them, never
+  attached and with no kept log, so a header nobody can check is never
+  read as clean: one finding per such host, counting its blocks). Each
+  block is tried against the host's live log first, then against the logs
+  kept from its earlier attachments and sessions (see
+  [Quoting the command log](#quoting-the-command-log)), newest first; the
+  first that holds it as quoted decides, and its build counts for
+  `fix-evidence-one-build`. The blocks of a host with no log at all, every
+  block while the template has no host and no kept log yet, and every
+  block of a host none of whose logs holds any of them, are not compared;
+  once one block of a host matches, every other block of that host is
+  judged as above, against the host's live log (its newest kept one when
+  it is not attached). Each host
   whose blocks are not compared is one `log-unverified` warning per reason,
   naming the host, the reason and how many blocks, so `commit`'s count
   shows it. The `server` copy is not compared with a protocol: a block whose
@@ -1736,7 +1741,7 @@ and nothing is written there.
   {"ok": false, "errors": 1, "warnings": 0, "notes": 0,
    "id": "SUSE:Maintenance:1:2", "source": "server", "workflow": "manual",
    "verdict": "PASSED", "etag": "\"abc\"", "dirty": false,
-   "log_blocks": {"quoted": 2, "sealed": 0, "compared": 0,
+   "log_blocks": {"quoted": 2, "sealed": 0, "compared": 0, "from_kept": 0,
      "not_compared": 2, "reasons": ["server-copy"]},
    "not_evaluated": ["host-unaccounted"],
    "gap_reasons": {"stated": 2, "checked": 1, "not_checked":
@@ -1749,11 +1754,13 @@ and nothing is written there.
   `ok` is true only when the check ran and found no error. `log_blocks`
   counts the blocks a log reference wrote, how many carry a seal that
   matches them, and how many were compared (on the `server` copy, by their
-  seal); `reasons` lists why the others were not: `server-copy` (no seal),
-  `no-session-log`
-  (the host's log is empty, or the template has no host yet), `other-session` (the host's log matches none
-  of its blocks) and `unknown-host` (the host is not one of the template's);
-  each host skipped for any of them is also one `log-unverified`
+  seal); `from_kept` how many of those matched a kept log rather than a
+  live one; `reasons` lists why the others were not: `server-copy` (no
+  seal), `no-session-log` (the host has no log, live or kept, or the
+  template has no host yet), `other-session` (none of the host's logs, live
+  or kept, holds any of its blocks) and `unknown-host` (the host is not one
+  of the template's); each host skipped for any of them is also one
+  `log-unverified`
   warning. It is empty when
   every block was compared (or there is none), and the text form says the
   same on the line after the summary. `not_evaluated` lists the codes of
@@ -1951,10 +1958,19 @@ each cut host resumes at with `-t`/`--offset`. Narrow a large log with
 - The command and output are quoted as recorded: the protocol already masks
   the credentials of `scheme://` URLs, and nothing else is masked.
 - Hosts resolve as `show_log` reads them, in the template written to (the
-  `template` argument): an attached host from its log, a removed host from the
-  log `remove_host` retained, until `unload`. A host of another loaded
+  `template` argument): an attached host from its log, a host that is not
+  attached from the newest log kept for it. A host of another loaded
   template does not resolve. A host removed and added again starts a new log
   numbered from 1, and a reference then names that log's entry.
+- Command logs are kept per update in `command_logs/<RRID>.jsonl` under the
+  [data directory](configuration.md#file-resolution) (mode 0600), appended
+  after each command and read back when the update is loaded, so a removed
+  host, `unload`, a reload, `regenerate` and a restart lose nothing. Each
+  attachment of a host is one log (a *generation*); the earlier ones are
+  read-only. `show_log` and references read the newest kept one while the
+  host is not attached; `report_check` compares against all of them. A file
+  untouched for 90 days is deleted. Where the directory cannot be written,
+  mtui warns once and keeps the logs in memory only, until `unload` or exit.
 - `report_section_write` and `report_issue_write` read only text that
   differs from the value stored at its place: a string sent back as stored
   (a pipeline title holding `{{log:`, say) is kept as it is, neither

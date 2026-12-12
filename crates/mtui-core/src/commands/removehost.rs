@@ -107,6 +107,7 @@ impl Command for RemoveHost {
         // retention — skip it there rather than leaking entries no `unload`
         // can ever drop.
         if let Some(rrid) = session.templates.active_rrid() {
+            session.unsaved_group_logs(rrid, &doomed).write().await;
             session.retain_detached_logs(rrid, &doomed);
         }
         let notices = leftover_notices(&doomed.leftovers());
@@ -798,8 +799,8 @@ mod tests {
         assert!(buf.contents().contains("Removed h1"), "{}", buf.contents());
     }
 
-    /// A second removal overwrites the retained log: the newest generation
-    /// wins, so `show_log` never resurrects a prior protocol.
+    /// A second removal keeps a second generation: the newest is the one
+    /// `show_log` reads, the earlier one stays for `report_check`.
     #[tokio::test]
     async fn second_remove_replaces_retained_log() {
         use mtui_types::hostlog::CommandLog;
@@ -832,12 +833,13 @@ mod tests {
             .expect("retained log survives the second removal");
         let cmds: Vec<&str> = entries.iter().map(|c| c.command.as_str()).collect();
         assert_eq!(cmds, ["cmd-two"], "the newest generation wins");
+        assert_eq!(session.kept_logs(RRID, "h1").len(), 2);
     }
 
-    /// Removing a re-added host with an empty log drops the retained entry
-    /// instead of keeping the prior generation's protocol.
+    /// Removing a re-added host with an empty log keeps nothing and drops
+    /// nothing: the earlier generation stays.
     #[tokio::test]
-    async fn empty_second_remove_drops_retained_log() {
+    async fn empty_second_remove_keeps_the_earlier_log() {
         const RRID: &str = "SUSE:Maintenance:1:1";
         let (mut session, _buf) = crate::commands::testkit::session_scripting_multi(
             RRID,
@@ -856,9 +858,8 @@ mod tests {
         ));
         let args = matches(&RemoveHost, &["-t", "h1"]);
         RemoveHost.call(&mut session, &args).await.unwrap();
-        assert!(
-            session.detached_hosts(RRID).is_empty(),
-            "an empty second removal must drop the stale entry"
-        );
+        let kept = session.kept_logs(RRID, "h1");
+        assert_eq!(kept.len(), 1, "an empty log is no generation");
+        assert_eq!(kept[0][0].command, "cmd-one");
     }
 }

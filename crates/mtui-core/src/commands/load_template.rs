@@ -863,6 +863,167 @@ mod tests {
         );
     }
 
+    /// With a log directory, a reload, an unload or a restart keeps the
+    /// command logs, an attached host's too. Mutations caught: the replaced
+    /// report's live log not written before it drops, or a load not reading
+    /// the kept logs back.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_reload_and_a_restart_keep_the_logs() {
+        let _oscrc = NoOscrc::set();
+        use crate::commands::Unload;
+        use mtui_hosts::{MockConnection, Target};
+        use mtui_types::enums::TargetState;
+        use mtui_types::hostlog::CommandLog;
+
+        let (mut session, _buf) = empty_session();
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let rrid = "SUSE:Maintenance:1:1";
+        session.config.template_dir = tmp.path().to_path_buf();
+        session.config.command_log_dir = Some(store.path().to_path_buf());
+        let _teregen = serving(&mut session, rrid, "maintenance").await;
+        let load = matches(&LoadTemplate, &["-k", rrid]);
+
+        LoadTemplate.call(&mut session, &load).await.unwrap();
+        session.targets_mut().add(Target::with_connection(
+            "h1",
+            TargetState::Enabled,
+            Box::new(MockConnection::new("h1").with_default(CommandLog::new(
+                "cmd-one",
+                "one-out\n",
+                "",
+                0,
+                0,
+            ))),
+        ));
+        session.targets_mut().run("cmd-one").await;
+        LoadTemplate.call(&mut session, &load).await.unwrap();
+        assert_eq!(session.detached_hosts(rrid), ["h1"], "after a reload");
+
+        let args = matches(&Unload, &[rrid]);
+        Unload.call(&mut session, &args).await.unwrap();
+        assert!(session.detached_hosts(rrid).is_empty());
+
+        let (mut restarted, _buf) = empty_session();
+        restarted.config = session.config.clone();
+        let _teregen = serving(&mut restarted, rrid, "maintenance").await;
+        LoadTemplate.call(&mut restarted, &load).await.unwrap();
+        let log = restarted
+            .detached_log(rrid, "h1")
+            .expect("kept after a restart");
+        assert_eq!(
+            (log.len(), log[0].command.as_str(), log[0].stdout.as_str()),
+            (1, "cmd-one", "one-out\n")
+        );
+        assert_eq!(restarted.kept_logs(rrid, "h1").len(), 1, "kept once");
+    }
+
+    /// A log that could not be written stays in memory across a reload.
+    /// Mutation caught: the reload dropping the replaced report's live log
+    /// whatever the write did.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_reload_that_cannot_write_keeps_the_log_in_memory() {
+        let _oscrc = NoOscrc::set();
+        use mtui_hosts::{MockConnection, Target};
+        use mtui_types::enums::TargetState;
+        use mtui_types::hostlog::CommandLog;
+
+        let (mut session, _buf) = empty_session();
+        let tmp = tempfile::tempdir().unwrap();
+        let blocker = tmp.path().join("not-a-dir");
+        std::fs::write(&blocker, "").unwrap();
+        let rrid = "SUSE:Maintenance:1:1";
+        session.config.template_dir = tmp.path().to_path_buf();
+        session.config.command_log_dir = Some(blocker);
+        let _teregen = serving(&mut session, rrid, "maintenance").await;
+        let load = matches(&LoadTemplate, &["-k", rrid]);
+
+        LoadTemplate.call(&mut session, &load).await.unwrap();
+        session.targets_mut().add(Target::with_connection(
+            "h1",
+            TargetState::Enabled,
+            Box::new(MockConnection::new("h1").with_default(CommandLog::new(
+                "cmd-one",
+                "one-out\n",
+                "",
+                0,
+                0,
+            ))),
+        ));
+        session.targets_mut().run("cmd-one").await;
+        LoadTemplate.call(&mut session, &load).await.unwrap();
+        assert_eq!(session.detached_hosts(rrid), ["h1"]);
+    }
+
+    /// A loaded `h1` that ran `cmd-one`, under `store`, for the reload
+    /// tests below.
+    async fn reload_session(
+        store: std::path::PathBuf,
+    ) -> (Session, tempfile::TempDir, MockServer, clap::ArgMatches) {
+        use mtui_hosts::{MockConnection, Target};
+        use mtui_types::enums::TargetState;
+        use mtui_types::hostlog::CommandLog;
+        let (mut session, _buf) = empty_session();
+        let tmp = tempfile::tempdir().unwrap();
+        let rrid = "SUSE:Maintenance:1:1";
+        session.config.template_dir = tmp.path().to_path_buf();
+        session.config.command_log_dir = Some(store);
+        let teregen = serving(&mut session, rrid, "maintenance").await;
+        let load = matches(&LoadTemplate, &["-k", rrid]);
+        LoadTemplate.call(&mut session, &load).await.unwrap();
+        session.targets_mut().add(Target::with_connection(
+            "h1",
+            TargetState::Enabled,
+            Box::new(MockConnection::new("h1").with_default(CommandLog::new(
+                "cmd-one",
+                "one-out\n",
+                "",
+                0,
+                0,
+            ))),
+        ));
+        session.targets_mut().run("cmd-one").await;
+        (session, tmp, teregen, load)
+    }
+
+    /// A log no write took survives a later reload whose file reads fine.
+    /// Mutation caught: that reload replacing memory with the file alone.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn an_unwritten_log_survives_a_later_reload() {
+        let _oscrc = NoOscrc::set();
+        let rrid = "SUSE:Maintenance:1:1";
+        let scratch = tempfile::tempdir().unwrap();
+        let blocker = scratch.path().join("not-a-dir");
+        std::fs::write(&blocker, "").unwrap();
+        let (mut session, _tmp, _teregen, load) = reload_session(blocker).await;
+        LoadTemplate.call(&mut session, &load).await.unwrap();
+        session.config.command_log_dir = Some(scratch.path().join("logs"));
+        LoadTemplate.call(&mut session, &load).await.unwrap();
+        assert_eq!(session.detached_hosts(rrid), ["h1"]);
+    }
+
+    /// A log written to a file that then cannot be read stays in memory.
+    /// Mutation caught: the replaced report's log dropped because the write
+    /// succeeded.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_written_log_whose_file_cannot_be_read_stays_in_memory() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _oscrc = NoOscrc::set();
+        let rrid = "SUSE:Maintenance:1:1";
+        let store = tempfile::tempdir().unwrap();
+        let (mut session, _tmp, _teregen, load) = reload_session(store.path().to_path_buf()).await;
+        assert!(session.unsaved_logs(rrid).write().await);
+        let file = store.path().join(format!("{rrid}.jsonl"));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o200)).unwrap();
+        LoadTemplate.call(&mut session, &load).await.unwrap();
+        assert_eq!(session.detached_hosts(rrid), ["h1"]);
+    }
+
     #[test]
     fn loaded_target_is_the_canonical_rrid_it_names() {
         let target = |argv: &[&str]| LoadTemplate.loaded_target(&matches(&LoadTemplate, argv));

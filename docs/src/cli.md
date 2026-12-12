@@ -496,7 +496,7 @@ Options:
           [possible values: local, server]
 
       --json
-          print one JSON object {ok, errors, warnings, notes, id, source, workflow, verdict, etag, dirty, log_blocks: {quoted, sealed, compared, not_compared, reasons}, gap_reasons: {stated, checked, not_checked: [{slot, why}]}, not_evaluated: [code], listed, omitted: {errors, warnings, notes}, findings: [{code, severity, pointer, message}]} for one template, at most 50 findings listed, errors first: with --json the command never fans out, so --all-templates is refused and, with several templates loaded, -T picks one
+          print one JSON object {ok, errors, warnings, notes, id, source, workflow, verdict, etag, dirty, log_blocks: {quoted, sealed, compared, from_kept, not_compared, reasons}, gap_reasons: {stated, checked, not_checked: [{slot, why}]}, not_evaluated: [code], listed, omitted: {errors, warnings, notes}, findings: [{code, severity, pointer, message}]} for one template, at most 50 findings listed, errors first: with --json the command never fans out, so --all-templates is refused and, with several templates loaded, -T picks one
 
   -h, --help
           Print help
