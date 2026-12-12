@@ -30,6 +30,11 @@ const CLOSE: &str = "}}";
 /// How much of a malformed reference an error quotes.
 const QUOTE_LIMIT: usize = 80;
 
+/// `text` from the writer, as an error quotes it.
+fn quote(text: &str) -> String {
+    one_line(text, Some(QUOTE_LIMIT))
+}
+
 /// Why a reference could not be expanded; every variant names the reference.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LogRefError {
@@ -45,9 +50,9 @@ pub enum LogRefError {
     /// The host has no protocol in the template written to.
     #[error("log reference {reference}: host {host} has no command log in {rrid}")]
     UnknownHost {
-        /// The reference as written.
+        /// The reference as written, one line and bounded.
         reference: String,
-        /// The host it names.
+        /// The host it names, one line and bounded.
         host: String,
         /// The template written to.
         rrid: String,
@@ -55,17 +60,17 @@ pub enum LogRefError {
     /// The host is attached but disabled, so `show_log` does not list it.
     #[error("log reference {reference}: host {host} is disabled")]
     Disabled {
-        /// The reference as written.
+        /// The reference as written, one line and bounded.
         reference: String,
-        /// The host it names.
+        /// The host it names, one line and bounded.
         host: String,
     },
     /// The entry number is past the end of the host's protocol.
     #[error("log reference {reference}: {host} has {total} log entries")]
     OutOfRange {
-        /// The reference as written.
+        /// The reference as written, one line and bounded.
         reference: String,
-        /// The host it names.
+        /// The host it names, one line and bounded.
         host: String,
         /// How many entries the host's log holds.
         total: usize,
@@ -73,7 +78,7 @@ pub enum LogRefError {
     /// `lines=` starts past the end of the entry's stdout.
     #[error("log reference {reference}: stdout has {total} lines")]
     LinesOutOfRange {
-        /// The reference as written.
+        /// The reference as written, one line and bounded.
         reference: String,
         /// How many stdout lines the entry holds.
         total: usize,
@@ -85,7 +90,7 @@ pub enum LogRefError {
          write would read as a reference; cut it out with lines=, head= or tail="
     )]
     SelfReferencing {
-        /// The reference as written.
+        /// The reference as written, one line and bounded.
         reference: String,
     },
     /// The command or stderr holds `{{log:`; a trim cuts stdout only.
@@ -94,7 +99,7 @@ pub enum LogRefError {
          write would read as a reference, so the entry cannot be quoted"
     )]
     Unquotable {
-        /// The reference as written.
+        /// The reference as written, one line and bounded.
         reference: String,
         /// `command` or `stderr`.
         part: &'static str,
@@ -117,7 +122,7 @@ pub enum LogRefError {
     /// The entry records no command: a disabled host's placeholder.
     #[error("log reference {reference}: the entry records no command, so nothing was run")]
     NothingRun {
-        /// The reference as written.
+        /// The reference as written, one line and bounded.
         reference: String,
     },
     /// The expanded blocks exceed the write's byte budget.
@@ -126,7 +131,7 @@ pub enum LogRefError {
          {budget}-byte budget ([mcp] max_input_bytes); trim the entry with lines=, head= or tail="
     )]
     TooLarge {
-        /// The reference that crossed the budget.
+        /// The reference that crossed the budget, one line and bounded.
         reference: String,
         /// The bytes the blocks add up to with it.
         size: usize,
@@ -233,7 +238,7 @@ fn trimmed(stdout: &str, trim: Option<Trim>, reference: &str) -> Result<String, 
     let (start, end) = match trim {
         Trim::Lines(a, _) if a > total => {
             return Err(LogRefError::LinesOutOfRange {
-                reference: reference.to_owned(),
+                reference: quote(reference),
                 total,
             });
         }
@@ -284,13 +289,13 @@ fn render(r: &LogRef<'_>, entry: &CommandLog) -> Result<String, LogRefError> {
 fn block_body(r: &LogRef<'_>, entry: &CommandLog) -> Result<String, LogRefError> {
     if entry.command.is_empty() {
         return Err(LogRefError::NothingRun {
-            reference: r.text.to_owned(),
+            reference: quote(r.text),
         });
     }
     for (part, text) in [("command", &entry.command), ("stderr", &entry.stderr)] {
         if text.contains(OPEN) {
             return Err(LogRefError::Unquotable {
-                reference: r.text.to_owned(),
+                reference: quote(r.text),
                 part,
             });
         }
@@ -298,7 +303,7 @@ fn block_body(r: &LogRef<'_>, entry: &CommandLog) -> Result<String, LogRefError>
     let stdout = trimmed(&entry.stdout, r.trim, r.text)?;
     if stdout.contains(OPEN) {
         return Err(LogRefError::SelfReferencing {
-            reference: r.text.to_owned(),
+            reference: quote(r.text),
         });
     }
     let mut body = format!(
@@ -448,7 +453,7 @@ impl Budget {
         self.spent = self.spent.saturating_add(bytes);
         if self.limit != 0 && self.spent > self.limit {
             return Err(LogRefError::TooLarge {
-                reference: reference.to_owned(),
+                reference: quote(reference),
                 size: self.spent,
                 budget: self.limit,
             });
@@ -662,8 +667,8 @@ impl Session {
                 let log: &HostLog = if let Some(target) = targets.get(r.host) {
                     if target.state() == TargetState::Disabled {
                         return Err(LogRefError::Disabled {
-                            reference: r.text.to_owned(),
-                            host: r.host.to_owned(),
+                            reference: quote(r.text),
+                            host: quote(r.host),
                         });
                     }
                     target.out()
@@ -671,14 +676,14 @@ impl Session {
                     log
                 } else {
                     return Err(LogRefError::UnknownHost {
-                        reference: r.text.to_owned(),
-                        host: r.host.to_owned(),
+                        reference: quote(r.text),
+                        host: quote(r.host),
                         rrid: rrid.to_owned(),
                     });
                 };
                 log.get(r.entry - 1).ok_or_else(|| LogRefError::OutOfRange {
-                    reference: r.text.to_owned(),
-                    host: r.host.to_owned(),
+                    reference: quote(r.text),
+                    host: quote(r.host),
                     total: log.len(),
                 })
             };
@@ -853,6 +858,60 @@ mod tests {
             expand(&session, "{{log:h2:1}}"),
             Err(LogRefError::Disabled { .. })
         ));
+    }
+
+    /// Every refusal that names an attached host quotes it, and the reference,
+    /// as one bounded line.
+    #[tokio::test]
+    async fn refusals_quote_a_hostile_host_on_one_bounded_line() {
+        let esc = "h\u{1b}[2J1";
+        let long = "h".repeat(5000);
+        let entries = [
+            ("a", "1\n2\n", "", 0),
+            ("x {{log:", "", "", 0),
+            ("c", "{{log:\n", "", 0),
+        ];
+        let (mut session, _buf) =
+            session_with_targets(RRID, vec![target(esc, &entries), target(&long, &entries)]);
+        for (cmd, ..) in entries {
+            session.targets_mut().run(cmd).await;
+        }
+        let mut leaked = Vec::new();
+        for host in [esc, long.as_str()] {
+            for (text, variant) in [
+                (format!("{{{{log:{host}:9}}}}"), "OutOfRange"),
+                (format!("{{{{log:{host}:1:lines=5-6}}}}"), "LinesOutOfRange"),
+                (format!("{{{{log:{host}:2}}}}"), "Unquotable"),
+                (format!("{{{{log:{host}:3}}}}"), "SelfReferencing"),
+            ] {
+                let msg = expand(&session, &text).unwrap_err().to_string();
+                if msg.contains('\u{1b}') || msg.len() >= 400 {
+                    leaked.push(variant);
+                }
+            }
+        }
+        let msg = expand(&session, &format!("{{{{log:{esc}:9}}}}"))
+            .unwrap_err()
+            .to_string();
+        for host in [esc, long.as_str()] {
+            session
+                .targets_mut()
+                .get_mut(host)
+                .unwrap()
+                .set_state(TargetState::Disabled);
+            let msg = expand(&session, &format!("{{{{log:{host}:1}}}}"))
+                .unwrap_err()
+                .to_string();
+            if msg.contains('\u{1b}') || msg.len() >= 400 {
+                leaked.push("Disabled");
+            }
+        }
+        assert!(leaked.is_empty(), "{leaked:?}");
+        assert_eq!(msg, "log reference {{log:h1:9}}: h1 has 3 log entries");
+        let msg = expand(&session, &format!("{{{{log:{esc}:1}}}}"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(msg, "log reference {{log:h1:1}}: host h1 is disabled");
     }
 
     #[tokio::test]

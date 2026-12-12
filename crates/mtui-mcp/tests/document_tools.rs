@@ -2615,6 +2615,31 @@ async fn a_reference_to_an_unloaded_templates_host_names_itself() {
     assert_eq!(state(&session, OTHER).await, (document, false));
 }
 
+/// A host a reference names is client text: its refusal quotes it cleaned
+/// and bounded.
+#[tokio::test]
+async fn an_unknown_hosts_refusal_is_one_bounded_line() {
+    let session = loaded_with_logs(two_logged_hosts().await, false).await;
+    let write = |host: String| {
+        json!({"section": "testing",
+               "value": {"regression": {"verdict": "PASSED", "comment": format!("{{{{log:{host}:1}}}}")}}})
+    };
+    let msg = refusal(
+        &session,
+        "report_section_write",
+        write("h\u{1b}[2J9".to_owned()),
+    )
+    .await;
+    assert_eq!(
+        msg,
+        "log reference {{log:h9:1}}: host h9 has no command log in SUSE:Maintenance:1:1"
+    );
+
+    let msg = refusal(&session, "report_section_write", write("h".repeat(5000))).await;
+    assert!(msg.contains(mtui_types::sanitize::TRUNCATION_MARK), "{msg}");
+    assert!(msg.len() < 400, "{}", msg.len());
+}
+
 /// A block may land only in a comment field, whichever writer carries it.
 /// Mutation caught: dropping the pointer check expands into each of these.
 #[tokio::test]
@@ -3445,6 +3470,23 @@ async fn a_stub_written_back_is_refused_and_the_document_is_unchanged() {
         "{msg}"
     );
     assert_eq!(state(&session, RRID).await.0, before);
+}
+
+/// The stub's pointer is built from the client's own keys.
+#[tokio::test]
+async fn a_stub_under_a_hostile_key_is_quoted_on_one_line() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    let msg = refusal(
+        &session,
+        "report_section_write",
+        json!({"section": "testing",
+               "value": {"a\u{1b}[2J\nb": {"elided": true}}}),
+    )
+    .await;
+    assert!(
+        msg.starts_with("value holds the stub of an elided field at /testing/a b from"),
+        "{msg:?}"
+    );
 }
 
 #[tokio::test]
