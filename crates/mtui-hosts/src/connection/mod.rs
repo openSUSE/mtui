@@ -62,7 +62,8 @@ pub trait Connection: Send + Sync {
     /// Runs a command over the channel, blocking until it terminates.
     ///
     /// The returned [`CommandLog`]'s exit code is `-1` when the command could
-    /// not complete (killed / timed out).
+    /// not complete (killed / timed out). It carries [`started`](CommandLog::started)
+    /// when the producer knows the dispatch instant.
     ///
     /// # Errors
     ///

@@ -1700,6 +1700,11 @@ expression: pretty
         "template": {
           "description": "RRID of a single loaded template to act on",
           "type": "string"
+        },
+        "timing": {
+          "default": false,
+          "description": "print one JSON document {command, template, entries: [{host, n, cmd, started, runtime, exit, timed_out, truncated, detached}]} instead of the log: no output, for one template (-T, else the only one loaded; in the REPL the active one); refuses --all-templates. exit is null when the command did not finish: timed_out tells a timeout, whose runtime is the wait, from a transport failure. A reply cut at [mcp] max_output_bytes has truncated: true and next: [{host, offset}], each resumed with -t <host> --offset <offset>.",
+          "type": "boolean"
         }
       },
       "type": "object"

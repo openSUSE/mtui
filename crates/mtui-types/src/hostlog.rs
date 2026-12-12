@@ -7,6 +7,7 @@
 //! indexing, `len` and friends for free.
 
 use std::ops::Deref;
+use std::time::SystemTime;
 
 use crate::url_redaction::sanitize_urls_in_text;
 
@@ -37,6 +38,9 @@ pub struct CommandLog {
     ///
     /// `false` for every non-SSH producer; only the SSH `run` path sets it.
     pub timed_out: bool,
+    /// When the producer dispatched the command, by this machine's clock;
+    /// `None` when nothing stamped it (a disabled host's placeholder, a fixture).
+    pub started: Option<SystemTime>,
 }
 
 impl CommandLog {
@@ -59,6 +63,7 @@ impl CommandLog {
             runtime,
             truncated: false,
             timed_out: false,
+            started: None,
         }
     }
 
@@ -70,6 +75,28 @@ impl CommandLog {
         self.truncated = truncated;
         self.timed_out = timed_out;
         self
+    }
+
+    /// Records when the command was dispatched.
+    #[must_use]
+    pub fn with_started(mut self, at: SystemTime) -> Self {
+        self.started = Some(at);
+        self
+    }
+
+    /// [`started`](Self::started) as RFC 3339 UTC with milliseconds,
+    /// e.g. `2026-12-12T10:31:07.412Z`.
+    ///
+    /// `None` when out of range (before the epoch, or past what RFC 3339
+    /// reaches): [`chrono`] panics on such times, so they read as unstamped.
+    #[must_use]
+    pub fn started_utc(&self) -> Option<String> {
+        let elapsed = self.started?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        let at = chrono::DateTime::<chrono::Utc>::from_timestamp(
+            i64::try_from(elapsed.as_secs()).ok()?,
+            elapsed.subsec_nanos(),
+        )?;
+        Some(at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
     }
 
     /// Masks the userinfo of every `scheme://` URL in the command and both
@@ -211,7 +238,13 @@ impl<'a> IntoIterator for &'a HostLog {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
     use super::*;
+
+    fn stamped() -> SystemTime {
+        UNIX_EPOCH + Duration::from_millis(1_797_071_467_412)
+    }
 
     fn entry(cmd: &str, code: i16) -> CommandLog {
         CommandLog::new(cmd, "out", "err", code, 1)
@@ -267,6 +300,58 @@ mod tests {
     fn with_urls_masked_leaves_url_free_text_alone() {
         let c = CommandLog::new("ls", "a@b: x\n", "", 0, 0);
         assert_eq!(c.clone().with_urls_masked(), c);
+    }
+
+    #[test]
+    fn started_utc_is_rfc3339_utc_with_millis() {
+        let at = stamped();
+        assert_eq!(
+            CommandLog::new("ls", "", "", 0, 0)
+                .with_started(at)
+                .started_utc()
+                .as_deref(),
+            Some("2026-12-12T10:31:07.412Z")
+        );
+        assert_eq!(
+            CommandLog::new("ls", "", "", 0, 0)
+                .with_started(UNIX_EPOCH + Duration::from_secs(1_797_071_467))
+                .started_utc()
+                .as_deref(),
+            Some("2026-12-12T10:31:07.000Z")
+        );
+        assert_eq!(CommandLog::new("ls", "", "", 0, 0).started_utc(), None);
+    }
+
+    #[test]
+    fn started_utc_is_none_out_of_range() {
+        // Past what RFC 3339 reaches, but representable as a `SystemTime`.
+        let past = std::time::UNIX_EPOCH
+            .checked_add(Duration::from_secs(1 << 62))
+            .expect("representable");
+        assert_eq!(
+            CommandLog::new("ls", "", "", 0, 0)
+                .with_started(past)
+                .started_utc(),
+            None
+        );
+        let before = std::time::UNIX_EPOCH
+            .checked_sub(Duration::from_secs(1))
+            .expect("representable");
+        assert_eq!(
+            CommandLog::new("ls", "", "", 0, 0)
+                .with_started(before)
+                .started_utc(),
+            None
+        );
+    }
+
+    #[test]
+    fn with_urls_masked_keeps_the_start() {
+        let c = CommandLog::new("zypper rr 'https://u:p@h/r'", "out", "", 0, 1)
+            .with_started(stamped())
+            .with_urls_masked();
+        assert_eq!(c.started, Some(stamped()));
+        assert_eq!(c.command, "zypper rr 'https://***@h/r'");
     }
 
     #[test]

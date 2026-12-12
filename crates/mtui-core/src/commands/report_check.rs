@@ -624,8 +624,8 @@ fn protocol_findings(
                         .to_owned(),
                 )),
                 Some((Quote::Differs, entry)) => findings.push(mismatch(format!(
-                    "the quoted output, exit code or runtime differ from the command protocol, \
-                     which records exit code {}",
+                    "the quoted output, exit code, runtime or start time differ from the command \
+                     protocol, which records exit code {}",
                     entry.exitcode
                 ))),
             }
@@ -2061,8 +2061,8 @@ mod tests {
                     "severity": "error",
                     "pointer": "/testing/regression/comment",
                     "message": format!(
-                        "{HOST} entry 2: the quoted output, exit code or runtime differ from \
-                         the command protocol, which records exit code 0"
+                        "{HOST} entry 2: the quoted output, exit code, runtime or start time differ \
+                         from the command protocol, which records exit code 0"
                     ),
                 }]),
                 "{name}"
@@ -2072,6 +2072,57 @@ mod tests {
 
     /// 2026-01-01T00:00:00Z, the first install's time in the leftover tests.
     const INSTALLED: u64 = 1_767_225_600;
+
+    /// Blocks quoted before entries carried a start time still pass, and
+    /// blocks quoted now do too. Mutations caught: dropping the `unstamped`
+    /// fallback (legacy blocks go unverified with `compared == 0`).
+    #[tokio::test]
+    async fn blocks_quoted_before_start_times_pass_report_check() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let at = UNIX_EPOCH + Duration::from_millis(1_797_071_467_412);
+        let ran: Vec<CommandLog> = protocol().into_iter().map(|e| e.with_started(at)).collect();
+        let no_mismatch = |out: &Value| {
+            let findings = out["findings"].as_array().unwrap();
+            assert!(
+                findings.iter().all(|f| f["code"] != "log-mismatch"),
+                "{out}"
+            );
+            assert!(
+                findings.iter().all(|f| f["code"] != "log-unverified"),
+                "{out}"
+            );
+            assert!(
+                out["log_blocks"]["compared"].as_u64().unwrap_or(0) > 0,
+                "{out}"
+            );
+        };
+        let doc = quoting(&ran, &[1, 2, 3, 4]);
+        let (mut s, buf, _wd) = session_with_stamped_log(&doc, ran.clone(), &[], &[]).await;
+        run(&mut s, &["--json"]).await.unwrap();
+        no_mismatch(&json_out(&buf));
+
+        let (s0, _b0) = with_marked_log(ran.clone(), &[], &[]).await;
+        let mut stamped = Vec::new();
+        for n in 1..=ran.len() {
+            let v = s0
+                .expand_log_refs(
+                    RRID,
+                    "/comment",
+                    json!(format!("{{{{log:{HOST}:{n}}}}}")),
+                    0,
+                )
+                .unwrap();
+            stamped.push(v.as_str().unwrap().to_owned());
+        }
+        let mut doc = finished_manual();
+        doc["testing"]["regression"]["comment"] = json!(format!(
+            "Exercised examplepkg.\n\n{}\n",
+            stamped.join("\n\n")
+        ));
+        let (mut s, buf, _wd) = session_with_stamped_log(&doc, ran, &[], &[]).await;
+        run(&mut s, &["--json"]).await.unwrap();
+        no_mismatch(&json_out(&buf));
+    }
 
     fn prepare_run() -> CommandLog {
         CommandLog::new("zypper -n in -y examplepkg", "done\n", "", 0, 5)
