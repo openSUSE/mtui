@@ -533,11 +533,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `downgrade-sent` row once the command was sent (before a transactional
   reboot, where the `downgrade` row used to go) and the `downgrade` row,
   its bytes unchanged, only on a host whose rollback was verified. A
-  failed, cancelled or unverified downgrade, or a host that did not come
-  back from its reboot, no longer settles the connect-time warning about
-  an earlier update; the warning then reads `...; a downgrade was sent by
-  <user> on <time> UTC but none is recorded as completed; ...`. A new or
-  multiversion package (the kernel) never verifies, so that warning stays
+  failed, cancelled or unverified downgrade, a host that did not come
+  back from its reboot, or one whose `rpm -q` after the downgrade did not
+  answer, no longer settles the connect-time warning about an earlier
+  update; the warning then reads `...; a downgrade was sent by <user> on
+  <time> UTC but none is recorded as completed; ...`. A host whose
+  `rpm -q` did not answer now also fails `downgrade` with `package version
+  query after the downgrade failed`, naming it. A new or multiversion
+  package (the kernel) never verifies, so that warning stays
   for 14 days or until a later `update` of a shared package.
   `list_history -e downgrade` lists both rows, on older releases too
   (#1044). **MCP note:** no schema change.
