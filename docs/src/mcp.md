@@ -1703,6 +1703,11 @@ The sections are `verdict`, `comment`, `people`, `update`, `install`, `issues`,
 `new_issues` from a report whose teregen predates it. Reads never change
 the report.
 
+Keys the server sends that this mtui does not model are kept where they
+can be paired with the typed model and sent back on `commit`; an explicit
+`null` on a key the model omits is not resent. The `report_*` tools neither
+show nor write them.
+
 ### Quoting the command log
 
 `report_section_write`, `report_field_write`, `report_field_patch`

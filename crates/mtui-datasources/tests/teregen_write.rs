@@ -14,6 +14,7 @@ use mtui_datasources::teregen::{
 };
 use mtui_datasources::{HttpClient, MAX_API_BODY, VerifyPolicy};
 use mtui_types::report_document::ReportDocument;
+use mtui_types::report_document::Unmodelled;
 use mtui_types::sanitize::TRUNCATION_MARK;
 use std::str::FromStr;
 use wiremock::matchers::{header, method, path};
@@ -176,6 +177,51 @@ async fn happy_path_body_is_mtuis_serialization() {
         .find(|r| r.url.path() == format!("/reports/{RRID}"))
         .unwrap();
     assert_eq!(std::str::from_utf8(&put_req.body).unwrap(), expected_body);
+}
+
+#[tokio::test]
+async fn upload_document_with_sends_kept_keys_and_returns_raw() {
+    let server = MockServer::start().await;
+    let (_dir, store_file) = store_path();
+    mount_auth_success(&server).await;
+
+    let mut raw_value = serde_json::to_value(minimal_document(RRID)).unwrap();
+    raw_value["zz_top"] = serde_json::json!(1);
+    let raw = raw_value.to_string();
+    let doc = ReportDocument::from_str(&raw).expect("fixture document parses");
+    let unmodelled = Unmodelled::of(&raw, &doc);
+
+    let mut response_doc = minimal_document(RRID);
+    response_doc.comment = mtui_types::report_document::Req(Some("stored".to_owned()));
+    let response_body = serde_json::to_string(&response_doc).unwrap();
+    Mock::given(method("PUT"))
+        .and(path(format!("/reports/{RRID}")))
+        .respond_with(
+            ResponseTemplate::new(202)
+                .set_body_string(response_body.clone())
+                .insert_header("etag", "\"fresh\""),
+        )
+        .mount(&server)
+        .await;
+
+    let outcome = client(&server, store_file)
+        .upload_document_with(
+            RRID,
+            &doc,
+            &unmodelled,
+            &Precondition::Match("\"x\"".to_owned()),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.raw, response_body);
+    let requests = server.received_requests().await.unwrap();
+    let put_req = requests
+        .iter()
+        .find(|r| r.url.path() == format!("/reports/{RRID}"))
+        .unwrap();
+    let sent: serde_json::Value = serde_json::from_slice(&put_req.body).unwrap();
+    assert_eq!(sent["zz_top"], serde_json::json!(1));
 }
 
 #[tokio::test]

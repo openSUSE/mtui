@@ -83,7 +83,12 @@ implementation detail. The `crates/*/tests/` fixtures are the authority.
   fixtures.
 - **Report document schema v1** — the JSON schema TeReGen serves
   (`report_document::SCHEMA_JSON`); drift from the live schema is checked at
-  load.
+  load: writes are refused unless every difference is an added optional
+  property outside `new_issues` items, a new `$defs` entry without an
+  `$anchor`/`$id`/`$recursiveAnchor`, or an annotation (`description`, `title`,
+  `$comment`, `examples`, `default`, `deprecated`). Unknown keys are kept
+  where they can be paired with the typed model and sent back; an explicit
+  `null` on a key the model omits is not resent.
 - **Remote-lock wire format** — one line, `timestamp:user:pid[:comment]`, shared
   by the operation lock and the pool-claim lock (see
   [Workflow concepts](concepts.md#locking)).

@@ -592,10 +592,14 @@ async fn load_via_document(
         },
     )?;
 
-    let document = match fetch {
-        Ok(DocumentFetch::Fresh { document, etag, .. }) => {
+    let (document, raw) = match fetch {
+        Ok(DocumentFetch::Fresh {
+            document,
+            raw,
+            etag,
+        }) => {
             report.base_mut().document_etag = etag;
-            document
+            (document, raw)
         }
         Ok(DocumentFetch::NotModified) => {
             return Err("the server's document is unchanged since the last load"
@@ -609,23 +613,31 @@ async fn load_via_document(
         Some(schema) => schema,
         None => client.fetch_schema().await,
     };
-    report.base_mut().schema_drift = match schema {
+    let schema_unchecked = schema.is_err();
+    let (drift, additions) = match schema {
         Ok(live) => {
-            let drift = mtui_types::report_document::schema_drift(&live);
-            if let Some(drift) = &drift {
-                warn!(drift = %sanitize_log(drift, REASON_LIMIT), "teregen's report schema differs from this mtui's; writes are refused");
+            let drift = mtui_types::report_document::classify_drift(&live);
+            if let Some(first) = drift.first_breaking() {
+                warn!(drift = %sanitize_log(first, REASON_LIMIT), "teregen's report schema differs from this mtui's; writes are refused");
+            } else if !drift.additive.is_empty() {
+                info!(additions = %sanitize_log(&drift.additive.join(", "), REASON_LIMIT), "teregen's report schema adds optional properties this mtui does not model; it keeps them as the server sent them");
             }
-            drift
+            (drift.first_breaking().map(str::to_owned), drift.additive)
         }
         Err(e) => {
             warn!(error = %e, "could not check teregen's report schema");
-            None
+            (None, Vec::new())
         }
     };
+    let base = report.base_mut();
+    base.schema_drift = drift;
+    base.schema_additions = additions;
+    base.schema_unchecked = schema_unchecked;
 
     crate::ingest::check_document(&document)?;
     crate::ingest::apply_document(report.base_mut(), &document);
     report.base_mut().document = Some(*document);
+    report.base_mut().adopt_unmodelled(&raw);
 
     if let Some(dir) = trpath.parent() {
         tokio::fs::create_dir_all(dir).await.map_err(|e| {
@@ -998,8 +1010,9 @@ mod ingest_tests {
     }
 
     /// Loads `RRID_STR` against a server whose `/schema` answers `schema`, and
-    /// returns the loaded report's `schema_drift`.
-    async fn drift_after_loading(schema: ResponseTemplate) -> Option<String> {
+    /// returns the loaded report's `(schema_drift, schema_additions,
+    /// schema_unchecked)`.
+    async fn drift_after_loading(schema: ResponseTemplate) -> (Option<String>, Vec<String>, bool) {
         let server = MockServer::start().await;
         mount_document(&server).await;
         Mock::given(method("GET"))
@@ -1021,33 +1034,103 @@ mod ingest_tests {
         )
         .await
         .expect("the load never fails because of the schema");
-        report.base().schema_drift.clone()
+        (
+            report.base().schema_drift.clone(),
+            report.base().schema_additions.clone(),
+            report.base().schema_unchecked,
+        )
     }
 
     #[tokio::test]
     async fn a_drifted_schema_loads_but_is_recorded() {
         let mut live: serde_json::Value =
             serde_json::from_str(mtui_types::report_document::SCHEMA_JSON).unwrap();
-        live["title"] = serde_json::json!("changed upstream");
+        live["properties"]["kind"]["enum"] = serde_json::json!(["maintenance", "slfo", "pi", "x"]);
 
-        let drift = drift_after_loading(ResponseTemplate::new(200).set_body_json(live)).await;
+        let (drift, additions, unchecked) =
+            drift_after_loading(ResponseTemplate::new(200).set_body_json(live)).await;
 
-        assert!(drift.is_some_and(|d| d.starts_with("/title")));
+        assert!(drift.is_some_and(|d| d.starts_with("/properties/kind")));
+        assert!(additions.is_empty());
+        assert!(!unchecked);
+    }
+
+    #[tokio::test]
+    async fn an_additive_schema_records_additions_not_drift() {
+        let mut live: serde_json::Value =
+            serde_json::from_str(mtui_types::report_document::SCHEMA_JSON).unwrap();
+        live["properties"]["zz"] = serde_json::json!({"type": "object"});
+
+        let (drift, additions, unchecked) =
+            drift_after_loading(ResponseTemplate::new(200).set_body_json(live)).await;
+
+        assert_eq!(drift, None);
+        assert_eq!(additions, vec!["/properties/zz: added to live as optional"]);
+        assert!(!unchecked);
     }
 
     #[tokio::test]
     async fn a_matching_schema_records_no_drift() {
-        let drift = drift_after_loading(
+        let (drift, additions, unchecked) = drift_after_loading(
             ResponseTemplate::new(200).set_body_string(mtui_types::report_document::SCHEMA_JSON),
         )
         .await;
 
         assert_eq!(drift, None);
+        assert!(additions.is_empty());
+        assert!(!unchecked);
     }
 
     #[tokio::test]
     async fn an_unreadable_schema_does_not_fail_the_load() {
-        assert_eq!(drift_after_loading(ResponseTemplate::new(500)).await, None);
+        assert_eq!(
+            drift_after_loading(ResponseTemplate::new(500)).await,
+            (None, Vec::new(), true)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_document_with_unmodelled_keys_is_kept_at_load() {
+        let server = MockServer::start().await;
+        let mut raw: serde_json::Value = serde_json::from_str(&minimal_document(RRID_STR)).unwrap();
+        raw["zz_top"] = serde_json::json!(1);
+        Mock::given(method("GET"))
+            .and(path(format!("/reports/{RRID_STR}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(raw.to_string()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/schema"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(mtui_types::report_document::SCHEMA_JSON),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_for(&server);
+        let mut report = obs_report(&config);
+
+        load_via_document(
+            &mut report,
+            &rrid(),
+            &config,
+            &dir.path().join("log"),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        match &report.base().document_unmodelled {
+            mtui_types::report_document::Unmodelled::Kept(_) => {
+                assert_eq!(
+                    report.base().document_unmodelled.pointers(),
+                    &["/zz_top".to_owned()]
+                );
+            }
+            other => panic!("expected Kept, got {other:?}"),
+        }
     }
 
     /// Records when a request arrived, then answers with `template`.
@@ -1114,7 +1197,7 @@ mod ingest_tests {
         mount_document(&server).await;
         let mut live: serde_json::Value =
             serde_json::from_str(mtui_types::report_document::SCHEMA_JSON).unwrap();
-        live["title"] = serde_json::json!("changed upstream");
+        live["properties"]["kind"]["enum"] = serde_json::json!(["maintenance", "slfo", "pi", "x"]);
         Mock::given(method("GET"))
             .and(path("/schema"))
             .respond_with(ResponseTemplate::new(200).set_body_json(live))
