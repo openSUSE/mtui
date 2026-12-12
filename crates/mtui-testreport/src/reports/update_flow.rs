@@ -16,7 +16,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use mtui_hosts::target::removal;
+use mtui_hosts::target::{history, removal};
 use mtui_hosts::{
     CleanupReport, Command, HostError, HostsGroup, LockOutcome, Operation, OperationGroup,
     RebootFailure, RebootFailureCause, RepoFailure, RepoOp, RepoOutcome, SetRepo, TestRepos,
@@ -358,8 +358,10 @@ pub async fn perform_update_with_rollback(
 /// does not come back can no longer be written to.
 ///
 /// `id_field` carries the RRID for the ops that log one (`update`,
-/// `downgrade`) and is `None` for `prepare`. `install`/`uninstall` write their
-/// row from `OperationGroup::run` instead.
+/// `downgrade-sent`, `downgrade`) and is `None` for `prepare`. A `downgrade`
+/// row is the exception to the dispatch rule: it is written after the verdict,
+/// for the verified hosts only. `install`/`uninstall` write their row from
+/// `OperationGroup::run` instead.
 ///
 /// Scoped because no op's fan-out is guaranteed to reach the whole group:
 /// `prepare` drops hosts whose release key does not resolve or whose template
@@ -372,18 +374,8 @@ pub async fn add_op_history_for(
     id_field: Option<&str>,
     packages: &[String],
 ) {
-    let fields = op_history_fields(op, id_field, packages);
+    let fields = history::op_fields(op, id_field, packages);
     targets.add_history(&fields, Some(hosts)).await;
-}
-
-/// The colon-joined field list of a history row: `op[:id]:pkg-a pkg-b`.
-fn op_history_fields(op: &str, id_field: Option<&str>, packages: &[String]) -> Vec<String> {
-    let mut fields = vec![op.to_owned()];
-    if let Some(id) = id_field {
-        fields.push(id.to_owned());
-    }
-    fields.push(packages.join(" "));
-    fields
 }
 
 /// The `$repa` maintenance-selector for an update.
@@ -2505,7 +2497,7 @@ async fn downgrade_body(
         by_list.entry(sent).or_default().insert(host.clone());
     }
     for (sent, hosts) in by_list {
-        add_op_history_for(targets, &hosts, "downgrade", id, sent).await;
+        add_op_history_for(targets, &hosts, history::DOWNGRADE_SENT, id, sent).await;
     }
 
     failures.extend(
@@ -2516,7 +2508,7 @@ async fn downgrade_body(
     );
 
     // Plus the left-out hosts the verdict may still count as rolled back.
-    let ran: BTreeSet<String> = dispatched.into_keys().chain(candidates).collect();
+    let ran: BTreeSet<String> = dispatched.keys().cloned().chain(candidates).collect();
     let left_out: BTreeSet<String> = repo_failed
         .keys()
         .filter(|h| !ran.contains(*h))
@@ -2534,6 +2526,15 @@ async fn downgrade_body(
         if let Some(t) = targets.get_mut(host) {
             t.note_downgraded();
         }
+    }
+    // Before any early return: a peer's failure must not lose a verified host's row.
+    let mut by_list: BTreeMap<&[String], BTreeSet<String>> = BTreeMap::new();
+    for host in &completed {
+        let list = dispatched.get(host).map_or(packages, Vec::as_slice);
+        by_list.entry(list).or_default().insert(host.clone());
+    }
+    for (list, hosts) in by_list {
+        add_op_history_for(targets, &hosts, history::DOWNGRADE, id, list).await;
     }
 
     // A per-host check failure aborts first.
@@ -6083,7 +6084,7 @@ mod tests {
     #[tokio::test]
     async fn a_downgrade_names_the_host_it_completed_on_past_a_failed_peer() {
         let (t1, h1) = slmicro_target("h1", "pkg-a = 1.0-1\n", 0);
-        let (t2, _h2) = slmicro_target_failing_its_downgrade("h2");
+        let (t2, h2) = slmicro_target_failing_its_downgrade("h2");
         let mut group = HostsGroup::new(vec![t1, t2], false);
 
         let err = perform_downgrade(
@@ -6106,6 +6107,11 @@ mod tests {
             h1.fired_commands()
         );
         assert_eq!(err.completed(), ["h1"], "{err:?}");
+        assert_eq!(
+            downgrade_events(&h1),
+            ["downgrade-sent:pkg-a", "downgrade:pkg-a"]
+        );
+        assert_eq!(downgrade_events(&h2), ["downgrade-sent:pkg-a"]);
     }
 
     #[tokio::test]
@@ -6124,6 +6130,7 @@ mod tests {
                     query.clone(),
                     CommandLog::new(&query, format!("pkg-a {current}\n"), "", 0, 0),
                 );
+            let handle = conn.clone();
             let mut t = Target::with_connection(name, TargetState::Enabled, Box::new(conn));
             t.set_system(
                 System::new(
@@ -6136,9 +6143,11 @@ mod tests {
             let mut pkg = mtui_types::package::Package::new("pkg-a");
             pkg.set_required(Some("2.0-1")).unwrap();
             t.set_packages(vec![pkg]);
-            t
+            (t, handle)
         };
-        let mut group = HostsGroup::new(vec![host("h1", "1.0-1"), host("h2", "2.0-1")], false);
+        let (h1, h1_handle) = host("h1", "1.0-1");
+        let (h2, h2_handle) = host("h2", "2.0-1");
+        let mut group = HostsGroup::new(vec![h1, h2], false);
 
         let err = perform_downgrade(&mut group, &NoopRepo, &packages, None, &mut Vec::new())
             .await
@@ -6146,6 +6155,11 @@ mod tests {
 
         assert_eq!(err.reason, "downgrade not completed");
         assert_eq!(err.completed(), ["h1"], "{err:?}");
+        assert_eq!(
+            downgrade_events(&h1_handle),
+            ["downgrade-sent:pkg-a", "downgrade:pkg-a"]
+        );
+        assert_eq!(downgrade_events(&h2_handle), ["downgrade-sent:pkg-a"]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -6209,8 +6223,11 @@ mod tests {
         );
         assert!(rebooted(&h1), "{:?}", h1.fired_commands());
         assert_eq!(err.completed(), ["h1"], "{err:?}");
-        assert_eq!(downgrade_events(&h1), ["downgrade:pkg-a pkg-b"]);
-        assert_eq!(downgrade_events(&h2), ["downgrade:pkg-a"]);
+        assert_eq!(
+            downgrade_events(&h1),
+            ["downgrade-sent:pkg-a pkg-b", "downgrade:pkg-a pkg-b"]
+        );
+        assert_eq!(downgrade_events(&h2), ["downgrade-sent:pkg-a"]);
         assert!(downgrade_events(&h3).is_empty(), "h3 ran no downgrade");
     }
 
@@ -8935,7 +8952,8 @@ mod tests {
 
     const HISTORY_LOG: &str = "/var/log/mtui.log";
 
-    /// `handle`'s `downgrade` history rows, each without its `timestamp:user:` prefix.
+    /// `handle`'s `downgrade-sent` and `downgrade` history rows, in file order,
+    /// each without its `timestamp:user:` prefix.
     fn downgrade_events(handle: &MockConnection) -> Vec<String> {
         let contents = handle.file_contents(HISTORY_LOG).unwrap_or_default();
         String::from_utf8(contents)
@@ -8945,7 +8963,8 @@ mod tests {
                 let mut parts = l.splitn(3, ':');
                 let (ts, _user, event) = (parts.next()?, parts.next()?, parts.next()?);
                 assert!(ts.parse::<u64>().is_ok(), "timestamp of {l:?}");
-                event.starts_with("downgrade:").then(|| event.to_owned())
+                (event.starts_with("downgrade:") || event.starts_with("downgrade-sent:"))
+                    .then(|| event.to_owned())
             })
             .collect()
     }
@@ -9145,16 +9164,7 @@ mod tests {
         .await
         .expect_err("a lost transactional host must not report success");
 
-        let contents = String::from_utf8(
-            handle
-                .file_contents(HISTORY_LOG)
-                .expect("a host lost to its reboot must still have its history row"),
-        )
-        .unwrap();
-        assert!(
-            contents.contains(":downgrade:"),
-            "history line: {contents:?}"
-        );
+        assert_eq!(downgrade_events(&handle), ["downgrade-sent:pkg-a"]);
     }
 
     #[tokio::test]
@@ -9203,18 +9213,10 @@ mod tests {
                 .expect("the rollback downgrade records its own history row"),
         )
         .unwrap();
-        let downgrade_lines: Vec<&str> = contents
-            .lines()
-            .filter(|l| l.contains(":downgrade:"))
-            .collect();
         assert_eq!(
-            downgrade_lines.len(),
-            1,
-            "exactly one downgrade history row: {contents:?}"
-        );
-        assert!(
-            downgrade_lines[0].contains("SUSE:Maintenance:42:7"),
-            "the rollback's history row carries the RRID: {contents:?}"
+            downgrade_events(&handle),
+            ["downgrade-sent:SUSE:Maintenance:42:7:pkg-a"],
+            "the failed rollback is recorded as sent only: {contents:?}"
         );
     }
 
@@ -10482,7 +10484,10 @@ mod tests {
             1,
             "exactly one downgrade row on the healthy host: {contents:?}"
         );
-        assert_eq!(downgrade_events(&h1), ["downgrade:pkg-a"]);
+        assert_eq!(
+            downgrade_events(&h1),
+            ["downgrade-sent:pkg-a", "downgrade:pkg-a"]
+        );
         assert!(
             h2.file_contents(HISTORY_LOG).is_none(),
             "the dead-probe host ran no downgrade: {:?}",
@@ -10516,7 +10521,10 @@ mod tests {
             "{:?}",
             h2.commands()
         );
-        assert_eq!(downgrade_events(&h1), ["downgrade:pkg-a"]);
+        assert_eq!(
+            downgrade_events(&h1),
+            ["downgrade-sent:pkg-a", "downgrade:pkg-a"]
+        );
         assert!(
             h2.file_contents(HISTORY_LOG).is_none(),
             "{:?}",
@@ -10544,10 +10552,16 @@ mod tests {
         )
         .await;
 
-        assert_eq!(downgrade_events(&h1), ["downgrade:pkg-a pkg-b pkg-c"]);
-        assert_eq!(downgrade_events(&h2), ["downgrade:pkg-a pkg-c"]);
-        assert_eq!(downgrade_events(&h3), ["downgrade:pkg-a pkg-b pkg-c"]);
-        assert_eq!(downgrade_events(&h4), ["downgrade:pkg-a pkg-c"]);
+        let both = |list: &str| {
+            [
+                format!("downgrade-sent:{list}"),
+                format!("downgrade:{list}"),
+            ]
+        };
+        assert_eq!(downgrade_events(&h1), both("pkg-a pkg-b pkg-c"));
+        assert_eq!(downgrade_events(&h2), both("pkg-a pkg-c"));
+        assert_eq!(downgrade_events(&h3), both("pkg-a pkg-b pkg-c"));
+        assert_eq!(downgrade_events(&h4), both("pkg-a pkg-c"));
     }
 
     #[tokio::test]
@@ -12125,13 +12139,17 @@ mod tests {
             .expect_err("h2 was not downgraded");
 
             assert_eq!(err.completed(), ["h1", "h3"], "{says}: {err:?}");
+            assert_eq!(
+                downgrade_events(&h1),
+                [format!("downgrade:{}", packages.join(" "))],
+                "{says}: the reset is verified, though no downgrade was sent"
+            );
             assert!(
                 degradations(&diagnostics)
                     .iter()
                     .any(|t| t.starts_with("h1: refreshing repos failed") && t.ends_with(says)),
                 "{says}: {diagnostics:?}"
             );
-            assert!(!has_downgrade_row(&h1), "only a reset ran on h1");
         }
     }
 
@@ -12435,7 +12453,14 @@ mod tests {
             !texts.iter().any(|t| t.contains("rollback also failed")),
             "h1 is restored: {texts:?}"
         );
-        assert!(!has_downgrade_row(&h1), "only a reset ran on h1");
+        assert_eq!(
+            downgrade_events(&h1),
+            [format!(
+                "downgrade:SUSE:Maintenance:42:7:{}",
+                packages.join(" ")
+            )],
+            "the reset is verified, though no downgrade was sent"
+        );
     }
 
     #[tokio::test]
@@ -16376,7 +16401,10 @@ mod tests {
         );
         assert_eq!(
             downgrade_events(&h1),
-            ["downgrade:SUSE:Maintenance:42:7:pkg-a"]
+            [
+                "downgrade-sent:SUSE:Maintenance:42:7:pkg-a",
+                "downgrade:SUSE:Maintenance:42:7:pkg-a"
+            ]
         );
         assert!(
             downgrade_events(&h2).is_empty(),

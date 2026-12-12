@@ -6326,6 +6326,37 @@ mod tests {
         );
     }
 
+    /// A downgrade sent but never verified leaves the update open and says so.
+    #[tokio::test]
+    async fn add_named_hosts_names_a_downgrade_sent_but_not_completed() {
+        let (_refhosts_dir, config) = config_with_path_refhosts();
+        let (mut s, buf) = history_session(config);
+        let (now, shown) = history_now();
+        let host = "hist-sent.invalid";
+        s.inject_mock_connection(
+            host,
+            history_host(
+                host,
+                &format!(
+                    "{now}:bob:update:SUSE:Maintenance:2:2:pkg-a pkg-b\n\
+                     {now}:carol:downgrade-sent:SUSE:Maintenance:2:2:pkg-a pkg-b\n"
+                ),
+            ),
+        );
+
+        s.add_named_hosts(vec![host.to_owned()]).await;
+
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "warning: {host}: history records an update of SUSE:Maintenance:2:2 by bob on \
+                 {shown} UTC (pkg-a, pkg-b); a downgrade was sent by carol on {shown} UTC but \
+                 none is recorded as completed; it may still be applied, unless that session \
+                 is still testing\n"
+            )
+        );
+    }
+
     /// The session's own RRID, as a restarted process reloads it, points at
     /// `downgrade`.
     #[tokio::test]

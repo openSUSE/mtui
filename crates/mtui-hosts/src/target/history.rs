@@ -1,8 +1,10 @@
-//! Updates an earlier session may have left applied, read at connect from
-//! the host's `/var/log/mtui.log`.
+//! The rows of a host's `/var/log/mtui.log`, and the updates an earlier
+//! session may have left applied, read from them at connect.
 //!
-//! An `update` or `downgrade` row records a dispatch, not an outcome, so an
-//! open entry says only that the update may still be applied.
+//! An `update` row records a dispatch, not an outcome, so an open entry says
+//! only that the update may still be applied. A `downgrade-sent` row records
+//! a dispatched rollback and a `downgrade` row a verified one; only the latter
+//! settles an entry.
 
 use std::time::Duration;
 
@@ -20,6 +22,36 @@ const READ_LIMIT: Duration = Duration::from_secs(10);
 /// An entry at least this old (seconds) is not reported.
 pub const MAX_AGE_SECS: u64 = 14 * 24 * 60 * 60;
 
+/// The verb of an `update` row.
+pub const UPDATE: &str = "update";
+
+/// The verb of a row naming a host whose rollback was verified.
+pub const DOWNGRADE: &str = "downgrade";
+
+/// The verb of a row naming a host a downgrade command was sent to.
+pub const DOWNGRADE_SENT: &str = "downgrade-sent";
+
+/// The fields of a workflow op's row, `op[:id]:pkg-a pkg-b`, for
+/// [`Target::add_history`].
+#[must_use]
+pub fn op_fields(op: &str, id: Option<&str>, packages: &[String]) -> Vec<String> {
+    let mut fields = vec![op.to_owned()];
+    if let Some(id) = id {
+        fields.push(id.to_owned());
+    }
+    fields.push(packages.join(" "));
+    fields
+}
+
+/// Who wrote a row, and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attempt {
+    /// The session user that wrote the row.
+    pub user: String,
+    /// The row's timestamp, in epoch seconds of the writer's clock.
+    pub when: u64,
+}
+
 /// An `update` row of the host's history that no later `downgrade` or
 /// overlapping `update` row follows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +64,8 @@ pub struct EarlierUpdate {
     pub when: u64,
     /// The packages the row names.
     pub packages: Vec<String>,
+    /// The latest later `downgrade-sent` row touching it, which settles nothing.
+    pub rollback_sent: Option<Attempt>,
 }
 
 /// The `update` rows of `tail` still open, newest first, dropping those at
@@ -47,11 +81,20 @@ pub fn open_updates(tail: &str, now: u64) -> Vec<EarlierUpdate> {
     }
     let mut open: Vec<EarlierUpdate> = Vec::new();
     for row in lines.filter_map(Row::parse) {
-        if !matches!(row.verb, "update" | "downgrade") {
+        if row.verb == DOWNGRADE_SENT {
+            for entry in open.iter_mut().filter(|e| row.touches(e)) {
+                entry.rollback_sent = Some(Attempt {
+                    user: row.user.to_owned(),
+                    when: row.when,
+                });
+            }
+            continue;
+        }
+        if row.verb != UPDATE && row.verb != DOWNGRADE {
             continue;
         }
         open.retain(|e| !row.touches(e));
-        if row.verb == "update"
+        if row.verb == UPDATE
             && let Some(rrid) = row.rrid
         {
             open.push(EarlierUpdate {
@@ -59,6 +102,7 @@ pub fn open_updates(tail: &str, now: u64) -> Vec<EarlierUpdate> {
                 user: row.user.to_owned(),
                 when: row.when,
                 packages: row.packages.iter().map(|p| (*p).to_owned()).collect(),
+                rollback_sent: None,
             });
         }
     }
@@ -283,6 +327,83 @@ mod tests {
                 .collect();
             assert_eq!(open(&log, NOW), want, "{name}");
         }
+    }
+
+    #[test]
+    fn a_sent_downgrade_annotates_without_settling() {
+        let t = NOW - 100;
+        let a = "SUSE:Maintenance:1:2";
+        let b = "SUSE:Maintenance:3:4";
+        let sent = |user: &str, when| {
+            Some(Attempt {
+                user: user.to_owned(),
+                when,
+            })
+        };
+        type Case = (&'static str, String, Vec<(&'static str, Option<Attempt>)>);
+        let cases: Vec<Case> = vec![
+            (
+                "a sent downgrade leaves it open, naming who sent it",
+                row(t, "alice", &format!("update:{a}:pkg-a"))
+                    + &row(t + 1, "bob", &format!("downgrade-sent:{a}:pkg-a")),
+                vec![(a, sent("bob", t + 1))],
+            ),
+            (
+                "a sent downgrade of a shared package annotates it",
+                row(t, "alice", &format!("update:{a}:pkg-a pkg-b"))
+                    + &row(t + 1, "bob", "downgrade-sent:pkg-b"),
+                vec![(a, sent("bob", t + 1))],
+            ),
+            (
+                "a verified downgrade after the sent one closes it",
+                row(t, "alice", &format!("update:{a}:pkg-a"))
+                    + &row(t + 1, "bob", &format!("downgrade-sent:{a}:pkg-a"))
+                    + &row(t + 2, "bob", &format!("downgrade:{a}:pkg-a")),
+                vec![],
+            ),
+            (
+                "a disjoint sent downgrade does not annotate it",
+                row(t, "alice", &format!("update:{a}:pkg-a"))
+                    + &row(t + 1, "bob", &format!("downgrade-sent:{b}:pkg-z")),
+                vec![(a, None)],
+            ),
+            (
+                "an update re-run after the sent downgrade clears it",
+                row(t, "alice", &format!("update:{a}:pkg-a"))
+                    + &row(t + 1, "bob", &format!("downgrade-sent:{a}:pkg-a"))
+                    + &row(t + 2, "carol", &format!("update:{a}:pkg-a")),
+                vec![(a, None)],
+            ),
+            (
+                "the latest sent downgrade is named",
+                row(t, "alice", &format!("update:{a}:pkg-a"))
+                    + &row(t + 1, "bob", &format!("downgrade-sent:{a}:pkg-a"))
+                    + &row(t + 2, "carol", &format!("downgrade-sent:{a}:pkg-a")),
+                vec![(a, sent("carol", t + 2))],
+            ),
+        ];
+        for (name, log, want) in cases {
+            let got: Vec<(String, Option<Attempt>)> = open_updates(&log, NOW)
+                .into_iter()
+                .map(|e| (e.rrid, e.rollback_sent))
+                .collect();
+            let want: Vec<(String, Option<Attempt>)> =
+                want.into_iter().map(|(r, s)| (r.to_owned(), s)).collect();
+            assert_eq!(got, want, "{name}");
+        }
+    }
+
+    #[test]
+    fn op_fields_name_the_id_only_when_given() {
+        let packages = ["pkg-a".to_owned(), "pkg-b".to_owned()];
+        assert_eq!(
+            op_fields(DOWNGRADE_SENT, Some("SUSE:Maintenance:1:2"), &packages),
+            ["downgrade-sent", "SUSE:Maintenance:1:2", "pkg-a pkg-b"]
+        );
+        assert_eq!(
+            op_fields("prepare", None, &packages),
+            ["prepare", "pkg-a pkg-b"]
+        );
     }
 
     #[test]

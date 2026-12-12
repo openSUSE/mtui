@@ -11,6 +11,8 @@ mod fanout_spinner_production_runtime;
 mod fanout_spinner_visible;
 #[path = "history_append.rs"]
 mod history_append;
+#[path = "history_format.rs"]
+mod history_format;
 #[path = "lock_format.rs"]
 mod lock_format;
 #[path = "operation_group.rs"]

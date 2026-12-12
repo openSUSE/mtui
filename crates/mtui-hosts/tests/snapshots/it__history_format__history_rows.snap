@@ -1,0 +1,12 @@
+---
+source: crates/mtui-hosts/tests/history_format.rs
+expression: written_rows().await
+---
+<ts>:alice:prepare:pkg-a pkg-b
+<ts>:alice:update:SUSE:Maintenance:1:2:pkg-a pkg-b
+<ts>:alice:downgrade-sent:SUSE:Maintenance:1:2:pkg-a pkg-b
+<ts>:alice:downgrade-sent:pkg-a pkg-b
+<ts>:alice:downgrade:SUSE:Maintenance:1:2:pkg-a pkg-b
+<ts>:alice:downgrade:pkg-a pkg-b
+<ts>:alice:install:pkg-a
+<ts>:alice:uninstall:pkg-a

@@ -1101,8 +1101,8 @@ pub fn leftover_notices(
 const EARLIER_UPDATES_SHOWN: usize = 3;
 
 /// One `warning:` line per update `host`'s history records with no later
-/// downgrade, newest first, then a count of those not named. `loaded` is the
-/// session's RRID: that update's line points at `downgrade`.
+/// verified downgrade, newest first, then a count of those not named. `loaded`
+/// is the session's RRID: that update's line points at `downgrade`.
 pub(crate) fn earlier_update_notices(
     host: &str,
     updates: &[mtui_hosts::EarlierUpdate],
@@ -1110,26 +1110,39 @@ pub(crate) fn earlier_update_notices(
 ) -> Vec<String> {
     let clean = |s: &str| one_line(s, None);
     let host = clean(host);
+    let utc = |when: u64| {
+        i64::try_from(when)
+            .ok()
+            .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+            .map_or_else(
+                || when.to_string(),
+                |dt| dt.format("%Y-%m-%d %H:%M").to_string(),
+            )
+    };
     let mut lines: Vec<String> = updates
         .iter()
         .take(EARLIER_UPDATES_SHOWN)
         .map(|update| {
-            let when = i64::try_from(update.when)
-                .ok()
-                .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
-                .map_or_else(
-                    || update.when.to_string(),
-                    |dt| dt.format("%Y-%m-%d %H:%M").to_string(),
-                );
+            let when = utc(update.when);
             let packages: Vec<String> = update.packages.iter().map(|p| clean(p)).collect();
             let then = if update.rrid == loaded {
                 "it may still be applied; `downgrade` rolls it back"
             } else {
                 "it may still be applied, unless that session is still testing"
             };
+            let after = update.rollback_sent.as_ref().map_or_else(
+                || " with no later downgrade".to_owned(),
+                |sent| {
+                    format!(
+                        "; a downgrade was sent by {} on {} UTC but none is recorded as completed",
+                        clean(&sent.user),
+                        utc(sent.when)
+                    )
+                },
+            );
             format!(
-                "warning: {host}: history records an update of {} by {} on {when} UTC ({}) \
-                 with no later downgrade; {then}",
+                "warning: {host}: history records an update of {} by {} on {when} UTC ({}){after}; \
+                 {then}",
                 clean(&update.rrid),
                 clean(&update.user),
                 packages.join(", ")
@@ -2012,7 +2025,37 @@ mod tests {
             user: user.to_owned(),
             when,
             packages: vec!["pkg-a".to_owned(), "pkg-b".to_owned()],
+            rollback_sent: None,
         }
+    }
+
+    #[test]
+    fn earlier_update_notices_name_a_downgrade_sent_but_not_completed() {
+        let mut update = earlier("SUSE:Maintenance:1:1", "alice", 1_765_000_000);
+        update.rollback_sent = Some(mtui_hosts::Attempt {
+            user: "bob\tx".to_owned(),
+            when: 1_765_000_060,
+        });
+        let updates = [update];
+
+        assert_eq!(
+            earlier_update_notices("h1", &updates, "SUSE:Maintenance:9:9"),
+            [
+                "warning: h1: history records an update of SUSE:Maintenance:1:1 by alice on \
+                 2025-12-06 05:46 UTC (pkg-a, pkg-b); a downgrade was sent by bob x on \
+                 2025-12-06 05:47 UTC but none is recorded as completed; it may still be \
+                 applied, unless that session is still testing"
+            ]
+        );
+        assert_eq!(
+            earlier_update_notices("h1", &updates, "SUSE:Maintenance:1:1"),
+            [
+                "warning: h1: history records an update of SUSE:Maintenance:1:1 by alice on \
+                 2025-12-06 05:46 UTC (pkg-a, pkg-b); a downgrade was sent by bob x on \
+                 2025-12-06 05:47 UTC but none is recorded as completed; it may still be \
+                 applied; `downgrade` rolls it back"
+            ]
+        );
     }
 
     #[test]
