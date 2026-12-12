@@ -1,12 +1,12 @@
 //! QE policy over issues, stated gaps, openQA claims, scripts and bug ids.
 
 use super::blocks::{Piece, block_header, commands, is_command_line, pieces, typed_command};
-use super::classify::{basename, parse_commands, sends_stdout};
+use super::classify::{Simple, basename, parse_commands, sends_stdout};
 use super::slots::{Slot, not_on_host, scenario_parts};
 use super::{Field, LintPolicy, quote};
 use crate::report_document::check::{Finding, FindingCode};
 use crate::report_document::{IssueStatus, ReportDocument, escape_token};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// `fixed-without-before-after`, `reproducer-unclaimed` and
 /// `trigger-without-reproducer`, per issue.
@@ -536,20 +536,74 @@ fn in_scratch(path: &str) -> bool {
         .any(|dir| path.starts_with(dir))
 }
 
+/// Whether the shell expands `word` before it reaches the command.
+fn expands(word: &str) -> bool {
+    word.starts_with('~') || word.contains(['$', '`', '*', '?', '[', '{'])
+}
+
+/// `word` as an absolute path, `.` and `..` folded: a relative one read
+/// against `cwd`, and none when `cwd` is unknown. A word the shell expands
+/// is kept as typed when absolute and has no path when relative.
+fn resolve(cwd: Option<&str>, word: &str) -> Option<String> {
+    if expands(word) {
+        return word.starts_with('/').then(|| word.to_owned());
+    }
+    let joined = if word.starts_with('/') {
+        word.to_owned()
+    } else {
+        format!("{}/{word}", cwd?)
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in joined.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
+/// The simple commands of `line`, each with the directory a plain
+/// `cd <dir>` before it in the line left it in; any other `cd` leaves it
+/// unknown.
+fn with_cwd(line: &str) -> Vec<(Simple, Option<String>)> {
+    let mut cwd: Option<String> = None;
+    let mut piped = false;
+    let mut out = Vec::new();
+    for command in parse_commands(line) {
+        let in_pipeline = piped || command.piped;
+        piped = command.piped;
+        // A pipeline runs its `cd` in a subshell.
+        if command.words[0] == "cd" && !in_pipeline {
+            cwd = match &command.words[1..] {
+                [dir] if !dir.starts_with('-') && !expands(dir) => resolve(cwd.as_deref(), dir),
+                _ => None,
+            };
+        }
+        let at = cwd.clone();
+        out.push((command, at));
+    }
+    out
+}
+
 /// What a command runs from a scratch directory.
 #[derive(Default)]
-pub(super) struct ScratchRuns<'a> {
+pub(super) struct ScratchRuns {
     /// The script it runs, or each source a compiler is given.
-    pub(super) paths: Vec<&'a str>,
+    pub(super) paths: Vec<String>,
     /// Whether `paths` are compiled.
     pub(super) compiled: bool,
     /// A compiler's `-o` or `--output` output, wherever it is.
-    pub(super) output: Option<&'a str>,
+    pub(super) output: Option<String>,
 }
 
 /// The files `words`, a simple command's words with its redirections split
-/// off, runs from a scratch directory.
-pub(super) fn scratch_runs(words: &[String]) -> ScratchRuns<'_> {
+/// off, runs from a scratch directory, each path read against `cwd`; a
+/// command word is a path only when it holds a `/`.
+pub(super) fn scratch_runs(words: &[String], cwd: Option<&str>) -> ScratchRuns {
     let Some(first) = words.first() else {
         return ScratchRuns::default();
     };
@@ -563,30 +617,72 @@ pub(super) fn scratch_runs(words: &[String]) -> ScratchRuns<'_> {
         while let Some(arg) = args.next() {
             let arg = arg.as_str();
             if arg == "-o" || arg == "--output" {
-                runs.output = args.next().map(String::as_str);
+                runs.output = args.next().and_then(|o| resolve(cwd, o));
             } else if let Some(output) = arg
                 .strip_prefix("--output=")
                 .or_else(|| arg.strip_prefix("-o"))
             {
-                runs.output = Some(output);
+                runs.output = resolve(cwd, output);
             } else if VALUED_OPTIONS.contains(&arg) {
                 args.next();
-            } else if !arg.starts_with('-') && in_scratch(arg) {
-                runs.paths.push(arg);
+            } else if !arg.starts_with('-') {
+                runs.paths
+                    .extend(resolve(cwd, arg).filter(|p| in_scratch(p)));
             }
         }
         return runs;
     }
-    let script = match name {
-        "sh" | "bash" | "source" | "." | "perl" | "ruby" => {
-            words[1..].iter().find(|a| !a.starts_with('-'))
+    let shell = matches!(name, "sh" | "bash");
+    // The first operand, past options and the values of `valued`; none when
+    // an option in `instead` runs inline code, a module or stdin. A short
+    // option cluster such as `-ne` is read letter by letter, up to a letter
+    // whose value is the rest of it or the next word.
+    let operand = |instead: &[&str], valued: &[&str]| {
+        let has = |list: &[&str], c: char| {
+            list.iter()
+                .any(|o| o.strip_prefix('-') == Some(c.encode_utf8(&mut [0; 4])))
+        };
+        let mut args = words[1..].iter();
+        while let Some(arg) = args.next() {
+            let a = arg.as_str();
+            if a == "--" {
+                return args.next();
+            } else if instead.contains(&a) {
+                return None;
+            } else if let Some(flags) = a.strip_prefix('-').filter(|f| !f.starts_with('-')) {
+                for (at, c) in flags.char_indices() {
+                    if has(instead, c) {
+                        return None;
+                    }
+                    if has(valued, c) {
+                        if at + c.len_utf8() == flags.len() {
+                            args.next();
+                        }
+                        break;
+                    }
+                }
+            } else if shell && a.starts_with('+') {
+                if valued.contains(&a) {
+                    args.next();
+                }
+            } else if !a.starts_with('-') {
+                return Some(arg);
+            }
         }
-        name if name.starts_with("python") => words[1..].iter().find(|a| !a.starts_with('-')),
-        _ => Some(first),
+        None
+    };
+    let script = match name {
+        _ if shell => operand(&["-c", "-s", "-"], &["-o", "+o", "-O", "+O"]),
+        // A name with no `/` is looked up in PATH.
+        "source" | "." => operand(&[], &[]).filter(|w| w.contains('/')),
+        "perl" => operand(&["-e", "-E"], &["-I", "-M", "-m"]),
+        "ruby" => operand(&["-e"], &["-I", "-r", "-E", "-C"]),
+        name if name.starts_with("python") => operand(&["-c", "-m", "-"], &["-W", "-X"]),
+        _ => Some(first).filter(|w| w.contains('/')),
     };
     ScratchRuns {
         paths: script
-            .map(String::as_str)
+            .and_then(|s| resolve(cwd, s))
             .filter(|s| in_scratch(s))
             .into_iter()
             .collect(),
@@ -606,8 +702,9 @@ struct ScratchRun {
 /// directory, whose source no `cat` of it, no listing under a line naming it
 /// and no attached file of its name shows (a program a quoted compile built
 /// owes nothing itself); `reproducer-unshown` when one run
-/// of it is in a reproducer, an issue comment whose `reproducer` is true or
-/// that the tester filed.
+/// of it, or of a program compiled from it, is in a reproducer, an issue
+/// comment whose `reproducer` is true or that the tester filed. A relative
+/// path is read against a plain `cd <dir>` earlier in its command line.
 pub(super) fn script_rules(
     doc: &ReportDocument,
     fields: &[Field],
@@ -623,7 +720,7 @@ pub(super) fn script_rules(
     let mut runs: Vec<ScratchRun> = Vec::new();
     let mut shown: BTreeSet<String> = BTreeSet::new();
     // A program built from a quoted compile owes its sources, not itself.
-    let mut built: BTreeSet<String> = BTreeSet::new();
+    let mut built: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for field in fields {
         let reproducer = reproducers.contains(&field.pointer);
         let mut lead = "";
@@ -648,7 +745,7 @@ pub(super) fn script_rules(
                             basename(w.trim_matches(|c: char| "`'\":,.()".contains(c))).to_owned()
                         }));
                     }
-                    for command in lines.iter().flat_map(|l| parse_commands(l)) {
+                    for (command, cwd) in lines.iter().flat_map(|l| with_cwd(l)) {
                         let words = &command.words;
                         if basename(&words[0]) == "cat" {
                             shown.extend(words[1..].iter().map(|w| basename(w).to_owned()));
@@ -668,9 +765,14 @@ pub(super) fn script_rules(
                                 );
                             }
                         }
-                        let found = scratch_runs(words);
-                        built.extend(found.output.map(str::to_owned));
+                        let found = scratch_runs(words, cwd.as_deref());
                         let compiled = found.compiled;
+                        if let Some(output) = found.output {
+                            built
+                                .entry(output)
+                                .or_default()
+                                .extend(found.paths.iter().cloned());
+                        }
                         for path in found.paths {
                             match runs.iter_mut().find(|r| r.path == path) {
                                 // One run is one finding, a reproducer's if any.
@@ -681,7 +783,7 @@ pub(super) fn script_rules(
                                 Some(_) => {}
                                 None => runs.push(ScratchRun {
                                     pointer: field.pointer.clone(),
-                                    path: path.to_owned(),
+                                    path,
                                     compiled,
                                     reproducer,
                                 }),
@@ -692,9 +794,28 @@ pub(super) fn script_rules(
             }
         }
     }
+    // A reproducer that runs a built program owes its sources, and theirs.
+    let mut queue: Vec<(String, String)> = runs
+        .iter()
+        .filter(|r| r.reproducer)
+        .map(|r| (r.path.clone(), r.pointer.clone()))
+        .collect();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    while let Some((path, pointer)) = queue.pop() {
+        for source in built.get(&path).into_iter().flatten() {
+            if !visited.insert(source.clone()) {
+                continue;
+            }
+            if let Some(run) = runs.iter_mut().find(|r| &r.path == source && !r.reproducer) {
+                run.pointer.clone_from(&pointer);
+                run.reproducer = true;
+            }
+            queue.push((source.clone(), pointer.clone()));
+        }
+    }
     for run in runs {
         let name = basename(&run.path);
-        if built.contains(&run.path) || shown.contains(name) || policy.attached.contains(name) {
+        if built.contains_key(&run.path) || shown.contains(name) || policy.attached.contains(name) {
             continue;
         }
         let (code, what) = if run.reproducer {
@@ -1727,6 +1848,241 @@ mod tests {
         );
         let script = with_regression_line(&block("h2", 1, "sh /tmp/repro.sh", "ok\n", 0));
         assert_eq!(run(&script, &attached(&["repro.sh"])), []);
+    }
+
+    fn attaching(names: &[&str]) -> LintPolicy {
+        LintPolicy {
+            attached: names.iter().map(|n| (*n).to_owned()).collect(),
+            ..LintPolicy::default()
+        }
+    }
+
+    /// A compile quoted after a `cd` builds the absolute program its
+    /// reproducer runs, from a source the attachment shows. Mutations
+    /// caught: keeping `-o` or a source as written, and not reading `cd`
+    /// inside `sh -c`.
+    #[test]
+    fn a_compile_after_cd_builds_the_absolute_program() {
+        let compile = block(
+            "h2",
+            15,
+            "sh -c \"mv /tmp/qam11022_probe.c /tmp/qam-11022-run/probe.c; cd \
+             /tmp/qam-11022-run; sha256sum probe.c; gcc -O0 -g -Wall -o probe probe.c \
+             -l:libyang.so.2; sha256sum probe\"",
+            "",
+            0,
+        );
+        let exec = block("h2", 16, "/tmp/qam-11022-run/probe", "ok\n", 0);
+        let v = with_issue(&json!(true), false, &format!("{compile}\n\n{exec}"));
+        assert_eq!(run(&v, &attaching(&["probe.c"])), []);
+        let doc: ReportDocument = v.to_string().parse().unwrap();
+        let unshown: Vec<_> = lint(&doc, &LintPolicy::default())
+            .into_iter()
+            .map(|f| (f.code, f.message))
+            .collect();
+        assert_eq!(
+            unshown,
+            [(
+                FindingCode::ReproducerUnshown,
+                "compiles /tmp/qam-11022-run/probe.c, a reproducer whose source the report \
+                 does not show: quote a `cat` of it, list it under a line naming it, or \
+                 attach it with report_artifact_put"
+                    .to_owned()
+            )]
+        );
+    }
+
+    /// A reproducer that runs a built program owes its compile's sources,
+    /// wherever the compile is quoted. Mutation caught: dropping the
+    /// inheritance, which leaves the regression field's warning.
+    #[test]
+    fn a_binary_run_in_a_reproducer_makes_its_source_the_reproducers() {
+        let compile = block("h2", 1, "gcc -o /tmp/probe /tmp/probe.c", "", 0);
+        let exec = block("h2", 2, "/tmp/probe", "ok\n", 0);
+        let mut v = with_issue(&json!(true), false, &exec);
+        let text = v["testing"]["regression"]["comment"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        v["testing"]["regression"]["comment"] = json!(format!("{text}\n{compile}\n"));
+        assert_eq!(
+            codes(&v),
+            [(FindingCode::ReproducerUnshown, ISSUE.to_owned())]
+        );
+        assert_eq!(run(&v, &attaching(&["probe.c"])), []);
+    }
+
+    /// Mutations caught: passing the status down one compile only, and a
+    /// walk that never ends on a cycle of outputs.
+    #[test]
+    fn a_reproducer_owes_the_sources_of_a_chain_of_compiles() {
+        let with_compile = |compile: &str| {
+            let exec = block("h2", 2, "/tmp/a", "ok\n", 0);
+            let mut v = with_issue(&json!(true), false, &exec);
+            let text = v["testing"]["regression"]["comment"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let compile = block("h2", 1, compile, "", 0);
+            v["testing"]["regression"]["comment"] = json!(format!("{text}\n{compile}\n"));
+            v
+        };
+        let v = with_compile("gcc -o /tmp/a.o /tmp/a.c; gcc -o /tmp/a /tmp/a.o");
+        assert_eq!(
+            codes(&v),
+            [(FindingCode::ReproducerUnshown, ISSUE.to_owned())]
+        );
+        let v = with_compile("gcc -o /tmp/a /tmp/b; gcc -o /tmp/b /tmp/a");
+        assert_eq!(codes(&v), []);
+    }
+
+    /// Mutations caught: carrying `cd` to the next command line, resolving
+    /// against an unreadable `cd`, and not judging a relative run at all.
+    #[test]
+    fn cd_does_not_carry_to_the_next_entry_and_an_unknown_cd_resolves_nothing() {
+        let entries = format!(
+            "{}\n\n{}",
+            block("h2", 1, "cd /tmp/x", "", 0),
+            block("h2", 2, "./r.sh", "ok\n", 0)
+        );
+        assert_eq!(codes(&with_regression_line(&entries)), []);
+        let typed = "```\n$ cd /tmp/x\n$ ./r.sh\n```";
+        assert_eq!(codes(&with_issue(&json!(false), false, typed)), []);
+        assert_eq!(
+            codes(&with_issue(
+                &json!(false),
+                false,
+                "```\n$ cd /tmp/x; ./r.sh\n```"
+            )),
+            [(FindingCode::UnshownScript, ISSUE.to_owned())],
+            "one typed line keeps its cd"
+        );
+        for cmd in [
+            "cd /tmp; cd $D; ./r.sh",
+            "cd /tmp; cd; ./r.sh",
+            "cd /tmp; cd -; ./r.sh",
+            "cd /tmp; cd ~/x; ./r.sh",
+            "cd /tmp; cd -P /tmp/x; ./r.sh",
+            "cd x; ./r.sh",
+            "cd /tmp/x | true; ./r.sh",
+            "true | cd /tmp/x; ./r.sh",
+            "cd /tmp/$D; ./r.sh",
+            "cd /tmp/x; sh *.sh",
+            "cd /tmp/x; gcc r?.c",
+            "cd /tmp/x; python3 -c print",
+            "cd /tmp/x; python3 -m venv",
+            "cd /tmp/x; perl -e 1",
+            "cd /tmp/x; ruby -E utf-8 -e 1",
+            "cd /tmp/x; cd -L; ./r.sh",
+            "cd /tmp/x; cd -P; ./r.sh",
+        ] {
+            let v = with_regression_line(&block("h2", 1, cmd, "ok\n", 0));
+            assert_eq!(codes(&v), [], "{cmd}");
+        }
+        for (cmd, path) in [
+            ("cd /tmp/x && ./r.sh", "/tmp/x/r.sh"),
+            ("cd /tmp/x; sh r.sh", "/tmp/x/r.sh"),
+            ("cd /tmp; cd x/y; ../r.sh", "/tmp/x/r.sh"),
+            ("cd /home && ../var/tmp/r.sh", "/var/tmp/r.sh"),
+            ("cd /tmp/x; python3 -u r.py", "/tmp/x/r.py"),
+            ("cd /tmp/x; perl -w r.pl", "/tmp/x/r.pl"),
+            ("cd /tmp/x; bash -e r.sh", "/tmp/x/r.sh"),
+            ("cd /tmp/x; cd /tmp/y | true; ./r.sh", "/tmp/x/r.sh"),
+            ("cd /tmp/x; true | cd /tmp/y; ./r.sh", "/tmp/x/r.sh"),
+        ] {
+            let v = with_regression_line(&block("h2", 1, cmd, "ok\n", 0));
+            assert_eq!(
+                messages(&v),
+                [format!(
+                    "runs {path}, whose source the report does not show: quote a `cat` of it, \
+                     list it under a line naming it, or attach it with report_artifact_put"
+                )],
+                "{cmd}"
+            );
+        }
+    }
+
+    /// An interpreter's script is its first operand past option values and
+    /// `--`; stdin, and a `source` name PATH looks up, run no such file.
+    /// Mutations caught: dropping any interpreter's value-taking options,
+    /// `--`, the stdin options, or the `/` a sourced file needs.
+    #[test]
+    fn an_interpreters_script_is_its_first_operand() {
+        let unshown = |path: &str| {
+            vec![format!(
+                "runs {path}, whose source the report does not show: quote a `cat` of it, \
+                 list it under a line naming it, or attach it with report_artifact_put"
+            )]
+        };
+        for cmd in [
+            "bash -o pipefail r.sh",
+            "bash +o posix r.sh",
+            "sh -O extglob r.sh",
+            "bash +O extglob r.sh",
+            "bash +x r.sh",
+            "sh -- r.sh",
+            "perl -I lib r.sh",
+            "perl -M strict r.sh",
+            "ruby -I lib r.sh",
+            "ruby -r json r.sh",
+            "ruby -E utf-8 r.sh",
+            "ruby -C /tmp/x r.sh",
+            "python3 -W ignore r.sh",
+            "python3 -X dev r.sh",
+            "python3 -- r.sh",
+            ". ./r.sh",
+            "perl -m strict r.sh",
+            "perl -lI lib r.sh",
+            "perl -Mfeature=say r.sh",
+            "ruby -wEutf-8 r.sh",
+            "python3 -Wdefault::DeprecationWarning r.sh",
+            "bash -xo pipefail r.sh",
+        ] {
+            let v = with_regression_line(&block("h2", 1, &format!("cd /tmp/x; {cmd}"), "", 0));
+            assert_eq!(messages(&v), unshown("/tmp/x/r.sh"), "{cmd}");
+        }
+        let v = with_regression_line(&block("h2", 1, "cd /tmp/x; bash -- -r.sh", "", 0));
+        assert_eq!(messages(&v), unshown("/tmp/x/-r.sh"), "an operand after --");
+        for cmd in [
+            "bash -s r.sh",
+            "bash -xs r.sh",
+            "sh - r.sh",
+            "source r.sh",
+            ". r.sh",
+            "perl -ne print r.sh",
+            "perl -eprint r.sh",
+            "perl -lE say r.sh",
+            "ruby -ne print r.sh",
+            "python3 -Bc print r.sh",
+            "python3 -mvenv r.sh",
+            "python3 - r.sh",
+            "bash -O extglob -c r.sh",
+            "bash -xc r.sh",
+        ] {
+            let v = with_regression_line(&block("h2", 1, &format!("cd /tmp/x; {cmd}"), "", 0));
+            assert_eq!(codes(&v), [], "{cmd}");
+        }
+    }
+
+    /// An absolute word the shell expands is judged as typed, never folded.
+    /// Mutations caught: folding it, or dropping it.
+    #[test]
+    fn an_expanding_absolute_word_is_kept_as_typed() {
+        let v = with_regression_line(&block("h2", 1, "sh /tmp/$D/../r.sh", "", 0));
+        assert_eq!(
+            messages(&v),
+            [
+                "runs /tmp/$D/../r.sh, whose source the report does not show: quote a `cat` of \
+                 it, list it under a line naming it, or attach it with report_artifact_put"
+            ]
+        );
+    }
+
+    /// Mutation caught: reading a command word without a `/` as a path.
+    #[test]
+    fn a_bare_command_word_is_not_read_against_cd() {
+        let v = with_regression_line(&block("h2", 1, "cd /tmp/x; make", "", 0));
+        assert_eq!(codes(&v), []);
     }
 
     /// Mutation caught: reading the job id on the claim's line only.
