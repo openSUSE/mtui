@@ -1300,6 +1300,41 @@ mod tests {
     }
 
     #[test]
+    fn unmodelled_keys_survive_save_and_restore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut raw_value: Value = serde_json::from_str(MAINTENANCE_OBS).unwrap();
+        raw_value["zz_top"] = json!(1);
+        let raw = raw_value.to_string();
+
+        let mut first = loaded(tmp.path(), Some("\"e1\""));
+        let doc: ReportDocument = raw.parse().unwrap();
+        first.document = Some(doc);
+        first.document_etag = Some("\"e1\"".to_owned());
+        first.adopt_unmodelled(&raw);
+        set_verdict(&mut first, "PASSED");
+        plant_saved(&first);
+
+        let mut second = report_found(tmp.path(), Some("\"e1\""));
+        assert!(second.base().pending_uncommitted.is_some());
+        let doc: ReportDocument = raw.parse().unwrap();
+        second.base_mut().document = Some(doc);
+        second.base_mut().adopt_unmodelled(&raw);
+
+        restore_uncommitted(&mut second).unwrap();
+
+        let base = second.base();
+        let body: Value = serde_json::from_str(
+            &base
+                .document_unmodelled
+                .body(base.document.as_ref().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["zz_top"], json!(1));
+        assert_eq!(body["verdict"], json!("PASSED"));
+    }
+
+    #[test]
     fn no_copy_leaves_the_report_clean() {
         let tmp = tempfile::tempdir().unwrap();
         let base = found(tmp.path(), Some("\"e1\""));

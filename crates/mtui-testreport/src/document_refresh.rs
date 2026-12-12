@@ -61,11 +61,16 @@ pub async fn refresh_document(
 
     match client.fetch_document(&id, etag.as_deref()).await? {
         DocumentFetch::NotModified => Ok(Refreshed::Unchanged),
-        DocumentFetch::Fresh { document, etag, .. } => {
+        DocumentFetch::Fresh {
+            document,
+            raw,
+            etag,
+        } => {
             check_document(&document).map_err(RefreshError::Refused)?;
             apply_document(report.base_mut(), &document);
             let base = report.base_mut();
             base.document = Some(*document);
+            base.adopt_unmodelled(&raw);
             base.document_etag.clone_from(&etag);
             base.clear_uncommitted().await;
             let repos = report.update_repos_parser();

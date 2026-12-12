@@ -594,6 +594,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `list_history -e downgrade` lists both rows, on older releases too
   (#1044). **MCP note:** no schema change.
 
+- A TeReGen report schema that only adds optional properties, a new `$defs`
+  entry without an `$anchor`/`$id`/`$recursiveAnchor`, or an annotation
+  (`description`, `title`, `$comment`, `examples`, `default`, `deprecated`)
+  no longer stops `commit`, `approve` and `reject`: unknown properties are
+  kept where they can be paired with the typed model and sent back; the
+  `report_*` tools neither show nor write them. Anything else (a removed or
+  changed property, a new required one or a new enum value, a property added
+  under `new_issues` items, under a conditional, or to a node that had no
+  `properties`) still refuses writes until mtui is upgraded. Writes are
+  also refused when the loaded document could not be read whole and the
+  live schema adds properties or could not be fetched at load (previously
+  they went through, silently dropping keys).
+
 - `remove_host` and `unload` now refuse while an update this session
   applied, or packages its `prepare` ran for, are still recorded on a host
   they would drop: no completed `downgrade` (or, for `prepare` packages,

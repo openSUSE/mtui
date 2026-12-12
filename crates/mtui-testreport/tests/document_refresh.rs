@@ -202,6 +202,58 @@ async fn force_fetches_unconditionally_and_replaces_the_local_document() {
     assert!(!report.base().document_dirty);
 }
 
+#[tokio::test]
+async fn a_refresh_adopts_the_new_server_copys_unmodelled_keys() {
+    let server = MockServer::start().await;
+    let mut report = loaded_report();
+
+    // Refresh to a body with an unknown key: the new server copy is kept.
+    let mut value = serde_json::to_value(document()).unwrap();
+    value["zz"] = serde_json::json!(1);
+    let with_zz = value.to_string();
+    let doc = ReportDocument::from_str(&with_zz).expect("fixture parses with zz");
+    assert_eq!(
+        serde_json::to_value(&doc).unwrap().get("zz"),
+        None,
+        "the typed parse drops the unknown key"
+    );
+    Mock::given(method("GET"))
+        .and(path(format!("/reports/{ID}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(with_zz)
+                .insert_header("etag", NEW_ETAG),
+        )
+        .mount(&server)
+        .await;
+    refresh_document(&mut report, &client(&server), false)
+        .await
+        .expect("fresh document");
+    assert_eq!(
+        format!("{:?}", report.base().document_unmodelled.pointers()),
+        "[\"/zz\"]",
+        "a body with zz keeps it"
+    );
+    server.reset().await;
+
+    // The same report, refreshed to a clean copy: the kept keys clear.
+    Mock::given(method("GET"))
+        .and(path(format!("/reports/{ID}")))
+        .respond_with(document_response(&document()))
+        .mount(&server)
+        .await;
+    refresh_document(&mut report, &client(&server), false)
+        .await
+        .expect("fresh document");
+    assert!(
+        matches!(
+            report.base().document_unmodelled,
+            mtui_types::report_document::Unmodelled::None
+        ),
+        "a clean body clears the kept keys"
+    );
+}
+
 /// A refreshed document that would turn a loaded report into an SLFO update
 /// served through OBS is refused and leaves the report as it was.
 #[tokio::test]

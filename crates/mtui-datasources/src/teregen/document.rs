@@ -15,7 +15,9 @@
 //! precondition exists to prevent.
 
 use mtui_config::Config;
-use mtui_types::report_document::{DocumentError, ReportDocument, parse_and_warn_on_dropped_keys};
+use mtui_types::report_document::{
+    DocumentError, ReportDocument, Unmodelled, parse_and_warn_on_dropped_keys,
+};
 use mtui_types::sanitize::sanitize_external;
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, RANGE};
@@ -134,6 +136,8 @@ pub struct UploadOutcome {
     pub document: Box<ReportDocument>,
     /// The fresh `ETag` the server minted for the just-stored document.
     pub etag: Option<String>,
+    /// The response body `document` was parsed from.
+    pub raw: String,
 }
 
 /// Errors from [`TeregenV2::upload_document`] — one variant per distinct
@@ -500,13 +504,30 @@ impl TeregenV2 {
         document: &ReportDocument,
         precondition: &Precondition,
     ) -> Result<UploadOutcome, TeregenV2WriteError> {
+        self.upload_document_with(rrid, document, &Unmodelled::None, precondition)
+            .await
+    }
+
+    /// [`upload_document`](Self::upload_document) with `unmodelled`'s keys
+    /// sent back as the server last sent them.
+    ///
+    /// # Errors
+    ///
+    /// See [`upload_document`](Self::upload_document).
+    pub async fn upload_document_with(
+        &self,
+        rrid: &str,
+        document: &ReportDocument,
+        unmodelled: &Unmodelled,
+        precondition: &Precondition,
+    ) -> Result<UploadOutcome, TeregenV2WriteError> {
         let Some(auth) = &self.auth else {
             return Err(TeregenV2WriteError::NotConfigured);
         };
         if document.id != rrid {
             return Err(TeregenV2WriteError::IdMismatch);
         }
-        let body = serde_json::to_string(document).map_err(|e| {
+        let body = unmodelled.body(document).map_err(|e| {
             TeregenV2WriteError::Transport(format!("failed to serialize the document: {e}"))
         })?;
         if body.len() > MAX_API_BODY {
@@ -547,6 +568,7 @@ impl TeregenV2 {
                 Ok(UploadOutcome {
                     document: Box::new(document),
                     etag: etag_header,
+                    raw,
                 })
             }
             400 => {

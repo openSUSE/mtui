@@ -3,12 +3,15 @@
 //! By **value**, never by bytes: the server serves Mojo::JSON's compact,
 //! key-sorted encoding while the committed copy is pretty-printed, so a byte
 //! comparison would report drift permanently.
+//!
+//! Additive differences are tolerated by writes; anything else refuses
+//! them.
 
 use std::collections::BTreeSet;
 
 use serde_json::Value;
 
-use super::SCHEMA_JSON;
+use super::{SCHEMA_JSON, escape_token};
 
 /// Human-readable `pointer: detail` lines for every value that differs between
 /// `committed` and `live`; empty when they are equal.
@@ -19,13 +22,248 @@ pub fn schema_diffs(committed: &Value, live: &Value) -> Vec<String> {
     out
 }
 
-/// The first difference between `live` and the schema this build ships, or
-/// `None` when they are equal.
+/// How `live` differs from the schema this build ships: `breaking` refuses
+/// writes, `additive` is tolerated (added optional properties outside
+/// `new_issues` items, new `$defs` entries without addressing keywords,
+/// annotation changes). Each entry is `pointer: detail` with an RFC 6901
+/// escaped pointer.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SchemaDrift {
+    /// Differences that refuse writes: removed or changed properties, new
+    /// required or enum values, relaxed constraints, conditional additions,
+    /// additions under `new_issues` items, addressing new `$defs` entries.
+    pub breaking: Vec<String>,
+    /// Tolerated differences: added optional properties (outside `new_issues`
+    /// items), new `$defs` entries, annotation (`title`/`description`/
+    /// `$comment`/`examples`/`default`/`deprecated`) changes.
+    pub additive: Vec<String>,
+}
+
+impl SchemaDrift {
+    /// The first [`breaking`](Self::breaking) difference, if any.
+    #[must_use]
+    pub fn first_breaking(&self) -> Option<&str> {
+        self.breaking.first().map(String::as_str)
+    }
+}
+
+/// Classifies `live` against the schema this build ships (see [`SchemaDrift`]).
 #[must_use]
-pub fn schema_drift(live: &Value) -> Option<String> {
+pub fn classify_drift(live: &Value) -> SchemaDrift {
     let committed: Value =
         serde_json::from_str(SCHEMA_JSON).expect("the committed schema is valid JSON");
-    schema_diffs(&committed, live).into_iter().next()
+    let mut out = SchemaDrift::default();
+    walk(&committed, live, &mut String::new(), false, &mut out);
+    out
+}
+
+/// Keywords whose change never affects validation.
+fn is_annotation(keyword: &str) -> bool {
+    matches!(
+        keyword,
+        "title" | "description" | "$comment" | "examples" | "default" | "deprecated"
+    )
+}
+
+/// Whether `path` lies under `new_issues` items, whose typed model denies
+/// unknown fields: an addition there fails the whole load, so it refuses
+/// writes rather than being tolerated.
+fn strict_items(path: &str) -> bool {
+    path == "/$defs/new_issues/items" || path.starts_with("/$defs/new_issues/items/")
+}
+
+/// Whether the added `$defs` entry's subtree carries an addressing keyword
+/// (`$anchor`, `$id`, `$recursiveAnchor`), which can change how references
+/// resolve: such a definition is never inert.
+fn has_addressing_keyword(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(key, child)| {
+            matches!(key.as_str(), "$anchor" | "$id" | "$recursiveAnchor")
+                || has_addressing_keyword(child)
+        }),
+        Value::Array(items) => items.iter().any(has_addressing_keyword),
+        _ => false,
+    }
+}
+
+/// Pushes one `pointer: detail` entry into `breaking`.
+fn push_breaking(path: &str, detail: &str, out: &mut SchemaDrift) {
+    let pointer = if path.is_empty() { "/" } else { path };
+    out.breaking.push(format!("{pointer}: {detail}"));
+}
+
+/// Pushes one `pointer: detail` entry into `additive`.
+fn push_additive(path: &str, detail: &str, out: &mut SchemaDrift) {
+    let pointer = if path.is_empty() { "/" } else { path };
+    out.additive.push(format!("{pointer}: {detail}"));
+}
+
+/// Renders a changed leaf the way [`collect_diffs`] does.
+fn changed_detail(committed: &Value, live: &Value) -> String {
+    format!("{committed} != {live}")
+}
+
+/// `true` when both arrays hold the same values regardless of order.
+fn same_set(committed: &[Value], live: &[Value]) -> bool {
+    committed.len() == live.len()
+        && committed.iter().all(|c| live.iter().any(|l| l == c))
+        && live.iter().all(|l| committed.iter().any(|c| c == l))
+}
+
+fn push_segment(path: &mut String, segment: &str) -> usize {
+    let mark = path.len();
+    path.push('/');
+    path.push_str(segment);
+    mark
+}
+
+/// Walks two schemas as **schema nodes**: keys are keywords, except under
+/// [`walk_names`] where they are property or definition names.
+fn walk(
+    committed: &Value,
+    live: &Value,
+    path: &mut String,
+    conditional: bool,
+    out: &mut SchemaDrift,
+) {
+    if committed == live {
+        return;
+    }
+    let (Value::Object(a), Value::Object(b)) = (committed, live) else {
+        match (committed, live) {
+            (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+                for (index, (av, bv)) in a.iter().zip(b.iter()).enumerate() {
+                    let mark = push_segment(path, &index.to_string());
+                    walk(av, bv, path, conditional, out);
+                    path.truncate(mark);
+                }
+            }
+            _ => push_breaking(path, &changed_detail(committed, live), out),
+        }
+        return;
+    };
+    let mut keys: BTreeSet<&String> = a.keys().collect();
+    keys.extend(b.keys());
+    for key in keys {
+        let mark = push_segment(path, &escape_token(key));
+        match (a.get(key), b.get(key)) {
+            (Some(av), Some(bv)) if av == bv => {}
+            (Some(av), Some(bv)) => match key.as_str() {
+                "properties" | "$defs" => match (av.as_object(), bv.as_object()) {
+                    (Some(ac), Some(bc)) => {
+                        let required = if key.as_str() == "properties" {
+                            b.get("required").and_then(Value::as_array)
+                        } else {
+                            None
+                        };
+                        walk_names(ac, bc, key.as_str(), required, path, conditional, out);
+                    }
+                    _ => push_breaking(path, &changed_detail(av, bv), out),
+                },
+                "required" | "enum" => match (av.as_array(), bv.as_array()) {
+                    (Some(ac), Some(bc)) if same_set(ac, bc) => {}
+                    _ => push_breaking(path, &changed_detail(av, bv), out),
+                },
+                _ if is_annotation(key) => push_additive(path, "annotation changed", out),
+                "items"
+                | "additionalProperties"
+                | "propertyNames"
+                | "contains"
+                | "unevaluatedProperties"
+                | "unevaluatedItems" => {
+                    if av.is_object() && bv.is_object() {
+                        walk(av, bv, path, conditional, out);
+                    } else {
+                        push_breaking(path, &changed_detail(av, bv), out);
+                    }
+                }
+                "if" | "then" | "else" | "not" => {
+                    if av.is_object() && bv.is_object() {
+                        walk(av, bv, path, true, out);
+                    } else {
+                        push_breaking(path, &changed_detail(av, bv), out);
+                    }
+                }
+                "allOf" | "anyOf" | "oneOf" => match (av.as_array(), bv.as_array()) {
+                    (Some(ac), Some(bc)) if ac.len() == bc.len() => {
+                        for (index, (av, bv)) in ac.iter().zip(bc.iter()).enumerate() {
+                            let mark = push_segment(path, &index.to_string());
+                            walk(av, bv, path, true, out);
+                            path.truncate(mark);
+                        }
+                    }
+                    _ => push_breaking(path, &changed_detail(av, bv), out),
+                },
+                _ => push_breaking(path, &changed_detail(av, bv), out),
+            },
+            (Some(_), None) => {
+                if is_annotation(key) {
+                    push_additive(path, "annotation changed", out);
+                } else {
+                    push_breaking(path, "removed from live", out);
+                }
+            }
+            (None, Some(_)) => {
+                if is_annotation(key) {
+                    push_additive(path, "annotation changed", out);
+                } else {
+                    push_breaking(path, "added to live", out);
+                }
+            }
+            (None, None) => unreachable!("key came from one of the two maps"),
+        }
+        path.truncate(mark);
+    }
+}
+
+/// Walks the name maps under `properties` or `$defs`: keys are property or
+/// definition names, never keywords. `required` is the live parent node's
+/// `required` array, consulted only for `properties`.
+fn walk_names(
+    committed: &serde_json::Map<String, Value>,
+    live: &serde_json::Map<String, Value>,
+    keyword: &str,
+    required: Option<&Vec<Value>>,
+    path: &mut String,
+    conditional: bool,
+    out: &mut SchemaDrift,
+) {
+    let mut keys: BTreeSet<&String> = committed.keys().collect();
+    keys.extend(live.keys());
+    for key in keys {
+        let mark = push_segment(path, &escape_token(key));
+        match (committed.get(key), live.get(key)) {
+            (Some(av), Some(bv)) => walk(av, bv, path, conditional, out),
+            (Some(_), None) => push_breaking(path, "removed from live", out),
+            (None, Some(added)) => {
+                if strict_items(path) {
+                    push_breaking(
+                        path,
+                        "added under new_issues items, which deny unknown fields",
+                        out,
+                    );
+                } else if keyword == "$defs" {
+                    if has_addressing_keyword(added) {
+                        push_breaking(
+                            path,
+                            "added with an addressing keyword ($anchor/$id/$recursiveAnchor)",
+                            out,
+                        );
+                    } else {
+                        push_additive(path, "added to live", out);
+                    }
+                } else if conditional {
+                    push_breaking(path, "added under a conditional", out);
+                } else if required.is_some_and(|r| r.iter().any(|v| v == key)) {
+                    push_breaking(path, "added to live as required", out);
+                } else {
+                    push_additive(path, "added to live as optional", out);
+                }
+            }
+            (None, None) => unreachable!("key came from one of the two maps"),
+        }
+        path.truncate(mark);
+    }
 }
 
 fn collect_diffs(committed: &Value, live: &Value, path: &mut String, out: &mut Vec<String>) {
@@ -108,7 +346,7 @@ mod tests {
 
     #[test]
     fn the_shipped_schema_does_not_drift_from_itself() {
-        assert_eq!(schema_drift(&committed()), None);
+        assert_eq!(classify_drift(&committed()), SchemaDrift::default());
     }
 
     /// The live form is compact where the committed copy is pretty-printed.
@@ -117,7 +355,7 @@ mod tests {
         let compact = serde_json::to_string(&committed()).unwrap();
         assert_ne!(compact, SCHEMA_JSON, "the two forms must differ as bytes");
         let live: Value = serde_json::from_str(&compact).unwrap();
-        assert_eq!(schema_drift(&live), None);
+        assert_eq!(classify_drift(&live), SchemaDrift::default());
     }
 
     #[test]
@@ -126,8 +364,377 @@ mod tests {
         let (pointer, original) = first_description(&live).expect("the schema has descriptions");
         *live.pointer_mut(&pointer).unwrap() = Value::String(format!("{original} (changed)"));
 
-        let drift = schema_drift(&live).expect("a changed description is drift");
-        assert!(drift.starts_with(&pointer), "{drift} vs {pointer}");
+        assert!(
+            schema_diffs(&committed(), &live)
+                .iter()
+                .any(|d| d.starts_with(&pointer)),
+            "schema_diffs still reports {pointer}"
+        );
+        let drift = classify_drift(&live);
+        assert!(drift.breaking.is_empty(), "{}", drift.breaking.join(", "));
+        assert!(
+            drift.additive.iter().any(|d| d.starts_with(&pointer)),
+            "{}",
+            drift.additive.join(", ")
+        );
+    }
+
+    #[test]
+    fn an_added_optional_top_level_property_is_additive() {
+        let mut live = committed();
+        live["properties"]["statistics"] = serde_json::json!({"type": "object"});
+
+        let drift = classify_drift(&live);
+        assert!(drift.breaking.is_empty(), "{}", drift.breaking.join(", "));
+        assert_eq!(
+            drift.additive,
+            vec!["/properties/statistics: added to live as optional"]
+        );
+    }
+
+    #[test]
+    fn an_added_required_property_is_breaking() {
+        let mut live = committed();
+        live["properties"]["statistics"] = serde_json::json!({"type": "object"});
+        live["required"]
+            .as_array_mut()
+            .unwrap()
+            .push(Value::from("statistics"));
+
+        let drift = classify_drift(&live);
+        assert!(
+            drift
+                .breaking
+                .iter()
+                .any(|d| d.starts_with("/properties/statistics")),
+            "{}",
+            drift.breaking.join(", ")
+        );
+        assert!(
+            !drift
+                .additive
+                .iter()
+                .any(|d| d.starts_with("/properties/statistics")),
+            "{}",
+            drift.additive.join(", ")
+        );
+    }
+
+    #[test]
+    fn an_added_nested_optional_property_is_additive() {
+        let mut live = committed();
+        live["$defs"]["issue"]["properties"]["zz"] = serde_json::json!({"type": "string"});
+
+        let drift = classify_drift(&live);
+        assert!(drift.breaking.is_empty(), "{}", drift.breaking.join(", "));
+        assert_eq!(
+            drift.additive,
+            vec!["/$defs/issue/properties/zz: added to live as optional"]
+        );
+    }
+
+    #[test]
+    fn a_removed_property_is_breaking() {
+        let mut live = committed();
+        live["$defs"]["issue"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("comment");
+
+        let drift = classify_drift(&live);
+        assert!(
+            drift
+                .breaking
+                .iter()
+                .any(|d| d.starts_with("/$defs/issue/properties/comment")),
+            "{}",
+            drift.breaking.join(", ")
+        );
+    }
+
+    #[test]
+    fn a_changed_property_type_is_breaking() {
+        let mut live = committed();
+        live["$defs"]["issue"]["properties"]["title"]["type"] = serde_json::json!("integer");
+
+        let drift = classify_drift(&live);
+        assert!(
+            drift
+                .breaking
+                .iter()
+                .any(|d| d.starts_with("/$defs/issue/properties/title/type")),
+            "{}",
+            drift.breaking.join(", ")
+        );
+    }
+
+    #[test]
+    fn a_new_enum_value_is_breaking() {
+        let mut live = committed();
+        live["$defs"]["issue"]["properties"]["status"]["enum"]
+            .as_array_mut()
+            .unwrap()
+            .push(Value::from("NEEDS_RETEST"));
+
+        let drift = classify_drift(&live);
+        assert!(
+            drift
+                .breaking
+                .iter()
+                .any(|d| d.starts_with("/$defs/issue/properties/status/enum")),
+            "{}",
+            drift.breaking.join(", ")
+        );
+    }
+
+    #[test]
+    fn a_relaxed_constraint_is_breaking() {
+        let mut without_min_length = committed();
+        without_min_length["$defs"]["update"]["properties"]["category"]
+            .as_object_mut()
+            .unwrap()
+            .remove("minLength");
+        let drift = classify_drift(&without_min_length);
+        assert!(
+            drift
+                .breaking
+                .iter()
+                .any(|d| d.starts_with("/$defs/update/properties/category/minLength")),
+            "{}",
+            drift.breaking.join(", ")
+        );
+
+        let mut without_required = committed();
+        without_required["$defs"]["issue"]["required"] = serde_json::json!(["title"]);
+        let drift = classify_drift(&without_required);
+        assert!(
+            drift
+                .breaking
+                .iter()
+                .any(|d| d.starts_with("/$defs/issue/required")),
+            "{}",
+            drift.breaking.join(", ")
+        );
+    }
+
+    #[test]
+    fn a_property_added_under_a_conditional_is_breaking() {
+        let mut live = committed();
+        live["allOf"][0]["if"]["properties"]["zz"] = serde_json::json!({"type": "string"});
+
+        let drift = classify_drift(&live);
+        assert!(
+            drift
+                .breaking
+                .iter()
+                .any(|d| d.starts_with("/allOf/0/if/properties/zz")),
+            "{}",
+            drift.breaking.join(", ")
+        );
+        assert!(
+            !drift.additive.iter().any(|d| d.contains("zz")),
+            "{}",
+            drift.additive.join(", ")
+        );
+    }
+
+    #[test]
+    fn a_new_def_is_additive() {
+        let mut live = committed();
+        live["$defs"]["zz"] = serde_json::json!({"type": "object"});
+
+        let drift = classify_drift(&live);
+        assert!(drift.breaking.is_empty(), "{}", drift.breaking.join(", "));
+        assert_eq!(drift.additive, vec!["/$defs/zz: added to live"]);
+    }
+
+    #[test]
+    fn an_annotation_change_is_additive_but_listed() {
+        let mut live = committed();
+        let (pointer, original) = first_description(&live).expect("the schema has descriptions");
+        *live.pointer_mut(&pointer).unwrap() = Value::String(format!("{original} (changed)"));
+
+        let drift = classify_drift(&live);
+        assert!(drift.breaking.is_empty(), "{}", drift.breaking.join(", "));
+        assert!(
+            drift.additive.iter().any(|d| d.starts_with(&pointer)),
+            "{}",
+            drift.additive.join(", ")
+        );
+        assert!(
+            schema_diffs(&committed(), &live)
+                .iter()
+                .any(|d| d.starts_with(&pointer)),
+            "schema_diffs still reports {pointer}"
+        );
+    }
+
+    #[test]
+    fn a_property_named_like_a_keyword_is_a_property() {
+        let mut live = committed();
+        live["$defs"]["issue"]["properties"]["description"] = serde_json::json!({"type": "string"});
+        live["$defs"]["issue"]["properties"]["minLength"] = serde_json::json!({"type": "string"});
+
+        let drift = classify_drift(&live);
+        assert!(drift.breaking.is_empty(), "{}", drift.breaking.join(", "));
+        assert_eq!(drift.additive.len(), 2, "{}", drift.additive.join(", "));
+
+        let mut live = committed();
+        live["$defs"]["issue"]["properties"]["comment"]["type"] = serde_json::json!("integer");
+        let drift = classify_drift(&live);
+        assert!(
+            drift
+                .breaking
+                .iter()
+                .any(|d| d.starts_with("/$defs/issue/properties/comment/type")),
+            "{}",
+            drift.breaking.join(", ")
+        );
+    }
+
+    #[test]
+    fn a_reordered_required_is_not_drift() {
+        let mut live = committed();
+        let required = live["required"].as_array().unwrap().clone();
+        live["required"] = Value::Array(required.into_iter().rev().collect());
+
+        assert_eq!(classify_drift(&live), SchemaDrift::default());
+    }
+
+    #[test]
+    fn an_added_keyword_is_breaking() {
+        let mut live = committed();
+        live["$defs"]["issue"]["properties"]["title"]["minLength"] = serde_json::json!(1);
+
+        let drift = classify_drift(&live);
+        assert!(
+            drift
+                .breaking
+                .iter()
+                .any(|d| d.starts_with("/$defs/issue/properties/title/minLength")),
+            "{}",
+            drift.breaking.join(", ")
+        );
+    }
+
+    #[test]
+    fn an_added_new_issues_item_property_is_breaking() {
+        // `NewIssue` denies unknown fields: a live property the model cannot
+        // parse fails the whole load, so it is never tolerated.
+        let mut live = committed();
+        live["$defs"]["new_issues"]["items"]["properties"]["zz"] =
+            serde_json::json!({"type": "string"});
+
+        let drift = classify_drift(&live);
+        assert!(drift.additive.is_empty(), "{}", drift.additive.join(", "));
+        assert!(
+            drift
+                .breaking
+                .iter()
+                .any(|d| d.starts_with("/$defs/new_issues/items/properties/zz")),
+            "{}",
+            drift.breaking.join(", ")
+        );
+    }
+
+    #[test]
+    fn an_added_new_issues_item_annotation_is_still_additive() {
+        let mut live = committed();
+        live["$defs"]["new_issues"]["items"]["properties"]["title"]["description"] =
+            serde_json::json!("changed");
+
+        let drift = classify_drift(&live);
+        assert!(drift.breaking.is_empty(), "{}", drift.breaking.join(", "));
+        assert!(
+            drift
+                .additive
+                .iter()
+                .any(|d| d.starts_with("/$defs/new_issues/items/properties/title/description")),
+            "{}",
+            drift.additive.join(", ")
+        );
+    }
+
+    #[test]
+    fn annotation_keywords_default_and_deprecated_are_additive() {
+        let mut live = committed();
+        live["$defs"]["issue"]["properties"]["title"]["default"] = serde_json::json!("t");
+        live["$defs"]["issue"]["properties"]["title"]["deprecated"] = serde_json::json!(true);
+
+        let drift = classify_drift(&live);
+        assert!(drift.breaking.is_empty(), "{}", drift.breaking.join(", "));
+        assert_eq!(drift.additive.len(), 2, "{}", drift.additive.join(", "));
+    }
+
+    #[test]
+    fn an_added_read_only_keyword_is_breaking() {
+        let mut live = committed();
+        live["$defs"]["issue"]["properties"]["title"]["readOnly"] = serde_json::json!(true);
+
+        let drift = classify_drift(&live);
+        assert!(
+            drift
+                .breaking
+                .iter()
+                .any(|d| d.starts_with("/$defs/issue/properties/title/readOnly")),
+            "{}",
+            drift.breaking.join(", ")
+        );
+    }
+
+    #[test]
+    fn a_new_def_with_an_anchor_keyword_is_breaking() {
+        for (keyword, value) in [
+            ("$anchor", serde_json::json!("zz")),
+            ("$id", serde_json::json!("https://example.invalid/zz")),
+            ("$recursiveAnchor", serde_json::json!(true)),
+        ] {
+            let mut live = committed();
+            let mut def = serde_json::json!({"type": "object"});
+            def[keyword] = value;
+            live["$defs"]["zz"] = def;
+
+            let drift = classify_drift(&live);
+            assert!(
+                drift.breaking.iter().any(|d| d.starts_with("/$defs/zz")),
+                "{keyword}: {}",
+                drift.breaking.join(", ")
+            );
+            assert!(
+                !drift.additive.iter().any(|d| d.starts_with("/$defs/zz")),
+                "{keyword}: {}",
+                drift.additive.join(", ")
+            );
+        }
+
+        // Nested under objects and arrays alike.
+        for def in [
+            serde_json::json!({"type": "object", "properties": {"p": {"$anchor": "zz"}}}),
+            serde_json::json!({"anyOf": [{"$id": "https://example.invalid/zz"}]}),
+        ] {
+            let mut live = committed();
+            live["$defs"]["zz"] = def;
+
+            let drift = classify_drift(&live);
+            assert!(
+                drift.breaking.iter().any(|d| d.starts_with("/$defs/zz")),
+                "{}",
+                drift.breaking.join(", ")
+            );
+        }
+    }
+
+    #[test]
+    fn pointers_are_escaped() {
+        let mut live = committed();
+        live["properties"]["a/b"] = serde_json::json!({"type": "object"});
+
+        let drift = classify_drift(&live);
+        assert!(drift.breaking.is_empty(), "{}", drift.breaking.join(", "));
+        assert_eq!(
+            drift.additive,
+            vec!["/properties/a~1b: added to live as optional"]
+        );
     }
 
     /// JSON pointer and text of some `description` in `v`.

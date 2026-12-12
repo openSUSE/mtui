@@ -273,7 +273,13 @@ next actionable task before working on a subsystem.
   merged/flattened and de-duplicated at load (`version.minor` may be numeric or
   `spN`).
 - **Report document schema v1** (`report_document::SCHEMA_JSON`), served by
-  TeReGen; drift from the live schema is checked at load.
+  TeReGen; drift from the live schema is checked at load: writes are refused
+  unless every difference is an added optional property outside `new_issues`
+  items, a new `$defs` entry without an `$anchor`/`$id`/`$recursiveAnchor`,
+  or an annotation (`description`, `title`, `$comment`, `examples`, `default`,
+  `deprecated`). Unknown keys are kept where they can be paired with the typed
+  model and sent back; an explicit `null` on a key the model omits is not
+  resent.
 - **Remote lock wire format** — one line `timestamp:user:pid[:comment]` (parsed
   with a 3-way split so the comment keeps embedded colons). Two locks share this
   layout: the operation lock `/var/lock/mtui.lock` (PID-based ownership, guards
