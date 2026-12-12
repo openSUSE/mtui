@@ -25,6 +25,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   field is never sent or rewritten; a text that does not match, or matches
   another number of times, refuses and changes nothing. The reply lists
   the quoted blocks removed and added. The `core` profile keeps it.
+- MCP: `report_section_read` and `report_issue_read` take `source`: `local`
+  (default, the loaded document) or `uncommitted`, the edits an earlier run
+  saved in `document.uncommitted.json`, so they can be read before
+  `load_template --discard-authored` deletes them. The reply adds `differs`
+  against the loaded document, `saved_at`, and for a section `differing`
+  and `restorable`. It reads the copy checked at load, takes no lock and
+  changes nothing; no waiting copy, an unreadable one, or one another
+  running mtui owns is refused. A restore refused over a changed server
+  copy now says to read the saved values before the discard. **MCP schema
+  note:** both tools gain the optional enum `source` (#1027).
 - MCP: new read-only `report_field_read` reads one field of the report
   document by its RFC 6901 `pointer`; `offset`/`limit` page a text field by
   line, and a reply that stops early carries `next_offset` (and `next_byte`,

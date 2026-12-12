@@ -605,9 +605,13 @@ prompt at the REPL never blocks waiting for input:
   `load_template`. Edits made on a
   server copy that has changed since (another ETag, or none) are never
   restored: `restore_uncommitted=true` then fails with `loaded <RRID>, but
-  not restored: …`, naming the sections that differ, so they can be
-  re-applied by hand after the discard; it fails the same way when there is
-  nothing to restore or the copy cannot be read. A copy is read like a
+  not restored: …`, naming the sections that differ. Read the saved values
+  first with `report_section_read` or `report_issue_read` and
+  `source: "uncommitted"`, then `discard_authored=true` deletes the copy, and
+  they can be re-applied by hand; the read serves the copy checked at load,
+  takes no lock and changes nothing, and refuses a copy another running mtui
+  owns. The restore fails the same way when there is nothing to restore or
+  the copy cannot be read. A copy is read like a
   server document (its schema errors name the pointer), at most 8 MiB. The
   MCP close logs each template it leaves with uncommitted edits, with the
   saved path when this process's last save of them reached the disk, and
@@ -1750,8 +1754,17 @@ text output only. The placeholder is that reference in double braces:
 
 ### `report_section_read` (read-only)
 
-- Parameters (required): `section`. Plus optional `template`.
+- Parameters (required): `section`. Plus optional `source` and `template`.
 - Returns `{ "id", "section", "data" }`. A section the report lacks refuses.
+- `source` is `local` (the default, the loaded document) or `uncommitted`:
+  the edits an earlier run saved, while `load_template` reports them waiting
+  (see *Restoring after a restart*). That reply adds `"source":
+  "uncommitted"`, `differs` (this section differs from the loaded
+  document's), `differing` (every section that does), `saved_at`, and
+  `restorable` (whether `restore_uncommitted` would take it). It refuses when
+  no copy is waiting, when the copy cannot be read (with the reason), and
+  when another running mtui owns it. Its over-budget reply is cut, never
+  elided, since `report_field_read` reads the loaded document.
 - A reply over `[mcp] max_output_bytes` keeps this shape. Its largest text
   fields, largest first, are replaced by stubs
   `{"elided": true, "pointer", "bytes", "lines"}` until it fits, and it gains
@@ -1954,12 +1967,19 @@ report_field_patch pointer=/testing/regression/comment old_text="n/a" new_text="
 
 ### `report_issue_read` (read-only)
 
-- Parameters (all optional): `issue_id` (such as `bsc#1234567`), `template`.
+- Parameters (all optional): `issue_id` (such as `bsc#1234567`), `source`,
+  `template`.
 - Without `issue_id`, returns `{ "id", "issues": [{"id","title","status",
   "severity","new"}] }`, where `new` is `true` for a bug a tester filed and
   `null` otherwise; with it, `{ "id", "issue_id", "issue" }`. A single issue
   over `[mcp] max_output_bytes` has its largest text fields replaced by
   stubs, as for `report_section_read`.
+- `source: "uncommitted"` reads the saved copy as `report_section_read`
+  does, with the same refusals. The listing then holds the saved issues,
+  each with `differs` against the loaded document's issue of that key (true
+  when it has none), and adds `source` and `saved_at`; a single issue adds
+  `source`, `differs` and `saved_at`, and one missing from the saved copy
+  refuses.
 
 ### `report_issue_write`
 
