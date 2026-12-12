@@ -1961,6 +1961,14 @@ mod tests {
         assert_eq!(seams("plain }}"), (false, false));
     }
 
+    /// The document-tool `template busy` refusal is a busy refusal; the
+    /// not-loaded one is not.
+    #[test]
+    fn access_refusal_busy_is_a_busy_refusal() {
+        assert!(access_refusal(ReportAccess::Busy, "SUSE:Maintenance:1:1").is_busy_refusal());
+        assert!(!access_refusal(ReportAccess::NotLoaded, "SUSE:Maintenance:1:1").is_busy_refusal());
+    }
+
     #[test]
     fn a_leaf_whose_stub_is_no_smaller_does_not_stop_the_elision() {
         let long_key = "k".repeat(300);

@@ -5,6 +5,7 @@ expression: rendered
 analyze_diff
 approve
 assign
+call_log
 comment
 commit
 export

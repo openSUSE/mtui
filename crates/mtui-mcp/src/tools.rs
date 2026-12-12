@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mtui_core::{Registry, command_parser};
+use mtui_types::RequestReviewID;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -381,9 +382,13 @@ pub(crate) async fn dispatch_tool(
         };
     }
 
-    // The scope the dispatch ran under, for the audit record: asked for only
-    // while auditing, and resolved under the dispatch's own lock.
-    let ran_under = session.auditing().then(ScopeSlot::new);
+    // The scope the dispatch ran under, for the audit record and the
+    // in-memory call log: resolved under the dispatch's own lock (a fork for
+    // shared/scoped calls, the already-held session for exclusive ones — the
+    // same slot `run_command_client_cancellable` always fills), never a
+    // second session-mutex take for the record, so it is filled whether or
+    // not anything audits.
+    let ran_under = Some(ScopeSlot::new());
     let outcome = match client_ct {
         Some(ct) => {
             session
@@ -410,13 +415,45 @@ pub(crate) async fn dispatch_tool(
             .await
             .into(),
     };
+    let mut scope = ran_under
+        .and_then(ScopeSlot::into_inner)
+        .unwrap_or_default();
+    // A busy refusal resolves no scope — the lock failed before the dispatch
+    // ran — so name the command's own argv target instead: the template its
+    // `rrid`/`template`/`auto`/`kernel` names, when it parses as an RRID.
+    // Junk names no ring.
+    if scope.rrids().is_empty()
+        && let ToolOutcome::Completed(Err(err)) = &outcome
+        && err.is_busy_refusal()
+    {
+        scope = argv_target_scope(command.as_ref(), &argv).unwrap_or_default();
+    }
     ToolDispatch {
         outcome,
         jobs: Vec::new(),
-        scope: ran_under
-            .and_then(ScopeSlot::into_inner)
-            .unwrap_or_default(),
+        scope,
     }
+}
+
+/// The template a refused call named on its argv: the command's own
+/// `loaded_target`/`unloaded_target`, else its `rrid`/`template`/`auto`/
+/// `kernel` argument — validated as an RRID and canonical, so only a real
+/// target is returned. Sync, no lock: the dispatch already failed.
+fn argv_target_scope(command: &dyn mtui_core::Command, argv: &[String]) -> Option<CallScope> {
+    let matches = mtui_core::command_parser(command)
+        .try_get_matches_from(argv)
+        .ok()?;
+    let raw = command
+        .loaded_target(&matches)
+        .or_else(|| command.unloaded_target(&matches))
+        .or_else(|| {
+            ["rrid", "template", "auto", "kernel"]
+                .iter()
+                .find_map(|id| matches.try_get_one::<String>(id).ok().flatten().cloned())
+        })?;
+    RequestReviewID::parse(&raw)
+        .ok()
+        .map(|rrid| CallScope::Templates(vec![rrid.to_string()]))
 }
 
 /// What [`dispatch_tool`] ran and what it touched: the engine outcome, the

@@ -46,6 +46,7 @@ required-features = ["mcp"]
 anyhow = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 base64ct = { version = "1", features = ["alloc"], optional = true }
+chrono = { workspace = true, optional = true }
 clap.workspace = true
 futures = { workspace = true, optional = true }
 mtui-config.workspace = true
@@ -113,6 +114,7 @@ mcp = [
   "dep:anyhow",
   "dep:axum",
   "dep:base64ct",
+  "dep:chrono",
   "dep:futures",
   "dep:mtui-datasources",
   "dep:mtui-hosts",

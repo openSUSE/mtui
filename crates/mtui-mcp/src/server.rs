@@ -395,6 +395,13 @@ fn outcome_of<T, E>(result: &Result<T, E>) -> crate::audit::AuditOutcome {
     }
 }
 
+/// Whether `result` is a refusal the client retries on: the call never ran
+/// because the session or template was held. Captured next to the outcome,
+/// before `render` consumes the typed error.
+fn refused_of<T>(result: &Result<T, crate::session::McpCommandError>) -> bool {
+    matches!(result, Err(err) if err.is_busy_refusal())
+}
+
 /// The `session` handle a call presents: the tool argument, which wins, else
 /// the `_meta` key. Removed from `kwargs` so nothing downstream — dispatch,
 /// strict argument checks, the audit record — ever sees it. `null` means none;
@@ -638,6 +645,9 @@ impl McpServer {
     /// in memory and uses it as the OTLP body. With neither sink this is
     /// dispatch verbatim.
     ///
+    /// Every call except `call_log` is also kept in the session's in-memory
+    /// call log.
+    ///
     /// Tests drive this directly, since a real `RequestContext` needs a peer.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn dispatch_audited(
@@ -712,8 +722,9 @@ impl McpServer {
         let mut upload: Option<Value> = None;
         // A document or transfer tool fills this once it resolved its template
         // (or chose its session) under its locks; outside the containment so a
-        // panic after that keeps the scope in the outcome record.
-        let tool_scope = auditing.then(ScopeSlot::new);
+        // panic after that keeps the scope in the outcome record. Always filled,
+        // not only when auditing: the in-memory call log keys every call by it.
+        let tool_scope = Some(ScopeSlot::new());
 
         // Contained so a panic outside the engine dispatch still gets its
         // outcome record and a reply.
@@ -721,6 +732,7 @@ impl McpServer {
         // thread's stack once wrapped inline.
         let contained = crate::panic_guard::contain(Box::pin(async {
             let outcome: AuditOutcome;
+            let mut refused = false;
             let result: Result<CallToolResponse, McpError>;
             // A job-control tool: poll/control the session's background-job table.
             if self.surface.job_tools.contains(name) {
@@ -731,6 +743,10 @@ impl McpServer {
                 if !job_call_waits(name, kwargs) {
                     let dispatched = dispatch_job_tool(session, name, kwargs, None).await;
                     outcome = outcome_of(&dispatched);
+                    // Never a refusal of this call: a failed job's stderr is
+                    // rendered verbatim and may itself start with `session busy`
+                    // or `template busy` (the job's own verdict, not this poll's).
+                    refused = false;
                     result = Ok(render(dispatched).into());
                 } else {
                     match cancellable(dispatch_job_tool(session, name, kwargs, sink), client_ct)
@@ -742,6 +758,7 @@ impl McpServer {
                         }
                         Some(dispatched) => {
                             outcome = outcome_of(&dispatched);
+                            refused = false;
                             result = Ok(render(dispatched).into());
                         }
                     }
@@ -788,6 +805,7 @@ impl McpServer {
                     }
                     Some(dispatched) => {
                         outcome = outcome_of(&dispatched);
+                        refused = refused_of(&dispatched);
                         if auditing && !is_document && name == "put" {
                             upload = dispatched
                                 .as_ref()
@@ -809,6 +827,7 @@ impl McpServer {
                 let dispatched =
                     crate::session_tools::dispatch_session_tool(ctx, name, kwargs).await;
                 outcome = outcome_of(&dispatched);
+                refused = refused_of(&dispatched);
                 result = Ok(render(dispatched.map(|v| v.to_string())).into());
             }
             // Dispatch through the shared engine. The one branch that can hold
@@ -829,6 +848,7 @@ impl McpServer {
                 match dispatched.outcome {
                     ToolOutcome::Completed(inner) => {
                         outcome = outcome_of(&inner);
+                        refused = refused_of(&inner);
                         if !dispatched.jobs.is_empty() {
                             event = AuditEvent::Dispatch;
                             job_ids = dispatched.jobs;
@@ -852,20 +872,50 @@ impl McpServer {
                     rmcp::model::CallToolRequestMethod,
                 >());
             }
-            (outcome, result)
+            (outcome, refused, result)
         }))
         .await;
         if let Some(resolved) = tool_scope.and_then(ScopeSlot::into_inner) {
             scope = resolved;
         }
-        let (outcome, mut result) = contained.unwrap_or_else(|panicked| {
+        let (outcome, refused, mut result) = contained.unwrap_or_else(|panicked| {
             (
                 AuditOutcome::Panic,
+                false,
                 Ok(refusal(crate::panic_guard::panicked_text(
                     name, &panicked, None,
                 ))),
             )
         });
+
+        // The in-band view of the audit record, kept whether or not anything
+        // audits. `call_log` itself is never recorded, so polling it does not
+        // pollute the data. An unrecognised tool is filed as `"<unknown>"`;
+        // every other name is capped, so reporter-controlled input never grows
+        // an entry.
+        if name != "call_log" {
+            let tool = if matches!(&outcome, crate::audit::AuditOutcome::UnknownTool) {
+                "<unknown>".to_owned()
+            } else {
+                crate::audit::cap_len(name, crate::call_log::MAX_TOOL_NAME_LEN)
+            };
+            session.record_call_for(
+                &scope,
+                kwargs,
+                refused,
+                crate::call_log::CallEntry {
+                    tool,
+                    started_ms,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    result_bytes: response_bytes_of(&result),
+                    refused,
+                    outcome: outcome.as_str(),
+                    job_id: None,
+                    terminal: false,
+                },
+                &job_ids,
+            );
+        }
 
         if auditing {
             // Minted here, after the intent record, so `intent < outcome` holds
@@ -1487,6 +1537,27 @@ mod tests {
         let mut guard = session.session().lock().await;
         let mut report = ObsReport::new(guard.config.clone());
         report.base_mut().rrid = Some(RequestReviewID::parse(AUDIT_RRID).expect("rrid"));
+        report.base_mut().targets = HostsGroup::new(vec![target], false);
+        guard.templates.add(Box::new(report));
+        guard.templates.set_active(AUDIT_RRID);
+    }
+
+    /// Load one template with one mock host and a parsed fixture document,
+    /// and make it active.
+    async fn seed_audit_host_with_document(session: &McpSession) {
+        let target = Target::with_connection(
+            AUDIT_HOST,
+            TargetState::Enabled,
+            Box::new(MockConnection::new(AUDIT_HOST)),
+        );
+        let mut guard = session.session().lock().await;
+        let mut report = ObsReport::new(guard.config.clone());
+        report.base_mut().rrid = Some(RequestReviewID::parse(AUDIT_RRID).expect("rrid"));
+        report.base_mut().document = Some(
+            mtui_types::fixtures::MAINTENANCE_OBS
+                .parse()
+                .expect("fixture document parses"),
+        );
         report.base_mut().targets = HostsGroup::new(vec![target], false);
         guard.templates.add(Box::new(report));
         guard.templates.set_active(AUDIT_RRID);
@@ -2230,6 +2301,697 @@ mod tests {
             records[0]
         );
     }
+    /// Every arm of the dispatch lands in the session's call log, without audit
+    /// configured: a template-scoped document call under its template, a
+    /// session-level call and an unknown tool unscoped. Kills a recording
+    /// gated on `auditing`, and a scope slot filled only then (the document
+    /// call names no `template`, so it would land unscoped).
+    #[tokio::test]
+    async fn every_call_lands_in_the_call_log() {
+        let session = McpSession::new(test_config());
+        seed_audit_host_with_document(&session).await;
+        let server = McpServer::new(Arc::new(register_all()), session.clone());
+
+        audited_call(&server, "whoami", json!({}))
+            .await
+            .expect("whoami answers");
+        audited_call(&server, "report_sections", json!({}))
+            .await
+            .expect("the document tool resolves the one loaded template");
+        audited_call(&server, "no_such_tool", json!({}))
+            .await
+            .expect_err("an unknown tool is refused");
+
+        let doc = session.call_log_view(Some(AUDIT_RRID), false, 0, 100);
+        let calls = doc["templates"][0]["calls"].as_array().expect("calls");
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0]["tool"], "report_sections");
+        assert_eq!(calls[0]["outcome"], "ok");
+        assert_eq!(calls[0]["refused"], false);
+        assert!(
+            calls[0]["result_bytes"].as_u64().unwrap_or(0) > 0,
+            "{calls:?}"
+        );
+
+        let unscoped = session.call_log_view(Some(""), false, 0, 100);
+        let calls = unscoped["templates"][0]["calls"].as_array().expect("calls");
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls[0]["tool"], "whoami");
+        assert_eq!(calls[1]["tool"], "<unknown>");
+        assert_eq!(calls[1]["outcome"], "unknown-tool");
+        assert!(calls[1]["result_bytes"].is_null(), "{calls:?}");
+    }
+
+    /// A `session busy` refusal is logged as refused: the entry lands under
+    /// the `template` kwarg even though the refused call resolved no scope.
+    /// Kills a `refused` captured after `render`, and a busy call dropped
+    /// because its scope is empty.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_refusal_is_logged_as_refused() {
+        let session = McpSession::new(test_config());
+        seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
+        let registry = registry_with(Probe::forever("park_probe").session_level());
+        let ids = session
+            .start_jobs(Arc::clone(&registry), "park_probe", Vec::new())
+            .await
+            .expect("start_jobs succeeds");
+        for _ in 0..400 {
+            let holding = session.lock_view().as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|r| r["job"] == ids[0].as_str() && r["state"] == "holding")
+            });
+            if holding {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let server = McpServer::new(registry, session.clone());
+
+        let response = server
+            .dispatch_audited(
+                &session,
+                "regenerate",
+                &json!({"template": AUDIT_RRID})
+                    .as_object()
+                    .cloned()
+                    .expect("object"),
+                None,
+                &CancellationToken::new(),
+                None,
+                None,
+            )
+            .await
+            .expect("a refusal is a result, not a transport error");
+        assert!(
+            response_text(&response).contains("session busy: background jobs hold the session"),
+            "{}",
+            response_text(&response)
+        );
+
+        let ring = session.call_log_view(Some(AUDIT_RRID), false, 0, 100);
+        let calls = ring["templates"][0]["calls"].as_array().expect("calls");
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0]["tool"], "regenerate");
+        assert_eq!(calls[0]["refused"], true);
+        assert_eq!(calls[0]["outcome"], "error");
+        session.job_cancel(&ids[0]).await.expect("cancel answers");
+    }
+
+    /// A fan-out background dispatch stamps each ring with its own job id:
+    /// `mint_jobs` mints one job per template in RRID order, and the tail
+    /// zips ids to keys. Kills stamping `job_ids.first()` on every ring.
+    #[tokio::test]
+    async fn fanout_background_dispatch_stamps_each_ring_its_own_job() {
+        let session = McpSession::new(test_config());
+        seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
+        {
+            let target = Target::with_connection(
+                "audit-host-2",
+                TargetState::Enabled,
+                Box::new(MockConnection::new("audit-host-2")),
+            );
+            let mut guard = session.session().lock().await;
+            let mut report = ObsReport::new(guard.config.clone());
+            report.base_mut().rrid =
+                Some(RequestReviewID::parse("SUSE:Maintenance:2:2").expect("rrid"));
+            report.base_mut().targets = HostsGroup::new(vec![target], false);
+            guard.templates.add(Box::new(report));
+        }
+        let server = McpServer::new(Arc::new(register_all()), session.clone());
+
+        audited_call(
+            &server,
+            "run",
+            json!({"background": true, "command": ["true"], "all_templates": true}),
+        )
+        .await
+        .expect("fan-out background start answers");
+
+        for (rrid, token, n) in [
+            (AUDIT_RRID, "SUSE_Maintenance_1_1", 1),
+            ("SUSE:Maintenance:2:2", "SUSE_Maintenance_2_2", 2),
+        ] {
+            let ring = session.call_log_view(Some(rrid), false, 0, 100);
+            let calls = ring["templates"][0]["calls"].as_array().expect("calls");
+            let dispatch = calls
+                .iter()
+                .find(|c| c.get("terminal").is_none())
+                .expect("dispatch entry");
+            let id = dispatch["job_id"].as_str().expect("job id");
+            assert!(
+                id.contains(&format!("run-{token}-{n}.")),
+                "{rrid}: dispatch entry carries its own job, got {id}"
+            );
+            assert_eq!(
+                dispatch["fanout"], true,
+                "{rrid}: the per-job copy marks the fan-out"
+            );
+        }
+        let summary = session.call_log_view(Some(AUDIT_RRID), true, 0, 100);
+        assert_eq!(summary["templates"][0]["by_tool"]["run"]["fanout"], 1);
+    }
+
+    /// A job poll rendering a failed job's stderr verbatim is not a refusal
+    /// of the poll — even when that stderr starts with `template busy` (the
+    /// job's own verdict). Kills `refused` captured from the job arm.
+    #[tokio::test]
+    async fn job_poll_of_a_busy_failed_job_is_not_a_refusal() {
+        use clap::ArgMatches;
+        use mtui_core::{Command, CommandResult, Scope};
+
+        struct BusyFail;
+        #[async_trait::async_trait]
+        impl Command for BusyFail {
+            fn name(&self) -> &'static str {
+                "busy_fail_probe"
+            }
+            fn scope(&self) -> Scope {
+                Scope::Single
+            }
+            fn reads_resolved_report(&self) -> bool {
+                false
+            }
+            async fn call(
+                &self,
+                _session: &mut mtui_core::Session,
+                _args: &ArgMatches,
+            ) -> CommandResult {
+                Err(mtui_core::CommandError::TemplateBusy(
+                    "SUSE:Maintenance:9:9".to_owned(),
+                ))
+            }
+        }
+
+        let session = McpSession::new(test_config());
+        let registry = registry_with(BusyFail);
+        let job_id = session
+            .start_job(registry, "busy_fail_probe", Vec::new())
+            .expect("job starts");
+        let server = McpServer::new(Arc::new(register_all()), session.clone());
+
+        for _ in 0..2000 {
+            let response = audited_call(&server, "job_result", json!({"job_id": job_id}))
+                .await
+                .expect("poll answers");
+            let text = response_text(&response);
+            if !text.contains("still running") {
+                assert!(
+                    text.contains("template busy: SUSE:Maintenance:9:9"),
+                    "{text}"
+                );
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let ring = session.call_log_view(Some(""), false, 0, 100);
+        let polls: Vec<&serde_json::Value> = ring["templates"][0]["calls"]
+            .as_array()
+            .expect("calls")
+            .iter()
+            .filter(|c| c["tool"] == "job_result")
+            .collect();
+        assert!(!polls.is_empty(), "polls are logged");
+        assert!(
+            polls.iter().all(|c| c["refused"] == false),
+            "no poll of a failed job is a refusal: {polls:?}"
+        );
+    }
+
+    /// A background worker refused before it ran records its terminal entry
+    /// as refused: a parked session-level job holds the gate shared, so the
+    /// exclusive `regenerate` worker is refused `session busy` at once. Kills
+    /// the hard-coded `refused: false` terminal entry.
+    #[tokio::test(start_paused = true)]
+    async fn busy_worker_terminal_entry_is_refused() {
+        let session = McpSession::new(test_config());
+        seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
+        let registry = registry_with(Probe::forever("park_probe").session_level());
+        let ids = session
+            .start_jobs(Arc::clone(&registry), "park_probe", Vec::new())
+            .await
+            .expect("start_jobs succeeds");
+        for _ in 0..400 {
+            let holding = session.lock_view().as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|r| r["job"] == ids[0].as_str() && r["state"] == "holding")
+            });
+            if holding {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let server = McpServer::new(registry, session.clone());
+
+        audited_call(
+            &server,
+            "regenerate",
+            json!({"background": true, "template": AUDIT_RRID}),
+        )
+        .await
+        .expect("background start answers");
+        let jobs = session.job_list();
+        assert_eq!(jobs.len(), 2, "parked plus refused");
+        let refused_id = jobs
+            .iter()
+            .find(|j| j.id != ids[0])
+            .expect("the refused job")
+            .id
+            .clone();
+
+        for _ in 0..2000 {
+            let view = session.call_log_view(Some(""), false, 0, 100);
+            let found = view["templates"][0]["calls"]
+                .as_array()
+                .expect("calls")
+                .iter()
+                .any(|c| c["job_id"] == refused_id && c["terminal"] == true);
+            if found {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let view = session.call_log_view(Some(""), false, 0, 100);
+        let terminal = view["templates"][0]["calls"]
+            .as_array()
+            .expect("calls")
+            .iter()
+            .find(|c| c["job_id"] == refused_id && c["terminal"] == true)
+            .expect("terminal entry");
+        assert_eq!(terminal["tool"], "regenerate");
+        assert_eq!(terminal["refused"], true);
+        assert_eq!(terminal["outcome"], "error");
+        session.job_cancel(&ids[0]).await.expect("cancel answers");
+    }
+
+    /// A refused `regenerate` that names no template must not panic the argv
+    /// target reader: `auto` is not one of its clap args (debug builds panic
+    /// on the id mismatch; release builds reach the `kernel` bool flag and
+    /// panic on the type). Kills `get_one` on a foreign id.
+    #[tokio::test(start_paused = true)]
+    async fn refused_regenerate_without_argv_target_does_not_panic() {
+        async fn refused_regenerate(
+            session: &Arc<McpSession>,
+            server: &McpServer,
+            kwargs: serde_json::Value,
+        ) -> String {
+            let response = server
+                .dispatch_audited(
+                    session,
+                    "regenerate",
+                    kwargs.as_object().expect("kwargs object"),
+                    None,
+                    &CancellationToken::new(),
+                    None,
+                    None,
+                )
+                .await
+                .expect("a refusal is a result, not a transport error");
+            let text = response_text(&response);
+            assert!(
+                text.contains("session busy: background jobs hold the session"),
+                "{text}"
+            );
+            text
+        }
+
+        let session = McpSession::new(test_config());
+        seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
+        let registry = registry_with(Probe::forever("park_probe").session_level());
+        let ids = session
+            .start_jobs(Arc::clone(&registry), "park_probe", Vec::new())
+            .await
+            .expect("start_jobs succeeds");
+        for _ in 0..400 {
+            let holding = session.lock_view().as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|r| r["job"] == ids[0].as_str() && r["state"] == "holding")
+            });
+            if holding {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let server = McpServer::new(registry, session.clone());
+
+        // No argv target at all, and a bool flag: neither may panic the
+        // target reader, and neither opens a ring.
+        refused_regenerate(&session, &server, json!({})).await;
+        refused_regenerate(&session, &server, json!({"kernel": true})).await;
+        let unscoped = session.call_log_view(Some(""), false, 0, 100);
+        let calls = unscoped["templates"][0]["calls"].as_array().expect("calls");
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(
+            calls
+                .iter()
+                .all(|c| c["tool"] == "regenerate" && c["refused"] == true)
+        );
+        let all = session.call_log_view(None, true, 0, 100);
+        assert_eq!(all["templates"].as_array().expect("rings").len(), 1);
+        session.job_cancel(&ids[0]).await.expect("cancel answers");
+    }
+
+    /// A refused whole-session command keys by its own argv target: `unload`
+    /// names its RRID positionally, not via `template`, so with the gate held
+    /// its entry still lands under the template. Kills scope-only keying for
+    /// a lock failure (no kwarg to fall back on).
+    #[tokio::test(start_paused = true)]
+    async fn refused_unload_keys_by_its_rrid_argv() {
+        let session = McpSession::new(test_config());
+        seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
+        let registry = registry_with(Probe::forever("park_probe").session_level());
+        let ids = session
+            .start_jobs(Arc::clone(&registry), "park_probe", Vec::new())
+            .await
+            .expect("start_jobs succeeds");
+        for _ in 0..400 {
+            let holding = session.lock_view().as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|r| r["job"] == ids[0].as_str() && r["state"] == "holding")
+            });
+            if holding {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let server = McpServer::new(registry, session.clone());
+
+        let response = audited_call(&server, "unload", json!({"rrid": AUDIT_RRID}))
+            .await
+            .expect("a refusal is a result, not a transport error");
+        assert!(
+            response_text(&response).contains("session busy: background jobs hold the session"),
+            "{}",
+            response_text(&response)
+        );
+        let ring = session.call_log_view(Some(AUDIT_RRID), false, 0, 100);
+        let calls = ring["templates"][0]["calls"].as_array().expect("calls");
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0]["tool"], "unload");
+        assert_eq!(calls[0]["refused"], true);
+        session.job_cancel(&ids[0]).await.expect("cancel answers");
+    }
+
+    /// `checkers --rrid` names an update it never loads: 70 junk spellings
+    /// must open no rings, so the real template ring survives and nothing is
+    /// evicted. Kills scope keys filed without validation.
+    #[tokio::test]
+    async fn checkers_junk_rrids_open_no_rings() {
+        let session = McpSession::new(test_config());
+        seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
+        let server = McpServer::new(Arc::new(register_all()), session.clone());
+
+        audited_call(&server, "list_hosts", json!({}))
+            .await
+            .expect("list_hosts seeds the ring");
+        for n in 0..70 {
+            // Each refuses fast and locally (invalid `--rrid`); the point is
+            // where its call is filed, not the refusal text.
+            let _ = audited_call(&server, "checkers", json!({"rrid": format!("junk{n}")})).await;
+        }
+        let ring = session.call_log_view(Some(AUDIT_RRID), false, 0, 100);
+        assert_eq!(
+            ring["templates"][0]["calls"]
+                .as_array()
+                .expect("calls")
+                .len(),
+            1
+        );
+        let all = session.call_log_view(None, true, 0, 1000);
+        let rings = all["templates"].as_array().expect("rings");
+        assert_eq!(all["evicted_templates"], 0, "nothing evicted: {rings:?}");
+        assert_eq!(rings.len(), 2, "the template ring plus unscoped: {rings:?}");
+        assert!(rings.iter().any(|r| r["template"] == AUDIT_RRID));
+        assert!(rings.iter().any(|r| r["template"].is_null()));
+    }
+
+    /// Refused calls naming fake-but-well-formed RRIDs open no rings: 64 of
+    /// them while a parked job holds the gate, and nothing is evicted.
+    /// Kills argv targets filed without the existing-ring-or-loaded rule.
+    #[tokio::test(start_paused = true)]
+    async fn refused_fake_rrids_open_no_rings() {
+        let session = McpSession::new(test_config());
+        seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
+        let registry = registry_with(Probe::forever("park_probe").session_level());
+        let ids = session
+            .start_jobs(Arc::clone(&registry), "park_probe", Vec::new())
+            .await
+            .expect("start_jobs succeeds");
+        for _ in 0..400 {
+            let holding = session.lock_view().as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|r| r["job"] == ids[0].as_str() && r["state"] == "holding")
+            });
+            if holding {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let server = McpServer::new(registry, session.clone());
+
+        for n in 1..=64 {
+            let rrid = format!("SUSE:Maintenance:9:{n}");
+            audited_call(&server, "unload", json!({"rrid": rrid}))
+                .await
+                .expect("a refusal is a result, not a transport error");
+        }
+        let all = session.call_log_view(None, true, 0, 1000);
+        let rings = all["templates"].as_array().expect("rings");
+        assert_eq!(all["evicted_templates"], 0, "nothing evicted: {rings:?}");
+        assert_eq!(rings.len(), 1, "only the unscoped ring: {rings:?}");
+        assert!(rings[0]["template"].is_null());
+        let unscoped = session.call_log_view(Some(""), false, 0, 1000);
+        assert_eq!(
+            unscoped["templates"][0]["calls"]
+                .as_array()
+                .expect("calls")
+                .len(),
+            64,
+            "every fake refusal lands unscoped"
+        );
+        session.job_cancel(&ids[0]).await.expect("cancel answers");
+    }
+
+    /// A refused call must not open rings when the loaded set cannot be read:
+    /// an exclusive job holds the session mutex, so `try_lock` fails, and 70
+    /// refused argv targets all land unscoped while the real ring survives.
+    /// Kills keeping every key when the loaded set is `None`.
+    #[tokio::test]
+    async fn contended_refused_calls_open_no_rings() {
+        let session = McpSession::new(test_config());
+        seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
+        let server = McpServer::new(Arc::new(register_all()), session.clone());
+        audited_call(&server, "list_hosts", json!({}))
+            .await
+            .expect("list_hosts seeds the ring");
+
+        let (_job_id, entered, release) = start_parked_exclusive_job(&session);
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered)
+            .await
+            .expect("the probe must reach its body")
+            .expect("the probe must signal entry");
+        assert!(
+            session.session().try_lock().is_err(),
+            "the exclusive job holds the session mutex"
+        );
+
+        for n in 1..=70 {
+            audited_call(
+                &server,
+                "regenerate",
+                json!({"rrid": format!("SUSE:Maintenance:7:{n}")}),
+            )
+            .await
+            .expect("a refusal is a result, not a transport error");
+        }
+        let ring = session.call_log_view(Some(AUDIT_RRID), false, 0, 100);
+        assert_eq!(
+            ring["templates"][0]["calls"]
+                .as_array()
+                .expect("calls")
+                .len(),
+            1,
+            "the real ring survives"
+        );
+        let all = session.call_log_view(None, true, 0, 2000);
+        let rings = all["templates"].as_array().expect("rings");
+        assert_eq!(all["evicted_templates"], 0, "nothing evicted: {rings:?}");
+        assert_eq!(rings.len(), 2, "the template ring plus unscoped: {rings:?}");
+        let _ = release.send(());
+    }
+
+    /// A successful unload of a template the session never called files
+    /// unscoped: at record time the template is no longer loaded and never
+    /// had a ring. Kills keeping resolved keys without a ring or a template.
+    #[tokio::test]
+    async fn unload_of_an_uncalled_template_is_filed_unscoped() {
+        let session = McpSession::new(test_config());
+        seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
+        let server = McpServer::new(Arc::new(register_all()), session.clone());
+
+        audited_call(&server, "unload", json!({"rrid": AUDIT_RRID}))
+            .await
+            .expect("unload of an untouched template succeeds");
+        let ring = session.call_log_view(Some(AUDIT_RRID), false, 0, 100);
+        assert!(
+            ring["templates"][0]["calls"]
+                .as_array()
+                .expect("calls")
+                .is_empty(),
+            "no ring opens for the unloaded template: {ring:?}"
+        );
+        let unscoped = session.call_log_view(Some(""), false, 0, 100);
+        let calls = unscoped["templates"][0]["calls"].as_array().expect("calls");
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0]["tool"], "unload");
+        assert_eq!(calls[0]["outcome"], "ok");
+        assert_eq!(calls[0]["refused"], false);
+    }
+
+    /// The cancel path anchors the terminal entry's wall start before the
+    /// post-abort release: with the session mutex held the preamble burns the
+    /// whole unlock budget, and the entry must still start at the job's start,
+    /// not after the unlock. Kills the anchor taken after the release.
+    #[tokio::test]
+    async fn cancelled_job_terminal_start_predates_the_unlock() {
+        let session = McpSession::new(test_config());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let registry = registry_with(Probe::stubborn("stubborn_probe", started_tx).session_level());
+        let job_id = session
+            .start_job(registry, "stubborn_probe", Vec::new())
+            .expect("job starts");
+        started_rx.await.expect("probe parks its worker");
+        let t0 = crate::audit::now_millis();
+        let _held = session.session().lock().await;
+        session
+            .job_cancel_with_budget(&job_id, std::time::Duration::from_secs(4))
+            .await
+            .expect("cancel answers");
+        drop(_held);
+
+        let view = session.call_log_view(Some(""), false, 0, 100);
+        let terminal = view["templates"][0]["calls"]
+            .as_array()
+            .expect("calls")
+            .iter()
+            .find(|c| c["job_id"] == job_id && c["terminal"] == true)
+            .expect("terminal entry");
+        assert_eq!(terminal["outcome"], "error");
+        assert_eq!(terminal["refused"], false);
+        let latest = crate::call_log::utc_millis(t0 + 2000);
+        assert!(
+            terminal["started"].as_str().expect("wall start") <= latest.as_str(),
+            "the start anchors before the 4 s unlock burn, not after: {terminal}"
+        );
+    }
+
+    /// A finished background job appends a terminal entry sharing the dispatch
+    /// entry's job id, with the whole job's duration. Kills a terminal entry
+    /// written only when auditing.
+    #[tokio::test]
+    async fn a_finished_job_appends_a_terminal_entry() {
+        let session = McpSession::new(test_config());
+        seed_audit_host(
+            &session,
+            MockConnection::new(AUDIT_HOST).with_run_delay(std::time::Duration::from_millis(300)),
+        )
+        .await;
+        let server = McpServer::new(Arc::new(register_all()), session.clone());
+
+        audited_call(
+            &server,
+            "run",
+            json!({"background": true, "command": ["true"], "template": AUDIT_RRID}),
+        )
+        .await
+        .expect("background start answers");
+        let jobs = session.job_list();
+        assert_eq!(jobs.len(), 1, "one job minted");
+        let job_id = jobs[0].id.clone();
+
+        let dispatch = session.call_log_view(Some(AUDIT_RRID), false, 0, 100);
+        let first = dispatch["templates"][0]["calls"].as_array().expect("calls");
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0]["tool"], "run");
+        assert_eq!(first[0]["job_id"], job_id);
+
+        for _ in 0..2000 {
+            let view = session.call_log_view(Some(AUDIT_RRID), false, 0, 100);
+            if view["templates"][0]["calls"]
+                .as_array()
+                .expect("calls")
+                .len()
+                >= 2
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let view = session.call_log_view(Some(AUDIT_RRID), false, 0, 100);
+        let calls = view["templates"][0]["calls"].as_array().expect("calls");
+        assert_eq!(calls.len(), 2, "dispatch plus terminal: {calls:?}");
+        let dispatch_entry = calls
+            .iter()
+            .find(|c| c.get("terminal").is_none())
+            .expect("dispatch entry");
+        let terminal_entry = calls
+            .iter()
+            .find(|c| c["terminal"] == true)
+            .expect("terminal entry");
+        assert_eq!(dispatch_entry["tool"], "run");
+        assert_eq!(dispatch_entry["job_id"], job_id);
+        assert_eq!(terminal_entry["tool"], "run");
+        assert_eq!(terminal_entry["job_id"], job_id);
+        assert!(
+            terminal_entry["duration_ms"].as_u64().unwrap() >= 300,
+            "the terminal entry covers the whole mocked run: {calls:?}"
+        );
+        // The summary counts the finish under `jobs`, not `calls`.
+        let summary = session.call_log_view(Some(AUDIT_RRID), true, 0, 100);
+        let run = &summary["templates"][0]["by_tool"]["run"];
+        assert_eq!(run["calls"], 1, "{run}");
+        assert_eq!(run["jobs"]["calls"], 1, "{run}");
+        assert!(
+            run["jobs"]["duration_ms"].as_u64().unwrap() >= run["duration_ms"].as_u64().unwrap(),
+            "{run}"
+        );
+    }
+
+    /// `call_log` never records itself, so polling it does not pollute the data.
+    #[tokio::test]
+    async fn call_log_does_not_record_itself() {
+        let session = McpSession::new(test_config());
+        let server = McpServer::new(Arc::new(register_all()), session.clone());
+        for _ in 0..2 {
+            audited_call(&server, "call_log", json!({}))
+                .await
+                .expect("call_log answers");
+        }
+        let all = session.call_log_view(None, true, 0, 100);
+        let rings = all["templates"].as_array().expect("rings");
+        assert!(rings.is_empty(), "self-polls leave no rings: {rings:?}");
+    }
+
+    /// `call_log` waits on nothing: it answers while an exclusive call holds
+    /// the session. Kills the tool gated like an engine command.
+    #[tokio::test]
+    async fn call_log_answers_while_the_session_is_held() {
+        let session = McpSession::new(test_config());
+        let server = McpServer::new(Arc::new(register_all()), session.clone());
+        let _held = session.session().lock().await;
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            audited_call(&server, "call_log", json!({})),
+        )
+        .await
+        .expect("must not block behind an exclusive dispatch")
+        .expect("call_log answers");
+        assert!(
+            response_text(&out).contains("evicted_templates"),
+            "{}",
+            response_text(&out)
+        );
+    }
+
     /// Register a command forced onto the **exclusive** dispatch path
     /// (`requires_canonical_session`, exactly as `load_template` does) that
     /// parks in its body, and start it as a background job. The worker then
@@ -3469,15 +4231,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unaudited_dispatch_skips_audit_scope_resolution() {
-        // Gating pin for #613: the audit scope resolve is audit-only. The same
-        // template-scoped call resolves with a sink on and stays empty with
-        // auditing off, so unaudited dispatch never takes the session mutex
-        // for the record.
+    async fn unaudited_dispatch_records_scope() {
+        // An unaudited template-scoped call records its scope for the call
+        // log, audited or not.
         use crate::tools::tool_routes;
         let registry = Arc::new(register_all());
         let routes = tool_routes(&registry);
-        let route = routes.get("list_hosts").expect("list_hosts route");
+        let scoped = routes.get("list_hosts").expect("list_hosts route").clone();
 
         let plain = McpSession::new(Config::default());
         assert!(!plain.auditing(), "no sink means auditing off");
@@ -3485,7 +4245,7 @@ mod tests {
         let dispatched = dispatch_tool(
             &registry,
             &plain,
-            route,
+            &scoped,
             json!({}).as_object().expect("kwargs object"),
             None,
             None,
@@ -3493,8 +4253,8 @@ mod tests {
         .await;
         assert_eq!(
             dispatched.scope,
-            CallScope::None,
-            "unaudited dispatch records no scope"
+            CallScope::Templates(vec![AUDIT_RRID.to_owned()]),
+            "the call log keys by the resolved scope without an audit sink"
         );
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3506,7 +4266,7 @@ mod tests {
         let dispatched = dispatch_tool(
             &registry,
             &audited,
-            route,
+            &scoped,
             json!({}).as_object().expect("kwargs object"),
             None,
             None,
@@ -3516,6 +4276,25 @@ mod tests {
             dispatched.scope,
             CallScope::Templates(vec![AUDIT_RRID.to_owned()])
         );
+    }
+
+    /// A route call without `template=`, no audit sink, one template loaded:
+    /// the entry lands under that template by resolved scope, not by kwarg.
+    /// Kills the route-arm scope resolved only when auditing.
+    #[tokio::test]
+    async fn scoped_route_call_keys_by_scope_without_audit_or_kwarg() {
+        let session = McpSession::new(test_config());
+        assert!(!session.auditing(), "no sink means auditing off");
+        seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
+        let server = McpServer::new(Arc::new(register_all()), session.clone());
+
+        audited_call(&server, "list_hosts", json!({}))
+            .await
+            .expect("list_hosts answers");
+        let ring = session.call_log_view(Some(AUDIT_RRID), false, 0, 100);
+        let calls = ring["templates"][0]["calls"].as_array().expect("calls");
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0]["tool"], "list_hosts");
     }
 
     #[tokio::test]

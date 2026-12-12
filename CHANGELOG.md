@@ -83,6 +83,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   failed `update` count with the command that ran them, so `reboot: 0` does
   not mean no reboot time.
   **MCP schema note:** `show_log`'s `timing` description changes.
+- MCP: new read-only `call_log` lists, per template, the session's tool
+  calls since it opened: tool, start (UTC), duration, result size, whether
+  it was refused as `session busy`/`template busy`, outcome, and each
+  background job's finish. Without `template` it sums them per tool. Kept
+  in memory, the last 2048 per template. The `core` profile keeps it.
 - MCP: new read-only `report_field_read` reads one field of the report
   document by its RFC 6901 `pointer`; `offset`/`limit` page a text field by
   line, and a reply that stops early carries `next_offset` (and `next_byte`,

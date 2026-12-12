@@ -97,6 +97,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::audit::AuditLog;
+use crate::call_log::{CallEntry, CallLog};
 use crate::capture::{self, SharedBuf};
 use crate::otel::OtelExporter;
 use crate::panic_guard::{self, Panicked, panicked_text};
@@ -234,6 +235,14 @@ impl std::fmt::Display for McpCommandError {
 }
 
 impl std::error::Error for McpCommandError {}
+
+impl McpCommandError {
+    /// Whether the call never ran because the session or template was held:
+    /// the `session busy`/`template busy` refusals clients retry on.
+    pub(crate) fn is_busy_refusal(&self) -> bool {
+        self.stderr.starts_with("session busy") || self.stderr.starts_with("template busy")
+    }
+}
 
 /// The outcome of [`McpSession::run_command_client_cancellable`].
 ///
@@ -803,6 +812,9 @@ pub struct McpSession {
     /// poll methods read it without locking the session. The outer [`StdMutex`]
     /// guards insert/lookup/eviction only, never held across an await.
     jobs: StdMutex<HashMap<String, Arc<StdMutex<Job>>>>,
+    /// This session's tool calls by template, read through `call_log`.
+    /// Guarded like [`McpSession::jobs`]: locked only for a field read/write.
+    call_log: StdMutex<CallLog>,
     /// Pre-incremented per minted job, so ids are session-unique.
     job_counter: AtomicU64,
     /// Marks every job id and the handle, so neither outlives its process
@@ -1059,6 +1071,7 @@ impl McpSession {
             rrid_locks: StdMutex::new(HashMap::new()),
             locks: LockBoard::default(),
             jobs: StdMutex::new(HashMap::new()),
+            call_log: StdMutex::new(CallLog::default()),
             job_counter: AtomicU64::new(0),
             instance: Instance::current().clone(),
             evicted: StdMutex::new(VecDeque::new()),
@@ -1228,6 +1241,70 @@ impl McpSession {
         self.audit.is_some() || self.otel.is_some()
     }
 
+    /// File one call in the session's in-memory log; never held across an await.
+    pub(crate) fn record_call(&self, keys: &[String], entry: CallEntry) {
+        let fanout = keys.len() > 1;
+        self.call_log
+            .lock()
+            .expect("call log poisoned")
+            .record(keys, entry, fanout);
+    }
+
+    /// File one call under the rings its scope (or, for a refusal only, its
+    /// `template` kwarg) selects. A background fan-out stamps each ring with
+    /// its own job id when the counts line up, else the first id as before.
+    /// The loaded set is read without waiting: on contention the scope keys
+    /// are kept rather than dropped.
+    pub(crate) fn record_call_for(
+        &self,
+        scope: &CallScope,
+        kwargs: &serde_json::Map<String, serde_json::Value>,
+        refused: bool,
+        entry: CallEntry,
+        job_ids: &[String],
+    ) {
+        let mut log = self.call_log.lock().expect("call log poisoned");
+        let loaded: Option<Vec<String>> = self
+            .session
+            .try_lock()
+            .map(|guard| guard.templates.rrids())
+            .ok();
+        let keys = log.keys_for(scope, kwargs, refused, loaded.as_deref());
+        if !job_ids.is_empty() && job_ids.len() == keys.len() {
+            // One entry per job: each ran on one template, but the dispatch
+            // fanned out, so every copy carries the fanout mark.
+            for (key, job_id) in keys.iter().zip(job_ids.iter()) {
+                let mut own = entry.clone();
+                own.job_id = Some(crate::audit::cap_str(job_id));
+                log.record(std::slice::from_ref(key), own, true);
+            }
+        } else {
+            let mut entry = entry;
+            entry.job_id = job_ids.first().map(|id| crate::audit::cap_str(id));
+            let fanout = keys.len() > 1;
+            log.record(&keys, entry, fanout);
+        }
+    }
+
+    /// Render the session's in-memory log the way `call_log` answers it. Like
+    /// `session_info`, it waits on nothing, so it answers while the session
+    /// is held. The rings are copied under the mutex and rendered after it is
+    /// released.
+    pub(crate) fn call_log_view(
+        &self,
+        template: Option<&str>,
+        summary: bool,
+        offset: u64,
+        limit: usize,
+    ) -> serde_json::Value {
+        let extracted = self
+            .call_log
+            .lock()
+            .expect("call log poisoned")
+            .extract(template, summary, offset, limit);
+        crate::call_log::render_log(&extracted)
+    }
+
     /// Best-effort host-name snapshot for `scope`, sorted: the union of each
     /// loaded template's target names, or for
     /// [`NothingLoaded`](CallScope::NothingLoaded) the null sentinel's, the
@@ -1288,6 +1365,8 @@ impl McpSession {
     /// `traceparent`/`tracestate`, so a terminal record carries neither — it
     /// joins its dispatch by `job_id`.
     /// `hosts` is the snapshot to record, or `None` to take it here.
+    /// `refused` is whether the worker itself never ran (a busy refusal, not
+    /// a failure).
     #[allow(clippy::too_many_arguments)]
     async fn audit_terminal(
         &self,
@@ -1299,7 +1378,32 @@ impl McpSession {
         hosts: Option<Vec<String>>,
         started: Instant,
         finished: Instant,
+        refused: bool,
     ) {
+        // The in-band view is kept whether or not anything audits: a finished
+        // background job gets its terminal entry here, joining its dispatch by
+        // `job_id`, so `update`/`run` durations are reconstructible.
+        let duration_ms = finished.saturating_duration_since(started).as_millis() as u64;
+        // Wall start from the live clock, not from `finished`: a cancel's
+        // post-abort release can spend the whole unlock budget after the job
+        // already finished, and anchoring `now` then would overstate the
+        // start by the gap. `now − elapsed` cancels the gap either side of
+        // the release, so no pre-release stamp is needed.
+        let started_ms = crate::audit::now_millis()
+            .saturating_sub(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+        self.record_call(
+            scope.rrids(),
+            CallEntry {
+                tool: crate::audit::cap_len(tool, crate::call_log::MAX_TOOL_NAME_LEN),
+                started_ms,
+                duration_ms,
+                result_bytes: None,
+                refused,
+                outcome: outcome.as_str(),
+                job_id: Some(crate::audit::cap_str(job_id)),
+                terminal: true,
+            },
+        );
         if !self.auditing() {
             return;
         }
@@ -2027,6 +2131,7 @@ impl McpSession {
             hosts,
             job.started,
             job.finished,
+            false,
         )
         .await;
     }
@@ -2529,6 +2634,9 @@ impl McpSession {
                 ),
             };
             let settled = {
+                // Whether the worker itself never ran: a busy refusal is the
+                // job's terminal verdict, not a failure of work.
+                let refused = matches!(&outcome, Err(err) if err.is_busy_refusal());
                 let mut j = lock_unpoisoned(&worker_job);
                 // A cancel may have already marked the record terminal; if so, do
                 // not overwrite it with the (aborted) worker's outcome — the
@@ -2554,6 +2662,7 @@ impl McpSession {
                         ran_scope(&j.dispatched),
                         j.started,
                         j.finished.expect("just set"),
+                        refused,
                     ))
                 } else {
                     if j.state == JobState::Cancelled && j.error.is_none() {
@@ -2571,7 +2680,7 @@ impl McpSession {
                     None
                 }
             };
-            if let Some((state, command, scope, started, finished)) = settled {
+            if let Some((state, command, scope, started, finished, refused)) = settled {
                 let outcome = if state == JobState::Done {
                     crate::audit::AuditOutcome::Ok
                 } else if panicked {
@@ -2589,6 +2698,7 @@ impl McpSession {
                         None,
                         started,
                         finished,
+                        refused,
                     )
                     .await;
             }
@@ -2860,12 +2970,13 @@ impl McpSession {
     /// [`job_cancel`](Self::job_cancel) with an explicit post-abort unlock
     /// budget.
     ///
-    /// The seam lets the budget-expiry test bound the wait.
+    /// The seam lets the budget-expiry test bound the wait, and the
+    /// `call_log` terminal-anchor test burn a preamble timeout on purpose.
     ///
     /// # Errors
     ///
     /// As [`job_cancel`](Self::job_cancel).
-    async fn job_cancel_with_budget(
+    pub(crate) async fn job_cancel_with_budget(
         &self,
         job_id: &str,
         unlock_budget: Duration,
@@ -2884,7 +2995,9 @@ impl McpSession {
         }
         // The worker's terminal-write branch is disarmed by the claim, so this
         // is the job's one terminal record. Written after the stages so it
-        // follows the cancel call's own record.
+        // follows the cancel call's own record. Its wall start anchors on the
+        // live clock (`now − elapsed`), never on `finished`: the release above
+        // can spend the whole unlock budget after the job already finished.
         self.audit_terminal(
             &stopped.command,
             job_id,
@@ -2894,6 +3007,7 @@ impl McpSession {
             None,
             stopped.started,
             stopped.finished,
+            false,
         )
         .await;
         if stopped.forced {
@@ -3803,6 +3917,79 @@ mod tests {
         assert_eq!(
             sess.busy_text(&err, RRID_A, Some(holder.id())),
             format!("template busy: {RRID_A}")
+        );
+    }
+
+    /// Pins every `session busy`/`template busy` producer the call log's
+    /// `refused` flag keys on, and the lookalike it must not catch.
+    #[test]
+    fn busy_refusals_are_recognised() {
+        for text in [
+            "session busy: the session stayed held for 60s; held by: run",
+            "session busy: background jobs hold the session: run (job run-1.x)",
+            "session busy: no exclusive hold on the session within 60s; held by: run",
+        ] {
+            assert!(session_busy(text.to_owned()).is_busy_refusal(), "{text}");
+        }
+        // The template-busy constructor both producers below render through.
+        assert!(
+            CommandError::TemplateBusy(RRID_A.to_owned())
+                .to_string()
+                .starts_with("template busy: ")
+        );
+        let sess = session(test_config());
+        let err = EngineError::Command(CommandError::TemplateBusy(RRID_A.to_owned()));
+        let plain = McpCommandError {
+            stdout: String::new(),
+            stderr: sess.busy_text(&err, RRID_A, None),
+            exit_code: 1,
+        };
+        assert!(plain.is_busy_refusal(), "{}", plain.stderr);
+        let holder = sess
+            .locks
+            .open(Caller::tool("export"), Some(RRID_A), GateMode::Shared);
+        holder.advance(Phase::Holding);
+        let held = McpCommandError {
+            stdout: String::new(),
+            stderr: sess.busy_text(&err, RRID_A, None),
+            exit_code: 1,
+        };
+        assert!(held.is_busy_refusal(), "{}", held.stderr);
+        assert!(
+            !crate::tool_args::refuse(format!("template not loaded: {RRID_A}")).is_busy_refusal()
+        );
+    }
+
+    /// With the session mutex held, the call log cannot read the loaded set —
+    /// and keeps the resolved scope keys instead of dropping the call.
+    #[test]
+    fn contended_session_keeps_scope_keys() {
+        let sess = session(test_config());
+        let _held = sess.session().blocking_lock();
+        sess.record_call_for(
+            &CallScope::Templates(vec![RRID_A.to_owned()]),
+            &serde_json::Map::new(),
+            false,
+            CallEntry {
+                tool: "run".to_owned(),
+                started_ms: 0,
+                duration_ms: 1,
+                result_bytes: None,
+                refused: false,
+                outcome: "ok",
+                job_id: None,
+                terminal: false,
+            },
+            &[],
+        );
+        drop(_held);
+        let out = sess.call_log_view(Some(RRID_A), false, 0, 10);
+        assert_eq!(
+            out["templates"][0]["calls"]
+                .as_array()
+                .expect("calls")
+                .len(),
+            1
         );
     }
 
