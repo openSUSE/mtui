@@ -37,7 +37,8 @@
 //!   leak by forgetting to extend the classifier. File-body payloads (`put`
 //!   `content`/`content_b64`,
 //!   `report_section_write`/`report_issue_write`/`report_field_write`
-//!   `value`, `report_new_issue_write` `title`/`comment`) never land verbatim
+//!   `value`, `report_new_issue_write` `title`/`comment`, `report_field_patch`
+//!   `old_text`/`new_text`) never land verbatim
 //!   either: each records `{bytes, sha256}` over
 //!   the original string, so a credentials file or SSH key uploaded via `put`
 //!   is correlatable without being persisted.
@@ -737,7 +738,8 @@ pub(crate) fn sanitize_value(value: Value) -> Value {
 ///   must redact the same way.
 /// * File-body payloads — `put` `content`/`content_b64`,
 ///   `report_section_write`/`report_issue_write`/`report_field_write` `value`,
-///   `report_new_issue_write` `title`/`comment`. Each records
+///   `report_new_issue_write` `title`/`comment`, `report_field_patch`
+///   `old_text`/`new_text`. Each records
 ///   `{bytes, sha256}` over the original string: correlatable across the file
 ///   and OTLP bodies without persisting a credentials file or SSH key.
 ///   Always fingerprinted, never verbatim regardless of size, so small secrets
@@ -777,6 +779,7 @@ fn payload_keys_for(tool: &str) -> Option<&'static [&'static str]> {
         "put" => Some(&["content", "content_b64"]),
         "report_section_write" | "report_issue_write" | "report_field_write" => Some(&["value"]),
         "report_new_issue_write" => Some(&["title", "comment"]),
+        "report_field_patch" => Some(&["old_text", "new_text"]),
         _ => None,
     }
 }
@@ -1573,6 +1576,23 @@ mod tests {
             assert_eq!(args[key]["sha256"].as_str().expect("hex").len(), 64);
             assert_eq!(args["filename"], json!("id_rsa"));
         }
+    }
+
+    #[test]
+    fn sanitize_report_field_patch_texts_are_fingerprinted_not_stored() {
+        let (old, new) = ("SECRET-OLD-SENTENCE", "SECRET-NEW-SENTENCE");
+        let kwargs: Map<String, Value> = serde_json::from_value(json!({
+            "pointer": "/testing/regression/comment",
+            "old_text": old,
+            "new_text": new,
+        }))
+        .expect("object");
+        let args = sanitize_args("report_field_patch", &kwargs);
+        let raw = serde_json::to_string(&args).expect("serialisable");
+        assert!(!raw.contains(old) && !raw.contains(new), "{raw}");
+        assert_eq!(args["old_text"]["bytes"], json!(old.len()));
+        assert_eq!(args["new_text"]["sha256"].as_str().expect("hex").len(), 64);
+        assert_eq!(args["pointer"], json!("/testing/regression/comment"));
     }
 
     #[test]

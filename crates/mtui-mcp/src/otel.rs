@@ -1869,6 +1869,10 @@ mod tests {
                 "report_field_write",
                 json!({"value": "SECRET", "pointer": "/comment"}),
             ),
+            (
+                "report_field_patch",
+                json!({"old_text": "SECRET", "new_text": "SECRET", "pointer": "/comment"}),
+            ),
         ] {
             let kwargs: serde_json::Map<String, serde_json::Value> =
                 serde_json::from_value(kwargs).expect("object");

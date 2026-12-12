@@ -69,6 +69,7 @@ pub const CORE: &[&str] = &[
     "report_section_clear",
     "report_field_write",
     "report_field_read",
+    "report_field_patch",
     "report_issue_read",
     "report_issue_write",
     "report_new_issue_write",

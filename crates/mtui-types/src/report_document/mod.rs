@@ -38,6 +38,7 @@ pub mod check;
 pub mod install;
 pub mod issues;
 pub mod lint;
+pub mod patch;
 pub mod policy;
 pub mod review;
 pub mod schema_diff;

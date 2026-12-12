@@ -16,7 +16,8 @@ use mtui_config::Config;
 use mtui_core::ReportAccess;
 use mtui_datasources::teregen::{ArtifactEntry, TeregenV2, TeregenV2Error};
 use mtui_testreport::{SaveError, SaveJob, TestReportBase};
-use mtui_types::report_document::{Section, SectionWriteError};
+use mtui_types::report_document::patch::{self, Seams, Selector};
+use mtui_types::report_document::{Section, SectionWriteError, policy};
 use mtui_types::sanitize::{MESSAGE_LIMIT, POINTER_LIMIT, QUOTE_LIMIT, one_line};
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
@@ -268,6 +269,68 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
         read_only: true,
     };
 
+    let field_patch = ToolDescriptor {
+        name: "report_field_patch".to_owned(),
+        description: format!(
+            "Change part of one text field of the report document, addressed by its RFC 6901 \
+             `pointer` as report_field_write takes it, without sending the rest of the field. \
+             Give exactly one of `old_text`, matched byte for byte, spaces and line ends \
+             included (report_field_read shows them), and `old_block`, `<host>:<n>`, a block a \
+             log reference quoted, by its header `<host> (log:<host>:<n>)`, fences included. \
+             Each of the `expected_occurrences` (default 1) occurrences is replaced by \
+             `new_text`; an `old_block` replaced by an empty `new_text` takes its line break \
+             with it. A text that does not occur, or occurs another number of times, refuses \
+             naming the lines it is at, and nothing changes. The reply carries the field's new \
+             `size` and `total_lines`, `replaced`, `at_lines` (where each replacement starts \
+             in the new text), and `blocks_removed`/`blocks_added`, the `<host>:<n>` of the \
+             quoted blocks a replacement touched before and after it (a block edited in place \
+             is in both). Only `new_text` is read for log references; `old_text` and the rest \
+             of the field are taken literally, and a reference opening or closing `new_text` \
+             gets a line of its own. {WRITE_NOTE} {LOG_REF_NOTE} A reference in any other \
+             field, or one that does not resolve, refuses the patch. {DOCUMENT_NOTE} \
+             {TEMPLATE_NOTE}"
+        ),
+        input_schema: schema(
+            vec![
+                (
+                    "pointer",
+                    json!({
+                        "type": "string",
+                        "description": "RFC 6901 pointer of a text field, such as `/testing/regression/comment`.",
+                    }),
+                ),
+                (
+                    "old_text",
+                    json!({
+                        "type": "string",
+                        "description": "The stored text to replace, byte for byte; not with `old_block`.",
+                    }),
+                ),
+                (
+                    "old_block",
+                    json!({
+                        "type": "string",
+                        "description": "`<host>:<n>`: the quoted log block to replace; not with `old_text`.",
+                    }),
+                ),
+                (
+                    "new_text",
+                    json!({
+                        "type": "string",
+                        "description": "The replacement; empty deletes.",
+                    }),
+                ),
+                (
+                    "expected_occurrences",
+                    json!({ "type": "integer", "minimum": 1, "default": 1, "description": "How many times the old text or block must occur; each is replaced." }),
+                ),
+                ("template", template_prop()),
+            ],
+            &["pointer", "new_text"],
+        ),
+        read_only: false,
+    };
+
     let issue_read = ToolDescriptor {
         name: "report_issue_read".to_owned(),
         description: format!(
@@ -419,6 +482,7 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
         section_clear,
         field_write,
         field_read,
+        field_patch,
         issue_read,
         issue_write,
         new_issue_write,
@@ -542,6 +606,27 @@ async fn dispatch_document_tool_inner(
                 return Err(refuse("limit must be >= 1 (got 0)"));
             }
             report_field_read(session, pointer, offset, byte, limit, template, ran_under).await?
+        }
+        "report_field_patch" => {
+            let pointer =
+                opt_str(kwargs, "pointer")?.ok_or_else(|| refuse("`pointer` is required"))?;
+            let new_text =
+                opt_str(kwargs, "new_text")?.ok_or_else(|| refuse("`new_text` is required"))?;
+            let selector = match (opt_str(kwargs, "old_text")?, opt_str(kwargs, "old_block")?) {
+                (Some(old), None) => Selector::Text(old),
+                (None, Some(block)) => Selector::block(block).map_err(|e| refuse(e.to_string()))?,
+                _ => return Err(refuse("give exactly one of old_text and old_block")),
+            };
+            let expected = uint_arg(kwargs, "expected_occurrences")?.unwrap_or(1);
+            if expected < 1 {
+                return Err(refuse(format!(
+                    "expected_occurrences must be >= 1 (got {expected})"
+                )));
+            }
+            report_field_patch(
+                session, pointer, selector, new_text, expected, template, ran_under,
+            )
+            .await?
         }
         "report_issue_read" => {
             let issue_id = opt_str(kwargs, "issue_id")?;
@@ -1254,7 +1339,7 @@ fn elision_note(count: usize, cap: usize) -> String {
     format!(
         "{count} field(s) over the [mcp] max_output_bytes={cap} budget are replaced by stubs; \
          read each with report_field_read (offset/limit page by line). A stub written back is \
-         refused."
+         refused. Change part of one with report_field_patch."
     )
 }
 
@@ -1397,6 +1482,70 @@ async fn report_field_write(
             let saved = base.mark_document_authored_deferred(&[&format!("/{section}")]);
             Ok((
                 json!({ "id": id, "pointer": pointer, "section": section, "dirty": true }),
+                saved,
+            ))
+        },
+    )
+    .await
+}
+
+/// Whether `text` opens and closes with a log reference, each expanding to
+/// a fenced block.
+fn reference_seams(text: &str) -> Seams {
+    let closes = text.rfind(policy::LOG_REF_OPEN).is_some_and(|at| {
+        text[at..]
+            .find("}}")
+            .is_some_and(|close| at + close + 2 == text.len())
+    });
+    Seams {
+        start: text.starts_with(policy::LOG_REF_OPEN),
+        end: closes,
+    }
+}
+
+async fn report_field_patch(
+    session: &McpSession,
+    pointer: &str,
+    selector: Selector<'_>,
+    new_text: &str,
+    expected: usize,
+    template: Option<&str>,
+    ran_under: Option<&ScopeSlot>,
+) -> Result<Value, McpCommandError> {
+    let seams = reference_seams(new_text);
+    write_expanded(
+        session,
+        template,
+        ran_under,
+        pointer,
+        json!(new_text),
+        false,
+        |base, value| {
+            let new = value.as_str().unwrap_or_default();
+            let doc = base.document.as_ref().ok_or_else(no_document)?;
+            let (updated, patched) = doc
+                .with_field_patched(pointer, |stored| {
+                    let patched = patch::apply(pointer, stored, selector, new, expected, seams)?;
+                    Ok((patched.text.clone(), patched))
+                })
+                .map_err(|e| refuse(e.to_string()))?;
+            let id = updated.id.clone();
+            base.document = Some(updated);
+            let section = pointer.split('/').nth(1).unwrap_or_default();
+            let saved = base.mark_document_authored_deferred(&[&format!("/{section}")]);
+            Ok((
+                json!({
+                    "id": id,
+                    "pointer": pointer,
+                    "section": section,
+                    "dirty": true,
+                    "replaced": patched.replaced,
+                    "at_lines": patched.at_lines,
+                    "size": patched.text.len(),
+                    "total_lines": patched.text.split_inclusive('\n').count(),
+                    "blocks_removed": patched.blocks_removed,
+                    "blocks_added": patched.blocks_added,
+                }),
                 saved,
             ))
         },
