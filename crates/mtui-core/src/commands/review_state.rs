@@ -603,6 +603,50 @@ mod tests {
         assert!(seen.iter().all(|(m, _)| m == "GET"), "{seen:?}");
     }
 
+    /// An SLFO document whose targets compose an architecture its test
+    /// platforms omit adds a note, whichever workflow it names.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn an_slfo_arch_the_platforms_omit_is_a_note() {
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
+        for workflow in ["gitea", "obs"] {
+            let server = MockServer::start().await;
+            mount_template(&server, SLFO).await;
+            mount_pull(&server, owed_review(), json!([])).await;
+            let origin = format!(
+                r#""origin": {{"api": "{}{PR}", "commit": "{HEAD}"}}"#,
+                server.uri()
+            );
+            let doc = document_json(SLFO, "slfo")
+                .replace(r#""origin": {}"#, &origin)
+                .replace(r#""workflow": "gitea""#, &format!(r#""workflow": "{workflow}""#))
+                .replace(
+                    r#""test_platforms": []"#,
+                    r#""test_platforms": [{"base": {"class": "SLES", "major": "16", "minor": "0"}, "archs": ["aarch64"]}]"#,
+                );
+            get(
+                &server,
+                &format!("/v2/reports/{SLFO}"),
+                ResponseTemplate::new(200).set_body_string(doc),
+            )
+            .await;
+            let (mut session, buf) = empty_session();
+            point_at(&mut session, &server);
+            session.config.obs_api_url = DEAD.to_owned();
+            let _ = run(&mut session, &[SLFO, "--json"]).await;
+            let out = json_out(&buf);
+            let notes = out["notes"].as_array().unwrap();
+            assert_eq!(notes.len(), 1, "{workflow}: {notes:?}");
+            assert!(
+                notes[0].as_str().unwrap().starts_with(
+                    "SUSE:SLFO:1.2:7: x86_64: install.targets has n v x86_64, but no entry of \
+                     install.test_platforms lists it"
+                ),
+                "{workflow}: {notes:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_template_on_another_commit_is_stale() {
         let server = MockServer::start().await;

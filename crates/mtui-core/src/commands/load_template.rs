@@ -14,7 +14,7 @@ use mtui_types::{RequestKind, UpdateID};
 use crate::command::{Command, Scope};
 use crate::commands::apicall::{is_gitea_workflow, osc_client};
 use crate::commands::open_groups::{self, LOAD_REVIEW_BUDGET};
-use crate::commands::support::{discard_saved_copy, document_edits_guard, one_line};
+use crate::commands::support::{arch_notes, discard_saved_copy, document_edits_guard, one_line};
 use crate::error::{CommandError, CommandResult};
 use crate::session::{LoadStopped, Session};
 
@@ -255,6 +255,16 @@ impl LoadTemplate {
             for line in open_groups::record(session, read) {
                 session.display.println(&line);
             }
+        }
+        let notes = session
+            .metadata()
+            .base()
+            .document
+            .as_ref()
+            .map(arch_notes)
+            .unwrap_or_default();
+        for line in notes {
+            session.display.println(&format!("note: {line}"));
         }
         session
             .display
@@ -611,6 +621,43 @@ mod tests {
         let out = buf.contents();
         assert!(out.contains(&format!("loaded {rrid}")), "{out:?}");
         assert!(out.contains("hosts connected"), "{out:?}");
+    }
+
+    /// An architecture the targets compose that no test platform lists is a
+    /// `note:` line before `loaded`; a listed one prints none.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn an_arch_the_platforms_omit_is_a_note() {
+        let _oscrc = NoOscrc::set();
+        let rrid = "SUSE:Maintenance:1:1";
+        for (archs, noted) in [(r#"["aarch64"]"#, true), (r#"["x86_64"]"#, false)] {
+            let (mut session, buf) = empty_session();
+            let tmp = tempfile::tempdir().unwrap();
+            session.config.template_dir = tmp.path().to_path_buf();
+            let server = MockServer::start().await;
+            let platform = format!(
+                r#""test_platforms": [{{"base": {{"class": "SLES", "major": "15", "minor": "SP6"}}, "archs": {archs}}}]"#
+            );
+            let doc =
+                document_json(rrid, "maintenance").replace(r#""test_platforms": []"#, &platform);
+            mount_document(&server, rrid, &doc).await;
+            mount_schema(&server).await;
+            session.config.teregen_api_v2 = server.uri();
+
+            let args = matches(&LoadTemplate, &["-k", rrid]);
+            LoadTemplate.call(&mut session, &args).await.unwrap();
+
+            let out = buf.contents();
+            let note = "note: x86_64: install.targets has n v x86_64, but no entry of \
+                        install.test_platforms lists it";
+            assert_eq!(out.contains(note), noted, "{archs}: {out:?}");
+            if noted {
+                assert!(
+                    out.find(note) < out.find(&format!("loaded {rrid}")),
+                    "{out:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

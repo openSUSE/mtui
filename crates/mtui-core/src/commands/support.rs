@@ -934,6 +934,15 @@ pub fn unloaded_rrid(raw: &str) -> Result<mtui_types::RequestReviewID, String> {
 
 pub use mtui_types::sanitize::one_line;
 
+/// The architectures the build composes that `doc`'s test platforms omit,
+/// one line each.
+pub(crate) fn arch_notes(doc: &mtui_types::report_document::ReportDocument) -> Vec<String> {
+    mtui_types::report_document::lint::unlisted_arches(doc)
+        .iter()
+        .map(|a| one_line(&a.message(), None))
+        .collect()
+}
+
 /// What this session's `update` or `prepare` left on `host` and no completed
 /// rollback settled, or `None`: the `warning:` line [`leftover_notices`] prints
 /// without its prefix, and what [`update_left_guard`] refuses on.
