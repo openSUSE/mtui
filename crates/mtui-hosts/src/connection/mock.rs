@@ -162,6 +162,8 @@ pub struct MockConnection {
     reconnects: Arc<Mutex<usize>>,
     /// When `true`, [`reconnect`](Connection::reconnect) fails.
     reconnect_fails: bool,
+    /// See [`with_reconnect_delay`](Self::with_reconnect_delay).
+    reconnect_delay: std::time::Duration,
     fire_and_forget_fails: bool,
     /// File contents planted into the in-memory filesystem when
     /// [`fire_and_forget`](Connection::fire_and_forget) dispatches, modelling
@@ -285,6 +287,7 @@ impl MockConnection {
             close_fails: false,
             reconnects: Arc::new(Mutex::new(0)),
             reconnect_fails: false,
+            reconnect_delay: std::time::Duration::ZERO,
             fire_and_forget_fails: false,
             fire_plants: HashMap::new(),
             last_reconnect_args: Arc::new(Mutex::new(None)),
@@ -582,6 +585,15 @@ impl MockConnection {
     #[must_use]
     pub fn with_close_delay(mut self, delay: std::time::Duration) -> Self {
         self.close_delay = Some(delay);
+        self
+    }
+
+    /// Delays [`reconnect`](Connection::reconnect) by `delay`, modelling a
+    /// host that takes a while to come back so a test can observe a nonzero
+    /// reboot entry runtime.
+    #[must_use]
+    pub fn with_reconnect_delay(mut self, delay: std::time::Duration) -> Self {
+        self.reconnect_delay = delay;
         self
     }
 
@@ -1318,6 +1330,9 @@ impl Connection for MockConnection {
     }
 
     async fn reconnect(&mut self, retry: usize, backoff: bool) -> Result<()> {
+        if !self.reconnect_delay.is_zero() {
+            tokio::time::sleep(self.reconnect_delay).await;
+        }
         *self.reconnects.lock().expect("mock reconnects lock") += 1;
         *self
             .last_reconnect_args
