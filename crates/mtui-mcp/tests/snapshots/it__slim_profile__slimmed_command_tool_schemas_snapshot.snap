@@ -1438,9 +1438,9 @@ expression: pretty
           "type": "boolean"
         },
         "update": {
-          "description": "an RRID (long or short form) or a Gitea pull request URL; repeatable. An SLFO RRID's pull request is the one its published document names; a pull request URL names no RRID, so its template column is n/a",
+          "description": "an RRID (long or short form) or a Gitea pull request URL; repeatable. An SLFO or SLFO_Kernel RRID's pull request is the one its published document names; a pull request URL names no RRID, so its template column is n/a",
           "items": {
-            "description": "an RRID (long or short form) or a Gitea pull request URL; repeatable. An SLFO RRID's pull request is the one its published document names; a pull request URL names no RRID, so its template column is n/a",
+            "description": "an RRID (long or short form) or a Gitea pull request URL; repeatable. An SLFO or SLFO_Kernel RRID's pull request is the one its published document names; a pull request URL names no RRID, so its template column is n/a",
             "type": "string"
           },
           "minItems": 1,

@@ -804,10 +804,12 @@ and nothing is written there.
     review and its user review is open) or `accepted`, or the request's own
     state once it left review. Automation groups (`qam-auto`, `qam-openqa`)
     are in `--json` with `"automated": true` and left out of the table.
-  - An SLFO RRID's pull request is the one its published document names
-    (its number must be the RRID's); without that document the row fails and
-    asks for the URL. Its base branch must be `slfo-<codestream>`
-    (`slfo-1.2` for `SUSE:SLFO:1.2:<n>`); any other, or none, fails the row
+  - An SLFO or SLFO_Kernel RRID's pull request is the one its published
+    document names (its number must be the RRID's); without that document the
+    row fails and asks for the URL. Its base branch must be `slfo-<codestream>`
+    (`slfo-1.2` for `SUSE:SLFO:1.2:<n>`), and an SLFO_Kernel RRID's
+    `slfo-kernel-<codestream>` (`slfo-kernel-1.0` for
+    `SUSE:SLFO_Kernel:1.0:<n>`); any other, or none, fails the row
     with the reason under the table and leaves its cells `?`. A bare pull
     request URL names no RRID, so its base branch is shown, not judged.
   - A value that cannot be read is `?`, `-` means nothing (nobody, no

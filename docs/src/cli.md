@@ -893,7 +893,7 @@ Usage: review_state [OPTIONS] <RRID|PR-URL>...
 
 Arguments:
   <RRID|PR-URL>...
-          an RRID (long or short form) or a Gitea pull request URL; repeatable. An SLFO RRID's pull request is the one its published document names; a pull request URL names no RRID, so its template column is n/a
+          an RRID (long or short form) or a Gitea pull request URL; repeatable. An SLFO or SLFO_Kernel RRID's pull request is the one its published document names; a pull request URL names no RRID, so its template column is n/a
 
 Options:
       --mine
@@ -905,7 +905,7 @@ Options:
   -h, --help
           Print help
 
-The SLFO gate is read from the pull request's reviews. approve, reject and assign count a decision comment as "already decided" only while those reviews do not show the group's review owed again, yet the two can still disagree: a pull request approved with no decision comment is approved here but still open to approve, and assign's review-requested guard reads the requested reviewers. BASE is the pull request's base branch as Gitea names it; for an SLFO RRID it must be slfo-<codestream> (slfo-1.2 for SUSE:SLFO:1.2:<n>), or the row fails.
+The SLFO gate is read from the pull request's reviews. approve, reject and assign count a decision comment as "already decided" only while those reviews do not show the group's review owed again, yet the two can still disagree: a pull request approved with no decision comment is approved here but still open to approve, and assign's review-requested guard reads the requested reviewers. BASE is the pull request's base branch as Gitea names it; for an SLFO RRID it must be slfo-<codestream> (slfo-1.2 for SUSE:SLFO:1.2:<n>), for an SLFO_Kernel RRID slfo-kernel-<codestream> (slfo-kernel-1.0 for SUSE:SLFO_Kernel:1.0:<n>), or the row fails.
 ```
 
 ## `openqa_overview`

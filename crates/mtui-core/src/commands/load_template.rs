@@ -1390,6 +1390,82 @@ mod tests {
         assert!(obs.received_requests().await.unwrap().is_empty());
     }
 
+    const KERNEL: &str = "SUSE:SLFO_Kernel:1.0:420";
+    const PULL: &str = "/api/v1/repos/products/SLFO_Kernel/pulls/420";
+
+    /// A kernel update loads from its document as a Gitea update and reads
+    /// nothing from OBS.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_kernel_load_is_a_gitea_update_that_reads_nothing_from_obs() {
+        let (mut session, buf) = empty_session();
+        let tmp = tempfile::tempdir().unwrap();
+        session.config.template_dir = tmp.path().to_path_buf();
+        let teregen = MockServer::start().await;
+        let doc = mtui_types::fixtures::slfo_kernel_gitea()
+            .replace(r"https:\/\/src.suse.de", &teregen.uri());
+        let commit =
+            serde_json::from_str::<serde_json::Value>(&doc).unwrap()["update"]["origin"]["commit"]
+                .clone();
+        mount_document(&teregen, KERNEL, &doc).await;
+        mount_schema(&teregen).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(PULL))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"head": {"sha": commit}})),
+            )
+            .mount(&teregen)
+            .await;
+        session.config.teregen_api_v2 = teregen.uri();
+        session.config.gitea_url = teregen.uri();
+        session.config.gitea_token = "tok".to_owned();
+        let obs = MockServer::start().await;
+        session.config.obs_api_url = obs.uri();
+        let _oscrc = NoOscrc::set_to(&write_oscrc(tmp.path(), &obs));
+
+        let args = matches(&LoadTemplate, &["-k", "S:K:1.0:420"]);
+        LoadTemplate.call(&mut session, &args).await.unwrap();
+
+        assert!(session.templates.contains(KERNEL), "{}", buf.contents());
+        assert!(crate::commands::apicall::is_gitea_workflow(&session));
+        assert_eq!(
+            session.metadata().giteaprapi(),
+            Some(format!("{}{PULL}", teregen.uri()).as_str())
+        );
+        assert!(obs.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Until TeReGen serves the kernel id, its refusal is relayed and nothing
+    /// loads.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_kernel_id_teregen_rejects_loads_nothing() {
+        let _oscrc = NoOscrc::set();
+        let (mut session, _buf) = empty_session();
+        let tmp = tempfile::tempdir().unwrap();
+        session.config.template_dir = tmp.path().to_path_buf();
+        let server = MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!("/reports/{KERNEL}")))
+            .respond_with(
+                wiremock::ResponseTemplate::new(400)
+                    .set_body_json(serde_json::json!({"error": "invalid update id"})),
+            )
+            .mount(&server)
+            .await;
+        session.config.teregen_api_v2 = server.uri();
+
+        let args = matches(&LoadTemplate, &["-k", KERNEL]);
+        let err = LoadTemplate.call(&mut session, &args).await.unwrap_err();
+        assert!(
+            matches!(&err, CommandError::Other(m)
+                if m.contains("the server rejects this id: invalid update id")),
+            "{err:?}"
+        );
+        assert!(session.templates.is_empty());
+    }
+
     /// Without oscrc credentials the load says nothing about reviews.
     #[tokio::test]
     #[serial_test::serial(osc_config_env)]

@@ -105,15 +105,15 @@ impl QemIncident {
     ///
     /// Mirrors qem-bot's own dashboard writes: a git submission's dashboard
     /// `number` is the Gitea PR number (`gitea.py::698`), a classic one is the
-    /// maintenance incident id (`smeltsync.py::111`). Every SLFO update is a
-    /// Gitea PR, so for it the number is the RRID's `review_id`; every other
-    /// kind keys on the maintenance id.
+    /// maintenance incident id (`smeltsync.py::111`). Every SLFO and
+    /// SLFO_Kernel update is a Gitea PR, so for it the number is the RRID's
+    /// `review_id`; every other kind keys on the maintenance id.
     ///
     /// [`RequestReviewID`]: mtui_types::RequestReviewID
     /// [`UpdateSource`]: mtui_types::UpdateSource
     #[must_use]
     pub(crate) fn incident_number(rrid: &RequestReviewID) -> String {
-        if rrid.kind == RequestKind::Slfo {
+        if rrid.kind.is_gitea_pull() {
             rrid.review_id.to_string()
         } else {
             rrid.maintenance_id.clone()
@@ -229,6 +229,13 @@ mod tests {
     fn incident_number_uses_review_id_for_any_slfo_maintenance_id() {
         let rrid: RequestReviewID = "SUSE:SLFO:2.0:199773".parse().unwrap();
         assert_eq!(QemIncident::incident_number(&rrid), "199773");
+    }
+
+    /// A kernel pull request keys on its pull request number too.
+    #[test]
+    fn incident_number_uses_review_id_for_slfo_kernel() {
+        let rrid: RequestReviewID = "SUSE:SLFO_Kernel:1.0:420".parse().unwrap();
+        assert_eq!(QemIncident::incident_number(&rrid), "420");
     }
 
     /// A PI or Maintenance request carrying a SLFO-shaped maintenance id

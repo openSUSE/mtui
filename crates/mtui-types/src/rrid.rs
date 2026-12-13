@@ -14,8 +14,9 @@
 //! fewer than four leaves a required component absent):
 //!
 //! 1. **project** — one of `SUSE` / `S`; the short form `S` normalises to `SUSE`.
-//! 2. **kind** — one of `SLFO` / `S` / `Maintenance` / `M` / `PI` / `P`, mapped
-//!    to a [`RequestKind`] via `RequestKind::from_token`.
+//! 2. **kind** — one of `SLFO` / `S` / `SLFO_Kernel` / `K` / `Maintenance` /
+//!    `M` / `PI` / `P`, mapped to a [`RequestKind`] via
+//!    `RequestKind::from_token`.
 //! 3. **maintenance_id** — any non-empty token (an integer, or a string
 //!    fallback, so every non-empty token parses). Stored as the raw token
 //!    string.
@@ -52,7 +53,8 @@ pub struct RequestReviewID {
     /// The request kind.
     pub kind: RequestKind,
     /// The maintenance ID, stored as the raw token (an integer for
-    /// Maintenance/PI kinds, a dotted string such as `1.1` for SLFO).
+    /// Maintenance/PI kinds, a dotted codestream such as `1.1` for SLFO and
+    /// SLFO_Kernel; the grammar does not check it).
     pub maintenance_id: String,
     /// The review ID (always an integer).
     pub review_id: u64,
@@ -126,10 +128,14 @@ fn parse_project(token: Option<&str>, index: usize) -> Result<String, RridParseE
 
 /// Component 2 — kind. Mapped to a [`RequestKind`] via [`RequestKind::from_token`].
 fn parse_kind(token: Option<&str>, index: usize) -> Result<RequestKind, RridParseError> {
-    let raw = require(token, index, "one of SLFO, S, Maintenance, M, PI, P")?;
+    let raw = require(
+        token,
+        index,
+        "one of SLFO, S, SLFO_Kernel, K, Maintenance, M, PI, P",
+    )?;
     RequestKind::from_token(raw).map_err(|_| RridParseError::ComponentParse {
         index,
-        expected: "one of SLFO, S, Maintenance, M, PI, P".to_owned(),
+        expected: "one of SLFO, S, SLFO_Kernel, K, Maintenance, M, PI, P".to_owned(),
         got: raw.to_owned(),
     })
 }

@@ -10,6 +10,35 @@ positional components; more than four is rejected, and a missing component is a
 parse error. This grammar and its errors are a stable contract with the rest of
 the maintenance ecosystem.
 
+The kind is one of:
+
+- `Maintenance` (`M`), an OBS/IBS maintenance request:
+  `SUSE:Maintenance:12345:678901`;
+- `PI` (`P`), a Product Increment request: `SUSE:PI:16.0:1`;
+- `SLFO` (`S`), a pull request of `products/SLFO`, its maintenance id the
+  codestream of its base branch `slfo-<x.y>`: `SUSE:SLFO:1.2:7819`;
+- `SLFO_Kernel` (`K`), a pull request of `products/SLFO_Kernel`, its
+  maintenance id the codestream of its base branch `slfo-kernel-<x.y>`:
+  `SUSE:SLFO_Kernel:1.0:420`.
+
+The project `SUSE` may be written `S`, so `S:K:1.0:420` is
+`SUSE:SLFO_Kernel:1.0:420`. The short forms are mtui's own: the long form is
+what mtui prints, sends and writes to disk.
+
+## How are SLFO_Kernel requests handled?
+
+As SLFO pull requests: they load from TeReGen's report document (whose `kind`
+is `slfo`), and `assign`, `unassign`, `approve`, `reject`, `comment`,
+`show_diff`, `review_state` and the openQA and QEM Dashboard lookups act on the
+pull request that document names. `review_state` also requires its base branch
+to be `slfo-kernel-<x.y>`. `checkers` has no results for them.
+
+Until TeReGen serves their report document, `load_template` relays TeReGen's
+refusal and loads nothing, and `review_state` asks for the pull request URL,
+which it reads without TeReGen. The kernel workflow is never chosen from the
+kind: pass `load_template -k` or run `set_workflow kernel` when the update is a
+kernel.
+
 ## Can I set the template directory without passing it every time?
 
 Yes. Set `template_dir` under `[mtui]` in your config file, or export

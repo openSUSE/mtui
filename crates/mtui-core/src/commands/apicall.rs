@@ -885,6 +885,53 @@ mod tests {
         );
     }
 
+    /// A kernel update is reviewed on the pull request its document names,
+    /// in the kernel repository.
+    #[tokio::test]
+    async fn assign_on_a_kernel_update_posts_to_its_pull_request() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const REPO: &str = "/api/v1/repos/products/SLFO_Kernel/";
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(format!("^{REPO}.*/comments$")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(format!("^{REPO}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "requested_reviewers": [],
+                "state": "open",
+                "head": {"sha": "abc"}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(format!("^{REPO}")))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+            .expect(1..)
+            .mount(&server)
+            .await;
+
+        let (mut session, buf) = session_with_hosts("S:K:1.0:420", &["h1"], "ok");
+        session.metadata_mut().base_mut().giteaprapi =
+            Some(format!("{}{REPO}pulls/420", server.uri()));
+        session.metadata_mut().base_mut().update_source = UpdateSource::Git;
+        session.config.gitea_url = server.uri();
+        session.config.gitea_token = "tok".to_owned();
+        session.config.teregen_api = server.uri();
+
+        let args = matches(&Assign, &["--force"]);
+        Assign.call(&mut session, &args).await.unwrap();
+        assert!(
+            buf.contents().contains("assigned SUSE:SLFO_Kernel:1.0:420"),
+            "{}",
+            buf.contents()
+        );
+    }
+
     /// Mutation caught: `--all-groups` on Gitea accepted silently.
     #[tokio::test]
     async fn all_groups_on_gitea_says_it_has_no_effect() {

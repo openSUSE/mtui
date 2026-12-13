@@ -243,7 +243,8 @@ impl Command for Checkers {
             }
             None => require_update(session)?,
         };
-        // TeReGen's answer for any other id is fixed, whatever the update's state.
+        // TeReGen's answer for any other id is fixed, whatever the update's
+        // state; its checker path reads products/SLFO only, so not SLFO_Kernel.
         if rrid.kind != RequestKind::Slfo {
             session.display.println(&format!(
                 "No checker results for {rrid} (TeReGen serves checker results for SLFO ids only)"
@@ -1055,7 +1056,11 @@ mod tests {
 
     #[tokio::test]
     async fn rrid_of_a_classic_or_pi_update_is_answered_without_a_request() {
-        for rrid in ["SUSE:Maintenance:46455:423390", "SUSE:PI:16.0:1"] {
+        for rrid in [
+            "SUSE:Maintenance:46455:423390",
+            "SUSE:PI:16.0:1",
+            "SUSE:SLFO_Kernel:1.0:420",
+        ] {
             let (server, config) = teregen_serving(nested_body()).await;
             let (mut session, buf) = empty_session();
             session.config = config;

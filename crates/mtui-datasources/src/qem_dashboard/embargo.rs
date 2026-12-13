@@ -438,6 +438,26 @@ mod tests {
         assert_eq!(got, Embargo::No);
     }
 
+    /// A kernel pull request pairs on its own repository and pull request
+    /// number, not on the SLFO pull request of the same number.
+    #[test]
+    fn a_kernel_update_pairs_on_the_kernel_repository() {
+        let list = IncidentList::new(vec![
+            entry(420, "products/SLFO", "git", Some(json!(true))),
+            entry(420, "products/SLFO_Kernel", "git", Some(json!(false))),
+        ]);
+        let url = "https://src.example.com/products/SLFO_Kernel/pulls/420";
+        assert_eq!(
+            list.embargo(
+                &rrid("SUSE:SLFO_Kernel:1.0:420"),
+                UpdateSource::Git,
+                Some(url),
+                &[]
+            ),
+            Embargo::No
+        );
+    }
+
     /// A pull request URL of another number is not the update's: it is not
     /// paired in the URL's repository, and the reason names the URL. Kills
     /// `derive` in place of `derive_matching`, and reporting the package

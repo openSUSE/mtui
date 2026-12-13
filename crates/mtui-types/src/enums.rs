@@ -108,14 +108,19 @@ impl FromStr for Workflow {
 
 /// Kind component of an OBS Request Review ID.
 ///
-/// The canonical wire values are `SLFO` / `Maintenance` / `PI`;
-/// `RequestKind::from_token` also accepts the single-letter CLI aliases
-/// `S` / `M` / `P`.
+/// The canonical wire values are `SLFO` / `SLFO_Kernel` / `Maintenance` /
+/// `PI`; `RequestKind::from_token` also accepts the single-letter CLI aliases
+/// `S` / `K` / `M` / `P`. `K` is mtui's own: only the long form is sent or
+/// written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RequestKind {
     /// SUSE Linux Framework One.
     #[serde(rename = "SLFO")]
     Slfo,
+    /// A pull request of the SLFO kernel repository (`products/SLFO_Kernel`);
+    /// its maintenance id is the codestream of its `slfo-kernel-<x.y>` base.
+    #[serde(rename = "SLFO_Kernel")]
+    SlfoKernel,
     /// Maintenance update.
     #[serde(rename = "Maintenance")]
     Maintenance,
@@ -130,12 +135,34 @@ impl RequestKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Slfo => "SLFO",
+            Self::SlfoKernel => "SLFO_Kernel",
             Self::Maintenance => "Maintenance",
             Self::Pi => "PI",
         }
     }
 
-    /// Parse the short (`S` / `M` / `P`) or canonical long form of a kind.
+    /// Whether the review id is a Gitea pull request number (both SLFO
+    /// kinds) rather than an OBS request id.
+    #[must_use]
+    pub const fn is_gitea_pull(self) -> bool {
+        match self {
+            Self::Slfo | Self::SlfoKernel => true,
+            Self::Maintenance | Self::Pi => false,
+        }
+    }
+
+    /// The base branch a pull request of this kind on `codestream` (the
+    /// RRID's maintenance id) targets; `None` for a kind with no branch.
+    #[must_use]
+    pub fn codestream_branch(self, codestream: &str) -> Option<String> {
+        match self {
+            Self::Slfo => Some(format!("slfo-{codestream}")),
+            Self::SlfoKernel => Some(format!("slfo-kernel-{codestream}")),
+            Self::Maintenance | Self::Pi => None,
+        }
+    }
+
+    /// Parse the short (`S` / `K` / `M` / `P`) or canonical long form of a kind.
     ///
     /// # Errors
     ///
@@ -143,6 +170,7 @@ impl RequestKind {
     pub(crate) fn from_token(raw: &str) -> Result<Self, RequestKindParseError> {
         match raw {
             "S" | "SLFO" => Ok(Self::Slfo),
+            "K" | "SLFO_Kernel" => Ok(Self::SlfoKernel),
             "M" | "Maintenance" => Ok(Self::Maintenance),
             "P" | "PI" => Ok(Self::Pi),
             other => Err(RequestKindParseError {
@@ -241,6 +269,7 @@ mod tests {
         assert_eq!(RequestKind::Slfo.as_str(), "SLFO");
         assert_eq!(RequestKind::Maintenance.as_str(), "Maintenance");
         assert_eq!(RequestKind::Pi.as_str(), "PI");
+        assert_eq!(RequestKind::SlfoKernel.as_str(), "SLFO_Kernel");
     }
 
     #[test]
@@ -252,10 +281,41 @@ mod tests {
             ("Maintenance", RequestKind::Maintenance),
             ("P", RequestKind::Pi),
             ("PI", RequestKind::Pi),
+            ("K", RequestKind::SlfoKernel),
+            ("SLFO_Kernel", RequestKind::SlfoKernel),
         ];
         for (token, expected) in cases {
             assert_eq!(RequestKind::from_token(token).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn request_kind_slfo_kernel_is_case_and_spelling_sensitive() {
+        for token in ["slfo_kernel", "SLFO-Kernel", "k", "SLFO_KERNEL"] {
+            assert!(RequestKind::from_token(token).is_err(), "{token}");
+        }
+    }
+
+    #[test]
+    fn request_kind_gitea_pull_kinds_are_the_slfo_ones() {
+        assert!(RequestKind::Slfo.is_gitea_pull());
+        assert!(RequestKind::SlfoKernel.is_gitea_pull());
+        assert!(!RequestKind::Maintenance.is_gitea_pull());
+        assert!(!RequestKind::Pi.is_gitea_pull());
+    }
+
+    #[test]
+    fn request_kind_codestream_branch_per_kind() {
+        assert_eq!(
+            RequestKind::Slfo.codestream_branch("1.2").as_deref(),
+            Some("slfo-1.2")
+        );
+        assert_eq!(
+            RequestKind::SlfoKernel.codestream_branch("1.0").as_deref(),
+            Some("slfo-kernel-1.0")
+        );
+        assert_eq!(RequestKind::Maintenance.codestream_branch("1"), None);
+        assert_eq!(RequestKind::Pi.codestream_branch("1"), None);
     }
 
     #[test]
@@ -286,5 +346,11 @@ mod tests {
         );
         let back: RequestKind = serde_json::from_str("\"SLFO\"").unwrap();
         assert_eq!(back, RequestKind::Slfo);
+        assert_eq!(
+            serde_json::to_string(&RequestKind::SlfoKernel).unwrap(),
+            "\"SLFO_Kernel\""
+        );
+        let back: RequestKind = serde_json::from_str("\"SLFO_Kernel\"").unwrap();
+        assert_eq!(back, RequestKind::SlfoKernel);
     }
 }

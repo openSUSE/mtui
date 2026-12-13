@@ -675,9 +675,10 @@ mod tests {
     }
 
     #[test]
-    fn tracked_numbers_are_slfo_review_ids_only() {
+    fn tracked_numbers_are_review_ids_of_the_kind_only() {
         let rows = [
             json!({"id": "SUSE:SLFO:1.2:7"}),
+            json!({"id": "SUSE:SLFO_Kernel:1.0:9"}),
             json!({"id": "SUSE:Maintenance:1:8"}),
             json!({"id": "not an rrid"}),
             json!({}),

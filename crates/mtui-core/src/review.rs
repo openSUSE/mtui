@@ -266,7 +266,8 @@ pub struct UpdateReview {
     /// The pull request head.
     pub head: Field<String>,
     /// The pull request's base branch, as Gitea names it. For an SLFO RRID it
-    /// must be `slfo-<codestream>`, or the row fails.
+    /// must be `slfo-<codestream>`, for an SLFO_Kernel one
+    /// `slfo-kernel-<codestream>`, or the row fails.
     pub base: Field<String>,
     /// The template.
     pub template: Template,
@@ -493,7 +494,7 @@ pub async fn read_update(
         }
         Target::Rrid(rrid) => {
             let id = rrid.to_string();
-            if rrid.kind == RequestKind::Slfo {
+            if rrid.kind.is_gitea_pull() {
                 let (status, doc) = tokio::join!(read_status(ctx, &id), read_document(ctx, &id));
                 let commit = match doc {
                     DocRead::Doc(doc) if matches!(doc.workflow, DocWorkflow::Gitea) => {
@@ -589,12 +590,13 @@ fn pull_of(doc: &ReportDocument, rrid: &RequestReviewID) -> Result<String, Strin
     }
 }
 
-/// Why the pull request is not on the SLFO RRID's codestream branch
-/// (`slfo-<codestream>`), when it is not; `None` when nothing was read.
+/// Why the pull request is not on the RRID's codestream branch
+/// ([`RequestKind::codestream_branch`]), when it is not; `None` when nothing
+/// was read or the kind has no such branch.
 fn off_codestream(rrid: &RequestReviewID, pulls: &[Result<PullState, String>]) -> Option<String> {
     // Every entry is one read of the same pull request URL, once per group.
     let pull = pulls.iter().find_map(|p| p.as_ref().ok())?;
-    let expected = format!("slfo-{}", rrid.maintenance_id);
+    let expected = rrid.kind.codestream_branch(&rrid.maintenance_id)?;
     match pull.base.as_deref() {
         Some(base) if base == expected => None,
         actual => Some(format!(
@@ -1026,6 +1028,26 @@ mod tests {
                 "{base}"
             );
         }
+    }
+
+    /// A kernel pull request must be on its own `slfo-kernel-<x.y>` branch:
+    /// the SLFO branch of the same codestream is another queue.
+    #[test]
+    fn a_kernel_pull_request_is_on_its_kernel_branch() {
+        let rrid = RequestReviewID::parse("SUSE:SLFO_Kernel:1.0:420").unwrap();
+        let pull = |base: &str| PullState {
+            group: "qam-sle".to_owned(),
+            owner: None,
+            gate: PullReviewGate::None,
+            created: None,
+            base: Some(base.to_owned()),
+            head: "abc".to_owned(),
+        };
+        assert_eq!(off_codestream(&rrid, &[Ok(pull("slfo-kernel-1.0"))]), None);
+        assert_eq!(
+            off_codestream(&rrid, &[Ok(pull("slfo-1.0"))]).as_deref(),
+            Some("pull request 420's base branch is slfo-1.0, not slfo-kernel-1.0")
+        );
     }
 
     /// A blank OBS holder is unknown, with no dispute note.
