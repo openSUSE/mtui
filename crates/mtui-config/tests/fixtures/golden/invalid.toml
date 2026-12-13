@@ -37,6 +37,7 @@ min_root_free = 0
 [gitea]
 url = "gitea.example.com"
 pulls_repo = "../not-a-repo"
+kernel_pulls_repo = "../not-a-kernel-repo"
 
 [slack]
 api_url = "slack"

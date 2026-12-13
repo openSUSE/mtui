@@ -25,6 +25,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `report_field_write`, `report_issue_write`, `report_new_issue_write`,
   `report_new_issue_delete`, `report_field_patch` and `commit` gain
   `if_revision`.
+- `updates --live` also lists the open pull requests of the new
+  `[gitea] kernel_pulls_repo` (for example `products/SLFO_Kernel`) that
+  request a judged group's review and are not in TeReGen's testing list,
+  as a second untracked list with its own summary line; `--json` carries
+  it as `untracked_kernel`, shaped as `untracked`. Unset, the list is not
+  read and the text listing does not mention it (#1085). **MCP schema
+  note:** no property changes; the `live` description of `updates` names
+  the new setting.
 - `openqa_jobs --summary` prints, instead of the job rows, one line per
   result with its count and every job id, e.g. `failed (9): 101, 102, …`,
   and a `still pending` line, so a count and the ids it names come from one

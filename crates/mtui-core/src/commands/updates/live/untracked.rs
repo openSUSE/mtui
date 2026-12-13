@@ -1,15 +1,17 @@
-//! The untracked list of `updates --live`: open pull requests of the
-//! `[gitea] pulls_repo` repository that request a judged group's review and
-//! that TeReGen's testing list has no row for, each read as a shown row is.
+//! The untracked lists of `updates --live`: open pull requests of a queue's
+//! repository (`[gitea] pulls_repo`, `[gitea] kernel_pulls_repo`) that request
+//! a judged group's review and that TeReGen's testing list has no row for,
+//! each read as a shown row is.
 //!
-//! A tracked row is paired with a pull request by its SLFO review id alone:
-//! every SLFO document mtui has seen names a pull request of one repository,
+//! A tracked row is paired with a pull request by its review id alone, within
+//! the queue its RRID kind names: pull request numbers are per repository,
 //! and a queue row names none.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use mtui_config::Config;
 use mtui_datasources::gitea::{DEFAULT_GROUP, OpenPull, open_pulls_page};
 use mtui_datasources::{HttpClient, TeReGen, UpdatesQuery, sanitize_url};
 use mtui_types::url_redaction::sanitize_urls_in_text;
@@ -24,6 +26,60 @@ use crate::commands::review_state::{SOURCE_BUDGET, until_cancelled};
 use crate::commands::support::{one_line, unless_cancelled};
 use crate::review::{ReadContext, TEXT_LIMIT, Target, UpdateReview, read_update};
 use crate::session::Session;
+
+/// A Gitea repository whose open pull requests are listed apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Queue {
+    /// `[gitea] pulls_repo`.
+    Slfo,
+    /// `[gitea] kernel_pulls_repo`.
+    Kernel,
+}
+
+impl Queue {
+    pub(super) const ALL: [Self; 2] = [Self::Slfo, Self::Kernel];
+
+    pub(super) fn repo(self, config: &Config) -> &str {
+        match self {
+            Self::Slfo => &config.gitea_pulls_repo,
+            Self::Kernel => &config.gitea_kernel_pulls_repo,
+        }
+    }
+
+    /// The `[gitea]` key naming its repository.
+    const fn config_key(self) -> &'static str {
+        match self {
+            Self::Slfo => "pulls_repo",
+            Self::Kernel => "kernel_pulls_repo",
+        }
+    }
+
+    /// The RRID kind whose review id is a pull request number of this queue;
+    /// `None`: no kind names the kernel queue's pull requests yet.
+    const fn kind(self) -> Option<RequestKind> {
+        match self {
+            Self::Slfo => Some(RequestKind::Slfo),
+            Self::Kernel => None,
+        }
+    }
+
+    /// What the text listing calls its list.
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Slfo => "untracked list",
+            Self::Kernel => "untracked kernel list",
+        }
+    }
+
+    /// Why its list is not read while its key is unset.
+    pub(super) fn unset(self) -> String {
+        format!(
+            "no [gitea] {} is set; set it to list the open pull requests TeReGen has not \
+             ingested",
+            self.config_key()
+        )
+    }
+}
 
 /// How much the untracked list may read.
 #[derive(Debug, Clone, Copy)]
@@ -70,6 +126,8 @@ pub(super) enum Status {
 /// What the untracked list read, without its rows.
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct Untracked {
+    #[serde(skip)]
+    pub(super) queue: Queue,
     pub(super) status: Status,
     /// Why it is not read, failed or partial.
     pub(super) reason: Option<String>,
@@ -92,16 +150,17 @@ pub(super) struct Untracked {
 }
 
 impl Untracked {
-    pub(super) fn not_read(reason: &str) -> Self {
-        Self::empty(Status::NotRead, Some(reason.to_owned()))
+    pub(super) fn not_read(queue: Queue, reason: &str) -> Self {
+        Self::empty(queue, Status::NotRead, Some(reason.to_owned()))
     }
 
-    pub(super) fn cancelled() -> Self {
-        Self::empty(Status::Cancelled, None)
+    pub(super) fn cancelled(queue: Queue) -> Self {
+        Self::empty(queue, Status::Cancelled, None)
     }
 
-    fn empty(status: Status, reason: Option<String>) -> Self {
+    fn empty(queue: Queue, status: Status, reason: Option<String>) -> Self {
         Self {
+            queue,
             status,
             reason,
             repository: None,
@@ -124,21 +183,22 @@ impl Untracked {
     /// up front.
     pub(super) fn line(&self) -> String {
         let reason = self.reason.as_deref().unwrap_or("");
+        let label = self.queue.label();
         match self.status {
-            Status::NotRead => format!("the untracked list was not read: {reason}"),
+            Status::NotRead => format!("the {label} was not read: {reason}"),
             Status::Failed => {
-                format!("the untracked list could not be read: {reason}; it is unknown, not empty")
+                format!("the {label} could not be read: {reason}; it is unknown, not empty")
             }
             Status::Cancelled => format!(
-                "the untracked list was cancelled after listing {} open pull requests and \
-                 reading {} of {} candidates; it is unknown, not complete",
+                "the {label} was cancelled after listing {} open pull requests and reading {} of \
+                 {} candidates; it is unknown, not complete",
                 self.open_read, self.read, self.candidates
             ),
             Status::Complete | Status::Partial => {
                 let lead = if self.status == Status::Partial {
-                    format!("untracked list PARTIAL ({reason}): ")
+                    format!("{label} PARTIAL ({reason}): ")
                 } else {
-                    "untracked list: ".to_owned()
+                    format!("{label}: ")
                 };
                 let total = self
                     .open_total
@@ -194,13 +254,14 @@ fn groups_for(filter: &[String]) -> Vec<String> {
     }
 }
 
-/// The SLFO review ids of TeReGen's rows: an SLFO RRID's pull request is the
-/// one whose number is its review id, as the live read pairs them.
-pub(super) fn tracked_numbers(rows: &[Value]) -> HashSet<u64> {
+/// The review ids of TeReGen's rows whose RRID kind is `queue`'s: such an
+/// RRID's pull request is the one whose number is its review id, as the live
+/// read pairs them.
+pub(super) fn tracked_numbers(rows: &[Value], queue: Queue) -> HashSet<u64> {
     rows.iter()
         .filter_map(|r| r.get("id").and_then(Value::as_str))
         .filter_map(|id| RequestReviewID::parse(id).ok())
-        .filter(|rrid| rrid.kind == RequestKind::Slfo)
+        .filter(|rrid| queue.kind() == Some(rrid.kind))
         .map(|rrid| rrid.review_id)
         .collect()
 }
@@ -327,59 +388,95 @@ async fn list(
     out
 }
 
-/// Read the untracked list. `filter` is the `-G` list as given, `tracked` the
-/// review ids the shown rows already pair. Never fails the call itself: a
-/// failure is in the summary, for the caller to report after the listing.
+/// Read each of `queues`, in order, with the review ids the shown rows
+/// already pair in it. TeReGen's testing list is read once, for all of them.
+/// Never fails the call itself: a failure is in each summary, for the caller
+/// to report after the listing. `Session` is `!Sync`, so it is taken `&mut`
+/// to be held across the reads.
 pub(super) async fn find(
     session: &mut Session,
+    queues: Vec<(Queue, HashSet<u64>)>,
     filter: &[String],
-    mut tracked: HashSet<u64>,
     limits: Limits,
-) -> Found {
-    let repo = session.config.gitea_pulls_repo.clone();
-    if repo.is_empty() {
-        return Found::summary(Untracked::not_read(
-            "no [gitea] pulls_repo is set; set it to list the open pull requests TeReGen \
-             has not ingested",
-        ));
+) -> Vec<Found> {
+    if queues.is_empty() {
+        return Vec::new();
     }
     let groups = groups_for(filter);
-    let mut summary = Untracked {
-        repository: Some(repo.clone()),
-        groups: groups.clone(),
-        ..Untracked::empty(Status::Complete, None)
+    let begun: Vec<(Untracked, HashSet<u64>)> = queues
+        .into_iter()
+        .map(|(queue, tracked)| {
+            let summary = Untracked {
+                repository: Some(queue.repo(&session.config).to_owned()),
+                groups: groups.clone(),
+                ..Untracked::empty(queue, Status::Complete, None)
+            };
+            (summary, tracked)
+        })
+        .collect();
+    let shared = match shared(session).await {
+        Ok(shared) => shared,
+        Err(unshared) => {
+            return begun
+                .into_iter()
+                .map(|(mut summary, _)| {
+                    match &unshared {
+                        Unshared::Failed(reason) => summary.fail(reason),
+                        Unshared::Cancelled => summary.status = Status::Cancelled,
+                    }
+                    Found::summary(summary)
+                })
+                .collect();
+        }
     };
-    let cancel = session.cancel_token();
-    if session.config.gitea_token.is_empty() {
-        summary.fail("no [gitea] token is set");
-        return Found::summary(summary);
+    let mut out = Vec::new();
+    for (summary, mut tracked) in begun {
+        tracked.extend(tracked_numbers(&shared.testing, summary.queue));
+        out.push(find_in(session, &shared, summary, &tracked, limits).await);
     }
-    let teregen = match teregen_client(session) {
-        Ok(t) => t,
-        Err(e) => {
-            summary.fail(&e.to_string());
-            return Found::summary(summary);
-        }
-    };
-    let testing = match testing_list(&teregen, &cancel).await {
+    out
+}
+
+/// What every queue's read shares.
+struct Shared {
+    testing: Vec<Value>,
+    http: HttpClient,
+}
+
+/// Why no queue could be read.
+enum Unshared {
+    Failed(String),
+    Cancelled,
+}
+
+async fn shared(session: &mut Session) -> Result<Shared, Unshared> {
+    if session.config.gitea_token.is_empty() {
+        return Err(Unshared::Failed("no [gitea] token is set".to_owned()));
+    }
+    let teregen = teregen_client(session).map_err(|e| Unshared::Failed(e.to_string()))?;
+    let testing = match testing_list(&teregen, &session.cancel_token()).await {
         Ok(Some(rows)) => rows,
-        Ok(None) => {
-            summary.status = Status::Cancelled;
-            return Found::summary(summary);
-        }
-        Err(reason) => {
-            summary.fail(&reason);
-            return Found::summary(summary);
-        }
+        Ok(None) => return Err(Unshared::Cancelled),
+        Err(reason) => return Err(Unshared::Failed(reason)),
     };
-    tracked.extend(tracked_numbers(&testing));
-    let http = match session.http_client() {
-        Ok(h) => h,
-        Err(e) => {
-            summary.fail(&format!("could not build an HTTP client: {e}"));
-            return Found::summary(summary);
-        }
-    };
+    let http = session
+        .http_client()
+        .map_err(|e| Unshared::Failed(format!("could not build an HTTP client: {e}")))?;
+    Ok(Shared { testing, http })
+}
+
+/// One queue's list: `summary` names its repository and groups.
+async fn find_in(
+    session: &mut Session,
+    shared: &Shared,
+    mut summary: Untracked,
+    tracked: &HashSet<u64>,
+    limits: Limits,
+) -> Found {
+    let repo = summary.repository.clone().unwrap_or_default();
+    let groups = summary.groups.clone();
+    let cancel = session.cancel_token();
+    let http = shared.http.clone();
     let gitea_url = session.config.gitea_url.clone();
     let token = session.config.gitea_token.clone();
     let listed = list(&http, &token, &gitea_url, &repo, limits, &cancel).await;
@@ -427,7 +524,7 @@ pub(super) async fn find(
             distinct.len()
         ));
     }
-    let (numbers, drafts) = candidates(&listed.pulls, &groups, &tracked);
+    let (numbers, drafts) = candidates(&listed.pulls, &groups, tracked);
     summary.candidates = numbers.len();
     summary.drafts = drafts;
     let ctx = ReadContext {
@@ -585,7 +682,26 @@ mod tests {
             json!({"id": "not an rrid"}),
             json!({}),
         ];
-        assert_eq!(tracked_numbers(&rows), [7].into_iter().collect());
+        assert_eq!(
+            tracked_numbers(&rows, Queue::Slfo),
+            [7].into_iter().collect()
+        );
+    }
+
+    /// Pull request numbers are per repository: an SLFO row's number is
+    /// tracked in the SLFO queue only, and another kind's row is not tracked
+    /// in it.
+    #[test]
+    fn a_review_id_is_tracked_only_in_its_own_queue() {
+        let rows = [
+            json!({"id": "SUSE:SLFO:1.2:12"}),
+            json!({"id": "SUSE:Maintenance:1:13"}),
+        ];
+        assert_eq!(
+            tracked_numbers(&rows, Queue::Slfo),
+            [12].into_iter().collect()
+        );
+        assert!(!tracked_numbers(&rows, Queue::Kernel).contains(&12));
     }
 
     #[test]
@@ -608,7 +724,11 @@ mod tests {
             drafts: 1,
             read: 2,
             not_read: 1,
-            ..Untracked::empty(Status::Partial, Some("stopped at the cap".to_owned()))
+            ..Untracked::empty(
+                Queue::Slfo,
+                Status::Partial,
+                Some("stopped at the cap".to_owned()),
+            )
         };
         assert!(
             u.line()

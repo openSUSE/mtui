@@ -113,6 +113,22 @@ pub fn is_repo_path(v: &str) -> bool {
     matches!(v.split_once('/'), Some((owner, repo)) if segment(owner) && segment(repo))
 }
 
+/// `value` when it is empty or an `owner/repo`, else `default`, logged.
+fn validated_repo(value: Option<String>, option: &str, default: String) -> String {
+    match value {
+        Some(v) if v.is_empty() || is_repo_path(&v) => v,
+        Some(v) => {
+            tracing::error!(
+                option,
+                value = %v.escape_debug(),
+                "expected owner/repo; using default"
+            );
+            default
+        }
+        None => default,
+    }
+}
+
 /// Validate an `http(s)` endpoint URL: an `http`/`https` scheme, a non-empty
 /// host, and a numeric port if one is present.
 ///
@@ -387,6 +403,7 @@ pub(crate) struct GiteaSection {
     pub token: Option<String>,
     pub url: Option<String>,
     pub pulls_repo: Option<String>,
+    pub kernel_pulls_repo: Option<String>,
 }
 
 /// `[slack]` table — the Slack review-request integration.
@@ -544,6 +561,7 @@ impl RawConfig {
         take!(gitea, token);
         take!(gitea, url);
         take!(gitea, pulls_repo);
+        take!(gitea, kernel_pulls_repo);
         take!(slack, enabled);
         take!(slack, token);
         take!(slack, channel);
@@ -680,6 +698,10 @@ pub struct Config {
     /// requests `updates --live` lists to find the ones TeReGen has not
     /// ingested. Empty by default: the list is not read.
     pub gitea_pulls_repo: String,
+    /// The `owner/repo` on [`gitea_url`](Self::gitea_url) whose open pull
+    /// requests `updates --live` lists as its second untracked list, the
+    /// kernel queue (`products/SLFO_Kernel`). Empty by default: not read.
+    pub gitea_kernel_pulls_repo: String,
 
     // [slack]
     /// Whether the Slack review-request integration is available at all. Opt-in,
@@ -888,6 +910,7 @@ impl Default for Config {
             gitea_token: String::new(),
             gitea_url: "https://src.suse.de".to_owned(),
             gitea_pulls_repo: String::new(),
+            gitea_kernel_pulls_repo: String::new(),
             slack_enabled: false,
             slack_token: String::new(),
             slack_channel: String::new(),
@@ -1074,18 +1097,16 @@ impl Config {
             ),
             gitea_token: raw.gitea.token.unwrap_or(d.gitea_token),
             gitea_url: validated_url!(raw.gitea.url, "gitea_url", d.gitea_url),
-            gitea_pulls_repo: match raw.gitea.pulls_repo {
-                Some(v) if v.is_empty() || is_repo_path(&v) => v,
-                Some(v) => {
-                    tracing::error!(
-                        option = "gitea_pulls_repo",
-                        value = %v.escape_debug(),
-                        "expected owner/repo; using default"
-                    );
-                    d.gitea_pulls_repo
-                }
-                None => d.gitea_pulls_repo,
-            },
+            gitea_pulls_repo: validated_repo(
+                raw.gitea.pulls_repo,
+                "gitea_pulls_repo",
+                d.gitea_pulls_repo,
+            ),
+            gitea_kernel_pulls_repo: validated_repo(
+                raw.gitea.kernel_pulls_repo,
+                "gitea_kernel_pulls_repo",
+                d.gitea_kernel_pulls_repo,
+            ),
 
             slack_enabled: raw.slack.enabled.unwrap_or(d.slack_enabled),
             slack_token: raw.slack.token.unwrap_or(d.slack_token),
@@ -1449,6 +1470,21 @@ pub(crate) mod tests {
             let raw: RawConfig =
                 toml::from_str(&format!("[gitea]\npulls_repo = \"{bad}\"\n")).unwrap();
             assert_eq!(Config::from_raw(raw).gitea_pulls_repo, "", "{bad}");
+        }
+    }
+
+    #[test]
+    fn gitea_kernel_pulls_repo_defaults_empty_and_refuses_a_non_repo() {
+        assert_eq!(Config::default().gitea_kernel_pulls_repo, "");
+        let raw: RawConfig =
+            toml::from_str("[gitea]\nkernel_pulls_repo = \"products/SLFO_Kernel\"\n").unwrap();
+        let config = Config::from_raw(raw);
+        assert_eq!(config.gitea_kernel_pulls_repo, "products/SLFO_Kernel");
+        assert_eq!(config.gitea_pulls_repo, "");
+        for bad in ["SLFO_Kernel", "a/b/c", "../x", "a/", "o/r?x=1", "o/r s"] {
+            let raw: RawConfig =
+                toml::from_str(&format!("[gitea]\nkernel_pulls_repo = \"{bad}\"\n")).unwrap();
+            assert_eq!(Config::from_raw(raw).gitea_kernel_pulls_repo, "", "{bad}");
         }
     }
 

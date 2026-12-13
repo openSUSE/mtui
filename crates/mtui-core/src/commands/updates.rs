@@ -197,8 +197,8 @@ impl Command for Updates {
                 .help(
                     "check each shown row against its live review gate, as review_state \
                      reads it, dropping given verdicts from the unassigned and --mine views, \
-                     and list the open pull requests of [gitea] pulls_repo that are not in \
-                     TeReGen's testing list",
+                     and list the open pull requests of [gitea] pulls_repo and of [gitea] \
+                     kernel_pulls_repo that are not in TeReGen's testing list",
                 ),
         )
         .group(

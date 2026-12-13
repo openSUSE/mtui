@@ -29,6 +29,7 @@ Config {
     gitea_token: "tok-a",
     gitea_url: "https://gitea.a.example.com",
     gitea_pulls_repo: "org-a/repo-a",
+    gitea_kernel_pulls_repo: "org-a/kernel-a",
     slack_enabled: true,
     slack_token: "xoxb-a",
     slack_channel: "#a",
