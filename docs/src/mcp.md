@@ -1295,7 +1295,7 @@ and nothing is written there.
   so no released and update pair is quoted. An issue quoting a block that was
   not compared or did not match its entry, or any block on the `server`
   copy, is not judged: its build is unknown.
-  `leftover-mark-after-prepare` (a warning, local copy only) judges each
+  `leftover-mark-after-prepare` (a warning) judges each
   compared block that matches its entry and whose entry holds a
   `host_baseline_check.sh --leftover` run (a stdout line starting
   `leftover since the mark`): mtui records in each enabled host's log
@@ -1324,6 +1324,30 @@ and nothing is written there.
   `leftover mark: … lines in <file>` line printed before
   `leftover since the mark`): nothing ran in between, so the check shows
   nothing. A block that trips both rules gets both findings.
+  Where this session's protocol cannot judge a block (every block of the
+  `server` copy, a sealed one included: its seal is compared with its own
+  text, not with a protocol; and on the `local` copy each block of a host whose log
+  matches none of its blocks or is empty, as after a restart), both rules
+  are judged from the document alone, by the quoted `(log:<host>:<n>)`
+  entry numbers of the host's blocks (a short and a full name as one host),
+  and the message ends `(judged from the quoted entry numbers: this copy's
+  host log is not in this session)`. A `--leftover` block is vacuous when
+  its own output holds the `leftover mark:` line of its file before
+  `leftover since the mark`, or the block quoted as entry n-1 of that host
+  holds it. Its mark is late when the last quoted mark run of its file
+  before it has a higher entry number than a quoted block of that host
+  that patches (`zypper patch`/`up`/`dup`, an install of `-t patch`,
+  `transactional-update patch`/`up`/`dup`), or that installs a package of
+  `install.targets[].binaries` with `zypper in` or `transactional-update
+  pkg in` (by name or `name=<version>`; not with `--oldpackage`). Such an
+  install counts even when it came from `prepare --installed`, which the
+  protocol path does not count: its quote cannot be told from a plain
+  prepare's. On either copy only a prepare or update that applied counts: a command with `--dry-run` or `-D` is not one, whatever
+  it runs, and neither is a block whose quoted exit code is a failure
+  (zypper's `0`, `102` and `103` are success). A mark run or install that
+  is not quoted is not guessed at, and the `mark taken` time is not read. A block of a host the
+  protocol compared is judged from the protocol only; one there whose seal
+  broke is its `log-mismatch` alone, until it is quoted again.
   Warnings on either copy, in the evidence fields, which are each issue's
   `comment` and the `comment` of `testing.install` and `testing.regression`
   (the kernel export's block left out): `run-order` (one host's blocks

@@ -12,12 +12,13 @@ use mtui_datasources::teregen::{
 };
 use mtui_testreport::{CollectError, install_log_names, is_install_log_name};
 use mtui_types::Workflow;
-use mtui_types::hostlog::{Build, CommandLog, HostLog};
+use mtui_types::hostlog::{Build, HostLog};
 use mtui_types::report_document::check::{
     Finding, FindingCode, Tally, check, host_unaccounted_findings, install_log_finding,
 };
 use mtui_types::report_document::lint::{
-    LintPolicy, QuotedBlock, Seal, lint, quoted_blocks, same_host,
+    LintPolicy, QuotedBlock, Seal, leftover_file, leftover_quote_findings, lint, marked_file,
+    quoted_blocks, same_host,
 };
 use mtui_types::report_document::{IssueStatus, ReportDocument, Verdict};
 use serde::Serialize;
@@ -363,6 +364,7 @@ async fn server_findings(
     policy.attached = attached_names(stored.iter().map(String::as_str));
     findings.extend(lint(&doc, &policy));
     findings.extend(reproducer_name_findings(&doc, loaded, &stored));
+    findings.extend(leftover_quote_findings(&doc).into_iter().map(|q| q.finding));
     Ok((doc, etag, findings))
 }
 
@@ -531,8 +533,14 @@ fn local_check(
 ) -> Result<(Vec<Finding>, LogBlocks), ReportCheckError> {
     let mut findings = check(doc, session.metadata().workflow());
     findings.extend(local_lint(session, doc)?);
-    let (protocol, blocks) = protocol_findings(session, doc)?;
+    let (protocol, blocks, compared) = protocol_findings(session, doc)?;
     findings.extend(protocol);
+    findings.extend(
+        leftover_quote_findings(doc)
+            .into_iter()
+            .filter(|q| !compared.iter().any(|host| same_host(host, &q.host)))
+            .map(|q| q.finding),
+    );
     let manual = session.metadata().workflow() == Workflow::Manual;
     if needs_install_log(doc) || manual {
         let logs = match report_dir(session) {
@@ -553,16 +561,19 @@ fn local_check(
     Ok((findings, blocks))
 }
 
+/// The hosts whose blocks the protocol compared.
+type Compared = BTreeSet<String>;
+
 /// Compares every quoted block with the entry of the loaded template's
 /// command protocol it names. The protocol lives in memory, so after a
 /// restart a host's log is empty or holds other commands: a host with an
 /// empty log, or whose log matches none of its blocks, is not compared and
 /// is one `log-unverified` warning. A host that matches one block has every
-/// block judged.
+/// block judged, a block with a broken seal aside; those hosts come third.
 fn protocol_findings(
     session: &Session,
     doc: &ReportDocument,
-) -> Result<(Vec<Finding>, LogBlocks), ReportCheckError> {
+) -> Result<(Vec<Finding>, LogBlocks, Compared), ReportCheckError> {
     let quoted = quoted_blocks(doc);
     let mut blocks = LogBlocks {
         quoted: quoted.len(),
@@ -570,7 +581,7 @@ fn protocol_findings(
         ..LogBlocks::default()
     };
     if quoted.is_empty() {
-        return Ok((Vec::new(), blocks));
+        return Ok((Vec::new(), blocks, BTreeSet::new()));
     }
     let logs = match session.metadata().rrid() {
         Some(rrid) => session
@@ -584,6 +595,7 @@ fn protocol_findings(
     let mut by_host: BTreeMap<&str, Vec<&QuotedBlock>> = BTreeMap::new();
     let mut skipped: BTreeMap<(&str, NotCompared), Vec<&QuotedBlock>> = BTreeMap::new();
     let mut marked: BTreeSet<(&str, usize)> = BTreeSet::new();
+    let mut compared = BTreeSet::new();
     for b in &quoted {
         // The lint reported it; it is judged by its seal, as on the server copy.
         if b.seal == Seal::Broken {
@@ -626,6 +638,7 @@ fn protocol_findings(
             continue;
         }
         blocks.compared += mine.len();
+        compared.insert(host.to_owned());
         for (b, judgement) in judged {
             let build =
                 matches!(judgement, Some((Quote::Matches, _))).then(|| log.build_of(b.entry - 1));
@@ -687,7 +700,7 @@ fn protocol_findings(
         ));
     }
     findings.extend(build_findings(doc, &builds));
-    Ok((findings, blocks))
+    Ok((findings, blocks, compared))
 }
 
 /// How far, in seconds, a leftover check's mark time may pass the end of the
@@ -710,7 +723,7 @@ fn mark_finding(b: &QuotedBlock, log: &HostLog) -> Option<Finding> {
         return None;
     }
     let first = log.first_install()?;
-    let file = checked_file(check);
+    let file = leftover_file(&check.command);
     let why = match (0..m)
         .rev()
         .find(|&k| file.is_some() && marked_file(&log[k].stdout) == file)
@@ -768,7 +781,7 @@ fn mark_finding(b: &QuotedBlock, log: &HostLog) -> Option<Finding> {
 fn vacuous_finding(b: &QuotedBlock, log: &HostLog) -> Option<Finding> {
     let m = b.entry - 1;
     let check = &log[m];
-    let file = checked_file(check)?;
+    let file = leftover_file(&check.command)?;
     let (before, _) = check.stdout.split_once("leftover since the mark")?;
     let from = if marked_file(before) == Some(file) {
         "in the same command".to_owned()
@@ -787,27 +800,6 @@ fn vacuous_finding(b: &QuotedBlock, log: &HostLog) -> Option<Finding> {
             b.host, b.entry
         ),
     ))
-}
-
-/// The file a leftover check's command names after `--leftover`: the check
-/// prints no file name.
-fn checked_file(check: &CommandLog) -> Option<&str> {
-    check
-        .command
-        .split_whitespace()
-        .skip_while(|w| *w != "--leftover")
-        .nth(1)
-        .map(|f| f.trim_matches(['\'', '"']))
-}
-
-/// The file the last `leftover mark: <n> lines in <file>` line of `stdout`
-/// names: the mark a `--mark` run wrote.
-fn marked_file(stdout: &str) -> Option<&str> {
-    stdout.lines().rev().find_map(|l| {
-        l.strip_prefix("leftover mark: ")
-            .and_then(|r| r.split_once(" lines in "))
-            .map(|(_, f)| f)
-    })
 }
 
 /// A `mark taken` time: the helper's UTC form, or any RFC 3339 time.
@@ -2828,6 +2820,220 @@ mod tests {
         let mut want = leftover_finding(&by_order(3, 2, 1));
         want.push(vacuous(3, Some(2)));
         assert_eq!(leftover_rules(ran, &[(1, INSTALLED)]).await, want);
+    }
+
+    const FROM_QUOTES: &str =
+        " (judged from the quoted entry numbers: this copy's host log is not in this session)";
+
+    /// Both leftover findings of [`both_leftover_rules_fire_on_one_block`]'s
+    /// blocks, judged from their entry numbers.
+    fn judged_from_quotes() -> Vec<Value> {
+        let mut want = leftover_finding(&format!(
+            "{HOST} entry 3: the leftover check's mark was written by entry 2, after the \
+             prepare or update of entry 1, so it cannot show their packages gone; show them \
+             gone with `rpm -q`{FROM_QUOTES}"
+        ));
+        let mut vacuous = vacuous(3, Some(2));
+        vacuous["message"] = json!(format!(
+            "{HOST} entry 3: the leftover check's mark was written by the entry right before it \
+             (2), so nothing ran in between and it shows nothing; take the mark before \
+             prepare{FROM_QUOTES}"
+        ));
+        want.push(vacuous);
+        want
+    }
+
+    fn leftover_codes(out: &Value) -> Vec<Value> {
+        let mut found: Vec<Value> = out["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| {
+                f["code"] == "leftover-vacuous" || f["code"] == "leftover-mark-after-prepare"
+            })
+            .cloned()
+            .collect();
+        found.sort_by_key(|f| f["code"].as_str().unwrap().to_owned());
+        found
+    }
+
+    /// [`quoting`] with every block sealed, as this mtui writes them.
+    fn sealed_quoting(ran: &[CommandLog]) -> Value {
+        let entries: Vec<usize> = (1..=ran.len()).collect();
+        let mut v = quoting(ran, &entries);
+        let text = v["testing"]["regression"]["comment"].as_str().unwrap();
+        let text = (0..ran.len()).fold(text.to_owned(), |t, i| {
+            t.replacen(&quoted(i + 1, &ran[i]), &sealed_quoted(i + 1, &ran[i]), 1)
+        });
+        v["testing"]["regression"]["comment"] = json!(text);
+        v
+    }
+
+    /// A seal compares a server copy's block with its own text, not with a
+    /// protocol, so a sealed block is judged from its entry number too.
+    /// Mutations caught: the server copy's blocks not judged, or its sealed
+    /// blocks taken as judged.
+    #[tokio::test]
+    async fn the_server_copy_is_judged_from_entry_numbers() {
+        let ran = vec![
+            prepare_run(),
+            mark_run("/var/tmp/m1"),
+            leftover_run("unknown"),
+        ];
+        for (doc, sealed) in [(quoting(&ran, &[1, 2, 3]), 0), (sealed_quoting(&ran), 3)] {
+            let server = MockServer::start().await;
+            serve(
+                &server,
+                ResponseTemplate::new(200).set_body_string(doc.to_string()),
+            )
+            .await;
+            let (mut s, buf) = server_session(&server.uri()).await;
+            let _ = run(&mut s, &["--source", "server", "--json"]).await;
+            let out = json_out(&buf);
+            assert_eq!(out["log_blocks"]["sealed"], sealed, "{out}");
+            assert_eq!(leftover_codes(&out), judged_from_quotes(), "{out}");
+        }
+    }
+
+    /// A block whose seal broke on a host the protocol compared is its
+    /// `log-mismatch` alone: the protocol skips it, and its edited text is
+    /// not judged from the quotes either. Mutation caught: the compared
+    /// filter keyed on the blocks the protocol judged, not on their hosts.
+    #[tokio::test]
+    async fn a_broken_seal_on_a_compared_host_is_not_judged_from_the_quotes() {
+        let ran = vec![
+            prepare_run(),
+            mark_run("/var/tmp/m1"),
+            leftover_run("unknown"),
+        ];
+        let mut doc = sealed_quoting(&ran);
+        let text = doc["testing"]["regression"]["comment"]
+            .as_str()
+            .unwrap()
+            .replacen("mark taken unknown", "mark taken earlier", 1);
+        doc["testing"]["regression"]["comment"] = json!(text);
+        let (mut s, buf, _wd) = session_with_log(&doc, ran).await;
+        let _ = run(&mut s, &["--json"]).await;
+        let out = json_out(&buf);
+        assert_eq!(out["log_blocks"]["compared"], 3, "{out}");
+        assert_eq!(out["log_blocks"]["sealed"], 2, "{out}");
+        assert!(
+            out["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "log-mismatch"),
+            "{out}"
+        );
+        assert_eq!(leftover_codes(&out), Vec::<Value>::new(), "{out}");
+    }
+
+    /// After a restart the host's log is empty, so the document decides.
+    /// Mutation caught: the local copy's uncompared blocks not judged.
+    #[tokio::test]
+    async fn a_host_without_a_session_log_is_judged_from_the_document() {
+        let ran = vec![
+            prepare_run(),
+            mark_run("/var/tmp/m1"),
+            leftover_run("unknown"),
+        ];
+        let (mut s, buf, _wd) = session_with_log(&quoting(&ran, &[1, 2, 3]), Vec::new()).await;
+        let _ = run(&mut s, &["--json"]).await;
+        let out = json_out(&buf);
+        assert_eq!(out["log_blocks"]["compared"], 0, "{out}");
+        assert_eq!(leftover_codes(&out), judged_from_quotes(), "{out}");
+    }
+
+    /// After a restart the host's log may already hold an entry of its own
+    /// that no block matches; the host is not compared, so the document
+    /// decides. Mutation caught: the host marked compared before a block of
+    /// it matched.
+    #[tokio::test]
+    async fn a_host_whose_log_no_block_matches_is_judged_from_the_document() {
+        let ran = vec![
+            prepare_run(),
+            mark_run("/var/tmp/m1"),
+            leftover_run("unknown"),
+        ];
+        let since = vec![CommandLog::new("uname -r", "6.4.0\n", "", 0, 1)];
+        let (mut s, buf, _wd) = session_with_log(&quoting(&ran, &[1, 2, 3]), since).await;
+        let _ = run(&mut s, &["--json"]).await;
+        let out = json_out(&buf);
+        assert_eq!(out["log_blocks"]["compared"], 0, "{out}");
+        assert_eq!(leftover_codes(&out), judged_from_quotes(), "{out}");
+    }
+
+    /// A block the protocol matched is judged from the protocol alone,
+    /// though the document would flag it too. Mutation caught: the
+    /// document's findings not filtered by the compared blocks.
+    #[tokio::test]
+    async fn a_block_the_protocol_matched_is_judged_once() {
+        let ran = vec![mark_run("/var/tmp/m1"), leftover_run("unknown")];
+        assert_eq!(leftover_rules(ran, &[]).await, vec![vacuous(2, Some(1))]);
+    }
+
+    /// One host compared (quoted by its short name), one restarted, quoting
+    /// the same entry numbers: each gets its own finding. Mutations caught:
+    /// the compared filter matching every host, or only on the exact name.
+    #[tokio::test]
+    async fn a_compared_host_does_not_hide_another_hosts_entries() {
+        use mtui_hosts::{MockConnection, Target};
+        use mtui_types::enums::TargetState;
+        const SHORT: &str = "host-x86-1";
+        const OTHER: &str = "host-arm-1.suse.de";
+        let ran = vec![mark_run("/var/tmp/m1"), leftover_run("unknown")];
+        let blocks = |host: &str| -> Vec<String> {
+            ran.iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    quoted(i + 1, e).replace(
+                        &format!("{HOST} (log:{HOST}:"),
+                        &format!("{host} (log:{host}:"),
+                    )
+                })
+                .collect()
+        };
+        let mut doc = finished_manual();
+        doc["testing"]["regression"]["comment"] = json!(format!(
+            "Exercised examplepkg.\n\n{}\n\n{}\n",
+            blocks(SHORT).join("\n\n"),
+            blocks(OTHER).join("\n\n")
+        ));
+        let (mut s, buf, _wd) = session_with_log(&doc, ran.clone()).await;
+        s.targets_mut().add(Target::with_connection(
+            OTHER,
+            TargetState::Enabled,
+            Box::new(MockConnection::new(OTHER)),
+        ));
+        let _ = run(&mut s, &["--json"]).await;
+        let out = json_out(&buf);
+        assert_eq!(out["log_blocks"]["compared"], 2, "{out}");
+        let messages: Vec<String> = leftover_codes(&out)
+            .iter()
+            .map(|f| {
+                format!(
+                    "{} {}",
+                    f["code"].as_str().unwrap(),
+                    f["message"].as_str().unwrap()
+                )
+            })
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                format!(
+                    "leftover-vacuous {SHORT} entry 2: the leftover check compares with a mark \
+                     written by the entry right before it (1), so nothing ran in between and the \
+                     check shows nothing; take the mark before prepare and check after the cleanup"
+                ),
+                format!(
+                    "leftover-vacuous {OTHER} entry 2: the leftover check's mark was written by \
+                     the entry right before it (1), so nothing ran in between and it shows \
+                     nothing; take the mark before prepare{FROM_QUOTES}"
+                ),
+            ],
+            "{out}"
+        );
     }
 
     /// The skill quotes the check without its `mark taken` line; the entry
