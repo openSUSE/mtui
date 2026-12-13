@@ -616,7 +616,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   writes now ends `[exit code <n>, runtime <s> s, seal <16 hex>]`: the
   seal is a checksum of the block, so an edited block is a `log-mismatch`
   error on the `server` copy and on any machine. It catches edits, not
-  forgery. Blocks an older mtui wrote carry no seal: the `local` copy
+  forgery: a block whose `, seal <hex>` clause is deleted is an unsealed
+  block, so the `server` copy gives it only a `log-unverified` warning.
+  Blocks an older mtui wrote carry no seal: the `local` copy
   compares them with the protocol as before, the `server` copy names
   them in one `log-unverified` warning per host. `report_check --json`
   gains `log_blocks.sealed`. **MCP schema note:** no parameter changes;

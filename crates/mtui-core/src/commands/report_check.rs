@@ -1671,6 +1671,67 @@ mod tests {
         );
     }
 
+    /// A block whose seal clause was deleted is an unsealed block: the server
+    /// copy only warns, the local copy's protocol still sees the edit.
+    /// Mutations caught: trusting an unsealed block as compared, or making
+    /// a missing seal an error.
+    #[tokio::test]
+    async fn a_block_with_its_seal_clause_removed_is_unverified_not_mismatched() {
+        let ran = protocol();
+        let sealed = sealed_quoted(2, &ran[1]);
+        let (head, tail) = sealed.split_once(", seal ").unwrap();
+        let edited = format!("{head}{}", &tail[16..]).replacen("removed", "removed cleanly", 1);
+        let mut v = sealed_manual();
+        let text = v["testing"]["regression"]["comment"].as_str().unwrap();
+        let text = text.replacen(&sealed, &edited, 1);
+        assert!(!text.contains(&sealed));
+        v["testing"]["regression"]["comment"] = json!(text);
+
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            ResponseTemplate::new(200).set_body_string(v.to_string()),
+        )
+        .await;
+        artifacts(json!([{"name": "h1.log", "size": 1, "at": 1, "origin": "uploaded"}]))
+            .mount(&server)
+            .await;
+        let (mut s, buf) = server_session(&server.uri()).await;
+        s.config.lint_accepted_gap_arches = vec!["aarch64".to_owned()];
+        run(&mut s, &["--source", "server", "--json"])
+            .await
+            .unwrap();
+        let out = json_out(&buf);
+        let found: Vec<(&Value, &Value)> = out["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["severity"] != "note")
+            .map(|f| (&f["code"], &f["severity"]))
+            .collect();
+        assert_eq!(
+            json!(found),
+            json!([["log-unverified", "warning"]]),
+            "{out}"
+        );
+        assert_eq!(
+            out["log_blocks"],
+            json!({"quoted": 4, "sealed": 3, "compared": 3, "not_compared": 1, "reasons": ["server-copy"]})
+        );
+
+        let (mut s, buf, _wd) = session_with_protocol(&v).await;
+        run_owing(&mut s, &["--json"], "1 errors").await;
+        let out = json_out(&buf);
+        assert_eq!(out["findings"][0]["code"], "log-mismatch", "{out}");
+        assert!(
+            out["findings"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("differ from the command protocol"),
+            "{out}"
+        );
+    }
+
     /// The server copy gets the evidence rules too, under the configured
     /// accepted gaps. Mutation caught: linting the local copy only.
     #[tokio::test]

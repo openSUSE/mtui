@@ -1272,8 +1272,8 @@ and nothing is written there.
   naming the host, the reason and how many blocks, so `commit`'s count
   shows it. The `server` copy is not compared with a protocol: a block whose
   footer carries a seal (see [Quoting the command log](#quoting-the-command-log))
-  is judged by it, and a block with no seal, written by an older mtui or
-  typed, is not compared: one `log-unverified` warning per host, counting its
+  is judged by it, and a block with no seal, written by an older mtui,
+  typed, or with its seal clause deleted, is not compared: one `log-unverified` warning per host, counting its
   blocks. On either copy, a block whose seal does not match its text is a
   `log-mismatch` error saying it was changed after mtui wrote it, and the
   local comparison adds no second error for it. The reply says how many
@@ -1327,10 +1327,10 @@ and nothing is written there.
   quoted out of entry order within a field), `borrowed-evidence` (a prose
   line saying `same as`, `identical to`, `identical on` or `as on`, followed
   within three words by a host or architecture the report names, or by
-  `other host(s)` or `other arch(es)`) and `unreferenced-evidence` (an
-  **error**: a fenced block with a command line, a `$ ` line, a shell prompt
-  or `run`'s `<host>:-> cmd [n]`, but no log reference; one per field,
-  quoting its first command). A block that is no run on a reference host,
+  `other host(s)` or `other arch(es)`). An **error** on either copy, in the
+  same fields: `unreferenced-evidence` (a fenced block with a command line,
+  a `$ ` line, a shell prompt or `run`'s `<host>:-> cmd [n]`, but no log
+  reference; one per field, quoting its first command). A block that is no run on a reference host,
   such as a command run off-host, says so on its first line inside the
   fence, `[not from the mtui log: <why>]` with a non-empty reason, and is
   then not judged by it. The top-level and review comments are not judged.
@@ -1810,7 +1810,10 @@ each cut host resumes at with `-t`/`--offset`. Narrow a large log with
   start time included, so `report_check` sees an edited block, an edited
   start time too, on any copy; a block sealed before mtui recorded start
   times still verifies, since its seal covers the footer it has. Anyone can
-  compute the seal, so it catches edits, not forgery. Output may itself hold lines that look
+  compute the seal, so it catches edits, not forgery. A block whose `, seal <hex>`
+  clause was deleted is an unsealed block: the `server` copy gives it only
+  the `log-unverified` warning, and only the `local` copy's protocol
+  comparison still sees an edit to it. Output may itself hold lines that look
   like these markers; only the footer line before the closing fence is
   mtui's statement of exit code, runtime and start time. Without a trim, stdout and stderr are
   the recorded bytes, plus a final newline where one is missing; a trim
