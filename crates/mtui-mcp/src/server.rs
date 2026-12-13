@@ -888,11 +888,7 @@ impl McpServer {
             )
         });
 
-        // The in-band view of the audit record, kept whether or not anything
-        // audits. `call_log` itself is never recorded, so polling it does not
-        // pollute the data. An unrecognised tool is filed as `"<unknown>"`;
-        // every other name is capped, so reporter-controlled input never grows
-        // an entry.
+        // `call_log` is not recorded, so polling it does not pollute the data.
         if name != "call_log" {
             let tool = if matches!(&outcome, crate::audit::AuditOutcome::UnknownTool) {
                 "<unknown>".to_owned()
