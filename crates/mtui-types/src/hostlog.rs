@@ -228,8 +228,8 @@ impl HostLog {
 
 /// The validation step an mtui command belongs to, for per-host host time.
 ///
-/// Attribution follows the outermost driver mark: a transactional reboot
-/// inside prepare/update/downgrade counts with that command — as does the
+/// Attribution follows the outermost driver mark: the transactional reboot
+/// after an install, update or cleanup command counts with that command — as does the
 /// automatic rollback inside a failed `update` — and only an explicit
 /// `reboot` command counts as reboot. A `set_repo` removal is teardown but
 /// counts as install.

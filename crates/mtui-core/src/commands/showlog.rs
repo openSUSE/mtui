@@ -91,10 +91,13 @@ impl Command for ShowLog {
                          instead of the log: no output, for one template (-T, else the only one \
                          loaded; in the REPL the active one); refuses --all-templates. exit is \
                          null when the command did not finish: timed_out tells a timeout, whose \
-                         runtime is the wait, from a transport failure. `via` is the mtui \
-                         command that ran the entry, `phase` its validation step; `host_time` \
-                         sums each host's entry runtimes per phase over the whole log, past any \
-                         --offset/--limit window, timed-out waits included. A reply cut at \
+                         runtime is the wait, from a transport failure or, on a reboot entry, an \
+                         unconfirmed reboot. `via` is the mtui command that ran the entry, \
+                         `phase` its validation step; `host_time` sums each host's entry runtimes \
+                         per phase over the whole log, past any --offset/--limit window, \
+                         timed-out waits included. host_time.reboot counts only an explicit \
+                         reboot command: a transactional reboot, or the rollback of a failed \
+                         update, counts with the command that ran it. A reply cut at \
                          [mcp] max_output_bytes keeps host_time and has truncated: true and \
                          next: [{host, offset}], each resumed with -t <host> --offset <offset>.",
                     ),

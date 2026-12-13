@@ -54,7 +54,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `--offset`/`--limit`, timed-out entries included since the host was held
   for the wait. `host_time` is kept in a reply cut at `[mcp]
   max_output_bytes`. A reboot logs one entry measured from dispatch to the
-  confirmed reconnect.
+  confirmed reconnect, with a null exit when the reboot was not confirmed.
+  The reboot phase counts only an explicit `reboot` command: a
+  transactional reboot (every reboot on SLE Micro) and the rollback inside a
+  failed `update` count with the command that ran them, so `reboot: 0` does
+  not mean no reboot time.
   **MCP schema note:** `show_log`'s `timing` description changes.
 - MCP: new read-only `report_field_read` reads one field of the report
   document by its RFC 6901 `pointer`; `offset`/`limit` page a text field by
