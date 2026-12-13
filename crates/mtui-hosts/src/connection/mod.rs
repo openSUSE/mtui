@@ -59,7 +59,9 @@ pub trait Connection: Send + Sync {
     /// single-connection-per-host contract.
     ///
     /// A redial by any handle serves them all. [`close`](Self::close) on the
-    /// clone only releases that handle; the original ends the transport.
+    /// clone only releases that handle; the original ends the transport. After
+    /// the original's [`fire_and_forget`](Self::fire_and_forget) the clones fail
+    /// their redials until the original has redialled itself.
     fn clone_box(&self) -> Box<dyn Connection>;
 
     /// Runs a command over the channel, blocking until it terminates.

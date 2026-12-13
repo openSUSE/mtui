@@ -404,6 +404,10 @@ struct Live {
     sftp: Option<Arc<RusshSftpSession>>,
     /// The login's numeric uid, read once per SSH session for uploads.
     upload_uid: Option<u32>,
+    /// Set when the owner ended the session on purpose, so a reboot is under
+    /// way: other handles fail fast instead of redialling a host that is going
+    /// down, and the owner's next successful reconnect clears it.
+    parked: bool,
 }
 
 /// One russh-backed SSH/SFTP connection to a single host.
@@ -706,9 +710,25 @@ impl SshConnection {
             })?
     }
 
-    /// Ends the shared SSH session for every handle riding it.
-    async fn teardown(&self) {
-        let old = std::mem::take(&mut *self.live());
+    /// Fails a non-owning handle's redial while the owner has the session parked.
+    fn refuse_while_parked(&self) -> Result<()> {
+        if !self.owns_transport && self.live().parked {
+            return Err(HostError::ReconnectFailed {
+                host: self.hostname.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Ends the shared SSH session for every handle riding it; `park` also
+    /// keeps the other handles from redialling it (see [`Live::parked`]).
+    async fn teardown(&self, park: bool) {
+        let old = {
+            let mut live = self.live();
+            let old = std::mem::take(&mut *live);
+            live.parked = old.parked || park;
+            old
+        };
         if let Some(handle) = old.handle {
             let _ = handle
                 .disconnect(russh::Disconnect::ByApplication, "", "")
@@ -1751,7 +1771,7 @@ impl Connection for SshConnection {
 
     async fn close(&mut self) -> Result<()> {
         if self.owns_transport {
-            self.teardown().await;
+            self.teardown(false).await;
         }
         Ok(())
     }
@@ -1760,14 +1780,21 @@ impl Connection for SshConnection {
         if self.is_active() {
             return Ok(());
         }
+        self.refuse_while_parked()?;
         let shared = Arc::clone(&self.shared);
         let _redial = shared.redial.lock().await;
         if self.is_active() {
             return Ok(());
         }
+        self.refuse_while_parked()?;
         // A new SSH session invalidates anything cached on the old one;
         // dropping the last `Arc` ends russh-sftp's `run()` task.
-        *self.live() = Live::default();
+        {
+            let mut live = self.live();
+            live.handle = None;
+            live.sftp = None;
+            live.upload_uid = None;
+        }
         // The pre-sleep is gated on `backoff`: non-reboot callers pass
         // `(0, false)` and must fail fast on a dead link mid-command, so
         // only the reboot-recovery budget pays the wait.
@@ -1792,7 +1819,9 @@ impl Connection for SshConnection {
         .await;
         match dialed {
             Ok(handle) => {
-                self.live().handle = Some(Arc::new(handle));
+                let mut live = self.live();
+                live.handle = Some(Arc::new(handle));
+                live.parked = false;
                 Ok(())
             }
             Err(last_err) => {
@@ -1825,7 +1854,7 @@ impl Connection for SshConnection {
             .exec(false, command)
             .await
             .map_err(|e| self.transport_err(e))?;
-        self.teardown().await;
+        self.teardown(true).await;
         Ok(())
     }
 
