@@ -4676,4 +4676,77 @@ mod tests {
         assert_eq!(call["outcome"], json!("panic"), "{call}");
         assert_eq!(call["rrids"], json!([AUDIT_RRID]), "{call}");
     }
+
+    /// A session whose active report has a document and keeps its working
+    /// directory in `dir`, so the file tools list it and a write saves there.
+    async fn seed_document(session: &McpSession, dir: &std::path::Path) {
+        let mut guard = session.session().lock().await;
+        let mut report = ObsReport::new(guard.config.clone());
+        report.base_mut().rrid = Some(RequestReviewID::parse(AUDIT_RRID).expect("rrid"));
+        report.base_mut().document = Some(
+            mtui_types::fixtures::MAINTENANCE_OBS
+                .parse()
+                .expect("fixture document"),
+        );
+        report.base_mut().path = Some(dir.join("log"));
+        report.base_mut().document_etag = Some("\"e1\"".to_owned());
+        guard.templates.add(Box::new(report));
+        guard.templates.set_active(AUDIT_RRID);
+    }
+
+    /// `tool`'s reply and outcome record when its blocking task panics.
+    async fn tripped(server: &McpServer, path: &std::path::Path, tool: &str, kwargs: Value) {
+        let tripwire = crate::lock_board::Caller {
+            tool: tool.to_owned(),
+            job: Some(crate::panic_guard::TRIP_JOB.to_owned()),
+        };
+        let response = tripwire
+            .scope(audited_call(server, tool, kwargs))
+            .await
+            .expect("a panicked call is answered");
+
+        let text = response_text(&response);
+        assert!(text.contains(&format!("`{tool}` panicked")), "{text}");
+        assert!(!text.contains(PANIC_MARKER), "{text}");
+        let call = only_event(&audit_records(path), "call").clone();
+        assert_eq!(call["outcome"], json!("panic"), "{call}");
+        assert!(!call.to_string().contains(PANIC_MARKER), "{call}");
+    }
+
+    #[tokio::test]
+    async fn a_panicking_file_task_is_a_panic_not_a_refusal() {
+        let (server, session, dir, path) = audited_server();
+        seed_document(&session, dir.path()).await;
+        tripped(&server, &path, "report_files", json!({})).await;
+    }
+
+    #[tokio::test]
+    async fn a_panicking_save_is_a_panic_not_an_unsaved_note() {
+        let (server, session, dir, path) = audited_server();
+        seed_document(&session, dir.path()).await;
+        tripped(
+            &server,
+            &path,
+            "report_section_write",
+            json!({"section": "verdict", "value": "PASSED"}),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_panicking_put_source_read_is_a_panic_not_a_refusal() {
+        let files = tempfile::tempdir().expect("tempdir");
+        let file = files.path().join("baseline.sh");
+        std::fs::write(&file, "body\n").expect("write source");
+        let allowed = files.path().to_path_buf();
+        let (server, session, _dir, path) = audited_server_with(|c| c.mcp_put_dirs = vec![allowed]);
+        seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
+        tripped(
+            &server,
+            &path,
+            "put",
+            json!({ "source": file.to_str().expect("utf-8 path") }),
+        )
+        .await;
+    }
 }

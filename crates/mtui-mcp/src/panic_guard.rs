@@ -80,6 +80,23 @@ pub(crate) fn panicked_text(tool: &str, panicked: &Panicked, unlock: Option<&str
     )
 }
 
+/// Awaits a blocking task, re-raising its panic here so the call's own
+/// [`contain`] handles it; a `JoinError` prints the payload.
+///
+/// # Errors
+///
+/// The [`JoinError`](tokio::task::JoinError) of a task that was cancelled.
+pub(crate) async fn join_blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| {
+        if e.is_panic() {
+            std::panic::resume_unwind(e.into_panic())
+        }
+        e
+    })
+}
+
 /// Runs a task the whole process depends on; a panic in it aborts the process
 /// rather than leaving it running without the task.
 pub(crate) async fn fatal<F: Future<Output = ()>>(name: &'static str, fut: F) {
@@ -92,6 +109,35 @@ pub(crate) async fn fatal<F: Future<Output = ()>>(name: &'static str, fut: F) {
         std::process::abort();
     }
 }
+
+/// The test-only `Caller` job that makes a blocking task panic: the tests'
+/// way into a closure no input can make panic.
+#[cfg(test)]
+pub(crate) const TRIP_JOB: &str = "panic-tripwire";
+
+/// Whether the current call asked its blocking tasks to panic.
+#[cfg(test)]
+pub(crate) fn trip_armed() -> bool {
+    crate::lock_board::Caller::current().job.as_deref() == Some(TRIP_JOB)
+}
+
+#[cfg(not(test))]
+pub(crate) const fn trip_armed() -> bool {
+    false
+}
+
+/// Panics, inside a blocking task, when [`trip_armed`] said so.
+#[cfg(test)]
+pub(crate) fn trip(armed: bool) {
+    assert!(
+        !armed,
+        "{} in a blocking task",
+        crate::testkit::PANIC_MARKER
+    );
+}
+
+#[cfg(not(test))]
+pub(crate) fn trip(_armed: bool) {}
 
 #[cfg(test)]
 mod tests {
