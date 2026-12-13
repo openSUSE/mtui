@@ -37,6 +37,7 @@ const PAYLOAD: &str = "payload";
 const STAGE_ATTEMPTS: usize = 3;
 const DEFAULT_CHUNK: usize = 32 * 1024;
 const WRITE_WINDOW: usize = 8;
+const LSTAT_WINDOW: usize = 16;
 const PUBLISHED_MODE: u32 = 0o770;
 const NEW_DIR_MODE: u32 = 0o755;
 const S_IFMT: u32 = 0o170_000;
@@ -392,10 +393,26 @@ async fn verified_parent<O: SftpOps>(
         dir = join(&dir, part);
         chain.push(dir.clone());
     }
+    // Inspecting is read-only, so every entry is requested at once; the
+    // verdicts are still taken top-down. Below the first missing entry the
+    // prefetched answers are stale and are replaced by live lstats after the
+    // mkdir. A deeper lstat resolves through any link above it, so a link to a
+    // hung mount can delay a refusal until the request times out.
+    let mut answers = Vec::with_capacity(chain.len());
+    for window in chain.chunks(LSTAT_WINDOW) {
+        let inflight: Vec<_> = window.iter().map(|dir| ops.lstat(dir)).collect();
+        answers.extend(future::join_all(inflight).await);
+    }
+    let mut prefetched = Some(answers.into_iter());
     for (i, current) in chain.iter().enumerate() {
-        let attrs = match ops.lstat(current).await {
+        let first = match prefetched.as_mut().and_then(Iterator::next) {
+            Some(answer) => answer,
+            None => ops.lstat(current).await,
+        };
+        let attrs = match first {
             Ok(attrs) => attrs,
             Err(e) if is_missing(&e) && i > 0 => {
+                prefetched = None;
                 let made = ops.mkdir(current, NEW_DIR_MODE).await;
                 // A racing creator is fine: whatever now exists must pass the check.
                 match ops.lstat(current).await {
@@ -639,6 +656,7 @@ async fn abandon<O: SftpOps>(
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use russh_sftp::protocol::Status;
 
@@ -683,6 +701,8 @@ mod tests {
         reported_size_delta: u64,
         mkdir_ignores_mode: bool,
         bare_stage_attrs: bool,
+        lstats_in_flight: AtomicUsize,
+        peak_lstats_in_flight: AtomicUsize,
     }
 
     impl Fake {
@@ -714,6 +734,8 @@ mod tests {
                 reported_size_delta: 0,
                 mkdir_ignores_mode: false,
                 bare_stage_attrs: false,
+                lstats_in_flight: AtomicUsize::new(0),
+                peak_lstats_in_flight: AtomicUsize::new(0),
             }
         }
 
@@ -808,6 +830,10 @@ mod tests {
         }
 
         async fn lstat(&self, path: &str) -> std::result::Result<FileAttributes, SftpError> {
+            let now = self.lstats_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_lstats_in_flight.fetch_max(now, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            self.lstats_in_flight.fetch_sub(1, Ordering::SeqCst);
             self.record("lstat", path)?;
             if self.bare_stage_attrs && path.contains(STAGE_PREFIX) {
                 return Ok(FileAttributes::empty());
@@ -1322,6 +1348,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ancestor_lstats_are_issued_together() {
+        let fake = Fake::new();
+        let dir = Node::Dir {
+            mode: 0o755,
+            uid: UID,
+        };
+        fake.put("/srv/d1", dir.clone());
+        fake.put("/srv/d1/d2", dir);
+
+        upload(&fake, b"NEW", "/srv/d1/d2/upload.bin")
+            .await
+            .expect("upload");
+
+        assert!(
+            fake.peak_lstats_in_flight.load(Ordering::SeqCst) > 1,
+            "{:?}",
+            fake.ops()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_shallower_refusal_wins_over_a_deeper_lstat_error() {
+        let fake = Fake::new();
+        fake.put(
+            "/srv/f",
+            Node::Dir {
+                mode: 0o755,
+                uid: 4242,
+            },
+        );
+        fake.put(
+            "/srv/f/sub",
+            Node::Dir {
+                mode: 0o755,
+                uid: UID,
+            },
+        );
+        fake.fail("lstat", "/srv/f/sub", status(StatusCode::PermissionDenied));
+
+        let err = upload(&fake, b"NEW", "/srv/f/sub/upload.bin")
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                &err,
+                HostError::UploadRefused {
+                    reason: UploadRefusal::ForeignOwner { owner: 4242, .. },
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(fake.count("mkdir"), 0);
+    }
+
+    #[tokio::test]
     async fn a_created_ancestor_that_cannot_be_inspected_fails_the_upload() {
         let fake = Fake::new();
         fake.fail("lstat", "/srv/a", status(StatusCode::NoSuchFile));
@@ -1337,6 +1420,34 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(fake.count("open"), 0);
+    }
+
+    #[tokio::test]
+    async fn below_a_created_directory_the_chain_is_inspected_live() {
+        let fake = Fake::new();
+
+        upload(&fake, b"NEW", "/srv/a/b/upload.bin")
+            .await
+            .expect("upload");
+
+        let chain: Vec<_> = fake
+            .ops()
+            .into_iter()
+            .filter(|l| l.contains("/srv/a") && !l.contains(STAGE_PREFIX))
+            .filter(|l| l.starts_with("lstat ") || l.starts_with("mkdir "))
+            .collect();
+        assert_eq!(
+            chain,
+            [
+                "lstat /srv/a",
+                "lstat /srv/a/b",
+                "mkdir /srv/a",
+                "lstat /srv/a",
+                "lstat /srv/a/b",
+                "mkdir /srv/a/b",
+                "lstat /srv/a/b",
+            ]
+        );
     }
 
     #[tokio::test]
