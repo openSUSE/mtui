@@ -18,7 +18,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   it (revision r3f9c2a1b77d0, now r8d01e77ac2f4)`) and nothing is
   written, so two clients of one session no longer overwrite each other
   silently. A write's reply carries the new `revision` for the next
-  write; writes without `if_revision` behave as before. `commit` takes
+  write, and a read cut to `[mcp] max_output_bytes` keeps its `id` and
+  `revision`; writes without `if_revision` behave as before. `commit` takes
   `--if-revision` the same way and uploads nothing on a mismatch.
   **MCP schema note:** `report_section_write`, `report_section_clear`,
   `report_field_write`, `report_issue_write`, `report_new_issue_write`,

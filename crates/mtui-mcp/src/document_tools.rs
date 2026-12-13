@@ -55,8 +55,9 @@ const REVISION_NOTE: &str = "The reply carries `revision`, a token naming the lo
      content; pass it as a write's `if_revision`.";
 
 const IF_REVISION_NOTE: &str = "With `if_revision`, the write is refused and nothing is written when the \
-     document is no longer the one that `revision` names; the reply carries the new `revision` \
-     for the next write. Leave it out to write whatever the document now holds.";
+     document is no longer the one that `revision` names; the refusal names the current revision, \
+     so read again before retrying. A write that lands replies with the new `revision` for the next \
+     write. Leave it out to write whatever the document now holds.";
 
 const LOG_REF_NOTE: &str = "In a `comment` field, `{{log:<host>:<n>}}` is replaced by entry <n> of <host>'s \
      command log as show_log numbers it (`log:<host>:<n>`): a fenced block with the command, its \
@@ -857,7 +858,15 @@ fn capped(session: &McpSession, value: Value) -> Value {
     if cap == 0 || text.len() <= cap {
         return value;
     }
-    json!({ "truncated": true, "size": text.len(), "content": cap_output(text, cap) })
+    let mut out =
+        json!({ "truncated": true, "size": text.len(), "content": cap_output(text, cap) });
+    // A cut reply still names its document and revision, so the next write can carry `if_revision`.
+    for key in ["id", "revision"] {
+        if let Some(v) = value.get(key) {
+            out[key] = v.clone();
+        }
+    }
+    out
 }
 
 /// Runs `f` on the target report's base state under the template's scoped
