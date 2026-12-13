@@ -453,27 +453,33 @@ fn collect_dropped(
     }
 }
 
-/// Parses `raw` into a [`ReportDocument`], then logs (`tracing::debug!`, once
-/// per pointer) every key `dropped_for_keep` finds between the raw document and the model's re-serialised form: an
-/// explicit `null` on a key the model omits reserializes to nothing, so it is
-/// not reported. The two schema-open objects (`testing`, `testing.openqa`)
-/// never trigger this: their typed `extra: BTreeMap<String, Value>` catch-all
-/// round-trips every key they see. This is a diagnostic side effect, not a
-/// validation gate — the parsed document is returned unchanged. The dropped
-/// keys are kept beside the typed document by [`Unmodelled`], not dropped
-/// from an upload.
+/// Parses `raw` into a [`ReportDocument`], then logs (`tracing::debug!`,
+/// once per pointer) every key `dropped_for_keep` finds between the raw
+/// document and the model's re-serialised form: an explicit `null` on a key
+/// the model omits reserializes to nothing, so it is not reported. The two
+/// schema-open objects (`testing`, `testing.openqa`) never trigger this:
+/// their typed `extra: BTreeMap<String, Value>` catch-all round-trips every
+/// key they see. Those keys are kept beside the typed document by
+/// [`Unmodelled`] and sent back on upload, so they are only a diagnostic. A
+/// body that cannot be read whole is a `tracing::warn!`: its unmodelled keys
+/// are unknown and cannot be kept. Neither is a validation gate — the parsed
+/// document is returned unchanged.
 ///
 /// # Errors
 ///
 /// Returns the same [`DocumentError`] [`ReportDocument::from_str`] would.
-pub fn parse_and_warn_on_dropped_keys(raw: &str) -> Result<ReportDocument, DocumentError> {
+pub fn parse_and_log_dropped_keys(raw: &str) -> Result<ReportDocument, DocumentError> {
     let doc: ReportDocument = raw.parse()?;
     // The typed parse skips an unknown key's value unchecked; this one rejects
-    // some (`1e400`, a lone surrogate), and the warning is not worth failing for.
+    // some (`1e400`, a lone surrogate), and that is not worth failing for.
     let original: Value = match serde_json::from_str(raw) {
         Ok(original) => original,
         Err(e) => {
-            tracing::debug!(error = %e, "report document: dropped-key check skipped");
+            tracing::warn!(
+                error = %e,
+                "report document: could not be read whole, so keys this mtui \
+                 does not model cannot be kept"
+            );
             return Ok(doc);
         }
     };
@@ -568,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_and_warn_on_dropped_keys_returns_the_document_and_reports_drops() {
+    fn parse_and_log_dropped_keys_returns_the_document_and_reports_drops() {
         let clean = r#"{
             "schema_version": "1.0", "id": "x", "kind": "pi",
             "workflow": "obs", "generated_at": "2026-01-01T00:00:00Z",
@@ -583,7 +589,7 @@ mod tests {
             }], "test_platforms": []},
             "issues": {}, "testing": {}
         }"#;
-        let doc = parse_and_warn_on_dropped_keys(clean).unwrap();
+        let doc = parse_and_log_dropped_keys(clean).unwrap();
         assert_eq!(doc.id, "x");
 
         let with_stray = clean.replace(
@@ -592,7 +598,7 @@ mod tests {
         );
         // A stray key on the closed root object is dropped, not rejected —
         // the same call still returns the parsed document.
-        let doc = parse_and_warn_on_dropped_keys(&with_stray).unwrap();
+        let doc = parse_and_log_dropped_keys(&with_stray).unwrap();
         assert_eq!(doc.id, "x");
     }
 
@@ -637,14 +643,14 @@ mod tests {
     }
 
     /// Bytes after the document used to parse as a `ReportDocument` but not as
-    /// JSON, so the second parse in `parse_and_warn_on_dropped_keys` panicked.
+    /// JSON, so the second parse in `parse_and_log_dropped_keys` panicked.
     #[test]
     fn trailing_characters_after_the_document_are_an_error_not_a_panic() {
         let raw = format!("{SLFO_GITEA} x");
         let err = raw.parse::<ReportDocument>().unwrap_err();
         assert_eq!(err.pointer, "/");
         assert!(err.to_string().contains("trailing characters"), "{err}");
-        assert!(parse_and_warn_on_dropped_keys(&raw).is_err());
+        assert!(parse_and_log_dropped_keys(&raw).is_err());
 
         assert!(format!("{SLFO_GITEA} \n").parse::<ReportDocument>().is_ok());
     }
@@ -674,7 +680,7 @@ mod tests {
                 serde_json::from_str::<Value>(&raw).is_err(),
                 "{extra} no longer separates the two parses"
             );
-            let doc = parse_and_warn_on_dropped_keys(&raw).expect(extra);
+            let doc = parse_and_log_dropped_keys(&raw).expect(extra);
             assert_eq!(doc, SLFO_GITEA.parse::<ReportDocument>().unwrap());
         }
     }

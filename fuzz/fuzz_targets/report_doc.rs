@@ -9,7 +9,7 @@ use libfuzzer_sys::fuzz_target;
 use mtui_config::Config;
 use mtui_testreport::fuzzing::check_document;
 use mtui_testreport::{ObsReport, PiReport, SlReport, TestReport, apply_document};
-use mtui_types::report_document::{ReportDocument, parse_and_warn_on_dropped_keys};
+use mtui_types::report_document::{ReportDocument, parse_and_log_dropped_keys};
 
 /// The load's order: `ObsReport` derives its repos from the stored document.
 fn ingest(mut report: impl TestReport, doc: &ReportDocument) {
@@ -22,7 +22,7 @@ fuzz_target!(|data: &[u8]| {
     let Ok(raw) = std::str::from_utf8(data) else {
         return;
     };
-    let Ok(doc) = parse_and_warn_on_dropped_keys(raw) else {
+    let Ok(doc) = parse_and_log_dropped_keys(raw) else {
         return;
     };
 
