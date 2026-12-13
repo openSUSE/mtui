@@ -300,7 +300,10 @@ The three lifecycle tools are always part of the `core` profile.
   a page starting past dropped entries carries `"gap": true`) or its summary with `summary`. `template: ""` shows the calls that resolved
   no template, and an unknown template is an empty ring, not an error — the
   name is echoed canonicalised and capped. The log keeps each template's last
-  2048 calls and survives `unload`; the `call_log` tool itself is never
+  2048 calls and survives `unload`. Each ring's `dropped` counts the calls it
+  has discarded: summaries cover only the kept calls, and offsets count from
+  the first discarded call. `evicted_templates` counts whole template rings
+  discarded past 64 templates, least recently written first; the `call_log` tool itself is never
   recorded, so polling it does not pollute the data. Like `session_info`, it
   waits for nothing.
 

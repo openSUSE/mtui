@@ -83,7 +83,11 @@ pub fn session_tool_descriptors() -> Vec<ToolDescriptor> {
                           `[offset, offset + limit)` position (`next_offset` continues; \
                           `\"gap\": true` marks a page starting past dropped entries) or \
                           its summary with `summary`. `template: \"\"` is the calls that \
-                          resolved no template. Waits for nothing."
+                          resolved no template. `dropped`: calls this template's ring has \
+                          discarded (summaries cover only the kept calls; offsets count from \
+                          the first discarded call). `evicted_templates`: whole template \
+                          rings discarded past 64 templates, least recently written first. \
+                          Waits for nothing."
                 .to_owned(),
             input_schema: schema(
                 vec![
