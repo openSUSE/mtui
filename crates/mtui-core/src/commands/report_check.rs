@@ -2201,6 +2201,23 @@ mod tests {
         );
     }
 
+    /// A first update that timed out ends after its recorded wait, so a mark
+    /// taken while it was still running predates it like any other.
+    /// Mutation caught: a failed entry's runtime read as `0`.
+    #[tokio::test]
+    async fn a_timed_out_first_update_ends_after_its_wait() {
+        let timed_out = CommandLog::new("zypper -n patch", "", "", -1, 300).with_flags(false, true);
+        let ran = |taken: &str| vec![timed_out.clone(), leftover_run(taken)];
+        assert_eq!(
+            leftover_findings(ran("2026-01-01T00:03:20Z"), &[(1, INSTALLED)]).await,
+            Vec::<Value>::new()
+        );
+        assert_eq!(
+            leftover_findings(ran("2026-01-01T00:06:01Z"), &[(1, INSTALLED)]).await,
+            leftover_finding(&by_clock(2, "2026-01-01T00:06:01Z", "2026-01-01T00:05:00Z"))
+        );
+    }
+
     /// An unknown mark time is judged only by order. Mutation caught: an
     /// unknown time read as after the prepare, or stopping the order path.
     #[tokio::test]
