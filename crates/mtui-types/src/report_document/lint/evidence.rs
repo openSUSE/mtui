@@ -372,7 +372,7 @@ pub(super) fn added_name<'a>(added: &BTreeMap<&'a str, Vec<&str>>, shown: &str) 
 /// A block's stdout lines and recorded exit code, as a log reference writes
 /// them: stdout, then `[stderr]` and its lines, then the `[exit code …]` or
 /// `[no exit code recorded …]` footer.
-fn block_output(block: &QuotedBlock) -> (Vec<&str>, Option<i64>) {
+pub(super) fn block_output(block: &QuotedBlock) -> (Vec<&str>, Option<i64>) {
     let rest: Vec<&str> = block.body.lines().skip(2).collect();
     let Some((footer, rest)) = rest.split_last() else {
         return (Vec::new(), None);

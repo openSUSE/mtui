@@ -33,6 +33,25 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   read and the text listing does not mention it (#1085). **MCP schema
   note:** no property changes; the `live` description of `updates` names
   the new setting.
+- `report_check` now judges `leftover-vacuous` and
+  `leftover-mark-after-prepare` from the document alone where this
+  session's protocol cannot: on `--source server` (a sealed block
+  included), and on the local copy for a block whose host has no
+  matching log here, as after a restart.
+  The quoted `(log:<host>:<n>)` entry numbers decide. A `--leftover`
+  block is vacuous when its own output holds the `leftover mark:` line
+  of its file before `leftover since the mark`, or the block quoted as
+  entry n-1 of that host does. Its mark is late when the quoted mark run
+  of its file has a higher entry number than a quoted block of that host
+  that patches, or installs a package of the update; such an install
+  counts even from `prepare --installed`, which the protocol does not
+  count, as its quote cannot be told from a plain prepare's. A mark run
+  or install that is not quoted is not guessed at, and the `mark taken`
+  time is not compared. A dry run (`--dry-run`, `-D`) and a block whose
+  quoted exit code is a failure (other than zypper's `102` and `103`)
+  are not a prepare. A block of a host this session's protocol compared
+  is judged from the protocol, as before; one there whose seal broke is
+  only its `log-mismatch`.
 - `openqa_jobs --summary` prints, instead of the job rows, one line per
   result with its count and every job id, e.g. `failed (9): 101, 102, …`,
   and a `still pending` line, so a count and the ids it names come from one
