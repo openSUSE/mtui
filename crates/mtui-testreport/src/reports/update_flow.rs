@@ -13410,6 +13410,73 @@ mod tests {
         );
     }
 
+    /// The rollback inside a failed `update` counts as update host time,
+    /// not cleanup.
+    /// Mutation caught: the rollback marking its own origin (`downgrade`).
+    #[tokio::test]
+    async fn a_failed_updates_rollback_counts_as_update_host_time() {
+        use mtui_types::hostlog::{PhaseSeconds, host_time};
+
+        let cmds = crate::update_workflow::actions::downgrade::downgrader("15", false).unwrap();
+        let probe = {
+            let vars: std::collections::HashMap<&str, &str> =
+                [("packages", "pkg-a")].into_iter().collect();
+            cmds.render_list_command(&vars).unwrap().unwrap()
+        };
+        let downgrade = {
+            let vars: std::collections::HashMap<&str, &str> =
+                [("package", "pkg-a"), ("version", "1.0-1")]
+                    .into_iter()
+                    .collect();
+            cmds.render_command(&vars).unwrap()
+        };
+        let conn = MockConnection::new("h1")
+            .with_default(CommandLog::new("zypper", "pkg-a = 1.0-1\n", "", 104, 3))
+            .with_response(
+                probe,
+                CommandLog::new("zypper", "pkg-a = 1.0-1\n", "", 0, 3),
+            )
+            .with_response(SLES_REPO_ADD, CommandLog::new("", "", "", 0, 3))
+            .with_response(downgrade, CommandLog::new("rollback", "", "", 0, 5));
+        let mut t = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+        t.set_system(
+            System::new(
+                SystemProduct::new("SLES", "15.5", "x86_64"),
+                BTreeSet::new(),
+                false,
+            ),
+            false,
+        );
+        let mut group = HostsGroup::new(vec![t], false);
+        group.mark_origin_all("update");
+        let mut report = crate::reports::SlReport::new(Config::default());
+        seed_rrid_and_package(&mut report);
+
+        let res = report
+            .perform_update(
+                &mut group,
+                UpdateOptions::default().noprepare().allow_removal(),
+                &mut Vec::new(),
+            )
+            .await;
+        assert!(res.is_err(), "check failure surfaces as Err: {res:?}");
+
+        let log = group.get("h1").unwrap().out();
+        let rollback = log
+            .iter()
+            .position(|e| e.command == "rollback")
+            .expect("the rollback ran and was logged");
+        assert_eq!(log.origin_of(rollback), Some("update"));
+        let total: u64 = log.iter().map(|e| e.runtime.unsigned_abs()).sum();
+        assert_eq!(
+            host_time(log),
+            PhaseSeconds {
+                update: total,
+                ..PhaseSeconds::default()
+            }
+        );
+    }
+
     /// A SLES host answering every command cleanly while `alice` holds its
     /// operation lock.
     fn sles_target_held_by_alice(hostname: &str) -> (Target, MockConnection) {
