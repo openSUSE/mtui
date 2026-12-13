@@ -687,7 +687,9 @@ async fn transfer_put(
             // Before `transfer_session`: a refused source takes no lock and
             // transfers nothing.
             let dirs = session.put_dirs().to_vec();
-            let (path, bytes, sha256) = tokio::task::spawn_blocking(move || {
+            let armed = crate::panic_guard::trip_armed();
+            let (path, bytes, sha256) = crate::panic_guard::join_blocking(move || {
+                crate::panic_guard::trip(armed);
                 let path = resolve_put_source(&dirs, &src)?;
                 let bytes = read_put_source(&path, max_input)?;
                 let sha256 = sha256_hex(&bytes);

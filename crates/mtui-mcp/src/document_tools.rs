@@ -889,7 +889,15 @@ async fn write_expanded(
         .map_err(|access| access_refusal(access, &rrid))??;
     drop(guard);
     let saved = match save {
-        Ok(Some(job)) => match tokio::task::spawn_blocking(move || job.run()).await {
+        Ok(Some(job)) => match crate::panic_guard::join_blocking({
+            let armed = crate::panic_guard::trip_armed();
+            move || {
+                crate::panic_guard::trip(armed);
+                job.run()
+            }
+        })
+        .await
+        {
             Ok(done) => done.map(drop).map_err(|e| e.to_string()),
             Err(e) => Err(format!("the save did not finish: {e}")),
         },
@@ -1004,9 +1012,13 @@ async fn read_from_server(
 pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, McpCommandError> {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| refuse(format!("file task failed: {e}")))
+    let armed = crate::panic_guard::trip_armed();
+    crate::panic_guard::join_blocking(move || {
+        crate::panic_guard::trip(armed);
+        f()
+    })
+    .await
+    .map_err(|e| refuse(format!("file task failed: {e}")))
 }
 
 async fn report_files(
