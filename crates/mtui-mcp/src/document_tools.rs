@@ -731,7 +731,8 @@ fn source_arg(kwargs: &Map<String, Value>) -> Result<Source, McpCommandError> {
         None | Some("local") => Ok(Source::Local),
         Some("uncommitted") => Ok(Source::Uncommitted),
         Some(other) => Err(refuse(format!(
-            "`source` must be `local` or `uncommitted` (got {other:?})"
+            "`source` must be `local` or `uncommitted` (got {:?})",
+            one_line(other, Some(64))
         ))),
     }
 }
@@ -1255,9 +1256,12 @@ async fn report_issue_read(
                 "issues": index,
             }));
         };
-        let issue = saved_issues
-            .get(issue_id)
-            .ok_or_else(|| refuse(format!("no issue {issue_id:?} in the saved copy")))?;
+        let issue = saved_issues.get(issue_id).ok_or_else(|| {
+            refuse(format!(
+                "no issue {:?} in the saved copy",
+                one_line(issue_id, Some(QUOTE_LIMIT))
+            ))
+        })?;
         Ok(json!({
             "id": doc.id,
             "issue_id": issue_id,
