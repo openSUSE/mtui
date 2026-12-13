@@ -1101,8 +1101,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   program run in a reproducer are owed as that reproducer's, so a compile
   quoted in another field no longer turns the error into a warning.
 
-- NUL and other C0 controls (all but tab, newline, carriage return) no longer
-  reach TeReGen, which fails every read of a report holding one. The
+- NUL and other C0 controls (all but tab, newline, carriage return) in the
+  report text mtui models no longer reach TeReGen, which fails every read of
+  a report holding one. The
   `report_*_write` tools, `report_field_patch` and the REPL editor refuse a
   write that adds one, naming the field, line and code point (a patched
   field is judged whole, so a patch must take out a control it already
@@ -1113,7 +1114,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   pipeline-owned text no mtui write can change, a
   `pipeline-control-character` warning to report to TeReGen (commit and
   approve are not blocked by it); a bug you filed is named once, by its
-  `new_issues` pointer. Ownership follows the report's sections rather than
+  `new_issues` pointer. An unknown key under `testing` or `testing.openqa`
+  is kept in the document and checked like its section; any other unknown
+  key, which `commit` grafts back as TeReGen served it, is not checked.
+  Ownership follows the report's sections rather than
   who wrote the text: pipeline pre-filled text in a tester-writable section
   (such as `testing.openqa` or `review`) still counts as tester text,
   refused and fixed with a section write that drops it. A `{{log:}}` block

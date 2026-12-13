@@ -1258,7 +1258,10 @@ and nothing is written there.
   and a short name without a dot matches the full name it begins),
   `pipeline-control-character` (the same in pipeline-owned text, such as
   `update` or an issue title, which no mtui write changes: report it to
-  TeReGen; it blocks neither `commit` nor `approve`). Rows and
+  TeReGen; it blocks neither `commit` nor `approve`; an unknown key under
+  `testing` or `testing.openqa` is kept in the document and checked like
+  its section, while any other unknown key, which `commit` grafts back as
+  TeReGen served it, is not checked). Rows and
   names are read, not judged: a mention in any comment accounts for the
   host. The `server` copy cannot see those logs, so with `source: "server"`
   on the manual workflow the reply lists `host-unaccounted` in
