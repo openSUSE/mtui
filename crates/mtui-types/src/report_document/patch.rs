@@ -10,6 +10,7 @@ use thiserror::Error;
 
 use super::lint::block_spans;
 use super::sections::SectionWriteError;
+use crate::sanitize::{POINTER_LIMIT, QUOTE_LIMIT, one_line};
 
 /// How many match lines a count refusal lists.
 const LINES_LISTED: usize = 10;
@@ -86,12 +87,13 @@ pub enum PatchError {
     EmptyOld,
     #[error("old_text and new_text are equal; nothing to change")]
     Unchanged,
-    #[error("{pointer} holds no text to patch; set it with report_field_write")]
+    #[error("{} holds no text to patch; set it with report_field_write", ptr(.pointer))]
     NotText { pointer: String },
     #[error(
-        "old_text does not occur in {pointer} ({bytes} bytes, {lines} lines); nothing was \
+        "old_text does not occur in {} ({bytes} bytes, {lines} lines); nothing was \
          changed. It must match byte for byte, spaces and line ends included: read the lines \
-         again with report_field_read"
+         again with report_field_read",
+        ptr(.pointer)
     )]
     NotFound {
         pointer: String,
@@ -99,9 +101,10 @@ pub enum PatchError {
         lines: usize,
     },
     #[error(
-        "old_text occurs {found} times in {pointer}, at lines {}, not {expected}; nothing was \
+        "old_text occurs {found} times in {}, at lines {}, not {expected}; nothing was \
          changed. Add surrounding text until it is unique, or set expected_occurrences to \
          {found} to replace every one",
+        ptr(.pointer),
         listed(.lines)
     )]
     TextCount {
@@ -111,9 +114,11 @@ pub enum PatchError {
         lines: Vec<usize>,
     },
     #[error(
-        "{pointer} quotes block {block} {found} times, at lines {}, not {expected}; nothing was \
+        "{} quotes block {} {found} times, at lines {}, not {expected}; nothing was \
          changed. Name one with old_text and surrounding text, or set expected_occurrences to \
          {found} to replace every one",
+        ptr(.pointer),
+        one_line(.block, Some(QUOTE_LIMIT)),
         listed(.lines)
     )]
     BlockCount {
@@ -124,8 +129,9 @@ pub enum PatchError {
         lines: Vec<usize>,
     },
     #[error(
-        "the patched {pointer} would be {} bytes, over the {limit}-byte limit ([mcp] \
+        "the patched {} would be {} bytes, over the {limit}-byte limit ([mcp] \
          max_input_bytes); nothing was changed",
+        ptr(.pointer),
         size.map_or_else(|| format!("more than {}", usize::MAX), |n| n.to_string())
     )]
     TooLarge {
@@ -136,7 +142,12 @@ pub enum PatchError {
     },
     #[error("old_block must be <host>:<n>, as the block's header names it (log:<host>:<n>)")]
     BadBlock,
-    #[error("{pointer} quotes no block of {host} entry {entry}; it quotes: {}", quoted_list(.quoted))]
+    #[error(
+        "{} quotes no block of {} entry {entry}; it quotes: {}",
+        ptr(.pointer),
+        one_line(.host, Some(QUOTE_LIMIT)),
+        quoted_list(.quoted)
+    )]
     NoBlock {
         pointer: String,
         host: String,
@@ -159,17 +170,21 @@ fn listed(lines: &[usize]) -> String {
     out.join(", ")
 }
 
+fn ptr(pointer: &str) -> String {
+    one_line(pointer, Some(POINTER_LIMIT))
+}
+
 fn quoted_list(quoted: &[String]) -> String {
     if quoted.is_empty() {
         return "none".to_owned();
     }
-    let mut out: Vec<&str> = quoted
+    let mut out: Vec<String> = quoted
         .iter()
         .take(BLOCKS_LISTED)
-        .map(String::as_str)
+        .map(|name| one_line(name, Some(QUOTE_LIMIT)))
         .collect();
     if quoted.len() > BLOCKS_LISTED {
-        out.push("…");
+        out.push("…".to_owned());
     }
     out.join(", ")
 }
@@ -730,5 +745,92 @@ mod tests {
         let out = patch(&stored, Selector::Text("x\n"), "z\n", 2);
         assert_eq!(out.blocks_removed, ["h1:1", "h2:2"]);
         assert_eq!(out.blocks_added, ["h1:1", "h2:2"]);
+    }
+
+    /// One line, no terminal control, and bounded however long the input.
+    fn assert_clean(msg: &str) {
+        assert!(!msg.contains(['\u{1b}', '\n', '\r']), "{msg:?}");
+        assert!(msg.chars().count() < 800, "{}", msg.chars().count());
+    }
+
+    /// Mutation caught: the host, a listed name or the pointer echoed raw.
+    #[test]
+    fn client_and_stored_names_are_echoed_on_one_bounded_line() {
+        let hostile = format!("evil\u{1b}[2J\n{}", "h".repeat(5000));
+        let stored = block("h\u{1b}[31mred", 1, "```", "");
+        let pointer = format!("/issues/\u{1b}]52;c;x\u{7}\n{}/comment", "p".repeat(5000));
+        let msg = apply(
+            &pointer,
+            &stored,
+            Selector::Block {
+                host: &hostile,
+                entry: 1,
+            },
+            "",
+            1,
+            Seams::default(),
+            0,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_clean(&msg);
+        assert!(msg.contains("quotes no block of evil"), "{msg}");
+        assert!(msg.ends_with("it quotes: hred:1"), "{msg}");
+
+        let both = format!("{stored}\n{stored}");
+        let msg = apply(
+            &pointer,
+            &both,
+            Selector::Block {
+                host: "h\u{1b}[31mred",
+                entry: 1,
+            },
+            "",
+            1,
+            Seams::default(),
+            0,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_clean(&msg);
+        assert!(msg.contains("quotes block hred:1 2 times"), "{msg}");
+
+        for err in [
+            apply(
+                &pointer,
+                "a",
+                Selector::Text("b"),
+                "c",
+                1,
+                Seams::default(),
+                0,
+            )
+            .unwrap_err(),
+            apply(
+                &pointer,
+                "aa",
+                Selector::Text("a"),
+                "c",
+                1,
+                Seams::default(),
+                0,
+            )
+            .unwrap_err(),
+            apply(
+                &pointer,
+                "aa",
+                Selector::Text("a"),
+                "ccc",
+                2,
+                Seams::default(),
+                3,
+            )
+            .unwrap_err(),
+            PatchError::NotText {
+                pointer: pointer.clone(),
+            },
+        ] {
+            assert_clean(&err.to_string());
+        }
     }
 }

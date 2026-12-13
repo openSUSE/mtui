@@ -4268,3 +4268,32 @@ async fn a_patch_that_cannot_be_saved_says_so() {
     );
     assert_eq!(out["dirty"], true);
 }
+
+/// Mutation caught: a patch refusal echoing the client's host or pointer raw.
+#[tokio::test]
+async fn patch_refusals_echo_client_text_on_one_bounded_line() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    set_field(&session, REGRESSION, "text").await;
+    let host = format!("evil\u{1b}[2J\n{}", long());
+    let msg = refusal(
+        &session,
+        "report_field_patch",
+        json!({"pointer": REGRESSION, "old_block": format!("{host}:1"), "new_text": ""}),
+    )
+    .await;
+    assert!(msg.contains("quotes no block of evil"), "{msg}");
+    assert_bounded(&msg);
+
+    let pointer = format!("/issues/\u{1b}]52;c;x\u{7}\n{}/comment", long());
+    let msg = refusal(
+        &session,
+        "report_field_patch",
+        json!({"pointer": pointer, "old_text": "a", "new_text": "b"}),
+    )
+    .await;
+    assert!(
+        msg.ends_with("holds no text to patch; set it with report_field_write"),
+        "{msg}"
+    );
+    assert_bounded(&msg);
+}
