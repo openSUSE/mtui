@@ -631,6 +631,23 @@ mod tests {
         }
     }
 
+    /// A fan-out probe that runs one command on every host of each template.
+    struct RunningFanout;
+
+    #[async_trait]
+    impl Command for RunningFanout {
+        fn name(&self) -> &'static str {
+            "running_fanout_probe"
+        }
+        fn scope(&self) -> Scope {
+            Scope::Fanout
+        }
+        async fn call(&self, session: &mut Session, _args: &ArgMatches) -> CommandResult {
+            session.targets_mut().run("probe").await;
+            Ok(())
+        }
+    }
+
     /// A fan-out probe whose body fails with text that holds a newline, as a
     /// `CommandError` carrying sanitised server text may.
     struct FailingFanout;
@@ -933,6 +950,39 @@ mod tests {
             seen.lock().expect("probe mutex").as_slice(),
             [OTHER.to_owned()]
         );
+    }
+
+    /// Mutation caught: the fan-out loop not saving after each template's
+    /// body, or a later save writing an entry again.
+    #[tokio::test]
+    async fn fanout_keeps_each_templates_log_in_its_own_file() {
+        const OTHER: &str = "SUSE:Maintenance:2:2";
+        let store = tempfile::tempdir().unwrap();
+        let (mut session, _buf) = session_with_hosts(RRID, &["h1"], "ok");
+        session
+            .templates
+            .add(crate::commands::testkit::fake_report(OTHER, &["h2"], "ok"));
+        session.config.command_log_dir = Some(store.path().to_path_buf());
+        let cmd = RunningFanout;
+        let args = crate::commands::testkit::matches(&cmd, &[]);
+        cmd.run(&mut session, &args).await.unwrap();
+        cmd.run(&mut session, &args).await.unwrap();
+
+        for (rrid, host) in [(RRID, "h1"), (OTHER, "h2")] {
+            let text = std::fs::read_to_string(store.path().join(format!("{rrid}.jsonl")))
+                .unwrap_or_default();
+            let rows: Vec<(String, u64)> = text
+                .lines()
+                .map(|l| {
+                    let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                    (
+                        v["host"].as_str().unwrap().to_owned(),
+                        v["n"].as_u64().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(rows, [(host.to_owned(), 1), (host.to_owned(), 2)], "{rrid}");
+        }
     }
 
     /// The refusal is reached *before* the host-less skip, not after it.
