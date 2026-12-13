@@ -57,6 +57,9 @@ pub trait Connection: Send + Sync {
     /// underlying transport, so a [`Target`](crate) and its
     /// [`TargetLock`](crate::TargetLock) can each own one while keeping the
     /// single-connection-per-host contract.
+    ///
+    /// A redial by any handle serves them all. [`close`](Self::close) on the
+    /// clone only releases that handle; the original ends the transport.
     fn clone_box(&self) -> Box<dyn Connection>;
 
     /// Runs a command over the channel, blocking until it terminates.
