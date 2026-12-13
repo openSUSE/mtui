@@ -240,8 +240,7 @@ fn platform_arch(arch: &str) -> Option<&str> {
 /// Every architecture a target or build log row names that no test platform
 /// lists, by architecture. None when the document has no test platform, or
 /// every binary its targets carry is `noarch`.
-#[must_use]
-pub fn unlisted_arches(doc: &ReportDocument) -> Vec<UnlistedArch> {
+fn unlisted_arches(doc: &ReportDocument) -> Vec<UnlistedArch> {
     let install = &doc.install;
     let mut binaries = install
         .targets
@@ -314,14 +313,15 @@ pub fn unlisted_arches(doc: &ReportDocument) -> Vec<UnlistedArch> {
     found.into_values().collect()
 }
 
-/// `arch-not-in-template`: an [`unlisted_arches`] architecture no install
-/// check row ran on and no `Not on host:` line states.
-pub(super) fn arch_rules(
-    doc: &ReportDocument,
-    fields: &[Field],
-    tested: &BTreeSet<Slot>,
-    out: &mut Vec<Finding>,
-) {
+/// Every architecture a target or build log row names that no test platform
+/// lists, no install check row ran on and no `Not on host:` line states: what
+/// `arch-not-in-template` reports, and what a note about the template prints.
+#[must_use]
+pub fn uncovered_arches(doc: &ReportDocument) -> Vec<UnlistedArch> {
+    uncovered(doc, &super::fields(doc), &Slot::tested(doc))
+}
+
+fn uncovered(doc: &ReportDocument, fields: &[Field], tested: &BTreeSet<Slot>) -> Vec<UnlistedArch> {
     let covered: BTreeSet<String> = tested
         .iter()
         .map(|s| s.arch.clone())
@@ -333,14 +333,25 @@ pub(super) fn arch_rules(
         )
         .filter_map(|a| platform_arch(&a).map(str::to_owned))
         .collect();
-    for unlisted in unlisted_arches(doc) {
-        if !covered.contains(&unlisted.arch) {
-            out.push(Finding::new(
-                FindingCode::ArchNotInTemplate,
-                unlisted.pointer.clone(),
-                unlisted.message(),
-            ));
-        }
+    unlisted_arches(doc)
+        .into_iter()
+        .filter(|u| !covered.contains(&u.arch))
+        .collect()
+}
+
+/// `arch-not-in-template`: each [`uncovered_arches`] architecture.
+pub(super) fn arch_rules(
+    doc: &ReportDocument,
+    fields: &[Field],
+    tested: &BTreeSet<Slot>,
+    out: &mut Vec<Finding>,
+) {
+    for unlisted in uncovered(doc, fields, tested) {
+        out.push(Finding::new(
+            FindingCode::ArchNotInTemplate,
+            unlisted.pointer.clone(),
+            unlisted.message(),
+        ));
     }
 }
 

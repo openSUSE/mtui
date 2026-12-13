@@ -934,12 +934,11 @@ pub fn unloaded_rrid(raw: &str) -> Result<mtui_types::RequestReviewID, String> {
 
 pub use mtui_types::sanitize::one_line;
 
-/// The architectures the build composes that `doc`'s test platforms omit,
-/// one line each.
+/// The `arch-not-in-template` findings of `doc`, one bounded line each.
 pub(crate) fn arch_notes(doc: &mtui_types::report_document::ReportDocument) -> Vec<String> {
-    mtui_types::report_document::lint::unlisted_arches(doc)
+    mtui_types::report_document::lint::uncovered_arches(doc)
         .iter()
-        .map(|a| one_line(&a.message(), None))
+        .map(|a| one_line(&a.message(), Some(crate::review::TEXT_LIMIT)))
         .collect()
 }
 
@@ -2102,5 +2101,83 @@ mod tests {
             3,
             "three entries need no count"
         );
+    }
+
+    mod arch_notes {
+        use super::super::arch_notes;
+        use crate::review::TEXT_LIMIT;
+        use mtui_types::report_document::ReportDocument;
+        use mtui_types::sanitize::TRUNCATION_MARK;
+        use serde_json::{Value, json};
+
+        /// The maximal fixture, its build log carrying a row on `arch`.
+        fn built_on(package: &str, arch: &str) -> Value {
+            let mut v: Value = serde_json::from_str(mtui_types::fixtures::MAXIMAL).unwrap();
+            v["review"]["build_log"]["results"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"package": package, "arch": arch, "result": "passed"}));
+            v
+        }
+
+        fn notes(v: &Value) -> Vec<String> {
+            let doc: ReportDocument = v.to_string().parse().unwrap();
+            arch_notes(&doc)
+        }
+
+        fn add_check_on(v: &mut Value, arch: &str) {
+            let mut row = v["testing"]["install"]["checks"][0].clone();
+            row["target"]["arch"] = json!(arch);
+            v["testing"]["install"]["checks"]
+                .as_array_mut()
+                .unwrap()
+                .push(row);
+        }
+
+        #[test]
+        fn a_check_row_or_gap_line_clears_the_note_as_it_clears_the_finding() {
+            let v = built_on("examplepkg", "s390x");
+            assert_eq!(notes(&v).len(), 1, "{:?}", notes(&v));
+            let mut ran = v.clone();
+            add_check_on(&mut ran, "s390x");
+            assert_eq!(notes(&ran), Vec::<String>::new());
+            let mut stated = v;
+            stated["testing"]["install"]["comment"] =
+                json!("Not on host: SLES 15-SP7 s390x — no host; cover: none");
+            assert_eq!(notes(&stated), Vec::<String>::new());
+        }
+
+        #[test]
+        fn an_i686_check_row_clears_x86_64() {
+            let mut v: Value = serde_json::from_str(mtui_types::fixtures::MAXIMAL).unwrap();
+            v["install"]["test_platforms"][0]["archs"] = json!(["aarch64"]);
+            v["install"]["targets"][0]["arch"] = json!("aarch64");
+            let mut row = v["testing"]["install"]["checks"][0].clone();
+            row["target"]["arch"] = json!("aarch64");
+            v["testing"]["install"]["checks"] = json!([row.clone()]);
+            assert_eq!(notes(&v).len(), 1, "the build log's x86_64 row");
+            row["target"]["arch"] = json!("i686");
+            v["testing"]["install"]["checks"] = json!([row]);
+            assert_eq!(notes(&v), Vec::<String>::new());
+        }
+
+        #[test]
+        fn a_note_is_one_bounded_line_without_escapes() {
+            let package = format!("pkg\u{1b}]52;c;ZXZpbA==\u{7}\nnext{}", "x".repeat(5000));
+            let v = built_on(&package, "s3\u{1b}]52;c;eA==\u{7}\n90x");
+            let notes = notes(&v);
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            let note = &notes[0];
+            assert!(!note.contains(['\u{1b}', '\n', '\u{7}']), "{note:?}");
+            assert!(
+                note.starts_with("s3 90x: review.build_log has rows for pkg next"),
+                "{note:?}"
+            );
+            assert!(
+                note.chars().count() <= TEXT_LIMIT + TRUNCATION_MARK.chars().count(),
+                "{}",
+                note.chars().count()
+            );
+        }
     }
 }
