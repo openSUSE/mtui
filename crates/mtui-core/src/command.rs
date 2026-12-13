@@ -265,10 +265,7 @@ pub trait Command: Send + Sync {
                 session.targets_mut().mark_origin_all(self.name());
             }
             let out = self.call(session, args).await;
-            // A repointing body moved the pointer, not the guard; it ran nothing.
-            if !self.repoints_active() {
-                session.unsaved_logs(target_rrid).write().await;
-            }
+            session.unsaved_logs(target_rrid).write().await;
             restore_active(session, restore);
             return out;
         }

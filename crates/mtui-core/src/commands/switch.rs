@@ -162,8 +162,8 @@ mod tests {
     }
 
     /// Both reports' hosts ran something, so any save after `switch` writes a
-    /// file. Mutation caught: the driver saving the moved pointer's
-    /// `SUSE:Maintenance:2:2` instead of the dispatched `target_rrid`.
+    /// file. Mutation caught: the driver saving the moved pointer instead of
+    /// `target_rrid`, which writes the guard's 1:1 log as 2:2's.
     #[tokio::test]
     async fn switch_through_run_keeps_each_log_under_its_own_template() {
         let store = tempfile::tempdir().unwrap();
@@ -176,10 +176,12 @@ mod tests {
         session.config.command_log_dir = Some(store.path().to_path_buf());
         let args = matches(&Switch, &["SUSE:Maintenance:2:2"]);
         Switch.run(&mut session, &args).await.unwrap();
-        assert!(
-            !store.path().join("SUSE:Maintenance:2:2.jsonl").exists(),
-            "a log was saved under the moved pointer"
-        );
+        for rrid in ["SUSE:Maintenance:1:1", "SUSE:Maintenance:2:2"] {
+            assert!(
+                !store.path().join(format!("{rrid}.jsonl")).exists(),
+                "switch saved {rrid}'s log"
+            );
+        }
     }
 
     #[tokio::test]
