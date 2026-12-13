@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
+use crate::document_tools::uint_arg;
 use crate::provider::SessionRegistry;
 use crate::session::{JobState, McpCommandError, McpSession, SessionKind};
 use crate::tool_args::{opt_str, refuse, reject_unknown_for, schema};
@@ -198,8 +199,8 @@ fn call_log(
     Ok(session.call_log_view(
         template,
         summary || template.is_none(),
-        offset,
-        limit as usize,
+        offset as u64,
+        limit,
     ))
 }
 
@@ -209,18 +210,6 @@ fn bool_arg(kwargs: &Map<String, Value>, key: &str) -> Result<bool, McpCommandEr
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(b)) => Ok(*b),
         Some(other) => Err(refuse(format!("{key} must be a boolean, got {other}"))),
-    }
-}
-
-/// `None` when absent/null; refuses anything but an integer.
-fn uint_arg(kwargs: &Map<String, Value>, key: &str) -> Result<Option<u64>, McpCommandError> {
-    match kwargs.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => n
-            .as_u64()
-            .map(Some)
-            .ok_or_else(|| refuse(format!("{key} must be an integer, got {n}"))),
-        Some(other) => Err(refuse(format!("{key} must be an integer, got {other}"))),
     }
 }
 
@@ -477,7 +466,7 @@ mod tests {
         for (kwargs, complaint) in [
             (json!({"bogus": 1}), "unknown argument(s): bogus"),
             (json!({"summary": "yes"}), "summary must be a boolean"),
-            (json!({"offset": -1}), "offset must be an integer"),
+            (json!({"offset": -1}), "offset must be >= 0 (got -1)"),
             (json!({"limit": 0}), "limit must be 1..=1000"),
             (json!({"limit": 1001}), "limit must be 1..=1000"),
         ] {
