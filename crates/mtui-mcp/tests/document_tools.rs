@@ -3453,6 +3453,61 @@ async fn an_over_budget_saved_section_is_cut_not_elided() {
 }
 
 #[tokio::test]
+async fn an_over_budget_saved_issue_is_cut_not_elided() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = loaded_capped(2_000).await;
+    let mut saved = saved_passed(&session, "\"older\"").await;
+    let mut issue = saved
+        .document
+        .section(mtui_types::report_document::Section::Issues)
+        .unwrap()["bnc#1276308"]
+        .clone();
+    issue["comment"] = json!("x".repeat(10_000));
+    saved.document = saved.document.with_issue("bnc#1276308", issue).unwrap();
+    waiting(&session, &tmp.path().join("saved"), Ok(saved), false).await;
+
+    let read = call(
+        &session,
+        "report_issue_read",
+        json!({"issue_id": "bnc#1276308", "source": "uncommitted"}),
+    )
+    .await;
+
+    assert_eq!(read["truncated"], true, "{read}");
+    assert!(read["content"].is_string(), "{read}");
+    assert!(read.get("elided").is_none(), "{read}");
+}
+
+/// A client's `source` or `issue_id` comes back cleaned and bounded.
+#[tokio::test]
+async fn refusals_echo_client_text_cleaned_and_bounded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = loaded_in(tmp.path()).await;
+    let saved = saved_passed(&session, "\"older\"").await;
+    waiting(&session, &tmp.path().join("saved"), Ok(saved), false).await;
+
+    for bad in ["a".repeat(5_000), "\u{1b}[31mred\u{1b}[0m".to_owned()] {
+        let msg = refusal(
+            &session,
+            "report_section_read",
+            json!({"section": "verdict", "source": bad}),
+        )
+        .await;
+        assert!(msg.len() < 200, "{} bytes: {msg:.200}", msg.len());
+        assert!(!msg.contains("1b") && !msg.contains("[31m"), "{msg:.200}");
+
+        let msg = refusal(
+            &session,
+            "report_issue_read",
+            json!({"issue_id": bad, "source": "uncommitted"}),
+        )
+        .await;
+        assert!(msg.len() < 200, "{} bytes: {msg:.200}", msg.len());
+        assert!(!msg.contains("1b") && !msg.contains("[31m"), "{msg:.200}");
+    }
+}
+
+#[tokio::test]
 async fn field_pages_concatenate_to_the_stored_text() {
     let session = loaded_capped(100_000).await;
     let mut text: String = (0..9000)
