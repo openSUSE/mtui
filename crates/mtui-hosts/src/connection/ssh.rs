@@ -33,7 +33,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -372,6 +372,40 @@ struct Resolved {
     identity_files: Vec<PathBuf>,
 }
 
+/// The SSH session of one host, shared by a connection and every
+/// [`clone_box`](Connection::clone_box) of it, so a target and its locks cost one
+/// handshake rather than one each.
+///
+/// Only `redial` is held across an `.await`, and for as long as a redial runs:
+/// after a reboot that is the whole reconnect budget, during which an operation
+/// on another handle waits its turn. Nothing runs lock operations during that
+/// window, so it is not worth a second dial path.
+#[derive(Default)]
+struct Shared {
+    /// Never held across an `.await`.
+    live: Mutex<Live>,
+    /// Admits one redial at a time; the others find the session it installed.
+    redial: tokio::sync::Mutex<()>,
+    /// Admits one SFTP subsystem open at a time, for the same reason.
+    subsystem: tokio::sync::Mutex<()>,
+}
+
+/// What belongs to one SSH session and is dropped with it.
+#[derive(Default)]
+struct Live {
+    handle: Option<Arc<Handle<ClientHandler>>>,
+    /// The SFTP subsystem, opened lazily and reused across every `sftp_*` verb
+    /// instead of one channel+handshake per call. `RusshSftpSession` routes
+    /// request/reply by atomically allocated id, so concurrent verbs (e.g.
+    /// `sftp_get_folder`'s fan-out) safely share one `Arc` clone each. Cleared
+    /// with the session and by
+    /// [`invalidate_sftp_if_fatal`](SshConnection::invalidate_sftp_if_fatal), so
+    /// the next call re-handshakes rather than reusing a dead session.
+    sftp: Option<Arc<RusshSftpSession>>,
+    /// The login's numeric uid, read once per SSH session for uploads.
+    upload_uid: Option<u32>,
+}
+
 /// One russh-backed SSH/SFTP connection to a single host.
 ///
 /// Holds the live russh [`Handle`] plus the parameters needed to re-establish
@@ -387,7 +421,10 @@ pub struct SshConnection {
     /// WAN/VPN refhost needs the handshake and the SFTP round trip raised
     /// together, so one key covers both.
     connect_timeout: CommandTimeout,
-    handle: Option<Handle<ClientHandler>>,
+    shared: Arc<Shared>,
+    /// Whether this handle may tear the shared session down: the connection that
+    /// dialled it, not a [`clone_box`](Connection::clone_box) handle.
+    owns_transport: bool,
     /// Whether a TTY-backed user can answer the command-timeout prompt. `false`
     /// (the default, and always under `mtui-mcp`) makes a no-output timeout
     /// abort instead of asking.
@@ -408,18 +445,6 @@ pub struct SshConnection {
     /// Fixed redial interval after the `reconnect_backoff_base` sleep (config
     /// `reboot_poll_interval`); `None` keeps the growing backoff.
     reboot_poll: Option<Duration>,
-    /// The SFTP subsystem, opened lazily and reused across every `sftp_*` verb
-    /// instead of one channel+handshake per call. `RusshSftpSession` routes
-    /// request/reply by atomically allocated id, so concurrent verbs (e.g.
-    /// `sftp_get_folder`'s fan-out) safely share one `Arc` clone each. Cleared
-    /// by [`close`](Connection::close), a successful
-    /// [`reconnect`](Connection::reconnect), and
-    /// [`invalidate_sftp_if_fatal`](Self::invalidate_sftp_if_fatal), so the next
-    /// call re-handshakes rather than reusing a dead session.
-    sftp: Option<Arc<RusshSftpSession>>,
-    /// The login's numeric uid, read once per SSH session for uploads. Cleared
-    /// wherever the session handle changes.
-    upload_uid: Option<u32>,
     /// Applied on the next [`establish`], so a connect and every reconnect
     /// agree on the same liveness behaviour.
     transport: TransportTimers,
@@ -431,7 +456,7 @@ impl std::fmt::Debug for SshConnection {
             .field("hostname", &self.hostname)
             .field("port", &self.resolved.port)
             .field("user", &self.resolved.user)
-            .field("connected", &self.handle.is_some())
+            .field("connected", &self.live().handle.is_some())
             .finish()
     }
 }
@@ -535,14 +560,19 @@ impl SshConnection {
             policy,
             timeout,
             connect_timeout,
-            handle: Some(handle),
+            shared: Arc::new(Shared {
+                live: Mutex::new(Live {
+                    handle: Some(Arc::new(handle)),
+                    ..Live::default()
+                }),
+                ..Shared::default()
+            }),
+            owns_transport: true,
             is_repl: false,
             timeout_prompt: None,
             known_hosts,
             reconnect_backoff_base: Duration::from_secs(10),
             reboot_poll: None,
-            sftp: None,
-            upload_uid: None,
             transport,
         })
     }
@@ -601,12 +631,22 @@ impl SshConnection {
         self
     }
 
+    fn live(&self) -> MutexGuard<'_, Live> {
+        self.shared
+            .live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Returns the live handle or a [`HostError::Transport`] "not connected".
-    fn handle(&self) -> Result<&Handle<ClientHandler>> {
-        self.handle.as_ref().ok_or_else(|| HostError::Transport {
-            host: self.hostname.clone(),
-            reason: "not connected".to_owned(),
-        })
+    fn handle(&self) -> Result<Arc<Handle<ClientHandler>>> {
+        self.live()
+            .handle
+            .clone()
+            .ok_or_else(|| HostError::Transport {
+                host: self.hostname.clone(),
+                reason: "not connected".to_owned(),
+            })
     }
 
     /// Returns the cached SFTP subsystem, opening one only when the cache is
@@ -625,19 +665,33 @@ impl SshConnection {
         if !self.is_active() {
             self.reconnect(0, false).await?;
         }
-        if let Some(cached) = &self.sftp {
-            return Ok(Arc::clone(cached));
+        if let Some(cached) = self.live().sftp.clone() {
+            return Ok(cached);
         }
+        let shared = Arc::clone(&self.shared);
+        let _opening = shared.subsystem.lock().await;
+        if let Some(cached) = self.live().sftp.clone() {
+            return Ok(cached);
+        }
+        let handle = self.handle()?;
         let session = self
             .within_connect_timeout(async {
-                let channel = self.open_subsystem_channel().await?;
+                let channel = self.open_subsystem_channel(&handle).await?;
                 RusshSftpSession::new_with_config(channel.into_stream(), self.sftp_config())
                     .await
                     .map_err(|e| sftp_err_for(&self.hostname, e))
             })
             .await?;
         let session = Arc::new(session);
-        self.sftp = Some(Arc::clone(&session));
+        let mut live = self.live();
+        // A session opened on a handle another clone has since replaced is dead.
+        if live
+            .handle
+            .as_ref()
+            .is_some_and(|h| Arc::ptr_eq(h, &handle))
+        {
+            live.sftp = Some(Arc::clone(&session));
+        }
         Ok(session)
     }
 
@@ -658,6 +712,16 @@ impl SshConnection {
                 host: self.hostname.clone(),
                 reason: "sftp subsystem handshake timed out".to_owned(),
             })?
+    }
+
+    /// Ends the shared SSH session for every handle riding it.
+    async fn teardown(&self) {
+        let old = std::mem::take(&mut *self.live());
+        if let Some(handle) = old.handle {
+            let _ = handle
+                .disconnect(russh::Disconnect::ByApplication, "", "")
+                .await;
+        }
     }
 
     /// Opens a session channel, reconnecting and retrying on a lost link.
@@ -684,9 +748,11 @@ impl SshConnection {
     }
 
     /// Opens a session channel with the `sftp` subsystem requested on it.
-    async fn open_subsystem_channel(&self) -> Result<russh::Channel<russh::client::Msg>> {
-        let channel = self
-            .handle()?
+    async fn open_subsystem_channel(
+        &self,
+        handle: &Handle<ClientHandler>,
+    ) -> Result<russh::Channel<russh::client::Msg>> {
+        let channel = handle
             .channel_open_session()
             .await
             .map_err(|e| sftp_err_for(&self.hostname, e))?;
@@ -701,7 +767,8 @@ impl SshConnection {
     /// verbs the cached high-level session cannot send. The caller bounds it
     /// like [`sftp`](Self::sftp)'s open.
     async fn open_raw_sftp_subsystem(&self) -> Result<(RawSftpSession, Version)> {
-        let channel = self.open_subsystem_channel().await?;
+        let handle = self.handle()?;
+        let channel = self.open_subsystem_channel(&handle).await?;
         let raw = RawSftpSession::new_with_config(channel.into_stream(), self.sftp_config());
         let version = raw
             .init()
@@ -713,7 +780,7 @@ impl SshConnection {
     /// The numeric id of the login, from a fixed `id -u`, for judging who owns
     /// the directories an upload passes through.
     async fn upload_uid(&mut self, remote: &Path) -> Result<u32> {
-        if let Some(uid) = self.upload_uid {
+        if let Some(uid) = self.live().upload_uid {
             return Ok(uid);
         }
         let log = self.run("id -u").await?;
@@ -724,7 +791,7 @@ impl SshConnection {
                 reason,
             }
         })?;
-        self.upload_uid = Some(uid);
+        self.live().upload_uid = Some(uid);
         Ok(uid)
     }
 
@@ -741,7 +808,7 @@ impl SshConnection {
             err,
             HostError::SftpTimeout { .. } | HostError::Transport { .. }
         ) {
-            self.sftp = None;
+            self.live().sftp = None;
         }
     }
 
@@ -808,7 +875,7 @@ impl SshConnection {
         ReqFut: Future<Output = std::result::Result<T, russh_sftp::client::error::Error>>,
     {
         let path = path.to_string_lossy().to_string();
-        let from_cache = self.sftp.is_some();
+        let from_cache = self.live().sftp.is_some();
         let sftp = self.sftp().await?;
         let e = match req(Arc::clone(&sftp), path.clone()).await {
             Ok(v) => return Ok((sftp, v)),
@@ -816,7 +883,7 @@ impl SshConnection {
         };
         let fatal = is_session_fatal(&e);
         if fatal {
-            self.sftp = None;
+            self.live().sftp = None;
         }
         let replayable = replay == FirstRequestReplay::Repeatable || is_never_sent(&e);
         if !(from_cache && fatal && replayable) {
@@ -831,7 +898,7 @@ impl SshConnection {
             Ok(v) => Ok((sftp, v)),
             Err(e) => {
                 if is_session_fatal(&e) {
-                    self.sftp = None;
+                    self.live().sftp = None;
                 }
                 Err(map_err(self, e))
             }
@@ -1538,27 +1605,21 @@ impl Connection for SshConnection {
     }
 
     fn clone_box(&self) -> Box<dyn Connection> {
-        // russh 0.62's `Handle` is neither `Clone` nor shareable across the
-        // reconnect-swap `reconnect`/`close` perform, so only the connection
-        // *identity* is cloned; the clone's first SFTP op opens its own
-        // subsystem via `sftp()`'s reconnect-if-inactive path. A `TargetLock`
-        // built from the clone therefore costs one extra channel on its (rare)
-        // force-unlock path. The mock shares state via `Arc`, so offline unit
-        // tests still observe the lock's SFTP ops.
+        // The clone rides the SSH session of `self`, wherever either redials it;
+        // only its own settings (timeouts, prompt, reboot pacing) are copied.
         Box::new(Self {
             hostname: self.hostname.clone(),
             resolved: self.resolved.clone(),
             policy: self.policy,
             timeout: self.timeout,
             connect_timeout: self.connect_timeout,
-            handle: None,
+            shared: Arc::clone(&self.shared),
+            owns_transport: false,
             is_repl: self.is_repl,
             timeout_prompt: self.timeout_prompt.clone(),
             known_hosts: self.known_hosts.clone(),
             reconnect_backoff_base: self.reconnect_backoff_base,
             reboot_poll: self.reboot_poll,
-            sftp: None,
-            upload_uid: None,
             transport: self.transport,
         })
     }
@@ -1689,7 +1750,7 @@ impl Connection for SshConnection {
     }
 
     fn is_active(&self) -> bool {
-        self.handle.as_ref().is_some_and(|h| !h.is_closed())
+        self.live().handle.as_ref().is_some_and(|h| !h.is_closed())
     }
 
     fn set_command_timeout(&mut self, timeout: CommandTimeout) {
@@ -1697,13 +1758,8 @@ impl Connection for SshConnection {
     }
 
     async fn close(&mut self) -> Result<()> {
-        // Dropping the last `Arc` ends russh-sftp's `run()` task.
-        self.sftp = None;
-        self.upload_uid = None;
-        if let Some(handle) = self.handle.take() {
-            let _ = handle
-                .disconnect(russh::Disconnect::ByApplication, "", "")
-                .await;
+        if self.owns_transport {
+            self.teardown().await;
         }
         Ok(())
     }
@@ -1712,9 +1768,14 @@ impl Connection for SshConnection {
         if self.is_active() {
             return Ok(());
         }
-        // A new SSH session invalidates any subsystem cached on the old one.
-        self.sftp = None;
-        self.upload_uid = None;
+        let shared = Arc::clone(&self.shared);
+        let _redial = shared.redial.lock().await;
+        if self.is_active() {
+            return Ok(());
+        }
+        // A new SSH session invalidates anything cached on the old one;
+        // dropping the last `Arc` ends russh-sftp's `run()` task.
+        *self.live() = Live::default();
         // The pre-sleep is gated on `backoff`: non-reboot callers pass
         // `(0, false)` and must fail fast on a dead link mid-command, so
         // only the reboot-recovery budget pays the wait.
@@ -1739,7 +1800,7 @@ impl Connection for SshConnection {
         .await;
         match dialed {
             Ok(handle) => {
-                self.handle = Some(handle);
+                self.live().handle = Some(Arc::new(handle));
                 Ok(())
             }
             Err(last_err) => {
@@ -1772,7 +1833,8 @@ impl Connection for SshConnection {
             .exec(false, command)
             .await
             .map_err(|e| self.transport_err(e))?;
-        self.close().await
+        self.teardown().await;
+        Ok(())
     }
 
     async fn sftp_put(&mut self, local: &Path, remote: &Path) -> Result<()> {
@@ -2464,14 +2526,13 @@ mod tests {
             policy: HostKeyPolicy::AutoAdd,
             timeout: CommandTimeout::default(),
             connect_timeout: CommandTimeout::default(),
-            handle: None,
+            shared: Arc::default(),
+            owns_transport: true,
             is_repl: false,
             timeout_prompt: None,
             known_hosts: None,
             reconnect_backoff_base: Duration::from_secs(10),
             reboot_poll: None,
-            sftp: None,
-            upload_uid: None,
             transport: TransportTimers::default(),
         };
         let s = format!("{conn:?}");
@@ -2500,14 +2561,13 @@ mod tests {
             policy: HostKeyPolicy::AutoAdd,
             timeout: CommandTimeout::new(Duration::from_millis(200)),
             connect_timeout: CommandTimeout::new(Duration::from_millis(200)),
-            handle: None,
+            shared: Arc::default(),
+            owns_transport: true,
             is_repl: false,
             timeout_prompt: None,
             known_hosts: None,
             reconnect_backoff_base: base,
             reboot_poll: None,
-            sftp: None,
-            upload_uid: None,
             transport: TransportTimers::default(),
         }
     }
