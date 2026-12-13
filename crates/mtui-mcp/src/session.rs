@@ -1387,7 +1387,7 @@ impl McpSession {
     /// populated under the map's guard so two tasks racing to lock the same fresh
     /// RRID share one lock object.
     fn lock_for(&self, rrid: &str) -> Arc<Mutex<()>> {
-        let mut map = self.rrid_locks.lock().expect("rrid lock map poisoned");
+        let mut map = lock_unpoisoned(&self.rrid_locks);
         Arc::clone(
             map.entry(rrid.to_owned())
                 .or_insert_with(|| Arc::new(Mutex::new(()))),
@@ -1865,7 +1865,7 @@ impl McpSession {
 
         // A carried unit the take no longer yields (a moved-out null group) is
         // the one that cannot be recovered later.
-        let carried = std::mem::take(&mut *self.stranded.lock().expect("stranded poisoned"));
+        let carried = std::mem::take(&mut *lock_unpoisoned(&self.stranded));
         let mut units: Vec<(String, ReportEntry)> = carried
             .into_iter()
             .filter(|(_, entry)| !handles.iter().any(|(_, h)| Arc::ptr_eq(h, entry)))
@@ -1889,10 +1889,7 @@ impl McpSession {
         };
         for (rrid, entry, done, lines) in outcomes {
             if !done {
-                self.stranded
-                    .lock()
-                    .expect("stranded poisoned")
-                    .push((rrid, entry));
+                lock_unpoisoned(&self.stranded).push((rrid, entry));
             }
             teardown.complete &= done;
             teardown.lines.extend(lines);
@@ -2037,10 +2034,7 @@ impl McpSession {
     /// The templates this session has locked for, sorted: read off the lock
     /// map, since the session itself is busy when this is asked.
     fn known_templates(&self) -> String {
-        let mut rrids: Vec<String> = self
-            .rrid_locks
-            .lock()
-            .expect("rrid lock map poisoned")
+        let mut rrids: Vec<String> = lock_unpoisoned(&self.rrid_locks)
             .keys()
             .filter(|rrid| !rrid.is_empty())
             .map(|rrid| one_line(rrid, None))
@@ -9817,6 +9811,42 @@ mod tests {
         );
         assert!(!err.stderr.contains("unlocked:"), "{err:?}");
         assert_eq!(lock_ops(&alpha), ["lock"], "the teardown releases it");
+    }
+
+    /// Poisons `mutex` the way a contained panic would: a thread panics
+    /// while it holds the guard.
+    fn poison<T: Send>(mutex: &StdMutex<T>) {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _held = mutex.lock().unwrap();
+                    panic!("{PANIC_MARKER} holding the lock");
+                })
+                .join()
+                .expect_err("the thread panicked");
+        });
+        assert!(mutex.is_poisoned(), "fixture: poisoned");
+    }
+
+    #[test]
+    fn a_poisoned_template_lock_map_is_still_usable() {
+        let sess = session(test_config());
+        poison(&sess.rrid_locks);
+
+        let first = sess.lock_for(RRID_A);
+        assert!(Arc::ptr_eq(&first, &sess.lock_for(RRID_A)));
+        assert!(sess.known_templates().contains(RRID_A));
+    }
+
+    #[tokio::test]
+    async fn a_poisoned_stranded_list_does_not_fail_the_close() {
+        let sess = session(test_config());
+        poison(&sess.stranded);
+
+        assert!(
+            sess.close().await,
+            "nothing to release, so the close completes"
+        );
     }
 
     #[test]

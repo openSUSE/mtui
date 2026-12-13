@@ -160,9 +160,10 @@ static REFRESH_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<Ref
 
 /// The process-wide refresh lock for `cache_path`.
 fn refresh_lock(cache_path: &Path) -> Arc<tokio::sync::Mutex<RefreshSlot>> {
+    // Every write under it leaves the map valid, and it is process-global.
     let mut locks = REFRESH_LOCKS
         .lock()
-        .expect("refresh-lock registry poisoned");
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     Arc::clone(locks.entry(cache_path.to_path_buf()).or_default())
 }
 
@@ -358,6 +359,20 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
+
+    #[test]
+    fn a_poisoned_refresh_lock_registry_is_still_usable() {
+        std::thread::spawn(|| {
+            let _held = REFRESH_LOCKS.lock().unwrap();
+            panic!("poisoning the refresh-lock registry");
+        })
+        .join()
+        .expect_err("the thread panicked");
+        assert!(REFRESH_LOCKS.is_poisoned(), "fixture: poisoned");
+
+        let path = Path::new("/poisoned-registry-test/cache");
+        assert!(Arc::ptr_eq(&refresh_lock(path), &refresh_lock(path)));
+    }
 
     const FIXTURE_HOSTS: &str = "\
 default:
