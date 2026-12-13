@@ -18,7 +18,7 @@ mod testkit;
 
 pub use blocks::{QuotedBlock, quoted_blocks};
 pub use evidence::same_host;
-pub use slots::{UnlistedArch, unlisted_arches};
+pub use slots::{UnlistedArch, uncovered_arches};
 
 use crate::report_document::check::{Finding, FindingCode};
 use crate::report_document::testing::{KERNEL_BLOCK_BEGIN, KERNEL_BLOCK_END};
