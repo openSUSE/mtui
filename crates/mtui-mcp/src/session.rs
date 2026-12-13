@@ -1345,11 +1345,7 @@ impl McpSession {
         if !job_ids.is_empty() && job_ids.len() == keys.len() {
             // One entry per job: each ran on one template, but the dispatch
             // fanned out, so every copy carries the fanout mark.
-            for (key, job_id) in keys.iter().zip(job_ids.iter()) {
-                let mut own = entry.clone();
-                own.job_id = Some(crate::audit::cap_str(job_id));
-                log.record(std::slice::from_ref(key), own, true);
-            }
+            log.record_stamped(&keys, entry, true, job_ids);
         } else {
             let mut entry = entry;
             entry.job_id = job_ids.first().map(|id| crate::audit::cap_str(id));
@@ -4160,6 +4156,49 @@ mod tests {
                 .expect("calls")
                 .len(),
             1
+        );
+    }
+
+    /// Mutation caught: a background fan-out filed one key at a time, so at
+    /// the cap its new key evicts a sibling ring the same dispatch writes.
+    #[test]
+    fn background_fanout_at_the_cap_evicts_no_sibling() {
+        let sess = session(test_config());
+        let entry = || CallEntry {
+            tool: "run".to_owned(),
+            started_ms: 0,
+            duration_ms: 1,
+            result_bytes: None,
+            refused: false,
+            outcome: "ok",
+            job_id: None,
+            terminal: false,
+        };
+        {
+            let mut log = sess.call_log.lock().unwrap();
+            for n in 0..crate::call_log::MAX_TEMPLATES {
+                log.record(&[format!("t{n:02}")], entry(), false);
+            }
+        }
+        // Held, so the new key is kept without being loaded.
+        let held = sess.session().blocking_lock();
+        sess.record_call_for(
+            &CallScope::Templates(vec!["new".to_owned(), "t00".to_owned()]),
+            &serde_json::Map::new(),
+            false,
+            entry(),
+            &["run-1.a".to_owned(), "run-1.b".to_owned()],
+        );
+        drop(held);
+        let sibling = sess.call_log_view(Some("t00"), false, 0, 10);
+        let calls = sibling["templates"][0]["calls"].as_array().expect("calls");
+        assert_eq!(calls.len(), 2, "{sibling}");
+        assert_eq!(calls[1]["job_id"], "run-1.b", "{sibling}");
+        assert_eq!(sibling["evicted_templates"], 1, "{sibling}");
+        let new = sess.call_log_view(Some("new"), false, 0, 10);
+        assert_eq!(
+            new["templates"][0]["calls"][0]["job_id"], "run-1.a",
+            "{new}"
         );
     }
 
