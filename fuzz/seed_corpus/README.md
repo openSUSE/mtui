@@ -17,6 +17,9 @@ are `slfo_gitea.json` plus the one unknown key its regression test adds
 `report_doc/extra_number_beyond_f64.json` is `maintenance_openqa_l3.json` plus
 the open `testing.zz` object its regression test adds
 (`a_number_beyond_f64_exactness_in_an_open_object_survives_a_round_trip`).
+`report_doc/control_characters.json` is `maximal.json` with a NUL in the
+top `comment` and an ESC in an install check's `before` package key, so the
+control-character assertions run on a seed.
 `repo_metadata/` holds the hand-written rpm-md fixtures from
 `crates/mtui-datasources/tests/fixtures/rpm_md/` (see its `PROVENANCE.md`),
 the primary also gzip- and zstd-compressed. To start a local
