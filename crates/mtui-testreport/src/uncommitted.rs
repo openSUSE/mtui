@@ -1327,7 +1327,8 @@ mod tests {
             &base
                 .document_unmodelled
                 .body(base.document.as_ref().unwrap())
-                .unwrap(),
+                .unwrap()
+                .json,
         )
         .unwrap();
         assert_eq!(body["zz_top"], json!(1));
