@@ -3222,6 +3222,41 @@ mod tests {
         );
     }
 
+    /// A transactional reboot counts with the command that drove it, never
+    /// as `reboot`: on SLE Micro every reboot is one.
+    /// Mutation caught: `reboot_phases` marking `"reboot"` before the push.
+    #[tokio::test(start_paused = true)]
+    async fn reboot_transactional_counts_with_the_driving_command() {
+        use mtui_types::hostlog::{PhaseSeconds, host_time};
+
+        let conn = rebooted_mock("h1").with_reconnect_delay(std::time::Duration::from_secs(90));
+        let mut g = HostsGroup::new(
+            vec![Target::with_connection(
+                "h1",
+                TargetState::Enabled,
+                Box::new(conn),
+            )],
+            false,
+        );
+        g.mark_origin_all("update");
+        let map: std::collections::BTreeMap<String, String> =
+            [("h1".to_owned(), "transactional-update --reboot".to_owned())]
+                .into_iter()
+                .collect();
+        assert!(g.reboot_transactional(&map).await.outcomes["h1"].is_ok());
+
+        let log = g.get("h1").unwrap().out();
+        assert_eq!(log.len(), 1, "the reboot is logged");
+        assert_eq!(log.origin_of(0), Some("update"));
+        assert_eq!(
+            host_time(log),
+            PhaseSeconds {
+                update: 90,
+                ..PhaseSeconds::default()
+            }
+        );
+    }
+
     /// The re-apply gate is the reconnect, not the verified reboot: a host
     /// that came back but whose boot id did not verify still holds a wiped
     /// `/var/lock`, so its holds are re-taken even though the outcome stays
