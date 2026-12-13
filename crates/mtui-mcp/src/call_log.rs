@@ -163,6 +163,18 @@ impl CallLog {
     /// can be evicted, that key's entry is filed unscoped instead of growing
     /// past the cap.
     pub(crate) fn record(&mut self, keys: &[String], entry: CallEntry, fanout: bool) {
+        self.record_stamped(keys, entry, fanout, &[]);
+    }
+
+    /// [`record`](Self::record), stamping the copy under `keys[i]` with
+    /// `job_ids[i]` when given, so a fan-out is one batch for eviction.
+    pub(crate) fn record_stamped(
+        &mut self,
+        keys: &[String],
+        entry: CallEntry,
+        fanout: bool,
+        job_ids: &[String],
+    ) {
         self.counter += 1;
         let last = self.counter;
         if keys.is_empty() {
@@ -171,7 +183,11 @@ impl CallLog {
             return;
         }
         let keys: Vec<String> = keys.iter().map(|key| canon_key(key)).collect();
-        for key in &keys {
+        for (i, key) in keys.iter().enumerate() {
+            let mut entry = entry.clone();
+            if let Some(id) = job_ids.get(i) {
+                entry.job_id = Some(crate::audit::cap_str(id));
+            }
             if !self.rings.contains_key(key) && self.rings.len() >= MAX_TEMPLATES {
                 if let Some(oldest) = oldest_key_excluding(&self.rings, &keys) {
                     self.rings.remove(&oldest);
@@ -180,13 +196,13 @@ impl CallLog {
                     // Every ring is in this batch: file this key's entry
                     // unscoped rather than growing past the cap.
                     self.unscoped.last = last;
-                    self.unscoped.push(entry.clone(), false);
+                    self.unscoped.push(entry, false);
                     continue;
                 }
             }
             let ring = self.rings.entry(key.clone()).or_default();
             ring.last = last;
-            ring.push(entry.clone(), fanout);
+            ring.push(entry, fanout);
         }
     }
 
