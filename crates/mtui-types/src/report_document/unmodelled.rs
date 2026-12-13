@@ -214,9 +214,9 @@ fn kept_under(kept: &[String], path: &str) -> bool {
 /// pair by content, never by index: each `base` element first finds its `raw`
 /// twin with unknown keys ignored ([`stripped_eq`]), so a re-derived order
 /// such as `new_issues` still pairs each element with its own keys. An
-/// `edited` element pairs with the first unused typed-equal `base` element,
-/// then a one-for-one replacement inherits the removed element's unknown
-/// keys; any other unpaired element's unknown keys go, and their pointers are
+/// `edited` element pairs with the first unused typed-equal `base` element.
+/// An element edited in place reads the same as one removed and another
+/// added, so an unpaired element's unknown keys go and their pointers are
 /// pushed to `lost`. Elements identical but for unknown keys are
 /// interchangeable. An explicit `null` the model omits is never grafted: it
 /// reserializes to nothing.
@@ -261,36 +261,9 @@ fn graft(
             let base_to_raw = pair_by_content(base_arr, raw_arr, |base_val, raw_val| {
                 stripped_eq(raw_val, base_val)
             });
-            let mut edited_to_base =
-                pair_by_content(edited_arr, base_arr, |edited_val, base_val| {
-                    edited_val == base_val
-                });
-            // Then the single remaining leftover on each side pairs up; any
-            // other unpaired element's unknown keys go, never by blind index.
-            let mut unpaired_edited = edited_to_base
-                .iter()
-                .enumerate()
-                .filter(|(_, slot)| slot.is_none())
-                .map(|(i, _)| i);
-            let mut unpaired_base = {
-                let mut used = vec![false; base_arr.len()];
-                for slot in edited_to_base.iter().flatten() {
-                    used[*slot] = true;
-                }
-                used
-            }
-            .into_iter()
-            .enumerate()
-            .filter(|(_, used)| !*used)
-            .map(|(j, _)| j);
-            if let (Some(i), Some(j), None, None) = (
-                unpaired_edited.next(),
-                unpaired_base.next(),
-                unpaired_edited.next(),
-                unpaired_base.next(),
-            ) {
-                edited_to_base[i] = Some(j);
-            }
+            let edited_to_base = pair_by_content(edited_arr, base_arr, |edited_val, base_val| {
+                edited_val == base_val
+            });
             let mut reached = vec![false; raw_arr.len()];
             for (i, edited_val) in edited_arr.iter_mut().enumerate() {
                 if let Some(j) = edited_to_base[i]
@@ -495,16 +468,25 @@ mod tests {
     }
 
     #[test]
-    fn an_element_edited_in_place_keeps_its_unknown_keys() {
+    fn a_replacement_does_not_inherit_the_removed_elements_unknown_keys() {
         let raw = raw_with_tester_unknown();
         let doc = parse(&raw);
         let unmodelled = Unmodelled::of(&raw, &doc);
         let mut edited = doc;
-        edited.people.testers[0].name = "t1x".to_owned();
+        edited.people.testers.remove(0);
+        edited.people.testers.push(TesterEntry {
+            name: "t2".to_owned(),
+            mtui: None,
+            os: None,
+            kernel: None,
+            at: None,
+        });
 
-        let body: Value = serde_json::from_str(&unmodelled.body(&edited).unwrap().json).unwrap();
-        assert_eq!(body["people"]["testers"][0]["name"], json!("t1x"));
-        assert_eq!(body["people"]["testers"][0]["zz"], json!(1));
+        let out = unmodelled.body(&edited).unwrap();
+        let body: Value = serde_json::from_str(&out.json).unwrap();
+        assert_eq!(body["people"]["testers"][0]["name"], json!("t2"));
+        assert!(body["people"]["testers"][0].get("zz").is_none(), "{body}");
+        assert_eq!(out.lost, ["/people/testers/0/zz"]);
     }
 
     #[test]
