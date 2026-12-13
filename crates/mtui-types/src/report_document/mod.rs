@@ -75,7 +75,7 @@ pub use testing::{
     InstallCheck, Openqa, OpenqaFailure, OpenqaIncident, OpenqaInstall, OpenqaJob,
     OpenqaSummaryRow, OpenqaVerdict, Regression, TargetRef, Testing, TestingInstall,
 };
-pub use unmodelled::{KeptKeys, Unmodelled};
+pub use unmodelled::{KeptKeys, Unmodelled, UploadBody};
 pub use update::{Origin, Patch, Product, Update};
 
 use crate::enums::RequestKind;
