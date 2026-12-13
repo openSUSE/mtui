@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use mtui_types::report_document::{
     BuildLog, DocWorkflow, DocumentKind, Install, Origin, People, Product, ReportDocument, Review,
     ReviewSource, Reviewer, SchemaVersion, Target, Testing, Update, dropped_pointers,
-    parse_and_warn_on_dropped_keys, project_new_issues,
+    parse_and_log_dropped_keys, project_new_issues,
 };
 use serde_json::{Value, json};
 
@@ -226,7 +226,7 @@ fn unknown_key_on_a_closed_object_is_dropped_and_reported() {
 #[test]
 fn a_consistent_new_issues_view_is_not_reported_as_dropped() {
     let logs = capture_logs(|| {
-        parse_and_warn_on_dropped_keys(MAINTENANCE_NEW_ISSUES).unwrap();
+        parse_and_log_dropped_keys(MAINTENANCE_NEW_ISSUES).unwrap();
     });
 
     assert!(logs.is_empty(), "{logs}");
@@ -239,11 +239,26 @@ fn a_stray_key_is_still_reported_as_dropped() {
     let raw = serde_json::to_string(&value).unwrap();
 
     let logs = capture_logs(|| {
-        parse_and_warn_on_dropped_keys(&raw).unwrap();
+        parse_and_log_dropped_keys(&raw).unwrap();
     });
 
     assert!(logs.contains("/stray_key"), "{logs}");
     assert!(!logs.contains("new_issues"), "{logs}");
+}
+
+#[test]
+fn a_body_that_cannot_be_read_whole_is_a_warning() {
+    let body = MAINTENANCE_NEW_ISSUES.trim_end().strip_suffix('}').unwrap();
+    let raw = format!("{body}, \"zz\": 1e400}}");
+
+    let logs = capture_logs(|| {
+        parse_and_log_dropped_keys(&raw).unwrap();
+    });
+
+    assert!(
+        logs.contains("WARN") && logs.contains("could not be read whole"),
+        "{logs}"
+    );
 }
 
 #[test]

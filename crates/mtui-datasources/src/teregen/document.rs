@@ -16,7 +16,7 @@
 
 use mtui_config::Config;
 use mtui_types::report_document::{
-    DocumentError, ReportDocument, Unmodelled, UploadBody, parse_and_warn_on_dropped_keys,
+    DocumentError, ReportDocument, Unmodelled, UploadBody, parse_and_log_dropped_keys,
 };
 use mtui_types::sanitize::{sanitize_external, sanitize_log};
 use reqwest::StatusCode;
@@ -344,7 +344,7 @@ impl TeregenV2 {
         .await?;
         let raw = String::from_utf8(bytes)
             .map_err(|e| TeregenV2Error::Transport(format!("response was not valid UTF-8: {e}")))?;
-        let document = parse_and_warn_on_dropped_keys(&raw).map_err(TeregenV2Error::Invalid)?;
+        let document = parse_and_log_dropped_keys(&raw).map_err(TeregenV2Error::Invalid)?;
 
         Ok(DocumentFetch::Fresh {
             document: Box::new(document),
@@ -570,7 +570,7 @@ impl TeregenV2 {
                 let raw = String::from_utf8(bytes).map_err(|e| {
                     TeregenV2WriteError::Transport(format!("response was not valid UTF-8: {e}"))
                 })?;
-                let document = parse_and_warn_on_dropped_keys(&raw)
+                let document = parse_and_log_dropped_keys(&raw)
                     .map_err(TeregenV2WriteError::ResponseInvalid)?;
                 Ok(UploadOutcome {
                     document: Box::new(document),
