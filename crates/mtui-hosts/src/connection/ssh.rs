@@ -683,15 +683,7 @@ impl SshConnection {
             })
             .await?;
         let session = Arc::new(session);
-        let mut live = self.live();
-        // A session opened on a handle another clone has since replaced is dead.
-        if live
-            .handle
-            .as_ref()
-            .is_some_and(|h| Arc::ptr_eq(h, &handle))
-        {
-            live.sftp = Some(Arc::clone(&session));
-        }
+        self.live().sftp = Some(Arc::clone(&session));
         Ok(session)
     }
 
