@@ -1808,8 +1808,8 @@ each cut host resumes at with `-t`/`--offset`. Narrow a large log with
   record says so. The seal is the first 16 hex digits of the SHA-256 of the
   block's text between the fences without the `, seal <hex>` clause, the
   start time included, so `report_check` sees an edited block, an edited
-  start time too, on any copy; a block sealed before mtui recorded start
-  times still verifies, since its seal covers the footer it has. Anyone can
+  start time too, on any copy; a footer without a start time is sealed as
+  it stands, and its block still verifies. Anyone can
   compute the seal, so it catches edits, not forgery. A block whose `, seal <hex>`
   clause was deleted is an unsealed block: the `server` copy gives it only
   the `log-unverified` warning, and only the `local` copy's protocol

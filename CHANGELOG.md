@@ -613,8 +613,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   a `{{log:}}` reference. A block that is no run on a reference host says
   so on its first line, `[not from the mtui log: <why>]`, and is then not
   judged. `approve`'s gate is unchanged. A block a `{{log:}}` reference
-  writes now ends `[exit code <n>, runtime <s> s, seal <16 hex>]`: the
-  seal is a checksum of the block, so an edited block is a `log-mismatch`
+  writes now ends `[exit code <n>, runtime <s> s, started <time>, seal <16
+  hex>]`: the seal is a checksum of the block, its start time included
+  when the entry records one, so an edited block is a `log-mismatch`
   error on the `server` copy and on any machine. It catches edits, not
   forgery: a block whose `, seal <hex>` clause is deleted is an unsealed
   block, so the `server` copy gives it only a `log-unverified` warning.
