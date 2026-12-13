@@ -4349,6 +4349,59 @@ mod tests {
         );
     }
 
+    /// Start-stamped blocks quoted from a log that was since kept and read
+    /// back still match it. Mutation caught: the kept line dropping
+    /// `started`, which turns every stamped block into a mismatch.
+    #[tokio::test]
+    async fn stamped_blocks_compare_against_a_kept_log() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let store = tempfile::tempdir().unwrap();
+        let at = UNIX_EPOCH + Duration::from_millis(1_797_071_467_412);
+        let ran: Vec<CommandLog> = protocol().into_iter().map(|e| e.with_started(at)).collect();
+        let (mut first, _buf, _wd) = session_with_log(&finished_manual(), ran.clone()).await;
+        let stamped: Vec<String> = (1..=ran.len())
+            .map(|n| {
+                let block = first
+                    .expand_log_refs(
+                        RRID,
+                        "/comment",
+                        json!(format!("{{{{log:{HOST}:{n}}}}}")),
+                        0,
+                    )
+                    .unwrap();
+                block.as_str().unwrap().to_owned()
+            })
+            .collect();
+        assert!(
+            stamped.iter().all(|b| b.contains(", started ")),
+            "{stamped:?}"
+        );
+        first.config.command_log_dir = Some(store.path().to_path_buf());
+        first.unsaved_logs(RRID).write().await;
+        crate::commands::Unload
+            .call(&mut first, &matches(&crate::commands::Unload, &[RRID]))
+            .await
+            .unwrap();
+
+        let mut doc = finished_manual();
+        doc["testing"]["regression"]["comment"] = json!(format!(
+            "Exercised examplepkg.\n\n{}\n",
+            stamped.join("\n\n")
+        ));
+        let (mut s, buf, _wd) = session_with_kept_logs(&doc, store.path()).await;
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = last_json(&buf);
+        assert!(
+            codes(&out)
+                .iter()
+                .all(|c| *c != "log-mismatch" && *c != "log-unverified"),
+            "{out}"
+        );
+        let blocks = &out["log_blocks"];
+        assert_eq!(blocks["from_kept"], blocks["quoted"], "{out}");
+        assert_eq!(blocks["compared"], json!(4), "{out}");
+    }
+
     /// A host attached again starts a new log: a block of the earlier one
     /// matches the kept log, one of the new log the live one. Mutation
     /// caught: a re-added host's blocks read against its live log only.

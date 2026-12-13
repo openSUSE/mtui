@@ -48,8 +48,13 @@ struct Line {
     stderr: String,
     exitcode: i16,
     runtime: i64,
+    #[serde(default)]
     truncated: bool,
+    #[serde(default)]
     timed_out: bool,
+    /// When the command was dispatched, in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    started: Option<u64>,
     /// The generation's first `prepare` or `update`, once dispatched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     first_install: Option<StoredInstall>,
@@ -292,6 +297,10 @@ fn lines(claim: &Claim, log: &HostLog, at: u64) -> Vec<Line> {
                 runtime: e.runtime,
                 truncated: e.truncated,
                 timed_out: e.timed_out,
+                started: e
+                    .started
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .and_then(|d| u64::try_from(d.as_millis()).ok()),
                 first_install: log.first_install().map(|f| StoredInstall {
                     at: f.at,
                     when: f.when,
@@ -496,16 +505,21 @@ fn parse(text: &str, path: &Path) -> BTreeMap<String, Vec<HostLog>> {
             g.log.mark(build);
             g.build = build;
         }
-        g.log.push(
-            CommandLog::new(
-                line.command,
-                line.stdout,
-                line.stderr,
-                line.exitcode,
-                line.runtime,
-            )
-            .with_flags(line.truncated, line.timed_out),
-        );
+        let mut entry = CommandLog::new(
+            line.command,
+            line.stdout,
+            line.stderr,
+            line.exitcode,
+            line.runtime,
+        )
+        .with_flags(line.truncated, line.timed_out);
+        if let Some(at) = line
+            .started
+            .and_then(|ms| UNIX_EPOCH.checked_add(Duration::from_millis(ms)))
+        {
+            entry = entry.with_started(at);
+        }
+        g.log.push(entry);
     }
     if torn > 0 || gaps > 0 {
         tracing::warn!(
@@ -862,6 +876,32 @@ mod tests {
             assert_eq!(mode(&store), 0o700);
             assert_eq!(mode(&store.join("R.jsonl")), 0o600);
         }
+    }
+
+    /// Mutations caught: the start stamp, `truncated` or `timed_out` not
+    /// written, so a restored entry differs from the one that ran.
+    #[tokio::test]
+    async fn a_kept_entry_reads_back_as_it_ran() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = CommandLog::new("a", "out", "err", -1, 7)
+            .with_flags(true, true)
+            .with_started(UNIX_EPOCH + Duration::from_millis(1_765_000_000_123));
+        let live: HostLog = std::iter::once(ran.clone()).collect();
+        let mut archive = LogArchive::default();
+        append(dir.path(), "R", &archive.claim("R", "h", &live, 1))
+            .await
+            .unwrap();
+        let read = read(dir.path(), "R", READ_CAP).await.unwrap();
+        assert_eq!(read["h"][0][0], ran);
+    }
+
+    /// A line kept before entries carried their flags and start stamp reads
+    /// with them cleared.
+    #[test]
+    fn a_line_without_flags_or_start_reads_unstamped() {
+        let text = r#"{"v":1,"host":"h","gen":"g","n":1,"build":"released","at":1,"command":"a","stdout":"","stderr":"","exitcode":0,"runtime":1}"#;
+        let read = parse(text, Path::new("f"));
+        assert_eq!(read["h"][0][0], CommandLog::new("a", "", "", 0, 1));
     }
 
     /// Mutations caught: the dispatch driver not saving after a call, or a
