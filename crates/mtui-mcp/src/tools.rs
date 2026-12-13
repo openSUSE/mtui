@@ -382,12 +382,7 @@ pub(crate) async fn dispatch_tool(
         };
     }
 
-    // The scope the dispatch ran under, for the audit record and the
-    // in-memory call log: resolved under the dispatch's own lock (a fork for
-    // shared/scoped calls, the already-held session for exclusive ones — the
-    // same slot `run_command_client_cancellable` always fills), never a
-    // second session-mutex take for the record, so it is filled whether or
-    // not anything audits.
+    // Filled under the dispatch's own lock, so recording takes no second session-mutex wait.
     let ran_under = Some(ScopeSlot::new());
     let outcome = match client_ct {
         Some(ct) => {

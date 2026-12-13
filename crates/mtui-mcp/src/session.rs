@@ -1260,7 +1260,7 @@ impl McpSession {
 
     /// File one call under the rings its scope (or, for a refusal only, its
     /// `template` kwarg) selects. A background fan-out stamps each ring with
-    /// its own job id when the counts line up, else the first id as before.
+    /// its own job id when the counts line up, else the first id.
     /// The loaded set is read without waiting: on contention the scope keys
     /// are kept rather than dropped.
     pub(crate) fn record_call_for(
@@ -1384,15 +1384,8 @@ impl McpSession {
         finished: Instant,
         refused: bool,
     ) {
-        // The in-band view is kept whether or not anything audits: a finished
-        // background job gets its terminal entry here, joining its dispatch by
-        // `job_id`, so `update`/`run` durations are reconstructible.
         let duration_ms = finished.saturating_duration_since(started).as_millis() as u64;
-        // Wall start from the live clock, not from `finished`: a cancel's
-        // post-abort release can spend the whole unlock budget after the job
-        // already finished, and anchoring `now` then would overstate the
-        // start by the gap. `now − elapsed` cancels the gap either side of
-        // the release, so no pre-release stamp is needed.
+        // `now − elapsed`, not `finished`: a cancel's release can run long after the job finished.
         let started_ms = crate::audit::now_millis()
             .saturating_sub(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
         self.record_call(
@@ -3000,9 +2993,7 @@ impl McpSession {
         }
         // The worker's terminal-write branch is disarmed by the claim, so this
         // is the job's one terminal record. Written after the stages so it
-        // follows the cancel call's own record. Its wall start anchors on the
-        // live clock (`now − elapsed`), never on `finished`: the release above
-        // can spend the whole unlock budget after the job already finished.
+        // follows the cancel call's own record.
         self.audit_terminal(
             &stopped.command,
             job_id,
