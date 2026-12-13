@@ -359,6 +359,29 @@ mod tests {
         assert!(blocks[1..].iter().all(|b| b.seal == Seal::Absent));
     }
 
+    /// Mutations caught: sealing or reading a footer without its start
+    /// time, or refusing a footer that carries one.
+    #[test]
+    fn the_start_time_is_inside_the_seal() {
+        let unsealed = "h1 (log:h1:1)\n$ uname -r\n6.4.0\n\
+            [no exit code recorded, runtime 9 s, started 2026-12-12T10:31:07.412Z, timed out]\n";
+        let body = sealed(unsealed);
+        assert!(
+            body.ends_with(&format!(
+                "started 2026-12-12T10:31:07.412Z, timed out, seal {}]\n",
+                &crate::digest::sha256_hex(unsealed.as_bytes())[..16]
+            )),
+            "{body}"
+        );
+        assert_eq!(split_seal(&body), (unsealed.to_owned(), Seal::Valid));
+        for edited in [
+            body.replace("07.412Z", "08.000Z"),
+            body.replace(", started 2026-12-12T10:31:07.412Z", ""),
+        ] {
+            assert_eq!(split_seal(&edited).1, Seal::Broken, "{edited}");
+        }
+    }
+
     #[test]
     fn a_header_names_one_host_twice_and_a_positive_entry() {
         assert_eq!(log_header("h1 (log:h1:2)"), Some(("h1", 2)));

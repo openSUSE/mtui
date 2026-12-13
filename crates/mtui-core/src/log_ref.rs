@@ -1103,6 +1103,29 @@ mod tests {
         );
     }
 
+    /// The seal covers the start time, and a block sealed before entries
+    /// carried one still matches. Mutations caught: sealing the footer
+    /// without its start time (an edited stamp keeps a valid seal), or
+    /// dropping the unstamped fallback for sealed blocks.
+    #[test]
+    fn a_sealed_block_matches_with_or_without_its_start_time() {
+        use mtui_types::report_document::lint::Seal;
+        use std::time::{Duration, UNIX_EPOCH};
+        let at = UNIX_EPOCH + Duration::from_millis(1_797_071_467_412);
+        let entry = CommandLog::new("t", "1\n2\n", "", 0, 4).with_started(at);
+        let stamped = sealed(
+            "h1 (log:h1:1)\n$ t\n1\n2\n[exit code 0, runtime 4 s, started 2026-12-12T10:31:07.412Z]\n",
+        );
+        let legacy = sealed("h1 (log:h1:1)\n$ t\n1\n2\n[exit code 0, runtime 4 s]\n");
+        assert_eq!(split_seal(&stamped).1, Seal::Valid);
+        assert_eq!(split_seal(&legacy).1, Seal::Valid);
+        assert_eq!(compare_quote("h1", 1, &stamped, &entry), Quote::Matches);
+        assert_eq!(compare_quote("h1", 1, &legacy, &entry), Quote::Matches);
+        let restamped = stamped.replace("07.412Z", "08.000Z");
+        assert_eq!(split_seal(&restamped).1, Seal::Broken);
+        assert_eq!(compare_quote("h1", 1, &restamped, &entry), Quote::Differs);
+    }
+
     /// A block quoted before entries carried a start time still matches.
     #[test]
     fn a_block_quoted_without_the_start_time_still_matches() {
