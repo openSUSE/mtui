@@ -1759,4 +1759,28 @@ mod tests {
         ));
         assert_eq!(std::fs::read(file_in(tmp.path())).unwrap(), before);
     }
+
+    /// Mutation caught: a revision over the base's state (the dirty flag, the
+    /// etag) rather than the document alone.
+    #[test]
+    fn a_restored_copy_has_the_revision_its_writer_had() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut writer = loaded(tmp.path(), Some("\"e1\""));
+        set_verdict(&mut writer, "PASSED");
+        let revision = writer.document_revision().unwrap().unwrap();
+        plant_saved(&writer);
+        let mut report = report_found(tmp.path(), Some("\"e1\""));
+        assert_ne!(
+            report.base().document_revision().unwrap().unwrap(),
+            revision
+        );
+
+        restore_uncommitted(&mut report).expect("restored");
+
+        assert!(report.base().document_dirty);
+        assert_eq!(
+            report.base().document_revision().unwrap().unwrap(),
+            revision
+        );
+    }
 }

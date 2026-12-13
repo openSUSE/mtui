@@ -429,6 +429,9 @@ end.
   RRID an exclusive call acts on.
 - A wait for a busy template is not bounded: it lasts as long as the call
   before it on that template.
+- The locks order two clients' writes to one report but do not stop the
+  second from overwriting the first; `if_revision` does (see [Several
+  clients on one report](#several-clients-on-one-report-revision-and-if_revision)).
 
 ### A call that panics
 
@@ -1708,6 +1711,38 @@ can be paired with the typed model and sent back on `commit`; an explicit
 `null` on a key the model omits is not resent. The `report_*` tools neither
 show nor write them.
 
+### Several clients on one report: `revision` and `if_revision`
+
+Two clients of one session can edit the same template: over stdio every
+client shares the session. Every `report_*` read of the document
+(`report_sections`, `report_section_read`, `report_issue_read`,
+`report_field_read`, on every page) returns `revision`, a token naming the
+loaded document's content, such as `r3f9c2a1b77d0`. Every write
+(`report_section_write`, `report_section_clear`, `report_field_write`,
+`report_field_patch`, `report_issue_write`, `report_new_issue_write`,
+`report_new_issue_delete`) takes an optional `if_revision` and returns the
+document's new `revision`.
+
+- With `if_revision`, a write is checked before anything else, under the
+  template's lock, and refused when the document is no longer the one that
+  revision names: `the report changed since you read it (revision <given>,
+  now <current>); nothing was written. Read the current content again and
+  retry with its revision`. Nothing is written or saved. Of two writes made
+  from one read, only the first lands.
+- The token names the whole document's content, not a count of writes: a
+  change made by any command (`export`, `regenerate`, a reload) moves it, and
+  a document edited back to what it was gets its old token back. It
+  survives a restart and a restored uncommitted copy unchanged. Keys the
+  server sends that mtui does not model are not part of it, as no
+  `report_*` tool shows them.
+- Without `if_revision` a write applies to whatever the document holds, as
+  before. Leave it out when two clients write disjoint fields on purpose:
+  with it, each write moves the token and refuses the other client's next
+  write until it reads again.
+- `report_files`, `report_file_read` and the `published_*` tools carry no
+  `revision`, nor does a `source: "uncommitted"` read: the token names the
+  loaded document, not the saved copy that read returns.
+
 ### Quoting the command log
 
 `report_section_write`, `report_field_write`, `report_field_patch`
@@ -1811,17 +1846,21 @@ each cut host resumes at with `-t`/`--offset`. Narrow a large log with
   `null` leaf in the whole document, in sorted key order, leaving out
   tester-filed (`new: true`) issues, which start out unanswered by design;
   `complete` is true when there is none. `dirty` is true while edits await `commit`.
+- Also returns `revision`; see [Several clients on one
+  report](#several-clients-on-one-report-revision-and-if_revision).
 
 ### `report_section_read` (read-only)
 
 - Parameters (required): `section`. Plus optional `source` and `template`.
-- Returns `{ "id", "section", "data" }`. A section the report lacks refuses.
+- Returns `{ "id", "section", "data", "revision" }`. A section the report
+  lacks refuses.
 - `source` is `local` (the default, the loaded document) or `uncommitted`:
   the edits an earlier run saved, while `load_template` reports them waiting
   (see *Restoring after a restart*). That reply adds `"source":
   "uncommitted"`, `differs` (this section differs from the loaded
   document's), `differing` (every section that does), `saved_at`, and
-  `restorable` (whether `restore_uncommitted` would take it). It refuses when
+  `restorable` (whether `restore_uncommitted` would take it), and carries no
+  `revision`, which names the loaded document. It refuses when
   no copy is waiting, when the copy cannot be read (with the reason), and
   when another running mtui owns it. Its over-budget reply is cut, never
   elided, since `report_field_read` reads the loaded document.
@@ -1868,7 +1907,9 @@ Replaces one tester section with `value`.
   uploads it. A later `export` overwrites the checks in `testing.install`
   (with `-t`, only the selected hosts' rows), `testing.openqa` and
   `people.testers`.
-- Returns `{ "id", "section", "dirty": true, "size" }`.
+- Optional `if_revision` refuses the write when the document changed since
+  that read; the reply then carries the new `revision`.
+- Returns `{ "id", "section", "dirty": true, "size", "revision" }`.
 - To set one field without sending the rest of its section back, such as
   `testing.regression.comment` next to the check rows `export` wrote, use
   `report_field_write`.
@@ -1884,8 +1925,9 @@ lists it in `unfilled` again.
   A `null` inside one, such as `testing.regression.verdict`, is written with
   `report_section_write`.
 - Applied to local state like `report_section_write`: it marks the report
-  dirty, and `commit` uploads it.
-- Returns `{ "id", "section", "dirty": true, "size" }`.
+  dirty, and `commit` uploads it. Takes `if_revision` like
+  `report_section_write`.
+- Returns `{ "id", "section", "dirty": true, "size", "revision" }`.
 
 ### `report_field_write`
 
@@ -1930,8 +1972,9 @@ report_field_write pointer=/testing/install/checks/1/verdict value="PASSED"
   this way, as its `checks` come from `export`.
 - The changed section goes through the same validation as
   `report_section_write`, and the write likewise changes local state only and
-  marks the report dirty; `commit` uploads it.
-- Returns `{ "id", "pointer", "section", "dirty": true }`.
+  marks the report dirty; `commit` uploads it. Takes `if_revision` like
+  `report_section_write`.
+- Returns `{ "id", "pointer", "section", "dirty": true, "revision" }`.
 
 ### `report_field_read` (read-only)
 
@@ -1961,7 +2004,8 @@ report_field_read pointer=/testing/regression/comment offset=1201 limit=400
   whole. A page starting at `byte` returns the rest of that line, then whole
   lines as usual; a reply that ends at a line end carries no `next_byte`.
   An `offset` past the end returns empty `content` and `returned_lines: 0`.
-- Any other field returns `{ "id", "pointer", "value" }`. A container (such
+  Every page also carries `revision`, counted in the budget.
+- Any other field returns `{ "id", "pointer", "value", "revision" }`. A container (such
   as `/review` or `/issues`) over `[mcp] max_output_bytes` has its largest
   text fields replaced by stubs, as for `report_section_read`; each stub's
   `pointer` is read with this tool.
@@ -2016,7 +2060,8 @@ report_field_patch pointer=/testing/regression/comment old_text="n/a" new_text="
   opening or closing `new_text` gets a line of its own where the
   neighbouring text does not already end the line.
 - The field must be one `report_field_write` accepts, and the patched
-  document is validated the same way.
+  document is validated the same way. Takes `if_revision` like
+  `report_section_write`, and the reply carries `revision`.
 - Returns `{ "id", "pointer", "section", "dirty": true, "replaced",
   "at_lines", "size", "total_lines", "blocks_removed", "blocks_added" }`:
   `at_lines` is the line of the new text where each replacement starts (the
@@ -2029,9 +2074,9 @@ report_field_patch pointer=/testing/regression/comment old_text="n/a" new_text="
 
 - Parameters (all optional): `issue_id` (such as `bsc#1234567`), `source`,
   `template`.
-- Without `issue_id`, returns `{ "id", "issues": [{"id","title","status",
+- Without `issue_id`, returns `{ "id", "revision", "issues": [{"id","title","status",
   "severity","new"}] }`, where `new` is `true` for a bug a tester filed and
-  `null` otherwise; with it, `{ "id", "issue_id", "issue" }`. A single issue
+  `null` otherwise; with it, `{ "id", "issue_id", "issue", "revision" }`. A single issue
   over `[mcp] max_output_bytes` has its largest text fields replaced by
   stubs, as for `report_section_read`.
 - `source: "uncommitted"` reads the saved copy as `report_section_read`
@@ -2039,7 +2084,7 @@ report_field_patch pointer=/testing/regression/comment old_text="n/a" new_text="
   each with `differs` against the loaded document's issue of that key (true
   when it has none), and adds `source` and `saved_at`; a single issue adds
   `source`, `differs` and `saved_at`, and one missing from the saved copy
-  refuses.
+  refuses. Neither form carries `revision`.
 
 ### `report_issue_write`
 
@@ -2048,8 +2093,9 @@ shrink. Validated and applied exactly like `report_section_write`. `value` is
 declared as an object; a string holding a JSON object is decoded. A
 tester-filed bug stays filed (`new: true`) when `value` leaves `new` out.
 
-- Parameters (required): `issue_id`, `value`. Plus optional `template`.
-- Returns `{ "id", "issue_id", "dirty": true }`.
+- Parameters (required): `issue_id`, `value`. Plus optional `if_revision`
+  and `template`.
+- Returns `{ "id", "issue_id", "dirty": true, "revision" }`.
 
 ### `report_new_issue_write`
 
@@ -2057,7 +2103,7 @@ Files a bug found while testing, or updates one already filed. teregen keeps
 such a bug as an issue with `new: true`, so it also shows in `report_issue_read`.
 
 - Parameters (required): `issue_id` (`bsc#…`, `bnc#…`, `boo#…`, `jsc#…` or
-  `ijsc#…`), `title`. Optional: `comment`, `template`.
+  `ijsc#…`), `title`. Optional: `comment`, `if_revision`, `template`.
 - A new bug's id must be a bug number (no leading zero) after `bsc#`, `bnc#`
   or `boo#`, a Jira key such as `PED-1234` after `jsc#` or `ijsc#`; a
   placeholder such as `bsc#pending` or `bsc#0` is refused, naming it.
@@ -2065,15 +2111,16 @@ such a bug as an issue with `new: true`, so it also shows in `report_issue_read`
   reproducer and status (answer those with `report_issue_write`); an empty
   `comment` clears it. A pipeline issue is refused.
 - Applied to local state like `report_issue_write`; `commit` uploads it.
-- Returns `{ "id", "issue_id", "dirty": true }`.
+- Returns `{ "id", "issue_id", "dirty": true, "revision" }`.
 
 ### `report_new_issue_delete`
 
 Removes a bug filed with `report_new_issue_write`.
 
-- Parameters (required): `issue_id`. Plus optional `template`.
+- Parameters (required): `issue_id`. Plus optional `if_revision` and
+  `template`.
 - A pipeline issue, or an id the report does not have, is refused.
-- Returns `{ "id", "issue_id", "dirty": true }`.
+- Returns `{ "id", "issue_id", "dirty": true, "revision" }`.
 
 ### `report_files` (read-only)
 

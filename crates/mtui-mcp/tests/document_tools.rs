@@ -3913,7 +3913,12 @@ async fn an_under_cap_section_read_is_unchanged() {
     .await;
     let mut doc: Value = serde_json::from_str(MAINTENANCE_OBS).unwrap();
     doc["review"]["source"]["comment"] = json!(comment);
-    let expected = json!({"id": doc["id"], "section": "review", "data": doc["review"]});
+    let expected = json!({
+        "id": doc["id"],
+        "revision": out["revision"],
+        "section": "review",
+        "data": doc["review"],
+    });
     assert_eq!(out.to_string(), expected.to_string());
 }
 
@@ -3946,6 +3951,7 @@ async fn every_field_page_under_a_small_cap_keeps_its_paging_keys() {
     let mut joined = String::new();
     for (i, page) in pages.iter().enumerate() {
         assert!(page.to_string().len() <= cap, "{page}");
+        assert!(page["revision"].is_string(), "{page}");
         if i + 1 < pages.len() {
             assert!(page.get("next_offset").is_some(), "{page}");
         }
@@ -3960,6 +3966,7 @@ async fn every_field_page_under_a_small_cap_keeps_its_paging_keys() {
     let mut joined = String::new();
     for (i, page) in pages.iter().enumerate() {
         assert!(page.to_string().len() <= cap, "{page}");
+        assert!(page["revision"].is_string(), "{page}");
         if i + 1 < pages.len() {
             assert!(page.get("next_byte").is_some(), "{page}");
         }
@@ -4190,6 +4197,7 @@ async fn a_sentence_in_a_large_field_is_patched_and_the_rest_kept_byte_for_byte(
             "total_lines": 2207,
             "blocks_removed": [],
             "blocks_added": [],
+            "revision": revision(&session).await,
         })
     );
     assert!(state(&session, RRID).await.1);
@@ -4702,4 +4710,396 @@ async fn patch_refusals_echo_client_text_on_one_bounded_line() {
         "{msg}"
     );
     assert_bounded(&msg);
+}
+
+// ---- revision / if_revision --------------------------------------------- //
+
+const STALE: &str = "the report changed since you read it";
+
+/// The `revision` report_sections returns.
+async fn revision(session: &McpSession) -> String {
+    call(session, "report_sections", json!({})).await["revision"]
+        .as_str()
+        .expect("a revision")
+        .to_owned()
+}
+
+fn stale_message(given: &str, now: &str) -> String {
+    format!(
+        "{STALE} (revision {given}, now {now}); nothing was written. Read the current content \
+         again and retry with its revision"
+    )
+}
+
+/// Every write tool, in an order where each call changes the
+/// `MAINTENANCE_OBS` document.
+const WRITE_TOOLS: [&str; 7] = [
+    "report_section_write",
+    "report_section_clear",
+    "report_field_write",
+    "report_field_patch",
+    "report_issue_write",
+    "report_new_issue_write",
+    "report_new_issue_delete",
+];
+
+/// Arguments that make `tool` change the document as [`WRITE_TOOLS`] leaves it.
+async fn write_kwargs(session: &McpSession, tool: &str) -> Value {
+    match tool {
+        "report_section_write" => json!({"section": "verdict", "value": "PASSED"}),
+        "report_section_clear" => json!({"section": "verdict"}),
+        "report_field_write" => json!({"pointer": "/review/source/comment", "value": "one"}),
+        "report_field_patch" => {
+            json!({"pointer": "/review/source/comment", "old_text": "one", "new_text": "two"})
+        }
+        "report_issue_write" => {
+            let mut issue = call(
+                session,
+                "report_issue_read",
+                json!({"issue_id": "bnc#1276308"}),
+            )
+            .await["issue"]
+                .clone();
+            issue["status"] = json!("FIXED");
+            json!({"issue_id": "bnc#1276308", "value": issue})
+        }
+        "report_new_issue_write" => json!({"issue_id": "bsc#999", "title": "found"}),
+        "report_new_issue_delete" => json!({"issue_id": "bsc#999"}),
+        other => panic!("no write kwargs for {other}"),
+    }
+}
+
+fn with_if_revision(mut kwargs: Value, revision: &str) -> Value {
+    kwargs["if_revision"] = json!(revision);
+    kwargs
+}
+
+/// Mutation caught: the revision check removed.
+#[tokio::test]
+async fn the_second_writer_from_one_revision_is_refused() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    let read = revision(&session).await;
+
+    let first = call(
+        &session,
+        "report_section_write",
+        json!({"section": "verdict", "value": "PASSED", "if_revision": read}),
+    )
+    .await;
+    let now = first["revision"].as_str().unwrap().to_owned();
+
+    let msg = refusal(
+        &session,
+        "report_section_write",
+        json!({"section": "verdict", "value": "FAILED", "if_revision": read}),
+    )
+    .await;
+    assert_eq!(msg, stale_message(&read, &now));
+    let verdict = call(
+        &session,
+        "report_section_read",
+        json!({"section": "verdict"}),
+    )
+    .await;
+    assert_eq!(verdict["data"], "PASSED");
+}
+
+/// Mutation caught: the check moved after the write or after the save is
+/// prepared.
+#[tokio::test]
+async fn a_refused_stale_write_changes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = loaded_in(tmp.path()).await;
+    let saved = tmp.path().join(mtui_testreport::uncommitted::FILE_NAME);
+
+    let clean = state(&session, RRID).await;
+    refusal(
+        &session,
+        "report_section_write",
+        json!({"section": "verdict", "value": "PASSED", "if_revision": "r000000000000"}),
+    )
+    .await;
+    assert_eq!(state(&session, RRID).await, clean);
+    assert!(!saved.exists());
+
+    let read = revision(&session).await;
+    call(
+        &session,
+        "report_field_write",
+        json!({"pointer": "/review/source/comment", "value": "one"}),
+    )
+    .await;
+    let before = (state(&session, RRID).await, std::fs::read(&saved).unwrap());
+    refusal(
+        &session,
+        "report_field_write",
+        json!({"pointer": "/review/source/comment", "value": "two", "if_revision": read}),
+    )
+    .await;
+    assert_eq!(
+        (state(&session, RRID).await, std::fs::read(&saved).unwrap()),
+        before
+    );
+}
+
+/// Mutations caught: a writer that drops `if_revision`; a new write tool
+/// without the property.
+#[tokio::test]
+async fn every_write_tool_takes_if_revision() {
+    let writers: std::collections::BTreeSet<String> = document_tool_descriptors()
+        .into_iter()
+        .filter(|d| !d.read_only)
+        .map(|d| d.name)
+        .collect();
+    assert_eq!(
+        writers,
+        WRITE_TOOLS.iter().map(|t| (*t).to_owned()).collect(),
+        "every write tool is in the table"
+    );
+    for d in document_tool_descriptors().iter().filter(|d| !d.read_only) {
+        let prop = &d.input_schema["properties"]["if_revision"];
+        assert_eq!(prop["type"], "string", "{}", d.name);
+        let required = d.input_schema.get("required").cloned().unwrap_or_default();
+        assert!(
+            !required.as_array().unwrap().contains(&json!("if_revision")),
+            "{}",
+            d.name
+        );
+    }
+
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    let mut previous = "r000000000000".to_owned();
+    for tool in WRITE_TOOLS {
+        let kwargs = write_kwargs(&session, tool).await;
+        let current = revision(&session).await;
+        let before = state(&session, RRID).await;
+
+        let msg = refusal(&session, tool, with_if_revision(kwargs.clone(), &previous)).await;
+        assert_eq!(msg, stale_message(&previous, &current), "{tool}");
+        assert_eq!(state(&session, RRID).await, before, "{tool}");
+
+        let out = call(&session, tool, with_if_revision(kwargs, &current)).await;
+        let next = revision(&session).await;
+        assert_eq!(out["revision"], json!(next), "{tool}");
+        assert_ne!(next, current, "{tool} changed the document");
+        previous = current;
+    }
+}
+
+/// Mutation caught: `if_revision` made required.
+#[tokio::test]
+async fn a_write_without_if_revision_still_overwrites() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    call(
+        &session,
+        "report_section_write",
+        json!({"section": "verdict", "value": "PASSED"}),
+    )
+    .await;
+    let out = call(
+        &session,
+        "report_section_write",
+        json!({"section": "verdict", "value": "FAILED"}),
+    )
+    .await;
+    assert_eq!(out["revision"], json!(revision(&session).await));
+    let verdict = call(
+        &session,
+        "report_section_read",
+        json!({"section": "verdict"}),
+    )
+    .await;
+    assert_eq!(verdict["data"], "FAILED");
+}
+
+/// Mutation caught: a read that names a section, or bumps a counter.
+#[tokio::test]
+async fn reads_agree_on_the_revision_and_do_not_change_it() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    set_field(&session, "/review/source/comment", "a\nb\n").await;
+    let before = state(&session, RRID).await;
+    let rev = revision(&session).await;
+
+    let reads = [
+        ("report_section_read", json!({"section": "review"})),
+        ("report_section_read", json!({"section": "verdict"})),
+        ("report_issue_read", json!({})),
+        ("report_issue_read", json!({"issue_id": "bnc#1276308"})),
+        (
+            "report_field_read",
+            json!({"pointer": "/review/source/comment", "limit": 1}),
+        ),
+        ("report_field_read", json!({"pointer": "/review/source"})),
+    ];
+    for (tool, kwargs) in reads {
+        let out = call(&session, tool, kwargs.clone()).await;
+        assert_eq!(out["revision"], json!(rev), "{tool} {kwargs}");
+    }
+    assert_eq!(revision(&session).await, rev);
+    assert_eq!(state(&session, RRID).await, before);
+}
+
+/// Mutation caught: `revision` added to the whole read, the saved copy's
+/// reply included, so a write would be checked against a document never read.
+#[tokio::test]
+async fn an_uncommitted_read_carries_no_revision() {
+    let with_source: std::collections::BTreeSet<String> = document_tool_descriptors()
+        .into_iter()
+        .filter(|d| d.input_schema["properties"].get("source").is_some())
+        .map(|d| d.name)
+        .collect();
+    assert_eq!(
+        with_source,
+        ["report_issue_read", "report_section_read"]
+            .map(str::to_owned)
+            .into(),
+        "report_field_read reads only the loaded document; a new `source` tool belongs below"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let session = loaded_in(tmp.path()).await;
+    let path = tmp.path().join(mtui_testreport::uncommitted::FILE_NAME);
+    let saved = saved_passed(&session, "\"e1\"").await;
+    waiting(&session, &path, Ok(saved), false).await;
+    let rev = revision(&session).await;
+
+    let reads = [
+        ("report_section_read", json!({"section": "verdict"})),
+        ("report_issue_read", json!({})),
+        ("report_issue_read", json!({"issue_id": "bnc#1276308"})),
+    ];
+    for (tool, kwargs) in reads {
+        let local = call(&session, tool, kwargs.clone()).await;
+        assert_eq!(local["revision"], json!(rev), "{tool} {kwargs}");
+
+        let mut kwargs = kwargs;
+        kwargs["source"] = json!("uncommitted");
+        let saved = call(&session, tool, kwargs.clone()).await;
+        assert_eq!(saved["source"], "uncommitted", "{tool} {kwargs}");
+        assert!(saved.get("revision").is_none(), "{tool} {kwargs}: {saved}");
+    }
+}
+
+/// Mutation caught: a revision counting writes rather than naming content.
+#[tokio::test]
+async fn the_revision_names_content_not_history() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    let first = revision(&session).await;
+    let changed = call(
+        &session,
+        "report_section_write",
+        json!({"section": "verdict", "value": "PASSED"}),
+    )
+    .await;
+    assert_ne!(changed["revision"], json!(first));
+    let back = call(
+        &session,
+        "report_section_clear",
+        json!({"section": "verdict"}),
+    )
+    .await;
+    assert_eq!(back["revision"], json!(first));
+}
+
+/// Mutation caught: a revision moved only by the write tools' own marking.
+#[tokio::test]
+async fn a_change_made_outside_the_report_tools_is_seen() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    let read = revision(&session).await;
+    {
+        let mut guard = session.session().lock().await;
+        guard
+            .with_report_mut(RRID, |r| {
+                let base = r.base_mut();
+                let doc = base.document.as_ref().unwrap();
+                base.document = Some(
+                    doc.with_section(
+                        mtui_types::report_document::Section::Verdict,
+                        json!("PASSED"),
+                    )
+                    .unwrap(),
+                );
+            })
+            .unwrap();
+    }
+    let now = revision(&session).await;
+    assert_ne!(now, read);
+    let msg = refusal(
+        &session,
+        "report_section_write",
+        json!({"section": "verdict", "value": "FAILED", "if_revision": read}),
+    )
+    .await;
+    assert_eq!(msg, stale_message(&read, &now));
+}
+
+/// Mutation caught: the check taken outside the locks the write holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_racing_writers_cannot_both_win() {
+    for _ in 0..20 {
+        let session = loaded(Some(MAINTENANCE_OBS)).await;
+        let read = revision(&session).await;
+        let write = |value: &'static str| {
+            let session = Arc::clone(&session);
+            let read = read.clone();
+            tokio::spawn(async move {
+                try_call(
+                    &session,
+                    "report_section_write",
+                    json!({"section": "verdict", "value": value, "if_revision": read}),
+                )
+                .await
+            })
+        };
+        let (a, b) = tokio::join!(write("PASSED"), write("FAILED"));
+        let won = [a.unwrap(), b.unwrap()]
+            .into_iter()
+            .filter(Result::is_ok)
+            .count();
+        assert_eq!(won, 1);
+    }
+}
+
+#[tokio::test]
+async fn a_bad_if_revision_is_refused() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    let now = revision(&session).await;
+    let msg = refusal(
+        &session,
+        "report_section_write",
+        json!({"section": "verdict", "value": "PASSED", "if_revision": 1}),
+    )
+    .await;
+    assert_eq!(msg, "if_revision must be a string, got 1");
+    let msg = refusal(
+        &session,
+        "report_section_write",
+        json!({"section": "verdict", "value": "PASSED", "if_revision": ""}),
+    )
+    .await;
+    assert_eq!(msg, stale_message("", &now));
+    let msg = refusal(
+        &session,
+        "report_section_read",
+        json!({"section": "verdict", "if_revision": now}),
+    )
+    .await;
+    assert_eq!(msg, "unknown argument(s): if_revision");
+    assert!(!state(&session, RRID).await.1);
+}
+
+/// Mutation caught: the client's `if_revision` quoted raw.
+#[tokio::test]
+async fn a_stale_refusal_quotes_the_given_revision_on_one_bounded_line() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    let given = format!("r\u{1b}[2J\n{}", "x".repeat(500));
+    let msg = refusal(
+        &session,
+        "report_section_write",
+        json!({"section": "verdict", "value": "PASSED", "if_revision": given}),
+    )
+    .await;
+    assert!(msg.starts_with(STALE), "{msg}");
+    assert!(!msg.contains('\n') && !msg.contains('\u{1b}'), "{msg}");
+    assert!(msg.len() < 250, "{msg}");
 }
