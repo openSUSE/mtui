@@ -654,6 +654,16 @@ struct Fault {
 }
 
 impl Fault {
+    /// Whether the entry it names is still loaded.
+    fn live(&self) -> bool {
+        self.entry.strong_count() > 0
+    }
+
+    /// Whether it quarantines `entry`; a spent fault quarantines nothing.
+    fn matches(&self, entry: *const EntryCell) -> bool {
+        self.live() && std::ptr::eq(self.entry.as_ptr(), entry)
+    }
+
     fn refusal(&self) -> McpCommandError {
         let at = self
             .location
@@ -1852,7 +1862,7 @@ impl McpSession {
     /// Quarantines `suspects` after `tool` panicked on them.
     pub(crate) fn quarantine(&self, tool: &str, location: Option<&str>, suspects: Vec<Suspect>) {
         let mut faults = lock_unpoisoned(&self.faults);
-        faults.retain(|fault| fault.entry.strong_count() > 0);
+        faults.retain(Fault::live);
         for (rrid, entry) in suspects {
             if faults.iter().any(|fault| fault.entry.ptr_eq(&entry)) {
                 continue;
@@ -1878,7 +1888,7 @@ impl McpSession {
             let entry = session.templates.handle(rrid)?;
             faults
                 .iter()
-                .find(|fault| std::ptr::eq(fault.entry.as_ptr(), Arc::as_ptr(&entry)))
+                .find(|fault| fault.matches(Arc::as_ptr(&entry)))
                 .map(Fault::refusal)
         })
     }
@@ -1922,7 +1932,7 @@ impl McpSession {
         let faults = lock_unpoisoned(&self.faults);
         faults
             .iter()
-            .filter(|fault| fault.entry.strong_count() > 0)
+            .filter(|fault| fault.live())
             .map(|fault| {
                 serde_json::json!({
                     "rrid": fault.rrid,
@@ -10282,6 +10292,25 @@ mod tests {
             .expect("the reloaded template takes writes");
     }
 
+    #[test]
+    fn a_spent_fault_matches_no_entry_even_at_its_old_address() {
+        let report: Box<dyn mtui_testreport::TestReport + Send + Sync> =
+            Box::new(mtui_testreport::ObsReport::new(test_config()));
+        let entry: ReportEntry = Arc::new(Mutex::new(report));
+        let fault = Fault {
+            rrid: LOCK_RRID_A.to_owned(),
+            tool: "panic_probe".to_owned(),
+            location: None,
+            entry: Arc::downgrade(&entry),
+        };
+        let address = Arc::as_ptr(&entry);
+        assert!(fault.matches(address), "fixture: a live fault matches");
+
+        drop(entry);
+
+        assert!(!fault.matches(address));
+    }
+
     #[tokio::test]
     async fn unloading_a_quarantined_template_lifts_its_fault() {
         let sess = session(test_config());
@@ -10299,6 +10328,10 @@ mod tests {
             .expect("unload still runs");
 
         assert_eq!(sess.fault_view(), serde_json::json!([]));
+        load_with_hosts(&sess, LOCK_RRID_A, &[]).await;
+        sess.run_command(&registry, "noop_probe", &on(LOCK_RRID_A))
+            .await
+            .expect("a template loaded after the unload takes writes");
     }
 
     #[tokio::test]
