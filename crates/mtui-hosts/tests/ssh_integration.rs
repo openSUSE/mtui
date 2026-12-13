@@ -18,8 +18,8 @@ use russh::keys::{Algorithm, PrivateKey};
 use russh::server::{Auth, Msg, Server as _, Session};
 use russh::{Channel, ChannelId};
 use russh_sftp::protocol::{
-    Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, SftpHandle, Status, StatusCode,
-    Version,
+    Data, ExtendedReply, File, FileAttributes, Handle, Name, OpenFlags, Packet, SftpHandle, Status,
+    StatusCode, Version,
 };
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -82,6 +82,12 @@ struct FakeFs {
     no_posix_rename: bool,
     /// How the server answers `posix-rename@openssh.com`.
     rename_reply: RenameReply,
+    /// Advertises `limits@openssh.com` with this `max-write-length`.
+    max_write_len: Option<u64>,
+    /// Advertises `limits@openssh.com` with this `max-packet-length`.
+    max_packet_len: Option<u64>,
+    /// Payload length of every `write` request, in arrival order.
+    write_lens: Vec<usize>,
 }
 
 /// The server's answer to `posix-rename@openssh.com`.
@@ -457,10 +463,16 @@ impl russh_sftp::server::Handler for SftpHandler {
         _ext: HashMap<String, String>,
     ) -> Result<Version, Self::Error> {
         let mut version = Version::new();
-        if !self.fs.lock().await.no_posix_rename {
+        let fs = self.fs.lock().await;
+        if !fs.no_posix_rename {
             version
                 .extensions
                 .insert("posix-rename@openssh.com".to_owned(), "1".to_owned());
+        }
+        if fs.max_write_len.is_some() || fs.max_packet_len.is_some() {
+            version
+                .extensions
+                .insert("limits@openssh.com".to_owned(), "1".to_owned());
         }
         Ok(version)
     }
@@ -591,6 +603,7 @@ impl russh_sftp::server::Handler for SftpHandler {
         let handle = handle_key(&handle);
         let append = self.append.contains(&handle);
         let mut fs = self.fs.lock().await;
+        fs.write_lens.push(data.len());
         let buf = fs.files.entry(handle).or_default();
         let start = if append { buf.len() } else { offset as usize };
         if buf.len() < start + data.len() {
@@ -666,6 +679,21 @@ impl russh_sftp::server::Handler for SftpHandler {
         request: String,
         data: Vec<u8>,
     ) -> Result<Packet, Self::Error> {
+        if request == "limits@openssh.com" {
+            let fs = self.fs.lock().await;
+            if fs.max_write_len.is_none() && fs.max_packet_len.is_none() {
+                return Err(self.unimplemented());
+            }
+            // A zero field means "no limit".
+            let limits = [
+                fs.max_packet_len.unwrap_or(0),
+                32_768,
+                fs.max_write_len.unwrap_or(0),
+                0,
+            ];
+            let data = limits.iter().flat_map(|n| n.to_be_bytes()).collect();
+            return Ok(Packet::ExtendedReply(ExtendedReply { id, data }));
+        }
         let reply = self.fs.lock().await.rename_reply;
         if request != "posix-rename@openssh.com" || matches!(reply, RenameReply::Unsupported) {
             return Err(self.unimplemented());
@@ -1275,6 +1303,60 @@ async fn sftp_put_asks_for_the_uid_again_after_the_link_drops() {
 
     conn.sftp_put_bytes(b"TWO", dest).await.expect("second put");
     assert_eq!(id_u_runs(&exec_log), 2, "a replaced session asks again");
+}
+
+/// A server advertising a write limit below the default chunk must be written
+/// to in pieces that fit it.
+#[tokio::test]
+async fn sftp_put_respects_a_small_max_write_length() {
+    let fs = SharedFs::default();
+    fs.lock().await.max_write_len = Some(1024);
+    let port = start_server(fs.clone()).await;
+    let mut conn = connect(port, CommandTimeout::from_secs(5)).await;
+    let payload: Vec<u8> = (0..80 * 1024).map(|i| (i % 251) as u8).collect();
+
+    conn.sftp_put_bytes(&payload, std::path::Path::new("/pub/upload.bin"))
+        .await
+        .expect("put against a small write limit");
+
+    let state = fs.lock().await;
+    assert_eq!(
+        state.files.get("/pub/upload.bin").map(Vec::as_slice),
+        Some(payload.as_slice())
+    );
+    assert!(!state.write_lens.is_empty());
+    assert!(
+        state.write_lens.iter().all(|&n| n <= 1024),
+        "{:?}",
+        state.write_lens.iter().max()
+    );
+}
+
+/// The client also refuses a whole request above the advertised packet length,
+/// so a payload filling the write limit alone is not enough room.
+#[tokio::test]
+async fn sftp_put_respects_a_small_max_packet_length() {
+    let fs = SharedFs::default();
+    fs.lock().await.max_packet_len = Some(2048);
+    let port = start_server(fs.clone()).await;
+    let mut conn = connect(port, CommandTimeout::from_secs(5)).await;
+    let payload: Vec<u8> = (0..40 * 1024).map(|i| (i % 251) as u8).collect();
+
+    conn.sftp_put_bytes(&payload, std::path::Path::new("/pub/upload.bin"))
+        .await
+        .expect("put against a small packet limit");
+
+    let state = fs.lock().await;
+    assert_eq!(
+        state.files.get("/pub/upload.bin").map(Vec::as_slice),
+        Some(payload.as_slice())
+    );
+    assert!(!state.write_lens.is_empty());
+    assert!(
+        state.write_lens.iter().all(|&n| n < 2048),
+        "{:?}",
+        state.write_lens.iter().max()
+    );
 }
 
 #[tokio::test]
