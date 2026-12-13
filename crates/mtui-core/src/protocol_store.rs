@@ -149,14 +149,23 @@ impl LogArchive {
         })
     }
 
-    /// Hands back a claim whose write failed, so the next save retries it;
-    /// a cursor that moved on since is left alone.
+    /// Hands back a claim whose write failed, so the next save retries it.
+    /// Once a later claim has moved the cursor on, a read would stop at the
+    /// hole, so the next save writes the whole log as a new generation.
     fn release(&mut self, rrid: &str, claim: &Claim) {
-        if let Some(c) = self.cursors.get_mut(&(rrid.to_owned(), claim.host.clone()))
-            && c.generation == claim.generation
-            && c.saved == claim.end
-        {
+        let Some(c) = self.cursors.get_mut(&(rrid.to_owned(), claim.host.clone())) else {
+            return;
+        };
+        if c.generation != claim.generation {
+            return;
+        }
+        if c.saved == claim.end {
             c.saved = claim.start;
+        } else {
+            *c = Cursor {
+                generation: new_generation(),
+                saved: 0,
+            };
         }
     }
 
@@ -527,13 +536,14 @@ pub(crate) struct Unsaved {
     claims: Vec<Claim>,
     lines: Vec<Line>,
     archive: Arc<Mutex<LogArchive>>,
+    written: bool,
 }
 
 impl Unsaved {
     /// Appends the entries to the update's file; `false` when that failed.
     /// A failure hands the claims back for the next save to retry, and is one
     /// warning per process.
-    pub(crate) async fn write(self) -> bool {
+    pub(crate) async fn write(mut self) -> bool {
         let Some(dir) = &self.dir else {
             return true;
         };
@@ -541,18 +551,28 @@ impl Unsaved {
             return true;
         }
         if let Err(e) = append(dir, &self.rrid, &self.lines).await {
-            let mut archive = self
-                .archive
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for claim in &self.claims {
-                archive.release(&self.rrid, claim);
-            }
-            drop(archive);
             warn_once(&format!("keep command logs in {}", dir.display()), &e);
             return false;
         }
+        self.written = true;
         true
+    }
+}
+
+/// Hands back claims never written, also when the write is dropped mid-way
+/// (a hard-aborted call); a line written twice is skipped on read.
+impl Drop for Unsaved {
+    fn drop(&mut self) {
+        if self.written || self.claims.is_empty() {
+            return;
+        }
+        let mut archive = self
+            .archive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for claim in &self.claims {
+            archive.release(&self.rrid, claim);
+        }
     }
 }
 
@@ -634,6 +654,7 @@ impl Session {
             claims,
             lines,
             archive: Arc::clone(&self.log_archive),
+            written: false,
         }
     }
 
@@ -887,6 +908,65 @@ mod tests {
         archive.release("R", &claim);
         let again = archive.claim("R", "h", &live, 1);
         assert_eq!(again.iter().map(|l| l.n).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    /// Two overlapping saves: the later one is written, the earlier one fails.
+    /// Mutations caught: the failed range never written again, and the
+    /// generation closed as saved with that range missing from the file.
+    #[test]
+    fn a_failed_save_overtaken_by_a_later_one_is_written_again() {
+        let full = log(&[("a", ""), ("b", ""), ("c", ""), ("d", "")]);
+        let overtake = |archive: &mut LogArchive| {
+            let first = archive.reserve("R", "h", 2).unwrap();
+            let second = archive.reserve("R", "h", full.len()).unwrap();
+            archive.release("R", &first);
+            lines(&second, &full, 1)
+        };
+
+        let mut archive = LogArchive::default();
+        let mut file = overtake(&mut archive);
+        file.extend(archive.claim("R", "h", &full, 2));
+        let text: String = file
+            .iter()
+            .map(|l| serde_json::to_string(l).unwrap() + "\n")
+            .collect();
+        let read = parse(&text, Path::new("R.jsonl"));
+        assert_eq!(
+            read.get("h").and_then(|g| g.last()).map(|l| l.len()),
+            Some(4),
+            "{text}"
+        );
+
+        let mut archive = LogArchive::default();
+        let _ = overtake(&mut archive);
+        archive.close("R", "h", Arc::new(full.clone()), true);
+        assert!(archive.kept[&("R".into(), "h".into())][0].unsaved);
+    }
+
+    /// Mutation caught: a save dropped before its write (a hard-aborted
+    /// call) keeping its claims, so the entries are never written.
+    #[tokio::test]
+    async fn a_save_dropped_unwritten_is_claimed_again() {
+        use crate::commands::testkit::session_scripting_multi;
+        const RRID: &str = "SUSE:Maintenance:1:1";
+        let store = tempfile::tempdir().unwrap();
+        let (mut s, _buf) = session_scripting_multi(RRID, "h1", &[("a", "1\n")]);
+        s.targets_mut().run("a").await;
+        s.config.command_log_dir = Some(store.path().to_path_buf());
+        drop(s.unsaved_logs(RRID));
+        let again = s.unsaved_logs(RRID);
+        assert_eq!(again.lines.iter().map(|l| l.n).collect::<Vec<_>>(), [1]);
+        drop(again);
+
+        // Dropped mid-append, as `job_cancel`'s hard abort drops it.
+        let mut write = Box::pin(s.unsaved_logs(RRID).write());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(write.as_mut().poll(&mut cx).is_pending());
+        drop(write);
+        assert!(s.unsaved_logs(RRID).write().await);
+        let text = std::fs::read_to_string(store.path().join(format!("{RRID}.jsonl"))).unwrap();
+        assert!(s.unsaved_logs(RRID).lines.is_empty(), "written once");
+        assert_eq!(text.lines().count(), 1, "{text}");
     }
 
     /// Past the cap the newest generation is read whole and the line cut
