@@ -53,6 +53,7 @@ fn attr_value(config: &Config, attr: &str) -> Option<String> {
         }
         "gitea_url" => config.gitea_url.clone(),
         "gitea_pulls_repo" => config.gitea_pulls_repo.clone(),
+        "gitea_kernel_pulls_repo" => config.gitea_kernel_pulls_repo.clone(),
         // Also a secret.
         "slack_token" => {
             if config.slack_token.is_empty() {
@@ -210,7 +211,7 @@ fn print_notices(session: &mut Session) {
 
 /// The attribute names `show` lists when given none, in a stable order.
 /// Part of the `attr_value`/`MCP_HIDDEN_ATTRS`/`MCP_URL_ATTRS` single-change unit.
-const ATTRS: [&str; 48] = [
+const ATTRS: [&str; 49] = [
     "template_dir",
     "session_user",
     "install_logs",
@@ -237,6 +238,7 @@ const ATTRS: [&str; 48] = [
     "gitea_token",
     "gitea_url",
     "gitea_pulls_repo",
+    "gitea_kernel_pulls_repo",
     "slack_enabled",
     "slack_token",
     "slack_channel",
@@ -307,6 +309,14 @@ const _: () = {
     }
 };
 
+/// `raw` when it is empty or an `owner/repo`.
+fn repo_path(raw: &str) -> Result<String, String> {
+    if !raw.is_empty() && !mtui_config::is_repo_path(raw) {
+        return Err(format!("invalid owner/repo: {raw}"));
+    }
+    Ok(raw.to_owned())
+}
+
 /// Parses `raw` for `attr` and stores it. An invalid value leaves the
 /// attribute unchanged.
 fn set_attr(config: &mut Config, attr: &str, raw: &str) -> Result<(), String> {
@@ -342,12 +352,8 @@ fn set_attr(config: &mut Config, attr: &str, raw: &str) -> Result<(), String> {
         "openqa_instance_baremetal" => config.openqa_instance_baremetal = raw.to_owned(),
         "gitea_token" => config.gitea_token = raw.to_owned(),
         "gitea_url" => config.gitea_url = raw.to_owned(),
-        "gitea_pulls_repo" => {
-            if !raw.is_empty() && !mtui_config::is_repo_path(raw) {
-                return Err(format!("invalid owner/repo: {raw}"));
-            }
-            config.gitea_pulls_repo = raw.to_owned();
-        }
+        "gitea_pulls_repo" => config.gitea_pulls_repo = repo_path(raw)?,
+        "gitea_kernel_pulls_repo" => config.gitea_kernel_pulls_repo = repo_path(raw)?,
         "slack_token" => config.slack_token = raw.to_owned(),
         "slack_channel" => config.slack_channel = raw.to_owned(),
         "slack_api_url" => config.slack_api_url = raw.to_owned(),
@@ -523,6 +529,29 @@ mod tests {
         assert_eq!(config.gitea_pulls_repo, "products/SLFO");
         set_attr(&mut config, "gitea_pulls_repo", "").unwrap();
         assert_eq!(config.gitea_pulls_repo, "");
+    }
+
+    #[test]
+    fn kernel_pulls_repo_is_shown_set_and_refused_as_pulls_repo_is() {
+        let mut config = Config::default();
+        assert!(ATTRS.contains(&"gitea_kernel_pulls_repo"));
+        set_attr(
+            &mut config,
+            "gitea_kernel_pulls_repo",
+            "products/SLFO_Kernel",
+        )
+        .unwrap();
+        assert_eq!(config.gitea_kernel_pulls_repo, "products/SLFO_Kernel");
+        assert_eq!(config.gitea_pulls_repo, "");
+        assert_eq!(
+            attr_value(&config, "gitea_kernel_pulls_repo").as_deref(),
+            Some("products/SLFO_Kernel")
+        );
+        let err = set_attr(&mut config, "gitea_kernel_pulls_repo", "../x").unwrap_err();
+        assert_eq!(err, "invalid owner/repo: ../x");
+        assert_eq!(config.gitea_kernel_pulls_repo, "products/SLFO_Kernel");
+        set_attr(&mut config, "gitea_kernel_pulls_repo", "").unwrap();
+        assert_eq!(config.gitea_kernel_pulls_repo, "");
     }
 
     #[test]

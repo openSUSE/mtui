@@ -862,15 +862,18 @@ and nothing is written there.
   starts with the summary (`live: read N of M shown rows: …`), the `dropped N
   rows whose verdict is no longer owed: …` line in the unassigned and `mine`
   views, and the untracked list's line (not read without `[gitea] pulls_repo`,
-  `PARTIAL` with the reason when cut short, unknown when it failed), so a
+  `PARTIAL` with the reason when cut short, unknown when it failed), then,
+  with `[gitea] kernel_pulls_repo` set, the kernel queue's `untracked kernel
+  list` line, so a
   capped reply keeps them; each row's live cells are one bounded line. Rows
   held by someone the view does not admit, rows not concluded (no review of a
   group, or groups that disagree) and rows whose read failed are listed apart;
   a failed read makes the call a tool error carrying the listing and naming
   those rows. With `json: true` it is one document, `{"summary", "rows",
-  "held", "unsettled", "live_failed", "dropped", "untracked", "notes",
-  "truncation"?}` (`untracked` is an object with its `status`, counts, `rows`
-  and `dropped`); each row's `live` object carries `standing`, `owner`,
+  "held", "unsettled", "live_failed", "dropped", "untracked",
+  "untracked_kernel", "notes", "truncation"?}` (`untracked` is an object with
+  its `status`, counts, `rows` and `dropped`; `untracked_kernel` is the same
+  for the kernel queue, `not_read` while its key is unset); each row's `live` object carries `standing`, `owner`,
   `gate`, `since`, `created` and `template` as the row shows them (unknown is
   `null`) and the typed read under `review`. It fails the same way. Without
   `live` the tool's output and cost are unchanged. The tool is still

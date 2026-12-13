@@ -102,6 +102,8 @@
 # Repository on [gitea] url whose open pull requests `updates --live` lists to
 # find the ones TeReGen has not ingested (owner/repo). Empty: not listed.
 # pulls_repo = "products/SLFO"
+# Kernel queue repository listed the same way, as its own list. Empty: not listed.
+# kernel_pulls_repo = "products/SLFO_Kernel"
 # API token for the Gitea PR review workflow (secret: masked as <set> by
 # `config show`/`config set`, never logged). Empty by default; the Gitea
 # connector refuses to build without it.

@@ -47,6 +47,7 @@ min_root_free = 512
 token = "tok-b"
 url = "https://gitea.b.example.com"
 pulls_repo = "org-b/repo-b"
+kernel_pulls_repo = "org-b/kernel-b"
 
 [slack]
 enabled = false

@@ -27,6 +27,7 @@ Config {
     gitea_token: "",
     gitea_url: "https://src.suse.de",
     gitea_pulls_repo: "",
+    gitea_kernel_pulls_repo: "",
     slack_enabled: false,
     slack_token: "",
     slack_channel: "",

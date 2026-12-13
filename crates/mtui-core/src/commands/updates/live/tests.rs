@@ -96,7 +96,33 @@ async fn mount_slfo_at(
         ResponseTemplate::new(200).set_body_string(doc),
     )
     .await;
-    let pr = format!("/api/v1/repos/products/SLFO/pulls/{n}");
+    mount_pull_in(
+        server,
+        "products/SLFO",
+        n,
+        state,
+        reviews,
+        comments,
+        head,
+        base,
+    )
+    .await;
+}
+
+/// Pull request `n` of `repo` as [`mount_slfo_at`] mounts it, without a
+/// report document.
+#[allow(clippy::too_many_arguments)]
+async fn mount_pull_in(
+    server: &MockServer,
+    repo: &str,
+    n: u64,
+    state: &str,
+    reviews: Value,
+    comments: Value,
+    head: &str,
+    base: &str,
+) {
+    let pr = format!("/api/v1/repos/{repo}/pulls/{n}");
     get(
         server,
         &pr,
@@ -119,7 +145,7 @@ async fn mount_slfo_at(
     }
     get(
         server,
-        &format!("/api/v1/repos/products/SLFO/issues/{n}/comments"),
+        &format!("/api/v1/repos/{repo}/issues/{n}/comments"),
         ok(comments),
     )
     .await;
@@ -1136,24 +1162,38 @@ async fn mount_listing_linking(
     pulls: Value,
     total: u64,
 ) {
+    mount_listing_of(server, PULLS, link_base, page, last, pulls, total).await;
+}
+
+/// [`mount_listing_linking`] of the repository whose pull requests are at
+/// `at`.
+async fn mount_listing_of(
+    server: &MockServer,
+    at: &str,
+    link_base: &str,
+    page: u32,
+    last: u32,
+    pulls: Value,
+    total: u64,
+) {
     // As Gitea links: next and last while a later page exists, first and prev
     // past the first page, and no `Link` header for a single page.
-    let at = |p: u32| format!("<{link_base}{PULLS}?limit=50&page={p}&sort=oldest&state=open>");
+    let link = |p: u32| format!("<{link_base}{at}?limit=50&page={p}&sort=oldest&state=open>");
     let mut links = Vec::new();
     if page < last {
-        links.push(format!("{}; rel=\"next\"", at(page + 1)));
-        links.push(format!("{}; rel=\"last\"", at(last)));
+        links.push(format!("{}; rel=\"next\"", link(page + 1)));
+        links.push(format!("{}; rel=\"last\"", link(last)));
     }
     if page > 1 {
-        links.push(format!("{}; rel=\"first\"", at(1)));
-        links.push(format!("{}; rel=\"prev\"", at(page.min(last) - 1)));
+        links.push(format!("{}; rel=\"first\"", link(1)));
+        links.push(format!("{}; rel=\"prev\"", link(page.min(last) - 1)));
     }
     let mut response = ok(pulls).insert_header("X-Total-Count", total.to_string().as_str());
     if !links.is_empty() {
         response = response.insert_header("Link", links.join(",").as_str());
     }
     Mock::given(method("GET"))
-        .and(path(PULLS))
+        .and(path(at))
         .and(query_param("state", "open"))
         .and(query_param("sort", "oldest"))
         .and(query_param("page", page.to_string()))
@@ -1669,6 +1709,13 @@ async fn g_picks_the_group_and_the_testing_list_is_not_narrowed() {
     );
 }
 
+/// The SLFO queue's list alone.
+async fn find_slfo(session: &mut Session, limits: untracked::Limits) -> untracked::Found {
+    untracked::find(session, vec![(Queue::Slfo, HashSet::new())], &[], limits)
+        .await
+        .remove(0)
+}
+
 fn limits(pages: u32, kept: usize, reads: usize, budget_ms: u64) -> untracked::Limits {
     untracked::Limits {
         pages,
@@ -1695,7 +1742,7 @@ async fn reading_stops_at_the_kept_cap_and_counts_the_rest() {
         .collect();
     mount_listing(&server, 1, 1, json!(pulls), 3).await;
     let (mut session, _buf) = untracked_session(&server);
-    let found = untracked::find(&mut session, &[], HashSet::new(), limits(30, 1, 10, 10_000)).await;
+    let found = find_slfo(&mut session, limits(30, 1, 10, 10_000)).await;
     let read: Vec<u64> = found.reads.iter().map(|c| c.number).collect();
     assert_eq!(read, [13, 12]);
     assert_eq!(found.summary.not_read, 1);
@@ -1704,7 +1751,7 @@ async fn reading_stops_at_the_kept_cap_and_counts_the_rest() {
         found.summary.reason.as_deref(),
         Some("1 candidate(s) not read past 1 kept or 10 read")
     );
-    let found = untracked::find(&mut session, &[], HashSet::new(), limits(30, 10, 2, 10_000)).await;
+    let found = find_slfo(&mut session, limits(30, 10, 2, 10_000)).await;
     assert_eq!(found.reads.len(), 2);
     assert_eq!(found.summary.not_read, 1);
 }
@@ -1719,7 +1766,7 @@ async fn the_listing_stops_at_its_cap_budget_and_unreadable_entries() {
         mount_listing(&server, page, 9, json!([]), 0).await;
     }
     let (mut session, _buf) = untracked_session(&server);
-    let found = untracked::find(&mut session, &[], HashSet::new(), limits(2, 10, 10, 10_000)).await;
+    let found = find_slfo(&mut session, limits(2, 10, 10, 10_000)).await;
     assert_eq!(found.summary.status, untracked::Status::Partial);
     assert_eq!(
         found.summary.reason.as_deref(),
@@ -1734,7 +1781,7 @@ async fn the_listing_stops_at_its_cap_budget_and_unreadable_entries() {
         .mount(&slow)
         .await;
     let (mut session, _buf) = untracked_session(&slow);
-    let found = untracked::find(&mut session, &[], HashSet::new(), limits(30, 10, 10, 300)).await;
+    let found = find_slfo(&mut session, limits(30, 10, 10, 300)).await;
     assert_eq!(found.summary.status, untracked::Status::Failed);
     assert_eq!(
         found.summary.reason.as_deref(),
@@ -1752,13 +1799,7 @@ async fn the_listing_stops_at_its_cap_budget_and_unreadable_entries() {
     )
     .await;
     let (mut session, _buf) = untracked_session(&broken);
-    let found = untracked::find(
-        &mut session,
-        &[],
-        HashSet::new(),
-        limits(30, 10, 10, 10_000),
-    )
-    .await;
+    let found = find_slfo(&mut session, limits(30, 10, 10, 10_000)).await;
     assert_eq!(found.summary.status, untracked::Status::Failed);
     assert_eq!(
         found.summary.reason.as_deref(),
@@ -2324,7 +2365,7 @@ async fn g_compares_groups_ignoring_case() {
 #[test]
 fn an_untracked_failure_reason_with_an_at_sign_is_kept() {
     let reason = "decoding pull requests: unknown reviewer bot@example at line 1";
-    let mut failed = untracked::Untracked::not_read("");
+    let mut failed = untracked::Untracked::not_read(Queue::Slfo, "");
     failed.fail(reason);
     assert_eq!(failed.reason.as_deref(), Some(reason));
 }
@@ -2476,7 +2517,7 @@ async fn reading_stops_exactly_at_the_kept_cap() {
     let (mut session, _buf) = untracked_session(&server);
     let mut caps = limits(30, 2, 10, 10_000);
     caps.batch = 4;
-    let found = untracked::find(&mut session, &[], HashSet::new(), caps).await;
+    let found = find_slfo(&mut session, caps).await;
     assert_eq!(found.reads.len(), 2);
     assert_eq!(found.summary.not_read, 1);
 }
@@ -2501,13 +2542,7 @@ async fn a_cancel_during_the_reads_is_cancelled() {
         .respond_with(CancelOnRequest { token })
         .mount(&server)
         .await;
-    let found = untracked::find(
-        &mut session,
-        &[],
-        HashSet::new(),
-        limits(30, 10, 10, 10_000),
-    )
-    .await;
+    let found = find_slfo(&mut session, limits(30, 10, 10, 10_000)).await;
     assert_eq!(found.summary.status, untracked::Status::Cancelled);
     assert_eq!(found.reads.len(), 1);
     assert_eq!(
@@ -2515,4 +2550,293 @@ async fn a_cancel_during_the_reads_is_cancelled() {
         "the untracked list was cancelled after listing 2 open pull requests and reading 1 \
          of 2 candidates; it is unknown, not complete"
     );
+}
+
+// ------------------------------------------------------ the kernel queue
+
+const KERNEL_PULLS: &str = "/api/v1/repos/products/SLFO_Kernel/pulls";
+
+/// Kernel pull request `n`, its gate owed to qam-sle.
+async fn mount_kernel_pull(server: &MockServer, n: u64) {
+    mount_pull_in(
+        server,
+        "products/SLFO_Kernel",
+        n,
+        "open",
+        review("REQUEST_REVIEW"),
+        json!([]),
+        HEAD,
+        "slfo-kernel-1.0",
+    )
+    .await;
+}
+
+async fn mount_kernel_listing(server: &MockServer, pulls: Value, total: u64) {
+    mount_listing_of(server, KERNEL_PULLS, &server.uri(), 1, 1, pulls, total).await;
+}
+
+fn with_kernel(mut pair: (Session, Buffer)) -> (Session, Buffer) {
+    pair.0.config.gitea_kernel_pulls_repo = "products/SLFO_Kernel".to_owned();
+    pair
+}
+
+/// TeReGen lists SLFO 12; both repositories hold an open pull request 12
+/// requesting qam-sle.
+async fn two_queue_server() -> MockServer {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(12)])).await;
+    mount_slfo(&server, 12, "open", review("REQUEST_REVIEW"), json!([])).await;
+    mount_kernel_pull(&server, 12).await;
+    let twelve = json!([open_pull(12, false, &["qam-sle-review"])]);
+    mount_listing(&server, 1, 1, twelve.clone(), 1).await;
+    mount_kernel_listing(&server, twelve, 1).await;
+    server
+}
+
+/// TeReGen's row SUSE:SLFO:1.2:12 tracks the SLFO pull request 12 only: the
+/// kernel repository's pull request 12 is listed apart, under its own line.
+#[tokio::test]
+async fn the_kernel_queue_is_listed_apart_and_tracked_on_its_own() {
+    let server = two_queue_server().await;
+    let (mut session, buf) = with_kernel(untracked_session(&server));
+    run(&mut session, &["--live"]).await.unwrap();
+    let out = buf.contents();
+    assert!(
+        out.contains(
+            "\nuntracked list: 1 of 1 open pull requests in products/SLFO listed; 0 request \
+             the review of qam-sle and are not in TeReGen's testing list; 0 read live, 0 not \
+             read; drafts are not part of the list (0 skipped)\nuntracked kernel list: 1 of 1 \
+             open pull requests in products/SLFO_Kernel listed; 1 request the review of \
+             qam-sle and are not in TeReGen's testing list; 1 read live, 0 not read; drafts \
+             are not part of the list (0 skipped)\n"
+        ),
+        "{out}"
+    );
+    let kernel = section(
+        &out,
+        "Untracked (kernel): open pull requests requesting the review of qam-sle that are not \
+         in TeReGen's testing list (1):\n",
+    );
+    assert!(
+        line_with(&kernel, "/products/SLFO_Kernel/pulls/12").contains("owner=- gate=owed"),
+        "{out}"
+    );
+    assert!(!out.contains("Untracked: "), "{out}");
+    let testing_reads = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/updates")
+        .count();
+    assert_eq!(testing_reads, 2, "the queue and one testing list");
+
+    let (mut session, buf) = with_kernel(untracked_session(&server));
+    run(&mut session, &["--live", "--json"]).await.unwrap();
+    let doc: Value = serde_json::from_str(&buf.contents()).unwrap();
+    assert_eq!(doc["untracked"]["candidates"], 0, "{doc}");
+    let kernel = &doc["untracked_kernel"];
+    assert_eq!(kernel["status"], "complete", "{doc}");
+    assert_eq!(kernel["repository"], "products/SLFO_Kernel", "{doc}");
+    assert_eq!(kernel["rows"][0]["number"], 12, "{doc}");
+    assert_eq!(kernel["rows"][0]["live"]["gate"], "owed", "{doc}");
+}
+
+/// The unset kernel queue leaves the text listing as it is without it, byte
+/// for byte.
+#[tokio::test]
+async fn an_unset_kernel_queue_leaves_the_text_listing_unchanged() {
+    let server = untracked_server("REQUEST_REVIEW").await;
+    let (mut session, buf) = untracked_session(&server);
+    run(&mut session, &["--live"]).await.unwrap();
+    assert_eq!(
+        buf.contents().replace(&server.uri(), "<gitea>"),
+        "live: read 1 of 1 shown row: 1 owed, 0 held, 0 given, 0 not concluded, 0 failed\n\
+         dropped 0 rows whose verdict is no longer owed\n\
+         untracked list: 4 of 4 open pull requests in products/SLFO listed; 1 request the \
+         review of qam-sle and are not in TeReGen's testing list; 1 read live, 0 not read; \
+         drafts are not part of the list (1 skipped)\n\
+         Update queue (1):\n  \
+         prio=93    testing    SLFO         -           SUSE:SLFO:1.2:7 assignee=unassigned \
+         owner=- gate=owed since=2026-01-03T00:00:00+00:00 \
+         created=2026-01-01T00:00:00+00:00 template=current\n\
+         Untracked: open pull requests requesting the review of qam-sle that are not in \
+         TeReGen's testing list (1):\n  \
+         <gitea>/products/SLFO/pulls/12 owner=- gate=owed \
+         since=2026-01-03T00:00:00+00:00 created=2026-01-01T00:00:00+00:00 template=n/a\n"
+    );
+    assert!(paths(&server).await.iter().all(|p| p != KERNEL_PULLS));
+}
+
+/// `--json` always carries the kernel list: not read while its key is unset.
+#[tokio::test]
+async fn an_unset_kernel_queue_is_not_read_in_json() {
+    let server = untracked_server("REQUEST_REVIEW").await;
+    let (mut session, buf) = untracked_session(&server);
+    run(&mut session, &["--live", "--json"]).await.unwrap();
+    let doc: Value = serde_json::from_str(&buf.contents()).unwrap();
+    assert_eq!(doc["untracked"]["status"], "complete", "{doc}");
+    let kernel = &doc["untracked_kernel"];
+    assert_eq!(kernel["status"], "not_read", "{doc}");
+    assert_eq!(
+        kernel["reason"],
+        "no [gitea] kernel_pulls_repo is set; set it to list the open pull requests TeReGen \
+         has not ingested",
+        "{doc}"
+    );
+    assert_eq!(kernel["rows"], json!([]), "{doc}");
+}
+
+/// A kernel listing that fails leaves the SLFO list printed and fails the
+/// call after the listing, naming the kernel list.
+#[tokio::test]
+async fn a_failed_kernel_listing_fails_after_the_slfo_list() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([])).await;
+    mount_slfo(&server, 12, "open", review("REQUEST_REVIEW"), json!([])).await;
+    mount_listing(
+        &server,
+        1,
+        1,
+        json!([open_pull(12, false, &["qam-sle-review"])]),
+        1,
+    )
+    .await;
+    get(&server, KERNEL_PULLS, ResponseTemplate::new(500)).await;
+    let (mut session, buf) = with_kernel(untracked_session(&server));
+    let err = run(&mut session, &["--live"]).await.unwrap_err();
+    let out = buf.contents();
+    let untracked = section(
+        &out,
+        "Untracked: open pull requests requesting the review of qam-sle that are not in \
+         TeReGen's testing list (1):\n",
+    );
+    assert!(untracked.contains("/products/SLFO/pulls/12"), "{out}");
+    let kernel = line_with(&out, "the untracked kernel list could not be read: ");
+    assert!(kernel.ends_with("; it is unknown, not empty"), "{out}");
+    assert!(
+        matches!(&err, CommandError::Other(m)
+            if m.starts_with("the untracked kernel list could not be read: ")),
+        "{err:?}"
+    );
+}
+
+/// Cancels `token` as the request arrives and answers it at once.
+struct CancelAndAnswer {
+    token: tokio_util::sync::CancellationToken,
+    answer: Value,
+}
+
+impl wiremock::Respond for CancelAndAnswer {
+    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+        self.token.cancel();
+        ok(self.answer.clone())
+    }
+}
+
+/// A cancel once the SLFO list was read keeps it; the kernel list, read
+/// after it, is cancelled.
+#[tokio::test]
+async fn a_cancel_between_the_queues_keeps_the_slfo_list() {
+    for as_json in [false, true] {
+        let server = MockServer::start().await;
+        mount_queue(&server, json!([])).await;
+        let (mut session, buf) = with_kernel(untracked_session(&server));
+        let token = tokio_util::sync::CancellationToken::new();
+        session.set_cancel_token(token.clone());
+        Mock::given(method("GET"))
+            .and(path(KERNEL_PULLS))
+            .respond_with(CancelAndAnswer {
+                token,
+                answer: json!([open_pull(12, false, &["qam-sle-review"])]),
+            })
+            .mount(&server)
+            .await;
+        mount_slfo(&server, 12, "open", review("REQUEST_REVIEW"), json!([])).await;
+        mount_listing(
+            &server,
+            1,
+            1,
+            json!([open_pull(12, false, &["qam-sle-review"])]),
+            1,
+        )
+        .await;
+        let argv: &[&str] = if as_json {
+            &["--live", "--json"]
+        } else {
+            &["--live"]
+        };
+        let err = run(&mut session, argv).await.unwrap_err();
+        assert!(
+            matches!(&err, CommandError::Cancelled(m)
+                if m == "untracked kernel list cancelled after listing 0 open pull requests \
+                         and reading 0 of 0 candidates"),
+            "{err:?}"
+        );
+        let out = buf.contents();
+        if as_json {
+            let doc: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(doc["untracked"]["status"], "complete", "{doc}");
+            assert_eq!(doc["untracked"]["rows"][0]["number"], 12, "{doc}");
+            assert_eq!(doc["untracked_kernel"]["status"], "cancelled", "{doc}");
+        } else {
+            assert!(
+                out.contains(
+                    "\nthe untracked kernel list was cancelled after listing 0 open pull \
+                     requests and reading 0 of 0 candidates; it is unknown, not complete\n"
+                ),
+                "{out}"
+            );
+            assert!(out.contains("1 read live, 0 not read"), "{out}");
+        }
+    }
+}
+
+/// With only the kernel queue set, the SLFO line is the unset one and the
+/// kernel queue is listed.
+#[tokio::test]
+async fn only_the_kernel_queue_set_lists_it() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([])).await;
+    mount_kernel_pull(&server, 12).await;
+    mount_kernel_listing(
+        &server,
+        json!([open_pull(12, false, &["qam-sle-review"])]),
+        1,
+    )
+    .await;
+    let (mut session, buf) = with_kernel(session_at(&server));
+    run(&mut session, &["--live"]).await.unwrap();
+    let out = buf.contents();
+    assert!(
+        out.contains(
+            "\nthe untracked list was not read: no [gitea] pulls_repo is set; set it to list \
+             the open pull requests TeReGen has not ingested\nuntracked kernel list: 1 of 1 \
+             open pull requests in products/SLFO_Kernel listed; 1 request"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("/products/SLFO_Kernel/pulls/12 "), "{out}");
+    assert!(paths(&server).await.iter().all(|p| p != PULLS));
+}
+
+/// `--embargoed yes` reads neither queue, and says so for each.
+#[tokio::test]
+async fn embargoed_yes_reads_no_kernel_list() {
+    let server = two_queue_server().await;
+    let (_dashboard, session, buf) = with_dashboard(&server, ok(json!([]))).await;
+    let (mut session, buf) = with_kernel((session, buf));
+    session.config.gitea_pulls_repo = "products/SLFO".to_owned();
+    run(&mut session, &["--live", "--embargoed", "yes"])
+        .await
+        .unwrap();
+    assert!(
+        buf.contents().contains(
+            "\nthe untracked kernel list was not read: --embargoed yes keeps no untracked pull \
+             request: with no queue row its embargo state is unknown\n"
+        ),
+        "{}",
+        buf.contents()
+    );
+    assert!(paths(&server).await.iter().all(|p| p != KERNEL_PULLS));
 }
