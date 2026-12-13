@@ -630,9 +630,8 @@ pub fn check(doc: &ReportDocument, workflow: Workflow) -> Vec<Finding> {
                     FindingCode::ControlCharacter,
                     c.pointer,
                     format!(
-                        "{at}, which makes the report unreadable on TeReGen; commit refuses it. \
-                         Remove it with report_field_write (report_section_write where that \
-                         refuses the field, report_new_issue_write for a bug you filed)"
+                        "{at}, which makes the report unreadable on TeReGen; commit refuses it; {}",
+                        super::control::REMEDY
                     ),
                 ),
                 super::control::Owner::Pipeline => Finding::new(
@@ -1617,6 +1616,7 @@ mod tests {
             "{}",
             got[0].message
         );
+        assert!(got[0].message.contains("`edit`"), "{}", got[0].message);
         assert!(
             got[2]
                 .message

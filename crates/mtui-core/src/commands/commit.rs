@@ -234,10 +234,9 @@ pub(crate) async fn upload_and_report(
         };
         return Err(CommandError::Other(format!(
             "{} is a control character, which makes the report unreadable on TeReGen, so \
-             nothing was sent{more}; remove it with the `edit` editor, or on MCP with \
-             report_field_write (report_section_write where that refuses the field, \
-             report_new_issue_write for a bug you filed). The edits stay saved",
-            one_line(&first.to_string(), Some(200))
+             nothing was sent{more}; {}. The edits stay saved",
+            one_line(&first.to_string(), Some(200)),
+            control::REMEDY
         )));
     }
     let report_wd = session
