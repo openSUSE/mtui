@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 use mtui_config::Config;
 use mtui_core::ReportAccess;
 use mtui_datasources::teregen::{ArtifactEntry, TeregenV2, TeregenV2Error};
-use mtui_testreport::{PendingEdits, RestoreError, SaveError, SaveJob, SavedEdits, TestReportBase};
+use mtui_testreport::{
+    PendingEdits, RestoreError, RevisionError, SaveError, SaveJob, SavedEdits, TestReportBase,
+};
 use mtui_types::report_document::patch::{self, Seams, Selector};
 use mtui_types::report_document::{Section, SectionWriteError, policy};
 use mtui_types::sanitize::{MESSAGE_LIMIT, POINTER_LIMIT, QUOTE_LIMIT, one_line};
@@ -40,13 +42,21 @@ const DOCUMENT_NOTE: &str =
 
 const UNCOMMITTED_NOTE: &str = "`source: \"uncommitted\"` reads the edits an earlier run saved instead \
      (see load_template's notice), with `differs` against the loaded document, so they can be \
-     re-applied after `discard_authored`; it refuses when none is waiting.";
+     re-applied after `discard_authored`; it refuses when none is waiting. That reply carries \
+     no `revision`, as the token names the loaded document.";
 
 const WRITE_NOTE: &str = "Validated against the report schema locally, refused with the offending pointers, \
      applied to the loaded report, and saved to disk beside it so it survives a restart; `commit` \
      uploads it. A reply carrying `unsaved` was applied but not saved (the reason follows), so \
      commit soon. Refused while uncommitted edits an earlier run saved are waiting: run \
      load_template with restore_uncommitted or discard_authored first.";
+
+const REVISION_NOTE: &str = "The reply carries `revision`, a token naming the loaded document's \
+     content; pass it as a write's `if_revision`.";
+
+const IF_REVISION_NOTE: &str = "With `if_revision`, the write is refused and nothing is written when the \
+     document is no longer the one that `revision` names; the reply carries the new `revision` \
+     for the next write. Leave it out to write whatever the document now holds.";
 
 const LOG_REF_NOTE: &str = "In a `comment` field, `{{log:<host>:<n>}}` is replaced by entry <n> of <host>'s \
      command log as show_log numbers it (`log:<host>:<n>`): a fenced block with the command, its \
@@ -64,6 +74,13 @@ const LOG_REF_NEW_ISSUE: &str = "`title` and `comment` are read even when they e
 
 fn no_document() -> McpCommandError {
     refuse("no report document loaded — run load_template or regenerate")
+}
+
+fn if_revision_prop() -> Value {
+    json!({
+        "type": "string",
+        "description": "The `revision` the read this write is based on returned; refused when the document has changed since.",
+    })
 }
 
 fn access_refusal(access: ReportAccess, rrid: &str) -> McpCommandError {
@@ -104,7 +121,7 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
             "List the report document's sections (`name`, byte `size` — advisory, \
              `has_unanswered`) and its completeness: `complete`, and `unfilled`, the \
              RFC 6901 pointer of every null leaf. `dirty` is true while edits are not \
-             yet uploaded by `commit`. {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
+             yet uploaded by `commit`. {REVISION_NOTE} {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
         ),
         input_schema: schema(vec![("template", template_prop())], &[]),
         read_only: true,
@@ -113,7 +130,8 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
     let section_read = ToolDescriptor {
         name: "report_section_read".to_owned(),
         description: format!(
-            "Read one section of the report document as JSON (`data`). {UNCOMMITTED_NOTE} \
+            "Read one section of the report document as JSON (`data`). {REVISION_NOTE} \
+             {UNCOMMITTED_NOTE} \
              {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
         ),
         input_schema: schema(
@@ -143,7 +161,7 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
              keys (use report_issue_write for one entry); `new_issues` is the list of tester-filed \
              bugs and a write replaces it (report_new_issue_write changes one). {WRITE_NOTE} A later `export` \
              overwrites testing.install, testing.openqa and people.testers. {LOG_REF_NOTE} \
-             {LOG_REF_KEPT} {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
+             {LOG_REF_KEPT} {IF_REVISION_NOTE} {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
         ),
         input_schema: schema(
             vec![
@@ -162,6 +180,7 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
                         ] }),
                     ),
                 ),
+                ("if_revision", if_revision_prop()),
                 ("template", template_prop()),
             ],
             &["section", "value"],
@@ -178,7 +197,7 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
         description: format!(
             "Set `verdict` or `comment` back to unanswered (null), so report_sections lists it \
              as unfilled again; any other section is refused. Applied to local state only; \
-             `commit` uploads it. {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
+             `commit` uploads it. {IF_REVISION_NOTE} {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
         ),
         input_schema: schema(
             vec![
@@ -186,6 +205,7 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
                     "section",
                     section_prop(nullable, "Section to set back to unanswered."),
                 ),
+                ("if_revision", if_revision_prop()),
                 ("template", template_prop()),
             ],
             &["section"],
@@ -210,7 +230,7 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
              (`refhost`, `before`, `after`) and testing.openqa are refused. The next `export` \
              rewrites every covered host's check row, its `verdict` included. An absent \
              testing.regression is created with its keys null first. {WRITE_NOTE} \
-             {LOG_REF_NOTE} {LOG_REF_FIELD} {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
+             {LOG_REF_NOTE} {LOG_REF_FIELD} {IF_REVISION_NOTE} {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
         ),
         input_schema: schema(
             vec![
@@ -233,6 +253,7 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
                         ] }),
                     ),
                 ),
+                ("if_revision", if_revision_prop()),
                 ("template", template_prop()),
             ],
             &["pointer", "value"],
@@ -252,8 +273,8 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
              budget is cut and flagged with `cut_line` and `truncated`; its reply's \
              `next_offset` names the same line and `next_byte` the byte to resume it at, passed \
              back as `byte`. Any other field returns `value`; over the budget its largest text \
-             fields come back as `elided` stubs, each read here by its pointer. {DOCUMENT_NOTE} \
-             {TEMPLATE_NOTE}"
+             fields come back as `elided` stubs, each read here by its pointer. Every page \
+             carries `revision`; pass it as a write's `if_revision`. {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
         ),
         input_schema: schema(
             vec![
@@ -306,8 +327,8 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
              is in both). Only `new_text` is read for log references; `old_text` and the rest \
              of the field are taken literally, and a reference opening or closing `new_text` \
              gets a line of its own. {WRITE_NOTE} {LOG_REF_NOTE} A reference in any other \
-             field, or one that does not resolve, refuses the patch. {DOCUMENT_NOTE} \
-             {TEMPLATE_NOTE}"
+             field, or one that does not resolve, refuses the patch. {IF_REVISION_NOTE} \
+             {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
         ),
         input_schema: schema(
             vec![
@@ -343,6 +364,7 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
                     "expected_occurrences",
                     json!({ "type": "integer", "minimum": 1, "default": 1, "description": "How many times the old text or block must occur; each is replaced." }),
                 ),
+                ("if_revision", if_revision_prop()),
                 ("template", template_prop()),
             ],
             &["pointer", "new_text"],
@@ -355,7 +377,7 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
         description: format!(
             "Without `issue_id`, list the report's issues (`id`, `title`, `status`, \
              `severity`, `new` — true for a tester-filed bug); with it, read that issue in full. \
-             {UNCOMMITTED_NOTE} {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
+             {REVISION_NOTE} {UNCOMMITTED_NOTE} {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
         ),
         input_schema: schema(
             vec![
@@ -376,8 +398,8 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
         description: format!(
             "Replace one existing issue of the report document with `value`; the issue set \
              cannot grow or shrink (use report_new_issue_write / report_new_issue_delete for \
-             tester-filed bugs). {WRITE_NOTE} {LOG_REF_NOTE} {LOG_REF_KEPT} {DOCUMENT_NOTE} \
-             {TEMPLATE_NOTE}"
+             tester-filed bugs). {WRITE_NOTE} {LOG_REF_NOTE} {LOG_REF_KEPT} {IF_REVISION_NOTE} \
+             {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
         ),
         input_schema: schema(
             vec![
@@ -392,6 +414,7 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
                         json!({ "type": "object" }),
                     ),
                 ),
+                ("if_revision", if_revision_prop()),
                 ("template", template_prop()),
             ],
             &["issue_id", "value"],
@@ -406,7 +429,7 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
              of one already filed (`new: true` in report_issue_read). An existing entry keeps \
              its reproducer, status and severity; an empty `comment` clears it. A pipeline \
              issue is refused: use report_issue_write for those. {WRITE_NOTE} {LOG_REF_NOTE} \
-             {LOG_REF_NEW_ISSUE} {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
+             {LOG_REF_NEW_ISSUE} {IF_REVISION_NOTE} {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
         ),
         input_schema: schema(
             vec![
@@ -422,6 +445,7 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
                     "comment",
                     json!({ "type": "string", "description": "Optional free text about the bug." }),
                 ),
+                ("if_revision", if_revision_prop()),
                 ("template", template_prop()),
             ],
             &["issue_id", "title"],
@@ -433,7 +457,8 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
         name: "report_new_issue_delete".to_owned(),
         description: format!(
             "Remove a bug the tester filed with report_new_issue_write. Pipeline issues cannot \
-             be removed and are refused. {WRITE_NOTE} {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
+             be removed and are refused. {WRITE_NOTE} {IF_REVISION_NOTE} {DOCUMENT_NOTE} \
+             {TEMPLATE_NOTE}"
         ),
         input_schema: schema(
             vec![
@@ -441,6 +466,7 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
                     "issue_id",
                     issue_id_prop("Key of a tester-filed bug, such as `bsc#1234567`."),
                 ),
+                ("if_revision", if_revision_prop()),
                 ("template", template_prop()),
             ],
             &["issue_id"],
@@ -576,6 +602,7 @@ async fn dispatch_document_tool_inner(
     }
 
     let template = opt_str(kwargs, "template")?;
+    let if_revision = opt_str(kwargs, "if_revision")?;
     let out = match name {
         "report_sections" => report_sections(session, template, ran_under).await?,
         "report_section_read" => {
@@ -602,7 +629,7 @@ async fn dispatch_document_tool_inner(
                 section.is_tester_writable()
                     && !matches!(section, Section::Verdict | Section::Comment),
             )?;
-            report_section_write(session, section, value, template, ran_under).await?
+            report_section_write(session, section, value, template, if_revision, ran_under).await?
         }
         "report_section_clear" => {
             let section = section_arg(kwargs)?;
@@ -611,13 +638,21 @@ async fn dispatch_document_tool_inner(
                     "section {section} cannot be cleared: only verdict and comment can be unanswered"
                 )));
             }
-            report_section_write(session, section, Value::Null, template, ran_under).await?
+            report_section_write(
+                session,
+                section,
+                Value::Null,
+                template,
+                if_revision,
+                ran_under,
+            )
+            .await?
         }
         "report_field_write" => {
             let pointer =
                 opt_str(kwargs, "pointer")?.ok_or_else(|| refuse("`pointer` is required"))?;
             let value = value_arg(kwargs, false)?;
-            report_field_write(session, pointer, value, template, ran_under).await?
+            report_field_write(session, pointer, value, template, if_revision, ran_under).await?
         }
         "report_field_read" => {
             let pointer =
@@ -650,7 +685,14 @@ async fn dispatch_document_tool_inner(
                 )));
             }
             report_field_patch(
-                session, pointer, selector, new_text, expected, template, ran_under,
+                session,
+                pointer,
+                selector,
+                new_text,
+                expected,
+                template,
+                if_revision,
+                ran_under,
             )
             .await?
         }
@@ -669,19 +711,28 @@ async fn dispatch_document_tool_inner(
             let issue_id =
                 opt_str(kwargs, "issue_id")?.ok_or_else(|| refuse("`issue_id` is required"))?;
             let value = value_arg(kwargs, true)?;
-            report_issue_write(session, issue_id, value, template, ran_under).await?
+            report_issue_write(session, issue_id, value, template, if_revision, ran_under).await?
         }
         "report_new_issue_write" => {
             let issue_id =
                 opt_str(kwargs, "issue_id")?.ok_or_else(|| refuse("`issue_id` is required"))?;
             let title = opt_str(kwargs, "title")?.ok_or_else(|| refuse("`title` is required"))?;
             let comment = opt_str(kwargs, "comment")?;
-            report_new_issue_write(session, issue_id, title, comment, template, ran_under).await?
+            report_new_issue_write(
+                session,
+                issue_id,
+                title,
+                comment,
+                template,
+                if_revision,
+                ran_under,
+            )
+            .await?
         }
         "report_new_issue_delete" => {
             let issue_id =
                 opt_str(kwargs, "issue_id")?.ok_or_else(|| refuse("`issue_id` is required"))?;
-            report_new_issue_delete(session, issue_id, template, ran_under).await?
+            report_new_issue_delete(session, issue_id, template, if_revision, ran_under).await?
         }
         "report_files" => report_files(session, template, ran_under).await?,
         "report_file_read" => {
@@ -830,12 +881,14 @@ async fn read_base<R>(
 async fn write_base(
     session: &McpSession,
     template: Option<&str>,
+    if_revision: Option<&str>,
     ran_under: Option<&ScopeSlot>,
     f: impl FnOnce(&mut TestReportBase) -> Result<Written, McpCommandError>,
 ) -> Result<Value, McpCommandError> {
     write_expanded(
         session,
         template,
+        if_revision,
         ran_under,
         "",
         Value::Null,
@@ -852,15 +905,19 @@ type Written = (Value, Result<Option<SaveJob>, SaveError>);
 /// pointer `at`, with its log references expanded from the target template's
 /// protocol, under the same locks, so a reference that does not resolve or
 /// stands outside a comment field leaves the document untouched. With
-/// `keep_stored`, a string equal to the stored one is kept as it is.
+/// `keep_stored`, a string equal to the stored one is kept as it is. With
+/// `if_revision`, a document whose revision differs refuses before anything
+/// else; the reply carries the revision `f` left.
 ///
 /// The save of the changed document runs on a blocking thread after the
 /// session mutex is released; the template's scoped lock stays held, so it
 /// stays ordered against that template's commit. The reply is built only once
 /// the save finished, so a reply without `unsaved` means the edit is on disk.
+#[allow(clippy::too_many_arguments)]
 async fn write_expanded(
     session: &McpSession,
     template: Option<&str>,
+    if_revision: Option<&str>,
     ran_under: Option<&ScopeSlot>,
     at: &str,
     value: Value,
@@ -871,6 +928,12 @@ async fn write_expanded(
     let mut guard = session.session().lock().await;
     let rrid = resolve_rrid(&guard, template)?;
     record_scope(ran_under, || CallScope::Templates(vec![rrid.clone()]));
+    if let Some(given) = if_revision {
+        guard
+            .with_report(&rrid, |report| report.base().check_revision(given))
+            .map_err(|access| access_refusal(access, &rrid))?
+            .map_err(stale_refusal)?;
+    }
     let max = session.max_input_bytes();
     let value = if keep_stored {
         guard.expand_log_refs(&rrid, at, value, max)
@@ -884,7 +947,11 @@ async fn write_expanded(
             if let Some(refusal) = base.pending_refusal() {
                 return Err(refuse(refusal.to_string()));
             }
-            f(base, value)
+            let (mut reply, save) = f(base, value)?;
+            if let Some(revision) = revision_of(base) {
+                reply["revision"] = json!(revision);
+            }
+            Ok((reply, save))
         })
         .map_err(|access| access_refusal(access, &rrid))??;
     drop(guard);
@@ -905,6 +972,35 @@ async fn write_expanded(
         Err(e) => Err(e.to_string()),
     };
     Ok(noting_unsaved(reply, saved))
+}
+
+fn stale_refusal(err: RevisionError) -> McpCommandError {
+    match err {
+        RevisionError::Mismatch(m) => refuse(format!(
+            "{m}; nothing was written. Read the current content again and retry with its revision"
+        )),
+        RevisionError::Unhashable(_) => refuse(format!("{err}; nothing was written")),
+    }
+}
+
+/// The loaded document's revision; `None` without a document, or when it
+/// cannot be computed, which never fails the read or the applied write.
+fn revision_of(base: &TestReportBase) -> Option<String> {
+    match base.document_revision()? {
+        Ok(revision) => Some(revision),
+        Err(e) => {
+            tracing::warn!("the report's revision could not be computed: {e}");
+            None
+        }
+    }
+}
+
+/// `out` with the loaded document's `revision`.
+fn with_revision(mut out: Value, base: &TestReportBase) -> Value {
+    if let Some(revision) = revision_of(base) {
+        out["revision"] = json!(revision);
+    }
+    out
 }
 
 /// `out` with an `unsaved` note when the write that produced it was not
@@ -1165,13 +1261,14 @@ async fn report_sections(
     read_base(session, template, ran_under, |base| {
         let doc = base.document.as_ref().ok_or_else(no_document)?;
         let completeness = doc.completeness();
-        Ok(json!({
+        let out = json!({
             "id": doc.id,
             "dirty": base.document_dirty,
             "sections": doc.section_summaries(),
             "complete": completeness.complete,
             "unfilled": completeness.unfilled,
-        }))
+        });
+        Ok(with_revision(out, base))
     })
     .await
 }
@@ -1189,7 +1286,8 @@ async fn report_section_read(
             let data = doc.section(section).ok_or_else(|| {
                 refuse(format!("section {section} is not present in this report"))
             })?;
-            return Ok(json!({ "id": doc.id, "section": section.as_str(), "data": data }));
+            let out = json!({ "id": doc.id, "section": section.as_str(), "data": data });
+            return Ok(with_revision(out, base));
         }
         let (pending, saved) = saved_for_read(base, &doc.id)?;
         let data = saved.document.section(section).ok_or_else(|| {
@@ -1238,7 +1336,10 @@ async fn report_issue_read(
         if source == Source::Local {
             let Some(issue_id) = issue_id else {
                 let index: Vec<Value> = issue_index(&issues).map(|(_, entry)| entry).collect();
-                return Ok(json!({ "id": doc.id, "issues": index }));
+                return Ok(with_revision(
+                    json!({ "id": doc.id, "issues": index }),
+                    base,
+                ));
             };
             let issue = issues.get(issue_id).ok_or_else(|| {
                 refuse(format!(
@@ -1246,7 +1347,8 @@ async fn report_issue_read(
                     one_line(issue_id, Some(QUOTE_LIMIT))
                 ))
             })?;
-            return Ok(json!({ "id": doc.id, "issue_id": issue_id, "issue": issue }));
+            let out = json!({ "id": doc.id, "issue_id": issue_id, "issue": issue });
+            return Ok(with_revision(out, base));
         }
         let (_, saved) = saved_for_read(base, &doc.id)?;
         let saved_issues = saved
@@ -1322,9 +1424,24 @@ async fn report_field_read(
         })?;
         let Value::String(text) = value else {
             let out = json!({ "id": doc.id, "pointer": pointer, "value": value });
-            return Ok(elide_to_fit(out, "value", pointer, cap));
+            return Ok(elide_to_fit(
+                with_revision(out, base),
+                "value",
+                pointer,
+                cap,
+            ));
         };
-        field_page(&doc.id, pointer, text, offset, byte, limit, cap)
+        let revision = revision_of(base);
+        field_page(
+            &doc.id,
+            revision.as_deref(),
+            pointer,
+            text,
+            offset,
+            byte,
+            limit,
+            cap,
+        )
     })
     .await
 }
@@ -1332,8 +1449,10 @@ async fn report_field_read(
 /// The window of `text`'s lines from 1-based `offset`, starting `byte` bytes
 /// into that line, at most `limit` lines whose reply fits `cap`; a first line
 /// over it is cut and resumes at `next_byte`.
+#[allow(clippy::too_many_arguments)]
 fn field_page(
     id: &str,
+    revision: Option<&str>,
     pointer: &str,
     text: &str,
     offset: usize,
@@ -1346,6 +1465,7 @@ fn field_page(
     // The reply without content, every paging key at its widest.
     let skeleton = json!({
         "id": id,
+        "revision": revision,
         "pointer": pointer,
         "size": text.len(),
         "total_lines": lines.len(),
@@ -1426,6 +1546,9 @@ fn field_page(
         "returned_lines": taken,
         "content": content,
     });
+    if let Some(revision) = revision {
+        out["revision"] = json!(revision);
+    }
     if let Some(next) = next_byte {
         out["cut_line"] = json!(offset);
         out["truncated"] = json!(true);
@@ -1570,6 +1693,7 @@ async fn report_section_write(
     section: Section,
     value: Value,
     template: Option<&str>,
+    if_revision: Option<&str>,
     ran_under: Option<&ScopeSlot>,
 ) -> Result<Value, McpCommandError> {
     let at = format!("/{}", section.as_str());
@@ -1577,6 +1701,7 @@ async fn report_section_write(
     write_expanded(
         session,
         template,
+        if_revision,
         ran_under,
         &at,
         value,
@@ -1604,11 +1729,13 @@ async fn report_field_write(
     pointer: &str,
     value: Value,
     template: Option<&str>,
+    if_revision: Option<&str>,
     ran_under: Option<&ScopeSlot>,
 ) -> Result<Value, McpCommandError> {
     write_expanded(
         session,
         template,
+        if_revision,
         ran_under,
         pointer,
         value,
@@ -1643,6 +1770,7 @@ fn reference_seams(text: &str) -> Seams {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn report_field_patch(
     session: &McpSession,
     pointer: &str,
@@ -1650,6 +1778,7 @@ async fn report_field_patch(
     new_text: &str,
     expected: usize,
     template: Option<&str>,
+    if_revision: Option<&str>,
     ran_under: Option<&ScopeSlot>,
 ) -> Result<Value, McpCommandError> {
     let seams = reference_seams(new_text);
@@ -1657,6 +1786,7 @@ async fn report_field_patch(
     write_expanded(
         session,
         template,
+        if_revision,
         ran_under,
         pointer,
         json!(new_text),
@@ -1701,6 +1831,7 @@ async fn report_issue_write(
     issue_id: &str,
     value: Value,
     template: Option<&str>,
+    if_revision: Option<&str>,
     ran_under: Option<&ScopeSlot>,
 ) -> Result<Value, McpCommandError> {
     let at = issue_pointer(issue_id);
@@ -1708,6 +1839,7 @@ async fn report_issue_write(
     write_expanded(
         session,
         template,
+        if_revision,
         ran_under,
         &at,
         value,
@@ -1727,12 +1859,14 @@ async fn report_issue_write(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn report_new_issue_write(
     session: &McpSession,
     issue_id: &str,
     title: &str,
     comment: Option<&str>,
     template: Option<&str>,
+    if_revision: Option<&str>,
     ran_under: Option<&ScopeSlot>,
 ) -> Result<Value, McpCommandError> {
     // A filed bug is stored under `issues`, so its fields share their pointers.
@@ -1741,6 +1875,7 @@ async fn report_new_issue_write(
     write_expanded(
         session,
         template,
+        if_revision,
         ran_under,
         &at,
         value,
@@ -1773,9 +1908,10 @@ async fn report_new_issue_delete(
     session: &McpSession,
     issue_id: &str,
     template: Option<&str>,
+    if_revision: Option<&str>,
     ran_under: Option<&ScopeSlot>,
 ) -> Result<Value, McpCommandError> {
-    write_base(session, template, ran_under, |base| {
+    write_base(session, template, if_revision, ran_under, |base| {
         let doc = base.document.as_ref().ok_or_else(no_document)?;
         let updated = doc.without_new_issue(issue_id).map_err(write_refusal)?;
         let id = updated.id.clone();

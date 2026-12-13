@@ -10,6 +10,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- MCP: the `report_*` read and write tools return `revision`, a token of
+  the loaded document's content (a `source: "uncommitted"` read, which
+  returns the saved copy, carries none), and every `report_*` write accepts an
+  optional `if_revision`: when the document is no longer the one that
+  token names, the write is refused (`the report changed since you read
+  it (revision r3f9c2a1b77d0, now r8d01e77ac2f4)`) and nothing is
+  written, so two clients of one session no longer overwrite each other
+  silently. A write's reply carries the new `revision` for the next
+  write; writes without `if_revision` behave as before.
+  **MCP schema note:** `report_section_write`, `report_section_clear`,
+  `report_field_write`, `report_issue_write`, `report_new_issue_write`,
+  `report_new_issue_delete` and `report_field_patch` gain `if_revision`.
 - `openqa_jobs --summary` prints, instead of the job rows, one line per
   result with its count and every job id, e.g. `failed (9): 101, 102, …`,
   and a `still pending` line, so a count and the ids it names come from one

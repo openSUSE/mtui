@@ -310,7 +310,8 @@ serde_ignored = "0.1"
 serial_test = "4"
 sha1 = "0.11"
 # SHA-256, for the MCP audit record's file-body payload fingerprints (#411):
-# `put` bodies and `report_*` write values never land verbatim.
+# `put` bodies and `report_*` write values never land verbatim; and the
+# report document's revision token.
 sha2 = "0.11"
 # POSIX shell-splitting of a REPL input line into argv (engine line-dispatch),
 # mirroring upstream's `shlex.split` in `Command.parse_args`.

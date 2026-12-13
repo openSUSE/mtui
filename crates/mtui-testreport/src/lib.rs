@@ -14,6 +14,7 @@ pub mod ingest;
 pub mod lifecycle;
 pub mod products;
 pub mod reports;
+pub mod revision;
 pub mod support;
 pub mod testreport;
 pub mod uncommitted;
@@ -39,6 +40,7 @@ pub use lifecycle::{LoadCancelled, LoadContext, UpdateKind, make_testreport};
 pub use products::{normalize, normalize_16};
 pub use reports::repoparse::{ProductParseError, gitrepoparse, parse_product, reporepoparse};
 pub use reports::{NullReport, ObsReport, PiReport, SlReport};
+pub use revision::{RevisionError, RevisionMismatch, document_revision};
 pub use support::{SystemInfo, atomic_write_file, detect_system};
 pub use testreport::{
     HashCheck, HostPackages, ReportOpenQA, ReviewSnapshot, SlackReviewMarker, TestReport,
