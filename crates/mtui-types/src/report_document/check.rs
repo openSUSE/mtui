@@ -66,11 +66,15 @@ pub enum FindingCode {
     OpenqaRunning,
     /// Install checks are recorded but no install log is.
     NoInstallLog,
-    /// A quoted block differs from the protocol entry it names.
+    /// A quoted block differs from the protocol entry it names, or from its
+    /// own seal.
     LogMismatch,
-    /// A quoted block names an entry, or a host, the template's protocol lacks.
+    /// Quoted blocks that cannot be compared with what ran: their entry or
+    /// host is missing from the template's protocol, or, on the server copy,
+    /// they carry no seal.
     LogUnverified,
-    /// An evidence block with a command line and no log reference.
+    /// An evidence block with a command line, no log reference and no
+    /// off-log declaration.
     UnreferencedEvidence,
     /// One host's quoted blocks out of run order.
     RunOrder,
@@ -153,6 +157,7 @@ impl FindingCode {
         Self::Contradiction,
         Self::RejectReason,
         Self::LogMismatch,
+        Self::UnreferencedEvidence,
         Self::ReproducerUnshown,
         Self::RollbackIncomplete,
         Self::InstallRow,
@@ -160,7 +165,6 @@ impl FindingCode {
         Self::OpenqaRunning,
         Self::NoInstallLog,
         Self::LogUnverified,
-        Self::UnreferencedEvidence,
         Self::RunOrder,
         Self::NoFinalHealthCheck,
         Self::TeardownEvidence,
@@ -200,6 +204,7 @@ impl FindingCode {
             | Self::Contradiction
             | Self::RejectReason
             | Self::LogMismatch
+            | Self::UnreferencedEvidence
             | Self::ReproducerUnshown
             | Self::RollbackIncomplete => FindingSeverity::Error,
             Self::InstallRow
@@ -207,7 +212,6 @@ impl FindingCode {
             | Self::OpenqaRunning
             | Self::NoInstallLog
             | Self::LogUnverified
-            | Self::UnreferencedEvidence
             | Self::RunOrder
             | Self::NoFinalHealthCheck
             | Self::TeardownEvidence
@@ -1505,6 +1509,7 @@ mod tests {
                 "contradiction",
                 "reject-reason",
                 "log-mismatch",
+                "unreferenced-evidence",
                 "reproducer-unshown",
                 "rollback-incomplete"
             ]

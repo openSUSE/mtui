@@ -16,7 +16,9 @@ use mtui_types::hostlog::{Build, CommandLog, HostLog};
 use mtui_types::report_document::check::{
     Finding, FindingCode, Tally, check, host_unaccounted_findings, install_log_finding,
 };
-use mtui_types::report_document::lint::{LintPolicy, QuotedBlock, lint, quoted_blocks, same_host};
+use mtui_types::report_document::lint::{
+    LintPolicy, QuotedBlock, Seal, lint, quoted_blocks, same_host,
+};
 use mtui_types::report_document::{IssueStatus, ReportDocument, Verdict};
 use serde::Serialize;
 use thiserror::Error;
@@ -97,7 +99,7 @@ pub enum ReportCheckError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
 enum NotCompared {
-    /// Only the local copy is compared.
+    /// On the server copy, they carry no seal.
     ServerCopy,
     /// Their hosts have no command log in this session.
     NoSessionLog,
@@ -110,7 +112,10 @@ enum NotCompared {
 impl NotCompared {
     const fn why(self) -> &'static str {
         match self {
-            Self::ServerCopy => "only the local copy is compared",
+            Self::ServerCopy => {
+                "they carry no seal (written by an older mtui, or typed), so the server copy \
+                 cannot tell them from what ran"
+            }
             Self::NoSessionLog => {
                 "their hosts have no command log in this session, so what ran is unknown"
             }
@@ -125,7 +130,11 @@ impl NotCompared {
     /// The `log-unverified` message for `host`'s `n` blocks not compared.
     fn finding(self, host: &str, n: usize) -> String {
         match self {
-            Self::ServerCopy => format!("{host}: {n} quoted block(s) not compared: {}", self.why()),
+            Self::ServerCopy => format!(
+                "{host}: {n} quoted block(s) carry no seal (written by an older mtui, or typed), \
+                 so the server copy cannot tell them from what ran; check --source local in the \
+                 session that ran them"
+            ),
             Self::NoSessionLog => format!(
                 "{host}: the host has no command log in this session, so its {n} quoted \
                  block(s) cannot be compared with what ran"
@@ -143,11 +152,13 @@ impl NotCompared {
     }
 }
 
-/// The blocks a log reference wrote, and how many were compared with the
-/// protocol entry they name.
+/// The blocks a log reference wrote, how many carry an intact seal, and how
+/// many were compared with the protocol entry they name (on the server copy,
+/// with their seal).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 struct LogBlocks {
     quoted: usize,
+    sealed: usize,
     compared: usize,
     not_compared: usize,
     reasons: BTreeSet<NotCompared>,
@@ -220,8 +231,8 @@ impl Command for ReportCheck {
                 .action(ArgAction::SetTrue)
                 .help(
                     "print one JSON object {ok, errors, warnings, notes, id, source, workflow, \
-                     verdict, etag, dirty, log_blocks: {quoted, compared, not_compared, \
-                     reasons}, not_evaluated: [code], listed, omitted: {errors, warnings, notes}, findings: [{code, \
+                     verdict, etag, dirty, log_blocks: {quoted, sealed, compared, \
+                     not_compared, reasons}, not_evaluated: [code], listed, omitted: {errors, warnings, notes}, findings: [{code, \
                      severity, pointer, message}]} for one template, at most 50 findings \
                      listed, errors first: with --json the command never fans out, so \
                      --all-templates is refused and, with several templates loaded, -T picks \
@@ -269,14 +280,8 @@ impl Command for ReportCheck {
                     lint_policy(session),
                 )
                 .await?;
-                let quoted = quoted_blocks(&doc).len();
-                let mut blocks = LogBlocks {
-                    quoted,
-                    ..LogBlocks::default()
-                };
-                if quoted > 0 {
-                    blocks.skip(quoted, NotCompared::ServerCopy);
-                }
+                let (unsealed, blocks) = server_blocks(&doc);
+                let findings = findings.into_iter().chain(unsealed).collect();
                 let mut checked = outcome(&doc, source, workflow, (etag, dirty), blocks, findings);
                 // The host logs `commit` uploads are only on this machine.
                 if workflow == Workflow::Manual {
@@ -359,6 +364,38 @@ async fn server_findings(
     findings.extend(lint(&doc, &policy));
     findings.extend(reproducer_name_findings(&doc, loaded, &stored));
     Ok((doc, etag, findings))
+}
+
+/// The server copy's quoted blocks judged by their seal alone, the lint
+/// having reported each broken one: one `log-unverified` warning per host
+/// for those with no seal.
+fn server_blocks(doc: &ReportDocument) -> (Vec<Finding>, LogBlocks) {
+    let quoted = quoted_blocks(doc);
+    let mut blocks = LogBlocks {
+        quoted: quoted.len(),
+        ..LogBlocks::default()
+    };
+    let mut unsealed: BTreeMap<&str, Vec<&QuotedBlock>> = BTreeMap::new();
+    for b in &quoted {
+        match b.seal {
+            Seal::Absent => unsealed.entry(b.host.as_str()).or_default().push(b),
+            Seal::Valid => {
+                blocks.sealed += 1;
+                blocks.compared += 1;
+            }
+            Seal::Broken => blocks.compared += 1,
+        }
+    }
+    let mut findings = Vec::new();
+    for (host, mine) in unsealed {
+        blocks.skip(mine.len(), NotCompared::ServerCopy);
+        findings.push(Finding::new(
+            FindingCode::LogUnverified,
+            mine[0].pointer.clone(),
+            NotCompared::ServerCopy.finding(host, mine.len()),
+        ));
+    }
+    (findings, blocks)
 }
 
 /// Whether `finding` is a run whose source an attached reproducer can show.
@@ -529,6 +566,7 @@ fn protocol_findings(
     let quoted = quoted_blocks(doc);
     let mut blocks = LogBlocks {
         quoted: quoted.len(),
+        sealed: quoted.iter().filter(|b| b.seal == Seal::Valid).count(),
         ..LogBlocks::default()
     };
     if quoted.is_empty() {
@@ -547,6 +585,12 @@ fn protocol_findings(
     let mut skipped: BTreeMap<(&str, NotCompared), Vec<&QuotedBlock>> = BTreeMap::new();
     let mut marked: BTreeSet<(&str, usize)> = BTreeSet::new();
     for b in &quoted {
+        // The lint reported it; it is judged by its seal, as on the server copy.
+        if b.seal == Seal::Broken {
+            blocks.compared += 1;
+            builds.entry(b.pointer.as_str()).or_default().push(None);
+            continue;
+        }
         let found = logs
             .get_key_value(&b.host)
             .or_else(|| logs.iter().find(|(h, _)| same_host(h, &b.host)));
@@ -955,6 +999,29 @@ mod tests {
             "```text\n{HOST} (log:{HOST}:{n})\n$ {}\n{}{footer}\n```",
             entry.command, entry.stdout
         )
+    }
+
+    /// [`quoted`] as this mtui writes it, sealed.
+    fn sealed_quoted(n: usize, entry: &CommandLog) -> String {
+        let body = quoted(n, entry);
+        let body = body
+            .strip_prefix("```text\n")
+            .and_then(|b| b.strip_suffix("```"))
+            .unwrap();
+        format!(
+            "```text\n{}```",
+            mtui_types::report_document::lint::sealed(body)
+        )
+    }
+
+    /// [`finished_manual`] with its blocks sealed, as this mtui writes them.
+    fn sealed_manual() -> Value {
+        let ran = protocol();
+        with_regression(|t| {
+            (0..ran.len()).fold(t.to_owned(), |t, i| {
+                t.replacen(&quoted(i + 1, &ran[i]), &sealed_quoted(i + 1, &ran[i]), 1)
+            })
+        })
     }
 
     /// The protocol the finished manual report quotes, entries 1 to 4.
@@ -1510,10 +1577,97 @@ mod tests {
         assert_eq!(out["ok"], true, "{out}");
         assert_eq!(out["source"], "server");
         assert_eq!(out["etag"], "\"s1\"");
-        assert_eq!(out["findings"], json!([]));
+        assert_eq!(
+            out["findings"],
+            json!([{
+                "code": "log-unverified",
+                "severity": "warning",
+                "pointer": "/testing/regression/comment",
+                "message": format!(
+                    "{HOST}: 4 quoted block(s) carry no seal (written by an older mtui, or \
+                     typed), so the server copy cannot tell them from what ran; check --source \
+                     local in the session that ran them"
+                ),
+            }])
+        );
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 4, "compared": 0, "not_compared": 4, "reasons": ["server-copy"]})
+            json!({"quoted": 4, "sealed": 0, "compared": 0, "not_compared": 4, "reasons": ["server-copy"]})
+        );
+    }
+
+    /// Mutations caught: skipping sealed blocks as not compared, not counting
+    /// them, warning once per block instead of per host, or not judging a
+    /// typed block on the server copy.
+    #[tokio::test]
+    async fn the_server_copy_reports_a_typed_block_and_counts_sealed_ones() {
+        let ran = protocol();
+        let mut v = with_regression(|t| {
+            t.replacen(&quoted(1, &ran[0]), &sealed_quoted(1, &ran[0]), 1)
+                .replacen(&quoted(2, &ran[1]), &sealed_quoted(2, &ran[1]), 1)
+        });
+        v["issues"]["bsc#1234567"]["comment"] = json!("```\n$ uname -r\n6.4.0\n```");
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            ResponseTemplate::new(200).set_body_string(v.to_string()),
+        )
+        .await;
+        artifacts(json!([{"name": "h1.log", "size": 1, "at": 1, "origin": "uploaded"}]))
+            .mount(&server)
+            .await;
+        let (mut s, buf) = server_session(&server.uri()).await;
+        run_owing(&mut s, &["--source", "server", "--json"], "1 errors").await;
+        let out = json_out(&buf);
+        let found: Vec<(&Value, &Value)> = out["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| (&f["code"], &f["pointer"]))
+            .collect();
+        assert_eq!(
+            json!(found),
+            json!([
+                ["unreferenced-evidence", "/issues/bsc#1234567/comment"],
+                ["log-unverified", "/testing/regression/comment"]
+            ]),
+            "{out}"
+        );
+        assert!(
+            out["findings"][1]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{HOST}: 2 quoted block(s) carry no seal")),
+            "{out}"
+        );
+        assert_eq!(
+            out["log_blocks"],
+            json!({"quoted": 4, "sealed": 2, "compared": 2, "not_compared": 2, "reasons": ["server-copy"]})
+        );
+    }
+
+    /// Mutation caught: not reading the seal on the server copy.
+    #[tokio::test]
+    async fn an_edited_sealed_block_is_a_mismatch_on_the_server_copy() {
+        let ran = protocol();
+        let edited = sealed_quoted(2, &ran[1]).replacen("removed", "removed cleanly", 1);
+        let v = with_regression(|t| t.replacen(&quoted(2, &ran[1]), &edited, 1));
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            ResponseTemplate::new(200).set_body_string(v.to_string()),
+        )
+        .await;
+        artifacts(json!([{"name": "h1.log", "size": 1, "at": 1, "origin": "uploaded"}]))
+            .mount(&server)
+            .await;
+        let (mut s, buf) = server_session(&server.uri()).await;
+        run_owing(&mut s, &["--source", "server", "--json"], "1 errors").await;
+        let out = json_out(&buf);
+        assert_eq!(out["findings"][0]["code"], "log-mismatch", "{out}");
+        assert_eq!(
+            out["log_blocks"],
+            json!({"quoted": 4, "sealed": 0, "compared": 1, "not_compared": 3, "reasons": ["server-copy"]})
         );
     }
 
@@ -1521,7 +1675,7 @@ mod tests {
     /// accepted gaps. Mutation caught: linting the local copy only.
     #[tokio::test]
     async fn the_server_copy_is_linted_with_the_configured_gaps() {
-        let mut v = finished_manual();
+        let mut v = sealed_manual();
         v["testing"]["install"]["comment"] = json!("host-x86-1: ok");
         let server = MockServer::start().await;
         serve(
@@ -2032,7 +2186,7 @@ mod tests {
         assert_eq!(out["findings"], json!([]), "{out}");
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 4, "compared": 4, "not_compared": 0, "reasons": []})
+            json!({"quoted": 4, "sealed": 0, "compared": 4, "not_compared": 0, "reasons": []})
         );
     }
 
@@ -2068,6 +2222,85 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// Mutations caught: dropping the protocol's skip of a broken seal (two
+    /// errors), or skipping every sealed block's comparison.
+    #[tokio::test]
+    async fn a_broken_seal_is_one_error_on_the_local_copy() {
+        let ran = protocol();
+        let edited = sealed_quoted(2, &ran[1]).replacen("removed", "removed cleanly", 1);
+        let v = with_regression(|t| t.replacen(&quoted(2, &ran[1]), &edited, 1));
+        let (mut s, buf, _wd) = session_with_protocol(&v).await;
+        run_owing(&mut s, &["--json"], "1 errors").await;
+        let out = json_out(&buf);
+        assert_eq!(
+            out["findings"],
+            json!([{
+                "code": "log-mismatch",
+                "severity": "error",
+                "pointer": "/testing/regression/comment",
+                "message": format!(
+                    "{HOST} entry 2: the block was changed after mtui wrote it (its seal does \
+                     not match); quote the entry again"
+                ),
+            }]),
+            "{out}"
+        );
+        // A seal that still holds over a block the protocol disagrees with
+        // is the protocol's to report.
+        let mut wrong = ran.clone();
+        wrong[1] = CommandLog::new("zypper -n rm examplepkg-devel", "kept\n", "", 0, 1);
+        let resealed = sealed_quoted(2, &wrong[1]);
+        let v = with_regression(|t| t.replacen(&quoted(2, &ran[1]), &resealed, 1));
+        let (mut s, buf, _wd) = session_with_protocol(&v).await;
+        run_owing(&mut s, &["--json"], "1 errors").await;
+        let out = json_out(&buf);
+        assert_eq!(out["findings"][0]["code"], "log-mismatch", "{out}");
+        assert!(
+            out["findings"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("differ from the command protocol"),
+            "{out}"
+        );
+        assert_eq!(out["log_blocks"]["sealed"], 1, "{out}");
+    }
+
+    /// Mutation caught: matching an edited block to its host's log, which
+    /// reads a host whose every block was edited as another session's.
+    #[tokio::test]
+    async fn a_host_whose_blocks_were_all_edited_is_compared_not_unverified() {
+        let ran = protocol();
+        let v = with_regression(|t| {
+            (0..ran.len()).fold(t.to_owned(), |t, i| {
+                let edited = sealed_quoted(i + 1, &ran[i]).replacen(
+                    &ran[i].stdout,
+                    &format!("x{}", ran[i].stdout),
+                    1,
+                );
+                t.replacen(&quoted(i + 1, &ran[i]), &edited, 1)
+            })
+        });
+        let (mut s, buf, _wd) = session_with_protocol(&v).await;
+        run(&mut s, &["--json"]).await.unwrap_err();
+        let out = json_out(&buf);
+        let codes: Vec<&Value> = out["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| &f["code"])
+            .collect();
+        assert_eq!(
+            codes.iter().filter(|c| **c == "log-mismatch").count(),
+            4,
+            "{out}"
+        );
+        assert!(!codes.iter().any(|c| *c == "log-unverified"), "{out}");
+        assert_eq!(
+            out["log_blocks"],
+            json!({"quoted": 4, "sealed": 0, "compared": 4, "not_compared": 0, "reasons": []})
+        );
     }
 
     /// 2026-01-01T00:00:00Z, the first install's time in the leftover tests.
@@ -2860,7 +3093,7 @@ mod tests {
         );
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 4, "compared": 4, "not_compared": 0, "reasons": []})
+            json!({"quoted": 4, "sealed": 0, "compared": 4, "not_compared": 0, "reasons": []})
         );
     }
 
@@ -2918,7 +3151,7 @@ mod tests {
         );
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 4, "compared": 0, "not_compared": 4, "reasons": ["no-session-log"]})
+            json!({"quoted": 4, "sealed": 0, "compared": 0, "not_compared": 4, "reasons": ["no-session-log"]})
         );
         let (mut s, buf, _wd) = session_with_log(&finished_manual(), Vec::new()).await;
         run(&mut s, &[]).await.unwrap();
@@ -2961,7 +3194,7 @@ mod tests {
         );
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 4, "compared": 0, "not_compared": 4, "reasons": ["other-session"]})
+            json!({"quoted": 4, "sealed": 0, "compared": 0, "not_compared": 4, "reasons": ["other-session"]})
         );
         let (mut s, buf, _wd) =
             session_with_log(&finished_manual(), protocol()[..1].to_vec()).await;
@@ -3008,7 +3241,7 @@ mod tests {
         );
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 4, "compared": 0, "not_compared": 4, "reasons": ["unknown-host"]})
+            json!({"quoted": 4, "sealed": 0, "compared": 0, "not_compared": 4, "reasons": ["unknown-host"]})
         );
     }
 
@@ -3039,7 +3272,7 @@ mod tests {
         );
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 4, "compared": 0, "not_compared": 4, "reasons": ["no-session-log"]})
+            json!({"quoted": 4, "sealed": 0, "compared": 0, "not_compared": 4, "reasons": ["no-session-log"]})
         );
     }
 
@@ -3053,7 +3286,7 @@ mod tests {
         assert_eq!(out["findings"], json!([]), "{out}");
         assert_eq!(
             out["log_blocks"],
-            json!({"quoted": 4, "compared": 4, "not_compared": 0, "reasons": []})
+            json!({"quoted": 4, "sealed": 0, "compared": 4, "not_compared": 0, "reasons": []})
         );
     }
 
@@ -3082,7 +3315,7 @@ mod tests {
             format!("{t}\n```\n$ mysql --password=\"correct horse battery\" -e 'select 1'\n```\n")
         });
         let (mut s, buf, _wd) = session_with_protocol(&v).await;
-        run(&mut s, &["--json"]).await.unwrap();
+        run_owing(&mut s, &["--json"], "1 errors").await;
         let raw = buf.contents();
         assert!(!raw.contains("horse"), "{raw}");
         let out = json_out(&buf);
@@ -3101,12 +3334,12 @@ mod tests {
             "{out}"
         );
         let (mut s, buf, _wd) = session_with_protocol(&v).await;
-        run(&mut s, &[]).await.unwrap();
+        run_owing(&mut s, &[], "1 errors").await;
         let text = buf.contents();
         assert!(!text.contains("horse"), "{text}");
         assert!(
             text.lines()
-                .any(|l| l.starts_with("warning unreferenced-evidence")
+                .any(|l| l.starts_with("error unreferenced-evidence")
                     && l.ends_with(r#": $ mysql --password="***" -e 'select 1'"#)),
             "{text}"
         );
@@ -3124,9 +3357,10 @@ mod tests {
     /// The finished manual report, its filed bug's comment compiling a
     /// scratch source it does not show.
     fn with_unshown_reproducer() -> Value {
-        let mut v = finished_manual();
-        v["issues"]["bsc#1234567"]["comment"] =
-            json!("Reproduced:\n\n```\n$ gcc-7 /tmp/chain.c -o /tmp/chain\n```");
+        let mut v = sealed_manual();
+        v["issues"]["bsc#1234567"]["comment"] = json!(
+            "Reproduced:\n\n```\n[not from the mtui log: typed]\n$ gcc-7 /tmp/chain.c -o /tmp/chain\n```"
+        );
         v
     }
 
@@ -3460,7 +3694,8 @@ mod tests {
     #[tokio::test]
     async fn the_listing_is_read_once_on_every_check() {
         let mut ran = answered();
-        ran["issues"]["bnc#1276308"]["comment"] = json!("```\n$ sh /tmp/repro.sh\n```");
+        ran["issues"]["bnc#1276308"]["comment"] =
+            json!("```\n[not from the mtui log: typed]\n$ sh /tmp/repro.sh\n```");
         let upload = entry(
             "reproducers__bnc1276308__bnc1276308-repro-repro.sh",
             "uploaded",

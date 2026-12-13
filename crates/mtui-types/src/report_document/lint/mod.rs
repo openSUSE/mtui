@@ -17,7 +17,7 @@ mod slots;
 mod testkit;
 
 pub(crate) use blocks::block_spans;
-pub use blocks::{QuotedBlock, quoted_blocks};
+pub use blocks::{OFF_LOG_PREFIX, QuotedBlock, Seal, quoted_blocks, sealed, split_seal};
 pub use evidence::same_host;
 pub use slots::{UnlistedArch, uncovered_arches};
 
@@ -46,8 +46,6 @@ struct Field {
     text: String,
     /// Whether command evidence belongs here.
     evidence: bool,
-    /// Whether it records runs on the reference hosts.
-    host_runs: bool,
 }
 
 /// `text` without the block the kernel export rewrites, found as its splice
@@ -69,30 +67,27 @@ fn without_export_block(text: &str) -> String {
 /// Every string field the tester writes, in document order.
 fn fields(doc: &ReportDocument) -> Vec<Field> {
     let mut out = Vec::new();
-    let mut push = |pointer: String, text: Option<&String>, evidence: bool, host_runs: bool| {
+    let mut push = |pointer: String, text: Option<&String>, evidence: bool| {
         if let Some(text) = text {
             out.push(Field {
                 pointer,
                 text: without_export_block(text),
                 evidence,
-                host_runs,
             });
         }
     };
-    push("/comment".to_owned(), doc.comment.as_ref(), false, false);
+    push("/comment".to_owned(), doc.comment.as_ref(), false);
     for (key, issue) in &doc.issues {
         push(
             format!("/issues/{}/comment", escape_token(key.as_str())),
             issue.comment.as_ref(),
             true,
-            false,
         );
     }
     if let Some(install) = &doc.testing.install {
         push(
             "/testing/install/comment".to_owned(),
             install.comment.as_ref(),
-            true,
             true,
         );
     }
@@ -101,7 +96,6 @@ fn fields(doc: &ReportDocument) -> Vec<Field> {
             "/testing/regression/comment".to_owned(),
             regression.comment.as_ref(),
             true,
-            true,
         );
     }
     if let Some(review) = &doc.review {
@@ -109,12 +103,10 @@ fn fields(doc: &ReportDocument) -> Vec<Field> {
             "/review/source/comment".to_owned(),
             review.source.comment.as_ref(),
             false,
-            false,
         );
         push(
             "/review/build_log/comment".to_owned(),
             review.build_log.comment.as_ref(),
-            false,
             false,
         );
     }

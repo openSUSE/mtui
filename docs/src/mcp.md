@@ -1270,7 +1270,13 @@ and nothing is written there.
   matches, every other block of that host is judged as above. Each host
   whose blocks are not compared is one `log-unverified` warning per reason,
   naming the host, the reason and how many blocks, so `commit`'s count
-  shows it. The `server` copy is never compared. The reply says how many
+  shows it. The `server` copy is not compared with a protocol: a block whose
+  footer carries a seal (see [Quoting the command log](#quoting-the-command-log))
+  is judged by it, and a block with no seal, written by an older mtui or
+  typed, is not compared: one `log-unverified` warning per host, counting its
+  blocks. On either copy, a block whose seal does not match its text is a
+  `log-mismatch` error saying it was changed after mtui wrote it, and the
+  local comparison adds no second error for it. The reply says how many
   blocks were not compared and why, and never reads that as clean.
   `fix-evidence-one-build` (a warning, local copy only) reads which build
   each compared block ran on: mtui records in each host's log where its
@@ -1321,12 +1327,13 @@ and nothing is written there.
   quoted out of entry order within a field), `borrowed-evidence` (a prose
   line saying `same as`, `identical to`, `identical on` or `as on`, followed
   within three words by a host or architecture the report names, or by
-  `other host(s)` or `other arch(es)`) and, in the `testing.install` and
-  `testing.regression` comments only, which record runs on the reference
-  hosts, `unreferenced-evidence` (a fenced block with a command line, a `$ `
-  line, a shell prompt or `run`'s `<host>:-> cmd [n]`, but no log
-  reference; one per field, quoting its first command). A block in an issue
-  or review comment, such as a command run off-host, is not judged by it.
+  `other host(s)` or `other arch(es)`) and `unreferenced-evidence` (an
+  **error**: a fenced block with a command line, a `$ ` line, a shell prompt
+  or `run`'s `<host>:-> cmd [n]`, but no log reference; one per field,
+  quoting its first command). A block that is no run on a reference host,
+  such as a command run off-host, says so on its first line inside the
+  fence, `[not from the mtui log: <why>]` with a non-empty reason, and is
+  then not judged by it. The top-level and review comments are not judged.
   Over the whole document: `teardown-evidence` (a host of
   `testing.install.checks` with no quoted rollback or no quoted cleanup
   block of its own) and `no-final-health-check` (a host with a quoted
@@ -1404,7 +1411,8 @@ and nothing is written there.
   it counts; `export` counts the document as it exported it. `approve`'s
   `[report] approve_check` gate reads the server copy with its own check and
   is unchanged by these rules: none of them, `log-mismatch`,
-  `rollback-incomplete` and `reproducer-unshown` included, refuses an approval; it refuses exactly the
+  `unreferenced-evidence`, `rollback-incomplete` and `reproducer-unshown`
+  included, refuses an approval; it refuses exactly the
   errors `report_check --source server` reports. `approve` with `override: "<reason>"` approves over them,
   but only where the operator set `[report] approve_override_mcp = true`:
   with that key off (the default) an MCP session's `override` is refused
@@ -1611,8 +1619,8 @@ and nothing is written there.
   {"ok": false, "errors": 1, "warnings": 0, "notes": 0,
    "id": "SUSE:Maintenance:1:2", "source": "server", "workflow": "manual",
    "verdict": "PASSED", "etag": "\"abc\"", "dirty": false,
-   "log_blocks": {"quoted": 2, "compared": 0, "not_compared": 2,
-     "reasons": ["server-copy"]},
+   "log_blocks": {"quoted": 2, "sealed": 0, "compared": 0,
+     "not_compared": 2, "reasons": ["server-copy"]},
    "not_evaluated": ["host-unaccounted"],
    "listed": 1, "omitted": {"errors": 0, "warnings": 0, "notes": 0},
    "findings": [{"code": "unanswered", "severity": "error",
@@ -1620,11 +1628,13 @@ and nothing is written there.
   ```
 
   `ok` is true only when the check ran and found no error. `log_blocks`
-  counts the blocks a log reference wrote and how many were compared;
-  `reasons` lists why the others were not: `server-copy`, `no-session-log`
+  counts the blocks a log reference wrote, how many carry a seal that
+  matches them, and how many were compared (on the `server` copy, by their
+  seal); `reasons` lists why the others were not: `server-copy` (no seal),
+  `no-session-log`
   (the host's log is empty, or the template has no host yet), `other-session` (the host's log matches none
   of its blocks) and `unknown-host` (the host is not one of the template's);
-  each host skipped for one of the last three is also one `log-unverified`
+  each host skipped for any of them is also one `log-unverified`
   warning. It is empty when
   every block was compared (or there is none), and the text form says the
   same on the line after the summary. `not_evaluated` lists the codes of
@@ -1789,15 +1799,20 @@ each cut host resumes at with `-t`/`--offset`. Narrow a large log with
 - The placeholder becomes a fenced `text` block, on lines of its own: the host
   and reference, `$ ` and the command as mtui issued it, stdout, a `[stderr]`
   section when stderr is not empty, and a closing
-  `[exit code <n>, runtime <s> s, started <UTC, RFC 3339 with milliseconds>]`
-  line with the code mtui recorded (the `started` part is present when mtui
-  recorded it), or `[no exit code recorded, runtime <s> s, started <UTC,
-  RFC 3339 with milliseconds>]` when the exit status never arrived
-  (`show_log` prints that as `[-1]`), plus `timed out`, or `output capped
-  by mtui's capture limit`, when the record says so. Output may itself
-  hold lines that look like these markers; only the footer line before
-  the closing fence is mtui's statement of exit code, runtime and start
-  time. Without a trim, stdout and stderr are
+  `[exit code <n>, runtime <s> s, started <UTC, RFC 3339 with milliseconds>,
+  seal <hex>]` line with the code mtui recorded (the `started` part is
+  present when mtui recorded it), or `[no exit code recorded, runtime <s> s,
+  started <UTC, RFC 3339 with milliseconds>, seal <hex>]` when the exit
+  status never arrived (`show_log` prints that as `[-1]`), plus `timed
+  out`, or `output capped by mtui's capture limit`, before the seal when the
+  record says so. The seal is the first 16 hex digits of the SHA-256 of the
+  block's text between the fences without the `, seal <hex>` clause, the
+  start time included, so `report_check` sees an edited block, an edited
+  start time too, on any copy; a block sealed before mtui recorded start
+  times still verifies, since its seal covers the footer it has. Anyone can
+  compute the seal, so it catches edits, not forgery. Output may itself hold lines that look
+  like these markers; only the footer line before the closing fence is
+  mtui's statement of exit code, runtime and start time. Without a trim, stdout and stderr are
   the recorded bytes, plus a final newline where one is missing; a trim
   cuts stdout only and writes a `[... <n> lines cut by mtui ...]` line
   wherever it cut. The fence is one

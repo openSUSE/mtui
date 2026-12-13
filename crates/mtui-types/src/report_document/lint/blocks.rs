@@ -3,6 +3,7 @@
 use std::ops::Range;
 
 use super::fields;
+use crate::digest::sha256_hex;
 use crate::report_document::ReportDocument;
 
 /// One fenced block a log reference expanded to, as the document holds it.
@@ -16,6 +17,86 @@ pub struct QuotedBlock {
     pub entry: usize,
     /// The text between the fences, each line ended by `\n`.
     pub body: String,
+    /// How the block's seal stands against its text.
+    pub seal: Seal,
+}
+
+/// Whether a quoted block still holds the text mtui wrote: its footer's
+/// `seal <hex>` clause is a checksum of the rest of the block. It catches an
+/// edit, not a forgery: anyone can compute it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seal {
+    /// No seal clause, as an older mtui wrote it.
+    Absent,
+    /// The seal matches the block.
+    Valid,
+    /// The block changed after the seal was made.
+    Broken,
+}
+
+const SEAL_CLAUSE: &str = ", seal ";
+
+fn seal_of(unsealed_body: &str) -> String {
+    sha256_hex(unsealed_body.as_bytes())[..16].to_owned()
+}
+
+/// `unsealed_body`, a block body ending in its `[...]` footer line, with the
+/// footer's seal clause added.
+#[must_use]
+pub fn sealed(unsealed_body: &str) -> String {
+    match unsealed_body.strip_suffix("]\n") {
+        Some(head) => format!("{head}{SEAL_CLAUSE}{}]\n", seal_of(unsealed_body)),
+        None => unsealed_body.to_owned(),
+    }
+}
+
+/// The footer before its seal clause, when `line` is a sealed footer.
+fn sealed_footer(line: &str) -> Option<(&str, &str)> {
+    if !(line.starts_with("[exit code ") || line.starts_with("[no exit code recorded")) {
+        return None;
+    }
+    let (head, seal) = line.strip_suffix(']')?.rsplit_once(SEAL_CLAUSE)?;
+    (seal.len() == 16 && seal.bytes().all(|b| b.is_ascii_hexdigit())).then_some((head, seal))
+}
+
+/// Whether any of `lines` is a sealed footer, indented or not.
+pub(super) fn holds_sealed_footer<'l>(mut lines: impl Iterator<Item = &'l str>) -> bool {
+    lines.any(|l| sealed_footer(l.trim()).is_some())
+}
+
+/// `body` without its footer's seal clause, and how that seal stands. A
+/// sealed footer anywhere but as the whole last line is an edit.
+#[must_use]
+pub fn split_seal(body: &str) -> (String, Seal) {
+    let lines = body.strip_suffix('\n').unwrap_or(body);
+    let footer_at = lines.rfind('\n').map_or(0, |i| i + 1);
+    let Some((head, seal)) = sealed_footer(&lines[footer_at..]) else {
+        let state = if holds_sealed_footer(lines.lines()) {
+            Seal::Broken
+        } else {
+            Seal::Absent
+        };
+        return (body.to_owned(), state);
+    };
+    let unsealed = format!("{}{head}]\n", &lines[..footer_at]);
+    let state = if seal == seal_of(&unsealed) {
+        Seal::Valid
+    } else {
+        Seal::Broken
+    };
+    (unsealed, state)
+}
+
+/// How a block that is no run on a reference host opens: the tester's reason
+/// follows, then `]`.
+pub const OFF_LOG_PREFIX: &str = "[not from the mtui log: ";
+
+/// Whether a block's first line declares it off the log, with a reason.
+pub(super) fn declared_off_log(body: &[&str]) -> bool {
+    body.first()
+        .and_then(|l| l.trim().strip_prefix(OFF_LOG_PREFIX))
+        .and_then(|l| l.strip_suffix(']'))
+        .is_some_and(|why| !why.trim().is_empty())
 }
 
 impl QuotedBlock {
@@ -166,11 +247,13 @@ pub fn quoted_blocks(doc: &ReportDocument) -> Vec<QuotedBlock> {
             {
                 let mut text = body.join("\n");
                 text.push('\n');
+                let seal = split_seal(&text).1;
                 out.push(QuotedBlock {
                     pointer: field.pointer.clone(),
                     host: host.to_owned(),
                     entry,
                     body: text,
+                    seal,
                 });
             }
         }
@@ -232,6 +315,48 @@ mod tests {
                      [exit code 0, runtime 1 s]\n"
             )
         );
+    }
+
+    /// Mutations caught: hashing another span than the unsealed block,
+    /// calling an unsealed block broken, or reading a block with text after
+    /// its sealed footer as unsealed.
+    #[test]
+    fn a_seal_survives_only_the_block_it_was_made_for() {
+        let unsealed = "h1 (log:h1:1)\n$ uname -r\n6.4.0\n[exit code 0, runtime 1 s]\n";
+        let body = sealed(unsealed);
+        assert_eq!(
+            body,
+            format!(
+                "h1 (log:h1:1)\n$ uname -r\n6.4.0\n[exit code 0, runtime 1 s, seal {}]\n",
+                &crate::digest::sha256_hex(unsealed.as_bytes())[..16]
+            )
+        );
+        assert_eq!(split_seal(&body), (unsealed.to_owned(), Seal::Valid));
+        let edited = body.replace("6.4.0", "6.4.1");
+        assert_eq!(split_seal(&edited).1, Seal::Broken);
+        let restamped = body.replace("runtime 1 s", "runtime 2 s");
+        assert_eq!(split_seal(&restamped).1, Seal::Broken);
+        assert_eq!(split_seal(unsealed), (unsealed.to_owned(), Seal::Absent));
+        for appended in [
+            format!("{body}more\n"),
+            body.replace("]\n", "] \n"),
+            format!("{body}[exit code 0, runtime 1 s]\n"),
+            body.replace("[exit code", "  [exit code"),
+        ] {
+            assert_eq!(split_seal(&appended).1, Seal::Broken, "{appended}");
+        }
+        let quoted_seal =
+            "h1 (log:h1:1)\n$ cat f\n[x, seal 0123456789abcdef]\n[exit code 0, runtime 1 s]\n";
+        assert_eq!(split_seal(quoted_seal).1, Seal::Absent, "{quoted_seal}");
+        let doc: ReportDocument = {
+            let mut v = clean();
+            v["comment"] = serde_json::json!(format!("```text\n{body}```"));
+            v.to_string().parse().unwrap()
+        };
+        let blocks = quoted_blocks(&doc);
+        assert_eq!(blocks[0].pointer, "/comment");
+        assert_eq!(blocks[0].seal, Seal::Valid);
+        assert!(blocks[1..].iter().all(|b| b.seal == Seal::Absent));
     }
 
     #[test]

@@ -1946,13 +1946,13 @@ mod tests {
             block("h2", 2, "./r.sh", "ok\n", 0)
         );
         assert_eq!(codes(&with_regression_line(&entries)), []);
-        let typed = "```\n$ cd /tmp/x\n$ ./r.sh\n```";
+        let typed = "```\n[not from the mtui log: typed]\n$ cd /tmp/x\n$ ./r.sh\n```";
         assert_eq!(codes(&with_issue(&json!(false), false, typed)), []);
         assert_eq!(
             codes(&with_issue(
                 &json!(false),
                 false,
-                "```\n$ cd /tmp/x; ./r.sh\n```"
+                "```\n[not from the mtui log: typed]\n$ cd /tmp/x; ./r.sh\n```"
             )),
             [(FindingCode::UnshownScript, ISSUE.to_owned())],
             "one typed line keeps its cd"

@@ -3607,9 +3607,10 @@ mod tests {
             assert_eq!(approvals(&gitea).await, 1);
         }
 
-        /// The gate runs `check`, not the text rules: a copy whose only error
-        /// is an unshown reproducer, which `report_check` lists as one,
-        /// approves with the key on. Mutation caught: gating on the lint too.
+        /// The gate runs `check`, not the text rules: a copy whose only errors
+        /// are a typed block and an unshown reproducer, which `report_check`
+        /// lists as errors, approves with the key on. Mutation caught: gating
+        /// on the lint too.
         #[tokio::test]
         async fn an_unshown_reproducer_does_not_refuse_the_approval() {
             use mtui_types::report_document::check::{FindingCode, FindingSeverity};
@@ -3631,7 +3632,14 @@ mod tests {
                 .filter(|f| f.severity() == FindingSeverity::Error)
                 .map(|f| f.code)
                 .collect();
-            assert_eq!(errors, [FindingCode::ReproducerUnshown], "anti-vacuity");
+            assert_eq!(
+                errors,
+                [
+                    FindingCode::UnreferencedEvidence,
+                    FindingCode::ReproducerUnshown
+                ],
+                "anti-vacuity"
+            );
 
             let gitea = gitea_approving("abc").await;
             let teregen = teregen_answering(ID, "slfo", 0, stored(&doc.to_string())).await;

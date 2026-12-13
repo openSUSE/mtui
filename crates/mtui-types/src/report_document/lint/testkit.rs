@@ -10,9 +10,15 @@ pub(super) use crate::report_document::testing::{KERNEL_BLOCK_BEGIN, KERNEL_BLOC
 
 pub(super) const HOST: &str = "host-x86-1.suse.de";
 
-/// A block as a log reference expands it.
+/// A block as a log reference of an older mtui, with no seal, expands it.
 pub(super) fn block(host: &str, n: usize, cmd: &str, out: &str, code: i16) -> String {
     format!("```text\n{host} (log:{host}:{n})\n$ {cmd}\n{out}[exit code {code}, runtime 1 s]\n```")
+}
+
+/// A block as a log reference expands it, sealed.
+pub(super) fn sealed_block(host: &str, n: usize, cmd: &str, out: &str, code: i16) -> String {
+    let body = format!("{host} (log:{host}:{n})\n$ {cmd}\n{out}[exit code {code}, runtime 1 s]\n");
+    format!("```text\n{}```", super::sealed(&body))
 }
 
 pub(super) fn rollback(n: usize) -> String {

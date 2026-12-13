@@ -61,8 +61,10 @@ const IF_REVISION_NOTE: &str = "With `if_revision`, the write is refused and not
 
 const LOG_REF_NOTE: &str = "In a `comment` field, `{{log:<host>:<n>}}` is replaced by entry <n> of <host>'s \
      command log as show_log numbers it (`log:<host>:<n>`): a fenced block with the command, its \
-     output, exit code, runtime and start time. `:lines=<a>-<b>`, `:head=<n>` or `:tail=<n>` after <n> trims \
-     stdout.";
+     output, exit code, runtime, start time and a seal that shows any later edit. `:lines=<a>-<b>`, \
+     `:head=<n>` or `:tail=<n>` after <n> trims stdout. In an issue or testing comment, a fenced \
+     block with a command line and no reference is a report_check error unless its first line \
+     is `[not from the mtui log: <why>]`.";
 
 const LOG_REF_KEPT: &str = "Text sent back as stored is kept as it is; a reference newly written in any \
      other field, or one that does not resolve, refuses the whole write.";

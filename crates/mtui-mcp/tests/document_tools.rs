@@ -2364,8 +2364,8 @@ async fn a_log_reference_writes_each_hosts_entry_verbatim_and_in_order() {
     assert_eq!(
         regression_comment(&session).await,
         "before \n```text\nh1 (log:h1:2)\n$ uname -m | grep x\nx86_64\nline2\nline3\nline4\n\
-         [stderr]\nwarn: a\n[exit code 3, runtime 2 s]\n```\n\
-         ```text\nh2 (log:h2:1)\n$ uname -m | grep x\naarch64\n[exit code 1, runtime 2 s]\n```\nafter"
+         [stderr]\nwarn: a\n[exit code 3, runtime 2 s, seal 10d8649bd8e1f7f0]\n```\n\
+         ```text\nh2 (log:h2:1)\n$ uname -m | grep x\naarch64\n[exit code 1, runtime 2 s, seal c794fe06af2bb0b6]\n```\nafter"
     );
     let (document, dirty) = state(&session, RRID).await;
     assert!(dirty);
@@ -2401,27 +2401,31 @@ async fn a_log_reference_quotes_the_start_time() {
     .await;
     let comment = regression_comment(&session).await;
     let text = comment.as_str().unwrap();
-    assert!(
-        text.ends_with("[exit code 0, runtime 2 s, started 2026-12-12T10:31:07.412Z]\n```"),
-        "{text}"
+    let block = mtui_types::report_document::lint::sealed(
+        "h1 (log:h1:1)\n$ uname -m\nx86_64\n\
+         [exit code 0, runtime 2 s, started 2026-12-12T10:31:07.412Z]\n",
     );
+    assert!(text.ends_with(&format!("```text\n{block}```")), "{text}");
 }
 
 #[tokio::test]
 async fn a_trimmed_reference_marks_the_cut_lines() {
     let session = loaded_with_logs(two_logged_hosts().await, false).await;
-    for (reference, kept) in [
+    for (reference, kept, seal) in [
         (
             "{{log:h1:2:tail=1}}",
             "[... 3 lines cut by mtui ...]\nline4\n",
+            "6c72f770e54bea96",
         ),
         (
             "{{log:h1:2:lines=2-3}}",
             "[... 1 line cut by mtui ...]\nline2\nline3\n[... 1 line cut by mtui ...]\n",
+            "5fdb52fc9945b856",
         ),
         (
             "{{log:h1:2:head=1}}",
             "x86_64\n[... 3 lines cut by mtui ...]\n",
+            "577cdba81b486eb4",
         ),
     ] {
         call(
@@ -2434,7 +2438,7 @@ async fn a_trimmed_reference_marks_the_cut_lines() {
             regression_comment(&session).await,
             format!(
                 "```text\nh1 (log:h1:2)\n$ uname -m | grep x\n{kept}[stderr]\nwarn: a\n\
-                 [exit code 3, runtime 2 s]\n```"
+                 [exit code 3, runtime 2 s, seal {seal}]\n```"
             ),
             "{reference}"
         );
@@ -2506,8 +2510,7 @@ async fn an_unresolvable_reference_refuses_every_writer_and_writes_nothing() {
 #[tokio::test]
 async fn the_resolved_references_reach_issue_and_new_issue_text() {
     let session = loaded_with_logs(two_logged_hosts().await, false).await;
-    let block =
-        "```text\nh2 (log:h2:1)\n$ uname -m | grep x\naarch64\n[exit code 1, runtime 2 s]\n```";
+    let block = "```text\nh2 (log:h2:1)\n$ uname -m | grep x\naarch64\n[exit code 1, runtime 2 s, seal c794fe06af2bb0b6]\n```";
     call(
         &session,
         "report_issue_write",
@@ -2554,7 +2557,7 @@ async fn a_removed_hosts_retained_log_resolves() {
     .await;
     assert_eq!(
         regression_comment(&session).await,
-        "```text\nh2 (log:h2:1)\n$ uname -m | grep x\naarch64\n[exit code 1, runtime 2 s]\n```"
+        "```text\nh2 (log:h2:1)\n$ uname -m | grep x\naarch64\n[exit code 1, runtime 2 s, seal c794fe06af2bb0b6]\n```"
     );
 }
 
@@ -2595,7 +2598,7 @@ async fn a_field_write_stores_the_expanded_entry() {
     .await;
     assert_eq!(
         regression_comment(&session).await,
-        "see \n```text\nh2 (log:h2:1)\n$ uname -m | grep x\naarch64\n[exit code 1, runtime 2 s]\n```"
+        "see \n```text\nh2 (log:h2:1)\n$ uname -m | grep x\naarch64\n[exit code 1, runtime 2 s, seal c794fe06af2bb0b6]\n```"
     );
 }
 
@@ -2798,7 +2801,7 @@ async fn an_issue_write_changing_only_its_comment_keeps_a_referencing_title() {
         .clone();
     assert_eq!(
         comment,
-        "```text\nh2 (log:h2:1)\n$ uname -m | grep x\naarch64\n[exit code 1, runtime 2 s]\n```"
+        "```text\nh2 (log:h2:1)\n$ uname -m | grep x\naarch64\n[exit code 1, runtime 2 s, seal c794fe06af2bb0b6]\n```"
     );
 }
 
@@ -2889,7 +2892,7 @@ async fn removing_a_filed_bug_keeps_the_next_ones_stored_reference() {
     .await["data"]
         .clone();
     let filed = json!({"id": "bsc#1", "title": "third",
-        "comment": "```text\nh1 (log:h1:1)\n$ rpm -q kernel\nkernel-a\n[exit code 0, runtime 2 s]\n```"});
+        "comment": "```text\nh1 (log:h1:1)\n$ rpm -q kernel\nkernel-a\n[exit code 0, runtime 2 s, seal e96096f218fe93ef]\n```"});
     assert_eq!(after, json!([filed, second]));
 }
 
@@ -2913,7 +2916,7 @@ async fn a_field_write_of_the_stored_text_is_judged_as_written() {
     let document: Value = serde_json::from_str(&document).unwrap();
     assert_eq!(
         document["comment"],
-        "see \n```text\nh2 (log:h2:1)\n$ uname -m | grep x\naarch64\n[exit code 1, runtime 2 s]\n```"
+        "see \n```text\nh2 (log:h2:1)\n$ uname -m | grep x\naarch64\n[exit code 1, runtime 2 s, seal c794fe06af2bb0b6]\n```"
     );
 
     let session = loaded_with_a_referencing_title().await;
@@ -2957,7 +2960,7 @@ async fn a_new_issue_write_of_the_stored_text_is_judged_as_written() {
     .await;
     assert_eq!(
         filed["issue"]["comment"],
-        "see \n```text\nh2 (log:h2:1)\n$ uname -m | grep x\naarch64\n[exit code 1, runtime 2 s]\n```"
+        "see \n```text\nh2 (log:h2:1)\n$ uname -m | grep x\naarch64\n[exit code 1, runtime 2 s, seal c794fe06af2bb0b6]\n```"
     );
 
     let title = "regression {{log:h1:1}} in foo";
@@ -4348,7 +4351,8 @@ async fn old_block_removes_exactly_one_quoted_block() {
     .await;
     let written = field_text(&session, REGRESSION).await;
     assert!(written.contains("````text\nh1 (log:h1:1)"), "{written}");
-    let second = "```text\nh1 (log:h1:2)\n$ uname -m\nx86_64\n[exit code 0, runtime 2 s]\n```";
+    let second = "```text\nh1 (log:h1:2)\n$ uname -m\nx86_64\n\
+                  [exit code 0, runtime 2 s, seal e78ef50f47c2ec8c]\n```";
 
     let out = call(
         &session,
