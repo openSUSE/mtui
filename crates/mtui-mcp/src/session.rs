@@ -1343,9 +1343,8 @@ impl McpSession {
         let loaded = self.loaded_now();
         let keys = log.keys_for(scope, kwargs, refused, loaded.as_deref());
         if !job_ids.is_empty() && job_ids.len() == keys.len() {
-            // One entry per job: each ran on one template, but the dispatch
-            // fanned out, so every copy carries the fanout mark.
-            log.record_stamped(&keys, entry, true, job_ids);
+            // One entry per job; only a dispatch over several templates is a fan-out.
+            log.record_stamped(&keys, entry, keys.len() > 1, job_ids);
         } else {
             let mut entry = entry;
             entry.job_id = job_ids.first().map(|id| crate::audit::cap_str(id));
