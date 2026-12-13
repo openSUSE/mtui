@@ -1241,13 +1241,21 @@ impl McpSession {
         self.audit.is_some() || self.otel.is_some()
     }
 
-    /// File one call in the session's in-memory log; never held across an await.
-    pub(crate) fn record_call(&self, keys: &[String], entry: CallEntry) {
+    /// File a background job's terminal entry under the rings its scope selects.
+    pub(crate) fn record_call(&self, scope: &CallScope, refused: bool, entry: CallEntry) {
+        let mut log = self.call_log.lock().expect("call log poisoned");
+        let loaded = self.loaded_now();
+        let keys = log.keys_for(scope, &serde_json::Map::new(), refused, loaded.as_deref());
         let fanout = keys.len() > 1;
-        self.call_log
-            .lock()
-            .expect("call log poisoned")
-            .record(keys, entry, fanout);
+        log.record(&keys, entry, fanout);
+    }
+
+    /// The loaded templates, or `None` when the session mutex is held.
+    fn loaded_now(&self) -> Option<Vec<String>> {
+        self.session
+            .try_lock()
+            .map(|guard| guard.templates.rrids())
+            .ok()
     }
 
     /// File one call under the rings its scope (or, for a refusal only, its
@@ -1264,11 +1272,7 @@ impl McpSession {
         job_ids: &[String],
     ) {
         let mut log = self.call_log.lock().expect("call log poisoned");
-        let loaded: Option<Vec<String>> = self
-            .session
-            .try_lock()
-            .map(|guard| guard.templates.rrids())
-            .ok();
+        let loaded = self.loaded_now();
         let keys = log.keys_for(scope, kwargs, refused, loaded.as_deref());
         if !job_ids.is_empty() && job_ids.len() == keys.len() {
             // One entry per job: each ran on one template, but the dispatch
@@ -1392,7 +1396,8 @@ impl McpSession {
         let started_ms = crate::audit::now_millis()
             .saturating_sub(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
         self.record_call(
-            scope.rrids(),
+            scope,
+            refused,
             CallEntry {
                 tool: crate::audit::cap_len(tool, crate::call_log::MAX_TOOL_NAME_LEN),
                 started_ms,
@@ -3991,6 +3996,35 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// Mutation caught: a terminal entry filed under its raw scope names
+    /// opens a ring for a name never loaded.
+    #[tokio::test]
+    async fn terminal_entry_opens_no_ring_for_an_unloaded_name() {
+        let sess = session(test_config());
+        for scope in [
+            CallScope::Unloaded("junk".to_owned()),
+            CallScope::Templates(vec![RRID_A.to_owned()]),
+        ] {
+            let now = Instant::now();
+            sess.audit_terminal(
+                "run",
+                "run-1.x",
+                JobState::Done,
+                crate::audit::AuditOutcome::Ok,
+                &scope,
+                Some(Vec::new()),
+                now,
+                now,
+                false,
+            )
+            .await;
+        }
+        let out = sess.call_log_view(None, true, 0, 10);
+        let rings = out["templates"].as_array().expect("templates");
+        assert_eq!(rings.len(), 1, "{out}");
+        assert_eq!(rings[0]["template"], serde_json::Value::Null, "{out}");
     }
 
     /// A call holding its template lock and the gate while it waits for the
