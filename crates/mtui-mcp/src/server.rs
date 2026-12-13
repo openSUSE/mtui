@@ -4706,7 +4706,13 @@ mod tests {
             .expect("a panicked call is answered");
 
         let text = response_text(&response);
-        assert!(text.contains(&format!("`{tool}` panicked")), "{text}");
+        // Where the blocking task panicked, carried over from its thread.
+        assert!(
+            text.contains(&format!(
+                "`{tool}` panicked at crates/mtui-mcp/src/panic_guard.rs:"
+            )),
+            "{text}"
+        );
         assert!(!text.contains(PANIC_MARKER), "{text}");
         let call = only_event(&audit_records(path), "call").clone();
         assert_eq!(call["outcome"], json!("panic"), "{call}");

@@ -83,17 +83,23 @@ pub(crate) fn panicked_text(tool: &str, panicked: &Panicked, unlock: Option<&str
 /// Awaits a blocking task, re-raising its panic here so the call's own
 /// [`contain`] handles it; a `JoinError` prints the payload.
 ///
+/// The hook records the location on the blocking thread, so it is carried
+/// over to this one before the panic resumes, where [`contain`] reads it.
+///
 /// # Errors
 ///
 /// The [`JoinError`](tokio::task::JoinError) of a task that was cancelled.
 pub(crate) async fn join_blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, tokio::task::JoinError> {
-    tokio::task::spawn_blocking(f).await.map_err(|e| {
-        if e.is_panic() {
-            std::panic::resume_unwind(e.into_panic())
-        }
-        e
+    let joined = tokio::task::spawn_blocking(move || {
+        std::panic::catch_unwind(AssertUnwindSafe(f))
+            .map_err(|payload| (payload, LOCATION.with(|slot| slot.borrow_mut().take())))
+    })
+    .await?;
+    joined.or_else(|(payload, location)| {
+        LOCATION.with(|slot| *slot.borrow_mut() = location);
+        std::panic::resume_unwind(payload)
     })
 }
 
