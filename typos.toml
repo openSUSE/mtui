@@ -22,6 +22,10 @@ extend-exclude = [
   "crates/*/tests/snapshots/it__ingest__ingest_golden_*.snap",
 ]
 
+[default]
+# A `{{log:}}` block's seal is 16 hex digits of a checksum, not a word.
+extend-ignore-re = ["seal [0-9a-f]{16}"]
+
 [default.extend-words]
 # Accepted alternative spelling of "cannot be parsed", used consistently across
 # the datasources/testreport crates and their tests (error text, doc comments).

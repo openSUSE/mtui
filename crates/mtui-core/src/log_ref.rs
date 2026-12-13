@@ -4,9 +4,9 @@
 //! `show_log` prints next to it (`log:<host>:<n>`, the same number its
 //! `--offset` counts). [`Session::expand_log_refs`] replaces each reference in
 //! the comment fields of a JSON value with a fenced block holding the entry as
-//! recorded: the host, `$ <command>`, stdout, stderr, the exit code,
-//! the runtime and the start time. Any reference that does not resolve,
-//! or that stands anywhere but
+//! recorded: the host, `$ <command>`, stdout, stderr, the exit code, the
+//! runtime, the start time and a seal over the rest. Any reference that does
+//! not resolve, or that stands anywhere but
 //! in a comment field, fails the whole expansion, so a caller writes either
 //! every block or nothing. A string equal to the one stored at its place
 //! (array items carrying an `id` are paired by it) is not the writer's text:
@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use mtui_types::enums::TargetState;
 use mtui_types::hostlog::{CommandLog, HostLog};
+use mtui_types::report_document::lint::{sealed, split_seal};
 use mtui_types::report_document::policy;
 use serde_json::Value;
 
@@ -286,8 +287,13 @@ fn render(r: &LogRef<'_>, entry: &CommandLog) -> Result<String, LogRefError> {
     Ok(format!("{fence}text\n{body}{fence}"))
 }
 
-/// The text between the fences of `entry`'s block.
+/// The text between the fences of `entry`'s block, sealed.
 fn block_body(r: &LogRef<'_>, entry: &CommandLog) -> Result<String, LogRefError> {
+    unsealed_body(r, entry).map(|b| sealed(&b))
+}
+
+/// [`block_body`] before its seal.
+fn unsealed_body(r: &LogRef<'_>, entry: &CommandLog) -> Result<String, LogRefError> {
     if entry.command.is_empty() {
         return Err(LogRefError::NothingRun {
             reference: quote(r.text),
@@ -366,6 +372,7 @@ pub(crate) fn compare_quote(host: &str, n: usize, body: &str, entry: &CommandLog
         return Quote::NothingRun;
     }
     let head = format!("{host} (log:{host}:{n})\n$ {}\n", entry.command);
+    let (body, _) = split_seal(body);
     let Some(rest) = body.strip_prefix(&head) else {
         return Quote::OtherCommand;
     };
@@ -376,7 +383,7 @@ pub(crate) fn compare_quote(host: &str, n: usize, body: &str, entry: &CommandLog
             entry: n,
             trim,
         };
-        block_body(&r, entry)
+        unsealed_body(&r, entry)
             .is_ok_and(|b| b == body || unstamped(&b, entry).is_some_and(|u| u == body))
     });
     if matches {
@@ -799,8 +806,8 @@ mod tests {
         assert_eq!(
             expand(&session, "see {{log:h1:2}} and {{log:h2:2}}").unwrap(),
             "see \n```text\nh1 (log:h1:2)\n$ b\n1\n2\n3\n4\n5\n[stderr]\noops\n\
-             [exit code 7, runtime 4 s]\n```\n and \n```text\nh2 (log:h2:2)\n$ b\nother\n\
-             [exit code 0, runtime 4 s]\n```"
+             [exit code 7, runtime 4 s, seal 6d91aa13397cf200]\n```\n and \n```text\n\
+             h2 (log:h2:2)\n$ b\nother\n[exit code 0, runtime 4 s, seal d7b5c4909ef1216e]\n```"
         );
     }
 
@@ -808,9 +815,9 @@ mod tests {
     async fn trims_cut_stdout_and_say_how_much() {
         let session = session().await;
         let block = |kept: &str| {
-            format!(
-                "```text\nh1 (log:h1:2)\n$ b\n{kept}[stderr]\noops\n[exit code 7, runtime 4 s]\n```"
-            )
+            let body =
+                format!("h1 (log:h1:2)\n$ b\n{kept}[stderr]\noops\n[exit code 7, runtime 4 s]\n");
+            format!("```text\n{}```", sealed(&body))
         };
         assert_eq!(
             expand(&session, "{{log:h1:2:tail=2}}").unwrap(),
@@ -934,7 +941,7 @@ mod tests {
         assert!(!session.targets().contains("h2"));
         assert_eq!(
             expand(&session, "{{log:h2:2}}").unwrap(),
-            "```text\nh2 (log:h2:2)\n$ b\nother\n[exit code 0, runtime 4 s]\n```"
+            "```text\nh2 (log:h2:2)\n$ b\nother\n[exit code 0, runtime 4 s, seal d7b5c4909ef1216e]\n```"
         );
 
         let args = matches(&Unload, &[RRID]);
@@ -961,7 +968,8 @@ mod tests {
         session.targets_mut().run("c").await;
         assert_eq!(
             expand(&session, "{{log:h1:1}}").unwrap(),
-            "`````text\nh1 (log:h1:1)\n$ c\n```\n````x\n[exit code 0, runtime 4 s]\n`````"
+            "`````text\nh1 (log:h1:1)\n$ c\n```\n````x\n\
+             [exit code 0, runtime 4 s, seal 6f8b18a634ac7762]\n`````"
         );
     }
 
@@ -980,7 +988,7 @@ mod tests {
         assert_eq!(
             expand(&session, "{{log:h1:1:head=1}}").unwrap(),
             "```text\nh1 (log:h1:1)\n$ c\nok\n[... 1 line cut by mtui ...]\n\
-             [exit code 0, runtime 4 s]\n```"
+             [exit code 0, runtime 4 s, seal 8ff2038a6be79e64]\n```"
         );
     }
 
@@ -1035,12 +1043,14 @@ mod tests {
         session.targets_mut().run("c").await;
         assert_eq!(
             expand(&session, "{{log:h1:1}}").unwrap(),
-            "```text\nh1 (log:h1:1)\n$ t\n[no exit code recorded, runtime 9 s, timed out]\n```"
+            "```text\nh1 (log:h1:1)\n$ t\n\
+             [no exit code recorded, runtime 9 s, timed out, seal bcb5c78b5a92ba4d]\n```"
         );
         assert_eq!(
             expand(&session, "{{log:h1:2}}").unwrap(),
             "```text\nh1 (log:h1:2)\n$ c\nx\n\
-             [exit code 0, runtime 1 s, output capped by mtui's capture limit]\n```"
+             [exit code 0, runtime 1 s, output capped by mtui's capture limit, \
+             seal 42dc17c2fe4ab6a3]\n```"
         );
     }
 
@@ -1072,13 +1082,24 @@ mod tests {
         session.targets_mut().run("u").await;
         assert_eq!(
             expand(&session, "{{log:h1:1}}").unwrap(),
-            "```text\nh1 (log:h1:1)\n$ t\nout\n\
-             [exit code 0, runtime 4 s, started 2026-12-12T10:31:07.412Z]\n```"
+            format!(
+                "```text\n{}```",
+                sealed(
+                    "h1 (log:h1:1)\n$ t\nout\n\
+                     [exit code 0, runtime 4 s, started 2026-12-12T10:31:07.412Z]\n"
+                )
+            )
         );
         assert_eq!(
             expand(&session, "{{log:h1:2}}").unwrap(),
-            "```text\nh1 (log:h1:2)\n$ u\n\
-             [no exit code recorded, runtime 9 s, started 2026-12-12T10:31:07.412Z, timed out]\n```"
+            format!(
+                "```text\n{}```",
+                sealed(
+                    "h1 (log:h1:2)\n$ u\n\
+                     [no exit code recorded, runtime 9 s, started 2026-12-12T10:31:07.412Z, \
+                     timed out]\n"
+                )
+            )
         );
     }
 
@@ -1118,7 +1139,7 @@ mod tests {
         session.targets_mut().run("t").await;
         assert_eq!(
             expand(&session, "{{log:h1:1}}").unwrap(),
-            "```text\nh1 (log:h1:1)\n$ t\n[no exit code recorded, runtime 3 s]\n```"
+            "```text\nh1 (log:h1:1)\n$ t\n[no exit code recorded, runtime 3 s, seal 36c80973e9c47fbe]\n```"
         );
     }
 
@@ -1165,6 +1186,21 @@ mod tests {
                 "{code}"
             );
         }
+    }
+
+    /// Mutations caught: comparing the sealed text with the entry, which no
+    /// legacy block matches, or comparing it seal and all, which no sealed one
+    /// does; and reading an edit under a now-wrong seal as a match.
+    #[test]
+    fn a_legacy_and_a_sealed_block_both_match_their_entry() {
+        let entry = CommandLog::new("uname -r", "6.4.0\n", "", 0, 1);
+        let legacy = "h1 (log:h1:1)\n$ uname -r\n6.4.0\n[exit code 0, runtime 1 s]\n";
+        let sealed = sealed(legacy);
+        assert_ne!(sealed, legacy);
+        assert_eq!(compare_quote("h1", 1, legacy, &entry), Quote::Matches);
+        assert_eq!(compare_quote("h1", 1, &sealed, &entry), Quote::Matches);
+        let edited = sealed.replace("6.4.0", "6.4.1");
+        assert_eq!(compare_quote("h1", 1, &edited, &entry), Quote::Differs);
     }
 
     /// Mutation caught: trying a trim for every cut marker in the block, which

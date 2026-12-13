@@ -1,6 +1,9 @@
 //! Rules over the evidence blocks a report quotes and the hosts they name.
 
-use super::blocks::{Piece, QuotedBlock, block_header, is_command_line, pieces, quoted_blocks};
+use super::blocks::{
+    Piece, QuotedBlock, Seal, block_header, declared_off_log, holds_sealed_footer, is_command_line,
+    pieces, quoted_blocks,
+};
 use super::classify::{
     ARCHES, Class, Simple, basename, classify, parse_commands, removes_packages, short_flag,
     simple_commands, verb,
@@ -11,9 +14,39 @@ use crate::report_document::ReportDocument;
 use crate::report_document::check::{Finding, FindingCode};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// `unreferenced-evidence`, `run-order` and `borrowed-evidence`, per evidence
-/// field; `unreferenced-evidence` only where runs on reference hosts belong.
+/// `log-mismatch` for each quoted block whose seal is broken and each sealed
+/// block whose header is gone, then
+/// `unreferenced-evidence`, `run-order` and `borrowed-evidence` per evidence
+/// field.
 pub(super) fn evidence_rules(doc: &ReportDocument, fields: &[Field], out: &mut Vec<Finding>) {
+    for b in quoted_blocks(doc)
+        .into_iter()
+        .filter(|b| b.seal == Seal::Broken)
+    {
+        out.push(Finding::new(
+            FindingCode::LogMismatch,
+            b.pointer,
+            format!(
+                "{} entry {}: the block was changed after mtui wrote it (its seal does not \
+                 match); quote the entry again",
+                b.host, b.entry
+            ),
+        ));
+    }
+    for field in fields {
+        let headless = pieces(&field.text).into_iter().any(|p| {
+            matches!(p, Piece::Block(body) if block_header(&body).is_none()
+                && holds_sealed_footer(body.iter().copied()))
+        });
+        if headless {
+            out.push(Finding::new(
+                FindingCode::LogMismatch,
+                field.pointer.clone(),
+                "a block mtui sealed has lost its `<host> (log:<host>:<n>)` header, so it was \
+                 changed after mtui wrote it; quote the entry again",
+            ));
+        }
+    }
     let others = Others::of(doc);
     for field in fields.iter().filter(|f| f.evidence) {
         let mut unreferenced = Vec::new();
@@ -37,6 +70,9 @@ pub(super) fn evidence_rules(doc: &ReportDocument, fields: &[Field], out: &mut V
                         }
                         *before = (*before).max(entry);
                     }
+                    // A sealed block is judged by its seal, never exempted.
+                    None if holds_sealed_footer(body.iter().copied()) => {}
+                    None if declared_off_log(&body) => {}
                     None => {
                         if let Some(line) = body.iter().find(|l| is_command_line(l)) {
                             unreferenced.push(*line);
@@ -50,15 +86,15 @@ pub(super) fn evidence_rules(doc: &ReportDocument, fields: &[Field], out: &mut V
                 }
             }
         }
-        if let Some(first) = unreferenced.first()
-            && field.host_runs
-        {
+        if let Some(first) = unreferenced.first() {
             out.push(Finding::new(
                 FindingCode::UnreferencedEvidence,
                 field.pointer.clone(),
                 format!(
                     "{} evidence block(s) carry no log reference, so mtui cannot tie them to \
-                     what ran; quote the entry by the reference show_log prints: {}",
+                     what ran; quote the entry by the reference show_log prints, or open a \
+                     block that is no run on a reference host with \
+                     `[not from the mtui log: <why>]`: {}",
                     unreferenced.len(),
                     quote(first)
                 ),
@@ -449,6 +485,7 @@ fn leftover_script(words: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report_document::check::FindingSeverity;
     use crate::report_document::lint::testkit::*;
 
     /// The findings of `v` but the rollback rules', which `rollback`'s tests
@@ -478,7 +515,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hand_typed_evidence_block_is_a_warning_in_evidence_fields_only() {
+    fn a_hand_typed_evidence_block_is_judged_in_evidence_fields_only() {
         let mut v = clean();
         let text = format!(
             "{}\n```\nint main() {{ return 0; }}\n```\n",
@@ -1202,18 +1239,128 @@ mod tests {
         }
     }
 
-    /// Mutation caught: flagging command blocks outside the fields that
-    /// record runs on reference hosts.
+    /// Mutations caught: judging only the host-testing fields, judging the
+    /// top-level or review comments, or keeping the warning severity.
     #[test]
-    fn an_unreferenced_block_off_the_host_testing_fields_is_no_warning() {
+    fn a_typed_block_is_an_error_in_every_evidence_field() {
+        let typed = "```\n$ git log -1 --oneline\nabc fix\n```";
         let mut v = clean();
-        v["issues"]["bsc#1234567"]["comment"] =
-            json!("Checked the upstream fix:\n```\n$ git log -1 --oneline\nabc fix\n```");
-        assert_eq!(codes(&v), []);
-        let v = with_regression_line("```\n$ git log -1 --oneline\nabc fix\n```");
+        v["issues"]["bsc#1234567"]["comment"] = json!(format!("Checked the fix:\n{typed}"));
+        v["testing"]["install"]["comment"] = json!(format!(
+            "{}\n{typed}",
+            v["testing"]["install"]["comment"].as_str().unwrap()
+        ));
+        let found = findings(&v);
         assert_eq!(
-            codes(&v),
+            found
+                .iter()
+                .map(|f| (f.code, f.pointer.as_str(), f.severity()))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    FindingCode::UnreferencedEvidence,
+                    "/issues/bsc#1234567/comment",
+                    FindingSeverity::Error
+                ),
+                (
+                    FindingCode::UnreferencedEvidence,
+                    INSTALL,
+                    FindingSeverity::Error
+                )
+            ]
+        );
+        let mut v = clean();
+        v["comment"] = json!(typed);
+        v["review"]["source"]["comment"] = json!(typed);
+        v["review"]["build_log"]["comment"] = json!(typed);
+        assert_eq!(codes(&v), []);
+    }
+
+    /// Mutations caught: not reading the declaration, accepting it with no
+    /// reason, or accepting it anywhere but the block's first line.
+    #[test]
+    fn a_declared_off_log_block_is_not_judged() {
+        let declared = |first: &str| {
+            with_regression_line(&format!("```\n{first}\n$ git log -1 --oneline\nabc\n```"))
+        };
+        assert_eq!(
+            codes(&declared("[not from the mtui log: upstream checkout]")),
+            []
+        );
+        for first in [
+            "[not from the mtui log: ]",
+            "[not from the mtui log:  ]",
+            "[not from the mtui log: upstream checkout",
+            "not from the mtui log: upstream checkout",
+        ] {
+            assert_eq!(
+                codes(&declared(first)),
+                [(FindingCode::UnreferencedEvidence, REGRESSION.to_owned())],
+                "{first}"
+            );
+        }
+        let late = with_regression_line(
+            "```\n$ git log -1 --oneline\n[not from the mtui log: upstream]\n```",
+        );
+        assert_eq!(
+            codes(&late),
             [(FindingCode::UnreferencedEvidence, REGRESSION.to_owned())]
         );
+    }
+
+    /// Mutations caught: letting the off-log label exempt a sealed block,
+    /// or judging only blocks whose header survived.
+    #[test]
+    fn a_relabelled_sealed_block_is_a_mismatch() {
+        let sealed = sealed_block("h2", 7, "uname -r", "6.4.0\n", 0);
+        let label = "[not from the mtui log: typed]";
+        for edited in [
+            sealed.replacen("```text\n", &format!("```text\n{label}\n"), 1),
+            sealed.replacen("h2 (log:h2:7)", label, 1),
+            sealed.replacen("h2 (log:h2:7)\n", "", 1),
+        ] {
+            let mut v = clean();
+            v["issues"]["bsc#1234567"]["comment"] = json!(edited.clone());
+            assert_eq!(
+                codes(&v),
+                [(
+                    FindingCode::LogMismatch,
+                    "/issues/bsc#1234567/comment".to_owned()
+                )],
+                "{edited}"
+            );
+        }
+    }
+
+    /// Mutations caught: not reading the seal, reading it only in the
+    /// host-testing fields, or reporting an intact one.
+    #[test]
+    fn an_edited_sealed_block_is_a_mismatch_without_any_protocol() {
+        let mut v = clean();
+        let sealed = sealed_block("h2", 7, "uname -r", "6.4.0\n", 0);
+        v["issues"]["bsc#1234567"]["comment"] = json!(sealed.clone());
+        assert_eq!(codes(&v), []);
+        let edited = sealed.replace("6.4.0", "6.4.1");
+        for pointer in ["/issues/bsc#1234567/comment", "/comment"] {
+            let mut v = clean();
+            let field = if pointer == "/comment" {
+                &mut v["comment"]
+            } else {
+                &mut v["issues"]["bsc#1234567"]["comment"]
+            };
+            *field = json!(edited.clone());
+            assert_eq!(
+                codes(&v),
+                [(FindingCode::LogMismatch, pointer.to_owned())],
+                "{pointer}"
+            );
+            assert_eq!(
+                messages(&v),
+                [String::from(
+                    "h2 entry 7: the block was changed after mtui wrote it (its seal does not \
+                     match); quote the entry again"
+                )]
+            );
+        }
     }
 }

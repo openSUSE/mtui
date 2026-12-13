@@ -2,6 +2,7 @@
 //!
 //! Foundation crate: no I/O, no async.
 
+pub mod digest;
 pub mod enums;
 pub mod error;
 // Test data, not API: hidden from the docs rather than feature-gated — every
