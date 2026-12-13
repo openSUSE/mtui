@@ -119,7 +119,7 @@ pub struct ToolRoute {
 }
 
 /// `true` iff a command is known to be side-effect-free.
-fn is_read_only(name: &str) -> bool {
+pub(crate) fn is_read_only(name: &str) -> bool {
     READ_ONLY_EXACT.contains(&name) || READ_ONLY_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 

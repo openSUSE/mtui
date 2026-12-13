@@ -4739,6 +4739,140 @@ mod tests {
         .await;
     }
 
+    /// The reply of `tool` with `kwargs`, which must be the quarantine refusal
+    /// `panicked` left on the audited template.
+    async fn quarantined(server: &McpServer, tool: &str, kwargs: Value, panicked: &str) {
+        let response = audited_call(server, tool, kwargs).await.expect("answered");
+        assert_eq!(complete_result(&response).is_error, Some(true));
+        let text = response_text(&response);
+        assert!(
+            text.contains(&format!(
+                "template {AUDIT_RRID} is quarantined: `{panicked}` panicked on it at \
+                 crates/mtui-mcp/src/panic_guard.rs:"
+            )),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_panicked_document_write_quarantines_its_template_for_writes() {
+        let (server, session, dir, path) = audited_server();
+        seed_document(&session, dir.path()).await;
+        let write = json!({"section": "verdict", "value": "PASSED"});
+        tripped(&server, &path, "report_section_write", write.clone()).await;
+
+        quarantined(
+            &server,
+            "report_section_write",
+            write,
+            "report_section_write",
+        )
+        .await;
+        quarantined(
+            &server,
+            "put",
+            json!({"filename": "a.sh", "content": "x"}),
+            "report_section_write",
+        )
+        .await;
+        let read = audited_call(
+            &server,
+            "report_section_read",
+            json!({"section": "verdict"}),
+        )
+        .await
+        .expect("answered");
+        assert_ne!(
+            complete_result(&read).is_error,
+            Some(true),
+            "{}",
+            response_text(&read)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_document_write_queued_behind_a_panicking_one_is_refused() {
+        let (server, session, dir, _path) = audited_server();
+        seed_document(&session, dir.path()).await;
+        let held = session.scoped_lock(Some(AUDIT_RRID)).await;
+        let tripwire = crate::lock_board::Caller {
+            tool: "report_section_write".to_owned(),
+            job: Some(crate::panic_guard::TRIP_JOB.to_owned()),
+        };
+        let panicking = tripwire.scope(audited_call(
+            &server,
+            "report_section_write",
+            json!({"section": "verdict", "value": "PASSED"}),
+        ));
+        let session = &session;
+        let queued = |n: usize| async move {
+            for _ in 0..400 {
+                let waiting = session.lock_view().as_array().map_or(0, |rows| {
+                    rows.iter()
+                        .filter(|r| r["state"] == "waiting_template")
+                        .count()
+                });
+                if waiting == n {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            panic!("the writes never queued: {}", session.lock_view());
+        };
+        // Both queue on the template's scoped lock, the panicking write first.
+        let successor = async {
+            queued(1).await;
+            audited_call(
+                &server,
+                "report_section_write",
+                json!({"section": "verdict", "value": "FAILED"}),
+            )
+            .await
+        };
+        let release = async {
+            queued(2).await;
+            drop(held);
+        };
+        let (panicked, refused, ()) = tokio::join!(panicking, successor, release);
+
+        let panicked = response_text(&panicked.expect("answered"));
+        assert!(
+            panicked.contains("`report_section_write` panicked"),
+            "{panicked}"
+        );
+        let refused = refused.expect("answered");
+        assert_eq!(complete_result(&refused).is_error, Some(true));
+        let text = response_text(&refused);
+        assert!(
+            text.contains(&format!("template {AUDIT_RRID} is quarantined")),
+            "{text}"
+        );
+        let read = audited_call(
+            &server,
+            "report_section_read",
+            json!({"section": "verdict"}),
+        )
+        .await
+        .expect("answered");
+        let verdict = response_text(&read);
+        assert!(
+            verdict.contains("PASSED") && !verdict.contains("FAILED"),
+            "{verdict}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_panicked_put_quarantines_its_template() {
+        let (server, session, _dir, path) = audited_server();
+        let mock = MockConnection::new(AUDIT_HOST);
+        seed_audit_host(&session, mock.clone()).await;
+        let upload = json!({"filename": "a.sh", "content": "x"});
+        tripped(&server, &path, "put", upload.clone()).await;
+
+        quarantined(&server, "put", upload, "put").await;
+        assert!(mock.sftp_ops().is_empty(), "{:?}", mock.sftp_ops());
+    }
+
     #[tokio::test]
     async fn a_panicking_put_source_read_is_a_panic_not_a_refusal() {
         let files = tempfile::tempdir().expect("tempdir");

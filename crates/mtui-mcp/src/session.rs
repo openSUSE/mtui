@@ -632,6 +632,61 @@ impl PanickedCall {
     }
 }
 
+/// What a [`ReportEntry`] shares; a [`Fault`] holds it weakly.
+type EntryCell = Mutex<Box<dyn mtui_testreport::TestReport + Send + Sync>>;
+
+/// A loaded template's entry, as a call that may panic on it found it.
+pub(crate) type Suspect = (String, std::sync::Weak<EntryCell>);
+
+/// The tools a quarantined template still runs besides the read-only ones.
+/// `unload` and `load_template`, the ways out, address no template and are
+/// never checked.
+const QUARANTINE_EXEMPT: &[&str] = &["unlock"];
+
+/// A template a non-read-only call panicked on, which may be half-changed.
+struct Fault {
+    rrid: String,
+    tool: String,
+    location: Option<String>,
+    /// The entry the call ran on. Unloading or reloading the template drops
+    /// it, which lifts the fault.
+    entry: std::sync::Weak<EntryCell>,
+}
+
+impl Fault {
+    fn refusal(&self) -> McpCommandError {
+        let at = self
+            .location
+            .as_deref()
+            .map(|location| format!(" at {location}"))
+            .unwrap_or_default();
+        McpCommandError {
+            stdout: String::new(),
+            stderr: format!(
+                "template {} is quarantined: `{}` panicked on it{at}, so it may be \
+                 half-changed. Read-only tools, `unlock` and `unload` still run; `unload` it \
+                 or `load_template` it again to lift the quarantine",
+                self.rrid, self.tool
+            ),
+            exit_code: 1,
+        }
+    }
+}
+
+/// The loaded entries of `scope`'s templates in `session`.
+pub(crate) fn suspects(session: &Session, scope: &CallScope) -> Vec<Suspect> {
+    let CallScope::Templates(rrids) = scope else {
+        return Vec::new();
+    };
+    rrids
+        .iter()
+        .filter_map(|rrid| {
+            let entry = session.templates.handle(rrid)?;
+            Some((rrid.clone(), Arc::downgrade(&entry)))
+        })
+        .collect()
+}
+
 /// Pins `argv` to `rrid` by **prepending** `-T <rrid>`.
 ///
 /// Prepended, not appended: a positional `REMAINDER` command like `run` would
@@ -847,6 +902,8 @@ pub struct McpSession {
     /// cannot return the null report's hosts, which the close takes out of the
     /// session, so the next close retries them from here.
     stranded: StdMutex<Vec<(String, ReportEntry)>>,
+    /// Templates a non-read-only call panicked on; see [`Fault`].
+    faults: StdMutex<Vec<Fault>>,
     /// Cancelled once the server's shutdown reached this session: every new
     /// call, job and dispatch is refused from then on.
     shutdown: CancellationToken,
@@ -1074,6 +1131,7 @@ impl McpSession {
             closed: AtomicBool::new(false),
             retired: Arc::new(AtomicBool::new(false)),
             stranded: StdMutex::new(Vec::new()),
+            faults: StdMutex::new(Vec::new()),
             shutdown: CancellationToken::new(),
             shutdown_grace: std::sync::OnceLock::new(),
             #[cfg(test)]
@@ -1791,6 +1849,90 @@ impl McpSession {
         self.locks.view()
     }
 
+    /// Quarantines `suspects` after `tool` panicked on them.
+    pub(crate) fn quarantine(&self, tool: &str, location: Option<&str>, suspects: Vec<Suspect>) {
+        let mut faults = lock_unpoisoned(&self.faults);
+        faults.retain(|fault| fault.entry.strong_count() > 0);
+        for (rrid, entry) in suspects {
+            if faults.iter().any(|fault| fault.entry.ptr_eq(&entry)) {
+                continue;
+            }
+            faults.push(Fault {
+                rrid,
+                tool: tool.to_owned(),
+                location: location.map(str::to_owned),
+                entry,
+            });
+        }
+    }
+
+    /// The refusal of a write to one of `rrids` that is quarantined in
+    /// `session`.
+    pub(crate) fn quarantined(
+        &self,
+        session: &Session,
+        rrids: &[String],
+    ) -> Option<McpCommandError> {
+        let faults = lock_unpoisoned(&self.faults);
+        rrids.iter().find_map(|rrid| {
+            let entry = session.templates.handle(rrid)?;
+            faults
+                .iter()
+                .find(|fault| std::ptr::eq(fault.entry.as_ptr(), Arc::as_ptr(&entry)))
+                .map(Fault::refusal)
+        })
+    }
+
+    /// [`quarantined`](Self::quarantined) for command `name` on `scope`,
+    /// which a read-only or [exempt](QUARANTINE_EXEMPT) command never is.
+    fn quarantined_call(
+        &self,
+        session: &Session,
+        name: &str,
+        scope: &CallScope,
+    ) -> Option<McpCommandError> {
+        if crate::tools::is_read_only(name) || QUARANTINE_EXEMPT.contains(&name) {
+            return None;
+        }
+        self.quarantined(session, scope.rrids())
+    }
+
+    /// Runs `fut`, a write under its template's holds, quarantining
+    /// `suspects` if it panics before the holds drop, then unwinding on.
+    pub(crate) async fn quarantining<F: Future>(
+        &self,
+        suspects: Vec<Suspect>,
+        fut: F,
+    ) -> F::Output {
+        match panic_guard::contain(fut).await {
+            Ok(out) => out,
+            Err(panicked) => {
+                self.quarantine(
+                    &Caller::current().tool,
+                    panicked.location.as_deref(),
+                    suspects,
+                );
+                panic_guard::resume(panicked)
+            }
+        }
+    }
+
+    /// The live faults, for `session_info`.
+    pub(crate) fn fault_view(&self) -> serde_json::Value {
+        let faults = lock_unpoisoned(&self.faults);
+        faults
+            .iter()
+            .filter(|fault| fault.entry.strong_count() > 0)
+            .map(|fault| {
+                serde_json::json!({
+                    "rrid": fault.rrid,
+                    "tool": fault.tool,
+                    "location": fault.location,
+                })
+            })
+            .collect()
+    }
+
     /// Releases pool claims and disconnects every loaded template's hosts.
     ///
     /// Mirrors the REPL `quit` disconnect path without its exit-flag /
@@ -2155,6 +2297,9 @@ impl McpSession {
         let lock = hold.lock.as_ref().expect("held until the hold drops");
         let exclusive = matches!(lock, CommandLock::Exclusive(..));
         let mut scope = CallScope::None;
+        // A read-only call changes nothing, so its panic quarantines nothing.
+        let mut suspected: Vec<Suspect> = Vec::new();
+        let mut refused: Option<McpCommandError> = None;
 
         let result = match lock {
             // Concurrent path. The fork *shares* the reports' per-entry locks and
@@ -2182,6 +2327,12 @@ impl McpSession {
                 }
                 scope = call_scope(registry, &call_session, name, argv);
                 record_scope(ran_under, || scope.clone());
+                if let Some(refusal) = self.quarantined_call(&call_session, name, &scope) {
+                    return Ok(Err(refusal));
+                }
+                if !crate::tools::is_read_only(name) {
+                    suspected = suspects(&call_session, &scope);
+                }
                 let argv_owned = argv.to_vec();
                 let mut handle = AbortOnDrop(tokio::spawn(async move {
                     panic_guard::contain(dispatch_command(
@@ -2205,13 +2356,20 @@ impl McpSession {
             CommandLock::Exclusive(..) => {
                 panic_guard::contain(async {
                     let mut session = self.session.lock().await;
+                    scope = call_scope(registry, &session, name, argv);
+                    record_scope(ran_under, || scope.clone());
+                    refused = self.quarantined_call(&session, name, &scope);
+                    if refused.is_some() {
+                        return Ok(());
+                    }
+                    if !crate::tools::is_read_only(name) {
+                        suspected = suspects(&session, &scope);
+                    }
                     let prev_display =
                         std::mem::replace(&mut session.display, display_into(&call_buf));
                     // Installed unconditionally rather than swapped-and-restored, for
                     // the same self-healing reason as the scoped path above.
                     session.set_cancel_token(cancel.clone().unwrap_or_default());
-                    scope = call_scope(registry, &session, name, argv);
-                    record_scope(ran_under, || scope.clone());
                     let result = dispatch_argv(registry, &mut session, name, argv).await;
                     // Best-effort; skipped when the worker future is dropped
                     // mid-dispatch, which is what the install above heals.
@@ -2223,6 +2381,9 @@ impl McpSession {
                 .await
             }
         };
+        if let Some(refusal) = refused {
+            return Ok(Err(refusal));
+        }
         let unlock = match &result {
             Err(panicked) => {
                 tracing::error!(
@@ -2230,6 +2391,9 @@ impl McpSession {
                     location = panicked.location.as_deref().unwrap_or("unknown"),
                     "tool call panicked; releasing its operation locks"
                 );
+                // Before the release's await, which a cancel can drop the call at,
+                // and before the holds drop, so no queued write runs on what it left.
+                self.quarantine(name, panicked.location.as_deref(), suspected);
                 // The shutdown's teardown releases every lock and claim right after.
                 if self.is_shutting_down() {
                     AbortUnlock::default()
@@ -9488,13 +9652,14 @@ mod tests {
     /// Takes the group's operation lock, waits for a permit when given one,
     /// then panics with [`PANIC_MARKER`].
     struct LockAndPanic {
+        name: &'static str,
         gate: Option<Arc<tokio::sync::Semaphore>>,
     }
 
     #[async_trait::async_trait]
     impl mtui_core::Command for LockAndPanic {
         fn name(&self) -> &'static str {
-            "lock_and_panic_probe"
+            self.name
         }
         fn scope(&self) -> mtui_core::Scope {
             mtui_core::Scope::Fanout
@@ -9684,7 +9849,10 @@ mod tests {
         load_with_hosts(&sess, LOCK_RRID_A, &[("host-alpha", alpha.clone())]).await;
         let registry = Arc::new({
             let mut registry = register_all();
-            registry.register(Arc::new(LockAndPanic { gate: None }));
+            registry.register(Arc::new(LockAndPanic {
+                name: "lock_and_panic_probe",
+                gate: None,
+            }));
             registry
         });
 
@@ -9708,7 +9876,10 @@ mod tests {
         let park_gate = Arc::new(tokio::sync::Semaphore::new(0));
         let registry = Arc::new({
             let mut registry = register_all();
+            // Read-only by name, so its panic quarantines nothing and the
+            // successor runs.
             registry.register(Arc::new(LockAndPanic {
+                name: "list_lock_and_panic_probe",
                 gate: Some(Arc::clone(&panic_gate)),
             }));
             registry.register(Arc::new(LockAndPark::new(Park::Gate(Arc::clone(
@@ -9720,7 +9891,7 @@ mod tests {
         let panicking = tokio::spawn({
             let (sess, registry) = (Arc::clone(&sess), Arc::clone(&registry));
             async move {
-                sess.run_command(&registry, "lock_and_panic_probe", &[])
+                sess.run_command(&registry, "list_lock_and_panic_probe", &[])
                     .await
             }
         });
@@ -9835,6 +10006,7 @@ mod tests {
         let registry = Arc::new({
             let mut registry = register_all();
             registry.register(Arc::new(LockAndPanic {
+                name: "lock_and_panic_probe",
                 gate: Some(Arc::clone(&gate)),
             }));
             registry
@@ -9861,6 +10033,345 @@ mod tests {
         );
         assert!(!err.stderr.contains("unlocked:"), "{err:?}");
         assert_eq!(lock_ops(&alpha), ["lock"], "the teardown releases it");
+    }
+
+    /// A non-read-only command that does nothing.
+    struct Noop;
+
+    #[async_trait::async_trait]
+    impl mtui_core::Command for Noop {
+        fn name(&self) -> &'static str {
+            "noop_probe"
+        }
+        fn scope(&self) -> mtui_core::Scope {
+            mtui_core::Scope::Fanout
+        }
+        async fn call(
+            &self,
+            _session: &mut Session,
+            _args: &clap::ArgMatches,
+        ) -> mtui_core::CommandResult {
+            Ok(())
+        }
+    }
+
+    /// The real commands plus `probe` and [`Noop`].
+    fn quarantine_registry(probe: Probe) -> Arc<Registry> {
+        let mut registry = register_all();
+        registry.register(Arc::new(probe));
+        registry.register(Arc::new(Noop));
+        Arc::new(registry)
+    }
+
+    /// Runs `panic_probe` with `argv`, which must panic.
+    async fn panic_on(sess: &McpSession, registry: &Registry, argv: &[String]) {
+        let err = sess
+            .run_command(registry, "panic_probe", argv)
+            .await
+            .expect_err("a panicked call fails");
+        assert!(err.stderr.contains("`panic_probe` panicked"), "{err:?}");
+    }
+
+    fn on(rrid: &str) -> Vec<String> {
+        vec!["-T".to_owned(), rrid.to_owned()]
+    }
+
+    #[tokio::test]
+    async fn a_panicked_write_quarantines_its_template_until_it_is_reloaded() {
+        let sess = session(test_config());
+        load_with_hosts(
+            &sess,
+            LOCK_RRID_A,
+            &[("host-alpha", MockConnection::new("host-alpha"))],
+        )
+        .await;
+        let registry = quarantine_registry(Probe::panicking("panic_probe"));
+        panic_on(&sess, &registry, &on(LOCK_RRID_A)).await;
+
+        let refused = sess
+            .run_command(&registry, "noop_probe", &on(LOCK_RRID_A))
+            .await
+            .expect_err("a write to the quarantined template is refused");
+        assert!(
+            refused.stderr.starts_with(&format!(
+                "template {LOCK_RRID_A} is quarantined: `panic_probe` panicked on it at {}:",
+                file!().replace("session.rs", "testkit.rs")
+            )),
+            "{refused:?}"
+        );
+        assert!(!refused.to_string().contains(PANIC_MARKER), "{refused:?}");
+        let faults = sess.fault_view();
+        assert_eq!(faults[0]["rrid"], LOCK_RRID_A, "{faults}");
+        assert_eq!(faults[0]["tool"], "panic_probe", "{faults}");
+        assert!(
+            faults[0]["location"]
+                .as_str()
+                .is_some_and(|at| at
+                    .starts_with(&format!("{}:", file!().replace("session.rs", "testkit.rs")))),
+            "{faults}"
+        );
+        assert_eq!(faults.as_array().map(Vec::len), Some(1), "{faults}");
+
+        let hosts = sess
+            .run_command(&registry, "list_hosts", &on(LOCK_RRID_A))
+            .await
+            .expect("a read-only tool still runs");
+        assert!(hosts.contains("host-alpha"), "{hosts}");
+        if let Err(err) = sess
+            .run_command(&registry, "unlock", &on(LOCK_RRID_A))
+            .await
+        {
+            assert!(!err.stderr.contains("quarantined"), "{err:?}");
+        }
+
+        // A reload registers a new entry, so the fault no longer matches.
+        load_with_hosts(
+            &sess,
+            LOCK_RRID_A,
+            &[("host-alpha", MockConnection::new("host-alpha"))],
+        )
+        .await;
+        sess.run_command(&registry, "noop_probe", &on(LOCK_RRID_A))
+            .await
+            .expect("the reloaded template takes writes");
+        assert_eq!(sess.fault_view(), serde_json::json!([]));
+    }
+
+    /// A write that counts its dispatches.
+    struct CountWrites(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl mtui_core::Command for CountWrites {
+        fn name(&self) -> &'static str {
+            "count_probe"
+        }
+        fn scope(&self) -> mtui_core::Scope {
+            mtui_core::Scope::Fanout
+        }
+        async fn call(
+            &self,
+            _session: &mut Session,
+            _args: &clap::ArgMatches,
+        ) -> mtui_core::CommandResult {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// The real commands plus a gated [`LockAndPanic`] write and [`CountWrites`].
+    fn gated_panic_registry(
+        gate: &Arc<tokio::sync::Semaphore>,
+        dispatched: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Arc<Registry> {
+        let mut registry = register_all();
+        registry.register(Arc::new(LockAndPanic {
+            name: "lock_and_panic_probe",
+            gate: Some(Arc::clone(gate)),
+        }));
+        registry.register(Arc::new(CountWrites(Arc::clone(dispatched))));
+        Arc::new(registry)
+    }
+
+    #[tokio::test]
+    async fn a_write_queued_behind_a_panicking_write_is_refused_undispatched() {
+        let alpha = MockConnection::new("host-alpha");
+        let sess = session(Config::default());
+        load_with_hosts(&sess, LOCK_RRID_A, &[("host-alpha", alpha.clone())]).await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let dispatched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let registry = gated_panic_registry(&gate, &dispatched);
+
+        let panicking = tokio::spawn({
+            let (sess, registry) = (Arc::clone(&sess), Arc::clone(&registry));
+            async move {
+                sess.run_command(&registry, "lock_and_panic_probe", &[])
+                    .await
+            }
+        });
+        await_locked(&alpha, "the panicking call").await;
+        let successor = tokio::spawn({
+            let (sess, registry) = (Arc::clone(&sess), Arc::clone(&registry));
+            async move {
+                Caller::tool("count_probe")
+                    .scope(sess.run_command(&registry, "count_probe", &[]))
+                    .await
+            }
+        });
+        await_lock_row(&sess, |r| {
+            r["tool"] == "count_probe" && r["state"] == "waiting_template"
+        })
+        .await;
+        gate.add_permits(1);
+
+        panicking
+            .await
+            .expect("contained")
+            .expect_err("a panicked call fails");
+        let refused = successor
+            .await
+            .expect("no panic")
+            .expect_err("the queued write is refused");
+        assert!(
+            refused.stderr.starts_with(&format!(
+                "template {LOCK_RRID_A} is quarantined: `lock_and_panic_probe` panicked"
+            )),
+            "{refused:?}"
+        );
+        assert_eq!(dispatched.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(lock_ops(&alpha), ["lock", "unlock"]);
+    }
+
+    #[tokio::test]
+    async fn a_panicked_write_dropped_during_its_release_is_still_quarantined() {
+        let alpha = MockConnection::new("host-alpha");
+        let sess = session(Config::default());
+        load_with_hosts(&sess, LOCK_RRID_A, &[("host-alpha", alpha.clone())]).await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let dispatched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let registry = gated_panic_registry(&gate, &dispatched);
+
+        let panicking = tokio::spawn({
+            let (sess, registry) = (Arc::clone(&sess), Arc::clone(&registry));
+            async move {
+                sess.run_command(&registry, "lock_and_panic_probe", &[])
+                    .await
+            }
+        });
+        await_locked(&alpha, "the panicking call").await;
+        // Holding the session parks the post-panic release in its preamble.
+        let parked = sess.session().lock().await;
+        gate.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(lock_ops(&alpha), ["lock"], "the release is parked");
+        panicking.abort();
+        assert!(panicking.await.expect_err("aborted").is_cancelled());
+        drop(parked);
+
+        let faults = sess.fault_view();
+        assert_eq!(faults[0]["rrid"], LOCK_RRID_A, "{faults}");
+        assert_eq!(faults[0]["tool"], "lock_and_panic_probe", "{faults}");
+        let refused = sess
+            .run_command(&registry, "count_probe", &on(LOCK_RRID_A))
+            .await
+            .expect_err("a write to the quarantined template is refused");
+        assert!(refused.stderr.contains("is quarantined"), "{refused:?}");
+        assert_eq!(dispatched.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_load_template_reload_lifts_the_quarantine() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
+        let (_server, _dir, config) = slow_teregen(RRID_B, Duration::ZERO).await;
+        let sess = session(config);
+        let registry = quarantine_registry(Probe::panicking("panic_probe"));
+        sess.run_command(&registry, "load_template", &load_argv(RRID_B))
+            .await
+            .expect("loads");
+        panic_on(&sess, &registry, &on(RRID_B)).await;
+        sess.run_command(&registry, "noop_probe", &on(RRID_B))
+            .await
+            .expect_err("quarantined");
+
+        sess.run_command(&registry, "load_template", &load_argv(RRID_B))
+            .await
+            .expect("a reload still runs");
+
+        sess.run_command(&registry, "noop_probe", &on(RRID_B))
+            .await
+            .expect("the reloaded template takes writes");
+    }
+
+    #[tokio::test]
+    async fn unloading_a_quarantined_template_lifts_its_fault() {
+        let sess = session(test_config());
+        for rrid in [LOCK_RRID_A, LOCK_RRID_B] {
+            load_with_hosts(&sess, rrid, &[]).await;
+        }
+        let registry = quarantine_registry(Probe::panicking("panic_probe"));
+        panic_on(&sess, &registry, &on(LOCK_RRID_A)).await;
+
+        sess.run_command(&registry, "noop_probe", &on(LOCK_RRID_B))
+            .await
+            .expect("another template is not quarantined");
+        sess.run_command(&registry, "unload", &[LOCK_RRID_A.to_owned()])
+            .await
+            .expect("unload still runs");
+
+        assert_eq!(sess.fault_view(), serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn an_exclusive_panic_quarantines_every_template_it_ran_on() {
+        let sess = session(test_config());
+        for rrid in [LOCK_RRID_A, LOCK_RRID_B] {
+            load_with_hosts(&sess, rrid, &[]).await;
+        }
+        let registry = quarantine_registry(Probe::panicking("panic_probe"));
+        // A fan-out over two templates takes the exclusive path.
+        panic_on(&sess, &registry, &[]).await;
+
+        for rrid in [LOCK_RRID_A, LOCK_RRID_B] {
+            let refused = sess
+                .run_command(&registry, "noop_probe", &on(rrid))
+                .await
+                .expect_err("quarantined");
+            assert!(
+                refused
+                    .stderr
+                    .starts_with(&format!("template {rrid} is quarantined")),
+                "{refused:?}"
+            );
+        }
+        let refused = sess
+            .run_command(&registry, "noop_probe", &[])
+            .await
+            .expect_err("an exclusive write on a quarantined template is refused");
+        assert!(refused.stderr.contains("is quarantined"), "{refused:?}");
+    }
+
+    #[tokio::test]
+    async fn a_read_only_or_unscoped_panic_quarantines_nothing() {
+        let sess = session(test_config());
+        load_with_hosts(&sess, LOCK_RRID_A, &[]).await;
+        let mut registry = register_all();
+        registry.register(Arc::new(Probe::panicking("list_panic_probe")));
+        registry.register(Arc::new(Probe::panicking("panic_probe").session_level()));
+        registry.register(Arc::new(Noop));
+        let registry = Arc::new(registry);
+
+        for (name, argv) in [
+            ("list_panic_probe", on(LOCK_RRID_A)),
+            ("panic_probe", vec![]),
+        ] {
+            let err = sess
+                .run_command(&registry, name, &argv)
+                .await
+                .expect_err("a panicked call fails");
+            assert!(err.stderr.contains("panicked"), "{err:?}");
+        }
+
+        assert_eq!(sess.fault_view(), serde_json::json!([]));
+        sess.run_command(&registry, "noop_probe", &on(LOCK_RRID_A))
+            .await
+            .expect("nothing was quarantined");
+    }
+
+    #[tokio::test]
+    async fn a_job_on_a_quarantined_template_fails_with_the_refusal() {
+        let sess = session(test_config());
+        load_with_hosts(&sess, LOCK_RRID_A, &[]).await;
+        let registry = quarantine_registry(Probe::panicking("panic_probe"));
+        panic_on(&sess, &registry, &on(LOCK_RRID_A)).await;
+
+        let id = sess
+            .start_job(Arc::clone(&registry), "noop_probe", on(LOCK_RRID_A))
+            .expect("admitted");
+        let err = sess
+            .job_result_wait(&id, Duration::from_secs(10))
+            .await
+            .expect_err("the job is refused");
+        assert!(err.stderr.contains("is quarantined"), "{err:?}");
     }
 
     /// Poisons `mutex` the way a contained panic would: a thread panics

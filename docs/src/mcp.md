@@ -273,7 +273,7 @@ The three lifecycle tools are always part of the `core` profile.
   server restarted, see [Instance ids](#instance-ids)), the session's `kind`
   (`process`, `connection` or `handle`), `transport`, `idle_timeout_s`, `idle_remaining_s`
   (`null` on stdio, where nothing sweeps), the loaded `templates`, the
-  `active` one, `jobs_running` and `locks`. `templates` and `active` are
+  `active` one, `jobs_running`, `locks` and `faults`. `templates` and `active` are
   `null` while an exclusive call holds the session. `locks` lists every call
   holding or waiting on this session's registry gate, a template lock or the
   session itself, oldest first: its `tool`, `rrid` (`null` for a gate-only
@@ -282,6 +282,8 @@ The three lifecycle tools are always part of the `core` profile.
   `waiting_gate`, `waiting_session` or `holding`; a `waiting_resolve` call
   waits for the session to work out which locks it needs, so its `gate` and
   `rrid` are still `null`), `started_ms` (Unix milliseconds) and `elapsed_s`.
+  `faults` lists each template a non-read-only tool panicked on (`rrid`,
+  `tool`, `location`; see [A call that panics](#a-call-that-panics)).
   `session_info` waits for none of them, so it answers while the session is
   stuck. See
   [Locking](#locking-and-busy-sessions).
@@ -450,6 +452,15 @@ uses. Pool claims, connections and history stay as they are, and a call
 interrupted by the server's shutdown leaves the release to the shutdown. A
 background job that panics ends `failed` with the same text. The audit
 record's `outcome` is `panic`, for a call and for a job's `terminal` record.
+
+A tool that is not read-only and panics may leave its templates half-changed,
+so they are quarantined. Until a template is unloaded or loaded again with
+`load_template`, every other tool that changes it is refused with
+``template <RRID> is quarantined: `<tool>` panicked on it at
+<file:line:col>, …``, a background job included. Read-only tools, `unlock` and
+`unload` still run, and other templates are not affected. A read-only tool's
+panic, or one that happened before the call knew its templates, quarantines
+nothing. `session_info` lists the quarantined templates under `faults`.
 
 A panic cannot always be contained: a stack overflow, running out of memory
 or a panic inside the server's own transport still end the process, and a
