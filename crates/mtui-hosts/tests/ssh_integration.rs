@@ -1996,6 +1996,30 @@ async fn closing_a_clone_leaves_the_original_session_up() {
 }
 
 #[tokio::test]
+async fn a_fire_and_forget_parks_the_session_until_the_owner_redials() {
+    let (mut main, mut clone, sessions, _subsystems) = connection_with_a_clone().await;
+
+    main.fire_and_forget("true").await.expect("dispatch");
+    let err = clone
+        .run("echo hello")
+        .await
+        .expect_err("a clone must not redial a host that is going down");
+    assert!(
+        matches!(err, mtui_hosts::HostError::ReconnectFailed { .. }),
+        "{err}"
+    );
+    assert_eq!(sessions.load(Ordering::SeqCst), 1, "nothing was dialled");
+
+    main.reconnect(0, false).await.expect("owner redials");
+    let log = clone
+        .run("echo hello")
+        .await
+        .expect("clone rides the new session");
+    assert_eq!(log.stdout, "hello\n");
+    assert_eq!(sessions.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn sftp_remove_and_readlink() {
     let fs = SharedFs::default();
     {
