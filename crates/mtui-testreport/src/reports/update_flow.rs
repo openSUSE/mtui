@@ -4328,7 +4328,7 @@ mod tests {
         let report = report_with_rrid();
         let ar_cmd = "zypper -n ar -cfGkn 'issue-SLES:15.5:p=42:7' https://example/repo \
                       'issue-SLES:15.5:p=42:7'";
-        let lr_cmd = "zypper -n lr 'issue-SLES:15.5:p=42:7'";
+        let lr_cmd = "LC_ALL=C zypper -n lr 'issue-SLES:15.5:p=42:7'";
         let conn = MockConnection::new("h1")
             .with_default(CommandLog::new("", "", "", 0, 0))
             .with_response(
@@ -15459,14 +15459,17 @@ mod tests {
         let report = report_with_rrid();
         let ar_cmd = "zypper -n ar -cfGkn 'issue-SLES:15.5:p=42:7' https://example/repo \
                       'issue-SLES:15.5:p=42:7'";
-        let lr_cmd = "zypper -n lr 'issue-SLES:15.5:p=42:7'";
+        let lr_cmd = "LC_ALL=C zypper -n lr 'issue-SLES:15.5:p=42:7'";
         let conn = MockConnection::new("h1")
             .with_default(CommandLog::new("", "", "", 0, 0))
             .with_response(
                 ar_cmd,
                 CommandLog::new(ar_cmd, "", "Repository already exists.", 4, 0),
             )
-            .with_response(lr_cmd, CommandLog::new(lr_cmd, "some repo info", "", 0, 0));
+            .with_response(
+                lr_cmd,
+                CommandLog::new(lr_cmd, "URI : https://example/repo\n", "", 0, 0),
+            );
         let handle = conn.clone();
         let mut t = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
         t.set_system(

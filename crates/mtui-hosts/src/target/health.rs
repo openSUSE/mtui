@@ -983,9 +983,15 @@ fn judge_test_repositories(log: &CommandLog, loaded: Option<&RequestReviewID>) -
             ),
         );
     }
+    // An issue alias carries no request kind.
+    let shared = if loaded.is_some_and(|r| r.kind.is_gitea_pull()) {
+        " by number, which an SLFO and an SLFO_Kernel update can share"
+    } else {
+        ""
+    };
     let mine = match mine.len() {
         0 => String::new(),
-        n => format!(", {n} of them the loaded update's"),
+        n => format!(", {n} of them the loaded update's{shared}"),
     };
     (
         Status::Ok,
@@ -1957,6 +1963,26 @@ mod tests {
                     .to_owned()
             )
         );
+    }
+
+    /// An SLFO and an SLFO_Kernel update of one number share their aliases, so
+    /// the line must not claim a matched repository is the loaded kind's.
+    #[test]
+    fn a_pull_requests_own_repositories_are_matched_by_number_only() {
+        let own = format!("{REPO_HEADERS}[issue-SLES:16.0:p=1.0:420]\n");
+        for rrid in ["SUSE:SLFO:1.0:420", "SUSE:SLFO_Kernel:1.0:420"] {
+            let loaded: RequestReviewID = rrid.parse().unwrap();
+            assert_eq!(
+                judge_test_repositories(&log(&own, "", 0), Some(&loaded)),
+                (
+                    Status::Ok,
+                    "no test repository of an earlier session (3 listed, 1 of them the loaded \
+                     update's by number, which an SLFO and an SLFO_Kernel update can share)"
+                        .to_owned()
+                ),
+                "{rrid}"
+            );
+        }
     }
 
     // --- captures from reference hosts ----------------------------------------

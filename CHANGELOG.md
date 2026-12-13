@@ -1093,6 +1093,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   resolve is now always reported as `refhosts resolve failed: ...` (it was
   `refhosts resolver init failed: <CA error>` for this case); the cause is
   in the log.
+- Adding an update's repositories fails on a host where its alias already
+  holds a different repository URL, such as a stale repository or the
+  other update of an SLFO/SLFO_Kernel pair with the same number, or where
+  the alias's listing shows no readable URL, instead of testing against that
+  repository. For an SLFO or SLFO_Kernel update,
+  `check_hosts`' `test_repositories` line says it counts the update's own
+  repositories by number, which the other kind's update can share.
 - Uploads (`put` in the REPL and the MCP `put` tool) no longer fail on SFTP
   servers that advertise a maximum write or packet length below what a
   32 KiB write needs: writes now fit the advertised limits.
