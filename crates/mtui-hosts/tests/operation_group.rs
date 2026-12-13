@@ -11,6 +11,7 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
+use mtui_hosts::history::{self, EarlierKind};
 use mtui_hosts::target::removal::{
     CHAIN_BASE_PROBE, DryRun, DryRuns, ROOT_SNAPSHOT_PROBE, Unchecked, probe_removals,
 };
@@ -474,6 +475,53 @@ async fn a_failed_uninstall_is_recorded_as_sent_only() {
     );
     assert_eq!(history_verbs(&m1), ["uninstall-sent"]);
     assert_eq!(history_verbs(&m2), ["uninstall-sent", "uninstall"]);
+}
+
+#[tokio::test]
+async fn only_a_completed_uninstall_settles_a_prepare() {
+    const RRID: &str = "SUSE:Maintenance:1:2";
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let prepared = |hostname: &str| {
+        let conn = mtui_hosts::MockConnection::new(hostname)
+            .with_default(CommandLog::new("", "done", "", 0, 1))
+            .with_file(
+                "/var/log/mtui.log",
+                format!("{now}:alice:prepare:{RRID}:pkg-a\n"),
+            );
+        let handle = conn.clone();
+        let mut t = Target::with_connection(hostname, TargetState::Enabled, Box::new(conn));
+        t.set_system(
+            System::new(
+                SystemProduct::new("SLES", "15.5", "x86_64"),
+                BTreeSet::new(),
+                false,
+            ),
+            false,
+        );
+        (t, handle)
+    };
+    let (h1, m1) = prepared("h1");
+    let (h2, m2) = prepared("h2");
+    let mut group = HostsGroup::new(vec![h1, h2], false)
+        .with_plan_provider(Arc::new(FailingOnProvider { failing: "h1" }));
+
+    let _ = Operation::uninstall(vec!["pkg-a".to_owned()])
+        .run(&mut group)
+        .await
+        .expect("the run started");
+
+    let open = |conn: &mtui_hosts::MockConnection| -> Vec<(EarlierKind, String)> {
+        let log = String::from_utf8(conn.file_contents("/var/log/mtui.log").unwrap()).unwrap();
+        history::open_updates(&log, now)
+            .into_iter()
+            .map(|e| (e.kind, e.rrid))
+            .collect()
+    };
+    assert_eq!(open(&m1), [(EarlierKind::Prepare, RRID.to_owned())]);
+    assert_eq!(open(&m2), []);
 }
 
 #[tokio::test]

@@ -358,7 +358,7 @@ pub async fn perform_update_with_rollback(
 /// does not come back can no longer be written to.
 ///
 /// `id_field` carries the RRID for the ops that log one (`update`,
-/// `downgrade-sent`, `downgrade`) and is `None` for `prepare`. A `downgrade`
+/// `downgrade-sent`, `downgrade`, and `prepare` unless `--installed`). A `downgrade`
 /// row is the exception to the dispatch rule: it is written after the verdict,
 /// for the verified hosts only. `install`/`uninstall` write their row from
 /// `OperationGroup::run` instead.
@@ -1228,11 +1228,13 @@ async fn reboot_transactional(
 /// `installed_only` narrows the list to what each host already carries. Every
 /// host installs its list in a **single** transaction, so transactional hosts
 /// land it in one snapshot. Unless `allow_removal`, that transaction is first
-/// resolved with a dry run, as for [`perform_install`].
+/// resolved with a dry run, as for [`perform_install`]. `id` is the loaded
+/// RRID, which the history row names unless `installed_only`.
 #[allow(clippy::too_many_arguments)]
 pub async fn perform_prepare(
     targets: &mut HostsGroup,
     report: &dyn SetRepo,
+    id: Option<&str>,
     packages: &[String],
     force: bool,
     testing: bool,
@@ -1245,6 +1247,7 @@ pub async fn perform_prepare(
             targets,
             report,
             None,
+            id,
             packages,
             force,
             testing,
@@ -1281,6 +1284,7 @@ async fn perform_prepare_classified(
     targets: &mut HostsGroup,
     report: &dyn SetRepo,
     selected: Option<&BTreeSet<String>>,
+    id: Option<&str>,
     packages: &[String],
     force: bool,
     testing: bool,
@@ -1367,6 +1371,7 @@ async fn perform_prepare_classified(
         &registry,
         report,
         selected,
+        id,
         operation,
         &pkgs,
         installed_only,
@@ -1409,6 +1414,7 @@ async fn prepare_body(
     registry: &WorkflowRegistry,
     report: &dyn SetRepo,
     selected: Option<&BTreeSet<String>>,
+    id: Option<&str>,
     operation: RepoOp,
     pkgs: &[String],
     installed_only: bool,
@@ -1595,7 +1601,8 @@ async fn prepare_body(
         }
     }
     for (list, hosts) in by_list {
-        add_op_history_for(targets, &hosts, "prepare", None, &list).await;
+        let id = id.filter(|_| !installed_only);
+        add_op_history_for(targets, &hosts, history::PREPARE, id, &list).await;
     }
     // `--installed` narrows each list to what the host already had.
     if !installed_only {
@@ -2834,6 +2841,7 @@ pub async fn perform_update(
             targets,
             report,
             reached.as_ref(),
+            id,
             packages,
             false,
             false,
@@ -3133,12 +3141,30 @@ pub async fn perform_update(
         // Ahead of the finishing steps' own diagnostics, under the verdict line.
         diagnostics.push(Diagnostic::degradation(message));
         if !completed.is_empty() {
-            finish_update(targets, &completed, report, packages, options, diagnostics).await;
+            finish_update(
+                targets,
+                &completed,
+                report,
+                id,
+                packages,
+                options,
+                diagnostics,
+            )
+            .await;
         }
         return Err(e);
     }
 
-    finish_update(targets, &eligible, report, packages, options, diagnostics).await;
+    finish_update(
+        targets,
+        &eligible,
+        report,
+        id,
+        packages,
+        options,
+        diagnostics,
+    )
+    .await;
     // A repo-add failure outranks the other exclusions in the label; every
     // kind of message survives in `excluded`'s joined detail either way.
     let wrap: fn(UpdateError) -> UpdateFailure = if repo_add_seen {
@@ -3176,6 +3202,7 @@ async fn finish_update(
     targets: &mut HostsGroup,
     hosts: &BTreeSet<String>,
     report: &dyn SetRepo,
+    id: Option<&str>,
     packages: &[String],
     options: UpdateOptions,
     diagnostics: &mut Vec<Diagnostic>,
@@ -3190,6 +3217,7 @@ async fn finish_update(
                 targets,
                 report,
                 Some(hosts),
+                id,
                 packages,
                 false,
                 true,
@@ -3897,6 +3925,7 @@ mod tests {
         super::perform_prepare(
             targets,
             report,
+            None,
             packages,
             force,
             testing,
@@ -4781,12 +4810,15 @@ mod tests {
         let (t2, h2) = slmicro_target_with_probe("h2", "pkg-a\npkg-b\n", 0);
         let mut group = HostsGroup::new(vec![t1, t2], false);
 
-        perform_prepare(
+        // A loaded RRID: an `--installed` row still does not name it.
+        super::perform_prepare(
             &mut group,
             &NoopRepo,
+            Some("SUSE:Maintenance:42:7"),
             &["pkg-a".to_owned(), "pkg-b".to_owned()],
             false,
             false,
+            true,
             true,
             &mut Vec::new(),
         )
@@ -5234,21 +5266,23 @@ mod tests {
             ),
         ]);
 
-        perform_prepare(
+        super::perform_prepare(
             &mut group,
             &repo,
+            Some("SUSE:Maintenance:42:7"),
             &seven_packages(),
             false,
             false,
             false,
+            true,
             &mut Vec::new(),
         )
         .await
         .expect("both hosts compose part of the list");
 
         for (handle, tail) in [
-            (&h1, ":prepare:pkg-a pkg-b\n"),
-            (&h2, ":prepare:pkg-b pkg-c\n"),
+            (&h1, ":prepare:SUSE:Maintenance:42:7:pkg-a pkg-b\n"),
+            (&h2, ":prepare:SUSE:Maintenance:42:7:pkg-b pkg-c\n"),
         ] {
             let contents =
                 String::from_utf8(handle.file_contents(HISTORY_LOG).expect("a prepare row"))
@@ -5288,11 +5322,25 @@ mod tests {
             &seven_packages(),
             "42",
             "7",
-            None,
+            Some("SUSE:Maintenance:42:7"),
             UpdateOptions::default().allow_removal(),
             &mut Vec::new(),
         )
         .await;
+
+        let rows = String::from_utf8(handle.file_contents(HISTORY_LOG).expect("rows")).unwrap();
+        let verbs: Vec<&str> = rows
+            .lines()
+            .map(|l| l.splitn(3, ':').nth(2).unwrap_or_default())
+            .collect();
+        assert_eq!(
+            verbs,
+            [
+                "prepare:SUSE:Maintenance:42:7:pkg-a pkg-b",
+                "update:SUSE:Maintenance:42:7:pkg-a pkg-b pkg-c pkg-d pkg-e pkg-f pkg-g"
+            ],
+            "history: {rows:?}"
+        );
 
         let cmds = handle.commands();
         let prepare = cmds
@@ -7980,7 +8028,7 @@ mod tests {
             &["pkg-a".to_owned()],
             "42",
             "7",
-            None,
+            Some("SUSE:Maintenance:42:7"),
             UpdateOptions::default().newpackage().allow_removal(),
             &mut Vec::new(),
         ))
@@ -7989,6 +8037,20 @@ mod tests {
         assert!(
             matches!(res, Err(UpdateFailure::Excluded(_))),
             "res: {res:?}"
+        );
+        let rows = String::from_utf8(h1.file_contents(HISTORY_LOG).expect("rows")).unwrap();
+        let verbs: Vec<&str> = rows
+            .lines()
+            .map(|l| l.splitn(3, ':').nth(2).unwrap_or_default())
+            .collect();
+        assert_eq!(
+            verbs,
+            [
+                "prepare:SUSE:Maintenance:42:7:pkg-a",
+                "update:SUSE:Maintenance:42:7:pkg-a",
+                "prepare:SUSE:Maintenance:42:7:pkg-a",
+            ],
+            "the --newpackage prepare names the update too: {rows:?}"
         );
         // Not the op sequence: the repo fan-out runs *before* the scan, so h1
         // gets its `Add` either way and only the install behind it is lost.
@@ -9419,13 +9481,15 @@ mod tests {
         let (t, handle) = sles_target("h1", "");
         let mut group = HostsGroup::new(vec![t], false);
 
-        let res = perform_prepare(
+        let res = super::perform_prepare(
             &mut group,
             &NoopRepo,
+            Some("SUSE:Maintenance:42:7"),
             &["pkg-a".to_owned(), "pkg-b".to_owned()],
             false,
             false,
             false,
+            true,
             &mut Vec::new(),
         )
         .await;
@@ -9442,7 +9506,7 @@ mod tests {
         // bare `contains("prepare")` would match a package named
         // `prepare-something` or the `:update:` row's payload.
         assert!(
-            contents.ends_with(":prepare:pkg-a pkg-b\n"),
+            contents.ends_with(":prepare:SUSE:Maintenance:42:7:pkg-a pkg-b\n"),
             "history line: {contents:?}"
         );
     }
@@ -17521,6 +17585,7 @@ mod tests {
         let res = super::perform_prepare(
             &mut group,
             &transactional_report(),
+            None,
             &["pkg-a".to_owned()],
             false,
             false,
@@ -17991,6 +18056,7 @@ mod tests {
             let err = super::perform_prepare(
                 &mut group,
                 &NoopRepo,
+                None,
                 &["pkg-a".to_owned()],
                 false,
                 false,
@@ -18025,6 +18091,7 @@ mod tests {
         let err = super::perform_prepare(
             &mut group,
             &NoopRepo,
+            None,
             &["pkg-a".to_owned()],
             false,
             false,
@@ -18062,6 +18129,7 @@ mod tests {
         let _ = super::perform_prepare(
             &mut group,
             &NoopRepo,
+            None,
             &["pkg-a".to_owned()],
             false,
             false,
@@ -18112,6 +18180,7 @@ mod tests {
         let _ = super::perform_prepare(
             &mut group,
             &NoopRepo,
+            None,
             &["pkg-a".to_owned()],
             false,
             false,
@@ -18138,6 +18207,7 @@ mod tests {
         let _ = super::perform_prepare(
             &mut group,
             &NoopRepo,
+            None,
             &["foo; rm -rf /".to_owned()],
             false,
             false,
@@ -18455,6 +18525,7 @@ mod tests {
         let err = super::perform_prepare(
             &mut group,
             &NoopRepo,
+            None,
             &packages,
             false,
             false,
@@ -18830,6 +18901,7 @@ mod tests {
                     super::perform_prepare(
                         &mut group,
                         &NoopRepo,
+                        None,
                         &packages,
                         false,
                         false,

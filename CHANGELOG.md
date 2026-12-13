@@ -628,6 +628,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   done. `list_history` lists both rows, on older releases too, which read
   no `uninstall` row at connect. **MCP note:** no schema change.
 
+- A `prepare` row in `/var/log/mtui.log` now names the update,
+  `prepare:<RRID>:<packages>` (the layout of an `update` row), unless the
+  prepare ran with `--installed` or no update is loaded. A connect warns
+  about such a row that no later `update`, verified `downgrade` or
+  `uninstall` follows: `warning: <host>: history records a prepare for
+  <RRID> by <user> on <time> UTC (<packages>) with no later update,
+  downgrade or uninstall; its packages may still be installed, unless
+  that session is still testing`, so packages a killed session's
+  `prepare` installed are seen by the next one (#1043). Only a completed
+  `uninstall` counts; its `uninstall-sent` row settles nothing. **MCP
+  note:** no schema change.
+
 - `remove_host` and `unload` now refuse while an update this session
   applied, or packages its `prepare` ran for, are still recorded on a host
   they would drop: no completed `downgrade` (or, for `prepare` packages,

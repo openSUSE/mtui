@@ -70,6 +70,40 @@ async fn every_concrete_report_uninstalls_through_the_shared_flow() {
     }
 }
 
+/// A report's `prepare` row names its loaded RRID.
+#[tokio::test]
+async fn every_concrete_report_names_its_rrid_on_the_prepare_row() {
+    for (name, mut report) in concrete_reports() {
+        let base = report.base_mut();
+        base.rrid = Some(RequestReviewID::parse("SUSE:Maintenance:42:7").unwrap());
+        base.update_repos.insert(
+            SystemProduct::new("SLES", "15.5", "x86_64"),
+            "https://example/repo".to_owned(),
+        );
+        let (mut group, handle) = sles_group();
+
+        let res = report
+            .perform_prepare(
+                &mut group,
+                &["pkg-a".to_owned()],
+                false,
+                false,
+                false,
+                true,
+                &mut Vec::new(),
+            )
+            .await;
+
+        assert!(res.is_ok(), "{name}: {res:?}");
+        let rows =
+            String::from_utf8(handle.file_contents("/var/log/mtui.log").expect("a row")).unwrap();
+        assert!(
+            rows.ends_with(":prepare:SUSE:Maintenance:42:7:pkg-a\n"),
+            "{name}: {rows:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn the_null_report_runs_nothing_on_any_host() {
     let report = NullReport::new(Config::default());

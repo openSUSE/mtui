@@ -477,19 +477,35 @@ connection closes its hosts without reporting any of this.
 A later session sees part of it in the host's history instead. When a host
 attaches (`add_host`, a `load_template` autoconnect, a pool backup sibling),
 after its lock is taken, mtui reads the last 64 KiB of its `/var/log/mtui.log`
-and warns about each `update` row there with an RRID that no later row
-settles:
+and warns about each `update` or `prepare` row there with an RRID that no
+later row settles:
 
     warning: <host>: history records an update of <RRID> by <user> on <YYYY-MM-DD HH:MM> UTC (<packages>) with no later downgrade; it may still be applied, unless that session is still testing
 
 Rows are read in file order, not by timestamp. A later `downgrade` row, by any
 user, settles an entry with the same RRID or a shared package; a later
-`update` row with a shared package (or the same RRID) replaces it. `prepare`,
-`install` and `uninstall` rows are ignored, so packages a `prepare` installed
-are not named. An entry 14 days or more older or newer than this machine's
-clock is dropped, and a host names at most three, newest first, then
-`(+N more)`. When the RRID is the loaded update's, the line ends
-`it may still be applied; \`downgrade\` rolls it back`.
+`update` row with a shared package (or the same RRID) replaces it. `install`
+rows are ignored.
+
+A `prepare` row names the loaded update, `prepare:<RRID>:<packages>`, unless
+the prepare ran with `--installed` or no update was loaded; only such a row
+opens an entry, and the warning reads:
+
+    warning: <host>: history records a prepare for <RRID> by <user> on <YYYY-MM-DD HH:MM> UTC (<packages>) with no later update, downgrade or uninstall; its packages may still be installed, unless that session is still testing
+
+A later `update` row with the same RRID or a shared package absorbs it, so an
+`update`'s own prepare is named once, as the update; a `prepare` row of an
+RRID whose update entry is open opens nothing. A later `uninstall` row
+removes its packages from the entry, settling it once none is left, and a
+re-run of the same RRID's prepare merges into it. Neither a `prepare` nor an
+`uninstall` row settles an update entry.
+
+An entry 14 days or more older or newer than this machine's clock is
+dropped, and a host names at most three, updates and prepares together,
+newest first, then `(+N more)`. When the RRID is the loaded update's, an
+update's line ends `it may still be applied; \`downgrade\` rolls it back`,
+and a prepare's `its packages may still be installed; \`uninstall\` removes
+the ones only \`prepare\` added`.
 
 A `downgrade` writes two rows. Its `downgrade-sent` row, written once the
 command was sent (before a transactional reboot), settles nothing; its
@@ -504,7 +520,8 @@ on dispatch.
 
 An `uninstall` likewise writes an `uninstall-sent` row once the command was
 sent, and its `uninstall` row only on a host whose check passed and that came
-back from its reboot, so a failed uninstall is not recorded as done.
+back from its reboot, so a failed uninstall is not recorded as done and
+leaves a prepare entry open.
 
 An `update` row records that the command was sent, not how it ended: a failed
 `update` still opens an entry. Nor can the row tell a dead session from a live

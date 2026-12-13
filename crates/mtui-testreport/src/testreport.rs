@@ -688,9 +688,11 @@ pub trait TestReport {
             return Ok(());
         };
         targets.set_extra_protected_packages(self.base().config.target_protected_packages.clone());
+        let id = self.rrid().map(ToString::to_string);
         update_flow::perform_prepare(
             targets,
             report,
+            id.as_deref(),
             packages,
             force,
             testing,

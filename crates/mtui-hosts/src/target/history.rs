@@ -4,7 +4,9 @@
 //! An `update` row records a dispatch, not an outcome, so an open entry says
 //! only that the update may still be applied. A `downgrade-sent` row records
 //! a dispatched rollback and a `downgrade` row a verified one; only the latter
-//! settles an entry.
+//! settles an entry. A `prepare` row naming an RRID opens an entry for the
+//! packages it installed, which a later `update` absorbs and an `uninstall`
+//! of all its packages settles; an `uninstall-sent` row settles nothing.
 
 use std::time::Duration;
 
@@ -24,6 +26,12 @@ pub const MAX_AGE_SECS: u64 = 14 * 24 * 60 * 60;
 
 /// The verb of an `update` row.
 pub const UPDATE: &str = "update";
+
+/// The verb of a `prepare` row.
+pub const PREPARE: &str = "prepare";
+
+/// The verb of an `uninstall` row.
+pub const UNINSTALL: &str = "uninstall";
 
 /// The verb of a row naming a host whose rollback was verified.
 pub const DOWNGRADE: &str = "downgrade";
@@ -56,24 +64,42 @@ pub struct Attempt {
     pub when: u64,
 }
 
-/// An `update` row of the host's history that no later `downgrade` or
-/// overlapping `update` row follows.
+/// Which row opened an [`EarlierUpdate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EarlierKind {
+    /// An `update` row.
+    Update,
+    /// A `prepare` row naming an RRID.
+    Prepare,
+}
+
+/// An `update` or RRID-naming `prepare` row of the host's history that no
+/// later row settles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EarlierUpdate {
+    /// Which row opened it.
+    pub kind: EarlierKind,
     /// The RRID the row names, as written.
     pub rrid: String,
     /// The session user that wrote the row.
     pub user: String,
     /// The row's timestamp, in epoch seconds of the writer's clock.
     pub when: u64,
-    /// The packages the row names.
+    /// The packages the row names; for a prepare, those no `uninstall` removed.
     pub packages: Vec<String>,
-    /// The latest later `downgrade-sent` row touching it, which settles nothing.
+    /// The latest later `downgrade-sent` row touching an update, which settles
+    /// nothing; always `None` for a prepare.
     pub rollback_sent: Option<Attempt>,
 }
 
-/// The `update` rows of `tail` still open, newest first, dropping those at
-/// least [`MAX_AGE_SECS`] away from `now` in either direction.
+/// The `update` and `prepare` entries of `tail` still open, newest first,
+/// dropping those at least [`MAX_AGE_SECS`] away from `now` in either
+/// direction.
+///
+/// A `downgrade` row touching an entry closes it, and an `update` row touching
+/// one supersedes it. A `prepare` row opens nothing for an RRID with an open
+/// update and merges into an open prepare of its RRID; an `uninstall` row
+/// removes its packages from a prepare. Neither touches an update.
 ///
 /// Rows are walked in file order, since writer clocks differ. A `tail` of
 /// [`TAIL_BYTES`] or more may start mid-line, so its first line is dropped.
@@ -86,12 +112,48 @@ pub fn open_updates(tail: &str, now: u64) -> Vec<EarlierUpdate> {
     let mut open: Vec<EarlierUpdate> = Vec::new();
     for row in lines.filter_map(Row::parse) {
         if row.verb == DOWNGRADE_SENT {
-            for entry in open.iter_mut().filter(|e| row.touches(e)) {
+            for entry in open
+                .iter_mut()
+                .filter(|e| e.kind == EarlierKind::Update && row.touches(e))
+            {
                 entry.rollback_sent = Some(Attempt {
                     user: row.user.to_owned(),
                     when: row.when,
                 });
             }
+            continue;
+        }
+        if row.verb == UNINSTALL {
+            for entry in open.iter_mut().filter(|e| e.kind == EarlierKind::Prepare) {
+                entry
+                    .packages
+                    .retain(|p| !row.packages.contains(&p.as_str()));
+            }
+            open.retain(|e| !e.packages.is_empty());
+            continue;
+        }
+        if row.verb == PREPARE {
+            let Some(rrid) = row.rrid else { continue };
+            if open
+                .iter()
+                .any(|e| e.kind == EarlierKind::Update && e.rrid == rrid)
+            {
+                continue;
+            }
+            let mut entry = row.entry(EarlierKind::Prepare, rrid);
+            if let Some(at) = open
+                .iter()
+                .position(|e| e.kind == EarlierKind::Prepare && e.rrid == rrid)
+            {
+                let mut packages = open.remove(at).packages;
+                for p in entry.packages {
+                    if !packages.contains(&p) {
+                        packages.push(p);
+                    }
+                }
+                entry.packages = packages;
+            }
+            open.push(entry);
             continue;
         }
         if row.verb != UPDATE && row.verb != DOWNGRADE {
@@ -101,13 +163,7 @@ pub fn open_updates(tail: &str, now: u64) -> Vec<EarlierUpdate> {
         if row.verb == UPDATE
             && let Some(rrid) = row.rrid
         {
-            open.push(EarlierUpdate {
-                rrid: rrid.to_owned(),
-                user: row.user.to_owned(),
-                when: row.when,
-                packages: row.packages.iter().map(|p| (*p).to_owned()).collect(),
-                rollback_sent: None,
-            });
+            open.push(row.entry(EarlierKind::Update, rrid));
         }
     }
     open.retain(|e| now.abs_diff(e.when) < MAX_AGE_SECS);
@@ -151,6 +207,17 @@ impl<'a> Row<'a> {
         })
     }
 
+    fn entry(&self, kind: EarlierKind, rrid: &str) -> EarlierUpdate {
+        EarlierUpdate {
+            kind,
+            rrid: rrid.to_owned(),
+            user: self.user.to_owned(),
+            when: self.when,
+            packages: self.packages.iter().map(|p| (*p).to_owned()).collect(),
+            rollback_sent: None,
+        }
+    }
+
     /// Whether this row settles `entry`: the same RRID or a shared package.
     fn touches(&self, entry: &EarlierUpdate) -> bool {
         self.rrid == Some(entry.rrid.as_str())
@@ -162,7 +229,7 @@ impl<'a> Row<'a> {
 }
 
 impl Target {
-    /// Reads the host's history and keeps the updates it records as open
+    /// Reads the host's history and keeps the updates and prepares it records as open
     /// (see [`earlier_updates`](Self::earlier_updates)).
     ///
     /// Best-effort: a timeout, a non-zero exit or a missing file leaves the
@@ -185,8 +252,8 @@ impl Target {
         // The session prints each entry as a `warning:` line; this is the log trail.
         for entry in &found {
             tracing::debug!(
-                host = %self.hostname, rrid = ?entry.rrid, by = ?entry.user,
-                "history records an update with no later downgrade"
+                host = %self.hostname, kind = ?entry.kind, rrid = ?entry.rrid, by = ?entry.user,
+                "history records an entry nothing later settled"
             );
         }
         self.earlier_updates = found;
@@ -393,6 +460,119 @@ mod tests {
                 .collect();
             let want: Vec<(String, Option<Attempt>)> =
                 want.into_iter().map(|(r, s)| (r.to_owned(), s)).collect();
+            assert_eq!(got, want, "{name}");
+        }
+    }
+
+    #[test]
+    fn open_prepares_table() {
+        use EarlierKind::{Prepare, Update};
+        let t = NOW - 100;
+        let a = "SUSE:Maintenance:1:2";
+        let b = "SUSE:Maintenance:3:4";
+        type Case = (
+            &'static str,
+            String,
+            Vec<(EarlierKind, &'static str, &'static str, u64, &'static str)>,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "a prepare naming an RRID opens a prepare entry",
+                row(t, "alice", &format!("prepare:{a}:pkg-a pkg-b")),
+                vec![(Prepare, a, "alice", t, "pkg-a pkg-b")],
+            ),
+            (
+                "a prepare without an RRID opens nothing",
+                row(t, "alice", "prepare:pkg-a pkg-b"),
+                vec![],
+            ),
+            (
+                "a later update of the RRID absorbs the prepare",
+                row(t, "alice", &format!("prepare:{a}:pkg-a pkg-b"))
+                    + &row(t + 1, "alice", &format!("update:{a}:pkg-a pkg-b")),
+                vec![(Update, a, "alice", t + 1, "pkg-a pkg-b")],
+            ),
+            (
+                "a later update of a shared package absorbs the prepare",
+                row(t, "alice", &format!("prepare:{a}:pkg-a pkg-b"))
+                    + &row(t + 1, "bob", &format!("update:{b}:pkg-b")),
+                vec![(Update, b, "bob", t + 1, "pkg-b")],
+            ),
+            (
+                "a prepare of an RRID with an open update opens nothing",
+                row(t, "alice", &format!("update:{a}:pkg-a"))
+                    + &row(t + 1, "alice", &format!("prepare:{a}:pkg-a pkg-b")),
+                vec![(Update, a, "alice", t, "pkg-a")],
+            ),
+            (
+                "an uninstall removes its packages from the prepare",
+                row(t, "alice", &format!("prepare:{a}:pkg-a pkg-b"))
+                    + &row(t + 1, "bob", "uninstall:pkg-b"),
+                vec![(Prepare, a, "alice", t, "pkg-a")],
+            ),
+            (
+                "an uninstall of all its packages settles the prepare",
+                row(t, "alice", &format!("prepare:{a}:pkg-a pkg-b"))
+                    + &row(t + 1, "bob", "uninstall:pkg-a")
+                    + &row(t + 2, "bob", "uninstall:pkg-b pkg-c"),
+                vec![],
+            ),
+            (
+                "a sent uninstall settles nothing",
+                row(t, "alice", &format!("prepare:{a}:pkg-a"))
+                    + &row(t + 1, "bob", "uninstall-sent:pkg-a"),
+                vec![(Prepare, a, "alice", t, "pkg-a")],
+            ),
+            (
+                "an uninstall does not settle an update",
+                row(t, "alice", &format!("update:{a}:pkg-a"))
+                    + &row(t + 1, "bob", "uninstall:pkg-a"),
+                vec![(Update, a, "alice", t, "pkg-a")],
+            ),
+            (
+                "a verified downgrade settles the prepare",
+                row(t, "alice", &format!("prepare:{a}:pkg-a"))
+                    + &row(t + 1, "bob", &format!("downgrade:{b}:pkg-a")),
+                vec![],
+            ),
+            (
+                "a sent downgrade neither settles nor annotates the prepare",
+                row(t, "alice", &format!("prepare:{a}:pkg-a"))
+                    + &row(t + 1, "bob", &format!("downgrade-sent:{a}:pkg-a")),
+                vec![(Prepare, a, "alice", t, "pkg-a")],
+            ),
+            (
+                "a re-run merges the packages, keeping the latest user and time",
+                row(t - 10, "alice", &format!("prepare:{a}:pkg-a pkg-b"))
+                    + &row(t - 5, "carol", &format!("prepare:{b}:pkg-z"))
+                    + &row(t, "bob", &format!("prepare:{a}:pkg-b pkg-c")),
+                vec![
+                    (Prepare, a, "bob", t, "pkg-a pkg-b pkg-c"),
+                    (Prepare, b, "carol", t - 5, "pkg-z"),
+                ],
+            ),
+            (
+                "a prepare does not touch another RRID's update",
+                row(t, "alice", &format!("update:{a}:pkg-a"))
+                    + &row(t + 1, "bob", &format!("prepare:{b}:pkg-a")),
+                vec![
+                    (Prepare, b, "bob", t + 1, "pkg-a"),
+                    (Update, a, "alice", t, "pkg-a"),
+                ],
+            ),
+        ];
+        for (name, log, want) in cases {
+            let got: Vec<(EarlierKind, String, String, u64, String)> = open_updates(&log, NOW)
+                .into_iter()
+                .map(|e| {
+                    assert_eq!(e.rollback_sent, None, "{name}");
+                    (e.kind, e.rrid, e.user, e.when, e.packages.join(" "))
+                })
+                .collect();
+            let want: Vec<(EarlierKind, String, String, u64, String)> = want
+                .into_iter()
+                .map(|(k, r, u, w, p)| (k, r.to_owned(), u.to_owned(), w, p.to_owned()))
+                .collect();
             assert_eq!(got, want, "{name}");
         }
     }

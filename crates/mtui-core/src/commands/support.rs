@@ -1108,9 +1108,10 @@ pub fn leftover_notices(
 /// How many of a host's [`earlier_update_notices`] are named one by one.
 const EARLIER_UPDATES_SHOWN: usize = 3;
 
-/// One `warning:` line per update `host`'s history records with no later
-/// verified downgrade, newest first, then a count of those not named. `loaded`
-/// is the session's RRID: that update's line points at `downgrade`.
+/// One `warning:` line per update or prepare `host`'s history records as
+/// unsettled, newest first, then a count of those not named. `loaded` is the
+/// session's RRID: that update's line points at `downgrade`, that prepare's at
+/// `uninstall`.
 pub(crate) fn earlier_update_notices(
     host: &str,
     updates: &[mtui_hosts::EarlierUpdate],
@@ -1133,6 +1134,21 @@ pub(crate) fn earlier_update_notices(
         .map(|update| {
             let when = utc(update.when);
             let packages: Vec<String> = update.packages.iter().map(|p| clean(p)).collect();
+            if update.kind == mtui_hosts::EarlierKind::Prepare {
+                let then = if update.rrid == loaded {
+                    "its packages may still be installed; `uninstall` removes the ones only \
+                     `prepare` added"
+                } else {
+                    "its packages may still be installed, unless that session is still testing"
+                };
+                return format!(
+                    "warning: {host}: history records a prepare for {} by {} on {when} UTC ({}) \
+                     with no later update, downgrade or uninstall; {then}",
+                    clean(&update.rrid),
+                    clean(&update.user),
+                    packages.join(", ")
+                );
+            }
             let then = if update.rrid == loaded {
                 "it may still be applied; `downgrade` rolls it back"
             } else {
@@ -2029,6 +2045,7 @@ mod tests {
 
     fn earlier(rrid: &str, user: &str, when: u64) -> mtui_hosts::EarlierUpdate {
         mtui_hosts::EarlierUpdate {
+            kind: mtui_hosts::EarlierKind::Update,
             rrid: rrid.to_owned(),
             user: user.to_owned(),
             when,
@@ -2062,6 +2079,71 @@ mod tests {
                  2025-12-06 05:46 UTC (pkg-a, pkg-b); a downgrade was sent by bob x on \
                  2025-12-06 05:47 UTC but none is recorded as completed; it may still be \
                  applied; `downgrade` rolls it back"
+            ]
+        );
+    }
+
+    #[test]
+    fn earlier_update_notices_name_an_unsettled_prepare() {
+        let mut prepare = earlier("SUSE:Maintenance:1:1", "alice", 1_765_000_000);
+        prepare.kind = mtui_hosts::EarlierKind::Prepare;
+        let updates = [prepare];
+
+        assert_eq!(
+            earlier_update_notices("h1", &updates, "SUSE:Maintenance:9:9"),
+            [
+                "warning: h1: history records a prepare for SUSE:Maintenance:1:1 by alice on \
+                 2025-12-06 05:46 UTC (pkg-a, pkg-b) with no later update, downgrade or \
+                 uninstall; its packages may still be installed, unless that session is still \
+                 testing"
+            ]
+        );
+        assert_eq!(
+            earlier_update_notices("h1", &updates, "SUSE:Maintenance:1:1"),
+            [
+                "warning: h1: history records a prepare for SUSE:Maintenance:1:1 by alice on \
+                 2025-12-06 05:46 UTC (pkg-a, pkg-b) with no later update, downgrade or \
+                 uninstall; its packages may still be installed; `uninstall` removes the ones \
+                 only `prepare` added"
+            ]
+        );
+    }
+
+    #[test]
+    fn earlier_update_notices_cap_counts_prepares_and_updates_together() {
+        let kinds = [
+            mtui_hosts::EarlierKind::Prepare,
+            mtui_hosts::EarlierKind::Update,
+            mtui_hosts::EarlierKind::Prepare,
+            mtui_hosts::EarlierKind::Update,
+        ];
+        let updates: Vec<_> = kinds
+            .into_iter()
+            .zip(0..)
+            .map(|(kind, i)| {
+                let mut e = earlier(
+                    &format!("SUSE:Maintenance:{i}:1"),
+                    "alice",
+                    1_765_000_000 - 60 * i,
+                );
+                e.kind = kind;
+                e
+            })
+            .collect();
+
+        let lines = earlier_update_notices("h1", &updates, "SUSE:Maintenance:9:9");
+
+        let heads: Vec<&str> = lines
+            .iter()
+            .map(|l| l.split(" by ").next().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            heads,
+            [
+                "warning: h1: history records a prepare for SUSE:Maintenance:0:1",
+                "warning: h1: history records an update of SUSE:Maintenance:1:1",
+                "warning: h1: history records a prepare for SUSE:Maintenance:2:1",
+                "warning: h1: (+1 more)",
             ]
         );
     }

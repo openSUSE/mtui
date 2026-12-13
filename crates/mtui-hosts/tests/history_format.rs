@@ -23,7 +23,8 @@ async fn written_rows() -> String {
     let two = ["pkg-a".to_owned(), "pkg-b".to_owned()];
     let one = ["pkg-a".to_owned()];
     for fields in [
-        op_fields("prepare", None, &two),
+        op_fields(history::PREPARE, Some(RRID), &two),
+        op_fields(history::PREPARE, None, &two),
         op_fields(history::UPDATE, Some(RRID), &two),
         op_fields(history::DOWNGRADE_SENT, Some(RRID), &two),
         op_fields(history::DOWNGRADE_SENT, None, &two),
@@ -93,17 +94,43 @@ async fn older_releases_still_read_every_row() {
         .map(|(_, event)| event)
         .collect();
     assert_eq!(installs, ["install:pkg-a"]);
+
+    let events: Vec<String> = released_list_history(&log, Some("prepare"))
+        .into_iter()
+        .map(|(_, event)| event)
+        .collect();
+    assert_eq!(
+        events,
+        [
+            format!("prepare:{RRID}:pkg-a pkg-b"),
+            "prepare:pkg-a pkg-b".to_owned(),
+        ]
+    );
 }
 
 /// The connect-time reader that shipped without `downgrade-sent`: it acts
 /// only on a row whose verb is exactly `update` or `downgrade`.
-fn exact_match_reader_settles(row: &str) -> bool {
+fn exact_match_reader_verb_is(row: &str, want: &str) -> bool {
     let mut parts = row.splitn(3, ':');
     let (Some(_), Some(_), Some(rest)) = (parts.next(), parts.next(), parts.next()) else {
         return false;
     };
     let verb = rest.split_once(':').map_or(rest, |(verb, _)| verb);
-    verb == "downgrade"
+    verb == want
+}
+
+fn exact_match_reader_settles(row: &str) -> bool {
+    exact_match_reader_verb_is(row, "downgrade")
+}
+
+#[tokio::test]
+async fn the_exact_match_reader_opens_nothing_on_a_prepare() {
+    let log = written_rows().await;
+    let opening: Vec<&str> = log
+        .lines()
+        .filter(|row| exact_match_reader_verb_is(row, "update"))
+        .collect();
+    assert_eq!(opening, [format!("<ts>:alice:update:{RRID}:pkg-a pkg-b")]);
 }
 
 #[tokio::test]

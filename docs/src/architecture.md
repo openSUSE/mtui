@@ -98,8 +98,10 @@ implementation detail. The `crates/*/tests/` fixtures are the authority.
   and read back by `list_history` and the connect-time history check. A
   workflow row is `verb[:RRID]:packages`; `downgrade-sent` records a sent
   rollback and `downgrade` a verified one; `uninstall-sent` a sent
-  uninstall and `uninstall` one whose check and reboot passed. The bytes of every row are
-  snapshot-tested (`crates/mtui-hosts/tests/history_format.rs`).
+  uninstall and `uninstall` one whose check and reboot passed; and a
+  `prepare` row names the RRID unless it ran with `--installed`. The bytes
+  of every row are snapshot-tested
+  (`crates/mtui-hosts/tests/history_format.rs`).
 - **MCP tool names/schemas** — downstream LLM configs depend on them; the
   synthesised, slimmed schemas are snapshot-tested.
 - **openQA `BUILD` query string** — `:{type}:{number}:{package}`
