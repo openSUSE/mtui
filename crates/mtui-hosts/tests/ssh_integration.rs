@@ -2020,6 +2020,29 @@ async fn a_fire_and_forget_parks_the_session_until_the_owner_redials() {
 }
 
 #[tokio::test]
+async fn a_detached_clone_dials_a_session_of_its_own() {
+    let (mut main, _clone, sessions, _subsystems) = connection_with_a_clone().await;
+    let mut detached = main.clone_detached();
+
+    detached
+        .run("echo hello")
+        .await
+        .expect("run on its own session");
+    assert_eq!(sessions.load(Ordering::SeqCst), 2);
+
+    detached.close().await.expect("close");
+    assert!(!detached.is_active());
+    assert!(
+        main.is_active(),
+        "it ends its own session, not the target's"
+    );
+    main.run("echo hello")
+        .await
+        .expect("the target is unaffected");
+    assert_eq!(sessions.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn sftp_remove_and_readlink() {
     let fs = SharedFs::default();
     {

@@ -64,6 +64,15 @@ pub trait Connection: Send + Sync {
     /// their redials until the original has redialled itself.
     fn clone_box(&self) -> Box<dyn Connection>;
 
+    /// Clones this connection into a handle with a transport of its own, dialled
+    /// on first use, for work that must not queue behind or share a stream with
+    /// this one (the lease keeper's renewals). The handle ends its own transport
+    /// on [`close`](Self::close). Defaults to [`clone_box`](Self::clone_box) for
+    /// implementations with no transport to share.
+    fn clone_detached(&self) -> Box<dyn Connection> {
+        self.clone_box()
+    }
+
     /// Runs a command over the channel, blocking until it terminates.
     ///
     /// The returned [`CommandLog`]'s exit code is `-1` when the command could

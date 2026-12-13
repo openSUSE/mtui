@@ -222,6 +222,8 @@ pub struct MockConnection {
     conn_id: u64,
     /// Every command run, with the id of the handle that ran it.
     issued_on: Arc<Mutex<Vec<(u64, String)>>>,
+    /// How many handles [`clone_detached`](Connection::clone_detached) minted.
+    detached: Arc<std::sync::atomic::AtomicUsize>,
     /// See [`with_panic_on_run`](Self::with_panic_on_run).
     panic_on_run: Option<(String, usize)>,
     /// Size attribute the server reports for `sftp_read_capped`, overriding the
@@ -310,6 +312,7 @@ impl MockConnection {
             plants: Arc::new(Mutex::new(Vec::new())),
             conn_id: NEXT_CONN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             issued_on: Arc::new(Mutex::new(Vec::new())),
+            detached: Arc::default(),
             panic_on_run: None,
             size_attrs: HashMap::new(),
             sftp_remove_fails: false,
@@ -819,6 +822,12 @@ impl MockConnection {
         self
     }
 
+    /// How many handles were minted by [`clone_detached`](Connection::clone_detached).
+    #[must_use]
+    pub fn detached_clones(&self) -> usize {
+        self.detached.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// This handle's identity; see [`commands_on`](Self::commands_on).
     #[must_use]
     pub fn conn_id(&self) -> u64 {
@@ -1219,6 +1228,12 @@ impl Connection for MockConnection {
         let mut clone = self.clone();
         clone.conn_id = NEXT_CONN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Box::new(clone)
+    }
+
+    fn clone_detached(&self) -> Box<dyn Connection> {
+        self.detached
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.clone_box()
     }
 
     async fn run(&mut self, command: &str) -> Result<CommandLog> {
