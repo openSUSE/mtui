@@ -31,6 +31,10 @@ pub const DOWNGRADE: &str = "downgrade";
 /// The verb of a row naming a host a downgrade command was sent to.
 pub const DOWNGRADE_SENT: &str = "downgrade-sent";
 
+/// The verb of a row naming a host an uninstall command was sent to; the
+/// `uninstall` row follows only where its check and reboot passed.
+pub const UNINSTALL_SENT: &str = "uninstall-sent";
+
 /// The fields of a workflow op's row, `op[:id]:pkg-a pkg-b`, for
 /// [`Target::add_history`].
 #[must_use]

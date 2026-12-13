@@ -972,8 +972,8 @@ async fn perform_operation_with(
         Ok(report) => report,
     };
 
-    // No history write here: `Operation::run` writes the row between the fan-out
-    // and the reboot, as a later row would be lost on hosts that never came back.
+    // No history write here: `Operation::run` writes `install` at dispatch, and
+    // `uninstall-sent` at dispatch then `uninstall` once its check and reboot passed.
 
     // A stranded operation lock does not fail a good install/uninstall; warn only.
     if !report.unlock_failures.is_empty() {

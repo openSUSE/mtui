@@ -421,6 +421,61 @@ async fn uninstall_shell_quotes_a_malicious_package_name_in_the_dry_run() {
     );
 }
 
+/// A [`PlanProvider`] whose check fails on the host named `failing`.
+struct FailingOnProvider {
+    failing: &'static str,
+}
+
+impl PlanProvider for FailingOnProvider {
+    fn doer(&self, _role: &str, _release: &str, _transactional: bool) -> Result<Doer, HostError> {
+        Ok(Doer::new("zypper -n rm $packages", "systemctl reboot"))
+    }
+
+    fn check(&self, _role: &str, _release: &str, _transactional: bool) -> Check {
+        let failing = self.failing;
+        Box::new(move |a: CheckArgs<'_>| {
+            if a.hostname == failing {
+                Err(CheckFailure::new("still installed"))
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+/// The verbs of the rows in `conn`'s `/var/log/mtui.log`, in file order.
+fn history_verbs(conn: &mtui_hosts::MockConnection) -> Vec<String> {
+    let log = conn
+        .file_contents("/var/log/mtui.log")
+        .map(|b| String::from_utf8(b).unwrap())
+        .unwrap_or_default();
+    log.lines()
+        .map(|row| row.split(':').nth(2).unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_failed_uninstall_is_recorded_as_sent_only() {
+    let (h1, m1) = target("h1", "SLES", "15.5", false);
+    let (h2, m2) = target("h2", "SLES", "15.5", false);
+    let mut group = HostsGroup::new(vec![h1, h2], false)
+        .with_plan_provider(Arc::new(FailingOnProvider { failing: "h1" }));
+
+    let report = Operation::uninstall(vec!["pkg-a".to_owned()])
+        .run(&mut group)
+        .await
+        .expect("the run started");
+
+    assert_eq!(
+        report.check_failures.len(),
+        1,
+        "{:?}",
+        report.check_failures
+    );
+    assert_eq!(history_verbs(&m1), ["uninstall-sent"]);
+    assert_eq!(history_verbs(&m2), ["uninstall-sent", "uninstall"]);
+}
+
 #[tokio::test]
 async fn uninstall_uses_uninstaller_role() {
     let (provider, lookups, _checked) = RecordingProvider::new();

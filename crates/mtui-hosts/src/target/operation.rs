@@ -324,6 +324,16 @@ impl OperationKind {
             Self::Uninstall => "uninstall",
         }
     }
+
+    /// The label of the row written at dispatch when the
+    /// [`history_label`](Self::history_label) row waits for the host's check
+    /// and reboot.
+    const fn sent_label(self) -> Option<&'static str> {
+        match self {
+            Self::Install => None,
+            Self::Uninstall => Some(super::history::UNINSTALL_SENT),
+        }
+    }
 }
 
 /// The install/uninstall template: `lock → run → check → reboot → unlock` over
@@ -438,10 +448,11 @@ impl Operation {
         let (check_failures, reboot_report) = if cancelled {
             (Vec::new(), RebootReport::default())
         } else {
-            let history = [
-                self.kind.history_label().to_owned(),
-                self.packages.join(" "),
-            ];
+            let history = History {
+                sent: self.kind.sent_label(),
+                done: self.kind.history_label(),
+                packages: self.packages.join(" "),
+            };
             dispatch(group, &dry_runs, commands, reboot, &mut plans, &history).await
         };
         let reboot_failures = reboot_report.failures();
@@ -469,16 +480,33 @@ impl Operation {
     }
 }
 
+/// The history rows of one [`Operation`] run.
+struct History {
+    /// The verb of the row written on dispatch, when `done` waits for the check
+    /// and reboot.
+    sent: Option<&'static str>,
+    /// The verb of the row naming the operation as done.
+    done: &'static str,
+    packages: String,
+}
+
+impl History {
+    fn row(&self, verb: &str) -> [String; 2] {
+        [verb.to_owned(), self.packages.clone()]
+    }
+}
+
 /// [`Operation::run`]'s dispatch: runs the commands on every host the guard did not
 /// refuse, records `history`, checks each host, and reboots the transactional hosts
-/// whose check passed.
+/// whose check passed. A `history.sent` row is written on dispatch and the
+/// `history.done` row only for the hosts whose check and reboot then passed.
 async fn dispatch(
     group: &mut dyn OperationGroup,
     dry_runs: &DryRuns,
     commands: HostCommandMap,
     reboot: HostCommandMap,
     plans: &mut [HostPlan],
-    history: &[String],
+    history: &History,
 ) -> (Vec<(String, CheckFailure)>, RebootReport) {
     let refused: BTreeSet<String> = dry_runs
         .verdicts
@@ -495,7 +523,12 @@ async fn dispatch(
 
     // Record history after the command dispatched but before the reboot: a host that
     // never comes back cannot be written to afterwards.
-    group.add_history(&dispatched, history).await;
+    group
+        .add_history(
+            &dispatched,
+            &history.row(history.sent.unwrap_or(history.done)),
+        )
+        .await;
 
     let mut check_failures: Vec<(String, CheckFailure)> = Vec::new();
     for plan in plans.iter_mut().filter(|p| !refused.contains(&p.hostname)) {
@@ -536,7 +569,18 @@ async fn dispatch(
             ok
         })
         .collect();
-    (check_failures, group.reboot(reboot).await)
+    let reboot_report = group.reboot(reboot).await;
+    if history.sent.is_some() {
+        let rebooted = reboot_report.failures();
+        let done: BTreeSet<String> = dispatched
+            .into_iter()
+            .filter(|h| !failed.contains(h.as_str()) && rebooted.iter().all(|f| &f.host != h))
+            .collect();
+        if !done.is_empty() {
+            group.add_history(&done, &history.row(history.done)).await;
+        }
+    }
+    (check_failures, reboot_report)
 }
 
 /// The injectable seam that resolves one target's [`Doer`] + [`Check`] for a role,
@@ -1147,15 +1191,74 @@ mod tests {
             .await
             .expect("a clean run succeeds");
 
-        let fields = group
+        let verbs: Vec<String> = group
             .events()
             .into_iter()
-            .find_map(|e| match e {
+            .filter_map(|e| match e {
+                Event::AddHistory(f) => Some(f[0].clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(verbs, ["uninstall-sent", "uninstall"]);
+    }
+
+    #[tokio::test]
+    async fn an_uninstall_records_done_only_where_its_check_and_reboot_passed() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let doer = || Doer::new("rm $packages", "systemctl reboot");
+        let plans = vec![
+            plan_with_check(
+                "h1",
+                true,
+                doer(),
+                log.clone(),
+                Err(CheckFailure::new("boom")),
+            ),
+            plan_with_recording_check("h2", true, doer(), log.clone()),
+            plan_with_recording_check("h3", true, doer(), log.clone()),
+        ];
+        let mut group =
+            MockGroup::with_event_log(Ok(plans), log).with_reboot_failures(vec![RebootFailure {
+                host: "h3".to_owned(),
+                cause: RebootFailureCause::Unreachable,
+                reason: "gone".to_owned(),
+            }]);
+
+        let _ = Operation::uninstall(strs(&["pkg-a"]))
+            .run(&mut group)
+            .await
+            .expect("the run started");
+
+        let rows: Vec<(Vec<String>, BTreeSet<String>)> = group
+            .events()
+            .into_iter()
+            .filter_map(|e| match e {
                 Event::AddHistory(f) => Some(f),
                 _ => None,
             })
-            .expect("the uninstall must write a history row");
-        assert_eq!(fields[0], "uninstall");
+            .zip(group.history_hosts.clone())
+            .collect();
+        let hosts = |hs: &[&str]| hs.iter().map(|h| (*h).to_owned()).collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    strs(&["uninstall-sent", "pkg-a"]),
+                    hosts(&["h1", "h2", "h3"])
+                ),
+                (strs(&["uninstall", "pkg-a"]), hosts(&["h2"])),
+            ]
+        );
+        let events = group.events();
+        let reboot = events
+            .iter()
+            .position(|e| matches!(e, Event::Reboot(_)))
+            .expect("a reboot");
+        assert_eq!(
+            events[reboot + 1],
+            Event::AddHistory(strs(&["uninstall", "pkg-a"])),
+            "{events:?}"
+        );
     }
 
     // --- run(): a reboot failure is reported, not swallowed -----------------
@@ -1463,13 +1566,17 @@ mod tests {
                     pair("h2", "dry-rm libfoo")
                 ]),
                 Event::Run(vec![pair("h2", "rm libfoo")]),
-                Event::AddHistory(strs(&["uninstall", "libfoo"])),
+                Event::AddHistory(strs(&["uninstall-sent", "libfoo"])),
                 Event::Check("h2".to_owned()),
                 Event::Reboot(vec![pair("h2", "systemctl reboot")]),
+                Event::AddHistory(strs(&["uninstall", "libfoo"])),
                 Event::Unlock,
             ]
         );
-        assert_eq!(group.history_hosts, vec![BTreeSet::from(["h2".to_owned()])]);
+        assert_eq!(
+            group.history_hosts,
+            vec![BTreeSet::from(["h2".to_owned()]); 2]
+        );
         assert!(
             report.dry_runs.verdicts["h1"]
                 .as_ref()

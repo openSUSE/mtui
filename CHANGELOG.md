@@ -621,6 +621,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   read whole and the live schema adds properties or could not be fetched at
   load (previously they went through, silently dropping keys).
 
+- `uninstall` now likewise appends an `uninstall-sent` row to a host's
+  `/var/log/mtui.log` once the command was sent, and the `uninstall` row,
+  its bytes unchanged, only on a host whose check passed and that came
+  back from its reboot, so a failed uninstall is no longer recorded as
+  done. `list_history` lists both rows, on older releases too, which read
+  no `uninstall` row at connect. **MCP note:** no schema change.
+
 - `remove_host` and `unload` now refuse while an update this session
   applied, or packages its `prepare` ran for, are still recorded on a host
   they would drop: no completed `downgrade` (or, for `prepare` packages,
