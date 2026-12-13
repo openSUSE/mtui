@@ -588,13 +588,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   no longer stops `commit`, `approve` and `reject`: unknown properties are
   kept where they can be paired with the typed model and sent back, and one
   that cannot (its list entry was changed or removed) is logged as a
-  warning naming it; the `report_*` tools neither show nor write them. Anything else (a removed or
-  changed property, a new required one or a new enum value, a property added
-  under `new_issues` items, under a conditional, or to a node that had no
-  `properties`) still refuses writes until mtui is upgraded. Writes are
-  also refused when the loaded document could not be read whole and the
-  live schema adds properties or could not be fetched at load (previously
-  they went through, silently dropping keys).
+  warning naming it; the `report_*` tools neither show nor write them.
+  Anything else (a removed or changed property, a new required one or a new
+  enum value, a property added under `new_issues` items, under a conditional,
+  or to a node that had no `properties`) still refuses writes until mtui is
+  upgraded. Writes are also refused when the loaded document could not be
+  read whole and the live schema adds properties or could not be fetched at
+  load (previously they went through, silently dropping keys).
 
 - `remove_host` and `unload` now refuse while an update this session
   applied, or packages its `prepare` ran for, are still recorded on a host
