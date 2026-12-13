@@ -203,7 +203,7 @@ async fn force_fetches_unconditionally_and_replaces_the_local_document() {
 }
 
 #[tokio::test]
-async fn a_refresh_adopts_the_new_server_copys_unmodelled_keys() {
+async fn a_refresh_adopts_the_unmodelled_keys_of_the_new_server_copy() {
     let server = MockServer::start().await;
     let mut report = loaded_report();
 
