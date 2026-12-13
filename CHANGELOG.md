@@ -1121,6 +1121,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   (`\x00`), and `report_check` compares blocks the same way.
   `approve`/`reject --reviewer` refuses a name holding one before sending
   anything.
+
 - Closing a host no longer removes a pool claim another session holds for the
   same update. A stale claim this session never took is now left to the next
   pool claim, `pool_stale_age` or `unlock --pool`.
