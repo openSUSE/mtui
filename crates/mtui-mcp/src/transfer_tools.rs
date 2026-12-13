@@ -33,7 +33,7 @@ use crate::audit::sha256_hex;
 use crate::report_files::normalize;
 use crate::session::{
     CallScope, CommandLock, DEFAULT_PROGRESS_INTERVAL, McpCommandError, McpSession, ProgressSink,
-    ScopeSlot, record_scope, run_with_heartbeat,
+    ScopeSlot, record_scope, run_with_heartbeat, suspects,
 };
 use crate::tool_args::{TEMPLATE_NOTE, opt_str, refuse, reject_unknown_for, schema, template_prop};
 use crate::tools::ToolDescriptor;
@@ -722,17 +722,28 @@ async fn transfer_put(
     // A targeted template dispatches on a fork, so the SFTP fan-out does not
     // hold the canonical session mutex.
     let (scope, mut call_session) = transfer_session(session, template, ran_under).await?;
+    let call_scope = call_session.scope();
     let call_session_mut = call_session.get_mut();
-    // Destination from the call session's report — the same source the REPL
-    // `put` uses — so a `target_tempdir` of another loaded report cannot leak in.
-    let remote = call_session_mut.metadata().target_wd(&[filename]);
-    let targets = call_session_mut.targets_mut();
-    if let Some(ref names) = hosts {
-        check_hosts(targets, names, "nothing written")?;
+    if let Some(refusal) = session.quarantined(call_session_mut, call_scope.rrids()) {
+        return Err(refusal);
     }
-    let map = targets
-        .sftp_put_bytes(&payload, &remote, hosts.as_ref())
-        .await;
+    let suspected = suspects(call_session_mut, &call_scope);
+    let (remote, map) = session
+        .quarantining(suspected, async {
+            crate::panic_guard::trip(crate::panic_guard::trip_armed());
+            // Destination from the call session's report — the same source the REPL
+            // `put` uses — so a `target_tempdir` of another loaded report cannot leak in.
+            let remote = call_session_mut.metadata().target_wd(&[filename]);
+            let targets = call_session_mut.targets_mut();
+            if let Some(ref names) = hosts {
+                check_hosts(targets, names, "nothing written")?;
+            }
+            let map = targets
+                .sftp_put_bytes(&payload, &remote, hosts.as_ref())
+                .await;
+            Ok::<_, McpCommandError>((remote, map))
+        })
+        .await?;
     // Release the call session (the fork's entry guard, or the canonical
     // session mutex) and then the gate before formatting — both only guarded
     // the fan-out, and the rest works on owned data.

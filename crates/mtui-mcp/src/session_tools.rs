@@ -60,7 +60,10 @@ pub fn session_tool_descriptors() -> Vec<ToolDescriptor> {
                           sweeps it), loaded `templates`, the `active` one, `jobs_running` \
                           and `locks`: every call holding or waiting on the session's registry \
                           gate, a template lock or the session itself (`tool`, `rrid`, `job`, \
-                          `gate`, `state`, `started_ms`, `elapsed_s`). Waits for none of them."
+                          `gate`, `state`, `started_ms`, `elapsed_s`), and `faults`: every \
+                          template a non-read-only tool panicked on (`rrid`, `tool`, \
+                          `location`), which refuses all but read-only tools, `unlock` and \
+                          `unload` until it is unloaded or loaded again. Waits for none of them."
                 .to_owned(),
             input_schema: schema(vec![], &[]),
             read_only: true,
@@ -149,6 +152,7 @@ async fn info(session: &Arc<McpSession>) -> Value {
         "active": active,
         "jobs_running": jobs_running,
         "locks": session.lock_view(),
+        "faults": session.fault_view(),
     })
 }
 
@@ -254,6 +258,7 @@ mod tests {
             keys,
             [
                 "active",
+                "faults",
                 "idle_remaining_s",
                 "idle_timeout_s",
                 "instance",
@@ -283,6 +288,7 @@ mod tests {
         assert_eq!(info["active"], Value::Null);
         assert_eq!(info["jobs_running"], 0);
         assert_eq!(info["locks"], json!([]));
+        assert_eq!(info["faults"], json!([]));
     }
 
     #[tokio::test]

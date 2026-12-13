@@ -1070,6 +1070,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   audit record's `outcome` is `panic`. Release binaries now unwind on a
   panic instead of aborting and are larger for it; `mtui` itself still
   aborts on one, as before (#998).
+- MCP: after a tool that is not read-only panics, the templates it ran on
+  are quarantined until they are unloaded or loaded again: every other
+  tool that changes one is refused with `template <RRID> is quarantined`.
+  Read-only tools, `unlock` and `unload` still run. `session_info` lists
+  them under the new `faults` (`rrid`, `tool`, `location`). **MCP schema
+  note:** the `session_info` description names `faults` (#998).
 - `report_check` no longer reports `reproducer-unshown` or `unshown-script`
   for a program whose quoted compile ran after a `cd`: a relative `-o`
   output, source or script path is read against a `cd <dir>` earlier in

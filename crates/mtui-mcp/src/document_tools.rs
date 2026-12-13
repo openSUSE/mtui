@@ -30,7 +30,7 @@ use crate::report_files::{
 };
 use crate::session::{
     CallScope, DEFAULT_PROGRESS_INTERVAL, McpCommandError, McpSession, ProgressSink, ScopeSlot,
-    record_scope, run_with_heartbeat,
+    record_scope, run_with_heartbeat, suspects,
 };
 use crate::slim::cap_output;
 use crate::tool_args::{TEMPLATE_NOTE, opt_str, refuse, reject_unknown_for, schema, template_prop};
@@ -939,50 +939,58 @@ async fn write_expanded(
     let mut guard = session.session().lock().await;
     let rrid = resolve_rrid(&guard, template)?;
     record_scope(ran_under, || CallScope::Templates(vec![rrid.clone()]));
+    if let Some(refusal) = session.quarantined(&guard, std::slice::from_ref(&rrid)) {
+        return Err(refusal);
+    }
     if let Some(given) = if_revision {
         guard
             .with_report(&rrid, |report| report.base().check_revision(given))
             .map_err(|access| access_refusal(access, &rrid))?
             .map_err(stale_refusal)?;
     }
-    let max = session.max_input_bytes();
-    let value = if keep_stored {
-        guard.expand_log_refs(&rrid, at, value, max)
-    } else {
-        guard.expand_written_log_refs(&rrid, at, value, max)
-    }
-    .map_err(|e| refuse(e.to_string()))?;
-    let (reply, save) = guard
-        .with_report_mut(&rrid, |report| {
-            let base = report.base_mut();
-            if let Some(refusal) = base.pending_refusal() {
-                return Err(refuse(refusal.to_string()));
+    let suspected = suspects(&guard, &CallScope::Templates(vec![rrid.clone()]));
+    session
+        .quarantining(suspected, async move {
+            let max = session.max_input_bytes();
+            let value = if keep_stored {
+                guard.expand_log_refs(&rrid, at, value, max)
+            } else {
+                guard.expand_written_log_refs(&rrid, at, value, max)
             }
-            let (mut reply, save) = f(base, value)?;
-            if let Some(revision) = revision_of(base) {
-                reply["revision"] = json!(revision);
-            }
-            Ok((reply, save))
-        })
-        .map_err(|access| access_refusal(access, &rrid))??;
-    drop(guard);
-    let saved = match save {
-        Ok(Some(job)) => match crate::panic_guard::join_blocking({
-            let armed = crate::panic_guard::trip_armed();
-            move || {
-                crate::panic_guard::trip(armed);
-                job.run()
-            }
+            .map_err(|e| refuse(e.to_string()))?;
+            let (reply, save) = guard
+                .with_report_mut(&rrid, |report| {
+                    let base = report.base_mut();
+                    if let Some(refusal) = base.pending_refusal() {
+                        return Err(refuse(refusal.to_string()));
+                    }
+                    let (mut reply, save) = f(base, value)?;
+                    if let Some(revision) = revision_of(base) {
+                        reply["revision"] = json!(revision);
+                    }
+                    Ok((reply, save))
+                })
+                .map_err(|access| access_refusal(access, &rrid))??;
+            drop(guard);
+            let saved = match save {
+                Ok(Some(job)) => match crate::panic_guard::join_blocking({
+                    let armed = crate::panic_guard::trip_armed();
+                    move || {
+                        crate::panic_guard::trip(armed);
+                        job.run()
+                    }
+                })
+                .await
+                {
+                    Ok(done) => done.map(drop).map_err(|e| e.to_string()),
+                    Err(e) => Err(format!("the save did not finish: {e}")),
+                },
+                Ok(None) => Ok(()),
+                Err(e) => Err(e.to_string()),
+            };
+            Ok(noting_unsaved(reply, saved))
         })
         .await
-        {
-            Ok(done) => done.map(drop).map_err(|e| e.to_string()),
-            Err(e) => Err(format!("the save did not finish: {e}")),
-        },
-        Ok(None) => Ok(()),
-        Err(e) => Err(e.to_string()),
-    };
-    Ok(noting_unsaved(reply, saved))
 }
 
 fn stale_refusal(err: RevisionError) -> McpCommandError {

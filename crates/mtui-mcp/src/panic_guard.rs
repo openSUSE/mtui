@@ -103,6 +103,13 @@ pub(crate) async fn join_blocking<T: Send + 'static>(
     })
 }
 
+/// Re-raises a panic [`contain`] caught, so the next `contain` out catches it
+/// at the same location.
+pub(crate) fn resume(panicked: Panicked) -> ! {
+    LOCATION.with(|slot| *slot.borrow_mut() = panicked.location);
+    std::panic::resume_unwind(Box::new(()))
+}
+
 /// Runs a task the whole process depends on; a panic in it aborts the process
 /// rather than leaving it running without the task.
 pub(crate) async fn fatal<F: Future<Output = ()>>(name: &'static str, fut: F) {
