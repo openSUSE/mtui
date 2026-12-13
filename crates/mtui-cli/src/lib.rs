@@ -36,19 +36,17 @@ use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-/// Ends the process on a panic, after the previous hook has reported it.
+/// Ends the process through `end` on a panic, after the previous hook has
+/// reported it.
 ///
 /// Release builds unwind so `mtui-mcp` can contain a panicking tool call; the
 /// REPL keeps the release abort it had, and debug builds keep unwinding.
-fn abort_on_panic() {
-    #[cfg(not(debug_assertions))]
-    {
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            previous(info);
-            std::process::abort();
-        }));
-    }
+fn end_on_panic(end: fn() -> !) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        previous(info);
+        end();
+    }));
 }
 
 /// The `mtui` REPL entry point.
@@ -62,7 +60,9 @@ fn abort_on_panic() {
 /// [`Args::resolve_config`]: the file layers via
 /// [`Config::load`](mtui_config::Config::load), then the CLI overrides on top.
 pub fn run() -> anyhow::Result<()> {
-    abort_on_panic();
+    if cfg!(not(debug_assertions)) {
+        end_on_panic(std::process::abort);
+    }
     let args = Args::parse();
     let _ = mtui_core::Instance::current();
 
@@ -248,6 +248,37 @@ mod tests {
     use tracing_subscriber::fmt::MakeWriter;
 
     use super::*;
+
+    /// Set in the child the abort-hook test spawns.
+    #[cfg(unix)]
+    const PANIC_CHILD: &str = "MTUI_TEST_PANIC_UNDER_THE_ABORT_HOOK";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_panic_under_the_release_hook_ends_the_process_by_sigabrt() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        if std::env::var_os(PANIC_CHILD).is_some() {
+            end_on_panic(std::process::abort);
+            panic!("panicking under the abort hook");
+        }
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "tests::a_panic_under_the_release_hook_ends_the_process_by_sigabrt",
+                "--test-threads=1",
+            ])
+            .env(PANIC_CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("the child runs");
+        assert_eq!(
+            status.signal(),
+            Some(nix::sys::signal::Signal::SIGABRT as i32),
+            "{status}"
+        );
+    }
 
     /// A runtime `set_log_level debug` must raise mtui's own targets without
     /// switching on the transport's DEBUG, which prints a credential-bearing
