@@ -141,6 +141,10 @@ static EXEC_LOG: LazyLock<std::sync::Mutex<Vec<String>>> =
 /// assert exactly how many SFTP handshakes a sequence of client verbs caused.
 type SharedSubsystemCount = Arc<AtomicUsize>;
 
+/// Counts the TCP connections the server accepted, i.e. the SSH sessions a
+/// client dialled.
+type SharedSessionCount = Arc<AtomicUsize>;
+
 /// Every `exec` request this one server received. Unlike [`EXEC_LOG`] it is not
 /// shared with the tests running in parallel.
 type SharedExecLog = Arc<std::sync::Mutex<Vec<String>>>;
@@ -844,7 +848,15 @@ async fn start_server_with_delay(fs: SharedFs) -> (u16, SharedDelay) {
 async fn start_server_with_delay_and_counter(
     fs: SharedFs,
 ) -> (u16, SharedDelay, SharedSubsystemCount) {
-    spawn_server(fs, SharedExecLog::default()).await
+    let (port, delay, count, _sessions) = spawn_server(fs, SharedExecLog::default()).await;
+    (port, delay, count)
+}
+
+/// Like [`start_server`], returning how many SSH sessions were dialled and how
+/// many SFTP subsystems were opened on them.
+async fn start_server_full(fs: SharedFs) -> (u16, SharedSessionCount, SharedSubsystemCount) {
+    let (port, _delay, subsystems, sessions) = spawn_server(fs, SharedExecLog::default()).await;
+    (port, sessions, subsystems)
 }
 
 /// Like [`start_server`], additionally returning this server's own
@@ -858,9 +870,10 @@ async fn start_server_with_exec_log(fs: SharedFs) -> (u16, SharedExecLog) {
 async fn spawn_server(
     fs: SharedFs,
     exec_log: SharedExecLog,
-) -> (u16, SharedDelay, SharedSubsystemCount) {
+) -> (u16, SharedDelay, SharedSubsystemCount, SharedSessionCount) {
     let delay: SharedDelay = Arc::new(Mutex::new(Duration::ZERO));
     let subsystem_count: SharedSubsystemCount = Arc::new(AtomicUsize::new(0));
+    let session_count: SharedSessionCount = Arc::new(AtomicUsize::new(0));
     let config = Arc::new(russh::server::Config {
         auth_rejection_time: Duration::from_millis(1),
         keys: vec![HOST_KEY.clone()],
@@ -871,6 +884,7 @@ async fn spawn_server(
 
     let server_delay = delay.clone();
     let server_count = subsystem_count.clone();
+    let accepted = session_count.clone();
     tokio::spawn(async move {
         let mut server = TestServer {
             fs,
@@ -882,6 +896,7 @@ async fn spawn_server(
             let Ok((stream, addr)) = listener.accept().await else {
                 break;
             };
+            accepted.fetch_add(1, Ordering::SeqCst);
             let handler = server.new_client(Some(addr));
             let cfg = config.clone();
             tokio::spawn(async move {
@@ -890,7 +905,7 @@ async fn spawn_server(
         }
     });
 
-    (port, delay, subsystem_count)
+    (port, delay, subsystem_count, session_count)
 }
 
 /// Per-process temp directory holding this test binary's `known_hosts`.
@@ -1906,6 +1921,80 @@ async fn run_reconnects_when_link_dropped() {
     assert_eq!(log.stdout, "hello\n");
 }
 
+/// A fixture with `/a` on it, a connection, a clone of it, and the server's
+/// session and subsystem counters.
+async fn connection_with_a_clone() -> (
+    SshConnection,
+    Box<dyn Connection>,
+    SharedSessionCount,
+    SharedSubsystemCount,
+) {
+    let fs = SharedFs::default();
+    fs.lock().await.files.insert("/a".to_owned(), b"1".to_vec());
+    let (port, sessions, subsystems) = start_server_full(fs).await;
+    let main = connect(port, CommandTimeout::from_secs(5)).await;
+    let clone = main.clone_box();
+    (main, clone, sessions, subsystems)
+}
+
+#[tokio::test]
+async fn a_clone_rides_the_session_its_original_reconnected() {
+    let (mut main, mut clone, sessions, _subsystems) = connection_with_a_clone().await;
+
+    main.close().await.expect("close");
+    assert!(!clone.is_active(), "the clone shares the closed session");
+    main.reconnect(0, false).await.expect("reconnect");
+    assert!(clone.is_active(), "the clone sees the redialled session");
+    clone
+        .sftp_open(std::path::Path::new("/a"))
+        .await
+        .expect("open over the redialled session");
+
+    assert_eq!(sessions.load(Ordering::SeqCst), 2, "one redial, not two");
+}
+
+#[tokio::test]
+async fn concurrent_clone_reconnects_dial_once() {
+    let (mut main, mut clone, sessions, _subsystems) = connection_with_a_clone().await;
+    main.close().await.expect("close");
+
+    let (a, b) = tokio::join!(main.reconnect(0, false), clone.reconnect(0, false));
+    a.expect("main reconnect");
+    b.expect("clone reconnect");
+
+    assert!(main.is_active() && clone.is_active());
+    assert_eq!(
+        sessions.load(Ordering::SeqCst),
+        2,
+        "the second reconnect finds the first one's session"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_clone_sftp_opens_share_one_subsystem() {
+    let (mut main, mut clone, sessions, subsystems) = connection_with_a_clone().await;
+    let path = std::path::Path::new("/a");
+
+    let (a, b) = tokio::join!(main.sftp_open(path), clone.sftp_open(path));
+    a.expect("main open");
+    b.expect("clone open");
+
+    assert_eq!(sessions.load(Ordering::SeqCst), 1);
+    assert_eq!(subsystems.load(Ordering::SeqCst), 1, "one subsystem open");
+}
+
+#[tokio::test]
+async fn closing_a_clone_leaves_the_original_session_up() {
+    let (mut main, mut clone, sessions, _subsystems) = connection_with_a_clone().await;
+
+    clone.close().await.expect("close the clone");
+
+    assert!(main.is_active(), "only the original ends the session");
+    let log = main.run("echo hello").await.expect("run");
+    assert_eq!(log.stdout, "hello\n");
+    assert_eq!(sessions.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn sftp_remove_and_readlink() {
     let fs = SharedFs::default();
@@ -2093,6 +2182,40 @@ async fn lock_acquire_release_round_trips_over_sftp() {
         "lockfile removed on unlock"
     );
     assert!(!lock.is_locked().await.expect("is_locked after unlock"));
+}
+
+#[tokio::test]
+async fn a_target_and_its_locks_share_one_ssh_session() {
+    let fs = SharedFs::default();
+    let (port, sessions, subsystems) = start_server_full(fs.clone()).await;
+    let conn = connect(port, CommandTimeout::from_secs(5)).await;
+    let mut config = lock_config("alice");
+    config.lock_lease_age = 0;
+    let mut target =
+        Target::with_connection_and_config(&config, "h1", TargetState::Enabled, Box::new(conn));
+    target.set_rrid("SUSE:Maintenance:1:1");
+
+    target.lock("").await.expect("operation lock");
+    assert!(
+        target
+            .pool_claim("mtui pool SUSE:Maintenance:1:1")
+            .await
+            .expect("claim"),
+        "the claim is won"
+    );
+    target.unlock(false).await;
+    target.pool_unlock(false).await;
+
+    assert_eq!(
+        sessions.load(Ordering::SeqCst),
+        1,
+        "the target and both locks ride one SSH session"
+    );
+    assert_eq!(
+        subsystems.load(Ordering::SeqCst),
+        1,
+        "and one SFTP subsystem"
+    );
 }
 
 #[tokio::test]
