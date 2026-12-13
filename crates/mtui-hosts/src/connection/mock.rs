@@ -218,7 +218,7 @@ pub struct MockConnection {
     /// See [`with_plant_before`](Self::with_plant_before).
     plants: Arc<Mutex<Vec<Plant>>>,
     /// This handle's identity: plain `Clone` keeps it, `clone_box` mints a new
-    /// one, as a real clone opens its own transport.
+    /// one, so a command can be traced to the handle that ran it.
     conn_id: u64,
     /// Every command run, with the id of the handle that ran it.
     issued_on: Arc<Mutex<Vec<(u64, String)>>>,
@@ -2140,9 +2140,8 @@ mod tests {
         // Sharing the session counter and op log via `Arc` is the mock proxy
         // for "reuses the same transport", and is what lets a
         // `TargetLock`/`PoolLock` built from a target's clone be observed
-        // against the *same* connection state offline. The real
-        // `SshConnection::clone_box` instead opens its own transport on first
-        // use; the mock deliberately shares so lock behaviour stays observable.
+        // against the *same* connection state offline. Liveness stays per
+        // clone here, unlike `SshConnection`, whose clones share one session.
         let mut conn = MockConnection::new("h1").with_file("/f", b"x".to_vec());
         let mut clone = conn.clone_box();
 
