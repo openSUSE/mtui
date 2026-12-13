@@ -161,9 +161,9 @@ mod tests {
         );
     }
 
-    /// The guard still holds the old report when the driver saves after the
-    /// call. Mutation caught: saving under the moved pointer, which writes
-    /// the old report's log as the new one's.
+    /// After `switch` the pointer names the new report while the guard still
+    /// holds the old one. Mutation caught: the driver saving under the moved
+    /// pointer, which writes the old report's log as the new one's.
     #[tokio::test]
     async fn switch_through_run_keeps_each_log_under_its_own_template() {
         let store = tempfile::tempdir().unwrap();
@@ -177,7 +177,7 @@ mod tests {
         Switch.run(&mut session, &args).await.unwrap();
         assert!(
             !store.path().join("SUSE:Maintenance:2:2.jsonl").exists(),
-            "the other template's log was written as this one's"
+            "the old report's log was written as the new one's"
         );
     }
 

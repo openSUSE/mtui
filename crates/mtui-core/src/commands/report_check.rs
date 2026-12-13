@@ -148,7 +148,7 @@ impl NotCompared {
                  {n} quoted block(s), so they cannot be compared with what ran"
             ),
             Self::UnknownHost => format!(
-                "{host}: the host is unknown to this template (never attached, no retained \
+                "{host}: the host is unknown to this template (never attached, no kept \
                  log), so its {n} quoted block(s) cannot be compared with what ran"
             ),
         }
@@ -3675,7 +3675,7 @@ mod tests {
                 "severity": "warning",
                 "pointer": "/testing/regression/comment",
                 "message": "forged.suse.de: the host is unknown to this template (never \
-                            attached, no retained log), so its 4 quoted block(s) cannot be \
+                            attached, no kept log), so its 4 quoted block(s) cannot be \
                             compared with what ran",
             })],
             "one finding per host, not per block: {out}"
