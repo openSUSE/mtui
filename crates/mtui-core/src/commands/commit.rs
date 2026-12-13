@@ -4,7 +4,7 @@
 use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 use mtui_datasources::teregen::{ArtifactStored, TeregenV2};
-use mtui_testreport::{collect_artifacts, upload_current};
+use mtui_testreport::{RevisionError, collect_artifacts, upload_current};
 use mtui_types::report_document::check::{Finding, FindingCode, Tally};
 use mtui_types::report_document::{ReportDocument, Req, Unmodelled, policy};
 
@@ -24,7 +24,8 @@ use crate::session::Session;
 ///
 /// Refuses on a template that loaded with a stale Gitea hash
 /// (`load_template --force-continue`) unless `--allow-stale` is given —
-/// `stale_hash_gate`.
+/// `stale_hash_gate`. With `--if-revision`, refuses before anything is
+/// uploaded unless the loaded document still has that revision.
 pub struct Commit;
 
 #[async_trait]
@@ -51,16 +52,45 @@ impl Command for Commit {
                      (load_template --force-continue); refused otherwise.",
                 ),
         )
+        .arg(
+            Arg::new("if_revision")
+                .long("if-revision")
+                .value_name("REVISION")
+                .help(
+                    "Commit only while the document is the one this revision names (the \
+                     `revision` the MCP report_* tools return); nothing is uploaded otherwise.",
+                ),
+        )
     }
 
     fn complete(&self, session: &Session, text: &str, line: &str) -> Vec<String> {
-        complete_with_templates(session, &[&["--allow-stale"]], Vec::new(), line, text)
+        complete_with_templates(
+            session,
+            &[&["--allow-stale"], &["--if-revision"]],
+            Vec::new(),
+            line,
+            text,
+        )
     }
 
     async fn call(&self, session: &mut Session, args: &ArgMatches) -> CommandResult {
         stale_hash_gate(session, args.get_flag("allow_stale"))?;
 
         require_document(session)?;
+        if let Some(given) = args.get_one::<String>("if_revision") {
+            session
+                .metadata()
+                .base()
+                .check_revision(given)
+                .map_err(|e| match e {
+                    RevisionError::Mismatch(m) => CommandError::Other(format!(
+                        "{m}; nothing was uploaded. Read it again and retry with its revision"
+                    )),
+                    RevisionError::Unhashable(_) => {
+                        CommandError::Other(format!("{e}; nothing was uploaded"))
+                    }
+                })?;
+        }
         let client = teregen_v2_writer(session)?;
         commit_document(session, &client).await
     }
@@ -410,6 +440,7 @@ mod tests {
         let (session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
         let out = Commit.complete(&session, "", "commit ");
         assert!(out.contains(&"--allow-stale".to_owned()), "{out:?}");
+        assert!(out.contains(&"--if-revision".to_owned()), "{out:?}");
         assert!(!out.contains(&"--msg".to_owned()), "{out:?}");
         assert!(out.contains(&"SUSE:Maintenance:1:1".to_owned()), "{out:?}");
         assert!(!out.contains(&"h1".to_owned()), "{out:?}");
@@ -1110,6 +1141,76 @@ mod tests {
             matches!(&err, CommandError::Other(m) if m.contains("could not read oscrc credentials")),
             "{err:?}"
         );
+    }
+
+    /// A document-loaded session whose teregen v2 API is `server`.
+    fn revision_session(server: &MockServer) -> (Session, String) {
+        let doc_id = "SUSE:Maintenance:1:1";
+        let (mut session, _buf) = session_with_hosts(doc_id, &["h1"], "ok");
+        session.config.teregen_api_v2 = server.uri();
+        let base = session.metadata_mut().base_mut();
+        base.document = Some(minimal_document(doc_id));
+        base.document_etag = Some("\"x\"".to_owned());
+        let revision = base.document_revision().unwrap().unwrap();
+        (session, revision)
+    }
+
+    /// Mutation caught: the revision check removed or placed after the upload.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn commit_with_a_stale_revision_uploads_nothing() {
+        let _oscrc = crate::test_support::NoOscrc::set();
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(202))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let (mut session, current) = revision_session(&server);
+        let before = session.metadata().base().document.clone();
+
+        let args = matches(&Commit, &["--if-revision", "r000000000000"]);
+        let err = Commit.call(&mut session, &args).await.unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "the report changed since you read it (revision r000000000000, now {current}); \
+                 nothing was uploaded. Read it again and retry with its revision"
+            )
+        );
+        assert_eq!(session.metadata().base().document, before);
+    }
+
+    /// Mutation caught: a check that refuses every revision.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn commit_with_the_current_revision_uploads() {
+        let server = MockServer::start().await;
+        mount_auth_success(&server).await;
+        let doc_id = "SUSE:Maintenance:1:1";
+        Mock::given(method("PUT"))
+            .and(wpath(format!("/reports/{doc_id}")))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .set_body_string(serde_json::to_string(&minimal_document(doc_id)).unwrap())
+                    .insert_header("etag", "\"fresh\""),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (mut session, current) = revision_session(&server);
+        session.config.obs_api_url = server.uri();
+        let _tmp = set_bare_report_wd(&mut session);
+        let dir = tempfile::tempdir().unwrap();
+        let _oscrc = crate::test_support::NoOscrc::set_to(
+            &crate::commands::testkit::teregen::write_oscrc(dir.path(), &server),
+        );
+
+        let args = matches(&Commit, &["--if-revision", &current]);
+        Commit.call(&mut session, &args).await.unwrap();
+
+        server.verify().await;
     }
 
     mod reviewer {
