@@ -1243,7 +1243,7 @@ impl McpSession {
 
     /// File a background job's terminal entry under the rings its scope selects.
     pub(crate) fn record_call(&self, scope: &CallScope, refused: bool, entry: CallEntry) {
-        let mut log = self.call_log.lock().expect("call log poisoned");
+        let mut log = lock_unpoisoned(&self.call_log);
         let loaded = self.loaded_now();
         let keys = log.keys_for(scope, &serde_json::Map::new(), refused, loaded.as_deref());
         let fanout = keys.len() > 1;
@@ -1271,7 +1271,7 @@ impl McpSession {
         entry: CallEntry,
         job_ids: &[String],
     ) {
-        let mut log = self.call_log.lock().expect("call log poisoned");
+        let mut log = lock_unpoisoned(&self.call_log);
         let loaded = self.loaded_now();
         let keys = log.keys_for(scope, kwargs, refused, loaded.as_deref());
         if !job_ids.is_empty() && job_ids.len() == keys.len() {
@@ -1296,11 +1296,7 @@ impl McpSession {
         offset: u64,
         limit: usize,
     ) -> serde_json::Value {
-        let extracted = self
-            .call_log
-            .lock()
-            .expect("call log poisoned")
-            .extract(template, summary, offset, limit);
+        let extracted = lock_unpoisoned(&self.call_log).extract(template, summary, offset, limit);
         crate::call_log::render_log(&extracted)
     }
 
@@ -4054,6 +4050,39 @@ mod tests {
         let rings = out["templates"].as_array().expect("templates");
         assert_eq!(rings.len(), 1, "{out}");
         assert_eq!(rings[0]["template"], serde_json::Value::Null, "{out}");
+    }
+
+    /// A panic while the call-log mutex is held does not turn every later
+    /// record or read into a second panic. Kills `.expect` on any of the
+    /// three lock sites.
+    #[test]
+    fn a_poisoned_call_log_still_records_and_renders() {
+        let sess = session(test_config());
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = sess.call_log.lock().unwrap();
+            panic!("poison the call log");
+        }));
+        assert!(poisoned.is_err() && sess.call_log.is_poisoned());
+        let entry = |tool: &str| CallEntry {
+            tool: tool.to_owned(),
+            started_ms: 0,
+            duration_ms: 1,
+            result_bytes: None,
+            refused: false,
+            outcome: "ok",
+            job_id: None,
+            terminal: false,
+        };
+        let scope = CallScope::Templates(vec![RRID_A.to_owned()]);
+        // Held, so the unloaded key is kept.
+        let held = sess.session().blocking_lock();
+        sess.record_call_for(&scope, &serde_json::Map::new(), false, entry("whoami"), &[]);
+        sess.record_call(&scope, false, entry("run"));
+        drop(held);
+        let out = sess.call_log_view(Some(RRID_A), false, 0, 10);
+        let calls = out["templates"][0]["calls"].as_array().expect("calls");
+        let tools: Vec<_> = calls.iter().map(|c| c["tool"].clone()).collect();
+        assert_eq!(tools, ["whoami", "run"], "{out}");
     }
 
     /// An unaudited call completes while another holder takes the session
