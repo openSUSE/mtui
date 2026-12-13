@@ -1739,6 +1739,8 @@ document's new `revision`.
   before. Leave it out when two clients write disjoint fields on purpose:
   with it, each write moves the token and refuses the other client's next
   write until it reads again.
+- `commit` takes `if_revision` too and uploads nothing on a mismatch:
+  `…; nothing was uploaded. Read it again and retry with its revision`.
 - `report_files`, `report_file_read` and the `published_*` tools carry no
   `revision`, nor does a `source: "uncommitted"` read: the token names the
   loaded document, not the saved copy that read returns.

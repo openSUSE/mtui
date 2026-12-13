@@ -474,6 +474,9 @@ Options:
       --allow-stale
           Commit a template that loaded with a stale Gitea hash (load_template --force-continue); refused otherwise.
 
+      --if-revision <REVISION>
+          Commit only while the document is the one this revision names (the `revision` the MCP report_* tools return); nothing is uploaded otherwise.
+
   -h, --help
           Print help
 ```
