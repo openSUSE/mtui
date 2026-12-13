@@ -4027,6 +4027,75 @@ mod tests {
         assert_eq!(rings[0]["template"], serde_json::Value::Null, "{out}");
     }
 
+    /// An unaudited call completes while another holder takes the session
+    /// mutex right after its fork is built. Mutation caught: any second
+    /// session-mutex wait to record the call.
+    #[tokio::test(start_paused = true)]
+    async fn unaudited_call_records_without_a_second_session_wait() {
+        let sess = session(test_config());
+        assert!(!sess.auditing());
+        seed_one_template(&sess, RRID_A).await;
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let released = Arc::new(StdMutex::new(Some(released)));
+        let holder: Arc<StdMutex<Option<JoinHandle<()>>>> = Arc::new(StdMutex::new(None));
+        let canonical = Arc::clone(sess.session());
+        *sess.fork_hook.lock().unwrap() = Some(Arc::new({
+            let (holder, released) = (Arc::clone(&holder), Arc::clone(&released));
+            move || {
+                let (holder, released, canonical) = (
+                    Arc::clone(&holder),
+                    Arc::clone(&released),
+                    Arc::clone(&canonical),
+                );
+                Box::pin(async move {
+                    let Some(released) = released.lock().unwrap().take() else {
+                        return;
+                    };
+                    let mut take = Box::pin(canonical.lock_owned());
+                    // One poll queues it behind the fork's hold, ahead of any later one.
+                    assert!(
+                        tokio::time::timeout(Duration::ZERO, &mut take)
+                            .await
+                            .is_err()
+                    );
+                    *holder.lock().unwrap() = Some(tokio::spawn(async move {
+                        let _held = take.await;
+                        let _ = released.await;
+                    }));
+                })
+            }
+        }));
+        let server = crate::server::McpServer::new(Arc::new(register_all()), Arc::clone(&sess));
+
+        let reply = tokio::time::timeout(
+            Duration::from_secs(30),
+            server.dispatch_audited(
+                &sess,
+                "list_hosts",
+                &serde_json::Map::new(),
+                None,
+                &CancellationToken::new(),
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("the call waited on the held session mutex")
+        .expect("list_hosts answers");
+        assert!(
+            matches!(&reply, rmcp::model::CallToolResponse::Complete(r) if r.is_error != Some(true)),
+            "{reply:?}"
+        );
+        let holding = holder.lock().unwrap().take().expect("the hook fired");
+        let _ = release.send(());
+        holding.await.expect("holder joins");
+        let ring = sess.call_log_view(Some(RRID_A), false, 0, 10);
+        assert_eq!(
+            ring["templates"][0]["calls"][0]["tool"], "list_hosts",
+            "{ring}"
+        );
+    }
+
     /// A call holding its template lock and the gate while it waits for the
     /// canonical session to confirm its scope shows as `waiting_session`.
     #[tokio::test]
