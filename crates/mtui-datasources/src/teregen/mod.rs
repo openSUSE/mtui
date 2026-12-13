@@ -793,7 +793,8 @@ mod tests {
     /// still fires first.
     #[tokio::test]
     async fn smelt_backed_reads_outwait_the_shared_read_timeout() {
-        let server = MockServer::start().await;
+        // Unpooled: the timed-out probe may still be handled after it returns.
+        let server = MockServer::builder().start().await;
         Mock::given(method("GET"))
             .and(path(checkers_path()))
             .respond_with(

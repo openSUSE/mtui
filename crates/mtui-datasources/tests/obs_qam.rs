@@ -18,6 +18,8 @@ use mtui_types::RequestReviewID;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+use crate::unpooled_server::unpooled_server;
+
 const USER: &str = "qamuser";
 
 fn rrid() -> RequestReviewID {
@@ -2002,14 +2004,14 @@ fn assert_write_timed_out<T: std::fmt::Debug>(result: Result<T, ObsError>) {
 
 #[tokio::test]
 async fn comment_reads_with_the_write_timeout() {
-    let api = MockServer::start().await;
+    let api = unpooled_server().await;
     mount_slow_post(&api, "/comments/request/56789").await;
     assert_write_timed_out(qam::comment(&write_timeout_client(&api), &rrid(), "hi").await);
 }
 
 #[tokio::test]
 async fn assign_reads_with_the_write_timeout() {
-    let api = MockServer::start().await;
+    let api = unpooled_server().await;
     Mock::given(method("GET"))
         .and(path("/request/70000"))
         .respond_with(ResponseTemplate::new(200).set_body_string(request_xml("review", "")))
@@ -2032,7 +2034,7 @@ async fn assign_reads_with_the_write_timeout() {
 
 #[tokio::test]
 async fn unassign_reads_with_the_write_timeout() {
-    let api = MockServer::start().await;
+    let api = unpooled_server().await;
     mount_assigned_request(&api).await;
     mount_slow_post(&api, "/request/56789").await;
     assert_write_timed_out(qam::unassign(&write_timeout_client(&api), &rrid(), USER, &[]).await);
@@ -2040,7 +2042,7 @@ async fn unassign_reads_with_the_write_timeout() {
 
 #[tokio::test]
 async fn reject_reason_write_reads_with_the_write_timeout() {
-    let api = MockServer::start().await;
+    let api = unpooled_server().await;
     let teregen = MockServer::start().await;
     mount_get_request(&api, request_xml("review", "")).await;
     mount_document(&teregen, document(Some("FAILED"), Some("broken"))).await;
@@ -2115,7 +2117,8 @@ async fn a_refused_reject_reason_is_not_called_ambiguous() {
 /// answers. Mutation caught: routing reads through the write client.
 #[tokio::test]
 async fn reads_do_not_ride_the_write_timeout() {
-    let api = MockServer::start().await;
+    // Keep this delayed-response test isolated from WireMock's shared pool.
+    let api = unpooled_server().await;
     Mock::given(method("GET"))
         .and(path("/request/56789"))
         .respond_with(
@@ -2134,7 +2137,7 @@ async fn reads_do_not_ride_the_write_timeout() {
 
 #[tokio::test]
 async fn decline_reads_with_the_write_timeout() {
-    let api = MockServer::start().await;
+    let api = unpooled_server().await;
     let teregen = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/request/70000"))
@@ -2161,7 +2164,7 @@ async fn decline_reads_with_the_write_timeout() {
 
 #[tokio::test]
 async fn accept_reads_with_the_write_timeout() {
-    let api = MockServer::start().await;
+    let api = unpooled_server().await;
     let teregen = MockServer::start().await;
     mount_assigned_request(&api).await;
     mount_document(&teregen, document(Some("PASSED"), None)).await;
@@ -2275,7 +2278,7 @@ async fn count(api: &MockServer, verb: wiremock::http::Method) -> usize {
 /// Mutation caught: resending without reading back.
 #[tokio::test]
 async fn a_timed_out_decline_read_back_as_declined_is_not_resent() {
-    let api = MockServer::start().await;
+    let api = unpooled_server().await;
     mount_review_states(&api, &["new", "declined"]).await;
     mount_declines(&api, u64::MAX).await;
     let (wait, waits) = recording_wait();
@@ -2293,7 +2296,7 @@ async fn a_timed_out_decline_read_back_as_declined_is_not_resent() {
 /// Mutations caught: no retry, a fixed backoff, no read-back before resend.
 #[tokio::test]
 async fn a_timed_out_decline_still_new_is_resent_after_a_growing_backoff() {
-    let api = MockServer::start().await;
+    let api = unpooled_server().await;
     mount_review_states(&api, &["new"]).await;
     mount_declines(&api, 2).await;
     let (wait, waits) = recording_wait();
@@ -2315,7 +2318,7 @@ async fn a_timed_out_decline_still_new_is_resent_after_a_growing_backoff() {
 /// The read-back after the backoff finds it applied: no resend.
 #[tokio::test]
 async fn a_decline_applied_during_the_backoff_is_not_resent() {
-    let api = MockServer::start().await;
+    let api = unpooled_server().await;
     mount_review_states(&api, &["new", "new", "declined"]).await;
     mount_declines(&api, u64::MAX).await;
     let (wait, waits) = recording_wait();
@@ -2358,7 +2361,7 @@ impl wiremock::Respond for SpendBudgetOnArrival {
 /// on the read-back.
 #[tokio::test]
 async fn a_spent_budget_fails_as_not_applied_and_safe_to_retry() {
-    let api = MockServer::start().await;
+    let api = unpooled_server().await;
     mount_review_states(&api, &["new"]).await;
     let (clock, skew) = skewed_clock();
     Mock::given(method("POST"))
@@ -2392,7 +2395,7 @@ async fn a_spent_budget_fails_as_not_applied_and_safe_to_retry() {
 /// refused resend as an attempt.
 #[tokio::test]
 async fn a_budget_spent_during_the_backoff_fails_as_not_applied() {
-    let api = MockServer::start().await;
+    let api = unpooled_server().await;
     mount_review_states(&api, &["new"]).await;
     mount_declines(&api, u64::MAX).await;
     let (clock, skew) = skewed_clock();
@@ -2423,7 +2426,7 @@ async fn a_budget_spent_during_the_backoff_fails_as_not_applied() {
 /// A failed read-back leaves the state unknown: fail, and never resend.
 #[tokio::test]
 async fn a_failed_read_back_fails_as_unknown_without_resending() {
-    let api = MockServer::start().await;
+    let api = unpooled_server().await;
     Mock::given(method("GET"))
         .and(path(PI_REQUEST))
         .respond_with(
@@ -2453,7 +2456,7 @@ async fn a_failed_read_back_fails_as_unknown_without_resending() {
 /// A cancel during the backoff stops the retry: nothing is resent.
 #[tokio::test]
 async fn a_cancel_during_the_backoff_sends_nothing_more() {
-    let api = MockServer::start().await;
+    let api = unpooled_server().await;
     mount_review_states(&api, &["new"]).await;
     mount_declines(&api, 1).await;
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -2611,7 +2614,7 @@ async fn a_cancel_during_the_reject_reason_still_sends_the_decline() {
 /// cancel message.
 #[tokio::test]
 async fn a_cancel_while_retrying_after_the_reject_reason_names_it() {
-    let (api, teregen) = (MockServer::start().await, MockServer::start().await);
+    let (api, teregen) = (unpooled_server().await, MockServer::start().await);
     mount_reason_write(&api, &teregen).await;
     mount_slow_post(&api, "/request/56789").await;
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -2655,7 +2658,7 @@ impl wiremock::Respond for CancelOnReadBack {
 /// every attempt once the reason is written.
 #[tokio::test]
 async fn a_cancel_before_a_resend_after_the_reject_reason_stops_it() {
-    let (api, teregen) = (MockServer::start().await, MockServer::start().await);
+    let (api, teregen) = (unpooled_server().await, MockServer::start().await);
     let cancel = tokio_util::sync::CancellationToken::new();
     // reject's own read and the first read-back, then the one after the backoff.
     Mock::given(method("GET"))
@@ -2749,7 +2752,7 @@ fn assert_after_reason(err: &ObsError) -> &ObsError {
 /// retry, `reject` is not. Mutation caught: the unqualified "safe to retry".
 #[tokio::test]
 async fn a_not_applied_decline_after_the_reason_qualifies_safe_to_retry() {
-    let (api, teregen) = (MockServer::start().await, MockServer::start().await);
+    let (api, teregen) = (unpooled_server().await, MockServer::start().await);
     mount_reason_write(&api, &teregen).await;
     mount_slow_post(&api, "/request/56789").await;
 
@@ -2791,7 +2794,7 @@ async fn an_error_status_after_the_reason_names_it() {
 /// An unknown outcome after the reason was written names it.
 #[tokio::test]
 async fn an_unknown_decline_after_the_reason_names_it() {
-    let (api, teregen) = (MockServer::start().await, MockServer::start().await);
+    let (api, teregen) = (unpooled_server().await, MockServer::start().await);
     Mock::given(method("GET"))
         .and(path("/request/56789"))
         .respond_with(
