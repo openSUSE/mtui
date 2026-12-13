@@ -6316,6 +6316,36 @@ mod tests {
         );
     }
 
+    /// A prepare a killed session left behind is named; a bare one is not.
+    #[tokio::test]
+    async fn add_named_hosts_names_a_prepare_the_history_left_open() {
+        let (_refhosts_dir, config) = config_with_path_refhosts();
+        let (mut s, buf) = history_session(config);
+        let (now, shown) = history_now();
+        let host = "hist-prep.invalid";
+        s.inject_mock_connection(
+            host,
+            history_host(
+                host,
+                &format!(
+                    "{now}:bob:prepare:SUSE:Maintenance:2:2:pkg-a pkg-b\n\
+                     {now}:carol:prepare:pkg-z\n"
+                ),
+            ),
+        );
+
+        s.add_named_hosts(vec![host.to_owned()]).await;
+
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "warning: {host}: history records a prepare for SUSE:Maintenance:2:2 by bob on \
+                 {shown} UTC (pkg-a, pkg-b) with no later update, downgrade or uninstall; its \
+                 packages may still be installed, unless that session is still testing\n"
+            )
+        );
+    }
+
     /// A downgrade sent but never verified leaves the update open and says so.
     #[tokio::test]
     async fn add_named_hosts_names_a_downgrade_sent_but_not_completed() {

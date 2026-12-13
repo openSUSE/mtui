@@ -2,6 +2,7 @@
 source: crates/mtui-hosts/tests/history_format.rs
 expression: written_rows().await
 ---
+<ts>:alice:prepare:SUSE:Maintenance:1:2:pkg-a pkg-b
 <ts>:alice:prepare:pkg-a pkg-b
 <ts>:alice:update:SUSE:Maintenance:1:2:pkg-a pkg-b
 <ts>:alice:downgrade-sent:SUSE:Maintenance:1:2:pkg-a pkg-b
