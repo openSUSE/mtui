@@ -2393,6 +2393,35 @@ mod tests {
         session.job_cancel(&ids[0]).await.expect("cancel answers");
     }
 
+    /// A background dispatch on one template is not a fan-out: `mint_jobs`
+    /// mints one id, so the stamped path runs with one key. Kills a
+    /// hard-coded `fanout` on that path.
+    #[tokio::test]
+    async fn single_template_background_dispatch_is_not_a_fanout() {
+        let session = McpSession::new(test_config());
+        seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
+        let server = McpServer::new(Arc::new(register_all()), session.clone());
+
+        audited_call(
+            &server,
+            "run",
+            json!({"background": true, "command": ["true"]}),
+        )
+        .await
+        .expect("background start answers");
+
+        let ring = session.call_log_view(Some(AUDIT_RRID), false, 0, 100);
+        let calls = ring["templates"][0]["calls"].as_array().expect("calls");
+        let dispatch = calls
+            .iter()
+            .find(|c| c.get("terminal").is_none())
+            .expect("dispatch entry");
+        assert!(dispatch["job_id"].is_string(), "{dispatch}");
+        assert!(dispatch.get("fanout").is_none(), "{dispatch}");
+        let summary = session.call_log_view(Some(AUDIT_RRID), true, 0, 100);
+        assert_eq!(summary["templates"][0]["by_tool"]["run"]["fanout"], 0);
+    }
+
     /// A fan-out background dispatch stamps each ring with its own job id:
     /// `mint_jobs` mints one job per template in RRID order, and the tail
     /// zips ids to keys. Kills stamping `job_ids.first()` on every ring.
