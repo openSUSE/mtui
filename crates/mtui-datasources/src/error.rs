@@ -574,7 +574,8 @@ mod tests {
     async fn read_timeout_is_named_as_such() {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        let server = MockServer::start().await;
+        // Unpooled: a request that times out must not reach another test's mock.
+        let server = MockServer::builder().start().await;
         Mock::given(wiremock::matchers::method("GET"))
             .respond_with(
                 ResponseTemplate::new(200).set_delay(std::time::Duration::from_millis(500)),
@@ -583,14 +584,18 @@ mod tests {
             .await;
         // A test-local client: the property under test is the Display, and
         // `HttpClient`'s 30 s read timeout cannot be driven offline.
-        let e = reqwest::Client::builder()
-            .read_timeout(std::time::Duration::from_millis(20))
-            .build()
-            .expect("client builds")
-            .get(format!("{}/slow", server.uri()))
-            .send()
-            .await
-            .expect_err("the body stalls past the read timeout");
+        let e = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            reqwest::Client::builder()
+                .read_timeout(std::time::Duration::from_millis(20))
+                .build()
+                .expect("client builds")
+                .get(format!("{}/slow", server.uri()))
+                .send(),
+        )
+        .await
+        .expect("request finishes within the test deadline")
+        .expect_err("the body stalls past the read timeout");
         assert!(
             e.is_timeout() && !e.is_connect(),
             "premise gone: not a read timeout: {e:?}"

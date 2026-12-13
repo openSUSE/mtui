@@ -1523,7 +1523,7 @@ mod tests {
 
     #[tokio::test]
     async fn load_jobs_skips_timed_out_per_setting_future() {
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         Mock::given(method("GET"))
             .and(path("/api/incident_settings/12358"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([
@@ -1584,7 +1584,7 @@ mod tests {
     async fn load_jobs_both_settings_timeout_is_err() {
         // Both top-level endpoints hang: the dashboard could not be asked at
         // all, so `run` surfaces a failure rather than an empty result.
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         Mock::given(method("GET"))
             .and(path("/api/incident_settings/12358"))
             .respond_with(

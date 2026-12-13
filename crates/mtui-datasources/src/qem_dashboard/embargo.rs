@@ -507,6 +507,7 @@ mod tests {
     async fn a_product_increment_is_unpairable_without_a_request() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
+            .and(path("/api/incidents"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
             .expect(0)
             .mount(&server)

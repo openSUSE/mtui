@@ -23,6 +23,8 @@ use mtui_types::RequestReviewID;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+use crate::unpooled_server::unpooled_server;
+
 /// The session-scoped transport the production path injects.
 fn http() -> HttpClient {
     HttpClient::new(VerifyPolicy::Default(true)).expect("client builds")
@@ -553,7 +555,7 @@ async fn missing_credentials_and_a_broken_key_are_distinct() {
 // `#[serial(osc_config_env)]` guard makes the mutation exclusive.
 #[allow(unsafe_code)]
 async fn configured_write_timeout_bounds_a_write() {
-    let server = MockServer::start().await;
+    let server = unpooled_server().await;
     Mock::given(method("POST"))
         .and(path("/comments/request/56789"))
         .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(4)))
