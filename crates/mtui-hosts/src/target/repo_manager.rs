@@ -265,8 +265,9 @@ impl<'a> RepoManager<'a> {
     /// * **`ar`** (`cmd` contains `"ar"`) → `zypper <cmd> <alias> <url> <alias>` with
     ///   alias `issue-<name>:<version>:p=<maintenance_id>:<review_id>`. A non-zero exit
     ///   does not by itself mean the repo is absent (zypper also exits non-zero on an
-    ///   already-registered alias), so a `zypper -n lr <alias>` probe decides: `0` is a
-    ///   benign collision (WARNING only), non-zero a recorded failure.
+    ///   already-registered alias), so a `zypper -n lr <alias>` probe decides: a listed
+    ///   URI equal to the added one is a benign collision (WARNING only); another URI,
+    ///   a listing with no readable URI, or a non-zero probe is a recorded failure.
     /// * **`rr`** (`cmd` contains `"rr"`) → `zypper <cmd> <url>`. zypper exits 0 when the
     ///   repo was never registered, so a non-zero exit is always a genuine failure:
     ///   warned and recorded.
@@ -381,17 +382,45 @@ impl<'a> RepoManager<'a> {
                     // re-runs `ar` on a correctly registered host), so probe `zypper -n lr <alias>`
                     // before calling it a failure.
                     let probe_args = quote_args(&[alias.as_str()]);
-                    self.target.run(&format!("zypper -n lr {probe_args}")).await;
-                    if self.target.lastexit() == Some(0) {
-                        registered = true;
-                        warn!(
-                            "repo {alias} on {hostname} is already registered; \
-                             treating the failed add as a benign collision"
-                        );
-                    } else {
-                        failure.get_or_insert_with(|| RepoFailure::Add {
-                            alias: alias.clone(),
-                        });
+                    self.target
+                        .run(&format!("LC_ALL=C zypper -n lr {probe_args}"))
+                        .await;
+                    // An alias carries no request kind, so it may hold another update's repo:
+                    // only a listed URI equal to ours makes the collision benign.
+                    let listed = (self.target.lastexit() == Some(0))
+                        .then(|| registered_uri(self.target.lastout()).map(str::to_owned));
+                    match listed {
+                        Some(Some(uri)) if same_repo_url(&uri, url) => {
+                            registered = true;
+                            warn!(
+                                "repo {alias} on {hostname} is already registered; \
+                                 treating the failed add as a benign collision"
+                            );
+                        }
+                        Some(Some(uri)) => {
+                            let uri = sanitize_url(&uri);
+                            warn!(
+                                "repo {alias} on {hostname} is already registered to {uri}, \
+                                 not {safe_url}; failing the add"
+                            );
+                            failure.get_or_insert_with(|| RepoFailure::Add {
+                                alias: alias.clone(),
+                            });
+                        }
+                        Some(None) => {
+                            warn!(
+                                "repo {alias} on {hostname} is listed without a readable URI; \
+                                 failing the add"
+                            );
+                            failure.get_or_insert_with(|| RepoFailure::Add {
+                                alias: alias.clone(),
+                            });
+                        }
+                        None => {
+                            failure.get_or_insert_with(|| RepoFailure::Add {
+                                alias: alias.clone(),
+                            });
+                        }
                     }
                 }
             } else if is_rr {
@@ -507,6 +536,33 @@ pub(crate) fn is_issue_alias(alias: &str) -> bool {
     };
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     digits(review) && maintenance.split('.').all(digits)
+}
+
+/// The `URI` line of a `zypper lr <alias>` detail listing.
+fn registered_uri(listing: &str) -> Option<&str> {
+    listing.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        let value = value.trim();
+        (key.trim() == "URI" && !value.is_empty()).then_some(value)
+    })
+}
+
+/// Whether two repo URLs match once userinfo and a trailing `/` are dropped.
+fn same_repo_url(a: &str, b: &str) -> bool {
+    fn bare(url: &str) -> String {
+        let bare = match url.split_once("://") {
+            Some((scheme, rest)) => {
+                let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+                let (authority, tail) = rest.split_at(end);
+                let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+                format!("{scheme}://{host}{tail}")
+            }
+            None => url.to_owned(),
+        };
+        bare.strip_suffix('/')
+            .map_or_else(|| bare.clone(), str::to_owned)
+    }
+    bare(a) == bare(b)
 }
 
 /// Formats the last exit code for a log line: the numeric code, or `?` when the
@@ -647,7 +703,7 @@ mod tests {
         }
     }
 
-    /// A kernel RRID's alias has the shared format, which carries no kind.
+    /// A kernel RRID's alias is the SLFO one; the add's URI check tells them apart.
     #[test]
     fn a_kernel_rrid_alias_keeps_the_shared_format() {
         let kernel: RequestReviewID = "SUSE:SLFO_Kernel:1.0:420".parse().unwrap();
@@ -859,7 +915,7 @@ mod tests {
         let (sles, repos) = sles_repos();
         let ar_cmd =
             "zypper ar 'issue-SLES:15-SP5:p=1:2' https://example/repo 'issue-SLES:15-SP5:p=1:2'";
-        let lr_cmd = "zypper -n lr 'issue-SLES:15-SP5:p=1:2'";
+        let lr_cmd = "LC_ALL=C zypper -n lr 'issue-SLES:15-SP5:p=1:2'";
         let conn = MockConnection::new("h1")
             .with_response(ar_cmd, CommandLog::new(ar_cmd, "", "boom", 4, 0))
             .with_response(lr_cmd, CommandLog::new(lr_cmd, "", "not found", 3, 0));
@@ -869,7 +925,8 @@ mod tests {
         assert_eq!(t.leftovers().test_repos, TestRepos::NotAdded);
     }
 
-    /// The add collided with an alias already registered, so it is there.
+    /// The add collided with an alias already registered to the added URL, so it
+    /// is taken as there.
     #[tokio::test]
     async fn an_add_that_collided_with_a_registered_alias_records_it() {
         use mtui_types::hostlog::CommandLog;
@@ -877,14 +934,44 @@ mod tests {
         let (sles, repos) = sles_repos();
         let ar_cmd =
             "zypper ar 'issue-SLES:15-SP5:p=1:2' https://example/repo 'issue-SLES:15-SP5:p=1:2'";
-        let lr_cmd = "zypper -n lr 'issue-SLES:15-SP5:p=1:2'";
+        let lr_cmd = "LC_ALL=C zypper -n lr 'issue-SLES:15-SP5:p=1:2'";
         let conn = MockConnection::new("h1")
             .with_response(ar_cmd, CommandLog::new(ar_cmd, "", "exists", 4, 0))
-            .with_response(lr_cmd, CommandLog::new(lr_cmd, "issue-SLES", "", 0, 0));
+            .with_response(
+                lr_cmd,
+                CommandLog::new(lr_cmd, lr_listing("https://example/repo"), "", 0, 0),
+            );
         let mut t = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
         t.set_system(system_of(sles, &[]), false);
         t.repo_manager().run_zypper("ar", &repos, &rrid()).await;
         assert_eq!(t.leftovers().test_repos, TestRepos::Configured);
+    }
+
+    /// A listing that shows no URI cannot prove the alias holds this update's repo.
+    #[tokio::test]
+    async fn an_add_whose_probe_lists_no_uri_fails() {
+        use mtui_types::hostlog::CommandLog;
+
+        let (sles, repos) = sles_repos();
+        let ar_cmd =
+            "zypper ar 'issue-SLES:15-SP5:p=1:2' https://example/repo 'issue-SLES:15-SP5:p=1:2'";
+        let lr_cmd = "LC_ALL=C zypper -n lr 'issue-SLES:15-SP5:p=1:2'";
+        let conn = MockConnection::new("h1")
+            .with_response(ar_cmd, CommandLog::new(ar_cmd, "", "exists", 4, 0))
+            .with_response(
+                lr_cmd,
+                CommandLog::new(lr_cmd, "Alias : issue-SLES:15-SP5:p=1:2\n", "", 0, 0),
+            );
+        let mut t = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+        t.set_system(system_of(sles, &[]), false);
+        t.repo_manager().run_zypper("ar", &repos, &rrid()).await;
+        assert_eq!(
+            t.last_repo(),
+            Some(&Err(RepoFailure::Add {
+                alias: "issue-SLES:15-SP5:p=1:2".to_owned()
+            }))
+        );
+        assert_eq!(t.leftovers().test_repos, TestRepos::NotAdded);
     }
 
     #[tokio::test]
@@ -1270,13 +1357,16 @@ mod tests {
         let sles = product("SLES", "15-SP5");
         let ar_cmd =
             "zypper ar 'issue-SLES:15-SP5:p=1:2' https://example/repo 'issue-SLES:15-SP5:p=1:2'";
-        let lr_cmd = "zypper -n lr 'issue-SLES:15-SP5:p=1:2'";
+        let lr_cmd = "LC_ALL=C zypper -n lr 'issue-SLES:15-SP5:p=1:2'";
         let conn = MockConnection::new("host1.example.com")
             .with_response(
                 ar_cmd,
                 CommandLog::new(ar_cmd, "", "Repository already exists.", 4, 0),
             )
-            .with_response(lr_cmd, CommandLog::new(lr_cmd, "some repo info", "", 0, 0));
+            .with_response(
+                lr_cmd,
+                CommandLog::new(lr_cmd, lr_listing("https://example/repo"), "", 0, 0),
+            );
         let handle = conn.clone();
         let mut t =
             Target::with_connection("host1.example.com", TargetState::Enabled, Box::new(conn));
@@ -1294,6 +1384,109 @@ mod tests {
         );
     }
 
+    /// What `zypper -n lr <alias>` prints for a registered alias.
+    fn lr_listing(uri: &str) -> String {
+        format!(
+            "Alias          : issue-SLES:15-SP5:p=1:2\n\
+             Name           : issue-SLES:15-SP5:p=1:2\n\
+             URI            : {uri}\n\
+             Enabled        : Yes\n"
+        )
+    }
+
+    /// Runs an `ar` whose add collides and whose probe lists `registered` under
+    /// the alias, for an update repo of `url`.
+    async fn add_colliding_with(url: &str, registered: &str) -> Target {
+        use mtui_types::hostlog::CommandLog;
+
+        let sles = product("SLES", "15-SP5");
+        let ar_cmd = format!(
+            "zypper ar 'issue-SLES:15-SP5:p=1:2' {} 'issue-SLES:15-SP5:p=1:2'",
+            quote_args(&[url])
+        );
+        let lr_cmd = "LC_ALL=C zypper -n lr 'issue-SLES:15-SP5:p=1:2'";
+        let conn = MockConnection::new("host1.example.com")
+            .with_response(
+                ar_cmd.clone(),
+                CommandLog::new(&ar_cmd, "", "Repository already exists.", 4, 0),
+            )
+            .with_response(
+                lr_cmd,
+                CommandLog::new(lr_cmd, lr_listing(registered), "", 0, 0),
+            );
+        let mut t =
+            Target::with_connection("host1.example.com", TargetState::Enabled, Box::new(conn));
+        t.set_system(system_of(sles.clone(), &[]), false);
+        let repos = BTreeMap::from([(sles, url.to_owned())]);
+        t.repo_manager().run_zypper("ar", &repos, &rrid()).await;
+        t
+    }
+
+    /// `SUSE:SLFO:1.0:420` and `SUSE:SLFO_Kernel:1.0:420` share an alias, so an
+    /// alias holding another repository must not pass for this update's.
+    #[tokio::test]
+    async fn an_alias_registered_to_another_url_fails_the_add() {
+        let t = add_colliding_with(
+            "https://example/SLFO_Kernel/repo",
+            "https://example/SLFO/repo",
+        )
+        .await;
+
+        assert_eq!(
+            t.last_repo(),
+            Some(&Err(RepoFailure::Add {
+                alias: "issue-SLES:15-SP5:p=1:2".to_owned()
+            }))
+        );
+        assert_eq!(t.leftovers().test_repos, TestRepos::NotAdded);
+    }
+
+    /// The stored listing masks plain userinfo already; a `$` in the password
+    /// ends that text scan's authority early, so only the warning's own mask
+    /// hides it.
+    #[tokio::test]
+    async fn the_foreign_uri_in_the_warning_is_masked() {
+        use crate::target::test_support::capture_events;
+
+        for (registered, secret, userinfo) in [
+            ("https://u:secret@other/repo", "secret", "u:secret"),
+            ("https://u:se$cret@other/repo", "cret", "u:se"),
+        ] {
+            let events = capture_events(async {
+                add_colliding_with("https://example/repo", registered).await;
+            })
+            .await;
+
+            let warning = events
+                .lines()
+                .find(|l| l.contains("already registered to"))
+                .unwrap_or_else(|| panic!("no foreign-alias warning in {events:?}"));
+            assert!(warning.contains("issue-SLES:15-SP5:p=1:2"), "{warning}");
+            assert!(warning.contains("other/repo"), "{warning}");
+            assert!(!warning.contains(secret), "{warning}");
+            assert!(!warning.contains(userinfo), "{warning}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_alias_registered_to_the_same_url_modulo_userinfo_and_slash_is_benign() {
+        let t =
+            add_colliding_with("https://user:secret@example/repo", "https://example/repo/").await;
+
+        assert_eq!(t.last_repo(), Some(&Ok(RepoOutcome::Done)));
+        assert_eq!(t.leftovers().test_repos, TestRepos::Configured);
+    }
+
+    #[test]
+    fn registered_uri_reads_the_uri_line_only() {
+        assert_eq!(
+            registered_uri(&lr_listing("https://u:p@example/repo")),
+            Some("https://u:p@example/repo")
+        );
+        assert_eq!(registered_uri("Alias : x\nURI :\n"), None);
+        assert_eq!(registered_uri("some repo info"), None);
+    }
+
     #[tokio::test]
     async fn a_failed_add_of_a_missing_repo_is_a_failure() {
         use mtui_types::hostlog::CommandLog;
@@ -1303,7 +1496,7 @@ mod tests {
         let sles = product("SLES", "15-SP5");
         let ar_cmd =
             "zypper ar 'issue-SLES:15-SP5:p=1:2' https://example/repo 'issue-SLES:15-SP5:p=1:2'";
-        let lr_cmd = "zypper -n lr 'issue-SLES:15-SP5:p=1:2'";
+        let lr_cmd = "LC_ALL=C zypper -n lr 'issue-SLES:15-SP5:p=1:2'";
         let conn = MockConnection::new("host1.example.com")
             .with_response(
                 ar_cmd,
@@ -1361,7 +1554,7 @@ mod tests {
         let sles = product("SLES", "15-SP5");
         let ar_cmd =
             "zypper ar 'issue-SLES:15-SP5:p=1:2' https://example/repo 'issue-SLES:15-SP5:p=1:2'";
-        let lr_cmd = "zypper -n lr 'issue-SLES:15-SP5:p=1:2'";
+        let lr_cmd = "LC_ALL=C zypper -n lr 'issue-SLES:15-SP5:p=1:2'";
         let conn = MockConnection::new("host1.example.com")
             .with_response(
                 ar_cmd,
