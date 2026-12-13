@@ -502,6 +502,10 @@ verifies, so its entry stays until it ages out or a later `update` of a shared
 package replaces it. A `downgrade` row older than this rule settled its entry
 on dispatch.
 
+An `uninstall` likewise writes an `uninstall-sent` row once the command was
+sent, and its `uninstall` row only on a host whose check passed and that came
+back from its reboot, so a failed uninstall is not recorded as done.
+
 An `update` row records that the command was sent, not how it ended: a failed
 `update` still opens an entry. Nor can the row tell a dead session from a live
 one still testing on the host, so the line names the user and the time and

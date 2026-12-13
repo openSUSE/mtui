@@ -303,10 +303,12 @@ next actionable task before working on a subsystem.
   connect-time check (`target/history.rs`, which owns the row fields). A
   workflow row is `verb[:RRID]:packages` (`update`, `prepare`,
   `downgrade-sent` once a rollback is sent, `downgrade` only once it is
-  verified, `install`, `uninstall`); older releases read every row, and
-  `-e downgrade` matches both downgrade verbs. Snapshot-test each row's bytes
-  (`crates/mtui-hosts/tests/history_format.rs`). The append-only
-  primitive exists *for* this contract — do not collapse it into `sftp_write`.
+  verified, `install`, `uninstall-sent` once an uninstall is sent,
+  `uninstall` only once its check and reboot passed); older releases read
+  every row, and `-e downgrade` matches both downgrade verbs. Snapshot-test
+  each row's bytes (`crates/mtui-hosts/tests/history_format.rs`). The
+  append-only primitive exists *for* this contract — do not collapse it into
+  `sftp_write`.
 - **MCP tool names/schemas** — downstream LLM configs depend on them; snapshot the
   synthesised + slimmed schemas. Dropping a property takes two releases: the
   schema loses it at once, the call keeps accepting (and ignoring) it for one

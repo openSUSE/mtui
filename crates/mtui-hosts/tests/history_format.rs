@@ -30,6 +30,7 @@ async fn written_rows() -> String {
         op_fields(history::DOWNGRADE, Some(RRID), &two),
         op_fields(history::DOWNGRADE, None, &two),
         vec!["install".to_owned(), one.join(" ")],
+        op_fields(history::UNINSTALL_SENT, None, &one),
         vec!["uninstall".to_owned(), one.join(" ")],
     ] {
         t.add_history(&fields).await;
@@ -87,6 +88,11 @@ async fn older_releases_still_read_every_row() {
             "downgrade:pkg-a pkg-b".to_owned(),
         ]
     );
+    let installs: Vec<String> = released_list_history(&log, Some("install"))
+        .into_iter()
+        .map(|(_, event)| event)
+        .collect();
+    assert_eq!(installs, ["install:pkg-a"]);
 }
 
 /// The connect-time reader that shipped without `downgrade-sent`: it acts

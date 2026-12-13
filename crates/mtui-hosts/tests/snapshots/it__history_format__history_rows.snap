@@ -9,4 +9,5 @@ expression: written_rows().await
 <ts>:alice:downgrade:SUSE:Maintenance:1:2:pkg-a pkg-b
 <ts>:alice:downgrade:pkg-a pkg-b
 <ts>:alice:install:pkg-a
+<ts>:alice:uninstall-sent:pkg-a
 <ts>:alice:uninstall:pkg-a
