@@ -10,6 +10,11 @@ use super::sections::Section;
 use super::{escape_token, policy};
 use crate::sanitize::{POINTER_LIMIT, one_line};
 
+/// How to remove a refused control, on the REPL and on MCP.
+pub const REMEDY: &str = "remove it with the `edit` editor, or on MCP with report_field_write \
+     (report_section_write where that refuses the field, report_new_issue_write for a bug you \
+     filed)";
+
 /// Whether `c` is a C0 control report text may not hold: all but tab, LF, CR.
 #[must_use]
 pub fn is_refused(c: char) -> bool {
