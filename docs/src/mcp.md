@@ -1722,9 +1722,16 @@ whole log. `host_time` is logged-command busy time in whole seconds, floored
 per entry; a timed-out entry counts its wait, since the host was held, while
 SFTP transfers, boot-id probes and connects are not counted. Phase judgment
 calls: `run` is test even for a setup command, `install` is install while
-`uninstall` is cleanup, and `set_repo --remove` stays install. The reference
-is in the text output. A null exit with `timed_out` is a timeout whose
-runtime is the wait; without it, a transport failure. A reply that would
+`uninstall` is cleanup, and `set_repo --remove` stays install. The `reboot`
+phase counts only an explicit `reboot` command: the transactional reboot
+after `prepare`, `install`, `update`, `downgrade` or `uninstall` (every reboot
+on SLE Micro) and the rollback inside a failed `update` count with that
+command, under install, update or cleanup, so `reboot: 0` does not mean the
+host spent no time rebooting. The reference is in the text output. A null exit with `timed_out`
+is a timeout whose runtime is the wait; without it, a transport failure. On a
+reboot entry a null exit means the reboot was not confirmed: it could not be
+sent, the host never reconnected, or it came back with an unchanged boot id.
+A reply that would
 pass `[mcp] max_output_bytes` stays valid JSON: it keeps `host_time` and the
 entries that fit and adds `truncated: true` and `next`, the `{host, offset}`
 each cut host resumes at with `-t`/`--offset`. Narrow a large log with
