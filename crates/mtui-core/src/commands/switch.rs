@@ -161,23 +161,24 @@ mod tests {
         );
     }
 
-    /// After `switch` the pointer names the new report while the guard still
-    /// holds the old one. Mutation caught: the driver saving under the moved
-    /// pointer, which writes the old report's log as the new one's.
+    /// Both reports' hosts ran something, so any save after `switch` writes a
+    /// file. Mutation caught: the driver saving the moved pointer's
+    /// `SUSE:Maintenance:2:2` instead of the dispatched `target_rrid`.
     #[tokio::test]
     async fn switch_through_run_keeps_each_log_under_its_own_template() {
         let store = tempfile::tempdir().unwrap();
         let (mut session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
         session.targets_mut().run("true").await;
-        session
-            .templates
-            .add(fake_report("SUSE:Maintenance:2:2", &["h1"], "ok"));
+        let mut other = fake_report("SUSE:Maintenance:2:2", &["h2"], "ok");
+        other.base_mut().targets.run("true").await;
+        assert!(!other.base().targets.get("h2").unwrap().out().is_empty());
+        session.templates.add(other);
         session.config.command_log_dir = Some(store.path().to_path_buf());
         let args = matches(&Switch, &["SUSE:Maintenance:2:2"]);
         Switch.run(&mut session, &args).await.unwrap();
         assert!(
             !store.path().join("SUSE:Maintenance:2:2.jsonl").exists(),
-            "the old report's log was written as the new one's"
+            "a log was saved under the moved pointer"
         );
     }
 
