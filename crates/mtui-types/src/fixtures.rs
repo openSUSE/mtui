@@ -19,6 +19,20 @@ pub const MAINTENANCE_ADDON: &str =
     include_str!("../tests/fixtures/document/maintenance_addon.json");
 /// SLFO/Gitea update document.
 pub const SLFO_GITEA: &str = include_str!("../tests/fixtures/document/slfo_gitea.json");
+/// [`SLFO_GITEA`] recast as `SUSE:SLFO_Kernel:1.0:420`, pull request 420 of
+/// `products/SLFO_Kernel`, by substitution: no kernel document is captured.
+#[must_use]
+pub fn slfo_kernel_gitea() -> String {
+    SLFO_GITEA
+        .replace(
+            r#""id":"SUSE:SLFO:1.2:7819""#,
+            r#""id":"SUSE:SLFO_Kernel:1.0:420""#,
+        )
+        .replace(
+            r"products\/SLFO\/pulls\/7819",
+            r"products\/SLFO_Kernel\/pulls\/420",
+        )
+}
 /// Maintenance-request document with an openQA L3 `testing` block.
 pub const MAINTENANCE_OPENQA_L3: &str =
     include_str!("../tests/fixtures/document/maintenance_openqa_l3.json");

@@ -304,7 +304,8 @@ impl From<RequestKind> for DocumentKind {
     fn from(kind: RequestKind) -> Self {
         match kind {
             RequestKind::Maintenance => Self::Maintenance,
-            RequestKind::Slfo => Self::Slfo,
+            // The schema's `kind` enum is closed: a kernel document is `slfo`.
+            RequestKind::Slfo | RequestKind::SlfoKernel => Self::Slfo,
             RequestKind::Pi => Self::Pi,
         }
     }
@@ -619,6 +620,32 @@ mod tests {
             assert_eq!(RequestKind::from(kind), req);
             assert_eq!(DocumentKind::from(req), kind);
         }
+    }
+
+    /// The derived kernel document is the form TeReGen is asked to serve.
+    #[test]
+    fn the_derived_kernel_document_is_an_slfo_gitea_pull_request() {
+        let doc: ReportDocument = crate::fixtures::slfo_kernel_gitea().parse().unwrap();
+        assert_eq!(doc.id, "SUSE:SLFO_Kernel:1.0:420");
+        assert_eq!(doc.kind, DocumentKind::Slfo);
+        assert_eq!(UpdateSource::from(doc.workflow), UpdateSource::Git);
+        let origin = &doc.update.origin;
+        assert_eq!(
+            origin.api.as_deref(),
+            Some("https://src.suse.de/api/v1/repos/products/SLFO_Kernel/pulls/420")
+        );
+        assert_eq!(
+            origin.pull_request.as_deref(),
+            Some("https://src.suse.de/products/SLFO_Kernel/pulls/420")
+        );
+    }
+
+    #[test]
+    fn slfo_kernel_request_kind_maps_one_way_to_slfo_document_kind() {
+        assert_eq!(
+            DocumentKind::from(RequestKind::SlfoKernel),
+            DocumentKind::Slfo
+        );
     }
 
     #[test]

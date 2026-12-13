@@ -52,6 +52,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   are not a prepare. A block of a host this session's protocol compared
   is judged from the protocol, as before; one there whose seal broke is
   only its `log-mismatch`.
+- RRIDs of the form `SUSE:SLFO_Kernel:<x.y>:<pr>` (short kind `K`, as in
+  `S:K:1.0:420`) name a pull request of the `products/SLFO_Kernel` Gitea
+  repository; `<x.y>` is its base branch `slfo-kernel-<x.y>`. They load,
+  and assign/unassign/approve/reject/comment/show_diff/review_state and the
+  openQA and QEM Dashboard lookups treat them as SLFO pull requests, on the
+  pull request the report document names. review_state fails a row whose
+  base branch is not slfo-kernel-<x.y>. checkers has no results for them.
+  TeReGen has to serve the report document: until it does, load_template
+  relays its refusal, and review_state takes the pull request URL (#1085).
+  **MCP schema note:** no property changes; review_state's descriptions
+  mention the new form.
 - `openqa_jobs --summary` prints, instead of the job rows, one line per
   result with its count and every job id, e.g. `failed (9): 101, 102, …`,
   and a `still pending` line, so a count and the ids it names come from one

@@ -130,4 +130,7 @@ implementation detail. The `crates/*/tests/` fixtures are the authority.
   The RRID's shape cannot tell an IBS request number from a Gitea PR number.
   `mtui_types::UpdateSource` is `Git` when the report document's `workflow` is
   `gitea`, `Obs` otherwise, resolved once at load. Every SLFO update is a Gitea
-  PR, so a `kind: slfo` document with `workflow: obs` is refused at load.
+  PR, so a `kind: slfo` document with `workflow: obs` is refused at load. Both
+  SLFO kinds (`SLFO`, `SLFO_Kernel`) are Gitea PRs; an `SLFO_Kernel` document
+  still has `kind: slfo` (the schema's `kind` enum is closed), and the
+  repository is the one the document's PR URL names, not a per-kind setting.

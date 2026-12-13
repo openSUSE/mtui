@@ -647,6 +647,15 @@ mod tests {
         }
     }
 
+    /// A kernel RRID's alias has the shared format, which carries no kind.
+    #[test]
+    fn a_kernel_rrid_alias_keeps_the_shared_format() {
+        let kernel: RequestReviewID = "SUSE:SLFO_Kernel:1.0:420".parse().unwrap();
+        let alias = issue_alias(&product("SLES", "16.0"), &kernel);
+        assert_eq!(alias, "issue-SLES:16.0:p=1.0:420");
+        assert!(is_issue_alias(&alias));
+    }
+
     #[tokio::test]
     async fn ar_alias_is_byte_identical_to_contract() {
         let sles = product("SLES", "15-SP5");

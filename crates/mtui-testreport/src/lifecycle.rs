@@ -54,12 +54,12 @@ impl UpdateKind {
 
 /// Selects the concrete [`TestReport`] implementation for an RRID kind.
 ///
-/// SLFO → [`SlReport`], PI → [`PiReport`], everything else (Maintenance) →
-/// [`ObsReport`].
+/// SLFO and SLFO_Kernel → [`SlReport`], PI → [`PiReport`], everything else
+/// (Maintenance) → [`ObsReport`].
 #[must_use]
 fn tr_factory(update: &UpdateID, config: Config) -> Box<dyn TestReport + Send + Sync> {
     match update.id.kind {
-        RequestKind::Slfo => Box::new(SlReport::new(config)),
+        RequestKind::Slfo | RequestKind::SlfoKernel => Box::new(SlReport::new(config)),
         RequestKind::Pi => Box::new(PiReport::new(config)),
         RequestKind::Maintenance => Box::new(ObsReport::new(config)),
     }
@@ -728,6 +728,26 @@ mod ingest_tests {
                 "issues": {{}}, "testing": {{}}
             }}"#
         )
+    }
+
+    /// Both SLFO kinds load as an SL report: with no explicit repositories
+    /// it derives the update repos from the git repository, which neither the
+    /// OBS nor the PI report reads.
+    #[test]
+    fn a_kernel_rrid_selects_the_sl_report() {
+        for (rrid, derives) in [
+            ("SUSE:SLFO_Kernel:1.0:420", true),
+            ("SUSE:SLFO:1.2:7", true),
+            ("SUSE:Maintenance:1:2", false),
+            ("SUSE:PI:1:2", false),
+        ] {
+            let mut report = tr_factory(&UpdateID::parse(rrid).unwrap(), Config::default());
+            report.base_mut().repository = "https://example.com".to_owned();
+            report.base_mut().products = vec!["SLES 15 (x86_64)".to_owned()];
+            assert_eq!(!report.update_repos_parser().is_empty(), derives, "{rrid}");
+            let set_repo = report.as_set_repo().expect(rrid);
+            assert!(set_repo.composition().is_some(), "{rrid}");
+        }
     }
 
     #[test]

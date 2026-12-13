@@ -653,10 +653,10 @@ impl EmbargoFilter {
 
 /// The embargo state of one queue row. A queue row names no workflow, so the
 /// RRID kind stands in, as for the OBS-backed fields: a Maintenance id is an
-/// OBS incident, an SLFO review id a Gitea pull request. An SLFO row's `url`
-/// names its repository when it is on the trusted Gitea origin `gitea_url`
-/// and is the pull request of the row's review id; otherwise the pairing must
-/// share a package with the row's `srcrpms`.
+/// OBS incident, an SLFO or SLFO_Kernel review id a Gitea pull request. Such
+/// a row's `url` names its repository when it is on the trusted Gitea origin
+/// `gitea_url` and is the pull request of the row's review id; otherwise the
+/// pairing must share a package with the row's `srcrpms`.
 fn row_embargo(row: &Value, list: Result<&IncidentList, &String>, gitea_url: &str) -> Embargo {
     let list = match list {
         Ok(list) => list,
@@ -671,7 +671,7 @@ fn row_embargo(row: &Value, list: Result<&IncidentList, &String>, gitea_url: &st
     };
     let source = match rrid.kind {
         RequestKind::Maintenance => UpdateSource::Obs,
-        RequestKind::Slfo => UpdateSource::Git,
+        RequestKind::Slfo | RequestKind::SlfoKernel => UpdateSource::Git,
         RequestKind::Pi => return Embargo::Unknown(EmbargoUnknown::Unpairable),
     };
     let srcrpms: Vec<String> = row
@@ -1365,10 +1365,11 @@ fn inject_extras(row: &mut Value, extras: &qam::RequestExtras) {
 
 /// Whether a queue row's RRID names an OBS request: classic Maintenance and
 /// PI review ids are OBS request ids (every backend command reads them as
-/// `request/{review_id}`), while SLFO review ids are Gitea PR numbers — every
-/// SLFO update is a Gitea PR (`docs/src/architecture.md`), and the RRID's
-/// shape cannot tell the two apart. An OBS read of a PR number would serve an
-/// unrelated request, so unknown future kinds fail closed to `false`.
+/// `request/{review_id}`), while SLFO and SLFO_Kernel review ids are Gitea PR
+/// numbers — every such update is a Gitea PR (`docs/src/architecture.md`),
+/// and the RRID's shape cannot tell the two apart. An OBS read of a PR number
+/// would serve an unrelated request, so unknown future kinds fail closed to
+/// `false`.
 fn obs_addressable(rrid: &RequestReviewID) -> bool {
     matches!(rrid.kind, RequestKind::Maintenance | RequestKind::Pi)
 }
@@ -3006,6 +3007,13 @@ mod tests {
         assert_eq!(obs_gets(&obs, "/comments/request/9").await, 0);
     }
 
+    /// A kernel review id is a pull request number, never an OBS request id.
+    #[test]
+    fn a_kernel_rrid_is_not_obs_addressable() {
+        let kernel = RequestReviewID::parse("SUSE:SLFO_Kernel:1.0:420").unwrap();
+        assert!(!obs_addressable(&kernel));
+    }
+
     #[tokio::test]
     #[serial_test::serial(osc_config_env)]
     async fn obs_fallback_not_hit_when_unrequested() {
@@ -4259,6 +4267,25 @@ mod embargo_tests {
             pairs(&[(GIT_NO, "no"), (YES, "yes")]),
             "{out}"
         );
+    }
+
+    /// A kernel row pairs as a git update, on its own repository's entry,
+    /// past the SLFO entry of the same number.
+    #[tokio::test]
+    async fn a_kernel_row_pairs_on_the_kernel_repository() {
+        let kernel = "SUSE:SLFO_Kernel:1.0:420";
+        let row = json!({"id": kernel, "priority": 1, "status": "testing",
+                         "url": "https://src.example.com/products/SLFO_Kernel/pulls/420",
+                         "srcrpms": ["unrelated"]});
+        let out = states_for(
+            vec![row],
+            json!([
+                incident(420, "products/SLFO", "git", Some(json!(true))),
+                incident(420, "products/SLFO_Kernel", "git", Some(json!(false))),
+            ]),
+        )
+        .await;
+        assert_eq!(field_states(&out), pairs(&[(kernel, "no")]), "{out}");
     }
 
     /// Guard on the fallback: a `url` on the trusted origin that is not a pull

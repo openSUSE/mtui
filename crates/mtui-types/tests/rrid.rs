@@ -19,6 +19,10 @@ fn valid_rrids_parse() {
         ("SUSE:S:{m}:{r}", "1.1", "42"),
         ("SUSE:SLFO:{m}:{r}", "1.1", "42"),
         ("S:SLFO:{m}:{r}", "1.1", "42"),
+        ("S:K:{m}:{r}", "1.1", "42"),
+        ("SUSE:K:{m}:{r}", "1.1", "42"),
+        ("SUSE:SLFO_Kernel:{m}:{r}", "1.1", "42"),
+        ("S:SLFO_Kernel:{m}:{r}", "1.1", "42"),
     ];
 
     for (template, mid, rid) in cases {
@@ -30,7 +34,7 @@ fn valid_rrids_parse() {
         assert_eq!(rrid.project, "SUSE", "project for {input:?}");
         assert_eq!(rrid.review_id, 42, "review_id for {input:?}");
 
-        if rrid.kind == RequestKind::Slfo {
+        if rrid.kind.is_gitea_pull() {
             // SLFO keeps the maintenance_id as the "1.1" string.
             assert_eq!(
                 rrid.maintenance_id, "1.1",
@@ -74,6 +78,42 @@ fn component_parse_errors() {
         assert!(
             matches!(err, RridParseError::ComponentParse { .. }),
             "expected ComponentParse for {input:?}, got {err:?}"
+        );
+    }
+}
+
+/// The kernel kind parses from its long form and its `K` alias, and renders
+/// in the long form, distinct from the SLFO RRID with the same numbers.
+#[test]
+fn slfo_kernel_kind_parses_and_renders_long() {
+    for input in ["S:K:1.0:420", "SUSE:SLFO_Kernel:1.0:420"] {
+        let rrid = RequestReviewID::parse(input).unwrap();
+        assert_eq!(rrid.kind, RequestKind::SlfoKernel, "{input}");
+        assert_eq!(rrid.maintenance_id, "1.0");
+        assert_eq!(rrid.review_id, 420);
+        assert_eq!(rrid.to_string(), "SUSE:SLFO_Kernel:1.0:420");
+    }
+    assert_ne!(
+        RequestReviewID::parse("S:K:1.0:420").unwrap(),
+        RequestReviewID::parse("SUSE:SLFO:1.0:420").unwrap()
+    );
+}
+
+/// An unknown kind names every accepted kind token; the kernel kind is
+/// case- and spelling-sensitive.
+#[test]
+fn unknown_kind_lists_every_kind() {
+    for (input, got) in [
+        ("SUSE:slfo_kernel:1.0:420", "slfo_kernel"),
+        ("SUSE:SLFO-Kernel:1.0:420", "SLFO-Kernel"),
+    ] {
+        let err = RequestReviewID::parse(input).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "OBS Request Review ID: Failed to parse 2. component. Expected one of SLFO, \
+                 S, SLFO_Kernel, K, Maintenance, M, PI, P. Got: {got:?}"
+            )
         );
     }
 }

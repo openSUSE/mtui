@@ -70,7 +70,9 @@ impl Command for ReviewState {
              approved with no decision comment is approved here but still open to approve, and \
              assign's review-requested guard reads the requested reviewers. BASE is the pull \
              request's base branch as Gitea names it; for an SLFO RRID it must be \
-             slfo-<codestream> (slfo-1.2 for SUSE:SLFO:1.2:<n>), or the row fails.",
+             slfo-<codestream> (slfo-1.2 for SUSE:SLFO:1.2:<n>), for an SLFO_Kernel RRID \
+             slfo-kernel-<codestream> (slfo-kernel-1.0 for SUSE:SLFO_Kernel:1.0:<n>), or \
+             the row fails.",
         )
         .arg(
             Arg::new("update")
@@ -80,8 +82,8 @@ impl Command for ReviewState {
                 .value_name("RRID|PR-URL")
                 .help(
                     "an RRID (long or short form) or a Gitea pull request URL; repeatable. An \
-                     SLFO RRID's pull request is the one its published document names; a pull \
-                     request URL names no RRID, so its template column is n/a",
+                     SLFO or SLFO_Kernel RRID's pull request is the one its published document \
+                     names; a pull request URL names no RRID, so its template column is n/a",
                 ),
         )
         .arg(
@@ -932,6 +934,115 @@ mod tests {
                 "{field}"
             );
         }
+    }
+
+    const KERNEL: &str = "SUSE:SLFO_Kernel:1.0:420";
+    const KERNEL_PR: &str = "/api/v1/repos/products/SLFO_Kernel/pulls/420";
+
+    /// The kernel pull request on `base`, its reviews and comments, and the
+    /// derived kernel document naming it.
+    async fn mount_kernel(server: &MockServer, base: &str) {
+        let doc = mtui_types::fixtures::slfo_kernel_gitea()
+            .replace(r"https:\/\/src.suse.de", &server.uri());
+        let commit = serde_json::from_str::<Value>(&doc).unwrap()["update"]["origin"]["commit"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        get(
+            server,
+            KERNEL_PR,
+            ok(
+                json!({"state": "open", "created_at": ts(1), "head": {"sha": commit},
+                      "base": {"ref": base}}),
+            ),
+        )
+        .await;
+        get(server, &format!("{KERNEL_PR}/reviews"), ok(json!([]))).await;
+        get(
+            server,
+            "/api/v1/repos/products/SLFO_Kernel/issues/420/comments",
+            ok(json!([])),
+        )
+        .await;
+        mount_template(server, KERNEL).await;
+        get(
+            server,
+            &format!("/v2/reports/{KERNEL}"),
+            ResponseTemplate::new(200).set_body_string(doc),
+        )
+        .await;
+    }
+
+    /// No request of a kernel row may reach OBS, nor the SLFO repository.
+    async fn assert_only_kernel_reads(server: &MockServer) {
+        let seen = requests(server).await;
+        assert!(
+            seen.iter().all(|(_, p)| !p.starts_with("/request")
+                && !p.starts_with("/api/v1/repos/products/SLFO/")),
+            "{seen:?}"
+        );
+    }
+
+    /// A kernel row reads the pull request its document names, on its
+    /// `slfo-kernel-<x.y>` branch.
+    #[tokio::test]
+    async fn a_kernel_row_reads_its_kernel_pull_request() {
+        let server = MockServer::start().await;
+        mount_kernel(&server, "slfo-kernel-1.0").await;
+        let (mut session, buf) = session_for(&server);
+        run(&mut session, &["S:K:1.0:420", "--json"]).await.unwrap();
+        let out = json_out(&buf);
+        assert_eq!(out["failed"], json!([]));
+        assert_eq!(out["rows"][0]["update"], json!("S:K:1.0:420"));
+        assert_eq!(
+            out["rows"][0]["workflow"],
+            json!({"status": "known", "value": "gitea"})
+        );
+        assert_eq!(
+            out["rows"][0]["base"],
+            json!({"status": "known", "value": "slfo-kernel-1.0"})
+        );
+        assert_only_kernel_reads(&server).await;
+    }
+
+    /// The SLFO branch of the same codestream is another queue's.
+    #[tokio::test]
+    async fn a_kernel_row_on_the_slfo_branch_fails() {
+        let server = MockServer::start().await;
+        mount_kernel(&server, "slfo-1.0").await;
+        let (mut session, buf) = session_for(&server);
+        run(&mut session, &[KERNEL, "--json"]).await.unwrap_err();
+        assert_eq!(
+            json_out(&buf)["failed"],
+            json!([{"update": KERNEL, "source": "gitea",
+                    "reason": "pull request 420's base branch is slfo-1.0, not slfo-kernel-1.0"}])
+        );
+    }
+
+    /// Until TeReGen serves the kernel id, the row asks for the pull request
+    /// URL and reads nothing else.
+    #[tokio::test]
+    async fn a_kernel_id_teregen_rejects_asks_for_the_pull_request_url() {
+        let server = MockServer::start().await;
+        mount_status(&server, KERNEL, json!({"minion_state": "finished"})).await;
+        get(
+            &server,
+            &format!("/v2/reports/{KERNEL}"),
+            ResponseTemplate::new(400).set_body_json(json!({"error": "invalid update id"})),
+        )
+        .await;
+        let (mut session, buf) = session_for(&server);
+        run(&mut session, &[KERNEL, "--json"]).await.unwrap_err();
+        let out = json_out(&buf);
+        let failed = out["failed"].as_array().unwrap();
+        assert!(
+            failed.iter().any(|f| f["source"] == "document"
+                && f["reason"].as_str().unwrap().ends_with(
+                    "without the published document there is no pull request to read: pass its URL"
+                )),
+            "{out}"
+        );
+        assert_only_kernel_reads(&server).await;
     }
 
     #[tokio::test]

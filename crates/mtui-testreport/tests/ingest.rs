@@ -50,7 +50,7 @@ fn pair_dir(rrid: &str) -> PathBuf {
 
 fn new_report(kind: RequestKind, config: Config) -> Box<dyn TestReport + Send + Sync> {
     match kind {
-        RequestKind::Slfo => Box::new(SlReport::new(config)),
+        RequestKind::Slfo | RequestKind::SlfoKernel => Box::new(SlReport::new(config)),
         RequestKind::Pi => panic!("no PI fixture in this pair set (see PROVENANCE.md)"),
         RequestKind::Maintenance => Box::new(ObsReport::new(config)),
     }
