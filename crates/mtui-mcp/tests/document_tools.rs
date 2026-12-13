@@ -4980,6 +4980,39 @@ async fn an_uncommitted_read_carries_no_revision() {
     }
 }
 
+/// Mutation caught: a reply cut whole to `content` drops `revision`, so an
+/// oversized read leaves the client nothing to pass as `if_revision`.
+#[tokio::test]
+async fn a_read_cut_to_the_budget_keeps_its_revision() {
+    let session = loaded_capped(100).await;
+    let (id, rev) = {
+        let guard = session.session().lock().await;
+        guard
+            .with_report(RRID, |r| {
+                let base = r.base();
+                let id = base.document.as_ref().expect("a document").id.clone();
+                (id, base.document_revision().unwrap().expect("a revision"))
+            })
+            .unwrap()
+    };
+
+    let reads = [
+        ("report_sections", json!({})),
+        ("report_section_read", json!({"section": "update"})),
+        ("report_issue_read", json!({})),
+    ];
+    for (tool, kwargs) in reads {
+        let out = call(&session, tool, kwargs.clone()).await;
+        assert!(
+            out["content"].is_string(),
+            "{tool} {kwargs}: not cut whole: {out}"
+        );
+        assert_eq!(out["truncated"], true, "{tool} {kwargs}");
+        assert_eq!(out["revision"], json!(rev), "{tool} {kwargs}: {out}");
+        assert_eq!(out["id"], json!(id), "{tool} {kwargs}");
+    }
+}
+
 /// Mutation caught: a revision counting writes rather than naming content.
 #[tokio::test]
 async fn the_revision_names_content_not_history() {

@@ -1873,7 +1873,8 @@ each cut host resumes at with `-t`/`--offset`. Narrow a large log with
   pointers) and a `note`. Read each elided field with `report_field_read`, and
   change part of one with `report_field_patch`. A stub sent back to `report_section_write` or `report_issue_write` is refused,
   naming its pointer. Only when no stub can make the reply fit is it cut into
-  `{ "truncated": true, "size", "content" }`.
+  `{ "truncated": true, "size", "content" }`, which keeps the reply's `id`
+  and `revision`.
 
 ### `report_section_write`
 
@@ -1910,7 +1911,8 @@ Replaces one tester section with `value`.
   (with `-t`, only the selected hosts' rows), `testing.openqa` and
   `people.testers`.
 - Optional `if_revision` refuses the write when the document changed since
-  that read; the reply then carries the new `revision`.
+  that read; the refusal names the current revision. A write that lands
+  replies with the new `revision`.
 - Returns `{ "id", "section", "dirty": true, "size", "revision" }`.
 - To set one field without sending the rest of its section back, such as
   `testing.regression.comment` next to the check rows `export` wrote, use
