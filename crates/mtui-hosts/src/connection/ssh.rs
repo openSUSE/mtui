@@ -417,6 +417,9 @@ pub struct SshConnection {
     /// [`invalidate_sftp_if_fatal`](Self::invalidate_sftp_if_fatal), so the next
     /// call re-handshakes rather than reusing a dead session.
     sftp: Option<Arc<RusshSftpSession>>,
+    /// The login's numeric uid, read once per SSH session for uploads. Cleared
+    /// wherever the session handle changes.
+    upload_uid: Option<u32>,
     /// Applied on the next [`establish`], so a connect and every reconnect
     /// agree on the same liveness behaviour.
     transport: TransportTimers,
@@ -539,6 +542,7 @@ impl SshConnection {
             reconnect_backoff_base: Duration::from_secs(10),
             reboot_poll: None,
             sftp: None,
+            upload_uid: None,
             transport,
         })
     }
@@ -709,14 +713,19 @@ impl SshConnection {
     /// The numeric id of the login, from a fixed `id -u`, for judging who owns
     /// the directories an upload passes through.
     async fn upload_uid(&mut self, remote: &Path) -> Result<u32> {
+        if let Some(uid) = self.upload_uid {
+            return Ok(uid);
+        }
         let log = self.run("id -u").await?;
-        safe_upload::parse_uid(log.exitcode, &log.stdout).map_err(|reason| {
+        let uid = safe_upload::parse_uid(log.exitcode, &log.stdout).map_err(|reason| {
             HostError::UploadRefused {
                 host: self.hostname.clone(),
                 path: remote.display().to_string(),
                 reason,
             }
-        })
+        })?;
+        self.upload_uid = Some(uid);
+        Ok(uid)
     }
 
     /// Drops the cached SFTP subsystem so the next [`sftp`](Self::sftp) call
@@ -1549,6 +1558,7 @@ impl Connection for SshConnection {
             reconnect_backoff_base: self.reconnect_backoff_base,
             reboot_poll: self.reboot_poll,
             sftp: None,
+            upload_uid: None,
             transport: self.transport,
         })
     }
@@ -1689,6 +1699,7 @@ impl Connection for SshConnection {
     async fn close(&mut self) -> Result<()> {
         // Dropping the last `Arc` ends russh-sftp's `run()` task.
         self.sftp = None;
+        self.upload_uid = None;
         if let Some(handle) = self.handle.take() {
             let _ = handle
                 .disconnect(russh::Disconnect::ByApplication, "", "")
@@ -1703,6 +1714,7 @@ impl Connection for SshConnection {
         }
         // A new SSH session invalidates any subsystem cached on the old one.
         self.sftp = None;
+        self.upload_uid = None;
         // The pre-sleep is gated on `backoff`: non-reboot callers pass
         // `(0, false)` and must fail fast on a dead link mid-command, so
         // only the reboot-recovery budget pays the wait.
@@ -2458,6 +2470,7 @@ mod tests {
             reconnect_backoff_base: Duration::from_secs(10),
             reboot_poll: None,
             sftp: None,
+            upload_uid: None,
             transport: TransportTimers::default(),
         };
         let s = format!("{conn:?}");
@@ -2493,6 +2506,7 @@ mod tests {
             reconnect_backoff_base: base,
             reboot_poll: None,
             sftp: None,
+            upload_uid: None,
             transport: TransportTimers::default(),
         }
     }

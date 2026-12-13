@@ -135,6 +135,10 @@ static EXEC_LOG: LazyLock<std::sync::Mutex<Vec<String>>> =
 /// assert exactly how many SFTP handshakes a sequence of client verbs caused.
 type SharedSubsystemCount = Arc<AtomicUsize>;
 
+/// Every `exec` request this one server received. Unlike [`EXEC_LOG`] it is not
+/// shared with the tests running in parallel.
+type SharedExecLog = Arc<std::sync::Mutex<Vec<String>>>;
+
 // ----------------------------------------------------------------------------
 // SSH server: exec + sftp subsystem.
 // ----------------------------------------------------------------------------
@@ -144,6 +148,7 @@ struct TestServer {
     fs: SharedFs,
     delay: SharedDelay,
     subsystem_count: SharedSubsystemCount,
+    exec_log: SharedExecLog,
 }
 
 impl russh::server::Server for TestServer {
@@ -154,6 +159,7 @@ impl russh::server::Server for TestServer {
             fs: self.fs.clone(),
             delay: self.delay.clone(),
             subsystem_count: self.subsystem_count.clone(),
+            exec_log: self.exec_log.clone(),
             channels: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(feature = "shell")]
             shell_channels: Arc::new(Mutex::new(std::collections::HashSet::new())),
@@ -165,6 +171,7 @@ struct TestSshSession {
     fs: SharedFs,
     delay: SharedDelay,
     subsystem_count: SharedSubsystemCount,
+    exec_log: SharedExecLog,
     channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
     /// Channels that requested an interactive shell, so `data` echoes keystrokes
     /// for shells only and leaves SFTP-subsystem data untouched.
@@ -202,6 +209,10 @@ impl russh::server::Handler for TestSshSession {
     ) -> Result<(), Self::Error> {
         let command = String::from_utf8_lossy(data).to_string();
         EXEC_LOG
+            .lock()
+            .expect("exec log lock")
+            .push(command.clone());
+        self.exec_log
             .lock()
             .expect("exec log lock")
             .push(command.clone());
@@ -805,6 +816,21 @@ async fn start_server_with_delay(fs: SharedFs) -> (u16, SharedDelay) {
 async fn start_server_with_delay_and_counter(
     fs: SharedFs,
 ) -> (u16, SharedDelay, SharedSubsystemCount) {
+    spawn_server(fs, SharedExecLog::default()).await
+}
+
+/// Like [`start_server`], additionally returning this server's own
+/// [`SharedExecLog`].
+async fn start_server_with_exec_log(fs: SharedFs) -> (u16, SharedExecLog) {
+    let exec_log = SharedExecLog::default();
+    let (port, ..) = spawn_server(fs, exec_log.clone()).await;
+    (port, exec_log)
+}
+
+async fn spawn_server(
+    fs: SharedFs,
+    exec_log: SharedExecLog,
+) -> (u16, SharedDelay, SharedSubsystemCount) {
     let delay: SharedDelay = Arc::new(Mutex::new(Duration::ZERO));
     let subsystem_count: SharedSubsystemCount = Arc::new(AtomicUsize::new(0));
     let config = Arc::new(russh::server::Config {
@@ -822,6 +848,7 @@ async fn start_server_with_delay_and_counter(
             fs,
             delay: server_delay,
             subsystem_count: server_count,
+            exec_log,
         };
         loop {
             let Ok((stream, addr)) = listener.accept().await else {
@@ -1186,6 +1213,68 @@ async fn sftp_put_stages_privately_and_publishes_with_posix_rename() {
     );
     assert!(state.files.keys().all(|k| !k.contains("/payload")));
     assert!(EXEC_LOG.lock().unwrap().iter().any(|c| c == "id -u"));
+}
+
+fn id_u_runs(log: &SharedExecLog) -> usize {
+    log.lock().unwrap().iter().filter(|c| *c == "id -u").count()
+}
+
+#[tokio::test]
+async fn sftp_put_runs_id_u_once_per_session() {
+    let fs = SharedFs::default();
+    let (port, exec_log) = start_server_with_exec_log(fs.clone()).await;
+    let mut conn = connect(port, CommandTimeout::from_secs(5)).await;
+    let dest = std::path::Path::new("/pub/upload.bin");
+
+    conn.sftp_put_bytes(b"ONE", dest).await.expect("first put");
+    conn.sftp_put_bytes(b"TWO", dest).await.expect("second put");
+    assert_eq!(id_u_runs(&exec_log), 1, "uid cached across uploads");
+    assert_eq!(
+        fs.lock()
+            .await
+            .files
+            .get("/pub/upload.bin")
+            .map(Vec::as_slice),
+        Some(&b"TWO"[..])
+    );
+
+    conn.close().await.expect("close");
+    conn.sftp_put_bytes(b"THREE", dest)
+        .await
+        .expect("put on a new session");
+    assert_eq!(id_u_runs(&exec_log), 2, "a new session asks again");
+}
+
+/// A link that drops without `close()` is replaced by `reconnect`, which must
+/// forget the uid on its own.
+#[tokio::test]
+async fn sftp_put_asks_for_the_uid_again_after_the_link_drops() {
+    let fs = SharedFs::default();
+    let (port, exec_log) = start_server_with_exec_log(fs.clone()).await;
+    let mut conn = connect(port, CommandTimeout::from_secs(5)).await;
+    let dest = std::path::Path::new("/pub/upload.bin");
+    conn.sftp_put_bytes(b"ONE", dest).await.expect("first put");
+    assert_eq!(id_u_runs(&exec_log), 1);
+
+    let (server, _) = fs.lock().await.sftp_channel.clone().expect("sftp opened");
+    server
+        .disconnect(
+            russh::Disconnect::ByApplication,
+            String::new(),
+            String::new(),
+        )
+        .await
+        .expect("disconnect");
+    for _ in 0..500 {
+        if !conn.is_active() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!conn.is_active(), "the server dropped the link");
+
+    conn.sftp_put_bytes(b"TWO", dest).await.expect("second put");
+    assert_eq!(id_u_runs(&exec_log), 2, "a replaced session asks again");
 }
 
 #[tokio::test]
