@@ -378,8 +378,9 @@ struct Resolved {
 ///
 /// Only `redial` is held across an `.await`, and for as long as a redial runs:
 /// after a reboot that is the whole reconnect budget, during which an operation
-/// on another handle waits its turn. Nothing runs lock operations during that
-/// window, so it is not worth a second dial path.
+/// on another handle waits its turn. The handles sharing a session belong to one
+/// target, whose reboot phases run no lock operations; the lease keeper is not
+/// one of them, it dials its own ([`clone_detached`](Connection::clone_detached)).
 #[derive(Default)]
 struct Shared {
     /// Never held across an `.await`.
@@ -708,6 +709,26 @@ impl SshConnection {
                 host: self.hostname.clone(),
                 reason: "sftp subsystem handshake timed out".to_owned(),
             })?
+    }
+
+    /// A copy of this connection's settings over `shared`, with no state of its
+    /// own beyond it.
+    fn clone_with(&self, shared: Arc<Shared>, owns_transport: bool) -> Self {
+        Self {
+            hostname: self.hostname.clone(),
+            resolved: self.resolved.clone(),
+            policy: self.policy,
+            timeout: self.timeout,
+            connect_timeout: self.connect_timeout,
+            shared,
+            owns_transport,
+            is_repl: self.is_repl,
+            timeout_prompt: self.timeout_prompt.clone(),
+            known_hosts: self.known_hosts.clone(),
+            reconnect_backoff_base: self.reconnect_backoff_base,
+            reboot_poll: self.reboot_poll,
+            transport: self.transport,
+        }
     }
 
     /// Fails a non-owning handle's redial while the owner has the session parked.
@@ -1617,23 +1638,12 @@ impl Connection for SshConnection {
     }
 
     fn clone_box(&self) -> Box<dyn Connection> {
-        // The clone rides the SSH session of `self`, wherever either redials it;
-        // only its own settings (timeouts, prompt, reboot pacing) are copied.
-        Box::new(Self {
-            hostname: self.hostname.clone(),
-            resolved: self.resolved.clone(),
-            policy: self.policy,
-            timeout: self.timeout,
-            connect_timeout: self.connect_timeout,
-            shared: Arc::clone(&self.shared),
-            owns_transport: false,
-            is_repl: self.is_repl,
-            timeout_prompt: self.timeout_prompt.clone(),
-            known_hosts: self.known_hosts.clone(),
-            reconnect_backoff_base: self.reconnect_backoff_base,
-            reboot_poll: self.reboot_poll,
-            transport: self.transport,
-        })
+        // The clone rides the SSH session of `self`, wherever either redials it.
+        Box::new(self.clone_with(Arc::clone(&self.shared), false))
+    }
+
+    fn clone_detached(&self) -> Box<dyn Connection> {
+        Box::new(self.clone_with(Arc::default(), true))
     }
 
     async fn run(&mut self, command: &str) -> Result<CommandLog> {

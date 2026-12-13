@@ -271,7 +271,7 @@ impl LeaseKeeper {
         let slot = {
             let mut hosts = self.hosts();
             let slot = Arc::clone(hosts.entry(host.clone()).or_insert_with(|| {
-                let mut own = conn.clone_box();
+                let mut own = conn.clone_detached();
                 own.set_command_timeout(self.0.timing.command_timeout());
                 Arc::new(HostSlot {
                     host: host.clone(),
@@ -702,6 +702,18 @@ mod tests {
         );
         gate.notify_one();
         long.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_keeper_dials_a_transport_of_its_own() {
+        let conn = held("h1");
+        let k = keeper();
+        k.register(&conn, 1, op_reg()).await;
+        assert_eq!(
+            conn.detached_clones(),
+            1,
+            "not a clone sharing the target's session"
+        );
     }
 
     /// Lets the connection close the keeper spawned run.
