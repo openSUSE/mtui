@@ -952,6 +952,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- A command that timed out or failed on its host records the real wait, in
+  whole seconds, as its log entry's runtime instead of `0`, as the
+  `{{log:}}` footer reports it. `report_check`'s leftover-mark
+  check counts that wait as the first prepare or update's run, so a mark
+  taken while a timed-out update still ran no longer warns.
+
 - MCP: the report document tools' refusals no longer echo a caller's
   text raw or whole. A `pointer`, `issue_id`, `section`, `path` or
   `template` that is refused, the keys a section write is refused for,

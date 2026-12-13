@@ -1293,6 +1293,9 @@ impl Target {
         // The command may embed repository credentials: it runs as
         // given, but only this masked copy is logged or stored.
         let shown = sanitize_urls_in_text(command);
+        let dispatched = tokio::time::Instant::now();
+        // Whole seconds since dispatch, like the SSH path's runtime.
+        let waited = || i64::try_from(dispatched.elapsed().as_secs()).unwrap_or(i64::MAX);
         tracing::debug!(host = %self.hostname, command = %shown, "running");
         match self.connection.as_mut() {
             Some(conn) => match conn.run(command).await {
@@ -1301,7 +1304,7 @@ impl Target {
                     tracing::error!(
                         host = %self.hostname, command = %shown, "command timed out"
                     );
-                    CommandLog::new(shown, "", "", -1, 0).with_flags(false, true)
+                    CommandLog::new(shown, "", "", -1, waited()).with_flags(false, true)
                 }
                 Err(e) => {
                     tracing::error!(
@@ -1309,7 +1312,7 @@ impl Target {
                         error = %sanitize_urls_in_text(&e.to_string()),
                         "failed to run command"
                     );
-                    CommandLog::new(shown, "", "", -1, 0)
+                    CommandLog::new(shown, "", "", -1, waited())
                 }
             },
             None => {
@@ -1786,6 +1789,26 @@ mod tests {
         t.run("echo hi").await;
 
         assert_eq!(t.lastexit(), Some(-1));
+        assert_eq!(t.out()[0].runtime, 0, "nothing was dispatched to wait on");
+    }
+
+    /// A command that times out or fails records the wait as its runtime.
+    /// Mutation caught: either arm's `waited()` put back to `0`.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_run_records_the_wait_as_runtime() {
+        let delayed =
+            || MockConnection::new("h1").with_run_delay(std::time::Duration::from_secs(7));
+        for (conn, timed_out) in [
+            (delayed().with_timeout("c"), true),
+            (delayed().with_run_error("c"), false),
+        ] {
+            let mut t = enabled_with(conn);
+            t.run("c").await;
+            let entry = &t.out()[0];
+            assert_eq!(entry.runtime, 7, "timed out: {timed_out}");
+            assert_eq!(entry.timed_out, timed_out);
+            assert_eq!(t.lastexit(), Some(-1));
+        }
     }
 
     mod credential_masking {

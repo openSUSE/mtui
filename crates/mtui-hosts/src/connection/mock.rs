@@ -27,6 +27,9 @@ enum Outcome {
     /// Fail the run with a timeout for the command.
     #[cfg(test)]
     Timeout,
+    /// Fail the run with a non-timeout transport error for the command.
+    #[cfg(test)]
+    RunError,
 }
 
 /// An SFTP operation observed by a [`MockConnection`], recorded in order so
@@ -465,6 +468,14 @@ impl MockConnection {
     #[must_use]
     pub(crate) fn with_timeout(mut self, command: impl Into<String>) -> Self {
         self.responses.insert(command.into(), Outcome::Timeout);
+        self
+    }
+
+    /// Scripts `command` to fail with a non-timeout [`HostError::Transport`].
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_run_error(mut self, command: impl Into<String>) -> Self {
+        self.responses.insert(command.into(), Outcome::RunError);
         self
     }
 
@@ -1266,6 +1277,11 @@ impl Connection for MockConnection {
             #[cfg(test)]
             Outcome::Timeout => Err(HostError::Timeout {
                 command: command.to_owned(),
+            }),
+            #[cfg(test)]
+            Outcome::RunError => Err(HostError::Transport {
+                host: self.hostname.clone(),
+                reason: "mock transport error".to_owned(),
             }),
         }
     }
