@@ -3,6 +3,7 @@ template_dir = "/srv/b/templates"
 user = "bob"
 install_logs = "logs_b"
 ssl_verify = false
+keep_command_logs = false
 
 [connection]
 connection_timeout = 401

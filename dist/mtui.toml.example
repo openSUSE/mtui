@@ -22,6 +22,8 @@
 # TLS verification for outbound HTTP: a bool, a boolean spelling
 # ("yes"/"no"/"on"/"off"/...), or a path to a custom CA bundle.
 # ssl_verify = true
+# Keep command logs on disk under the data directory; false keeps them in memory only.
+# keep_command_logs = true
 
 [connection]
 # SSH per-command no-output timeout, in seconds. Does not bound the connect

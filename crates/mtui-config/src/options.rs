@@ -325,6 +325,7 @@ pub(crate) struct MtuiSection {
     pub user: Option<String>,
     pub install_logs: Option<PathBuf>,
     pub ssl_verify: Option<SslVerify>,
+    pub keep_command_logs: Option<bool>,
 }
 
 /// `[connection]` table.
@@ -533,6 +534,7 @@ impl RawConfig {
         take!(mtui, user);
         take!(mtui, install_logs);
         take!(mtui, ssl_verify);
+        take!(mtui, keep_command_logs);
         take!(connection, connection_timeout);
         take!(connection, connect_timeout);
         take!(connection, reboot_timeout);
@@ -617,6 +619,8 @@ pub struct Config {
     pub install_logs: PathBuf,
     /// TLS verification policy for outbound HTTP.
     pub ssl_verify: SslVerify,
+    /// Whether the binaries set [`command_log_dir`](Self::command_log_dir).
+    pub keep_command_logs: bool,
 
     // [connection]
     /// SSH per-command no-output timeout, in seconds; the connect handshake is
@@ -891,6 +895,7 @@ impl Default for Config {
                 .unwrap_or_else(|_| "unknown".to_owned()),
             install_logs: PathBuf::from("install_logs"),
             ssl_verify: SslVerify::Enabled,
+            keep_command_logs: true,
             connection_timeout: 300,
             connect_timeout: 60,
             reboot_timeout: 10,
@@ -1023,6 +1028,7 @@ impl Config {
                 None => d.install_logs,
             },
             ssl_verify: raw.mtui.ssl_verify.unwrap_or(d.ssl_verify),
+            keep_command_logs: raw.mtui.keep_command_logs.unwrap_or(d.keep_command_logs),
             connection_timeout: validated_positive!(
                 raw.connection.connection_timeout,
                 "connection_timeout",

@@ -96,6 +96,7 @@ Defaults below are the built-in values.
 | `user` | string | current login user | User attributed to this session (locks, logs). |
 | `install_logs` | relative dir name | `install_logs` | Sub-directory (single relative name, no separators) where install logs are written per update. |
 | `ssl_verify` | bool / string | `true` | TLS verification for outbound HTTP: a boolean, a boolean spelling (`yes`/`no`/`on`/`off`/…), or a path to a custom CA bundle. |
+| `keep_command_logs` | bool | `true` | Keep each command and its output in `command_logs/<RRID>.jsonl` under the data directory; `false` keeps the logs in memory only, so they end with the session. It must be the TOML boolean `false`: a bad value such as `"false"`, or a file that fails to parse, is logged at ERROR and leaves the logs kept on disk. |
 
 ### `[connection]`
 
@@ -375,6 +376,7 @@ oscrc.
 - Every command a host runs is kept with its output on disk, in
   `command_logs/<RRID>.jsonl` under the data directory, for 90 days after the
   file's last write, and only `scheme://user:pass@` URL userinfo is masked in it.
+  Set `[mtui] keep_command_logs = false` to keep the logs in memory only.
 
 ## Example
 

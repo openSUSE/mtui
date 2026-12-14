@@ -374,7 +374,8 @@ so `show_log`, `{{log:}}` references and `report_check` still answer for a
 host after `remove_host`, `unload`, `regenerate` or a restart. The files are
 private (mode 0600), never uploaded, and deleted once untouched for 90 days.
 Command output is stored there as the host printed it, for 90 days after the
-last write, with only `scheme://user:pass@` URL userinfo masked.
+last write, with only `scheme://user:pass@` URL userinfo masked. Set
+`keep_command_logs = false` under `[mtui]` to keep logs in memory only.
 
 ## What does Ctrl-C do?
 
