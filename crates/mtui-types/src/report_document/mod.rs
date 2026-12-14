@@ -463,6 +463,10 @@ fn collect_dropped(
 /// their typed `extra: BTreeMap<String, Value>` catch-all round-trips every
 /// key they see. Those keys are kept beside the typed document by
 /// [`Unmodelled`] and sent back on upload, so they are only a diagnostic. A
+/// list entry with no content twin in the re-serialised form is logged at
+/// `debug` too, by its own pointer or its unknown keys': those are not kept.
+/// Like the per-key lines, these are uncapped by design, one line per pointer:
+/// they exist only at `debug`, and a count would hide which entries to look at. A
 /// body that cannot be read whole is a `tracing::warn!`: its unmodelled keys
 /// are unknown and cannot be kept. Neither is a validation gate — the parsed
 /// document is returned unchanged.
@@ -486,14 +490,30 @@ pub fn parse_and_log_dropped_keys(raw: &str) -> Result<ReportDocument, DocumentE
         }
     };
     let round_tripped = serde_json::to_value(&doc).expect("ReportDocument always serializes");
-    for pointer in unmodelled::dropped_for_keep(&original, &round_tripped) {
+    log_dropped_keys(&original, &round_tripped);
+    Ok(doc)
+}
+
+fn log_dropped_keys(original: &Value, round_tripped: &Value) {
+    let (dropped, unmatched) = unmodelled::dropped_for_keep(original, round_tripped);
+    for pointer in dropped {
         tracing::debug!(
             pointer = %crate::sanitize::sanitize_log(&pointer, None),
             "report document: key not modelled by this mtui"
         );
     }
-    Ok(doc)
+    for pointer in unmatched {
+        tracing::debug!(
+            pointer = %crate::sanitize::one_line(&pointer, Some(crate::sanitize::POINTER_LIMIT)),
+            "report document: list entry has no content twin; any unmodelled keys under it \
+             are not kept"
+        );
+    }
 }
+
+#[cfg(test)]
+#[path = "../../tests/log_capture.rs"]
+mod log_capture;
 
 #[cfg(test)]
 mod tests {
@@ -928,5 +948,77 @@ mod tests {
             "\"issues\": {}, \"testing\": {\"openqa\": {}}",
         );
         assert!(!raw.parse::<ReportDocument>().unwrap().has_tester_content());
+    }
+
+    /// The logs for an item at `/people/testers/0` the round trip changed
+    /// beyond its unknown keys, so content pairing finds it no twin.
+    fn unpaired_tester_logs(item: Value) -> String {
+        let original = serde_json::json!({"people": {"testers": [item, {"name": "gone"}]}});
+        let round_tripped = serde_json::json!({"people": {"testers": [{"name": "other"}]}});
+        super::log_capture::capture_logs(|| log_dropped_keys(&original, &round_tripped))
+    }
+
+    #[test]
+    fn an_unpaired_list_entry_is_logged_at_debug() {
+        let logs = unpaired_tester_logs(serde_json::json!({"name": "t1", "zz": 1}));
+
+        let unmatched: Vec<&str> = logs
+            .lines()
+            .filter(|l| l.contains("no content twin"))
+            .collect();
+        assert_eq!(unmatched.len(), 2, "{logs}");
+        assert!(
+            unmatched
+                .iter()
+                .all(|l| l.starts_with("DEBUG ") && !l.contains("pointer=/people/testers/0 ")),
+            "{logs}"
+        );
+        assert!(
+            unmatched[0].contains("pointer=/people/testers/0/zz "),
+            "{logs}"
+        );
+        assert!(
+            unmatched[1].contains("pointer=/people/testers/1 "),
+            "{logs}"
+        );
+        assert!(!logs.contains("not modelled"), "{logs}");
+    }
+
+    #[test]
+    fn an_unpaired_entry_key_is_logged_on_one_bounded_line() {
+        let key = format!("{}\n\u{1b}[31m{}", "k".repeat(150), "j".repeat(150));
+        let logs = unpaired_tester_logs(serde_json::json!({"name": "t1", key: 1}));
+
+        let line = logs
+            .lines()
+            .find(|l| l.contains("/people/testers/0/"))
+            .unwrap_or_else(|| panic!("{logs}"));
+        assert!(line.contains(crate::sanitize::TRUNCATION_MARK), "{logs}");
+        assert!(
+            !line.contains('\u{1b}') && !line.contains(&"j".repeat(150)),
+            "{logs}"
+        );
+        assert_eq!(logs.lines().count(), 2, "{logs}");
+    }
+
+    /// An unpaired entry whose same-index re-serialised entry is paired with
+    /// another one is logged by its own pointer: diffing it against that
+    /// entry would report keys that are not lost.
+    #[test]
+    fn an_unpaired_entry_whose_index_twin_is_paired_elsewhere_is_logged_whole() {
+        let original =
+            serde_json::json!({"people": {"testers": [{"name": "a"}, {"name": "b", "zz": 1}]}});
+        let round_tripped =
+            serde_json::json!({"people": {"testers": [{"name": "c"}, {"name": "a"}]}});
+        let logs = super::log_capture::capture_logs(|| log_dropped_keys(&original, &round_tripped));
+
+        assert!(
+            logs.starts_with("DEBUG ")
+                && logs.contains("no content twin")
+                && logs.contains("pointer=/people/testers/1 "),
+            "{logs}"
+        );
+        assert!(!logs.contains("/people/testers/1/"), "{logs}");
+        assert_eq!(logs.lines().count(), 1, "{logs}");
     }
 }
