@@ -3,6 +3,7 @@ template_dir = "/srv/a/templates"
 user = "alice"
 install_logs = "logs_a"
 ssl_verify = "/etc/ssl/a.pem"
+keep_command_logs = true
 
 [connection]
 connection_timeout = 301

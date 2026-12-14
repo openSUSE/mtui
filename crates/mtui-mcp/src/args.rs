@@ -110,7 +110,9 @@ impl McpArgs {
         if let Some(raw) = &self.ssl_verify {
             config.ssl_verify = SslVerify::parse(raw);
         }
-        config.command_log_dir = mtui_config::data_dir().map(|d| d.join("command_logs"));
+        if config.keep_command_logs {
+            config.command_log_dir = mtui_config::data_dir().map(|d| d.join("command_logs"));
+        }
         config
     }
 }
@@ -218,6 +220,18 @@ mod tests {
             cfg.command_log_dir,
             mtui_config::data_dir().map(|d| d.join("command_logs"))
         );
+    }
+
+    #[test]
+    fn keep_command_logs_false_keeps_logs_in_memory_only() {
+        assert!(mtui_config::data_dir().is_some());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mtui.toml");
+        std::fs::write(&path, "[mtui]\nkeep_command_logs = false\n").unwrap();
+        let cfg = parse(&["--config", path.to_str().unwrap()])
+            .unwrap()
+            .resolve_config();
+        assert_eq!(cfg.command_log_dir, None);
     }
 
     #[test]

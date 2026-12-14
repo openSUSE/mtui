@@ -104,7 +104,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `report_check --json` gains `log_blocks.from_kept`. Command output is
   kept on disk for 90 days after the file's last write, and only
   `scheme://user:pass@` URL userinfo is masked in it; any other secret a
-  command prints is stored as printed.
+  command prints is stored as printed. Set `[mtui] keep_command_logs =
+  false` to keep the logs in memory only, as before.
   **MCP schema note:** the `report_check` `json` description names
   `from_kept`.
 - `openqa_jobs --summary` prints, instead of the job rows, one line per

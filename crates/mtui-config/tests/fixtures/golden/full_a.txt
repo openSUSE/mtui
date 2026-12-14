@@ -5,6 +5,7 @@ Config {
     ssl_verify: CaBundle(
         "/etc/ssl/a.pem",
     ),
+    keep_command_logs: true,
     connection_timeout: 301,
     connect_timeout: 61,
     reboot_timeout: 11,

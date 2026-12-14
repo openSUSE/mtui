@@ -3,6 +3,7 @@ Config {
     session_user: "<session_user>",
     install_logs: "install_logs",
     ssl_verify: Enabled,
+    keep_command_logs: true,
     connection_timeout: 300,
     connect_timeout: 60,
     reboot_timeout: 10,
