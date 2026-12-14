@@ -32,6 +32,8 @@ pub(crate) struct CallEntry {
     /// Wall-clock arrival, [`audit::now_millis`](crate::audit::now_millis).
     pub started_ms: u64,
     pub duration_ms: u64,
+    /// Time spent waiting to hold its locks, refused or not.
+    pub queued_ms: u64,
     /// Sized reply bytes; `None` for a protocol error (cancel, unknown tool).
     pub result_bytes: Option<usize>,
     /// The call was refused as `session busy`/`template busy` and never ran.
@@ -52,6 +54,7 @@ struct ToolLive {
     refused: u64,
     errors: u64,
     duration_ms: u64,
+    queued_ms: u64,
     result_bytes: u64,
     fanout: u64,
 }
@@ -62,6 +65,7 @@ struct ToolLive {
 struct ToolJobs {
     calls: u64,
     duration_ms: u64,
+    queued_ms: u64,
 }
 
 /// One template's calls, oldest first.
@@ -97,6 +101,7 @@ impl Ring {
             let jobs = self.jobs.entry(entry.tool.clone()).or_default();
             jobs.calls = jobs.calls.saturating_add(1);
             jobs.duration_ms = jobs.duration_ms.saturating_add(entry.duration_ms);
+            jobs.queued_ms = jobs.queued_ms.saturating_add(entry.queued_ms);
             // A terminal copy still copies: count the flag with the
             // foreground bucket so a client summing `jobs` can skip it.
             if fanout {
@@ -109,6 +114,7 @@ impl Ring {
             live.refused = live.refused.saturating_add(u64::from(entry.refused));
             live.errors = live.errors.saturating_add(u64::from(entry.outcome != "ok"));
             live.duration_ms = live.duration_ms.saturating_add(entry.duration_ms);
+            live.queued_ms = live.queued_ms.saturating_add(entry.queued_ms);
             live.result_bytes = live
                 .result_bytes
                 .saturating_add(entry.result_bytes.unwrap_or(0) as u64);
@@ -124,6 +130,7 @@ fn dec_live(map: &mut HashMap<String, ToolLive>, tool: &str, entry: &CallEntry, 
         live.refused = live.refused.saturating_sub(u64::from(entry.refused));
         live.errors = live.errors.saturating_sub(u64::from(entry.outcome != "ok"));
         live.duration_ms = live.duration_ms.saturating_sub(entry.duration_ms);
+        live.queued_ms = live.queued_ms.saturating_sub(entry.queued_ms);
         live.result_bytes = live
             .result_bytes
             .saturating_sub(entry.result_bytes.unwrap_or(0) as u64);
@@ -138,6 +145,7 @@ fn dec_jobs(map: &mut HashMap<String, ToolJobs>, tool: &str, entry: &CallEntry) 
     if let Some(jobs) = map.get_mut(tool) {
         jobs.calls = jobs.calls.saturating_sub(1);
         jobs.duration_ms = jobs.duration_ms.saturating_sub(entry.duration_ms);
+        jobs.queued_ms = jobs.queued_ms.saturating_sub(entry.queued_ms);
         if *jobs == ToolJobs::default() {
             map.remove(tool);
         }
@@ -459,9 +467,14 @@ fn render_summary(rows: &[SummaryRow]) -> Value {
                 "refused": live.refused,
                 "errors": live.errors,
                 "duration_ms": live.duration_ms,
+                "queued_ms": live.queued_ms,
                 "result_bytes": live.result_bytes,
                 "fanout": live.fanout,
-                "jobs": {"calls": jobs.calls, "duration_ms": jobs.duration_ms},
+                "jobs": {
+                    "calls": jobs.calls,
+                    "duration_ms": jobs.duration_ms,
+                    "queued_ms": jobs.queued_ms,
+                },
             }),
         );
     }
@@ -519,6 +532,7 @@ fn entry_view(entry: &CallEntry, fanout: bool) -> Value {
         Value::String(utc_millis(entry.started_ms)),
     );
     obj.insert("duration_ms".to_owned(), json!(entry.duration_ms));
+    obj.insert("queued_ms".to_owned(), json!(entry.queued_ms));
     obj.insert(
         "result_bytes".to_owned(),
         entry.result_bytes.map_or(Value::Null, |n| json!(n)),
@@ -549,6 +563,7 @@ mod tests {
             tool: tool.to_owned(),
             started_ms: 1_797_071_467_412,
             duration_ms: 10,
+            queued_ms: 0,
             result_bytes: Some(100),
             refused: false,
             outcome: "ok",
@@ -592,6 +607,37 @@ mod tests {
         // The totals follow the drop: the summary counts the kept calls.
         let out = log.view(Some("A"), true, 0, 10);
         assert_eq!(out["templates"][0]["by_tool"]["run"]["calls"], PER_TEMPLATE);
+    }
+
+    /// Kills: `queued_ms` missing from a sum, from an entry, or kept in the
+    /// sums after its entry is dropped.
+    #[test]
+    fn queued_ms_is_summed_and_leaves_with_its_entry() {
+        let mut log = log();
+        let mut first = entry("run");
+        first.queued_ms = 5000;
+        log.record(&["A".to_owned()], first, false);
+        let mut terminal = entry("run");
+        terminal.terminal = true;
+        terminal.job_id = Some("run-1".to_owned());
+        terminal.queued_ms = 700;
+        log.record(&["A".to_owned()], terminal, false);
+
+        let calls = log.view(Some("A"), false, 0, 10);
+        assert_eq!(calls["templates"][0]["calls"][0]["queued_ms"], 5000);
+        assert_eq!(calls["templates"][0]["calls"][1]["queued_ms"], 700);
+        let by_tool = log.view(Some("A"), true, 0, 10)["templates"][0]["by_tool"]["run"].clone();
+        assert_eq!(by_tool["queued_ms"], 5000, "{by_tool}");
+        assert_eq!(by_tool["jobs"]["queued_ms"], 700, "{by_tool}");
+
+        for _ in 0..PER_TEMPLATE {
+            let mut e = entry("run");
+            e.queued_ms = 1;
+            log.record(&["A".to_owned()], e, false);
+        }
+        let by_tool = log.view(Some("A"), true, 0, 10)["templates"][0]["by_tool"]["run"].clone();
+        assert_eq!(by_tool["queued_ms"], PER_TEMPLATE, "{by_tool}");
+        assert_eq!(by_tool["jobs"]["queued_ms"], 0, "{by_tool}");
     }
 
     /// Kills: evicting by insertion order, or no cap at all.

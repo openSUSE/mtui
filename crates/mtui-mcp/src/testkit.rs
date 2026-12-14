@@ -88,6 +88,14 @@ impl Probe {
         }
     }
 
+    /// Sleeps for `hold`, then succeeds.
+    pub(crate) fn timed(name: &'static str, hold: Duration) -> Self {
+        Self {
+            hold: Some(hold),
+            ..Self::forever(name)
+        }
+    }
+
     /// Session-level rather than fan-out, so the worker dispatches on a fork
     /// and does not hold the canonical session mutex.
     pub(crate) fn session_level(mut self) -> Self {

@@ -46,6 +46,8 @@ pub(crate) struct Caller {
     pub(crate) tool: String,
     /// The background job the request runs for.
     pub(crate) job: Option<String>,
+    /// Milliseconds its requests waited to hold their locks, shared by clones.
+    pub(crate) queued: Arc<AtomicU64>,
 }
 
 impl Caller {
@@ -53,7 +55,7 @@ impl Caller {
     pub(crate) fn tool(tool: &str) -> Self {
         Self {
             tool: tool.to_owned(),
-            job: None,
+            ..Self::default()
         }
     }
 
@@ -130,9 +132,22 @@ struct Claim {
     phase: Phase,
     started: Instant,
     started_ms: u64,
+    /// Its wait is already added to the caller's `queued`.
+    counted: bool,
 }
 
 impl Claim {
+    /// Adds the wait since the request was filed to its caller's `queued`, once.
+    fn count_queued(&mut self) {
+        if !self.counted {
+            self.counted = true;
+            let waited = self.started.elapsed().as_millis();
+            self.caller
+                .queued
+                .fetch_add(u64::try_from(waited).unwrap_or(u64::MAX), Ordering::Relaxed);
+        }
+    }
+
     /// Holds its template's lock: taken before the gate, so from `WaitingGate` on.
     fn holds_template(&self) -> bool {
         self.gate == Some(GateMode::Shared) && self.phase != Phase::WaitingTemplate
@@ -193,6 +208,7 @@ impl LockBoard {
                 phase: Phase::WaitingResolve,
                 started: Instant::now(),
                 started_ms: crate::audit::now_millis(),
+                counted: false,
             },
         );
         Ticket {
@@ -302,6 +318,9 @@ impl Ticket {
     pub(crate) fn advance(&self, phase: Phase) {
         self.board.with(self.id, |c| {
             c.phase = phase;
+            if phase == Phase::Holding {
+                c.count_queued();
+            }
             if phase == Phase::WaitingResolve {
                 c.gate = None;
                 c.rrid = None;
@@ -358,7 +377,9 @@ impl Ticket {
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        lock_unpoisoned(&self.board.claims).remove(&self.id);
+        if let Some(mut claim) = lock_unpoisoned(&self.board.claims).remove(&self.id) {
+            claim.count_queued();
+        }
     }
 }
 
@@ -392,6 +413,7 @@ mod tests {
         let t = Caller {
             tool: "run".to_owned(),
             job: Some("7".to_owned()),
+            ..Default::default()
         }
         .scope(async { board.open(Caller::current(), Some("S:M:1:1"), GateMode::Shared) })
         .await;
@@ -404,6 +426,32 @@ mod tests {
         assert_eq!(board.view()[0]["state"], "holding");
         drop(t);
         assert_eq!(board.view(), json!([]));
+    }
+
+    /// Kills: no count at all, a count on every move to `Holding`, a held
+    /// request counted again when dropped, and a dropped wait never counted.
+    #[tokio::test(start_paused = true)]
+    async fn holding_counts_the_wait_once_and_a_dropped_wait_counts_too() {
+        let board = LockBoard::default();
+        let caller = Caller::tool("run");
+        let queued = || caller.queued.load(Ordering::Relaxed);
+        let t = board.open(caller.clone(), Some("S:M:1:1"), GateMode::Shared);
+        tokio::time::advance(Duration::from_millis(250)).await;
+        t.advance(Phase::Holding);
+        assert_eq!(queued(), 250);
+        tokio::time::advance(Duration::from_millis(1000)).await;
+        t.advance(Phase::Holding);
+        drop(t);
+        assert_eq!(queued(), 250, "a held request counts only its wait");
+
+        let refused = board.open(caller.clone(), None, GateMode::Exclusive);
+        tokio::time::advance(Duration::from_millis(40)).await;
+        drop(refused);
+        assert_eq!(
+            queued(),
+            290,
+            "a request dropped while waiting counts its wait"
+        );
     }
 
     #[test]
@@ -472,6 +520,7 @@ mod tests {
             Caller {
                 tool: "update".to_owned(),
                 job: Some("3".to_owned()),
+                ..Default::default()
             },
             Some("B"),
             GateMode::Shared,
@@ -537,6 +586,7 @@ mod tests {
             Caller {
                 tool: "update".to_owned(),
                 job: Some("3".to_owned()),
+                ..Default::default()
             },
             Some("B"),
             GateMode::Shared,

@@ -903,6 +903,9 @@ impl McpServer {
                     tool,
                     started_ms,
                     duration_ms: start.elapsed().as_millis() as u64,
+                    queued_ms: Caller::current()
+                        .queued
+                        .load(std::sync::atomic::Ordering::Relaxed),
                     result_bytes: response_bytes_of(&result),
                     refused,
                     outcome: outcome.as_str(),
@@ -2395,6 +2398,186 @@ mod tests {
         assert_eq!(calls[0]["refused"], true);
         assert_eq!(calls[0]["outcome"], "error");
         session.job_cancel(&ids[0]).await.expect("cancel answers");
+    }
+
+    /// The `queued_ms` of `tool`'s calls under `template`, oldest first.
+    fn queued_of(session: &McpSession, template: &str, tool: &str) -> Vec<Value> {
+        session.call_log_view(Some(template), false, 0, 100)["templates"][0]["calls"]
+            .as_array()
+            .expect("calls")
+            .iter()
+            .filter(|c| c["tool"] == tool)
+            .map(|c| c["queued_ms"].clone())
+            .collect()
+    }
+
+    /// Yields until a lock request waits on a template lock.
+    async fn until_waiting_template(session: &McpSession) {
+        while !session
+            .lock_view()
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r["state"] == "waiting_template"))
+        {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Kills: a hard-coded `queued_ms`, a counter not shared by the clones of
+    /// the call's `Caller`, and a wait measured on the wall clock.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_queued_behind_a_held_template_records_its_wait() {
+        let session = McpSession::new(test_config());
+        seed_audit_host_with_document(&session).await;
+        let server = McpServer::new(Arc::new(register_all()), session.clone());
+        let held = session.scoped_lock(Some(AUDIT_RRID)).await;
+
+        let call = Caller::tool("report_sections").scope(audited_call(
+            &server,
+            "report_sections",
+            json!({}),
+        ));
+        let lander = async {
+            until_waiting_template(&session).await;
+            tokio::time::advance(std::time::Duration::from_millis(1500)).await;
+            drop(held);
+        };
+        let (response, ()) = tokio::join!(call, lander);
+        response.expect("answered");
+
+        assert_eq!(
+            queued_of(&session, AUDIT_RRID, "report_sections"),
+            [json!(1500)]
+        );
+        let summary = session.call_log_view(Some(AUDIT_RRID), true, 0, 100);
+        assert_eq!(
+            summary["templates"][0]["by_tool"]["report_sections"]["queued_ms"],
+            1500
+        );
+    }
+
+    /// Kills: a wait measured to the end of the call rather than to the hold.
+    #[tokio::test(start_paused = true)]
+    async fn an_uncontended_slow_call_records_no_wait() {
+        let session = McpSession::new(test_config());
+        let registry = registry_with(
+            Probe::timed("slow_probe", std::time::Duration::from_secs(5)).session_level(),
+        );
+        let server = McpServer::new(registry, session.clone());
+
+        Caller::tool("slow_probe")
+            .scope(audited_call(&server, "slow_probe", json!({})))
+            .await
+            .expect("answered");
+
+        assert_eq!(queued_of(&session, "", "slow_probe"), [json!(0)]);
+    }
+
+    /// A call refused after waiting out the exclusive budget records that
+    /// wait. Kills: a request dropped before `Holding` never counted.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_records_its_wait() {
+        let session = McpSession::new(test_config());
+        seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
+        let server = McpServer::new(Arc::new(register_all()), session.clone());
+        let _held = session.scoped_lock(Some(AUDIT_RRID)).await;
+
+        let response = Caller::tool("regenerate")
+            .scope(audited_call(
+                &server,
+                "regenerate",
+                json!({"template": AUDIT_RRID}),
+            ))
+            .await
+            .expect("a refusal is a result");
+        assert!(
+            response_text(&response).contains("session busy: no exclusive hold"),
+            "{}",
+            response_text(&response)
+        );
+
+        let calls = session.call_log_view(Some(AUDIT_RRID), false, 0, 100);
+        let call = &calls["templates"][0]["calls"][0];
+        assert_eq!(call["refused"], true, "{call}");
+        assert_eq!(
+            call["queued_ms"],
+            crate::lock_board::GATE_EXCLUSIVE_WAIT.as_millis() as u64,
+            "{call}"
+        );
+    }
+
+    /// A job's terminal entry carries its worker's wait, under `jobs` too.
+    /// Kills: the job reading a counter other than its worker's.
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_job_records_its_wait_on_its_terminal_entry() {
+        let session = McpSession::new(test_config());
+        seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
+        let registry = registry_with(Probe::timed(
+            "slow_probe",
+            std::time::Duration::from_secs(1),
+        ));
+        let held = session.scoped_lock(Some(AUDIT_RRID)).await;
+        let ids = session
+            .start_jobs(registry, "slow_probe", Vec::new())
+            .await
+            .expect("start_jobs succeeds");
+        until_waiting_template(&session).await;
+        tokio::time::advance(std::time::Duration::from_millis(2000)).await;
+        drop(held);
+        session
+            .job_status_wait(&ids[0], std::time::Duration::from_secs(60))
+            .await
+            .expect("known job");
+        let terminal = loop {
+            let calls = session.call_log_view(Some(AUDIT_RRID), false, 0, 100);
+            if let Some(t) = calls["templates"][0]["calls"]
+                .as_array()
+                .and_then(|c| c.iter().find(|c| c["terminal"] == true).cloned())
+            {
+                break t;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert_eq!(terminal["queued_ms"], 2000, "{terminal}");
+        let summary = session.call_log_view(Some(AUDIT_RRID), true, 0, 100);
+        assert_eq!(
+            summary["templates"][0]["by_tool"]["slow_probe"]["jobs"]["queued_ms"],
+            2000
+        );
+    }
+
+    /// A job cancelled while still queued behind a held template records the
+    /// wait it was in, up to the forced abort that ends it. Kills: a `0` or a
+    /// pre-stop read in `stop_job`.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_cancelled_while_queued_records_its_wait() {
+        let session = McpSession::new(test_config());
+        seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
+        let registry = registry_with(Probe::timed(
+            "slow_probe",
+            std::time::Duration::from_secs(1),
+        ));
+        let held = session.scoped_lock(Some(AUDIT_RRID)).await;
+        let ids = session
+            .start_jobs(registry, "slow_probe", Vec::new())
+            .await
+            .expect("start_jobs succeeds");
+        until_waiting_template(&session).await;
+        tokio::time::advance(std::time::Duration::from_millis(2000)).await;
+        session.job_cancel(&ids[0]).await.expect("cancel answers");
+        drop(held);
+
+        // It never ran, so its terminal entry is filed under no template.
+        let waited = 2000 + crate::session::CANCEL_GRACE.as_millis() as u64;
+        let calls = session.call_log_view(Some(""), false, 0, 100);
+        let terminal = &calls["templates"][0]["calls"][0];
+        assert_eq!(terminal["terminal"], true, "{terminal}");
+        assert_eq!(terminal["outcome"], "error", "{terminal}");
+        assert_eq!(terminal["queued_ms"], waited, "{terminal}");
+        let summary = session.call_log_view(Some(""), true, 0, 100);
+        assert_eq!(
+            summary["templates"][0]["by_tool"]["slow_probe"]["jobs"]["queued_ms"],
+            waited
+        );
     }
 
     /// A background dispatch on one template is not a fan-out: `mint_jobs`
@@ -5535,6 +5718,7 @@ mod tests {
         let tripwire = crate::lock_board::Caller {
             tool: tool.to_owned(),
             job: Some(crate::panic_guard::TRIP_JOB.to_owned()),
+            ..Default::default()
         };
         let response = tripwire
             .scope(audited_call(server, tool, kwargs))
@@ -5634,6 +5818,7 @@ mod tests {
         let tripwire = crate::lock_board::Caller {
             tool: "report_section_write".to_owned(),
             job: Some(crate::panic_guard::TRIP_JOB.to_owned()),
+            ..Default::default()
         };
         let panicking = tripwire.scope(audited_call(
             &server,
