@@ -2537,6 +2537,18 @@ async fn a_cancel_during_the_reads_is_cancelled() {
     let (mut session, _buf) = untracked_session(&server);
     let token = tokio_util::sync::CancellationToken::new();
     session.set_cancel_token(token.clone());
+    // Pull 12's other reads outlast the cancel, so its read is pending when the cancel lands.
+    for at in [
+        "/api/v1/repos/products/SLFO/pulls/12/reviews",
+        "/api/v1/repos/products/SLFO/issues/12/comments",
+    ] {
+        get(
+            &server,
+            at,
+            ok(json!([])).set_delay(std::time::Duration::from_secs(30)),
+        )
+        .await;
+    }
     Mock::given(method("GET"))
         .and(path("/api/v1/repos/products/SLFO/pulls/12"))
         .respond_with(CancelOnRequest { token })
