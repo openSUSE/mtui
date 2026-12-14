@@ -25,12 +25,14 @@ use serde::Serialize;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
+use super::gap_reasons::{GapReasons, Probe, check_gaps};
 use super::report_artifact_put::{
     NameFault, REPRODUCER_PREFIX, STANDARD, attached_names, local_reproducers, not_an_issue,
     report_bug_ids, reproducer_basename, stored_name_fault,
 };
 use super::support::{
-    complete_with_templates, one_line, require_update, session_http, single_json_scope,
+    Connector, complete_with_templates, one_line, require_update, session_http, single_json_scope,
+    ssh_target,
 };
 use crate::command::{Command, Scope};
 use crate::commands::open_groups;
@@ -189,6 +191,7 @@ struct Outcome {
     etag: Option<String>,
     dirty: bool,
     log_blocks: LogBlocks,
+    gap_reasons: GapReasons,
     not_evaluated: Vec<FindingCode>,
     listed: usize,
     omitted: Tally,
@@ -233,7 +236,8 @@ impl Command for ReportCheck {
                 .help(
                     "print one JSON object {ok, errors, warnings, notes, id, source, workflow, \
                      verdict, etag, dirty, log_blocks: {quoted, sealed, compared, \
-                     not_compared, reasons}, not_evaluated: [code], listed, omitted: {errors, warnings, notes}, findings: [{code, \
+                     not_compared, reasons}, gap_reasons: {stated, checked, not_checked: \
+                     [{slot, why}]}, not_evaluated: [code], listed, omitted: {errors, warnings, notes}, findings: [{code, \
                      severity, pointer, message}]} for one template, at most 50 findings \
                      listed, errors first: with --json the command never fans out, so \
                      --all-templates is refused and, with several templates loaded, -T picks \
@@ -253,6 +257,18 @@ impl Command for ReportCheck {
     }
 
     async fn call(&self, session: &mut Session, args: &ArgMatches) -> CommandResult {
+        self.call_with(session, args, ssh_target).await
+    }
+}
+
+impl ReportCheck {
+    /// [`Command::call`] with the gap-reason probe's [`Connector`] injected.
+    async fn call_with(
+        &self,
+        session: &mut Session,
+        args: &ArgMatches,
+        connect: Connector,
+    ) -> CommandResult {
         let rrid = require_update(session)?;
         let source = match args.get_one::<String>("source").map(String::as_str) {
             Some("server") => Source::Server,
@@ -264,10 +280,14 @@ impl Command for ReportCheck {
         let dirty = base.document_dirty;
         let outcome = match source {
             Source::Local => {
-                let (findings, blocks) = local_check(session, local)?;
+                let (mut findings, blocks) = local_check(session, local)?;
+                let (stale, gaps) = check_gaps(&Probe::of(session, connect), local).await?;
+                findings.extend(stale);
                 // A dirty copy is no longer the content that ETag names.
                 let etag = base.document_etag.clone().filter(|_| !dirty);
-                outcome(local, source, workflow, (etag, dirty), blocks, findings)
+                let mut checked = outcome(local, source, workflow, (etag, dirty), blocks, findings);
+                checked.gap_reasons = gaps;
+                checked
             }
             Source::Server => {
                 let v2 =
@@ -282,8 +302,10 @@ impl Command for ReportCheck {
                 )
                 .await?;
                 let (unsealed, blocks) = server_blocks(&doc);
-                let findings = findings.into_iter().chain(unsealed).collect();
+                let (stale, gaps) = check_gaps(&Probe::of(session, connect), &doc).await?;
+                let findings = findings.into_iter().chain(unsealed).chain(stale).collect();
                 let mut checked = outcome(&doc, source, workflow, (etag, dirty), blocks, findings);
+                checked.gap_reasons = gaps;
                 // The host logs `commit` uploads are only on this machine.
                 if workflow == Workflow::Manual {
                     checked.not_evaluated.push(FindingCode::HostUnaccounted);
@@ -894,6 +916,7 @@ fn outcome(
         etag: etag.map(|e| one_line(&e, Some(MESSAGE_LIMIT))),
         dirty,
         log_blocks,
+        gap_reasons: GapReasons::default(),
         not_evaluated: Vec::new(),
         listed: findings.len(),
         omitted: Tally {
@@ -936,6 +959,9 @@ fn text_lines(o: &Outcome, reviews: Option<(String, Duration)>) -> Vec<String> {
             "note: {} of {} log-referenced blocks not compared with the command protocol: {why}",
             o.log_blocks.not_compared, o.log_blocks.quoted
         ));
+    }
+    if let Some(note) = o.gap_reasons.note() {
+        lines.push(note);
     }
     if o.source == Source::Server && o.dirty {
         lines.push(
@@ -1516,10 +1542,10 @@ mod tests {
             .find(|l| l.starts_with("error control-character /testing/install/checks/0/refhost"))
             .expect(&out);
         assert!(!control.contains('\u{1b}'), "{control}");
-        // The summary, the not-compared note, the row, its host's missing
-        // teardown evidence, its blocks no log holds, the missing install
-        // log, and the refhost's control character.
-        assert_eq!(out.lines().count(), 7, "{out}");
+        // The summary, the not-compared note, the gap reason not checked,
+        // the row, its host's missing teardown evidence, its blocks no log
+        // holds, the missing install log, and the refhost's control character.
+        assert_eq!(out.lines().count(), 8, "{out}");
     }
 
     #[test]
@@ -4114,5 +4140,130 @@ mod tests {
             let requests = server.received_requests().await.unwrap();
             assert_eq!(artifact_reads(&requests), reads, "{name}");
         }
+    }
+
+    /// `finished_auto` declaring the fixture inventory's `sles` 15.5 aarch64
+    /// slot, with `gap` as its comment.
+    fn with_gap(gap: &str) -> Value {
+        let mut v = finished_auto();
+        v["install"]["test_platforms"] =
+            json!([{"base": {"class": "sles", "major": "15", "minor": "5"}, "archs": ["aarch64"]}]);
+        v["comment"] = json!(format!(
+            "Not on host: SLES 15-SP5 aarch64 — {gap}; cover: none"
+        ));
+        v
+    }
+
+    fn with_inventory(s: &mut Session) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refhosts.yml");
+        std::fs::write(&path, mtui_types::fixtures::REFHOSTS_YML).unwrap();
+        s.config.refhosts_resolvers = "path".to_owned();
+        s.config.refhosts_path = path;
+        dir
+    }
+
+    fn never(_: &mtui_config::Config, name: &str) -> mtui_hosts::Target {
+        panic!("dialled {name}")
+    }
+
+    fn reason_findings(out: &Value) -> Vec<&Value> {
+        out["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["code"] == "not-on-host-reason")
+            .collect()
+    }
+
+    /// Mutations caught: dropping the note line, or `gap_reasons` from
+    /// `--json`, or counting a reason not checked as a finding.
+    #[tokio::test]
+    async fn a_reason_not_checked_is_one_note_and_listed_in_json() {
+        let v = with_gap("waiting for a host");
+        let (mut s, buf) = session(Some(parse(&v.to_string())), Workflow::Auto);
+        ReportCheck
+            .call_with(&mut s, &matches(&ReportCheck, &["--json"]), never)
+            .await
+            .unwrap();
+        let out = json_out(&buf);
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(
+            out["gap_reasons"],
+            json!({"stated": 1, "checked": 0, "not_checked": [{
+                "slot": "SLES 15-SP5 aarch64",
+                "why": "not one of `no host`, `busy: <host> (<holder>)`, `locked: <host>`, \
+                        `down: <host>`",
+            }]})
+        );
+        assert_eq!(reason_findings(&out), Vec::<&Value>::new());
+
+        let (mut s, buf) = session(Some(parse(&v.to_string())), Workflow::Auto);
+        ReportCheck
+            .call_with(&mut s, &matches(&ReportCheck, &[]), never)
+            .await
+            .unwrap();
+        let notes: Vec<String> = buf
+            .contents()
+            .lines()
+            .filter(|l| l.contains("Not on host reasons"))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                "note: 1 of 1 Not on host reasons not checked: SLES 15-SP5 aarch64: not one of \
+              `no host`, `busy: <host> (<holder>)`, `locked: <host>`, `down: <host>`"
+            ]
+        );
+    }
+
+    /// The local copy's stale `no host` is a warning, and does not fail the
+    /// call. Mutation caught: not running the step on the local copy.
+    #[tokio::test]
+    async fn a_stale_no_host_on_the_local_copy_warns() {
+        let (mut s, buf) = session(
+            Some(parse(&with_gap("no host").to_string())),
+            Workflow::Auto,
+        );
+        let _dir = with_inventory(&mut s);
+        ReportCheck
+            .call_with(&mut s, &matches(&ReportCheck, &["--json"]), never)
+            .await
+            .unwrap();
+        let out = json_out(&buf);
+        assert_eq!(reason_findings(&out).len(), 1, "{out}");
+        assert_eq!(out["gap_reasons"]["checked"], 1);
+    }
+
+    /// `--source server` judges the stored copy's lines, not the loaded
+    /// one's. Mutation caught: judging the local copy on the server path.
+    #[tokio::test]
+    async fn the_server_copy_s_reasons_are_the_ones_judged() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            ResponseTemplate::new(200).set_body_string(with_gap("no host").to_string()),
+        )
+        .await;
+        let (mut s, buf) = server_session(&server.uri()).await;
+        s.metadata_mut().base_mut().workflow = Workflow::Auto;
+        s.metadata_mut().base_mut().document = Some(parse(&finished_auto().to_string()));
+        let _dir = with_inventory(&mut s);
+        ReportCheck
+            .call_with(
+                &mut s,
+                &matches(&ReportCheck, &["--source", "server", "--json"]),
+                never,
+            )
+            .await
+            .unwrap();
+        let out = json_out(&buf);
+        assert_eq!(out["gap_reasons"]["stated"], 1, "{out}");
+        assert_eq!(
+            reason_findings(&out)[0]["message"],
+            "`no host` does not hold now: host-default-aarch64 serves SLES 15-SP5 aarch64: Not \
+             on host: SLES 15-SP5 aarch64 — no host; cover: none"
+        );
     }
 }

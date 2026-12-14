@@ -21,7 +21,7 @@ pub(crate) use blocks::block_spans;
 pub use blocks::{OFF_LOG_PREFIX, QuotedBlock, Seal, quoted_blocks, sealed, split_seal};
 pub use evidence::same_host;
 pub use leftover::{QuoteFinding, leftover_file, leftover_quote_findings, marked_file};
-pub use slots::{UnlistedArch, uncovered_arches};
+pub use slots::{GapReason, StatedGap, UnlistedArch, stated_gaps, uncovered_arches};
 
 use crate::report_document::check::{Finding, FindingCode};
 use crate::report_document::testing::{KERNEL_BLOCK_BEGIN, KERNEL_BLOCK_END};

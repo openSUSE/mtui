@@ -1264,6 +1264,36 @@ pub(crate) fn ssh_target(config: &mtui_config::Config, name: &str) -> mtui_hosts
     )
 }
 
+/// `tp`'s per-arch queries, one per distinct arch, or `None` when parsing its
+/// query `line` does not give back the platform's own base, addon and archs:
+/// a lost base or addon would match any host, an empty arch any arch.
+pub(crate) fn read_platform(
+    tp: &mtui_types::report_document::TestPlatform,
+    line: &str,
+) -> Option<Vec<mtui_datasources::refhost::Attributes>> {
+    use mtui_datasources::refhost::Attributes;
+    let mut attrs = Attributes::from_testplatform(line);
+    let mut want: Vec<&str> = tp.archs.iter().map(String::as_str).collect();
+    want.sort_unstable();
+    want.dedup();
+    let mut got: Vec<&str> = attrs.iter().map(Attributes::arch).collect();
+    got.sort_unstable();
+    got.dedup();
+    let names_read = attrs.iter().all(|a| {
+        a.product().is_some_and(|p| p.name == tp.base.class)
+            && a.addons()
+                .iter()
+                .map(|x| x.name.as_str())
+                .eq(tp.addon.iter().map(|x| x.class.as_str()))
+    });
+    if want.contains(&"") || want != got || !names_read {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    attrs.retain(|a| seen.insert(a.arch().to_owned()));
+    Some(attrs)
+}
+
 /// The refhosts inventory factory, downloading over the session's pooled
 /// `http` when there is one.
 pub(crate) fn refhosts_factory(

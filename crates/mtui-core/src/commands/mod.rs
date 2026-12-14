@@ -38,6 +38,7 @@ mod whoami;
 mod apicall;
 mod approve;
 mod checkers;
+mod gap_reasons;
 mod open_groups;
 mod openqa_jobs;
 mod openqa_overview;

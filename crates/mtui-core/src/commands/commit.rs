@@ -723,6 +723,47 @@ mod tests {
         );
     }
 
+    /// `commit` counts the document offline: a stale `no host` over an
+    /// inventory that serves the slot adds no warning. Mutation caught:
+    /// running `report_check`'s live step in the count.
+    #[tokio::test]
+    async fn commit_does_not_probe_a_stated_gap() {
+        let server = MockServer::start().await;
+        let (_dir, store_file) = store_path();
+        mount_auth_success(&server).await;
+        let doc_id = "SUSE:Maintenance:99999:999999";
+        let mut v: serde_json::Value = serde_json::from_str(mtui_types::fixtures::MAXIMAL).unwrap();
+        v["install"]["test_platforms"] = serde_json::json!([
+            {"base": {"class": "sles", "major": "15", "minor": "5"}, "archs": ["x86_64"]}
+        ]);
+        v["comment"] = serde_json::json!("Not on host: SLES 15-SP5 x86_64 — no host; cover: none");
+        let doc: ReportDocument = v.to_string().parse().unwrap();
+        Mock::given(method("PUT"))
+            .and(wpath(format!("/reports/{doc_id}")))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .set_body_string(serde_json::to_string(&doc).unwrap())
+                    .insert_header("etag", "\"fresh\""),
+            )
+            .mount(&server)
+            .await;
+
+        let (mut session, buf) = session_with_hosts(doc_id, &["h1"], "ok");
+        let tmp = set_bare_report_wd(&mut session);
+        let inventory = tmp.path().join("refhosts.yml");
+        std::fs::write(&inventory, mtui_types::fixtures::REFHOSTS_YML).unwrap();
+        session.config.refhosts_resolvers = "path".to_owned();
+        session.config.refhosts_path = inventory;
+        let offline = check_line(local_findings(&session, &doc).map(|f| Tally::of(&f)));
+        session.metadata_mut().base_mut().document = Some(doc);
+        session.metadata_mut().base_mut().document_etag = Some("\"stale\"".to_owned());
+        let client = teregen_v2_client(&server, store_file);
+        commit_document(&mut session, &client).await.unwrap();
+        let out = buf.contents();
+        assert!(out.contains("document stored in teregen"), "{out}");
+        assert!(out.lines().any(|l| l == offline), "{offline}\n{out}");
+    }
+
     /// Quoted blocks no log can be compared with are counted. Mutation
     /// caught: skipping a host's blocks without a finding, which leaves the
     /// count line clean.
