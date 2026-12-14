@@ -852,7 +852,7 @@ impl Session {
     ///
     /// Propagates [`HttpError`] when the client cannot be built (e.g. an
     /// unreadable CA bundle).
-    pub(crate) fn http_client(&self) -> Result<HttpClient, HttpError> {
+    pub fn http_client(&self) -> Result<HttpClient, HttpError> {
         self.cached(&self.http_client, |policy| {
             let client = HttpClient::new(policy.clone())?;
             #[cfg(test)]

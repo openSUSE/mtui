@@ -1521,6 +1521,35 @@ fn paths(out: &Value) -> Vec<&str> {
 }
 
 #[tokio::test]
+async fn files_list_over_the_session_client() {
+    let server = MockServer::start().await;
+    let f = Files::new(&server).await;
+    f.serve_artifacts(
+        &server,
+        200,
+        json!({"id": f.id, "artifacts": [artifact("b.log", 3, "uploaded")]}),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("empty-ca.pem");
+    std::fs::write(&bundle, "no certificates in here\n").unwrap();
+    {
+        let mut guard = f.session.session().lock().await;
+        guard.config.ssl_verify = mtui_config::SslVerify::CaBundle(bundle.clone());
+        guard
+            .http_client()
+            .expect("premise: a bundle without certificates builds a client");
+    }
+    drop(dir);
+    assert!(!bundle.exists(), "premise: the bundle is gone");
+
+    let out = call(&f.session, "report_files", json!({})).await;
+
+    assert!(out.get("server_error").is_none(), "{out}");
+    assert_eq!(out["server_only"][0]["name"], "b.log");
+}
+
+#[tokio::test]
 async fn files_merge_local_and_server_entries_by_name() {
     let server = MockServer::start().await;
     let f = Files::new(&server).await;

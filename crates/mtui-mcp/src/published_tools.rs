@@ -135,13 +135,17 @@ pub(crate) async fn dispatch_published_tool(
             .map_err(|why| refuse(format!("invalid rrid {:?}: {why}", one_line(raw, Some(80)))))?
             .to_string();
         record_scope(ran_under, || CallScope::Unloaded(rrid.clone()));
-        let (config, note) = {
+        let (config, note, http) = {
             let guard = session.session().lock().await;
             let dirty = guard.with_report(&rrid, |r| r.base().document_dirty);
-            (guard.config.clone(), local_note(&rrid, dirty))
+            (
+                guard.config.clone(),
+                local_note(&rrid, dirty),
+                guard.http_client(),
+            )
         };
-        let client = TeregenV2::new(&config, &config.teregen_api_v2)
-            .map_err(|e| refuse(format!("could not build the TeReGen client: {e}")))?;
+        let http = http.map_err(|e| refuse(format!("could not build the TeReGen client: {e}")))?;
+        let client = TeregenV2::with_client(http, &config.teregen_api_v2);
         let reads = Reads {
             client: &client,
             rrid: &rrid,

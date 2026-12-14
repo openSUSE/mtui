@@ -90,6 +90,26 @@ async fn only_anonymous_gets(server: &MockServer) -> usize {
     requests.len()
 }
 
+/// A CA bundle whose file is deleted after the session built its client, so any
+/// client rebuilt from the config cannot be built.
+async fn session_with_deleted_bundle(server: &MockServer) -> Arc<McpSession> {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("empty-ca.pem");
+    std::fs::write(&bundle, "no certificates in here\n").unwrap();
+    let session = session_with(server, |c| {
+        c.ssl_verify = mtui_config::SslVerify::CaBundle(bundle.clone());
+    });
+    session
+        .session()
+        .lock()
+        .await
+        .http_client()
+        .expect("premise: a bundle without certificates builds a client");
+    drop(dir);
+    assert!(!bundle.exists(), "premise: the bundle is gone");
+    session
+}
+
 // ---- published_report ---------------------------------------------------- //
 
 /// One fixture per workflow: classic OBS, SLFO on Gitea, and a PI.
@@ -114,6 +134,17 @@ async fn the_section_list_of_each_workflow_matches_the_document() {
         assert_eq!(out["unfilled"], json!(completeness.unfilled), "{id}");
         assert!(!out["sections"].as_array().unwrap().is_empty(), "{id}");
     }
+}
+
+#[tokio::test]
+async fn published_report_uses_the_session_client() {
+    let server = MockServer::start().await;
+    let id = serve_document(&server, PI).await;
+    let session = session_with_deleted_bundle(&server).await;
+
+    let out = call(&session, "published_report", json!({"rrid": id})).await;
+
+    assert_eq!(out["published"], true);
 }
 
 #[tokio::test]

@@ -12,7 +12,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use mtui_config::Config;
 use mtui_core::ReportAccess;
 use mtui_datasources::teregen::{ArtifactEntry, TeregenV2, TeregenV2Error};
 use mtui_testreport::{
@@ -1029,7 +1028,7 @@ struct FileScope {
     id: String,
     dir: PathBuf,
     install_logs: PathBuf,
-    config: Config,
+    client: Result<TeregenV2, String>,
 }
 
 /// Snapshots the target report's [`FileScope`]. The caller holds the
@@ -1058,19 +1057,25 @@ async fn file_scope(
         id,
         dir,
         install_logs: guard.config.install_logs.clone(),
-        config: guard.config.clone(),
+        client: guard
+            .http_client()
+            .map(|http| TeregenV2::with_client(http, &guard.config.teregen_api_v2))
+            .map_err(|e| e.to_string()),
     })
 }
 
-async fn server_listing(config: &Config, id: &str) -> Result<Vec<ArtifactEntry>, String> {
-    let client = TeregenV2::new(config, &config.teregen_api_v2).map_err(|e| e.to_string())?;
+async fn server_listing(
+    client: &Result<TeregenV2, String>,
+    id: &str,
+) -> Result<Vec<ArtifactEntry>, String> {
+    let client = client.as_ref().map_err(Clone::clone)?;
     client.list_artifacts(id).await.map_err(|e| e.to_string())
 }
 
 /// Fetches the server's copy of the report file `rel` that has no local one,
 /// found through the listing in the first server directory that holds it.
 async fn read_from_server(
-    config: &Config,
+    client: &Result<TeregenV2, String>,
     id: &str,
     rel: &str,
     install_logs: &Path,
@@ -1083,7 +1088,7 @@ async fn read_from_server(
         ))
     };
     let name = rel.rsplit('/').next().unwrap_or(rel);
-    let entries = server_listing(config, id)
+    let entries = server_listing(client, id)
         .await
         .map_err(|e| refuse(format!("{} (server listing failed: {e})", missing())))?;
     let dir = match listed_dir(rel, &entries, install_logs) {
@@ -1097,8 +1102,7 @@ async fn read_from_server(
         }
     };
 
-    let client =
-        TeregenV2::new(config, &config.teregen_api_v2).map_err(|e| refuse(e.to_string()))?;
+    let client = client.as_ref().map_err(|e| refuse(e.clone()))?;
     client
         .read_artifact(id, dir, name, max_bytes)
         .await
@@ -1138,12 +1142,12 @@ async fn report_files(
         id,
         dir,
         install_logs,
-        config,
+        client,
     } = file_scope(session, template, ran_under).await?;
 
     let logs = install_logs.clone();
     let local = blocking(move || list_local(&dir, &logs)).await?;
-    let (server, server_error) = match server_listing(&config, &id).await {
+    let (server, server_error) = match server_listing(&client, &id).await {
         Ok(entries) => (entries, None),
         Err(e) => (Vec::new(), Some(e)),
     };
@@ -1226,7 +1230,7 @@ async fn report_file_read(
         id,
         dir,
         install_logs,
-        config,
+        client,
     } = file_scope(session, template, ran_under).await?;
 
     let rel = path.to_owned();
@@ -1241,7 +1245,7 @@ async fn report_file_read(
             (read, None)
         }
         LocalLookup::Missing => {
-            let bytes = read_from_server(&config, &id, &rel, &install_logs, max_input).await?;
+            let bytes = read_from_server(&client, &id, &rel, &install_logs, max_input).await?;
             let read = blocking(move || read_bytes(&bytes, max_input, window)).await?;
             (read, Some("server"))
         }
