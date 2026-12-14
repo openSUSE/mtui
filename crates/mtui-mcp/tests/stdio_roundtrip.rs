@@ -135,7 +135,9 @@ async fn tools_list_reflects_synthesised_surface_and_denylist() {
 }
 
 #[tokio::test]
+#[serial_test::serial(osc_config_env)]
 async fn call_whoami_routes_through_the_engine() {
+    let _oscrc = mtui_core::test_support::NoOscrc::set();
     with_client(|client| async move {
         let result = client
             .call_tool(CallToolRequestParams::new("whoami"))
@@ -343,7 +345,9 @@ async fn recv_line(reader: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> serde
 /// usable for a follow-up `tools/call`, which the inline lifecycle also
 /// requires conforming `_meta` on (row B of the investigation).
 #[tokio::test]
+#[serial_test::serial(osc_config_env)]
 async fn discover_2026_07_28_succeeds_over_stdio_and_the_session_stays_usable() {
+    let _oscrc = mtui_core::test_support::NoOscrc::set();
     let (server_io, client_io) = tokio::io::duplex(8192);
     let server = build_server().await;
     let server_task = tokio::spawn(async move {
@@ -629,7 +633,9 @@ async fn server_info_names_mtui_mcp_on_initialize_and_discover() {
 /// unit tests drive the `dispatch_audited` seam directly), so the wire is the
 /// only way to reach `call_tool` with a context.
 #[tokio::test]
+#[serial_test::serial(osc_config_env)]
 async fn principal_stays_null_for_wire_identity() {
+    let _oscrc = mtui_core::test_support::NoOscrc::set();
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("audit.jsonl");
     let mut config = Config::default();
@@ -722,7 +728,9 @@ async fn principal_stays_null_for_wire_identity() {
 /// unit tests drive the `dispatch_audited` seam directly), so the wire is the
 /// only way to reach `call_tool` with a context.
 #[tokio::test]
+#[serial_test::serial(osc_config_env)]
 async fn trace_context_flows_from_wire_meta_to_audit_record() {
+    let _oscrc = mtui_core::test_support::NoOscrc::set();
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("audit.jsonl");
     let mut config = Config::default();
@@ -1040,7 +1048,9 @@ fn result_text(response: &serde_json::Value) -> &str {
 /// (the same one every time), the handle is accepted as `session`, a different
 /// one is refused, and `session_close` refuses to end the process's session.
 #[tokio::test]
+#[serial_test::serial(osc_config_env)]
 async fn stdio_session_open_returns_the_process_sessions_stable_handle() {
+    let _oscrc = mtui_core::test_support::NoOscrc::set();
     let (mut reader, mut write, server_task) = spawn_raw_server();
     send_line(
         &mut write,

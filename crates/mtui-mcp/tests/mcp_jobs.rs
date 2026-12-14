@@ -95,7 +95,9 @@ fn registry_with_probe(probe: Arc<dyn Command>) -> Arc<Registry> {
 
 /// A backgrounded command finishes `done` and yields its stdout.
 #[tokio::test]
+#[serial_test::serial(osc_config_env)]
 async fn start_job_runs_and_result_returns_stdout() {
+    let _oscrc = mtui_core::test_support::NoOscrc::set();
     let sess = session();
     let registry = Arc::new(register_all());
 
@@ -212,7 +214,9 @@ async fn job_status_unknown_id_raises() {
 
 /// `job_list` enumerates every started job with its state.
 #[tokio::test]
+#[serial_test::serial(osc_config_env)]
 async fn job_list_reports_started_jobs() {
+    let _oscrc = mtui_core::test_support::NoOscrc::set();
     let sess = session();
     let registry = Arc::new(register_all());
 
@@ -250,7 +254,9 @@ async fn job_cancel_unknown_id_raises() {
 
 /// With no fan-out, `start_jobs` mints one job with the legacy id shape.
 #[tokio::test]
+#[serial_test::serial(osc_config_env)]
 async fn start_jobs_single_template_keeps_one_job() {
+    let _oscrc = mtui_core::test_support::NoOscrc::set();
     let sess = session();
     let registry = Arc::new(register_all());
 
@@ -413,7 +419,9 @@ fn session_with_caps(max_active: usize, max_completed: usize) -> Arc<McpSession>
 /// Spawning up to the active cap succeeds; the next spawn is rejected before a
 /// worker is created, and freeing a slot re-enables spawning.
 #[tokio::test]
+#[serial_test::serial(osc_config_env)]
 async fn active_job_cap_rejects_before_spawn_and_frees_on_finish() {
+    let _oscrc = mtui_core::test_support::NoOscrc::set();
     let sess = session_with_caps(2, 0);
     // `start_job` inserts both records as Running synchronously, before either
     // body runs, so the cap sees two active jobs regardless of gate serialisation.
@@ -468,7 +476,9 @@ async fn fanout_breaching_active_cap_is_rejected_whole() {
 
 /// A zero active cap disables the limit (any number of jobs may run).
 #[tokio::test]
+#[serial_test::serial(osc_config_env)]
 async fn zero_active_cap_disables_the_limit() {
+    let _oscrc = mtui_core::test_support::NoOscrc::set();
     let sess = session_with_caps(0, 0);
     let registry = Arc::new(register_all());
     let mut ids = Vec::new();
@@ -487,7 +497,9 @@ async fn zero_active_cap_disables_the_limit() {
 /// Completed records are FIFO-evicted to the completed cap; running jobs survive
 /// and evicted ids report cleanly as unknown.
 #[tokio::test]
+#[serial_test::serial(osc_config_env)]
 async fn completed_jobs_are_fifo_evicted_to_the_cap() {
+    let _oscrc = mtui_core::test_support::NoOscrc::set();
     let sess = session_with_caps(0, 2);
     let registry = Arc::new(register_all());
 
@@ -645,7 +657,9 @@ async fn job_cancel_wakes_a_status_waiter() {
 /// (early return deleted **and** the worker's `done.cancel()` dropped), never on
 /// either alone.
 #[tokio::test]
+#[serial_test::serial(osc_config_env)]
 async fn job_status_wait_on_a_finished_job_returns_at_once() {
+    let _oscrc = mtui_core::test_support::NoOscrc::set();
     let sess = session();
     let registry = Arc::new(register_all());
     let job_id = sess

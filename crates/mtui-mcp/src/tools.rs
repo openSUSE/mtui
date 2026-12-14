@@ -1451,7 +1451,9 @@ mod tests {
     /// The pinned text shapes: `- id: state (…s) [cmd]` for `job_list`, without
     /// the dash for `job_status`.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn dispatch_job_list_and_status_render_started_job() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let mut config = Config::default();
         config.session_user = "bob".to_owned();
         let session = McpSession::new(config);
@@ -1553,7 +1555,9 @@ mod tests {
     /// poll — and the reply is still the job's own status line. *Which* state it
     /// reports is timing-dependent and pinned in `tests/mcp_jobs.rs`, not here.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn dispatch_job_status_wait_seconds_is_accepted() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let session = McpSession::new(Config::default());
         let registry = Arc::new(register_all());
         let job_id = session
