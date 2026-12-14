@@ -23,6 +23,10 @@ pub mod teregen;
 #[path = "../tests/log_capture.rs"]
 mod log_capture;
 
+#[cfg(test)]
+#[path = "../tests/unpooled_server.rs"]
+mod unpooled_server;
+
 pub use error::{
     GiteaError, HttpError, OpenQAError, OqaSearchError, QemDashboardError, RefhostError, Result,
     SlackError, TeReGenError,

@@ -2117,7 +2117,6 @@ async fn a_refused_reject_reason_is_not_called_ambiguous() {
 /// answers. Mutation caught: routing reads through the write client.
 #[tokio::test]
 async fn reads_do_not_ride_the_write_timeout() {
-    // Keep this delayed-response test isolated from WireMock's shared pool.
     let api = unpooled_server().await;
     Mock::given(method("GET"))
         .and(path("/request/56789"))

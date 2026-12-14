@@ -763,7 +763,7 @@ mod tests {
     #[tokio::test]
     async fn smelt_backed_reads_give_up_after_the_smelt_backed_timeout() {
         // Unpooled: the abandoned request must not reach another test's mock.
-        let server = MockServer::builder().start().await;
+        let server = crate::unpooled_server::unpooled_server().await;
         Mock::given(method("GET"))
             .and(path(checkers_path()))
             .respond_with(
@@ -793,8 +793,7 @@ mod tests {
     /// still fires first.
     #[tokio::test]
     async fn smelt_backed_reads_outwait_the_shared_read_timeout() {
-        // Unpooled: the timed-out probe may still be handled after it returns.
-        let server = MockServer::builder().start().await;
+        let server = crate::unpooled_server::unpooled_server().await;
         Mock::given(method("GET"))
             .and(path(checkers_path()))
             .respond_with(

@@ -468,7 +468,7 @@ mod tests {
     /// The read is capped even when the server holds the answer back.
     #[tokio::test]
     async fn incident_list_is_capped() {
-        let server = MockServer::builder().start().await;
+        let server = crate::unpooled_server::unpooled_server().await;
         Mock::given(method("GET"))
             .and(path("/api/incidents"))
             .respond_with(

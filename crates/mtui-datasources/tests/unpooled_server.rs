@@ -1,4 +1,4 @@
-//! Shared WireMock helpers for integration tests.
+//! Shared WireMock helpers for tests.
 
 use wiremock::MockServer;
 
