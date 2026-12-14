@@ -307,6 +307,21 @@ impl Export {
             }
         };
 
+        let (wd, logs) = (
+            session.config.template_dir.join(rrid.to_string()),
+            session.config.install_logs.clone(),
+        );
+        let packed =
+            tokio::task::spawn_blocking(move || mtui_testreport::pack_oversized(&wd, &logs))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()));
+        if let Err(e) = packed {
+            session
+                .display
+                .println(&format!("packing oversized logs failed: {e}"));
+        }
+
         // After the install logs are written, which the check looks for.
         if let Some(doc) = session.metadata().base().document.as_ref() {
             let line = document_check_line(session, doc);
@@ -1089,6 +1104,28 @@ mod tests {
                 .join("h1.log")
                 .is_file()
         );
+    }
+
+    /// A fresh plain install log retires the `.log.gz` an earlier export or
+    /// commit packed. Mutation caught: not packing after the write.
+    #[tokio::test]
+    async fn a_re_export_removes_a_stale_packed_log() {
+        let (mut session, _buf, dir, _server) = manual_export_fixture(&["h1"]).await;
+        record_versions(&mut session, "h1");
+        let logs = dir
+            .path()
+            .join("SUSE:Maintenance:1:1")
+            .join(&session.config.install_logs);
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("h1.log.gz"), b"stale").unwrap();
+
+        Export
+            .call(&mut session, &matches(&Export, &[]))
+            .await
+            .unwrap();
+
+        assert!(logs.join("h1.log").is_file());
+        assert!(!logs.join("h1.log.gz").exists());
     }
 
     /// #644: overview rows alone are enough to write a host-less Manual export,

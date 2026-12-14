@@ -5,7 +5,10 @@ use std::io::{BufRead, BufReader, Cursor};
 use std::path::{Path, PathBuf};
 
 use mtui_datasources::teregen::{ArtifactEntry, UPLOADS_DIR};
+use mtui_testreport::maybe_gunzip;
+use mtui_testreport::packed::GZ_SUFFIX;
 use mtui_types::sanitize::{POINTER_LIMIT, QUOTE_LIMIT, one_line};
+use serde_json::{Value, json};
 
 use crate::session::McpCommandError;
 use crate::tool_args::refuse;
@@ -106,9 +109,14 @@ fn source_cap_notice(cap: usize) -> String {
     )
 }
 
+/// A gzip stream ended before its trailer, though no cap cut it.
+const TORN_GZIP_NOTICE: &str = "\n…[the gzip stream ends early: the file is cut short, so total_lines \
+     counts the lines decoded and the rest is lost; raising [mcp] max_input_bytes does not help]";
+
 /// Stream `path` line-by-line, buffering only what the request needs.
 ///
-/// Blocking; call inside [`spawn_blocking`](tokio::task::spawn_blocking). Reads
+/// Blocking; call inside [`spawn_blocking`](tokio::task::spawn_blocking). A
+/// gzip file is decompressed, and `max_bytes` bounds the decoded bytes. Reads
 /// at most `max_bytes` source bytes (`0` = unbounded) — a line crossing the cap
 /// is cut there — counting every line for `line_count` while buffering only the
 /// requested content, so a huge file costs O(1) memory beyond the window.
@@ -128,31 +136,40 @@ pub(crate) fn stream_read(
             one_line(&path.display().to_string(), Some(POINTER_LIMIT))
         ))
     })?;
-    let read = stream_read_from(BufReader::new(file), max_bytes, window).map_err(|e| {
-        refuse(format!(
-            "failed to read {}: {e}",
-            one_line(&path.display().to_string(), Some(POINTER_LIMIT))
-        ))
-    })?;
+    let read = maybe_gunzip(BufReader::new(file))
+        .and_then(|reader| stream_read_from(reader, max_bytes, window, false))
+        .map_err(|e| {
+            refuse(format!(
+                "failed to read {}: {e}",
+                one_line(&path.display().to_string(), Some(POINTER_LIMIT))
+            ))
+        })?;
     Ok((
         read,
         path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
     ))
 }
 
-/// [`stream_read`] over bytes already in memory, such as a server fetch.
+/// [`stream_read`] over bytes already in memory, such as a server fetch
+/// ranged to `max_bytes`: a gzip stream filling that range was cut by the cap.
 pub(crate) fn read_bytes(
     bytes: &[u8],
     max_bytes: usize,
     window: Option<(usize, Option<usize>)>,
-) -> StreamRead {
-    stream_read_from(Cursor::new(bytes), max_bytes, window).expect("an in-memory read cannot fail")
+) -> Result<StreamRead, McpCommandError> {
+    let cut_by_cap = max_bytes != 0 && bytes.len() >= max_bytes;
+    maybe_gunzip(Cursor::new(bytes))
+        .and_then(|reader| stream_read_from(reader, max_bytes, window, cut_by_cap))
+        .map_err(|e| refuse(format!("failed to decode the fetched file: {e}")))
 }
 
+/// `cut_by_cap`: a gzip stream ending early was cut by the `max_bytes` cap,
+/// not torn.
 fn stream_read_from<R: BufRead>(
     mut reader: R,
     max_bytes: usize,
     window: Option<(usize, Option<usize>)>,
+    cut_by_cap: bool,
 ) -> std::io::Result<StreamRead> {
     // Window bounds as 0-based half-open [start, end) over line indices.
     let (start, end) = match window {
@@ -172,6 +189,7 @@ fn stream_read_from<R: BufRead>(
     let mut line: Vec<u8> = Vec::new();
     let mut mid_line = false;
     let mut truncated = false;
+    let mut torn = false;
     #[cfg(test)]
     let mut peak_line_bytes = 0usize;
 
@@ -179,6 +197,11 @@ fn stream_read_from<R: BufRead>(
         let avail = match reader.fill_buf() {
             Ok(buf) => buf,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                torn = !cut_by_cap;
+                truncated = cut_by_cap;
+                break;
+            }
             Err(e) => return Err(e),
         };
         if avail.is_empty() {
@@ -233,6 +256,8 @@ fn stream_read_from<R: BufRead>(
     }
     if truncated {
         content.push_str(&source_cap_notice(max_bytes));
+    } else if torn {
+        content.push_str(TORN_GZIP_NOTICE);
     }
 
     Ok(StreamRead {
@@ -358,10 +383,25 @@ pub(crate) fn plain_file_name(name: &str) -> bool {
         )
 }
 
+/// `entry` marked `"encoding": "gzip"` when `name` is a packed file.
+pub(crate) fn with_encoding(mut entry: Value, name: &str) -> Value {
+    if name.ends_with(GZ_SUFFIX) {
+        entry["encoding"] = json!("gzip");
+    }
+    entry
+}
+
+/// The name `commit` packs a `.log` over the artifact cap to, if `name` is one
+/// it packs.
+fn packed_name(name: &str) -> Option<String> {
+    (name.ends_with(".log") && name != CHECKERS_LOG).then(|| format!("{name}{GZ_SUFFIX}"))
+}
+
 /// Where a server listing holds the report file `rel`.
 pub(crate) enum ListedDir {
-    /// The first server directory for `rel` that lists its name.
-    Dir(&'static str),
+    /// The first server directory for `rel` that lists its name, and the name
+    /// to fetch: `rel`'s own, or its packed `.log.gz`.
+    Dir(&'static str, String),
     /// No entry for `rel` in any of its server directories.
     Missing,
     /// Listed by name only, by a server that names no directory.
@@ -369,19 +409,39 @@ pub(crate) enum ListedDir {
 }
 
 /// Finds the report file `rel` in `entries`, preferred server directory first.
+/// A `.log` is also found as its packed `.log.gz`; where the server holds
+/// both in one directory, the newer one is read, since an upload never
+/// deletes the other.
 pub(crate) fn listed_dir(rel: &str, entries: &[ArtifactEntry], install_logs: &Path) -> ListedDir {
     let name = rel.rsplit('/').next().unwrap_or(rel);
-    let named: Vec<&ArtifactEntry> = entries.iter().filter(|e| e.name == name).collect();
-    if named.is_empty() {
-        return ListedDir::Missing;
+    let dirs = server_dirs(rel, install_logs);
+    // `(rank, at, dir)` of the preferred listed copy, and whether every
+    // listed copy names no directory.
+    let lookup = |name: &str| {
+        let named: Vec<&ArtifactEntry> = entries.iter().filter(|e| e.name == name).collect();
+        let hit = dirs.iter().enumerate().find_map(|(rank, dir)| {
+            named
+                .iter()
+                .find(|e| e.dir.as_deref() == Some(*dir))
+                .map(|e| (rank, std::cmp::Reverse(e.at), *dir))
+        });
+        (
+            hit,
+            !named.is_empty() && named.iter().all(|e| e.dir.is_none()),
+        )
+    };
+    let (plain, plain_no_dir) = lookup(name);
+    let (packed, packed_no_dir) = packed_name(name).map_or((None, false), |gz| {
+        let (hit, no_dir) = lookup(&gz);
+        (hit.map(|h| (h, gz)), no_dir)
+    });
+    match (plain, packed) {
+        (Some(p), Some((g, gz))) if (g.0, g.1) < (p.0, p.1) => ListedDir::Dir(g.2, gz),
+        (Some(p), _) => ListedDir::Dir(p.2, name.to_owned()),
+        (None, Some((g, gz))) => ListedDir::Dir(g.2, gz),
+        (None, None) if plain_no_dir || packed_no_dir => ListedDir::NoDir,
+        (None, None) => ListedDir::Missing,
     }
-    if named.iter().all(|e| e.dir.is_none()) {
-        return ListedDir::NoDir;
-    }
-    server_dirs(rel, install_logs)
-        .iter()
-        .find(|dir| named.iter().any(|e| e.dir.as_deref() == Some(**dir)))
-        .map_or(ListedDir::Missing, |dir| ListedDir::Dir(dir))
 }
 
 /// `rel` as a report path the file tools read, checked without a report
@@ -406,7 +466,8 @@ pub(crate) fn readable_report_path(
     Ok(rel.to_owned())
 }
 
-/// What [`resolve_local`] found at an allowed path.
+/// What [`resolve_local`] found at an allowed path: a `.log` with no plain
+/// file is found as its packed `.log.gz`.
 #[derive(Debug)]
 pub(crate) enum LocalLookup {
     Found(PathBuf),
@@ -450,9 +511,15 @@ pub(crate) fn resolve_local(
         )));
     }
     let normalised = parts.join("/");
-    let found = std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_file());
-    let lookup = if found {
+    let is_file = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
+    let packed = parts
+        .last()
+        .and_then(|name| packed_name(name))
+        .map(|gz| target.with_file_name(gz));
+    let lookup = if is_file(&target) {
         LocalLookup::Found(target)
+    } else if let Some(gz) = packed.filter(|gz| is_file(gz)) {
+        LocalLookup::Found(gz)
     } else {
         LocalLookup::Missing
     };
@@ -596,7 +663,7 @@ mod tests {
     fn a_capped_read_consumes_no_more_than_the_cap() {
         let body = vec![b'x'; 1 << 20];
         let mut reader = Chunked::new(&body, 7);
-        let r = stream_read_from(&mut reader, 16, None).unwrap();
+        let r = stream_read_from(&mut reader, 16, None, false).unwrap();
         assert_eq!(reader.pos, 16);
         assert!(r.peak_line_bytes <= 16, "{}", r.peak_line_bytes);
     }
@@ -605,7 +672,7 @@ mod tests {
     fn a_skipped_line_is_never_buffered_even_without_a_cap() {
         let mut body = vec![b'x'; 1 << 20];
         body.extend_from_slice(b"\ny\n");
-        let r = stream_read_from(Chunked::new(&body, 64), 0, Some((2, Some(1)))).unwrap();
+        let r = stream_read_from(Chunked::new(&body, 64), 0, Some((2, Some(1))), false).unwrap();
         assert_eq!(r.content, "y\n");
         assert_eq!(r.line_count, 2);
         assert_eq!(r.peak_line_bytes, 2);
@@ -614,7 +681,8 @@ mod tests {
     #[test]
     fn a_multibyte_char_split_across_buffers_decodes_whole() {
         for chunk in 1..=5 {
-            let r = stream_read_from(Chunked::new("A€B\n".as_bytes(), chunk), 0, None).unwrap();
+            let r =
+                stream_read_from(Chunked::new("A€B\n".as_bytes(), chunk), 0, None, false).unwrap();
             assert_eq!(r.content, "A€B\n", "chunk {chunk}");
             assert_eq!(r.line_count, 1);
         }
@@ -644,7 +712,7 @@ mod tests {
         ];
         for (bytes, cap, source, lines, truncated) in rows {
             for chunk in [1, 2, 3, 64] {
-                let r = stream_read_from(Chunked::new(bytes, chunk), cap, None).unwrap();
+                let r = stream_read_from(Chunked::new(bytes, chunk), cap, None, false).unwrap();
                 let (got, noticed) = split_notice(&r.content);
                 assert_eq!(got, source, "{bytes:?} cap {cap} chunk {chunk}");
                 assert_eq!(r.line_count, lines, "{bytes:?} cap {cap} chunk {chunk}");
@@ -730,7 +798,7 @@ mod tests {
 
     #[test]
     fn read_bytes_notices_one_byte_past_the_cap() {
-        let r = read_bytes(b"abcde", 4, None);
+        let r = read_bytes(b"abcde", 4, None).unwrap();
         let (source, noticed) = split_notice(&r.content);
         assert_eq!(source, "abcd");
         assert!(noticed);
@@ -738,13 +806,106 @@ mod tests {
 
     #[test]
     fn read_bytes_of_exactly_the_cap_has_no_notice() {
-        let r = read_bytes(b"abcd", 4, None);
+        let r = read_bytes(b"abcd", 4, None).unwrap();
         assert_eq!(r.content, "abcd");
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut enc, bytes).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn numbered_lines(n: usize) -> String {
+        (0..n).map(|i| format!("line {i}\n")).collect()
+    }
+
+    /// Bytes gzip cannot shrink, so a cut stream decodes to less than its cut.
+    fn incompressible(len: usize) -> Vec<u8> {
+        let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x.to_le_bytes()[0]
+            })
+            .collect()
+    }
+
+    /// A gzip stream a ranged fetch cut at the cap reads as its decoded prefix
+    /// plus the cap notice. Mutations caught: propagating the early end as an
+    /// error, or calling it torn.
+    #[test]
+    fn a_gzip_stream_cut_at_the_cap_reads_as_its_prefix_with_the_cap_notice() {
+        let data = incompressible(8192);
+        let gz = gzip(&data);
+        let mut decoded = Vec::new();
+        let early_end = std::io::Read::read_to_end(
+            &mut flate2::read::GzDecoder::new(&gz[..4096]),
+            &mut decoded,
+        );
+        assert!(
+            early_end.is_err() && decoded.len() < 4096,
+            "premise: the early end, not the cap, stops it"
+        );
+        let r = read_bytes(&gz[..4096], 4096, None).unwrap();
+        let (source, noticed) = split_notice(&r.content);
+        assert!(noticed);
+        assert!(!source.is_empty());
+        assert!(
+            r.content.ends_with(&source_cap_notice(4096)),
+            "{}",
+            r.content
+        );
+    }
+
+    /// A torn gzip file no cap cut says so instead of offering the cap's
+    /// remedy, locally and for a fetch short of the cap. Mutation caught: the
+    /// cap notice for every early end.
+    #[test]
+    fn a_torn_gzip_stream_has_its_own_notice() {
+        let text = numbered_lines(4000);
+        let gz = gzip(text.as_bytes());
+        let torn = &gz[..gz.len() / 2];
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("h.log.gz");
+        std::fs::write(&path, torn).unwrap();
+        let (local, _) = stream_read(&path, 0, None).unwrap();
+        let fetched = read_bytes(torn, text.len(), None).unwrap();
+        for r in [local, fetched] {
+            let (source, _) = split_notice(&r.content);
+            assert!(!source.is_empty());
+            assert!(text.starts_with(source), "{source:?}");
+            assert!(r.content.ends_with(TORN_GZIP_NOTICE), "{}", r.content);
+        }
+    }
+
+    /// Mutation caught: capping the compressed bytes instead of the decoded.
+    #[test]
+    fn a_gzip_bomb_stops_at_the_decoded_cap() {
+        let gz = gzip(&vec![b'a'; 1 << 20]);
+        assert!(gz.len() < 4096, "premise: the bomb is small on the wire");
+        let r = read_bytes(&gz, 4096, None).unwrap();
+        let (source, noticed) = split_notice(&r.content);
+        assert_eq!(source.len(), 4096);
+        assert!(noticed);
+    }
+
+    #[test]
+    fn a_gzip_file_reads_decoded_whatever_its_name() {
+        let text = numbered_lines(10);
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("h.log");
+        std::fs::write(&path, gzip(text.as_bytes())).unwrap();
+        let (r, _) = stream_read(&path, 0, Some((3, Some(2)))).unwrap();
+        assert_eq!(r.content, "line 2\nline 3\n");
+        assert_eq!(r.line_count, 10);
     }
 
     #[test]
     fn read_bytes_windows_the_fetched_lines() {
-        let r = read_bytes(b"a\nb\nc\n", 0, Some((2, Some(1))));
+        let r = read_bytes(b"a\nb\nc\n", 0, Some((2, Some(1)))).unwrap();
         assert_eq!(r.content, "b\n");
         assert_eq!(r.line_count, 3);
         assert_eq!(r.returned_lines, Some(1));

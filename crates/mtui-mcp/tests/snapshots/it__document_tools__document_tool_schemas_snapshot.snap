@@ -383,7 +383,7 @@ expression: pretty
     "read_only": false
   },
   {
-    "description": "List the report directory's files — `build_checks/`, the install-log directory, `results/` and `checkers.log` — each with its report-relative `path`, `name` and `size`. `server` is the matching teregen artifact (`dir`, `origin`, `size`, `at`), or null when the server has none; sizes differ until `commit` uploads. `server_only` lists server files with no local copy, each with its `dir` and the `path` report_file_read reads it from: null when a same-named copy in a preferred directory answers every such path, the `dir` is missing or not one of `build_checks`, `install_logs` and `uploads`, or the name is not a plain file name. A failed server listing leaves the local list and sets `server_error`. Needs a loaded report document; without one it refuses (run load_template or regenerate). Pass `template=<rrid>` to target a specific loaded template; required when more than one is loaded.",
+    "description": "List the report directory's files — `build_checks/`, the install-log directory, `results/` and `checkers.log` — each with its report-relative `path`, `name` and `size`. `server` is the matching teregen artifact (`dir`, `origin`, `size`, `at`), or null when the server has none; sizes differ until `commit` uploads. `server_only` lists server files with no local copy, each with its `dir` and the `path` report_file_read reads it from: null when a same-named copy in a preferred directory answers every such path, the `dir` is missing or not one of `build_checks`, `install_logs` and `uploads`, or the name is not a plain file name. A gzip-packed `.gz` file, local or server, carries `\"encoding\": \"gzip\"`. A failed server listing leaves the local list and sets `server_error`. Needs a loaded report document; without one it refuses (run load_template or regenerate). Pass `template=<rrid>` to target a specific loaded template; required when more than one is loaded.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -398,7 +398,7 @@ expression: pretty
     "read_only": true
   },
   {
-    "description": "Read one report file as text: `content` and `total_lines`. `path` is relative to the report directory and must be `checkers.log` or sit directly in `build_checks/`, the install-log directory or `results/` (see report_files). `offset`/`limit` page a 1-indexed line window; a window also returns `offset` and `returned_lines`. A file with no local copy falls back to the server's, and the result then carries `\"source\": \"server\"`. Needs a loaded report document; without one it refuses (run load_template or regenerate). Pass `template=<rrid>` to target a specific loaded template; required when more than one is loaded.",
+    "description": "Read one report file as text: `content` and `total_lines`. `path` is relative to the report directory and must be `checkers.log` or sit directly in `build_checks/`, the install-log directory or `results/` (see report_files). `offset`/`limit` page a 1-indexed line window; a window also returns `offset` and `returned_lines`. A file with no local copy falls back to the server's, and the result then carries `\"source\": \"server\"`. A gzip file is read decompressed, and a `.log` path with no plain file reads its packed `.log.gz`. Needs a loaded report document; without one it refuses (run load_template or regenerate). Pass `template=<rrid>` to target a specific loaded template; required when more than one is loaded.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -464,7 +464,7 @@ expression: pretty
     "read_only": true
   },
   {
-    "description": "List the files TeReGen holds for the report (`name`, `dir`, `origin`, `size`, `at`), each with the `path` published_file_read reads it from: null when a same-named copy in a preferred directory answers every such path, the `dir` is missing or not one of `build_checks`, `install_logs` and `uploads`, or the name is not a plain, printable file name. A failed listing, a 404 included, is an error. Reads TeReGen's published copy by `rrid`; needs nothing loaded and changes nothing, locally or on the server. Every result carries `rrid` and `\"source\": \"published\"`, and a `note` when this session holds unsaved report-document edits to the same update that the published copy does not include.",
+    "description": "List the files TeReGen holds for the report (`name`, `dir`, `origin`, `size`, `at`), each with the `path` published_file_read reads it from: null when a same-named copy in a preferred directory answers every such path, the `dir` is missing or not one of `build_checks`, `install_logs` and `uploads`, or the name is not a plain, printable file name. A gzip-packed `.gz` file carries `\"encoding\": \"gzip\"`. A failed listing, a 404 included, is an error. Reads TeReGen's published copy by `rrid`; needs nothing loaded and changes nothing, locally or on the server. Every result carries `rrid` and `\"source\": \"published\"`, and a `note` when this session holds unsaved report-document edits to the same update that the published copy does not include.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -482,7 +482,7 @@ expression: pretty
     "read_only": true
   },
   {
-    "description": "Read one of the report's server files as text: `content` and `total_lines`. `path` is a `path` published_files lists (`checkers.log`, or a file directly in `build_checks/`, the install-log directory or `results/`); a name the listing does not hold is refused. `offset`/`limit` page a 1-indexed line window, and the read is capped and decoded like report_file_read's. `content` is returned as stored: it may hold control characters. An empty file has `empty: true`. Reads TeReGen's published copy by `rrid`; needs nothing loaded and changes nothing, locally or on the server. Every result carries `rrid` and `\"source\": \"published\"`, and a `note` when this session holds unsaved report-document edits to the same update that the published copy does not include.",
+    "description": "Read one of the report's server files as text: `content` and `total_lines`. `path` is a `path` published_files lists (`checkers.log`, or a file directly in `build_checks/`, the install-log directory or `results/`); a name the listing does not hold is refused. `offset`/`limit` page a 1-indexed line window, and the read is capped and decoded like report_file_read's: a gzip file is read decompressed, and a `.log` path also finds its packed `.log.gz`, the newer one when a directory lists both. `content` is returned as stored: it may hold control characters. An empty file has `empty: true`. Reads TeReGen's published copy by `rrid`; needs nothing loaded and changes nothing, locally or on the server. Every result carries `rrid` and `\"source\": \"published\"`, and a `note` when this session holds unsaved report-document edits to the same update that the published copy does not include.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {

@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::report_files::{
     ListedDir, LocalLookup, list_local, listed_dir, read_bytes, resolve_local, server_dirs,
-    server_read_path, stream_read,
+    server_read_path, stream_read, with_encoding,
 };
 use crate::session::{
     CallScope, DEFAULT_PROGRESS_INTERVAL, McpCommandError, McpSession, ProgressSink, ScopeSlot,
@@ -486,7 +486,8 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
              lists server files with no local copy, each with its `dir` and the `path` \
              report_file_read reads it from: null when a same-named copy in a preferred directory \
              answers every such path, the `dir` is missing or not one of `build_checks`, \
-             `install_logs` and `uploads`, or the name is not a plain file name. A failed server \
+             `install_logs` and `uploads`, or the name is not a plain file name. A gzip-packed \
+             `.gz` file, local or server, carries `\"encoding\": \"gzip\"`. A failed server \
              listing leaves the local list and sets `server_error`. {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
         ),
         input_schema: schema(vec![("template", template_prop())], &[]),
@@ -501,7 +502,8 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
              the install-log directory or `results/` (see report_files). `offset`/`limit` page a \
              1-indexed line window; a window also returns `offset` and `returned_lines`. A file with \
              no local copy falls back to the server's, and the result then carries \
-             `\"source\": \"server\"`. {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
+             `\"source\": \"server\"`. A gzip file is read decompressed, and a `.log` path with \
+             no plain file reads its packed `.log.gz`. {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
         ),
         input_schema: schema(
             vec![
@@ -1099,8 +1101,8 @@ async fn read_from_server(
     let entries = server_listing(client, id)
         .await
         .map_err(|e| refuse(format!("{} (server listing failed: {e})", missing())))?;
-    let dir = match listed_dir(rel, &entries, install_logs) {
-        ListedDir::Dir(dir) => dir,
+    let (dir, name) = match listed_dir(rel, &entries, install_logs) {
+        ListedDir::Dir(dir, name) => (dir, name),
         ListedDir::Missing => return Err(missing()),
         ListedDir::NoDir => {
             return Err(refuse(format!(
@@ -1112,7 +1114,7 @@ async fn read_from_server(
 
     let client = client.as_ref().map_err(|e| refuse(e.clone()))?;
     client
-        .read_artifact(id, dir, name, max_bytes)
+        .read_artifact(id, dir, &name, max_bytes)
         .await
         .map_err(|e| match e {
             TeregenV2Error::NotFound => missing(),
@@ -1159,7 +1161,12 @@ async fn report_files(
         Ok(entries) => (entries, None),
         Err(e) => (Vec::new(), Some(e)),
     };
-    let artifact = |e: &ArtifactEntry| json!({ "dir": e.dir, "origin": e.origin.as_str(), "size": e.size, "at": e.at });
+    let artifact = |e: &ArtifactEntry| {
+        with_encoding(
+            json!({ "dir": e.dir, "origin": e.origin.as_str(), "size": e.size, "at": e.at }),
+            &e.name,
+        )
+    };
     // `report_file_read` reads a local file's path from these server
     // directories, preferred first; a server that predates `dir` is matched by
     // name alone, behind any entry that names its directory.
@@ -1180,12 +1187,15 @@ async fn report_files(
                 .filter_map(|e| preference(e, &f.path).map(|rank| (rank, e)))
                 .min_by_key(|(rank, _)| *rank)
                 .map(|(_, e)| artifact(e));
-            json!({
-                "path": f.path,
-                "name": f.name,
-                "size": f.size,
-                "server": matched,
-            })
+            with_encoding(
+                json!({
+                    "path": f.path,
+                    "name": f.name,
+                    "size": f.size,
+                    "server": matched,
+                }),
+                &f.name,
+            )
         })
         .collect();
     // A server copy that a local file of the same name would be read in place
@@ -1207,14 +1217,17 @@ async fn report_files(
     let server_only: Vec<Value> = by_key
         .iter()
         .map(|((name, dir), e)| {
-            json!({
-                "name": name,
-                "dir": e.dir,
-                "path": server_read_path(name, *dir, &listed, &install_logs),
-                "origin": e.origin.as_str(),
-                "size": e.size,
-                "at": e.at,
-            })
+            with_encoding(
+                json!({
+                    "name": name,
+                    "dir": e.dir,
+                    "path": server_read_path(name, *dir, &listed, &install_logs),
+                    "origin": e.origin.as_str(),
+                    "size": e.size,
+                    "at": e.at,
+                }),
+                name,
+            )
         })
         .collect();
 
@@ -1254,7 +1267,7 @@ async fn report_file_read(
         }
         LocalLookup::Missing => {
             let bytes = read_from_server(&client, &id, &rel, &install_logs, max_input).await?;
-            let read = blocking(move || read_bytes(&bytes, max_input, window)).await?;
+            let read = blocking(move || read_bytes(&bytes, max_input, window)).await??;
             (read, Some("server"))
         }
     };

@@ -554,7 +554,10 @@ fn local_check(
         }
         // Only the manual export names an install log `<host>.log`.
         if manual {
-            let hosts: Vec<&str> = logs.iter().filter_map(|n| n.strip_suffix(".log")).collect();
+            let hosts: Vec<&str> = logs
+                .iter()
+                .filter_map(|n| n.strip_suffix(".log.gz").or_else(|| n.strip_suffix(".log")))
+                .collect();
             findings.extend(host_unaccounted_findings(doc, &hosts));
         }
     }
@@ -1353,6 +1356,34 @@ mod tests {
         assert_eq!(out["warnings"], 1);
         assert_eq!(out["findings"][0]["code"], "no-install-log");
         assert_eq!(out["findings"][0]["severity"], "warning");
+    }
+
+    /// A log `commit` packed is still the host's install log, and a packed
+    /// log of a host the report never names still warns. Mutations caught:
+    /// an install-log name that must end in `.log`, or a host name that keeps
+    /// the `.gz`.
+    #[tokio::test]
+    async fn a_packed_install_log_counts_as_the_install_log() {
+        let (mut s, buf, wd) = session_with_protocol(&finished_manual()).await;
+        let log = wd.path().join(host_log(HOST));
+        std::fs::rename(&log, log.with_extension("log.gz")).unwrap();
+        std::fs::write(
+            wd.path()
+                .join(host_log("stray-host"))
+                .with_extension("log.gz"),
+            "log",
+        )
+        .unwrap();
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = json_out(&buf);
+        assert_eq!(
+            (&out["ok"], &out["warnings"]),
+            (&json!(true), &json!(1)),
+            "{out}"
+        );
+        let found = unaccounted(&out);
+        assert_eq!(found.len(), 1, "{out}");
+        assert!(found[0].starts_with("stray-host: commit uploads"), "{out}");
     }
 
     #[tokio::test]

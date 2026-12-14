@@ -4,7 +4,7 @@
 use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 use mtui_datasources::teregen::{ArtifactStored, TeregenV2};
-use mtui_testreport::{RevisionError, collect_artifacts, upload_current};
+use mtui_testreport::{RevisionError, collect_artifacts, pack_oversized, upload_current};
 use mtui_types::report_document::check::{Finding, FindingCode, Tally};
 use mtui_types::report_document::{ReportDocument, Req, Unmodelled, control, policy};
 
@@ -247,6 +247,11 @@ pub(crate) async fn upload_and_report(
         .map_err(|e| CommandError::Other(format!("no report working directory: {e}")))?;
     let install_logs = session.config.install_logs.clone();
 
+    let (wd, logs) = (report_wd.clone(), install_logs.clone());
+    tokio::task::spawn_blocking(move || pack_oversized(&wd, &logs))
+        .await
+        .map_err(|e| CommandError::Other(format!("packing oversized logs failed: {e}")))?
+        .map_err(|e| CommandError::Other(format!("packing oversized logs failed: {e}")))?;
     let collected = collect_artifacts(&report_wd, &install_logs)
         .map_err(|e| CommandError::Other(format!("collecting artifacts failed: {e}")))?;
 
@@ -555,6 +560,55 @@ mod tests {
                 .any(|l| l == "report_check: 3 errors, 1 warnings"),
             "{out}"
         );
+    }
+
+    /// An install log over the artifact cap is uploaded gzipped, under its
+    /// `.log.gz` name, after the document. Mutation caught: packing after the
+    /// artifacts are collected.
+    #[tokio::test]
+    async fn an_oversized_install_log_is_uploaded_packed() {
+        let server = MockServer::start().await;
+        let (_dir, store_file) = store_path();
+        mount_auth_success(&server).await;
+        let doc_id = "SUSE:Maintenance:1:1";
+        let doc = minimal_document(doc_id);
+        Mock::given(method("PUT"))
+            .and(wpath(format!("/reports/{doc_id}")))
+            .respond_with(
+                ResponseTemplate::new(202).set_body_string(serde_json::to_string(&doc).unwrap()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(wpath(format!("/reports/{doc_id}/artifacts/h1.log.gz")))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (mut session, buf) = session_with_hosts(doc_id, &["h1"], "ok");
+        let tmp = set_bare_report_wd(&mut session);
+        std::fs::create_dir_all(tmp.path().join("install_logs")).unwrap();
+        let big = vec![b'z'; mtui_datasources::MAX_API_BODY + 1];
+        std::fs::write(tmp.path().join("install_logs/h1.log"), &big).unwrap();
+        session.metadata_mut().base_mut().document = Some(doc);
+        session.metadata_mut().base_mut().document_etag = Some("\"x\"".to_owned());
+
+        let client = teregen_v2_client(&server, store_file);
+        commit_document(&mut session, &client).await.unwrap();
+
+        assert!(buf.contents().contains("artifact h1.log.gz: new"));
+        assert!(!tmp.path().join("install_logs/h1.log").exists());
+        let sent = server.received_requests().await.unwrap();
+        let body = &sent.last().unwrap().body;
+        let mut unpacked = Vec::new();
+        std::io::Read::read_to_end(
+            &mut mtui_testreport::maybe_gunzip(body.as_slice()).unwrap(),
+            &mut unpacked,
+        )
+        .unwrap();
+        assert!(unpacked == big, "the upload decodes to the log");
     }
 
     /// `commit` prints each uploaded install log of a host the document never

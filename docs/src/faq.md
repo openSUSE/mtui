@@ -150,6 +150,13 @@ writes the install logs to the report directory. A Manual export also fetches th
 QEM Dashboard results into `testing.openqa`. The document stays local until
 `commit` uploads it. Re-exporting updates the same sections in place.
 
+TeReGen refuses an artifact above 16 MiB. `commit` and `export` gzip a `.log`
+over that size in the install-log directory or `results/` to `<name>.log.gz`
+and remove the plain file, and `commit` uploads the `.log.gz`; `checkers.log`
+is never packed. A file still over the cap is refused, each one named with its
+size. `commit` packs before its other checks can refuse, which is harmless:
+packing again changes nothing.
+
 A `Manual` export must run from the session that ran `update`: the before/after
 package versions exist only in that process, so from any other session `export`
 refuses rather than write a report with no verdict. It also refuses when no

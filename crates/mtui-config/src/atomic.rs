@@ -38,6 +38,19 @@ use std::path::{Path, PathBuf};
 pub fn write(data: &[u8], path: &Path) -> io::Result<()> {
     use io::Write as _;
 
+    write_with(path, |file| file.write_all(data))
+}
+
+/// [`write()`], with the temp file's content produced by `fill` instead of
+/// handed over as one buffer, so a large source can be streamed into it.
+///
+/// # Errors
+///
+/// As [`write()`], plus any error `fill` returns.
+pub fn write_with(
+    path: &Path,
+    fill: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent) = parent {
         std::fs::create_dir_all(parent)?;
@@ -55,7 +68,7 @@ pub fn write(data: &[u8], path: &Path) -> io::Result<()> {
     }
     let mut file = opts.open(&tmp)?;
 
-    if let Err(e) = file.write_all(data).and_then(|()| file.sync_all()) {
+    if let Err(e) = fill(&mut file).and_then(|()| file.sync_all()) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }

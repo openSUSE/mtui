@@ -72,6 +72,8 @@ tracing-subscriber = { workspace = true, optional = true }
 [dev-dependencies]
 async-trait.workspace = true
 clap.workspace = true
+# Gzip fixtures for the packed-log reads; already in the tree via `mtui-testreport`.
+flate2.workspace = true
 # Perf baseline bench: MCP scoped-lock acquire/release contention.
 criterion.workspace = true
 futures.workspace = true

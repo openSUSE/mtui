@@ -12,6 +12,7 @@ pub mod export;
 pub mod export_authoring;
 pub mod ingest;
 pub mod lifecycle;
+pub mod packed;
 pub mod products;
 pub mod reports;
 pub mod revision;
@@ -37,6 +38,7 @@ pub use export::{
 pub use export_authoring::author_export;
 pub use ingest::{apply_document, testplatform_lines};
 pub use lifecycle::{LoadCancelled, LoadContext, UpdateKind, make_testreport};
+pub use packed::{PackError, maybe_gunzip, pack_oversized};
 pub use products::{normalize, normalize_16};
 pub use reports::repoparse::{ProductParseError, gitrepoparse, parse_product, reporepoparse};
 pub use reports::{NullReport, ObsReport, PiReport, SlReport};

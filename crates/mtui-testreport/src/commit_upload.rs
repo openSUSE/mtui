@@ -28,10 +28,11 @@ pub const CHECKERS_LOG: &str = "checkers.log";
 pub const RESULTS_DIR: &str = "results";
 
 /// Whether an artifact named `name` is an install log: a `.log` file other
-/// than [`CHECKERS_LOG`], as `export` names them (`<host>.log`).
+/// than [`CHECKERS_LOG`], as `export` names them (`<host>.log`), or one
+/// packed to `.log.gz`.
 #[must_use]
 pub fn is_install_log_name(name: &str) -> bool {
-    name.ends_with(".log") && name != CHECKERS_LOG
+    (name.ends_with(".log") || name.ends_with(".log.gz")) && name != CHECKERS_LOG
 }
 
 /// The install logs [`collect_artifacts`] finds in `<report_wd>/<install_logs>/`,
@@ -45,7 +46,12 @@ pub fn install_log_names(
     install_logs: &Path,
 ) -> Result<Vec<String>, CollectError> {
     let mut by_name = BTreeMap::new();
-    collect_dir(&report_wd.join(install_logs), &mut by_name, &mut Vec::new())?;
+    collect_dir(
+        &report_wd.join(install_logs),
+        &mut by_name,
+        &mut Vec::new(),
+        &mut Found::new(u64::MAX),
+    )?;
     Ok(by_name
         .into_keys()
         .filter(|name| is_install_log_name(name))
@@ -86,11 +92,11 @@ pub enum CollectError {
         /// The second.
         b: PathBuf,
     },
-    /// A file exceeds [`MAX_API_BODY`].
-    #[error("{}: exceeds the {MAX_API_BODY}-byte limit", path.display())]
+    /// Files over [`MAX_API_BODY`], even after `commit` packed its logs.
+    #[error("over the {MAX_API_BODY}-byte artifact limit: {}", sizes(files))]
     TooLarge {
-        /// The oversize file.
-        path: PathBuf,
+        /// Every oversize file with its size in bytes, by path.
+        files: Vec<(PathBuf, u64)>,
     },
     /// A filesystem operation failed.
     #[error("{}: {source}", path.display())]
@@ -102,13 +108,32 @@ pub enum CollectError {
     },
 }
 
-/// `true` when a file of `len` bytes would exceed [`MAX_API_BODY`] — also
-/// `true` if `len` does not even fit a local `usize` (a 32-bit target), since
-/// that is necessarily larger than the limit.
-fn too_large(len: u64) -> bool {
-    match usize::try_from(len) {
-        Ok(len) => len > MAX_API_BODY,
-        Err(_) => true,
+fn sizes(files: &[(PathBuf, u64)]) -> String {
+    files
+        .iter()
+        .map(|(path, size)| format!("{} ({size} bytes)", path.display()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The files over the cap a collection saw.
+struct Found {
+    cap: u64,
+    oversized: Vec<(PathBuf, u64)>,
+}
+
+impl Found {
+    fn new(cap: u64) -> Self {
+        Self {
+            cap,
+            oversized: Vec::new(),
+        }
+    }
+
+    fn check(&mut self, path: &Path, len: u64) {
+        if len > self.cap {
+            self.oversized.push((path.to_path_buf(), len));
+        }
     }
 }
 
@@ -120,6 +145,7 @@ fn collect_dir(
     dir: &Path,
     by_name: &mut BTreeMap<String, PathBuf>,
     skipped: &mut Vec<PathBuf>,
+    found: &mut Found,
 ) -> Result<(), CollectError> {
     if !dir.is_dir() {
         return Ok(());
@@ -153,9 +179,7 @@ fn collect_dir(
                 source: e,
             })?
             .len();
-        if too_large(len) {
-            return Err(CollectError::TooLarge { path });
-        }
+        found.check(&path, len);
         if let Some(existing) = by_name.insert(name.clone(), path.clone()) {
             return Err(CollectError::Collision {
                 name,
@@ -176,18 +200,35 @@ fn collect_dir(
 ///
 /// See [`CollectError`].
 pub fn collect_artifacts(report_wd: &Path, install_logs: &Path) -> Result<Collected, CollectError> {
+    collect_with(report_wd, install_logs, MAX_API_BODY as u64)
+}
+
+pub(crate) fn collect_with(
+    report_wd: &Path,
+    install_logs: &Path,
+    cap: u64,
+) -> Result<Collected, CollectError> {
     let mut skipped = Vec::new();
     let mut by_name: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut found = Found::new(cap);
 
-    collect_dir(&report_wd.join(install_logs), &mut by_name, &mut skipped)?;
-    collect_dir(&report_wd.join(RESULTS_DIR), &mut by_name, &mut skipped)?;
+    collect_dir(
+        &report_wd.join(install_logs),
+        &mut by_name,
+        &mut skipped,
+        &mut found,
+    )?;
+    collect_dir(
+        &report_wd.join(RESULTS_DIR),
+        &mut by_name,
+        &mut skipped,
+        &mut found,
+    )?;
 
     let checkers_log = report_wd.join(CHECKERS_LOG);
     match std::fs::symlink_metadata(&checkers_log) {
         Ok(meta) if meta.is_file() => {
-            if too_large(meta.len()) {
-                return Err(CollectError::TooLarge { path: checkers_log });
-            }
+            found.check(&checkers_log, meta.len());
             if let Some(existing) = by_name.insert(CHECKERS_LOG.to_owned(), checkers_log.clone()) {
                 return Err(CollectError::Collision {
                     name: CHECKERS_LOG.to_owned(),
@@ -206,6 +247,11 @@ pub fn collect_artifacts(report_wd: &Path, install_logs: &Path) -> Result<Collec
         }
     }
 
+    if !found.oversized.is_empty() {
+        return Err(CollectError::TooLarge {
+            files: found.oversized,
+        });
+    }
     Ok(Collected {
         files: by_name.into_iter().collect(),
         skipped,
@@ -427,20 +473,70 @@ mod tests {
     fn oversize_file_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let wd = tmp.path();
-        write(wd, "install_logs/huge.log", &vec![0u8; MAX_API_BODY + 1]);
+        let huge = write(wd, "install_logs/huge.log", &vec![0u8; MAX_API_BODY + 1]);
 
         let err = collect_artifacts(wd, Path::new("install_logs")).unwrap_err();
-        assert!(matches!(err, CollectError::TooLarge { .. }));
+        let size = MAX_API_BODY as u64 + 1;
+        assert!(
+            matches!(&err, CollectError::TooLarge { files } if *files == [(huge, size)]),
+            "{err:?}"
+        );
+    }
+
+    /// `checkers.log` is refused rather than packed.
+    #[test]
+    fn oversize_checkers_log_is_refused_and_left_plain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wd = tmp.path();
+        write(wd, "checkers.log", &[b'c'; 200]);
+
+        crate::packed::pack_over(wd, Path::new("install_logs"), 64).unwrap();
+        let err = collect_with(wd, Path::new("install_logs"), 64).unwrap_err();
+        assert!(
+            matches!(&err, CollectError::TooLarge { files } if *files == [(wd.join("checkers.log"), 200)]),
+            "{err:?}"
+        );
+    }
+
+    /// Every file still over the cap once packed is named with its size.
+    /// Mutation caught: returning on the first oversize file.
+    #[test]
+    fn every_file_still_over_the_cap_after_packing_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wd = tmp.path();
+        let logs = Path::new("install_logs");
+        write(wd, "install_logs/a.log", &crate::packed::noise(1, 300));
+        write(wd, "results/b.log", &crate::packed::noise(2, 400));
+        write(wd, "results/ok.log", &[b'k'; 300]);
+
+        crate::packed::pack_over(wd, logs, 64).unwrap();
+        let err = collect_with(wd, logs, 64).unwrap_err();
+        let CollectError::TooLarge { files } = &err else {
+            panic!("{err:?}");
+        };
+        let names: Vec<_> = files.iter().map(|(p, _)| p.clone()).collect();
+        assert_eq!(
+            names,
+            [
+                wd.join("install_logs/a.log.gz"),
+                wd.join("results/b.log.gz")
+            ]
+        );
+        assert!(files.iter().all(|(_, size)| *size > 64), "{files:?}");
+        let message = err.to_string();
+        for (path, size) in files {
+            assert!(
+                message.contains(&format!("{} ({size} bytes)", path.display())),
+                "{message}"
+            );
+        }
     }
 
     #[test]
-    fn oversize_checkers_log_is_refused() {
-        let tmp = tempfile::tempdir().unwrap();
-        let wd = tmp.path();
-        write(wd, "checkers.log", &vec![0u8; MAX_API_BODY + 1]);
-
-        let err = collect_artifacts(wd, Path::new("install_logs")).unwrap_err();
-        assert!(matches!(err, CollectError::TooLarge { .. }));
+    fn a_packed_install_log_is_an_install_log() {
+        assert!(is_install_log_name("h1.log.gz"));
+        assert!(!is_install_log_name("h1.gz"));
+        assert!(!is_install_log_name(CHECKERS_LOG));
     }
 
     #[test]
