@@ -15,6 +15,17 @@ fn the_shipped_schema_loads() {
     Schema::load().expect("every keyword in the shipped schema is understood");
 }
 
+/// `statistics` is written by tooling, not by hand, and uses keywords the
+/// walker refuses.
+#[test]
+fn shipped_schema_still_parses() {
+    let root = Schema::load()
+        .expect("the statistics section is pruned before the walk")
+        .for_kind("maintenance");
+    assert!(root.lookup("/statistics").is_none());
+    assert!(root.lookup("/review").is_some());
+}
+
 #[test]
 fn an_unknown_keyword_fails_the_load_with_its_location() {
     let mut schema: Value = serde_json::from_str(SCHEMA_JSON).unwrap();

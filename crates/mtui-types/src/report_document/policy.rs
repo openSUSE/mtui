@@ -350,6 +350,23 @@ mod tests {
     }
 
     #[test]
+    fn statistics_is_not_editable() {
+        for pointer in [
+            "/statistics",
+            "/statistics/time",
+            "/statistics/time/wall/total",
+            "/statistics/time/by_phase/validate",
+            "/statistics/tokens/model",
+            "/statistics/tokens/by_tool/0/tool",
+        ] {
+            assert!(!is_editable(pointer), "{pointer}");
+            assert!(!is_editable_parent(pointer), "{pointer}");
+            assert!(!is_creatable_root(pointer), "{pointer}");
+            assert!(!quotes_log(pointer), "{pointer}");
+        }
+    }
+
+    #[test]
     fn pipeline_facts_and_export_output_are_not_editable() {
         for pointer in [
             "/people/testers",

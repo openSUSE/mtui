@@ -66,7 +66,8 @@
     "issues": { "$ref": "#/$defs/issues" },
     "new_issues": { "$ref": "#/$defs/new_issues" },
     "testing": { "$ref": "#/$defs/testing" },
-    "review": { "$ref": "#/$defs/review" }
+    "review": { "$ref": "#/$defs/review" },
+    "statistics": { "$ref": "#/$defs/statistics" }
   },
 
   "$defs": {
@@ -573,6 +574,173 @@
           "format": "date-time"
         }
       }
+    },
+
+    "statistics": {
+      "description": "Optional measurements of the validation itself, written by the tester's tooling and not part of the human report. Every field is optional; leave out what was not measured (null is not allowed).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "time": {
+          "description": "Where the time went. Durations are seconds, timestamps RFC 3339.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "timeline": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "picked_at": { "type": "string", "format": "date-time" },
+                "validation_started_at": { "type": "string", "format": "date-time" },
+                "validation_finished_at": { "type": "string", "format": "date-time" },
+                "ready_at": { "type": "string", "format": "date-time" },
+                "decided_at": { "type": "string", "format": "date-time" }
+              }
+            },
+            "wall": {
+              "description": "`total` from pick to decision, split into `active` (tooling busy) and `waiting`.",
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "total": { "$ref": "#/$defs/seconds" },
+                "active": { "$ref": "#/$defs/seconds" },
+                "waiting": { "$ref": "#/$defs/seconds" }
+              }
+            },
+            "by_phase": { "$ref": "#/$defs/seconds_by_name" },
+            "by_activity": { "$ref": "#/$defs/seconds_by_name" },
+            "rounds": {
+              "type": "array",
+              "maxItems": 256,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "n"],
+                "properties": {
+                  "kind": { "$ref": "#/$defs/round_kind" },
+                  "n": { "type": "integer", "minimum": 1 },
+                  "started_at": { "type": "string", "format": "date-time" },
+                  "seconds": { "$ref": "#/$defs/seconds" }
+                }
+              }
+            },
+            "waits": {
+              "description": "Seconds spent waiting, by reason, such as `session_busy`, `host_locked`, `openqa_pending`, `template_missing`, `teregen_unavailable` or `user_decision`.",
+              "$ref": "#/$defs/seconds_by_name"
+            },
+            "host_time": {
+              "description": "Seconds per reference host, keyed by host name.",
+              "type": "object",
+              "maxProperties": 256,
+              "propertyNames": { "pattern": "^[A-Za-z0-9._-]+$", "maxLength": 256 },
+              "additionalProperties": {
+                "description": "Seconds by operation, such as `install`, `update`, `test`, `cleanup`, `reboot`, `prepare` or `downgrade`.",
+                "$ref": "#/$defs/seconds_by_name"
+              }
+            }
+          }
+        },
+        "tokens": {
+          "description": "Model token use. Phase and activity names match those under `time`.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "model": {
+              "description": "The model used, or a list when several were.",
+              "oneOf": [
+                { "type": "string", "maxLength": 256 },
+                {
+                  "type": "array",
+                  "items": { "type": "string", "maxLength": 256 },
+                  "minItems": 1,
+                  "maxItems": 256
+                }
+              ]
+            },
+            "harness": {
+              "description": "Tool and version, such as `opencode 2.4.4`.",
+              "type": "string",
+              "maxLength": 256
+            },
+            "attribution": {
+              "description": "`exact` when every token was recorded against this update, `inferred` when it was attributed afterwards.",
+              "enum": ["exact", "inferred"]
+            },
+            "by_phase": {
+              "description": "Keyed by phase, such as `validate`, `refute`, `remediate`, `bug-draft`, `bug-refute` or `orchestration`.",
+              "$ref": "#/$defs/token_counts_by_name"
+            },
+            "by_activity": {
+              "description": "Keyed by activity, such as `bug_testing`, `regression_testing`, `host_setup_cleanup`, `openqa_review`, `build_log_review`, `report_writing`, `bug_filing` or `other`.",
+              "$ref": "#/$defs/token_counts_by_name"
+            },
+            "rounds": {
+              "type": "array",
+              "maxItems": 256,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "n", "counts"],
+                "properties": {
+                  "kind": { "$ref": "#/$defs/round_kind" },
+                  "n": { "type": "integer", "minimum": 1 },
+                  "counts": { "$ref": "#/$defs/token_counts" }
+                }
+              }
+            },
+            "by_tool": {
+              "type": "array",
+              "maxItems": 256,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["tool"],
+                "properties": {
+                  "tool": { "type": "string", "maxLength": 256 },
+                  "calls": { "type": "integer", "minimum": 0 },
+                  "result_bytes": { "type": "integer", "minimum": 0 },
+                  "est_tokens": { "type": "integer", "minimum": 0 }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+
+    "round_kind": {
+      "description": "Such as `refute` or `remediate`.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]*$",
+      "maxLength": 256
+    },
+
+    "seconds": { "type": "number", "minimum": 0 },
+
+    "seconds_by_name": {
+      "type": "object",
+      "maxProperties": 256,
+      "propertyNames": { "pattern": "^[a-z][a-z0-9_-]*$", "maxLength": 256 },
+      "additionalProperties": { "$ref": "#/$defs/seconds" }
+    },
+
+    "token_counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "input": { "type": "integer", "minimum": 0 },
+        "output": { "type": "integer", "minimum": 0 },
+        "reasoning": { "type": "integer", "minimum": 0 },
+        "cache_read": { "type": "integer", "minimum": 0 },
+        "cache_write": { "type": "integer", "minimum": 0 }
+      }
+    },
+
+    "token_counts_by_name": {
+      "type": "object",
+      "maxProperties": 256,
+      "propertyNames": { "pattern": "^[a-z][a-z0-9_-]*$", "maxLength": 256 },
+      "additionalProperties": { "$ref": "#/$defs/token_counts" }
     }
   }
 }

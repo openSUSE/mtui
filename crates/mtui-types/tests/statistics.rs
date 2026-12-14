@@ -1,0 +1,479 @@
+//! The typed `statistics` section against the committed schema.
+
+use std::collections::BTreeMap;
+
+use mtui_types::report_document::statistics::{
+    Attribution, CAP, Model, Name, Seconds, Statistics, Time, TimeRound, Timeline, Timestamp,
+    TokenCounts, TokenRound, Tokens, ToolUse, Wall, is_valid_host,
+};
+use serde_json::{Value, json};
+
+use crate::schema_conformance::{ConformanceError, validate_against_schema};
+
+const MAXIMAL: &str = include_str!("fixtures/document/maximal.json");
+
+/// Validates `statistics` as the section of an otherwise valid document.
+fn validate(statistics: &Statistics) -> Result<(), Vec<ConformanceError>> {
+    let mut document: Value = serde_json::from_str(MAXIMAL).unwrap();
+    document["statistics"] = serde_json::to_value(statistics).unwrap();
+    validate_against_schema(&document)
+}
+
+fn name(s: &str) -> Name {
+    Name(s.to_owned())
+}
+
+fn at(s: &str) -> Option<Timestamp> {
+    Some(Timestamp(s.to_owned()))
+}
+
+fn secs(s: f64) -> Option<Seconds> {
+    Some(Seconds(s))
+}
+
+fn counts() -> TokenCounts {
+    TokenCounts {
+        input: Some(1),
+        output: Some(2),
+        reasoning: Some(3),
+        cache_read: Some(4),
+        cache_write: Some(5),
+    }
+}
+
+fn seconds_by(names: &[&str]) -> BTreeMap<Name, Seconds> {
+    names.iter().map(|n| (name(n), Seconds(1.5))).collect()
+}
+
+fn full() -> Statistics {
+    Statistics {
+        time: Some(Time {
+            timeline: Some(Timeline {
+                picked_at: at("2026-12-14T08:00:00Z"),
+                validation_started_at: at("2026-12-14T08:05:00Z"),
+                validation_finished_at: at("2026-12-14T09:00:00.25Z"),
+                ready_at: at("2026-12-14T10:00:00+01:00"),
+                decided_at: at("2026-12-14T11:00:00Z"),
+            }),
+            wall: Some(Wall {
+                total: secs(10800.0),
+                active: secs(7200.5),
+                waiting: secs(3599.5),
+            }),
+            by_phase: Some(seconds_by(&["validate", "bug-draft", "orchestration"])),
+            by_activity: Some(seconds_by(&["bug_testing", "other"])),
+            rounds: Some(vec![TimeRound {
+                kind: name("refute"),
+                n: 1,
+                started_at: at("2026-12-14T09:10:00Z"),
+                seconds: secs(600.0),
+            }]),
+            waits: Some(seconds_by(&["session_busy", "host_locked"])),
+            host_time: Some(BTreeMap::from([(
+                "host-s390x.example.com".to_owned(),
+                seconds_by(&["install", "reboot"]),
+            )])),
+        }),
+        tokens: Some(Tokens {
+            model: Some(Model::Many(vec!["model-a".into(), "model-b".into()])),
+            harness: Some("opencode 2.4.4".into()),
+            attribution: Some(Attribution::Inferred),
+            by_phase: Some(BTreeMap::from([(name("bug-refute"), counts())])),
+            by_activity: Some(BTreeMap::from([(name("report_writing"), counts())])),
+            rounds: Some(vec![TokenRound {
+                kind: name("remediate"),
+                n: 2,
+                counts: counts(),
+            }]),
+            by_tool: Some(vec![ToolUse {
+                tool: "mtui_update".into(),
+                calls: Some(3),
+                result_bytes: Some(4096),
+                est_tokens: Some(1024),
+            }]),
+        }),
+    }
+}
+
+#[test]
+fn full_statistics_validates_against_schema() {
+    let full = full();
+    assert_eq!(validate(&full), Ok(()));
+    let back: Statistics = serde_json::from_value(serde_json::to_value(&full).unwrap()).unwrap();
+    assert_eq!(back, full);
+    assert_eq!(full.clone().fit(), (full, Vec::new()));
+}
+
+/// Inputs that break every cap and rule, each beside a part that must survive.
+fn ill_formed() -> Vec<Statistics> {
+    let long = "x".repeat(CAP + 1);
+    let many_names = |prefix: &str| -> BTreeMap<Name, Seconds> {
+        (0..CAP + 10)
+            .map(|i| (name(&format!("{prefix}{i:03}")), Seconds(1.0)))
+            .collect()
+    };
+    let mut by_phase = many_names("p");
+    by_phase.extend([
+        (name("bug-draft"), Seconds(1.5)),
+        (name("Bad"), Seconds(1.0)),
+        (name("1st"), Seconds(1.0)),
+        (name(""), Seconds(1.0)),
+        (name("a b"), Seconds(1.0)),
+        (Name(format!("a{long}")), Seconds(1.0)),
+        (name("nan"), Seconds(f64::NAN)),
+        (name("negative"), Seconds(-1.0)),
+        (name("infinite"), Seconds(f64::INFINITY)),
+    ]);
+    let mut host_time: BTreeMap<String, BTreeMap<Name, Seconds>> = (0..CAP + 10)
+        .map(|i| (format!("host{i:03}"), many_names("op")))
+        .collect();
+    for bad in ["host/1", "a b", "", long.as_str()] {
+        host_time.insert(bad.to_owned(), seconds_by(&["install"]));
+    }
+    let mut rounds: Vec<TimeRound> = (1..=CAP as u64 + 10)
+        .map(|n| TimeRound {
+            kind: name("refute"),
+            n,
+            started_at: at(if n == 2 {
+                "2026-12-14T08:00:60Z"
+            } else {
+                "2026-12-14 08:00:00Z"
+            }),
+            seconds: secs(-0.5),
+        })
+        .collect();
+    rounds.insert(
+        0,
+        TimeRound {
+            kind: name("refute"),
+            n: 0,
+            started_at: None,
+            seconds: None,
+        },
+    );
+    rounds.insert(
+        0,
+        TimeRound {
+            kind: name("Refute"),
+            n: 1,
+            started_at: None,
+            seconds: None,
+        },
+    );
+    let time = Time {
+        timeline: Some(Timeline {
+            picked_at: at("2026-12-14 08:00:00Z"),
+            validation_started_at: at("yesterday"),
+            validation_finished_at: at("2026-12-14T08:00:00"),
+            ready_at: at("2026-13-14T08:00:00Z"),
+            decided_at: at("2026-12-14T08:00:00.5+01:00"),
+        }),
+        wall: Some(Wall {
+            total: secs(f64::NAN),
+            active: secs(-1.0),
+            waiting: secs(0.5),
+        }),
+        by_phase: Some(by_phase),
+        by_activity: Some(many_names("a")),
+        rounds: Some(rounds),
+        waits: Some(seconds_by(&["session_busy", "Host_Locked"])),
+        host_time: Some(host_time),
+    };
+    let tokens = |model| Tokens {
+        model: Some(model),
+        harness: Some(long.clone()),
+        attribution: Some(Attribution::Exact),
+        by_phase: Some(
+            (0..CAP + 10)
+                .map(|i| (name(&format!("p{i:03}")), counts()))
+                .chain([(name("Bad"), counts())])
+                .collect(),
+        ),
+        by_activity: None,
+        rounds: Some(
+            (0..CAP as u64 + 10)
+                .map(|n| TokenRound {
+                    kind: name("remediate"),
+                    n,
+                    counts: counts(),
+                })
+                .collect(),
+        ),
+        by_tool: Some(
+            (0..CAP + 10)
+                .map(|i| ToolUse {
+                    tool: if i == 3 {
+                        long.clone()
+                    } else {
+                        format!("t{i}")
+                    },
+                    calls: Some(1),
+                    result_bytes: None,
+                    est_tokens: None,
+                })
+                .collect(),
+        ),
+    };
+    let mut many: Vec<String> = (0..CAP + 10).map(|i| format!("m{i}")).collect();
+    many[1].clone_from(&long);
+    vec![
+        Statistics {
+            time: Some(time),
+            tokens: Some(tokens(Model::Many(many))),
+        },
+        Statistics {
+            time: None,
+            tokens: Some(tokens(Model::Many(Vec::new()))),
+        },
+        Statistics {
+            time: None,
+            tokens: Some(tokens(Model::Many(vec![long.clone()]))),
+        },
+        Statistics {
+            time: None,
+            tokens: Some(tokens(Model::One(long.clone()))),
+        },
+    ]
+}
+
+#[test]
+fn fit_output_always_validates() {
+    for (i, input) in ill_formed().into_iter().enumerate() {
+        assert!(validate(&input).is_err(), "input {i} must be ill-formed");
+        let (fitted, dropped) = input.fit();
+        assert_eq!(validate(&fitted), Ok(()), "input {i}");
+        assert!(!dropped.is_empty(), "input {i}");
+        let (refit, again) = fitted.clone().fit();
+        assert_eq!((refit, again), (fitted, Vec::new()), "input {i}");
+    }
+
+    let (fitted, dropped) = ill_formed().remove(0).fit();
+    let pointers: Vec<&str> = dropped.iter().map(|d| d.pointer.as_str()).collect();
+    let time = fitted.time.unwrap();
+    let by_phase = time.by_phase.unwrap();
+    assert_eq!(by_phase.len(), CAP);
+    assert_eq!(by_phase.get(&name("bug-draft")), Some(&Seconds(1.5)));
+    for pointer in [
+        "/statistics/time/by_phase/Bad",
+        "/statistics/time/by_phase/1st",
+        "/statistics/time/by_phase/a b",
+        "/statistics/time/by_phase/nan",
+        "/statistics/time/by_phase/negative",
+        "/statistics/time/by_phase/infinite",
+        "/statistics/time/host_time/host~11",
+        "/statistics/time/rounds/0",
+        "/statistics/time/rounds/1",
+        "/statistics/time/rounds/2/started_at",
+        "/statistics/time/rounds/2/seconds",
+        "/statistics/time/rounds/3/started_at",
+        "/statistics/time/timeline/picked_at",
+        "/statistics/time/timeline/validation_started_at",
+        "/statistics/time/timeline/validation_finished_at",
+        "/statistics/time/timeline/ready_at",
+        "/statistics/time/wall/total",
+        "/statistics/time/wall/active",
+        "/statistics/time/waits/Host_Locked",
+        "/statistics/tokens/harness",
+        "/statistics/tokens/model/1",
+        "/statistics/tokens/by_tool/3",
+    ] {
+        assert!(pointers.contains(&pointer), "{pointer} in {pointers:?}");
+    }
+    let timeline = time.timeline.unwrap();
+    assert_eq!(timeline.decided_at, at("2026-12-14T08:00:00.5+01:00"));
+    assert_eq!(time.wall.unwrap().waiting, secs(0.5));
+    assert_eq!(time.rounds.unwrap().len(), CAP);
+    let tokens = fitted.tokens.unwrap();
+    assert_eq!(tokens.harness, None, "an over-long string goes whole");
+    let Some(Model::Many(models)) = tokens.model else {
+        panic!("the model list keeps its short names");
+    };
+    assert_eq!(models.len(), CAP);
+    assert!(models.iter().all(|m| m.len() < CAP));
+    assert_eq!(tokens.by_tool.unwrap()[3].tool, "t4");
+}
+
+#[test]
+fn fit_drops_a_model_left_with_no_names() {
+    for input in ill_formed().into_iter().skip(1) {
+        let (fitted, dropped) = input.fit();
+        assert_eq!(fitted.tokens.unwrap().model, None);
+        assert!(
+            dropped
+                .iter()
+                .any(|d| d.pointer == "/statistics/tokens/model"),
+            "{dropped:?}"
+        );
+    }
+}
+
+#[test]
+fn absent_parts_serialize_to_nothing() {
+    let cases = [
+        (Statistics::default(), json!({})),
+        (
+            Statistics {
+                time: Some(Time::default()),
+                tokens: Some(Tokens::default()),
+            },
+            json!({"time": {}, "tokens": {}}),
+        ),
+        (
+            Statistics {
+                time: Some(Time {
+                    timeline: Some(Timeline::default()),
+                    wall: Some(Wall::default()),
+                    rounds: Some(vec![TimeRound {
+                        kind: name("refute"),
+                        n: 1,
+                        started_at: None,
+                        seconds: None,
+                    }]),
+                    ..Time::default()
+                }),
+                tokens: Some(Tokens {
+                    rounds: Some(vec![TokenRound {
+                        kind: name("refute"),
+                        n: 1,
+                        counts: TokenCounts::default(),
+                    }]),
+                    by_tool: Some(vec![ToolUse {
+                        tool: "t".into(),
+                        calls: None,
+                        result_bytes: None,
+                        est_tokens: None,
+                    }]),
+                    ..Tokens::default()
+                }),
+            },
+            json!({
+                "time": {"timeline": {}, "wall": {}, "rounds": [{"kind": "refute", "n": 1}]},
+                "tokens": {
+                    "rounds": [{"kind": "refute", "n": 1, "counts": {}}],
+                    "by_tool": [{"tool": "t"}]
+                }
+            }),
+        ),
+    ];
+    for (statistics, expected) in cases {
+        assert_eq!(serde_json::to_value(&statistics).unwrap(), expected);
+        assert_eq!(validate(&statistics), Ok(()));
+    }
+}
+
+#[test]
+fn model_accepts_string_or_list() {
+    for (raw, model) in [
+        (json!("model-a"), Model::One("model-a".into())),
+        (
+            json!(["model-a", "model-b"]),
+            Model::Many(vec!["model-a".into(), "model-b".into()]),
+        ),
+    ] {
+        let wire = json!({"tokens": {"model": raw}});
+        let statistics: Statistics = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(statistics.tokens.as_ref().unwrap().model, Some(model));
+        assert_eq!(serde_json::to_value(&statistics).unwrap(), wire);
+        assert_eq!(validate(&statistics), Ok(()));
+    }
+    assert!(serde_json::from_value::<Statistics>(json!({"tokens": {"model": 1}})).is_err());
+}
+
+#[test]
+fn unknown_keys_are_refused() {
+    for wire in [
+        json!({"extra": 1}),
+        json!({"time": {"waits": {"session_busy": 1}, "extra": 1}}),
+        json!({"tokens": {"by_tool": [{"tool": "t", "estimated_tokens": 1}]}}),
+    ] {
+        assert!(
+            serde_json::from_value::<Statistics>(wire.clone()).is_err(),
+            "{wire}"
+        );
+    }
+}
+
+/// Each value sits on a boundary, so the schema and the typed check must agree.
+#[test]
+fn boundaries_match_the_schema() {
+    let at_cap = "x".repeat(CAP);
+    let multibyte = "\u{e9}".repeat(CAP);
+    let accepted = Statistics {
+        time: Some(Time {
+            wall: Some(Wall {
+                total: secs(0.0),
+                ..Wall::default()
+            }),
+            by_phase: Some(BTreeMap::from([(
+                Name(format!("a{}", "b".repeat(CAP - 1))),
+                Seconds(0.0),
+            )])),
+            host_time: Some(BTreeMap::from([(at_cap.clone(), seconds_by(&["install"]))])),
+            ..Time::default()
+        }),
+        tokens: Some(Tokens {
+            harness: Some(at_cap.clone()),
+            model: Some(Model::One(multibyte.clone())),
+            ..Tokens::default()
+        }),
+    };
+    assert_eq!(validate(&accepted), Ok(()));
+    assert_eq!(accepted.clone().fit(), (accepted, Vec::new()));
+
+    let past = Statistics {
+        tokens: Some(Tokens {
+            model: Some(Model::One(format!("{multibyte}x"))),
+            ..Tokens::default()
+        }),
+        ..Statistics::default()
+    };
+    assert!(validate(&past).is_err());
+    assert_eq!(past.fit().0.tokens.unwrap().model, None);
+
+    assert!(Seconds(0.0).is_valid());
+    assert!(name(&"a".repeat(CAP)).is_valid());
+    assert!(!name(&"a".repeat(CAP + 1)).is_valid());
+    assert!(is_valid_host(&at_cap));
+    assert!(!is_valid_host(&format!("{at_cap}x")));
+    for bad in ["aB", "a-B", "a_b_C"] {
+        assert!(!name(bad).is_valid(), "{bad}");
+        let statistics = Statistics {
+            time: Some(Time {
+                waits: Some(seconds_by(&[bad])),
+                ..Time::default()
+            }),
+            ..Statistics::default()
+        };
+        assert!(validate(&statistics).is_err(), "{bad}");
+    }
+}
+
+/// A second of 60 is a leap second, which the format allows only at 23:59 UTC.
+#[test]
+fn leap_seconds_match_the_schema() {
+    for (timestamp, valid) in [
+        ("2026-12-14T08:00:60Z", false),
+        ("2026-12-31T23:59:60Z", true),
+        ("2026-12-31T23:59:60.5Z", true),
+        ("2027-01-01T00:59:60+01:00", true),
+        ("2026-12-31T22:59:60-01:00", true),
+        ("2026-12-31T23:59:60+01:00", false),
+    ] {
+        assert_eq!(
+            Timestamp(timestamp.to_owned()).is_valid(),
+            valid,
+            "{timestamp}"
+        );
+        let statistics = Statistics {
+            time: Some(Time {
+                timeline: Some(Timeline {
+                    picked_at: at(timestamp),
+                    ..Timeline::default()
+                }),
+                ..Time::default()
+            }),
+            ..Statistics::default()
+        };
+        assert_eq!(validate(&statistics).is_ok(), valid, "{timestamp}");
+    }
+}

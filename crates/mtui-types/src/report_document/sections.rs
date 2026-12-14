@@ -1087,6 +1087,19 @@ mod tests {
     }
 
     #[test]
+    fn statistics_is_no_section_and_no_field() {
+        assert!("statistics".parse::<Section>().is_err());
+        let err = doc(MAINTENANCE_OBS)
+            .with_field("/statistics/time/wall/total", json!(1))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "/statistics/time/wall/total: names no section of the report"
+        );
+    }
+
+    #[test]
     fn an_unknown_section_is_bounded() {
         let err = "x".repeat(5000).parse::<Section>().unwrap_err().to_string();
         assert!(err.contains(MARK), "{err}");
