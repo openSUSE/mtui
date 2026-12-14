@@ -1108,14 +1108,45 @@ pub fn leftover_notices(
 /// How many of a host's [`earlier_update_notices`] are named one by one.
 const EARLIER_UPDATES_SHOWN: usize = 3;
 
+/// What the host's pool `claim` says of `update`'s session, and whether it is
+/// a live lease this process does not hold; `None` when it cannot tell.
+fn claim_clause(
+    update: &mtui_hosts::EarlierUpdate,
+    claim: Option<&mtui_hosts::target::LockRow>,
+) -> Option<(String, bool)> {
+    let claim = claim.filter(|c| !c.invalid)?;
+    if claim.locked_by != update.user || claim.comment != update.rrid {
+        return Some((
+            "the host carries no pool claim of that session (a host named by a template \
+             never does), unless that session is still testing"
+                .to_owned(),
+            false,
+        ));
+    }
+    let ago = super::report_check::ago(std::time::Duration::from_secs(claim.lease_age_secs?));
+    match claim.lease? {
+        mtui_hosts::LeaseState::Live => Some((
+            format!("that session's pool claim was renewed {ago}, so it is likely still testing"),
+            !claim.this_process,
+        )),
+        mtui_hosts::LeaseState::Expired => Some((
+            format!("that session is gone (its pool claim's lease expired, last renewed {ago})"),
+            false,
+        )),
+        mtui_hosts::LeaseState::Unknown => None,
+    }
+}
+
 /// One `warning:` line per update or prepare `host`'s history records as
 /// unsettled, newest first, then a count of those not named. `loaded` is the
 /// session's RRID: that update's line points at `downgrade`, that prepare's at
-/// `uninstall`.
+/// `uninstall`. `claim`, the host's pool claim, says whether the entry's
+/// session is still testing.
 pub(crate) fn earlier_update_notices(
     host: &str,
     updates: &[mtui_hosts::EarlierUpdate],
     loaded: &str,
+    claim: Option<&mtui_hosts::target::LockRow>,
 ) -> Vec<String> {
     let clean = |s: &str| one_line(s, None);
     let host = clean(host);
@@ -1134,13 +1165,21 @@ pub(crate) fn earlier_update_notices(
         .map(|update| {
             let when = utc(update.when);
             let packages: Vec<String> = update.packages.iter().map(|p| clean(p)).collect();
+            let (lead, own) = if update.kind == mtui_hosts::EarlierKind::Prepare {
+                (
+                    "its packages may still be installed",
+                    "`uninstall` removes the ones only `prepare` added",
+                )
+            } else {
+                ("it may still be applied", "`downgrade` rolls it back")
+            };
+            let then = match (update.rrid == loaded, claim_clause(update, claim)) {
+                (true, Some((clause, true))) => format!("{lead}; {own}; {clause}"),
+                (true, _) => format!("{lead}; {own}"),
+                (false, Some((clause, _))) => format!("{lead}; {clause}"),
+                (false, None) => format!("{lead}, unless that session is still testing"),
+            };
             if update.kind == mtui_hosts::EarlierKind::Prepare {
-                let then = if update.rrid == loaded {
-                    "its packages may still be installed; `uninstall` removes the ones only \
-                     `prepare` added"
-                } else {
-                    "its packages may still be installed, unless that session is still testing"
-                };
                 return format!(
                     "warning: {host}: history records a prepare for {} by {} on {when} UTC ({}) \
                      with no later update, downgrade or uninstall; {then}",
@@ -1149,11 +1188,6 @@ pub(crate) fn earlier_update_notices(
                     packages.join(", ")
                 );
             }
-            let then = if update.rrid == loaded {
-                "it may still be applied; `downgrade` rolls it back"
-            } else {
-                "it may still be applied, unless that session is still testing"
-            };
             let after = update.rollback_sent.as_ref().map_or_else(
                 || " with no later downgrade".to_owned(),
                 |sent| {
@@ -2074,7 +2108,7 @@ mod tests {
         let updates = [update];
 
         assert_eq!(
-            earlier_update_notices("h1", &updates, "SUSE:Maintenance:9:9"),
+            earlier_update_notices("h1", &updates, "SUSE:Maintenance:9:9", None),
             [
                 "warning: h1: history records an update of SUSE:Maintenance:1:1 by alice on \
                  2025-12-06 05:46 UTC (pkg-a, pkg-b); a downgrade was sent by bob x on \
@@ -2083,7 +2117,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            earlier_update_notices("h1", &updates, "SUSE:Maintenance:1:1"),
+            earlier_update_notices("h1", &updates, "SUSE:Maintenance:1:1", None),
             [
                 "warning: h1: history records an update of SUSE:Maintenance:1:1 by alice on \
                  2025-12-06 05:46 UTC (pkg-a, pkg-b); a downgrade was sent by bob x on \
@@ -2100,7 +2134,7 @@ mod tests {
         let updates = [prepare];
 
         assert_eq!(
-            earlier_update_notices("h1", &updates, "SUSE:Maintenance:9:9"),
+            earlier_update_notices("h1", &updates, "SUSE:Maintenance:9:9", None),
             [
                 "warning: h1: history records a prepare for SUSE:Maintenance:1:1 by alice on \
                  2025-12-06 05:46 UTC (pkg-a, pkg-b) with no later update, downgrade or \
@@ -2109,7 +2143,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            earlier_update_notices("h1", &updates, "SUSE:Maintenance:1:1"),
+            earlier_update_notices("h1", &updates, "SUSE:Maintenance:1:1", None),
             [
                 "warning: h1: history records a prepare for SUSE:Maintenance:1:1 by alice on \
                  2025-12-06 05:46 UTC (pkg-a, pkg-b) with no later update, downgrade or \
@@ -2117,6 +2151,163 @@ mod tests {
                  only `prepare` added"
             ]
         );
+    }
+
+    /// `user`'s pool claim of `rrid`, judged `lease` with `age` seconds unrenewed.
+    fn claim(
+        user: &str,
+        rrid: &str,
+        lease: Option<mtui_hosts::LeaseState>,
+        age: Option<u64>,
+    ) -> mtui_hosts::target::LockRow {
+        mtui_hosts::target::LockRow {
+            is_locked: true,
+            locked_by: user.to_owned(),
+            comment: rrid.to_owned(),
+            lease,
+            lease_age_secs: age,
+            ..Default::default()
+        }
+    }
+
+    const UPDATE_HEAD: &str = "warning: h1: history records an update of SUSE:Maintenance:1:1 by \
+                               alice on 2025-12-06 05:46 UTC (pkg-a, pkg-b) with no later \
+                               downgrade; it may still be applied";
+    const LIVE: &str = "that session's pool claim was renewed 5 min ago, so it is likely still \
+                        testing";
+    const NO_CLAIM: &str = "the host carries no pool claim of that session (a host named by a \
+                            template never does), unless that session is still testing";
+    const TESTING: &str = ", unless that session is still testing";
+
+    #[test]
+    fn earlier_update_notices_judge_the_session_by_its_pool_claim() {
+        use mtui_hosts::LeaseState::{Expired, Live, Unknown};
+        let updates = [earlier("SUSE:Maintenance:1:1", "alice", 1_765_000_000)];
+        let rrid = "SUSE:Maintenance:1:1";
+        let invalid = mtui_hosts::target::LockRow {
+            invalid: true,
+            ..claim("alice", rrid, Some(Live), Some(300))
+        };
+        let cases: Vec<(&str, Option<mtui_hosts::target::LockRow>, String)> = vec![
+            (
+                "live",
+                Some(claim("alice", rrid, Some(Live), Some(300))),
+                format!("; {LIVE}"),
+            ),
+            (
+                "expired",
+                Some(claim("alice", rrid, Some(Expired), Some(10_000))),
+                "; that session is gone (its pool claim's lease expired, last renewed 166 min \
+                 ago)"
+                    .to_owned(),
+            ),
+            (
+                "no claim",
+                Some(Default::default()),
+                format!("; {NO_CLAIM}"),
+            ),
+            (
+                "another user's claim",
+                Some(claim("bob", rrid, Some(Live), Some(300))),
+                format!("; {NO_CLAIM}"),
+            ),
+            (
+                "a claim of another RRID",
+                Some(claim(
+                    "alice",
+                    "SUSE:Maintenance:2:2",
+                    Some(Live),
+                    Some(300),
+                )),
+                format!("; {NO_CLAIM}"),
+            ),
+            (
+                "unleased",
+                Some(claim("alice", rrid, None, None)),
+                TESTING.to_owned(),
+            ),
+            (
+                "unknown",
+                Some(claim("alice", rrid, Some(Unknown), Some(300))),
+                TESTING.to_owned(),
+            ),
+            ("invalid", Some(invalid), TESTING.to_owned()),
+            ("unread", None, TESTING.to_owned()),
+        ];
+        for (case, row, tail) in cases {
+            assert_eq!(
+                earlier_update_notices("h1", &updates, "SUSE:Maintenance:9:9", row.as_ref()),
+                [format!("{UPDATE_HEAD}{tail}")],
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn earlier_update_notices_judge_a_prepare_by_its_pool_claim() {
+        let mut prepare = earlier("SUSE:Maintenance:1:1", "alice", 1_765_000_000);
+        prepare.kind = mtui_hosts::EarlierKind::Prepare;
+        let row = claim(
+            "alice",
+            "SUSE:Maintenance:1:1",
+            Some(mtui_hosts::LeaseState::Live),
+            Some(300),
+        );
+
+        assert_eq!(
+            earlier_update_notices("h1", &[prepare], "SUSE:Maintenance:9:9", Some(&row)),
+            [format!(
+                "warning: h1: history records a prepare for SUSE:Maintenance:1:1 by alice on \
+                 2025-12-06 05:46 UTC (pkg-a, pkg-b) with no later update, downgrade or \
+                 uninstall; its packages may still be installed; {LIVE}"
+            )]
+        );
+    }
+
+    #[test]
+    fn earlier_update_notices_name_another_process_live_on_the_loaded_update() {
+        let rrid = "SUSE:Maintenance:1:1";
+        let updates = [earlier(rrid, "alice", 1_765_000_000)];
+        let mut prepare = earlier(rrid, "alice", 1_765_000_000);
+        prepare.kind = mtui_hosts::EarlierKind::Prepare;
+        let prepares = [prepare];
+        let live = claim("alice", rrid, Some(mtui_hosts::LeaseState::Live), Some(300));
+        let mine = mtui_hosts::target::LockRow {
+            this_process: true,
+            ..live.clone()
+        };
+        let expired = claim(
+            "alice",
+            rrid,
+            Some(mtui_hosts::LeaseState::Expired),
+            Some(10_000),
+        );
+        let downgrade = format!("{UPDATE_HEAD}; `downgrade` rolls it back");
+        let uninstall = "warning: h1: history records a prepare for SUSE:Maintenance:1:1 by alice \
+                         on 2025-12-06 05:46 UTC (pkg-a, pkg-b) with no later update, downgrade \
+                         or uninstall; its packages may still be installed; `uninstall` removes \
+                         the ones only `prepare` added";
+
+        assert_eq!(
+            earlier_update_notices("h1", &updates, rrid, Some(&live)),
+            [format!("{downgrade}; {LIVE}")]
+        );
+        assert_eq!(
+            earlier_update_notices("h1", &prepares, rrid, Some(&live)),
+            [format!("{uninstall}; {LIVE}")]
+        );
+        let no_claim = Default::default();
+        for (case, row) in [
+            ("own claim", &mine),
+            ("expired", &expired),
+            ("no claim", &no_claim),
+        ] {
+            assert_eq!(
+                earlier_update_notices("h1", &updates, rrid, Some(row)),
+                std::slice::from_ref(&downgrade),
+                "{case}"
+            );
+        }
     }
 
     #[test]
@@ -2141,7 +2332,7 @@ mod tests {
             })
             .collect();
 
-        let lines = earlier_update_notices("h1", &updates, "SUSE:Maintenance:9:9");
+        let lines = earlier_update_notices("h1", &updates, "SUSE:Maintenance:9:9", None);
 
         let heads: Vec<&str> = lines
             .iter()
@@ -2171,7 +2362,7 @@ mod tests {
             })
             .collect();
 
-        let lines = earlier_update_notices("h1", &updates, "SUSE:Maintenance:9:9");
+        let lines = earlier_update_notices("h1", &updates, "SUSE:Maintenance:9:9", None);
 
         assert_eq!(
             lines,
@@ -2189,7 +2380,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            earlier_update_notices("h1", &updates[..3], "SUSE:Maintenance:9:9").len(),
+            earlier_update_notices("h1", &updates[..3], "SUSE:Maintenance:9:9", None).len(),
             3,
             "three entries need no count"
         );

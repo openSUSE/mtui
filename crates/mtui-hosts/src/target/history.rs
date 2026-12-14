@@ -230,7 +230,8 @@ impl<'a> Row<'a> {
 
 impl Target {
     /// Reads the host's history and keeps the updates and prepares it records as open
-    /// (see [`earlier_updates`](Self::earlier_updates)).
+    /// (see [`earlier_updates`](Self::earlier_updates)), and when it records
+    /// any, the pool claim (see [`earlier_claim`](Self::earlier_claim)).
     ///
     /// Best-effort: a timeout, a non-zero exit or a missing file leaves the
     /// list empty and never fails the connect.
@@ -256,6 +257,11 @@ impl Target {
                 "history records an entry nothing later settled"
             );
         }
+        self.earlier_claim = if found.is_empty() {
+            None
+        } else {
+            self.try_lock_status(true).await.ok()
+        };
         self.earlier_updates = found;
     }
 
@@ -264,6 +270,13 @@ impl Target {
     #[must_use]
     pub fn earlier_updates(&self) -> &[EarlierUpdate] {
         &self.earlier_updates
+    }
+
+    /// The host's pool claim as read beside a non-empty history, or `None`
+    /// when the history was empty or the claim unreadable.
+    #[must_use]
+    pub fn earlier_claim(&self) -> Option<&super::LockRow> {
+        self.earlier_claim.as_ref()
     }
 }
 
@@ -667,8 +680,79 @@ mod tests {
             .collect();
         assert_eq!(got, ["SUSE:Maintenance:1:2"]);
         assert_eq!(handle.commands(), [TAIL_COMMAND]);
-        assert!(handle.sftp_ops().is_empty(), "{:?}", handle.sftp_ops());
         assert!(t.out().is_empty(), "the read was logged");
+    }
+
+    /// A leased pool claim of `rrid` by `user`, renewed at `mtime` by a host
+    /// whose clock reads `host_now`.
+    fn claimed(
+        conn: MockConnection,
+        user: &str,
+        rrid: &str,
+        mtime: u64,
+        host_now: u64,
+    ) -> MockConnection {
+        conn.with_file(
+            crate::target::locks::POOL_LOCK_PATH,
+            format!("{mtime}:{user}:1:mtui pool {rrid} [{rrid}] lease=abc\n"),
+        )
+        .with_mtime(crate::target::locks::POOL_LOCK_PATH, mtime)
+        .with_host_time(host_now)
+    }
+
+    #[tokio::test]
+    async fn read_earlier_updates_reads_the_pool_claim_beside_an_open_entry() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let stdout = row(now, "alice", "update:SUSE:Maintenance:1:2:pkg-a");
+        let conn = MockConnection::new("h").with_response(
+            TAIL_COMMAND,
+            CommandLog::new(TAIL_COMMAND, stdout, "", 0, 0),
+        );
+        let conn = claimed(conn, "alice", "SUSE:Maintenance:1:2", now - 300, now);
+        let mut t = enabled_with(conn);
+
+        t.read_earlier_updates().await;
+
+        let claim = t.earlier_claim().expect("the claim was read");
+        assert_eq!(
+            (claim.locked_by.as_str(), claim.comment.as_str()),
+            ("alice", "SUSE:Maintenance:1:2")
+        );
+        assert_eq!(claim.lease, Some(crate::LeaseState::Live));
+        assert_eq!(claim.lease_age_secs, Some(300));
+    }
+
+    #[tokio::test]
+    async fn read_earlier_updates_with_nothing_open_reads_no_claim() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let stdout = format!(
+            "{}{}",
+            row(now, "alice", "update:SUSE:Maintenance:1:2:pkg-a"),
+            row(now, "alice", "downgrade:SUSE:Maintenance:1:2:pkg-a")
+        );
+        let conn = MockConnection::new("h").with_response(
+            TAIL_COMMAND,
+            CommandLog::new(TAIL_COMMAND, stdout, "", 0, 0),
+        );
+        let conn = claimed(conn, "alice", "SUSE:Maintenance:1:2", now - 300, now);
+        let handle = conn.clone();
+        let mut t = enabled_with(conn);
+
+        t.read_earlier_updates().await;
+
+        assert!(
+            t.earlier_updates().is_empty(),
+            "fixture must settle the entry"
+        );
+        assert!(t.earlier_claim().is_none());
+        assert_eq!(handle.commands(), [TAIL_COMMAND]);
+        assert!(handle.sftp_ops().is_empty(), "{:?}", handle.sftp_ops());
     }
 
     #[tokio::test]

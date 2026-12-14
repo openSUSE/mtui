@@ -165,6 +165,8 @@ pub struct Target {
     prepared: std::collections::BTreeSet<String>,
     /// Updates the host's history recorded as open at connect, newest first.
     earlier_updates: Vec<history::EarlierUpdate>,
+    /// The pool claim read with a non-empty history, before this session's own.
+    earlier_claim: Option<LockRow>,
     /// How far the last [`close`](Target::close) got with releasing the
     /// operation lock.
     lock_release: CloseRelease,
@@ -337,6 +339,7 @@ impl Target {
             applied: None,
             prepared: std::collections::BTreeSet::new(),
             earlier_updates: Vec::new(),
+            earlier_claim: None,
             lock_release: CloseRelease::Unfinished,
             pool_release: CloseRelease::Unfinished,
         }
