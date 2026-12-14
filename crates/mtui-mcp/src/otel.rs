@@ -2519,15 +2519,26 @@ mod tests {
         holder.abort();
     }
 
+    // Stays bound for the test, so the port cannot be reused; every accepted
+    // connection is dropped unanswered, so each export attempt fails.
+    async fn closing_endpoint() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        (format!("http://127.0.0.1:{port}/v1/logs"), server)
+    }
+
     #[tokio::test]
-    async fn spawned_probe_latches_unhealthy_on_refused_endpoint() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .expect("bind")
-            .local_addr()
-            .expect("addr")
-            .port();
+    async fn spawned_probe_latches_unhealthy_on_a_closed_connection() {
+        let (endpoint, server) = closing_endpoint().await;
         let exporter = OtelExporter::with_client(
-            OtelConfig::for_tests(&format!("http://127.0.0.1:{port}/v1/logs"), "mtui"),
+            OtelConfig::for_tests(&endpoint, "mtui"),
             reqwest::Client::new(),
         );
         assert!(
@@ -2543,32 +2554,31 @@ mod tests {
             .expect("spawn_probe stores its handle");
         assert!(
             !handle.await.expect("probe task"),
-            "refused probe reports failure"
+            "a probe against a dropped connection reports failure"
         );
         assert!(!exporter.is_healthy(), "a failed probe latches unhealthy");
         exporter.shutdown().await;
+        server.abort();
     }
 
     #[tokio::test]
     async fn failed_probe_latches_without_a_trailing_delay() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .expect("bind")
-            .local_addr()
-            .expect("addr")
-            .port();
+        let (endpoint, server) = closing_endpoint().await;
         let exporter = OtelExporter::with_client(
-            OtelConfig::for_tests(&format!("http://127.0.0.1:{port}/v1/logs"), "mtui"),
+            OtelConfig::for_tests(&endpoint, "mtui"),
             reqwest::Client::new(),
         );
+        // A trailing sleep would take an hour; the timeout only guards a hang.
         let ok = tokio::time::timeout(
-            Duration::from_secs(5),
-            exporter.probe_with(1, Duration::from_secs(60)),
+            Duration::from_secs(60),
+            exporter.probe_with(1, Duration::from_secs(3600)),
         )
         .await
         .expect("no sleep after the final attempt");
         assert!(!ok);
         assert!(!exporter.is_healthy());
         exporter.shutdown().await;
+        server.abort();
     }
 
     #[tokio::test]
