@@ -1401,7 +1401,9 @@ mod tests {
     /// `McpSession` directly, since a real `RequestContext<RoleServer>` needs a
     /// live `Peer`; the `call_tool` wiring around it is covered by inspection.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn cancelling_a_dispatch_drops_the_future_and_releases_its_command_lock() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         use crate::session::DEFAULT_PROGRESS_INTERVAL;
 
         let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
@@ -2303,7 +2305,9 @@ mod tests {
     /// gated on `auditing`, and a scope slot filled only then (the document
     /// call names no `template`, so it would land unscoped).
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn every_call_lands_in_the_call_log() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let session = McpSession::new(test_config());
         seed_audit_host_with_document(&session).await;
         let server = McpServer::new(Arc::new(register_all()), session.clone());
@@ -3278,7 +3282,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn otlp_only_builds_jsonl_body_without_a_file() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let (mock, bodies) = otlp_mock().await;
         let endpoint = format!("{}/v1/logs", mock.uri());
         let exporter = otlp_exporter(&endpoint);
@@ -3334,7 +3340,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn both_sinks_share_one_seq_file_first() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let (mock, bodies) = otlp_mock().await;
         let endpoint = format!("{}/v1/logs", mock.uri());
         let exporter = otlp_exporter(&endpoint);
@@ -3364,7 +3372,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn unhealthy_otlp_never_gates_dispatch() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let failing = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .respond_with(wiremock::ResponseTemplate::new(500))
@@ -3540,7 +3550,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn otlp_queue_full_never_discards_the_result() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         // Mirror of the unhealthy case: a filled queue warns through the same
         // closed-vocabulary path and still answers with the executed result.
         let client = reqwest::Client::builder()
@@ -3746,7 +3758,9 @@ mod tests {
     /// resolver's `addresses_template` gate); `job_list` is a job tool and
     /// `shell` an unknown one, which never reach the resolver.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn audit_scopeless_calls_name_no_host_with_hosts_attached() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let (server, session, _dir, path) = audited_server();
         seed_unloaded_host(&session, AUDIT_HOST).await;
 
@@ -4323,7 +4337,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn traceparent_flows_to_record_and_otlp() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let (mock, bodies) = otlp_mock().await;
         let endpoint = format!("{}/v1/logs", mock.uri());
         let exporter = otlp_exporter(&endpoint);
@@ -4384,7 +4400,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn malformed_trace_context_is_dropped_not_stored() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         // Every malformed or oversized variant leaves the keys absent while
         // the call still succeeds — never an error, never a refusal.
         let valid = "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ca902b7-01";
@@ -4439,7 +4457,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn mixed_validity_trace_context_records_only_the_valid_half() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         // Validity is per field: a good traceparent survives a bad tracestate
         // and vice versa, with the surviving half verbatim.
         let valid_tp = "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ca902b7-01";
@@ -4515,7 +4535,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn traced_and_untraced_replies_are_byte_identical() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         // Presence of trace context must not change a response byte: the
         // same shape pin as `audit_unset_sink_is_byte_identical`.
         async fn reply(traceparent: Option<&str>, tracestate: Option<&str>) -> CallToolResult {
@@ -4540,7 +4562,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn response_bytes_sized_for_ok_absent_for_unknown() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("audit.jsonl");
         let mut config = test_config();
@@ -4574,7 +4598,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn transport_labels_follow_the_session() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         async fn transport_of(transport: &'static str) -> Value {
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("audit.jsonl");
@@ -4871,7 +4897,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn an_implicit_session_runs_calls_with_or_without_its_handle() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let reg = SessionRegistry::new(Arc::new(register_all()), test_config());
         for server in [
             server_with(test_config()),
@@ -4953,7 +4981,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn a_null_or_malformed_session_argument_on_an_implicit_session() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let reg = SessionRegistry::new(Arc::new(register_all()), test_config());
         for server in [
             server_with(test_config()),
@@ -4995,7 +5025,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn every_call_resolving_to_a_session_keeps_it_alive() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let reg = SessionRegistry::new(Arc::new(register_all()), test_config());
         for server in [
             server_with(test_config()),

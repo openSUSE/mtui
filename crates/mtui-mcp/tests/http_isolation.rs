@@ -47,7 +47,9 @@ async fn factory_mints_distinct_sessions() {
 /// Each call captures only its own output: a run on one session never shows up in
 /// another session's result.
 #[tokio::test]
+#[serial_test::serial(osc_config_env)]
 async fn sessions_capture_output_independently() {
+    let _oscrc = mtui_core::test_support::NoOscrc::set();
     let reg = registry("carol");
     let cmds = register_all();
 
@@ -74,7 +76,9 @@ async fn sessions_capture_output_independently() {
 /// each `whoami` reflects that registry's `session_user`, proving `make_session`
 /// isolates per-session config rather than sharing one instance.
 #[tokio::test]
+#[serial_test::serial(osc_config_env)]
 async fn each_registry_isolates_its_config() {
+    let _oscrc = mtui_core::test_support::NoOscrc::set();
     let cmds = register_all();
 
     let dave = registry("dave").make_session();
@@ -145,7 +149,9 @@ async fn sessions_keep_template_isolation() {
 /// and probes it from the sibling. No `negotiate_initialize` call, for the
 /// same reason as above.
 #[tokio::test]
+#[serial_test::serial(osc_config_env)]
 async fn sessions_keep_job_isolation() {
+    let _oscrc = mtui_core::test_support::NoOscrc::set();
     use std::time::Duration;
 
     use mtui_mcp::{JobState, McpSession};
@@ -435,7 +441,9 @@ async fn stateless_call_without_a_handle_is_refused_and_mints_nothing() {
 /// lives in it: a job started in one request is found by the next, and is
 /// unknown under another handle.
 #[tokio::test]
+#[serial_test::serial(osc_config_env)]
 async fn a_handle_addresses_the_same_state_across_stateless_requests() {
+    let _oscrc = mtui_core::test_support::NoOscrc::set();
     let reg = registry("alice");
     let wire = Wire::spawn(&reg).await;
 
@@ -509,7 +517,9 @@ async fn a_handle_addresses_the_same_state_across_stateless_requests() {
 /// The `_meta` key carries a handle too, and the tool argument wins when both
 /// are present and differ.
 #[tokio::test]
+#[serial_test::serial(osc_config_env)]
 async fn meta_carries_a_handle_and_the_tool_argument_wins() {
+    let _oscrc = mtui_core::test_support::NoOscrc::set();
     let reg = registry("alice");
     let wire = Wire::spawn(&reg).await;
 
@@ -614,7 +624,9 @@ async fn session_close_ends_a_handle_session() {
 /// the same), and `session_close` refuses. A stateless request may address the
 /// connection's session by that handle.
 #[tokio::test]
+#[serial_test::serial(osc_config_env)]
 async fn legacy_connection_keeps_its_implicit_session() {
+    let _oscrc = mtui_core::test_support::NoOscrc::set();
     let reg = registry("alice");
     let wire = Wire::spawn(&reg).await;
     assert_eq!(reg.live_count(), 0, "no session before any request");

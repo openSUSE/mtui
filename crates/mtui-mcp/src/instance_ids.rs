@@ -188,7 +188,9 @@ mod tests {
     /// such job`), and inferring eviction from the job number alone (`probe-1`,
     /// never minted but numbered within the count, would read as evicted).
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn an_evicted_id_says_evicted_and_an_unminted_one_does_not() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let mut config = test_config();
         config.mcp_max_completed_jobs = 1;
         let session = McpSession::with_instance(config, Instance::mint());
@@ -229,7 +231,9 @@ mod tests {
     /// Kills: an unbounded evicted-id record (the oldest still reads as
     /// evicted).
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn the_evicted_record_keeps_only_the_newest_ids() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let mut config = test_config();
         config.mcp_max_completed_jobs = 1;
         let session = McpSession::with_instance(config, Instance::mint());

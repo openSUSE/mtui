@@ -4870,7 +4870,9 @@ mod tests {
 
     /// `whoami` returns the same banner the REPL prints, via the shared engine.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn run_command_whoami_returns_stdout() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let config = test_config();
         let sess = session(config);
         let registry = register_all();
@@ -4928,7 +4930,9 @@ mod tests {
 
     /// A tiny cap truncates the result and appends the notice.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn run_command_output_is_capped() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let mut config = test_config();
         config.mcp_max_output_bytes = 8; // far below the `whoami` banner length
         let sess = session(config);
@@ -4998,7 +5002,9 @@ mod tests {
 
     /// A second call must not see the first call's captured text.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn run_command_isolates_output_per_call() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let mut config = Config::default();
         config.session_user = "alice".to_owned();
         let sess = session(config);
@@ -5867,7 +5873,9 @@ mod tests {
 
     /// Cancelling a *finished* job succeeds as a no-op and does not rewrite it.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn job_cancel_finished_job_is_noop() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let config = test_config();
         let sess = session(config);
         let registry = Arc::new(register_all());
@@ -5972,7 +5980,9 @@ mod tests {
     /// A body that never checks the seam burns the full grace and is then
     /// force-aborted; the reply says so instead of claiming a clean cancel.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn job_cancel_unobservant_body_is_force_aborted_after_grace() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
 
         let sess = session(test_config());
@@ -6570,7 +6580,9 @@ mod tests {
     /// takes no per-RRID lock (#603), so the dispatch exercises the exemption
     /// instead of serialising on it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(osc_config_env)]
     async fn whoami_answers_while_the_active_entry_is_held() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let sess = session(Config::default());
         load_with_hosts(&sess, LOCK_RRID_A, &[]).await;
         let registry = Arc::new(register_all());
@@ -8569,7 +8581,9 @@ mod tests {
 
     /// `sink = None` is zero-overhead: no frames, same stdout as `run_command`.
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn run_command_with_progress_none_emits_no_frames() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let config = test_config();
         let sess = session(config);
         let registry = register_all();
@@ -10053,7 +10067,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn a_panicking_forked_dispatch_fails_the_call_without_echoing_the_payload() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let sess = session(test_config());
         let registry = registry_with(Probe::panicking("panic_probe").session_level());
 
@@ -10302,7 +10318,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
     async fn a_panicking_job_ends_failed_wakes_waiters_and_frees_its_slot() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
         let dir = tempfile::tempdir().expect("tempdir");
         let audit = dir.path().join("audit.jsonl");
         let mut config = test_config();
