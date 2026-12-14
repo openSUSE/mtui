@@ -210,7 +210,7 @@ async fn reap_expired(
     let names = match hosts_arg(args) {
         Some(names) => names,
         None => {
-            let mut names: Vec<String> = resolve_inventory(&config)
+            let mut names: Vec<String> = resolve_inventory(&config, session.http_client().ok())
                 .await?
                 .query(None, None, &[], None, None, &[])
                 .into_iter()

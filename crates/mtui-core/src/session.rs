@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use mtui_config::Config;
 use mtui_datasources::HttpError;
 use mtui_datasources::http::{HttpClient, VerifyPolicy};
-use mtui_datasources::refhost::{Attributes, Refhosts, RefhostsFactory, ResolveConfig, compare};
+use mtui_datasources::refhost::{Attributes, Refhosts, ResolveConfig, compare};
 use mtui_datasources::teregen::TokenStore;
 #[cfg(test)]
 use mtui_hosts::MockConnection;
@@ -1676,7 +1676,7 @@ impl Session {
         // update is loaded.
         let require_command_set = !self.metadata().id().is_empty();
         // One inventory for the batch; `None` disables the drift check.
-        let store = Self::build_refhosts_store(&config).await;
+        let store = Self::build_refhosts_store(&config, self.http_client().ok()).await;
         // Whether a host takes the remote pool lock or the normal autolock.
         let pool_claims = self.metadata().base().pool_claims.clone();
         // A host the template names is never a pool draw.
@@ -2004,7 +2004,7 @@ impl Session {
         if slot_candidates.is_empty() {
             return (Vec::new(), Vec::new(), Vec::new());
         }
-        let store = Self::build_refhosts_store(config).await;
+        let store = Self::build_refhosts_store(config, self.http_client().ok()).await;
         let holders = self.op_lock_holders.clone();
 
         let (wait, poll) = lock_wait_secs(config);
@@ -2433,18 +2433,10 @@ impl Session {
     /// Builds the refhosts inventory on demand from `config`, or `None` on any
     /// resolver failure, which degrades both callers (host selection and
     /// [`verify_target_products`](Self::verify_target_products)) to a no-op.
-    /// Takes `&Config` so the caller's future stays `Send`.
-    async fn build_refhosts_store(config: &Config) -> Option<Refhosts> {
-        let factory = match RefhostsFactory::production(
-            config.refhosts_path.clone(),
-            VerifyPolicy::from_config(&config.ssl_verify),
-        ) {
-            Ok(f) => f,
-            Err(e) => {
-                warn!("refhosts resolver init failed: {e}");
-                return None;
-            }
-        };
+    /// Takes `&Config` so the caller's future stays `Send`; a download rides
+    /// `http` when given.
+    async fn build_refhosts_store(config: &Config, http: Option<HttpClient>) -> Option<Refhosts> {
+        let factory = crate::commands::support::refhosts_factory(config, http);
         match factory
             .resolve(ResolveConfig {
                 refhosts_resolvers: &config.refhosts_resolvers,
@@ -2707,7 +2699,9 @@ impl Session {
 
         let tp_hosts = match (arbiter, owner) {
             (Some(arbiter), Some(owner)) if !testplatforms.is_empty() => {
-                if let Some(store) = Self::build_refhosts_store(config).await {
+                if let Some(store) =
+                    Self::build_refhosts_store(config, self.http_client().ok()).await
+                {
                     let (wait, poll) = lock_wait_secs(config);
                     let mut served = self.metadata().base().pool_slots.clone();
                     let (chosen, slot_candidates, not_served) = Self::pool_select(
@@ -2834,7 +2828,7 @@ mod tests {
             return Vec::new();
         }
 
-        let Some(store) = Session::build_refhosts_store(config).await else {
+        let Some(store) = Session::build_refhosts_store(config, None).await else {
             return Vec::new();
         };
 
@@ -3360,7 +3354,7 @@ mod tests {
 
         let tp = "base=sles(major=15,minor=5);arch=[x86_64]";
         let (_refhosts_dir, config) = config_with_path_refhosts();
-        let store = Session::build_refhosts_store(&config)
+        let store = Session::build_refhosts_store(&config, None)
             .await
             .expect("fixture inventory");
         let (_, slots, _) = Session::pool_select(
@@ -6847,7 +6841,7 @@ mod tests {
 
         let (_refhosts_dir, config) = config_with_path_refhosts();
         let tp = "base=sles(major=15,minor=5);arch=[x86_64]";
-        let store = Session::build_refhosts_store(&config)
+        let store = Session::build_refhosts_store(&config, None)
             .await
             .expect("fixture inventory");
         let (_, slots, _) = Session::pool_select(
@@ -6910,7 +6904,7 @@ mod tests {
 
         let (_refhosts_dir, config) = config_with_path_refhosts();
         let tp = "base=sles(major=15,minor=5);arch=[x86_64]";
-        let store = Session::build_refhosts_store(&config)
+        let store = Session::build_refhosts_store(&config, None)
             .await
             .expect("fixture inventory");
         let (_, slots, _) = Session::pool_select(
@@ -6983,7 +6977,7 @@ mod tests {
 
         let (_refhosts_dir, config) = config_with_path_refhosts();
         let tp = "base=sles(major=15,minor=5);arch=[x86_64]";
-        let store = Session::build_refhosts_store(&config)
+        let store = Session::build_refhosts_store(&config, None)
             .await
             .expect("fixture inventory");
         let (_, slots, _) = Session::pool_select(

@@ -1030,7 +1030,7 @@ impl ListRefhosts {
                 .map_err(|e| CommandError::Other(e.to_string()))?;
         }
         let config = session.config.clone();
-        let store = resolve_inventory(&config).await?;
+        let store = resolve_inventory(&config, session.http_client().ok()).await?;
 
         let arch: Vec<String> = args
             .get_many::<String>("arch")
