@@ -903,7 +903,7 @@ fn outcome(
 }
 
 /// `3 min ago`, or `<1 min ago` under a minute.
-fn ago(age: Duration) -> String {
+pub(crate) fn ago(age: Duration) -> String {
     match age.as_secs() / 60 {
         0 => "<1 min ago".to_owned(),
         n => format!("{n} min ago"),

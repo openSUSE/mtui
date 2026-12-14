@@ -1761,6 +1761,7 @@ impl Session {
                     &host,
                     target.earlier_updates(),
                     rrid,
+                    target.earlier_claim(),
                 ))
             })
             .flatten()
@@ -1920,6 +1921,8 @@ impl Session {
                         }
                     }
                 }
+                // Before this session's own claim can take or reap the one it reads.
+                target.read_earlier_updates().await;
                 if let Err(failure) = Self::lock_connected_target(
                     &mut target,
                     &host,
@@ -1931,7 +1934,6 @@ impl Session {
                 {
                     return Err((host, failure));
                 }
-                target.read_earlier_updates().await;
                 package_meta.reseed(&mut target);
                 target.query_versions().await;
                 let drift = Self::verify_target_products(store, &target);
@@ -6305,9 +6307,269 @@ mod tests {
             buf.contents(),
             format!(
                 "warning: {host}: history records an update of SUSE:Maintenance:2:2 by bob on \
-                 {shown} UTC (pkg-a, pkg-b) with no later downgrade; it may still be applied, \
-                 unless that session is still testing\n"
+                 {shown} UTC (pkg-a, pkg-b) with no later downgrade; it may still be applied; \
+                 the host carries no pool claim of that session (a host named by a template \
+                 never does), unless that session is still testing\n"
             )
+        );
+    }
+
+    /// The open update `bob` left on `host`: its history row, and how its
+    /// notice starts.
+    fn bobs_update(host: &str) -> (MockConnection, String) {
+        let (now, shown) = history_now();
+        let conn = history_host(
+            host,
+            &format!("{now}:bob:update:SUSE:Maintenance:2:2:pkg-a pkg-b\n"),
+        );
+        let head = format!(
+            "warning: {host}: history records an update of SUSE:Maintenance:2:2 by bob on \
+             {shown} UTC (pkg-a, pkg-b) with no later downgrade; it may still be applied"
+        );
+        (conn, head)
+    }
+
+    /// `conn` with `user`'s pool claim of `rrid` stamped `stamp`, leased when
+    /// `leased`, and last renewed at `mtime`.
+    fn with_claim(
+        conn: MockConnection,
+        user: &str,
+        rrid: &str,
+        stamp: u64,
+        leased: bool,
+        mtime: u64,
+    ) -> MockConnection {
+        let lease = if leased { " lease=abc" } else { "" };
+        conn.with_file(
+            mtui_hosts::POOL_LOCK_PATH,
+            format!("{stamp}:{user}:1:mtui pool {rrid} [{rrid}]{lease}\n"),
+        )
+        .with_mtime(mtui_hosts::POOL_LOCK_PATH, mtime)
+    }
+
+    /// What attaching `host` over `conn` as a host the template names prints:
+    /// such a host takes no pool claim, so another session's claim does not
+    /// refuse it.
+    async fn template_host_notice(host: &str, conn: MockConnection) -> String {
+        let (_refhosts_dir, config) = config_with_path_refhosts();
+        let (mut s, buf) = history_session(config);
+        s.metadata_mut()
+            .base_mut()
+            .hostnames
+            .insert(host.to_owned());
+        s.inject_mock_connection(host, conn);
+        let rrid = s.metadata().id();
+        s.connect_and_add_hosts(vec![host.to_owned()], &rrid, &Default::default())
+            .await;
+        assert_eq!(s.targets().names(), vec![host.to_owned()]);
+        buf.contents()
+    }
+
+    const LIVE_CLAIM: &str =
+        "that session's pool claim was renewed 5 min ago, so it is likely still testing";
+    const NO_CLAIM: &str = "the host carries no pool claim of that session (a host named by a \
+                            template never does), unless that session is still testing";
+
+    /// A live lease on the update's pool claim says how long ago it was renewed.
+    #[tokio::test]
+    async fn template_host_names_a_live_pool_claim_of_the_open_update() {
+        let host = "hist-live.invalid";
+        let (now, _) = history_now();
+        let (conn, head) = bobs_update(host);
+        let rrid = "SUSE:Maintenance:2:2";
+        let conn = with_claim(conn, "bob", rrid, now - 7200, true, now - 300).with_host_time(now);
+
+        let out = template_host_notice(host, conn).await;
+
+        assert_eq!(out, format!("{head}; {LIVE_CLAIM}\n"));
+    }
+
+    /// An expired lease says the session is gone.
+    #[tokio::test]
+    async fn template_host_names_an_expired_pool_claim_of_the_open_update() {
+        let host = "hist-expired.invalid";
+        let (now, _) = history_now();
+        let (conn, head) = bobs_update(host);
+        let rrid = "SUSE:Maintenance:2:2";
+        let conn = with_claim(conn, "bob", rrid, now, true, now - 10_000).with_host_time(now);
+
+        let out = template_host_notice(host, conn).await;
+
+        assert_eq!(
+            out,
+            format!(
+                "{head}; that session is gone (its pool claim's lease expired, last renewed \
+                 166 min ago)\n"
+            )
+        );
+    }
+
+    /// The lease is aged by the host's clock: a day behind this machine's, a
+    /// claim renewed five minutes ago by it is live.
+    #[tokio::test]
+    async fn template_host_ages_a_pool_claim_by_the_host_clock() {
+        let host = "hist-skew.invalid";
+        let (now, _) = history_now();
+        let host_now = now - 86_400;
+        let (conn, head) = bobs_update(host);
+        let rrid = "SUSE:Maintenance:2:2";
+        let conn =
+            with_claim(conn, "bob", rrid, now, true, host_now - 300).with_host_time(host_now);
+
+        let out = template_host_notice(host, conn).await;
+
+        assert_eq!(out, format!("{head}; {LIVE_CLAIM}\n"));
+    }
+
+    /// A claim an older release wrote carries no lease, so nothing is judged.
+    #[tokio::test]
+    async fn template_host_keeps_the_notice_for_an_unleased_pool_claim() {
+        let host = "hist-unleased.invalid";
+        let (now, _) = history_now();
+        let (conn, head) = bobs_update(host);
+        let rrid = "SUSE:Maintenance:2:2";
+        let conn = with_claim(conn, "bob", rrid, now, false, now - 300).with_host_time(now);
+
+        let out = template_host_notice(host, conn).await;
+
+        assert_eq!(
+            out,
+            format!("{head}, unless that session is still testing\n")
+        );
+    }
+
+    /// A host clock that cannot be read leaves the lease unknown.
+    #[tokio::test]
+    async fn template_host_keeps_the_notice_for_an_unknown_lease() {
+        let host = "hist-unknown.invalid";
+        let (now, _) = history_now();
+        let (conn, head) = bobs_update(host);
+        let rrid = "SUSE:Maintenance:2:2";
+        let conn = with_claim(conn, "bob", rrid, now, true, now - 10_000);
+
+        let out = template_host_notice(host, conn).await;
+
+        assert_eq!(
+            out,
+            format!("{head}, unless that session is still testing\n")
+        );
+    }
+
+    /// A host with no pool claim is stated as such.
+    #[tokio::test]
+    async fn template_host_names_a_host_without_a_pool_claim() {
+        let host = "hist-free.invalid";
+        let (conn, head) = bobs_update(host);
+
+        let out = template_host_notice(host, conn).await;
+
+        assert_eq!(out, format!("{head}; {NO_CLAIM}\n"));
+    }
+
+    /// A live claim of another user or another RRID is not that session's.
+    #[tokio::test]
+    async fn template_host_ignores_a_pool_claim_of_another_session() {
+        let (now, _) = history_now();
+        for (user, rrid) in [
+            ("alice", "SUSE:Maintenance:2:2"),
+            ("bob", "SUSE:Maintenance:3:3"),
+        ] {
+            let host = "hist-other.invalid";
+            let (conn, head) = bobs_update(host);
+            let conn = with_claim(conn, user, rrid, now, true, now - 300).with_host_time(now);
+
+            let out = template_host_notice(host, conn).await;
+
+            assert_eq!(out, format!("{head}; {NO_CLAIM}\n"), "{user} {rrid}");
+        }
+    }
+
+    /// The claim is read before this session takes the host: a pool connect
+    /// that reaps the dead session's stale claim still names it gone.
+    #[tokio::test]
+    async fn pool_connect_reads_the_claim_before_taking_it() {
+        let (_refhosts_dir, mut config) = config_with_path_refhosts();
+        config.lock_wait = 0;
+        let (mut s, buf) = history_session(config);
+        let rrid = "SUSE:Maintenance:1:1";
+        let arbiter = test_arbiter();
+        let owner: Owner = ("reg".to_owned(), rrid.to_owned());
+        let (now, _) = history_now();
+        let host = "hist-reaped.invalid";
+        let (conn, head) = bobs_update(host);
+        let conn = with_claim(
+            conn,
+            "bob",
+            "SUSE:Maintenance:2:2",
+            now - 2 * 86_400,
+            true,
+            now - 10_000,
+        )
+        .with_host_time(now);
+        let handle = conn.clone();
+        s.inject_mock_connection(host, conn);
+        wire_pool(
+            &mut s,
+            arbiter,
+            &owner,
+            &[("slot", &[host.to_owned()])],
+            &[host],
+        );
+
+        s.connect_and_add_hosts(
+            vec![host.to_owned()],
+            rrid,
+            &std::collections::HashSet::from([host.to_owned()]),
+        )
+        .await;
+
+        assert_eq!(s.targets().names(), vec![host.to_owned()]);
+        let claim = handle
+            .file_contents(mtui_hosts::POOL_LOCK_PATH)
+            .expect("the host is claimed");
+        assert!(
+            String::from_utf8_lossy(&claim).contains(&format!("mtui pool {rrid} ")),
+            "the stale claim must have been replaced: {claim:?}"
+        );
+        let want = format!(
+            "{head}; that session is gone (its pool claim's lease expired, last renewed 166 \
+             min ago)"
+        );
+        let out = buf.contents();
+        assert!(out.lines().any(|l| l == want), "{out:?}");
+    }
+
+    /// Nothing open, nothing more read: no pool claim, no host clock.
+    #[tokio::test]
+    async fn template_host_reads_no_claim_without_an_open_entry() {
+        let host = "hist-settled.invalid";
+        let (now, _) = history_now();
+        let conn = history_host(
+            host,
+            &format!(
+                "{now}:bob:update:SUSE:Maintenance:2:2:pkg-a\n\
+                 {now}:bob:downgrade:SUSE:Maintenance:2:2:pkg-a\n"
+            ),
+        );
+        let conn = with_claim(conn, "bob", "SUSE:Maintenance:2:2", now, true, now - 300)
+            .with_host_time(now);
+        let handle = conn.clone();
+
+        let out = template_host_notice(host, conn).await;
+
+        assert_eq!(out, "");
+        assert!(
+            !handle.commands().iter().any(|c| c == "date +%s"),
+            "{:?}",
+            handle.commands()
+        );
+        assert!(
+            !handle
+                .sftp_ops()
+                .iter()
+                .any(|op| format!("{op:?}").contains(mtui_hosts::POOL_LOCK_PATH)),
+            "{:?}",
+            handle.sftp_ops()
         );
     }
 
@@ -6336,7 +6598,9 @@ mod tests {
             format!(
                 "warning: {host}: history records a prepare for SUSE:Maintenance:2:2 by bob on \
                  {shown} UTC (pkg-a, pkg-b) with no later update, downgrade or uninstall; its \
-                 packages may still be installed, unless that session is still testing\n"
+                 packages may still be installed; the host carries no pool claim of that \
+                 session (a host named by a template never does), unless that session is still \
+                 testing\n"
             )
         );
     }
@@ -6366,8 +6630,9 @@ mod tests {
             format!(
                 "warning: {host}: history records an update of SUSE:Maintenance:2:2 by bob on \
                  {shown} UTC (pkg-a, pkg-b); a downgrade was sent by carol on {shown} UTC but \
-                 none is recorded as completed; it may still be applied, unless that session \
-                 is still testing\n"
+                 none is recorded as completed; it may still be applied; the host carries no \
+                 pool claim of that session (a host named by a template never does), unless \
+                 that session is still testing\n"
             )
         );
     }
@@ -6471,16 +6736,18 @@ mod tests {
         assert_eq!(s.targets().names(), vec![rw.to_owned()]);
         let want = format!(
             "warning: {rw}: history records an update of SUSE:Maintenance:2:2 by bob on \
-             {shown} UTC (pkg-a) with no later downgrade; it may still be applied, unless \
-             that session is still testing"
+             {shown} UTC (pkg-a) with no later downgrade; it may still be applied; the host \
+             carries no pool claim of that session (a host named by a template never does), \
+             unless that session is still testing"
         );
         let out = buf.contents();
         assert!(out.lines().any(|l| l == want), "{out:?}");
     }
 
-    /// A host refused at its claim is never read, so it names nothing.
+    /// A host refused at its claim names nothing, though its history was read
+    /// before the claim.
     #[tokio::test]
-    async fn add_named_hosts_reads_no_history_on_a_refused_host() {
+    async fn add_named_hosts_names_nothing_on_a_refused_host() {
         let (_refhosts_dir, config) = config_with_path_refhosts();
         let (mut s, buf) = history_session(config);
         let arbiter = test_arbiter();
@@ -6505,8 +6772,8 @@ mod tests {
 
         assert_eq!(refused.len(), 1, "{refused:?}");
         assert!(
-            !conn.commands().iter().any(|c| c == HISTORY_READ),
-            "{:?}",
+            conn.commands().iter().any(|c| c == HISTORY_READ),
+            "fixture must arm the notice: {:?}",
             conn.commands()
         );
         assert_eq!(buf.contents(), "");

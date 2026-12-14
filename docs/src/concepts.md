@@ -476,11 +476,11 @@ connection closes its hosts without reporting any of this.
 
 A later session sees part of it in the host's history instead. When a host
 attaches (`add_host`, a `load_template` autoconnect, a pool backup sibling),
-after its lock is taken, mtui reads the last 64 KiB of its `/var/log/mtui.log`
+before its lock is taken, mtui reads the last 64 KiB of its `/var/log/mtui.log`
 and warns about each `update` or `prepare` row there with an RRID that no
 later row settles:
 
-    warning: <host>: history records an update of <RRID> by <user> on <YYYY-MM-DD HH:MM> UTC (<packages>) with no later downgrade; it may still be applied, unless that session is still testing
+    warning: <host>: history records an update of <RRID> by <user> on <YYYY-MM-DD HH:MM> UTC (<packages>) with no later downgrade; it may still be applied; <what the pool claim says>
 
 Rows are read in file order, not by timestamp. A later `downgrade` row, by any
 user, settles an entry with the same RRID or a shared package; a later
@@ -491,7 +491,7 @@ A `prepare` row names the loaded update, `prepare:<RRID>:<packages>`, unless
 the prepare ran with `--installed` or no update was loaded; only such a row
 opens an entry, and the warning reads:
 
-    warning: <host>: history records a prepare for <RRID> by <user> on <YYYY-MM-DD HH:MM> UTC (<packages>) with no later update, downgrade or uninstall; its packages may still be installed, unless that session is still testing
+    warning: <host>: history records a prepare for <RRID> by <user> on <YYYY-MM-DD HH:MM> UTC (<packages>) with no later update, downgrade or uninstall; its packages may still be installed; <what the pool claim says>
 
 A later `update` row with the same RRID or a shared package absorbs it, so an
 `update`'s own prepare is named once, as the update; a `prepare` row of an
@@ -525,12 +525,33 @@ leaves a prepare entry open.
 
 An `update` row records that the command was sent, not how it ended: a failed
 `update` still opens an entry. Nor can the row tell a dead session from a live
-one still testing on the host, so the line names the user and the time and
-leaves the call to you. A history that cannot
+one still testing on the host, so when a host records an open entry, mtui also
+reads its pool claim (`/var/lock/mtui-pool.lock`) and judges the entry's
+session by the claim of the same user and RRID:
+
+- a live lease: `that session's pool claim was renewed <N> min ago, so it is
+  likely still testing`;
+- an expired lease: `that session is gone (its pool claim's lease expired,
+  last renewed <N> min ago)`;
+- no claim, or a claim of another user or RRID: `the host carries no pool
+  claim of that session (a host named by a template never does), unless that
+  session is still testing`, since the claim cannot tell a live session from
+  a dead one there;
+- a claim without a lease (an older mtui wrote it), a lease whose age cannot
+  be read, or a claim that is invalid or unreadable: `unless that session is
+  still testing`, leaving the call to you.
+
+The lease's age is the host's `date +%s` minus the claim file's modification
+time, never this machine's clock. A process killed less than `[lock]
+lease_age` ago still reads as live. When the RRID is the loaded update's, the
+line keeps its `downgrade`/`uninstall` ending and adds the live clause only
+for a live lease that is not this process's own. A history that cannot
 be read (missing, a timeout) names nothing and never fails the connect.
 
 The leftover warnings at teardown read only what the session recorded and run
-nothing on the host; the history check at attach runs that one `tail`.
+nothing on the host; the history check at attach runs that one `tail`, and
+only when it finds an open entry, the pool-claim read and, for a leased
+claim, one `date +%s`.
 
 ### Leases
 

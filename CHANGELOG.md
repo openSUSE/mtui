@@ -650,6 +650,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- REPL and MCP: the warning a host's history gives at attach for an update
+  or prepare that nothing later settled now says whether that session is
+  still testing, from the host's pool claim of the same user and RRID: a
+  live lease is named with when it was renewed, an expired one says the
+  session is gone, and a host with no such claim says so (a host named by a
+  template never carries one) and keeps `unless that session is still
+  testing`, as does a claim without a lease or whose age cannot be read. The lease is
+  aged by the host's clock, and a process killed less than `[lock]
+  lease_age` ago still reads as live. The history and the claim are now read
+  before this session takes its own lock, and the claim only when the
+  history records an open entry.
 - `report_check`: `unreferenced-evidence` is now an **error** and covers
   issue comments too: a fenced block with a command line (`$ `, a shell
   prompt or `run`'s `<host>:-> cmd [n]`) in `testing.install.comment`,
