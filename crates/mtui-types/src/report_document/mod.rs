@@ -45,6 +45,7 @@ pub mod policy;
 pub mod review;
 pub mod schema_diff;
 pub mod sections;
+pub mod statistics;
 pub mod testing;
 pub mod unmodelled;
 pub mod update;

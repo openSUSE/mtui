@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
+use super::statistics::STATISTICS_DEFS;
 use super::{SCHEMA_JSON, escape_token};
 
 /// Human-readable `pointer: detail` lines for every value that differs between
@@ -27,7 +28,7 @@ pub fn schema_diffs(committed: &Value, live: &Value) -> Vec<String> {
 /// `new_issues` items, new `$defs` entries without addressing keywords,
 /// annotation changes). Each entry is `pointer: detail` with an RFC 6901
 /// escaped pointer.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaDrift {
     /// Differences that refuse writes: removed or changed properties, new
     /// required or enum values, relaxed constraints, conditional additions,
@@ -37,6 +38,19 @@ pub struct SchemaDrift {
     /// items), new `$defs` entries, annotation (`title`/`description`/
     /// `$comment`/`examples`/`default`/`deprecated`) changes.
     pub additive: Vec<String>,
+    /// Whether the live schema serves the `statistics` section. One lacking
+    /// exactly that section (a rollback or staging server) is not drift.
+    pub statistics_served: bool,
+}
+
+impl Default for SchemaDrift {
+    fn default() -> Self {
+        Self {
+            breaking: Vec::new(),
+            additive: Vec::new(),
+            statistics_served: true,
+        }
+    }
 }
 
 impl SchemaDrift {
@@ -53,8 +67,30 @@ pub fn classify_drift(live: &Value) -> SchemaDrift {
     let committed: Value =
         serde_json::from_str(SCHEMA_JSON).expect("the committed schema is valid JSON");
     let mut out = SchemaDrift::default();
-    walk(&committed, live, &mut String::new(), false, &mut out);
+    if lacks_statistics(live) {
+        out.statistics_served = false;
+        let mut restored = live.clone();
+        restored["properties"]["statistics"] = committed["properties"]["statistics"].clone();
+        for name in STATISTICS_DEFS {
+            restored["$defs"][name] = committed["$defs"][name].clone();
+        }
+        walk(&committed, &restored, &mut String::new(), false, &mut out);
+    } else {
+        walk(&committed, live, &mut String::new(), false, &mut out);
+    }
     out
+}
+
+/// Whether `live` lacks the whole `statistics` section and nothing more of it
+/// is left: its root property and every one of its `$defs`.
+fn lacks_statistics(live: &Value) -> bool {
+    live.get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|props| !props.contains_key("statistics"))
+        && live
+            .get("$defs")
+            .and_then(Value::as_object)
+            .is_some_and(|defs| STATISTICS_DEFS.iter().all(|name| !defs.contains_key(*name)))
 }
 
 /// Keywords whose change never affects validation.
@@ -382,31 +418,31 @@ mod tests {
     #[test]
     fn an_added_optional_top_level_property_is_additive() {
         let mut live = committed();
-        live["properties"]["statistics"] = serde_json::json!({"type": "object"});
+        live["properties"]["zz_top"] = serde_json::json!({"type": "object"});
 
         let drift = classify_drift(&live);
         assert!(drift.breaking.is_empty(), "{}", drift.breaking.join(", "));
         assert_eq!(
             drift.additive,
-            vec!["/properties/statistics: added to live as optional"]
+            vec!["/properties/zz_top: added to live as optional"]
         );
     }
 
     #[test]
     fn an_added_required_property_is_breaking() {
         let mut live = committed();
-        live["properties"]["statistics"] = serde_json::json!({"type": "object"});
+        live["properties"]["zz_top"] = serde_json::json!({"type": "object"});
         live["required"]
             .as_array_mut()
             .unwrap()
-            .push(Value::from("statistics"));
+            .push(Value::from("zz_top"));
 
         let drift = classify_drift(&live);
         assert!(
             drift
                 .breaking
                 .iter()
-                .any(|d| d.starts_with("/properties/statistics")),
+                .any(|d| d.starts_with("/properties/zz_top")),
             "{}",
             drift.breaking.join(", ")
         );
@@ -414,7 +450,7 @@ mod tests {
             !drift
                 .additive
                 .iter()
-                .any(|d| d.starts_with("/properties/statistics")),
+                .any(|d| d.starts_with("/properties/zz_top")),
             "{}",
             drift.additive.join(", ")
         );
@@ -722,6 +758,83 @@ mod tests {
                 drift.breaking.join(", ")
             );
         }
+    }
+
+    /// `GET /api/v2/schema` as served on 2026-12-14, the first with `statistics`.
+    const DEPLOYED: &str = include_str!("../../tests/fixtures/schema/live-2026-12-14.json");
+
+    fn without_statistics(mut live: Value) -> Value {
+        live["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("statistics")
+            .expect("the schema has /properties/statistics");
+        for name in STATISTICS_DEFS {
+            live["$defs"]
+                .as_object_mut()
+                .unwrap()
+                .remove(name)
+                .expect("the schema has every statistics $def");
+        }
+        live
+    }
+
+    #[test]
+    fn deployed_schema_is_not_drift() {
+        let live: Value = serde_json::from_str(DEPLOYED).unwrap();
+        assert_eq!(classify_drift(&live), SchemaDrift::default());
+        assert!(classify_drift(&live).statistics_served);
+    }
+
+    #[test]
+    fn missing_statistics_is_tolerated_and_unserved() {
+        let drift = classify_drift(&without_statistics(committed()));
+        assert!(drift.breaking.is_empty(), "{}", drift.breaking.join(", "));
+        assert!(drift.additive.is_empty(), "{}", drift.additive.join(", "));
+        assert!(!drift.statistics_served);
+    }
+
+    #[test]
+    fn another_removal_is_still_breaking() {
+        let mut beside = without_statistics(committed());
+        beside["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("review");
+        let drift = classify_drift(&beside);
+        assert_eq!(
+            drift.breaking,
+            vec!["/properties/review: removed from live"]
+        );
+
+        let mut one_def = committed();
+        one_def["$defs"].as_object_mut().unwrap().remove("seconds");
+        let drift = classify_drift(&one_def);
+        assert_eq!(drift.breaking, vec!["/$defs/seconds: removed from live"]);
+        assert!(drift.statistics_served);
+
+        let mut property_only = committed();
+        property_only["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("statistics");
+        let drift = classify_drift(&property_only);
+        assert_eq!(
+            drift.breaking,
+            vec!["/properties/statistics: removed from live"]
+        );
+
+        let mut partial = property_only;
+        partial["$defs"].as_object_mut().unwrap().remove("seconds");
+        let drift = classify_drift(&partial);
+        assert_eq!(
+            drift.breaking,
+            vec![
+                "/$defs/seconds: removed from live",
+                "/properties/statistics: removed from live"
+            ]
+        );
+        assert!(drift.statistics_served);
     }
 
     #[test]

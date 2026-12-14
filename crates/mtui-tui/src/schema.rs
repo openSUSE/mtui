@@ -195,7 +195,8 @@ impl Schema {
     /// Fails on malformed JSON, an unsupported keyword, an unresolved `$ref`
     /// or an invalid `pattern`.
     pub fn parse(raw: &str) -> Result<Self, SchemaError> {
-        let json: Json = serde_json::from_str(raw)?;
+        let mut json: Json = serde_json::from_str(raw)?;
+        prune_statistics(&mut json);
         let Json::Object(entries) = &json else {
             return Err(invalid("", "schema root must be an object"));
         };
@@ -242,6 +243,21 @@ impl Schema {
             }
         }
         root
+    }
+}
+
+/// Drops the `statistics` section, which tooling writes and nobody edits, so
+/// its keywords never reach the walker.
+fn prune_statistics(json: &mut Json) {
+    let Json::Object(entries) = json else {
+        return;
+    };
+    for (key, value) in entries.iter_mut() {
+        if key == "properties"
+            && let Json::Object(names) = value
+        {
+            names.retain(|(name, _)| name != "statistics");
+        }
     }
 }
 

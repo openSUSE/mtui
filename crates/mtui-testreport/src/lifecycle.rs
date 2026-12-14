@@ -612,7 +612,7 @@ async fn load_via_document(
         None => client.fetch_schema().await,
     };
     let schema_unchecked = schema.is_err();
-    let (drift, additions) = match schema {
+    let (drift, additions, statistics_served) = match schema {
         Ok(live) => {
             let drift = mtui_types::report_document::classify_drift(&live);
             if let Some(first) = drift.first_breaking() {
@@ -620,17 +620,22 @@ async fn load_via_document(
             } else if !drift.additive.is_empty() {
                 info!(additions = %sanitize_log(&drift.additive.join(", "), REASON_LIMIT), "teregen's report schema adds optional properties this mtui does not model; it keeps them as the server sent them");
             }
-            (drift.first_breaking().map(str::to_owned), drift.additive)
+            (
+                drift.first_breaking().map(str::to_owned),
+                drift.additive,
+                drift.statistics_served,
+            )
         }
         Err(e) => {
             warn!(error = %e, "could not check teregen's report schema");
-            (None, Vec::new())
+            (None, Vec::new(), false)
         }
     };
     let base = report.base_mut();
     base.schema_drift = drift;
     base.schema_additions = additions;
     base.schema_unchecked = schema_unchecked;
+    base.statistics_served = statistics_served;
 
     crate::ingest::check_document(&document)?;
     crate::ingest::apply_document(report.base_mut(), &document);
@@ -1038,8 +1043,10 @@ mod ingest_tests {
 
     /// Loads `RRID_STR` against a server whose `/schema` answers `schema`, and
     /// returns the loaded report's `(schema_drift, schema_additions,
-    /// schema_unchecked)`.
-    async fn drift_after_loading(schema: ResponseTemplate) -> (Option<String>, Vec<String>, bool) {
+    /// schema_unchecked, statistics_served)`.
+    async fn drift_after_loading(
+        schema: ResponseTemplate,
+    ) -> (Option<String>, Vec<String>, bool, bool) {
         let server = MockServer::start().await;
         mount_document(&server).await;
         Mock::given(method("GET"))
@@ -1066,6 +1073,7 @@ mod ingest_tests {
             report.base().schema_drift.clone(),
             report.base().schema_additions.clone(),
             report.base().schema_unchecked,
+            report.base().statistics_served,
         )
     }
 
@@ -1075,7 +1083,7 @@ mod ingest_tests {
             serde_json::from_str(mtui_types::report_document::SCHEMA_JSON).unwrap();
         live["properties"]["kind"]["enum"] = serde_json::json!(["maintenance", "slfo", "pi", "x"]);
 
-        let (drift, additions, unchecked) =
+        let (drift, additions, unchecked, _) =
             drift_after_loading(ResponseTemplate::new(200).set_body_json(live)).await;
 
         assert!(drift.is_some_and(|d| d.starts_with("/properties/kind")));
@@ -1089,7 +1097,7 @@ mod ingest_tests {
             serde_json::from_str(mtui_types::report_document::SCHEMA_JSON).unwrap();
         live["properties"]["zz"] = serde_json::json!({"type": "object"});
 
-        let (drift, additions, unchecked) =
+        let (drift, additions, unchecked, _) =
             drift_after_loading(ResponseTemplate::new(200).set_body_json(live)).await;
 
         assert_eq!(drift, None);
@@ -1099,7 +1107,7 @@ mod ingest_tests {
 
     #[tokio::test]
     async fn a_matching_schema_records_no_drift() {
-        let (drift, additions, unchecked) = drift_after_loading(
+        let (drift, additions, unchecked, statistics_served) = drift_after_loading(
             ResponseTemplate::new(200).set_body_string(mtui_types::report_document::SCHEMA_JSON),
         )
         .await;
@@ -1107,13 +1115,32 @@ mod ingest_tests {
         assert_eq!(drift, None);
         assert!(additions.is_empty());
         assert!(!unchecked);
+        assert!(statistics_served);
+    }
+
+    #[tokio::test]
+    async fn a_schema_without_statistics_records_it_unserved() {
+        let mut live: serde_json::Value =
+            serde_json::from_str(mtui_types::report_document::SCHEMA_JSON).unwrap();
+        live["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("statistics");
+        for name in mtui_types::report_document::statistics::STATISTICS_DEFS {
+            live["$defs"].as_object_mut().unwrap().remove(name);
+        }
+
+        assert_eq!(
+            drift_after_loading(ResponseTemplate::new(200).set_body_json(live)).await,
+            (None, Vec::new(), false, false)
+        );
     }
 
     #[tokio::test]
     async fn an_unreadable_schema_does_not_fail_the_load() {
         assert_eq!(
             drift_after_loading(ResponseTemplate::new(500)).await,
-            (None, Vec::new(), true)
+            (None, Vec::new(), true, false)
         );
     }
 

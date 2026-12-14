@@ -1109,6 +1109,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- TeReGen's report schema now carries an optional `statistics` section, and
+  mtui accepts it as its own: loading a report no longer logs schema drift
+  for it, and `cargo xtask schema-check` passes. A server whose schema lacks
+  exactly that section is not drift either. `commit` still refuses a
+  document that could not be read whole while the server serves the
+  section, because mtui does not carry `statistics` back yet.
 - With `ssl_verify` set to a CA bundle path that cannot be read, host
   selection, `list_refhosts`, `coverage` and `hosts_unlock` still resolve
   the refhosts inventory from the local `refhosts.path` file or a fresh

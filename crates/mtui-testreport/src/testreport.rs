@@ -167,6 +167,10 @@ pub struct TestReportBase {
     /// cannot be ruled out. While set with an unreadable document, every write
     /// to teregen is refused.
     pub schema_unchecked: bool,
+    /// The live report schema serves `statistics`, which
+    /// [`document`](Self::document) does not carry yet. While set with an
+    /// unreadable document, every write to teregen is refused.
+    pub statistics_served: bool,
     /// `true` while [`document`](Self::document) holds authored edits that no
     /// `commit` has uploaded yet.
     pub document_dirty: bool,
@@ -243,6 +247,7 @@ impl TestReportBase {
             schema_drift: None,
             schema_additions: Vec::new(),
             schema_unchecked: false,
+            statistics_served: false,
         }
     }
 

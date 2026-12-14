@@ -178,7 +178,8 @@ pub(crate) struct UploadSummary {
 /// Uploads the loaded document and every local artifact, printing the
 /// "document stored", per-artifact and "skipped" lines. A document failure is
 /// an `Err`, and so are a report schema that drifted from this build's, an
-/// unreadable document with a schema addition or an unchecked schema, a
+/// unreadable document with a schema addition, a served `statistics` section
+/// or an unchecked schema, a
 /// comment field holding an unexpanded `{{log:` reference, and a
 /// tester-writable field holding a C0 control character other than tab,
 /// newline and carriage return, refused before anything is sent; an artifact
@@ -195,7 +196,7 @@ pub(crate) async fn upload_and_report(
     }
     let base = session.metadata().base();
     if matches!(base.document_unmodelled, Unmodelled::Unreadable)
-        && (!base.schema_additions.is_empty() || base.schema_unchecked)
+        && (!base.schema_additions.is_empty() || base.schema_unchecked || base.statistics_served)
     {
         return Err(CommandError::Other(
             "teregen's report schema adds properties this mtui does not model, and the loaded document could not be read whole to keep them; upgrade mtui before writing"
@@ -1089,6 +1090,42 @@ mod tests {
         base.document_etag = Some("\"x\"".to_owned());
         base.document_unmodelled = Unmodelled::Unreadable;
         base.schema_additions = vec!["/properties/zz_top: added to live as optional".to_owned()];
+        Mock::given(method("PUT"))
+            .and(wpath(format!("/reports/{doc_id}")))
+            .respond_with(ResponseTemplate::new(202))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = teregen_v2_client(&server, store_file);
+        let err = commit_document(&mut session, &client).await.unwrap_err();
+
+        assert!(
+            matches!(&err, CommandError::Other(m)
+                if m == "teregen's report schema adds properties this mtui does not model, and the loaded document could not be read whole to keep them; upgrade mtui before writing"),
+            "{err:?}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// The deployed schema serves `statistics`, which an unreadable document
+    /// cannot carry back. Mutation caught: the gate ignoring `statistics_served`.
+    #[tokio::test]
+    async fn served_statistics_with_an_unreadable_document_sends_nothing() {
+        let server = MockServer::start().await;
+        let (_dir, store_file) = store_path();
+        let doc_id = "SUSE:Maintenance:1:1";
+        let (mut session, _buf) = session_with_hosts(doc_id, &["h1"], "ok");
+        let _tmp = set_bare_report_wd(&mut session);
+        let live: serde_json::Value =
+            serde_json::from_str(mtui_types::report_document::SCHEMA_JSON).unwrap();
+        let drift = mtui_types::report_document::classify_drift(&live);
+        let base = session.metadata_mut().base_mut();
+        base.document = Some(minimal_document(doc_id));
+        base.document_etag = Some("\"x\"".to_owned());
+        base.document_unmodelled = Unmodelled::Unreadable;
+        base.schema_additions = drift.additive;
+        base.statistics_served = drift.statistics_served;
         Mock::given(method("PUT"))
             .and(wpath(format!("/reports/{doc_id}")))
             .respond_with(ResponseTemplate::new(202))

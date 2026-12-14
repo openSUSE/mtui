@@ -280,6 +280,11 @@ next actionable task before working on a subsystem.
   `deprecated`). Unknown keys are kept where they can be paired with the typed
   model and sent back; an explicit `null` on a key the model omits is not
   resent.
+  A live schema lacking exactly `/properties/statistics` and its six `$defs`
+  (a rollback or staging server) is not drift; it is recorded as
+  `SchemaDrift::statistics_served = false`. While `ReportDocument` does not
+  carry `statistics`, a served section keeps `commit` refusing an unreadable
+  document.
 - **Remote lock wire format** — one line `timestamp:user:pid[:comment]` (parsed
   with a 3-way split so the comment keeps embedded colons). Two locks share this
   layout: the operation lock `/var/lock/mtui.lock` (PID-based ownership, guards

@@ -20,5 +20,7 @@ mod rrid;
 // `validate_against_schema` helper every conformance assertion goes through.
 #[path = "schema_conformance.rs"]
 mod schema_conformance;
+#[path = "statistics.rs"]
+mod statistics;
 #[path = "updateid.rs"]
 mod updateid;
