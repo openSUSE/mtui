@@ -111,6 +111,9 @@ pub enum FindingCode {
     NotOnHostForm,
     /// A `Not on host` line on a slot an install check ran on.
     NotOnHostRan,
+    /// A `Not on host` line whose reason the inventory or the hosts' locks
+    /// contradict now.
+    NotOnHostReason,
     /// A `Not on host` line covered by an install-only openQA job.
     InstallOnlyCover,
     /// A `Not on host` line's `install-only` cover naming no install job of
@@ -157,7 +160,7 @@ pub enum FindingCode {
 impl FindingCode {
     /// Every code, errors first.
     #[cfg(test)]
-    const ALL: [Self; 43] = [
+    const ALL: [Self; 44] = [
         Self::Unanswered,
         Self::MissingSection,
         Self::Contradiction,
@@ -188,6 +191,7 @@ impl FindingCode {
         Self::TriggerWithoutReproducer,
         Self::NotOnHostForm,
         Self::NotOnHostRan,
+        Self::NotOnHostReason,
         Self::InstallOnlyCover,
         Self::InstallOnlyUnlisted,
         Self::CoverUnnamedInstallJob,
@@ -236,6 +240,7 @@ impl FindingCode {
             | Self::TriggerWithoutReproducer
             | Self::NotOnHostForm
             | Self::NotOnHostRan
+            | Self::NotOnHostReason
             | Self::InstallOnlyCover
             | Self::InstallOnlyUnlisted
             | Self::CoverUnnamedInstallJob
@@ -284,6 +289,7 @@ impl FindingCode {
             Self::TriggerWithoutReproducer => "trigger-without-reproducer",
             Self::NotOnHostForm => "not-on-host-form",
             Self::NotOnHostRan => "not-on-host-ran",
+            Self::NotOnHostReason => "not-on-host-reason",
             Self::InstallOnlyCover => "install-only-cover",
             Self::InstallOnlyUnlisted => "install-only-unlisted",
             Self::CoverUnnamedInstallJob => "cover-unnamed-install-job",

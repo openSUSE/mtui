@@ -1486,6 +1486,33 @@ and nothing is written there.
   read text: they say a block or line is missing or out of place, never that
   one is true.
 
+  `report_check` also judges each `Not on host:` line's reason against the
+  refhost inventory and the hosts' locks now, on the copy it checks, local
+  or server. It reads four forms, each optionally followed by `, <text>`:
+  `no host`, `busy: <host> (<holder>)`, `locked: <host>` and `down:
+  <host>`. `no host` reads the inventory only and warns when it serves the
+  slot. For the others, every inventory host of the slot is probed for its
+  operation lock and pool claim the way `list_refhosts --free` probes, read
+  only and without reaping, which can add up to `[connection]
+  probe_timeout` seconds to the call. `busy` holds on an operation lock or a
+  pool claim, `locked` on an operation lock only, `down` while the host
+  does not answer and another probed host does; `<holder>` is not compared.
+  A host name matches an inventory host ignoring case, and a short name
+  matches its FQDN. The line's product is matched to an entry's
+  `base.class` ignoring case, so `SLES` is `sles`. A reason that does not hold,
+  or a slot with another free host, is a `not-on-host-reason` warning
+  naming the host. A reason not checked is never read as fine: free text,
+  an inventory that cannot be read or holds no hosts, a slot no
+  `install.test_platforms` entry declares or two entries declare, a host that is not an inventory
+  host of the slot (never contacted), and a host that does not answer or
+  is unresolved at the deadline, unless another host of the slot is free,
+  and a `down` host when no probed host answers, since the failure may be
+  on this side.
+  Each is listed in `json`'s `gap_reasons: {stated, checked, not_checked:
+  [{slot, why}]}` and on one `note:` line; they change neither the counts
+  nor `ok`. A cancel during the probe fails the call as cancelled. `commit`,
+  `export` and the `approve` gate do not run this step.
+
   `report_check` fails when the copy it checked owes an error (`ok` is
   `false`): it prints the whole report first, then fails with
   `report_check: the copy checked owes <n> errors`, so the call is an error
@@ -1538,7 +1565,9 @@ and nothing is written there.
   document holds no bug description, so only those two are read),
   `not-on-host-form` (a line starting `Not on host` that is not the fixed
   form above), `not-on-host-ran` (a gap line on a version and architecture
-  an install check row ran on), `install-only-cover` (a gap line whose
+  an install check row ran on), `not-on-host-reason` (a gap line whose
+  reason the inventory or the hosts' locks contradict now; see above),
+  `install-only-cover` (a gap line whose
   `openQA` cover is one of the jobs in `testing.openqa.install`, which
   install and test nothing; any other job is not judged, since the document
   records no test name that would tell an install-only job apart; name an
@@ -1710,6 +1739,8 @@ and nothing is written there.
    "log_blocks": {"quoted": 2, "sealed": 0, "compared": 0,
      "not_compared": 2, "reasons": ["server-copy"]},
    "not_evaluated": ["host-unaccounted"],
+   "gap_reasons": {"stated": 2, "checked": 1, "not_checked":
+     [{"slot": "SLES 15-SP5 s390x", "why": "no entry of install.test_platforms declares the slot"}]},
    "listed": 1, "omitted": {"errors": 0, "warnings": 0, "notes": 0},
    "findings": [{"code": "unanswered", "severity": "error",
      "pointer": "/testing/regression/comment", "message": "not answered"}]}
@@ -1727,7 +1758,10 @@ and nothing is written there.
   every block was compared (or there is none), and the text form says the
   same on the line after the summary. `not_evaluated` lists the codes of
   the rules this copy could not judge: `host-unaccounted` on the `server`
-  copy of a manual report, and nothing otherwise. At most 50
+  copy of a manual report, and nothing otherwise. `gap_reasons` counts the
+  `Not on host:` lines in the fixed form (`stated`) and those whose reason
+  was judged (`checked`), and lists each one not judged as its `slot` and
+  `why`. At most 50
   findings are listed, every error before any warning and every warning
   before any note; `listed` says how
   many and `omitted` how many of each were left out, and the counts cover

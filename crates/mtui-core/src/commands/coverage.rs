@@ -10,7 +10,7 @@ use mtui_datasources::{HttpClient, RefhostError, Refhosts};
 use mtui_types::enums::Workflow;
 use mtui_types::report_document::{InstallCheck, PlatformRef, ReportDocument, TestPlatform};
 
-use super::support::{one_line, refhosts_factory};
+use super::support::{one_line, read_platform, refhosts_factory};
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
 use crate::session::{Session, match_slots};
@@ -124,32 +124,6 @@ fn platform_label(tp: &TestPlatform) -> String {
         label.push_str(&platform_ref_label(addon));
     }
     label
-}
-
-/// `tp`'s per-arch queries, one per distinct arch, or `None` when parsing its
-/// query `line` does not give back the platform's own base, addon and archs:
-/// a lost base or addon would match any host, an empty arch any arch.
-fn read_platform(tp: &TestPlatform, line: &str) -> Option<Vec<Attributes>> {
-    let mut attrs = Attributes::from_testplatform(line);
-    let mut want: Vec<&str> = tp.archs.iter().map(String::as_str).collect();
-    want.sort_unstable();
-    want.dedup();
-    let mut got: Vec<&str> = attrs.iter().map(Attributes::arch).collect();
-    got.sort_unstable();
-    got.dedup();
-    let names_read = attrs.iter().all(|a| {
-        a.product().is_some_and(|p| p.name == tp.base.class)
-            && a.addons()
-                .iter()
-                .map(|x| x.name.as_str())
-                .eq(tp.addon.iter().map(|x| x.class.as_str()))
-    });
-    if want.contains(&"") || want != got || !names_read {
-        return None;
-    }
-    let mut seen = HashSet::new();
-    attrs.retain(|a| seen.insert(a.arch().to_owned()));
-    Some(attrs)
 }
 
 /// One row of the document's slot list before matching.

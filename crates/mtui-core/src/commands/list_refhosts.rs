@@ -67,7 +67,7 @@ pub struct Record {
 
 impl Record {
     /// The row's `--free` state.
-    fn state(&self) -> HostState {
+    pub(super) fn state(&self) -> HostState {
         HostState::of(self.lock.as_deref(), self.pool.as_deref())
     }
 
@@ -334,7 +334,7 @@ pub fn render_json(records: &[Record], user: &str) -> String {
 
 /// One host's `--free` state, folded from its probed `lock` and `pool`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HostState {
+pub(super) enum HostState {
     /// Not probed: `--free` was not given, or the host was outside the window.
     Unprobed,
     /// Neither an operation lock nor a pool claim.
@@ -1081,7 +1081,7 @@ fn outcome(cutoff: Option<Cutoff>) -> CommandResult {
 
 /// Why a `--free` probe stopped before every host answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProbeStop {
+pub(super) enum ProbeStop {
     /// `[connection] probe_timeout` (seconds) ran out.
     Deadline(u64),
     /// The session's cancel token fired.
@@ -1091,10 +1091,10 @@ enum ProbeStop {
 /// A `--free` probe that stopped early: why, and how many of its `probed`
 /// hosts it left `unknown`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Cutoff {
-    stop: ProbeStop,
-    unresolved: usize,
-    probed: usize,
+pub(super) struct Cutoff {
+    pub(super) stop: ProbeStop,
+    pub(super) unresolved: usize,
+    pub(super) probed: usize,
 }
 
 impl Cutoff {
@@ -1163,7 +1163,7 @@ async fn probe_state(target: &mut Target, host: &str) -> Probe {
 /// ([`Target::dial`]), and the whole fan-out stops at [`ProbeConfig::deadline`]
 /// or on `cancel`: hosts not read by then are `unknown`, and the returned
 /// [`Cutoff`] says so.
-async fn probe_locks(
+pub(super) async fn probe_locks(
     config: &ProbeConfig,
     records: &mut [Record],
     connect: Connector,

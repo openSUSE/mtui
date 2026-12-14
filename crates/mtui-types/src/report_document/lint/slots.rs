@@ -28,6 +28,7 @@ pub(super) fn platform_version(base: &PlatformRef) -> String {
 /// A `Not on host: <product> <version> <arch> — <why>; cover: <cover>` line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct NotOnHost {
+    pub(super) product: String,
     pub(super) version: String,
     pub(super) arch: String,
     pub(super) why: String,
@@ -44,7 +45,7 @@ pub(super) const NOT_ON_HOST: &str = "Not on host: ";
 pub(super) fn not_on_host(line: &str) -> Option<NotOnHost> {
     let rest = line.trim().strip_prefix(NOT_ON_HOST)?;
     let (head, tail) = rest.split_once(" — ")?;
-    let [_, version, arch] = head.split_whitespace().collect::<Vec<_>>()[..] else {
+    let [product, version, arch] = head.split_whitespace().collect::<Vec<_>>()[..] else {
         return None;
     };
     let (why, cover) = tail.rsplit_once("; cover: ")?;
@@ -59,12 +60,178 @@ pub(super) fn not_on_host(line: &str) -> Option<NotOnHost> {
         },
     };
     Some(NotOnHost {
+        product: product.to_owned(),
         version: version.to_owned(),
         arch: arch.to_owned(),
         why: why.to_owned(),
         cover,
         install_only,
     })
+}
+
+/// The reason a `Not on host:` line states, in the forms mtui can judge
+/// against the inventory and the hosts' locks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GapReason {
+    /// `no host`: the inventory has no host for the slot.
+    NoHost,
+    /// `busy: <host> (<holder>)`: the host is locked or pool-claimed.
+    Busy {
+        /// The host named.
+        host: String,
+        /// Who holds it, as written; never compared.
+        holder: String,
+    },
+    /// `locked: <host>`: the host holds an operation lock.
+    Locked {
+        /// The host named.
+        host: String,
+    },
+    /// `down: <host>`: the host does not answer.
+    Down {
+        /// The host named.
+        host: String,
+    },
+    /// Any other wording.
+    Other,
+}
+
+impl GapReason {
+    /// Reads `why`; each form may be followed by `, <text>`.
+    #[must_use]
+    pub fn parse(why: &str) -> Self {
+        Self::read(why.trim()).unwrap_or(Self::Other)
+    }
+
+    fn read(why: &str) -> Option<Self> {
+        // The rest after a form: nothing, or `, ` and some text.
+        let tail = |rest: &str| {
+            rest.is_empty()
+                || rest
+                    .strip_prefix(", ")
+                    .is_some_and(|t| !t.trim().is_empty())
+        };
+        if let Some(rest) = why.strip_prefix("no host") {
+            return tail(rest).then_some(Self::NoHost);
+        }
+        if let Some(rest) = why.strip_prefix("busy: ") {
+            let (host, rest) = host(rest)?;
+            let (holder, rest) = rest.strip_prefix(" (")?.split_once(')')?;
+            return (!holder.trim().is_empty() && tail(rest)).then(|| Self::Busy {
+                host,
+                holder: holder.to_owned(),
+            });
+        }
+        let (rest, form): (&str, fn(String) -> Self) =
+            if let Some(rest) = why.strip_prefix("locked: ") {
+                (rest, |host| Self::Locked { host })
+            } else {
+                (why.strip_prefix("down: ")?, |host| Self::Down { host })
+            };
+        let (host, rest) = host(rest)?;
+        tail(rest).then(|| form(host))
+    }
+
+    /// The host the reason names, if any.
+    #[must_use]
+    pub fn host(&self) -> Option<&str> {
+        match self {
+            Self::Busy { host, .. } | Self::Locked { host } | Self::Down { host } => Some(host),
+            Self::NoHost | Self::Other => None,
+        }
+    }
+}
+
+/// A host name: up to the first space or comma, no parenthesis; and the rest.
+fn host(rest: &str) -> Option<(String, &str)> {
+    let end = rest.find([' ', ',']).unwrap_or(rest.len());
+    let (name, rest) = rest.split_at(end);
+    (!name.is_empty() && !name.contains(['(', ')'])).then(|| (name.to_owned(), rest))
+}
+
+impl std::fmt::Display for GapReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoHost => f.write_str("no host"),
+            Self::Busy { host, holder } => write!(f, "busy: {host} ({holder})"),
+            Self::Locked { host } => write!(f, "locked: {host}"),
+            Self::Down { host } => write!(f, "down: {host}"),
+            Self::Other => f.write_str("free text"),
+        }
+    }
+}
+
+/// A `Not on host:` line in the fixed form, with its reason read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatedGap {
+    /// The field the line is in.
+    pub pointer: String,
+    /// `<product> <version> <arch>`, as the line writes it.
+    pub slot: String,
+    /// The stated reason.
+    pub reason: GapReason,
+    product: String,
+    version: Vec<String>,
+    arch: String,
+    quoted: String,
+}
+
+impl StatedGap {
+    /// Whether `platform` declares this gap's product, version and
+    /// architecture; the product is its `base.class` ignoring ASCII case, so
+    /// `SLES` is `sles`.
+    #[must_use]
+    pub fn on_platform(&self, platform: &crate::report_document::TestPlatform) -> bool {
+        platform.base.class.eq_ignore_ascii_case(&self.product)
+            && version_key(&platform_version(&platform.base)) == self.version
+            && platform.archs.contains(&self.arch)
+    }
+
+    /// The gap's architecture.
+    #[must_use]
+    pub fn arch(&self) -> &str {
+        &self.arch
+    }
+
+    /// `not-on-host-reason`: the reason does not hold, as `now` says.
+    #[must_use]
+    pub fn finding(&self, now: &str) -> Finding {
+        Finding::new(
+            FindingCode::NotOnHostReason,
+            self.pointer.clone(),
+            format!(
+                "`{}` does not hold now: {now}: {}",
+                self.reason, self.quoted
+            ),
+        )
+    }
+}
+
+/// Every `Not on host:` line in the fixed form the tester wrote, in document
+/// order; the kernel export block and fenced blocks are not read.
+#[must_use]
+pub fn stated_gaps(doc: &ReportDocument) -> Vec<StatedGap> {
+    let mut out = Vec::new();
+    for field in super::fields(doc) {
+        for piece in super::blocks::pieces(&field.text) {
+            let super::blocks::Piece::Line(line) = piece else {
+                continue;
+            };
+            let Some(gap) = not_on_host(line) else {
+                continue;
+            };
+            out.push(StatedGap {
+                pointer: field.pointer.clone(),
+                slot: format!("{} {} {}", gap.product, gap.version, gap.arch),
+                reason: GapReason::parse(&gap.why),
+                product: gap.product,
+                version: version_key(&gap.version),
+                arch: gap.arch,
+                quoted: super::quote(line),
+            });
+        }
+    }
+    out
 }
 
 /// A non-empty list of job ids, split at `,` and spaces.
@@ -407,6 +574,7 @@ mod tests {
         assert_eq!(
             not_on_host("Not on host: SLES 15-SP6 s390x — no host; cover: openQA 123, 456"),
             Some(NotOnHost {
+                product: "SLES".to_owned(),
                 version: "15-SP6".to_owned(),
                 arch: "s390x".to_owned(),
                 why: "no host".to_owned(),
@@ -417,6 +585,7 @@ mod tests {
         assert_eq!(
             not_on_host("Not on host: SLES 15-SP6 s390x — no host; cover: install-only 123"),
             Some(NotOnHost {
+                product: "SLES".to_owned(),
                 version: "15-SP6".to_owned(),
                 arch: "s390x".to_owned(),
                 why: "no host".to_owned(),
@@ -435,6 +604,116 @@ mod tests {
         ] {
             assert_eq!(not_on_host(line), None, "{line}");
         }
+    }
+
+    #[test]
+    fn a_reason_is_read_in_its_four_forms() {
+        let host = |h: &str| h.to_owned();
+        assert_eq!(GapReason::parse("no host"), GapReason::NoHost);
+        assert_eq!(
+            GapReason::parse("no host, none in the pool"),
+            GapReason::NoHost
+        );
+        assert_eq!(
+            GapReason::parse("busy: host-nbg-x86 (alice, SUSE:Maintenance:1:1)"),
+            GapReason::Busy {
+                host: host("host-nbg-x86"),
+                holder: "alice, SUSE:Maintenance:1:1".to_owned(),
+            }
+        );
+        assert_eq!(
+            GapReason::parse("busy: host-nbg-x86 (alice), waited an hour"),
+            GapReason::Busy {
+                host: host("host-nbg-x86"),
+                holder: "alice".to_owned(),
+            }
+        );
+        assert_eq!(
+            GapReason::parse("locked: host-nbg-x86"),
+            GapReason::Locked {
+                host: host("host-nbg-x86")
+            }
+        );
+        assert_eq!(
+            GapReason::parse("down: host-nbg-x86, no ssh"),
+            GapReason::Down {
+                host: host("host-nbg-x86")
+            }
+        );
+        for other in [
+            "No host",
+            "no hosts",
+            "no host,",
+            "no host, ",
+            "no reference host",
+            "busy: host-nbg-x86",
+            "busy: host-nbg-x86 ()",
+            "busy: host-nbg-x86 (alice",
+            "busy: host-nbg-x86 (alice) and more",
+            "busy:  (alice)",
+            "locked:",
+            "locked: host-nbg-x86 since noon",
+            "locked: host-nbg-x86,no space",
+            "down: two hosts",
+            "free but no slot is waited for",
+        ] {
+            assert_eq!(GapReason::parse(other), GapReason::Other, "{other}");
+        }
+    }
+
+    #[test]
+    fn stated_gaps_reads_each_line_outside_blocks_and_the_export() {
+        let mut v = clean();
+        v["testing"]["install"]["comment"] = json!(
+            "host-x86-1: ok\n\nNot on host: SLES 15-SP6 aarch64 — busy: host-aarch64-1.suse.de \
+             (alice); cover: none\n```\nNot on host: SLES 15-SP6 s390x — no host; cover: none\n```"
+        );
+        v["testing"]["regression"]["comment"] = json!(format!(
+            "ok\n{KERNEL_BLOCK_BEGIN}\nNot on host: SLES 15-SP6 ppc64le — no host; cover: \
+             none\n{KERNEL_BLOCK_END}\nNot on host: SLES 15-SP6 x86_64 — no host; cover: none"
+        ));
+        let doc: ReportDocument = v.to_string().parse().unwrap();
+        let gaps = stated_gaps(&doc);
+        let read: Vec<(&str, &str, &GapReason)> = gaps
+            .iter()
+            .map(|g| (g.pointer.as_str(), g.slot.as_str(), &g.reason))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (
+                    INSTALL,
+                    "SLES 15-SP6 aarch64",
+                    &GapReason::Busy {
+                        host: "host-aarch64-1.suse.de".to_owned(),
+                        holder: "alice".to_owned(),
+                    }
+                ),
+                (REGRESSION, "SLES 15-SP6 x86_64", &GapReason::NoHost),
+            ]
+        );
+        let platform = &doc.install.test_platforms[0];
+        assert!(gaps[0].on_platform(platform));
+        let mut other = platform.clone();
+        other.base.minor = "SP5".to_owned();
+        assert!(!gaps[0].on_platform(&other), "another version");
+        other = platform.clone();
+        other.archs = vec!["x86_64".to_owned()];
+        assert!(!gaps[0].on_platform(&other), "another arch");
+        other = platform.clone();
+        other.base.class = "SLED".to_owned();
+        assert!(!gaps[0].on_platform(&other), "another product");
+        other.base.class = platform.base.class.to_ascii_lowercase();
+        assert!(gaps[0].on_platform(&other), "the product's case");
+        assert_eq!(
+            gaps[1].finding("host-x86-1.suse.de serves SLES 15-SP6 x86_64"),
+            crate::report_document::check::Finding::new(
+                FindingCode::NotOnHostReason,
+                REGRESSION,
+                "`no host` does not hold now: host-x86-1.suse.de serves SLES 15-SP6 x86_64: \
+                 Not on host: SLES 15-SP6 x86_64 — no host; cover: none"
+            )
+        );
     }
 
     /// Mutation caught: accepting the gap while the report names a reference

@@ -29,6 +29,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   btrfs default snapshot; a host whose listing failed or came back
   incomplete gets an exit-1 entry naming why, and the connect goes on.
   **MCP schema note:** new tool `package_diff`, in the `core` profile.
+- `report_check` judges each `Not on host:` line's reason against the refhost
+  inventory and the hosts' locks: `no host`, `busy: <host> (<holder>)`,
+  `locked: <host>` and `down: <host>` (each optionally followed by `,
+  <text>`), matching the line's product to a test platform's `base.class`
+  and a host name to the inventory's ignoring case, a short name to its FQDN.
+  `down` holds only while another probed host answers. A reason that no
+  longer holds, or a slot with another free host, is a `not-on-host-reason`
+  warning naming the host. A reason that cannot be checked (free text, an
+  unreadable or empty inventory, a slot no or two test platforms declare, an
+  unanswered host, a `down` host when no host answers) is listed on a
+  `note:` line and in `--json`'s new `gap_reasons` object, never read as
+  fine. Probing the named hosts can take up to `[connection] probe_timeout`.
 - MCP: the `report_*` read and write tools return `revision`, a token of
   the loaded document's content (a `source: "uncommitted"` read, which
   returns the saved copy, carries none), and every `report_*` write accepts an
