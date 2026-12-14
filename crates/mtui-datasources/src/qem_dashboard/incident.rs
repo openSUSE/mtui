@@ -11,8 +11,6 @@ use serde_json::Value;
 
 use mtui_types::{RequestKind, RequestReviewID, UpdateSource};
 
-use crate::error::QemDashboardError;
-use crate::http::VerifyPolicy;
 use crate::openqa::base::IncidentName;
 
 use super::client::QemDashboardClient;
@@ -58,30 +56,13 @@ pub struct QemIncident {
 }
 
 impl QemIncident {
-    /// Build the incident metadata: resolve the number, then fetch the record.
+    /// Build the incident metadata from an existing client, fetching the
+    /// incident record eagerly on construction.
     ///
     /// `source` is the report's own [`UpdateSource`], the fallback for
     /// [`update_source`](Self::update_source) when no dashboard record is
     /// available. `pr_url` is the report's Gitea pull request URL, from which
     /// a git incident's dashboard project is read.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QemDashboardError::Http`] if the shared HTTP client cannot be
-    /// built (a fetch failure is *not* an error — it folds into `data = None`).
-    pub async fn new(
-        rrid: RequestReviewID,
-        apiurl: impl Into<String>,
-        policy: VerifyPolicy,
-        source: UpdateSource,
-        pr_url: Option<&str>,
-    ) -> Result<Self, QemDashboardError> {
-        let client = QemDashboardClient::new(apiurl, policy)?;
-        Ok(Self::with_client(rrid, client, source, pr_url).await)
-    }
-
-    /// Build the incident metadata from an existing client (test/composition
-    /// seam), fetching the incident record eagerly on construction.
     ///
     /// Skips the fetch entirely for a Product Increment: PI is connected to
     /// neither qem-dashboard nor openQA, and its RRID's `maintenance_id` slot
@@ -212,7 +193,7 @@ impl IncidentName for QemIncident {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::HttpClient;
+    use crate::http::{HttpClient, VerifyPolicy};
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 

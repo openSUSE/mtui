@@ -13,6 +13,10 @@ fn config() -> Config {
     Config::default()
 }
 
+fn http() -> mtui_datasources::HttpClient {
+    mtui_datasources::HttpClient::new(mtui_datasources::VerifyPolicy::Default(true)).unwrap()
+}
+
 fn rrid(s: &str) -> RequestReviewID {
     RequestReviewID::parse(s).expect("valid rrid")
 }
@@ -133,7 +137,7 @@ async fn check_hash_gitea_compare_match() {
     r.base_mut().giteacohash = Some(SHA_A.to_string());
     r.base_mut().giteaprapi = Some(format!("{}/api/v1/repos/owner/repo/pulls/1", server.uri()));
 
-    assert_eq!(r.check_hash().await, HashCheck::Ok);
+    assert_eq!(r.check_hash(&http()).await, HashCheck::Ok);
 }
 
 #[tokio::test]
@@ -148,7 +152,7 @@ async fn check_hash_gitea_compare_mismatch() {
     r.base_mut().giteaprapi = Some(format!("{}/api/v1/repos/owner/repo/pulls/1", server.uri()));
 
     assert_eq!(
-        r.check_hash().await,
+        r.check_hash(&http()).await,
         HashCheck::Mismatch {
             expected: SHA_A.to_string(),
             actual: SHA_B.to_string(),
@@ -170,12 +174,44 @@ async fn check_hash_fails_on_a_malformed_head() {
     r.base_mut().giteacohash = Some(SHA_A.to_string());
     r.base_mut().giteaprapi = Some(format!("{}/api/v1/repos/owner/repo/pulls/1", server.uri()));
 
-    let check = r.check_hash().await;
+    let check = r.check_hash(&http()).await;
     assert!(
         matches!(&check, HashCheck::BadHead(m)
             if m.ends_with("- malformed head.sha") && !m.contains("xyz")),
         "{check:?}"
     );
+}
+
+/// The check rides the caller's client, not one rebuilt from a config whose own
+/// TLS posture cannot build.
+#[tokio::test]
+async fn check_hash_uses_the_given_client() {
+    let server = MockServer::start().await;
+    mount_pr_head_sha(&server, SHA_A).await;
+
+    let mut cfg = config_with_gitea(&server);
+    cfg.ssl_verify = mtui_config::SslVerify::CaBundle("/nonexistent/mtui-ca.pem".into());
+    assert!(mtui_datasources::HttpClient::from_config(&cfg).is_err());
+    let mut r = SlReport::new(cfg);
+    r.base_mut().rrid = Some(rrid_with_maint("2.0"));
+    r.base_mut().update_source = UpdateSource::Git;
+    r.base_mut().giteacohash = Some(SHA_A.to_string());
+    r.base_mut().giteaprapi = Some(format!("{}/api/v1/repos/owner/repo/pulls/1", server.uri()));
+
+    assert_eq!(r.check_hash(&http()).await, HashCheck::Ok);
+}
+
+/// An empty token is refused before any request, as its own verdict.
+#[tokio::test]
+async fn check_hash_without_a_token_is_missing_token() {
+    let server = MockServer::start().await;
+    let mut cfg = config_with_gitea(&server);
+    cfg.gitea_token = String::new();
+    let mut r = SlReport::new(cfg);
+    r.base_mut().giteaprapi = Some(format!("{}/api/v1/repos/owner/repo/pulls/1", server.uri()));
+
+    assert_eq!(r.check_hash(&http()).await, HashCheck::MissingToken);
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 /// The `#398` gate restored: a git-served update at the classic `1.1`
@@ -194,7 +230,7 @@ async fn check_hash_git_at_1_1_runs_gitea_compare_and_catches_mismatch() {
     r.base_mut().giteaprapi = Some(format!("{}/api/v1/repos/owner/repo/pulls/1", server.uri()));
 
     assert_eq!(
-        r.check_hash().await,
+        r.check_hash(&http()).await,
         HashCheck::Mismatch {
             expected: SHA_A.to_string(),
             actual: SHA_B.to_string(),

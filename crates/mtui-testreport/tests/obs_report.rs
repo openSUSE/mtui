@@ -64,7 +64,7 @@ fn update_repos_parser_empty_without_a_document() {
 async fn check_hash_always_true() {
     let mut r = ObsReport::new(config());
     r.base_mut().rrid = Some(rrid("SUSE:Maintenance:12358:199773"));
-    assert_eq!(r.check_hash().await, HashCheck::Ok);
+    assert_eq!(r.check_hash(&http()).await, HashCheck::Ok);
 }
 
 // --- set_repo (SetRepo impl -> RepoManager::run_zypper) ---------------------
@@ -137,4 +137,8 @@ async fn set_repo_remove_uses_rr() {
         "expected `zypper -n rr <url>`, got {:?}",
         handle.commands()
     );
+}
+
+fn http() -> mtui_datasources::HttpClient {
+    mtui_datasources::HttpClient::new(mtui_datasources::VerifyPolicy::Default(true)).unwrap()
 }

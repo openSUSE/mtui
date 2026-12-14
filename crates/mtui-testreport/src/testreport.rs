@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use mtui_config::options::Config;
+use mtui_datasources::HttpClient;
 use mtui_datasources::obs::gate::ReviewOverview;
 use mtui_datasources::openqa::kernel::KernelOpenQA;
 use mtui_datasources::oqa_search::results::OpenQAOverviewResult;
@@ -775,7 +776,8 @@ pub trait TestReport {
     /// [`make_testreport`](crate::make_testreport) can branch on it. The default,
     /// for the null object and the non-git reports (OBS/PI), is
     /// [`HashCheck::Ok`]; git-backed reports compare against a hash from Gitea.
-    async fn check_hash(&self) -> HashCheck {
+    /// They reach Gitea over `http`, the caller's pooled client.
+    async fn check_hash(&self, _http: &HttpClient) -> HashCheck {
         HashCheck::Ok
     }
 
@@ -1212,7 +1214,7 @@ mod tests {
         fn update_repos_parser(&self) -> HashMap<SystemProduct, String> {
             HashMap::new()
         }
-        async fn check_hash(&self) -> HashCheck {
+        async fn check_hash(&self, _http: &mtui_datasources::HttpClient) -> HashCheck {
             HashCheck::Ok
         }
     }

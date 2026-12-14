@@ -69,5 +69,12 @@ fn null_target_wd_returns_path_join() {
 #[tokio::test]
 async fn null_check_hash_returns_true() {
     let (cfg, _) = config_with_tmp("check-hash");
-    assert_eq!(NullReport::new(cfg).check_hash().await, HashCheck::Ok);
+    assert_eq!(
+        NullReport::new(cfg).check_hash(&http()).await,
+        HashCheck::Ok
+    );
+}
+
+fn http() -> mtui_datasources::HttpClient {
+    mtui_datasources::HttpClient::new(mtui_datasources::VerifyPolicy::Default(true)).unwrap()
 }

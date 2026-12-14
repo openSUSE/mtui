@@ -782,6 +782,114 @@ async fn make_testreport_slfo_hash_match_loads_document() {
     assert!(!report.base().autoconnect_pending);
 }
 
+/// A config whose own TLS posture cannot build a client, so any request that
+/// is not made over the injected client fails.
+fn unbuildable_posture(config: &mut Config) {
+    config.ssl_verify = mtui_config::SslVerify::CaBundle("/nonexistent/mtui-ca.pem".into());
+    assert!(
+        mtui_datasources::HttpClient::from_config(config).is_err(),
+        "premise gone: the fixture posture builds a client"
+    );
+}
+
+fn injected_client() -> Option<mtui_datasources::HttpClient> {
+    Some(
+        mtui_datasources::HttpClient::new(mtui_datasources::VerifyPolicy::Default(true))
+            .expect("the default posture builds"),
+    )
+}
+
+/// The document fetch, the Gitea hash check and the dashboard fetch all ride the
+/// caller's client; none rebuilds one from the config.
+#[tokio::test]
+async fn make_testreport_makes_every_request_over_the_injected_client() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut config, _gitea, _teregen, update) =
+        slfo_session(tmp.path().to_path_buf(), STALE_SHA, STALE_SHA).await;
+    let dashboard = MockServer::start().await;
+    mount_dashboard_with_install(&dashboard, "7819").await;
+    point_dashboard(&mut config, &dashboard);
+    unbuildable_posture(&mut config);
+
+    let report = make_testreport(
+        &update,
+        config,
+        UpdateKind::Auto,
+        true,
+        LoadContext {
+            http: injected_client(),
+            ..LoadContext::default()
+        },
+    )
+    .await
+    .expect("not cancelled");
+
+    assert!(
+        report.is_loaded(),
+        "load failed: {:?}",
+        report.base().load_error
+    );
+    assert_eq!(report.workflow(), Workflow::Auto, "the dashboard answered");
+}
+
+/// The regenerate request and the reload after it ride the caller's client too.
+#[tokio::test]
+async fn make_testreport_regenerates_over_the_injected_client() {
+    let gitea = MockServer::start().await;
+    mount_pr_head_sha(&gitea, FRESH_SHA).await;
+    let gitea_api = format!("{}/pulls/1", gitea.uri());
+
+    let teregen = MockServer::start().await;
+    mount_v1_regenerate(&teregen, SLFO_RRID, "finished").await;
+    Mock::given(method("GET"))
+        .and(path(format!("/reports/{SLFO_RRID}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(slfo_gitea_document(SLFO_RRID, &gitea_api, STALE_SHA)),
+        )
+        .up_to_n_times(1)
+        .mount(&teregen)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/reports/{SLFO_RRID}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(slfo_gitea_document(SLFO_RRID, &gitea_api, FRESH_SHA)),
+        )
+        .mount(&teregen)
+        .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = cfg(tmp.path().to_path_buf());
+    config.teregen_api = teregen.uri();
+    config.teregen_api_v2 = teregen.uri();
+    config.gitea_token = "tok".to_owned();
+    config.gitea_url = gitea.uri();
+    unbuildable_posture(&mut config);
+    let update = UpdateID::parse(SLFO_RRID).unwrap();
+    let prompter = scripted_prompter(&[("Regenerate", "y")]);
+
+    let report = make_testreport(
+        &update,
+        config,
+        UpdateKind::Kernel,
+        false,
+        LoadContext {
+            http: injected_client(),
+            ..repl(&prompter)
+        },
+    )
+    .await
+    .expect("not cancelled");
+
+    assert!(
+        report.is_loaded(),
+        "regenerate failed: {:?}",
+        report.base().load_error
+    );
+    assert_eq!(report.base().giteacohash.as_deref(), Some(FRESH_SHA));
+}
+
 /// A malformed PR head fails the load as a Gitea call, naming a next step,
 /// rather than reading as a stale hash: nothing is prompted and no
 /// regeneration is requested. Mutation caught: `get_hash` passing the raw

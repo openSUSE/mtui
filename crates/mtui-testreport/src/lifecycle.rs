@@ -12,9 +12,10 @@
 //! and autoconnect fires only on its downgrade-to-[`Workflow::Manual`] path.
 
 use mtui_config::options::Config;
+use mtui_datasources::qem_dashboard::client::QemDashboardClient;
 use mtui_datasources::qem_dashboard::dashboard_openqa::DashboardAutoOpenQA;
 use mtui_datasources::qem_dashboard::incident::QemIncident;
-use mtui_datasources::{RegenOutcome, TeReGen, VerifyPolicy};
+use mtui_datasources::{HttpClient, RegenOutcome, TeReGen};
 use mtui_hosts::Prompter;
 use mtui_types::enums::RequestKind;
 use mtui_types::sanitize::{sanitize_external, sanitize_log};
@@ -87,6 +88,8 @@ pub struct LoadContext<'a> {
     pub force_continue: bool,
     /// Stops the load's TeReGen waits.
     pub cancel: CancellationToken,
+    /// The caller's pooled client; `None` builds one from the report's config.
+    pub http: Option<HttpClient>,
 }
 
 /// A load that [`LoadContext::cancel`] stopped while it waited for TeReGen,
@@ -192,6 +195,17 @@ pub async fn make_testreport(
 ) -> Result<Box<dyn TestReport + Send + Sync>, LoadCancelled> {
     let template_dir = config.template_dir.clone();
     let max_parallel = config.max_parallel as usize;
+    let http = match ctx
+        .http
+        .clone()
+        .map_or_else(|| HttpClient::from_config(&config), Ok)
+    {
+        Ok(http) => http,
+        Err(e) => {
+            let reason = format!("building the teregen v2 client failed: {e}");
+            return Ok(Box::new(null_with_error(config, reason)));
+        }
+    };
     let mut report = tr_factory(update, config);
 
     let rrid_dir = template_dir.join(update.id.to_string());
@@ -206,6 +220,7 @@ pub async fn make_testreport(
         &mut report,
         &rrid,
         &checkout_config,
+        &http,
         &trpath,
         None,
         &ctx.cancel,
@@ -219,7 +234,7 @@ pub async fn make_testreport(
 
     // `read` is sync and `check_hash` async, so the Gitea token + template-hash
     // verification fires here, right after a successful read.
-    match report.check_hash().await {
+    match report.check_hash(&http).await {
         HashCheck::Ok => {}
         HashCheck::MissingToken => {
             let msg = format!(
@@ -250,6 +265,7 @@ pub async fn make_testreport(
             match handle_stale_hash(
                 update,
                 &checkout_config,
+                &http,
                 &trpath,
                 &ctx,
                 prev_etag.as_deref(),
@@ -284,47 +300,32 @@ pub async fn make_testreport(
         // Snapshot before the awaits: no `&report` borrow may cross `.await`.
         let dashboard_api = report.base().config.qem_dashboard_api.clone();
         let openqa_instance = report.base().config.openqa_instance.clone();
-        let policy = VerifyPolicy::from_config(&report.base().config.ssl_verify);
         let source = report.update_source();
         let pr_url = report.base().giteapr.clone();
 
-        match QemIncident::new(
+        let incident = QemIncident::with_client(
             rrid.clone(),
-            dashboard_api,
-            policy,
+            QemDashboardClient::with_client(http.clone(), dashboard_api),
             source,
             pr_url.as_deref(),
         )
-        .await
-        {
-            Ok(incident) => {
-                info!("Getting data from QEM Dashboard");
-                let mut auto = DashboardAutoOpenQA::new(
-                    openqa_instance,
-                    &incident,
-                    rrid.clone(),
-                    max_parallel,
-                );
-                // Best-effort at load: a failed fetch folds to "no results" (→
-                // manual) rather than aborting the load; the interactive
-                // `set_workflow`/`reload_openqa` surface it as `Err` instead.
-                if let Err(e) = auto.run().await {
-                    warn!(error = %e, "QEM Dashboard fetch failed; treating as no results");
-                }
-                let no_results = auto.results.is_none();
-                report.base_mut().openqa.auto = Some(auto);
+        .await;
+        info!("Getting data from QEM Dashboard");
+        let mut auto =
+            DashboardAutoOpenQA::new(openqa_instance, &incident, rrid.clone(), max_parallel);
+        // Best-effort at load: a failed fetch folds to "no results" (→
+        // manual) rather than aborting the load; the interactive
+        // `set_workflow`/`reload_openqa` surface it as `Err` instead.
+        if let Err(e) = auto.run().await {
+            warn!(error = %e, "QEM Dashboard fetch failed; treating as no results");
+        }
+        let no_results = auto.results.is_none();
+        report.base_mut().openqa.auto = Some(auto);
 
-                if no_results {
-                    warn!("No install jobs or install jobs failed");
-                    info!("Switch mode to manual");
-                    downgrade_to_manual(report.base_mut(), autoconnect);
-                }
-            }
-            Err(e) => {
-                // No dashboard client at all: same best-effort downgrade.
-                warn!(error = %e, "QEM Dashboard unavailable; switching mode to manual");
-                downgrade_to_manual(report.base_mut(), autoconnect);
-            }
+        if no_results {
+            warn!("No install jobs or install jobs failed");
+            info!("Switch mode to manual");
+            downgrade_to_manual(report.base_mut(), autoconnect);
         }
     }
 
@@ -352,6 +353,7 @@ pub async fn make_testreport(
 async fn handle_stale_hash(
     update: &UpdateID,
     config: &Config,
+    http: &HttpClient,
     trpath: &std::path::Path,
     ctx: &LoadContext<'_>,
     prev_etag: Option<&str>,
@@ -370,7 +372,7 @@ async fn handle_stale_hash(
 
     if regenerate {
         if let Some(fresh) =
-            regenerate_via_teregen(update, config, trpath, prev_etag, &ctx.cancel).await?
+            regenerate_via_teregen(update, config, http, trpath, prev_etag, &ctx.cancel).await?
         {
             return Ok(StaleHash::Regenerated(fresh));
         }
@@ -410,6 +412,7 @@ async fn handle_stale_hash(
 async fn regenerate_via_teregen(
     update: &UpdateID,
     config: &Config,
+    http: &HttpClient,
     trpath: &std::path::Path,
     prev_etag: Option<&str>,
     cancel: &CancellationToken,
@@ -417,14 +420,7 @@ async fn regenerate_via_teregen(
     let rrid = update.id.clone();
     info!("Waiting for the template to be regenerated ...");
 
-    let teregen = match TeReGen::new(config, &config.teregen_api) {
-        Ok(t) => t,
-        Err(e) => {
-            error!("TeReGen unreachable; cannot regenerate");
-            info!(error = %e, "could not build TeReGen client");
-            return Ok(None);
-        }
-    };
+    let teregen = TeReGen::with_client(http.clone(), &config.teregen_api);
     let mut stopped = false;
     let outcome = teregen
         .regenerate_and_wait(&rrid.to_string(), true, false, || {
@@ -461,7 +457,9 @@ async fn regenerate_via_teregen(
     // A still-failing hash on the fresh template is a reload failure.
     let mut fresh = tr_factory(update, config.clone());
 
-    if let Err(e) = load_via_document(&mut fresh, &rrid, config, trpath, prev_etag, cancel).await {
+    if let Err(e) =
+        load_via_document(&mut fresh, &rrid, config, http, trpath, prev_etag, cancel).await
+    {
         let reason = e.into_failure()?;
         error!(
             "Reload after regeneration failed: {}",
@@ -470,7 +468,7 @@ async fn regenerate_via_teregen(
         return Ok(None);
     }
 
-    match fresh.check_hash().await {
+    match fresh.check_hash(http).await {
         HashCheck::Ok => Ok(Some(fresh)),
         other => {
             error!("Reload after regeneration failed: hash still not verified ({other:?})");
@@ -571,14 +569,14 @@ async fn load_via_document(
     report: &mut Box<dyn TestReport + Send + Sync>,
     rrid: &mtui_types::RequestReviewID,
     config: &Config,
+    http: &HttpClient,
     trpath: &std::path::Path,
     prev_etag: Option<&str>,
     cancel: &CancellationToken,
 ) -> Result<(), LoadError> {
     use mtui_datasources::teregen::{DocumentFetch, TeregenV2};
 
-    let client = TeregenV2::new(config, &config.teregen_api_v2)
-        .map_err(|e| format!("building the teregen v2 client failed: {e}"))?;
+    let client = TeregenV2::with_client(http.clone(), &config.teregen_api_v2);
     let rrid_str = rrid.to_string();
 
     // The reload after a regenerate keeps the document first: a 304 needs no schema.
@@ -690,6 +688,10 @@ mod ingest_tests {
 
     fn rrid() -> RequestReviewID {
         RequestReviewID::parse(RRID_STR).unwrap()
+    }
+
+    fn http() -> HttpClient {
+        HttpClient::new(mtui_datasources::VerifyPolicy::Default(true)).unwrap()
     }
 
     fn config_for(server: &MockServer) -> Config {
@@ -869,6 +871,7 @@ mod ingest_tests {
             &mut report,
             &rrid(),
             &config,
+            &http(),
             std::path::Path::new("/nonexistent/log"),
             None,
             &CancellationToken::new(),
@@ -896,6 +899,7 @@ mod ingest_tests {
             &mut report,
             &rrid(),
             &config,
+            &http(),
             std::path::Path::new("/nonexistent/log"),
             None,
             &CancellationToken::new(),
@@ -933,6 +937,7 @@ mod ingest_tests {
                     &mut report,
                     &rrid(),
                     &config,
+                    &http(),
                     &trpath,
                     None,
                     &CancellationToken::new(),
@@ -971,6 +976,7 @@ mod ingest_tests {
                     &mut report,
                     &rrid(),
                     &config,
+                    &http(),
                     &trpath,
                     None,
                     &CancellationToken::new(),
@@ -997,6 +1003,7 @@ mod ingest_tests {
             &mut report,
             &rrid(),
             &config,
+            &http(),
             &trpath,
             None,
             &CancellationToken::new(),
@@ -1028,6 +1035,7 @@ mod ingest_tests {
             &mut report,
             &rrid(),
             &config,
+            &http(),
             &dir.path().join("log"),
             None,
             &CancellationToken::new(),
@@ -1115,6 +1123,7 @@ mod ingest_tests {
             &mut report,
             &rrid(),
             &config,
+            &http(),
             &dir.path().join("log"),
             None,
             &CancellationToken::new(),
@@ -1178,6 +1187,7 @@ mod ingest_tests {
             &mut report,
             &rrid(),
             &config,
+            &http(),
             &dir.path().join("log"),
             None,
             &CancellationToken::new(),
@@ -1212,6 +1222,7 @@ mod ingest_tests {
             &mut report,
             &rrid(),
             &config,
+            &http(),
             &dir.path().join("log"),
             Some("\"prev\""),
             &CancellationToken::new(),
@@ -1249,6 +1260,7 @@ mod ingest_tests {
             &mut report,
             &rrid(),
             &config,
+            &http(),
             &dir.path().join("log"),
             Some("\"prev\""),
             &CancellationToken::new(),
@@ -1295,11 +1307,17 @@ mod ingest_tests {
         config.teregen_api = server.uri();
         let update = mtui_types::UpdateID::parse(RRID_STR).unwrap();
 
-        let fresh =
-            regenerate_via_teregen(&update, &config, &trpath, None, &CancellationToken::new())
-                .await
-                .unwrap()
-                .expect("regenerate + reload succeeds");
+        let fresh = regenerate_via_teregen(
+            &update,
+            &config,
+            &http(),
+            &trpath,
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .expect("regenerate + reload succeeds");
         assert_eq!(fresh.base().document.as_ref().unwrap().id, RRID_STR);
     }
 
@@ -1328,6 +1346,7 @@ mod ingest_tests {
         let fresh = regenerate_via_teregen(
             &update,
             &config,
+            &http(),
             &trpath,
             Some("\"prev\""),
             &CancellationToken::new(),
@@ -1364,7 +1383,14 @@ mod ingest_tests {
 
         let out = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            regenerate_via_teregen(&update, &config, &dir.path().join("log"), None, &cancel),
+            regenerate_via_teregen(
+                &update,
+                &config,
+                &http(),
+                &dir.path().join("log"),
+                None,
+                &cancel,
+            ),
         )
         .await
         .expect("the cancel must end the job wait");
@@ -1393,7 +1419,14 @@ mod ingest_tests {
 
         let out = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            regenerate_via_teregen(&update, &config, &dir.path().join("log"), None, &cancel),
+            regenerate_via_teregen(
+                &update,
+                &config,
+                &http(),
+                &dir.path().join("log"),
+                None,
+                &cancel,
+            ),
         )
         .await
         .expect("the cancel must end the reload's busy poll");
@@ -1444,7 +1477,14 @@ mod ingest_tests {
 
         let out = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            regenerate_via_teregen(&update, &config, &dir.path().join("log"), None, &cancel),
+            regenerate_via_teregen(
+                &update,
+                &config,
+                &http(),
+                &dir.path().join("log"),
+                None,
+                &cancel,
+            ),
         )
         .await
         .expect("the cancel must end the job wait");
