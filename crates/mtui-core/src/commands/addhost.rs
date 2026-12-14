@@ -316,6 +316,52 @@ mod tests {
         assert_eq!(buf.contents(), format!("added {host}\n"));
     }
 
+    /// An attached host's package set is read once at connect, unlogged.
+    #[tokio::test]
+    async fn an_attached_host_has_its_package_baseline() {
+        use mtui_hosts::target::package_set::{
+            BOOTED_PACKAGES_PROBE, PACKAGE_SET_END, PackageBaseline,
+        };
+        use mtui_types::hostlog::CommandLog;
+
+        use crate::commands::testkit::{Buffer, product_host};
+        use crate::display::{ColorMode, CommandPromptDisplay};
+
+        let display = CommandPromptDisplay::with_sink(Box::new(Buffer::new()), ColorMode::Never);
+        let mut session =
+            Session::with_display(mtui_config::options::Config::default(), false, display);
+        let _refhosts_dir = use_path_refhosts(&mut session);
+        let host = "pkg-baseline.invalid";
+        let listing = format!("a 0:1-1 x86_64\n{PACKAGE_SET_END}\n");
+        let conn = product_host(host, "SLES", "15", "6", false).with_response(
+            BOOTED_PACKAGES_PROBE,
+            CommandLog::new("", listing, "", 0, 0),
+        );
+        session.inject_mock_connection(host, conn.clone());
+
+        AddHost
+            .call(&mut session, &matches(&AddHost, &["-t", host]))
+            .await
+            .unwrap();
+
+        let t = session.targets().get(host).unwrap();
+        assert!(
+            matches!(t.package_baseline(), Some(PackageBaseline::Recorded { .. })),
+            "{:?}",
+            t.package_baseline()
+        );
+        let reads = conn
+            .commands()
+            .iter()
+            .filter(|c| *c == BOOTED_PACKAGES_PROBE)
+            .count();
+        assert_eq!(reads, 1);
+        assert!(
+            t.out().iter().all(|e| e.command != BOOTED_PACKAGES_PROBE),
+            "the baseline read was logged"
+        );
+    }
+
     /// One bad host never disturbs the group: an `add_host` of a different,
     /// unreachable host errors but leaves the existing member untouched.
     ///

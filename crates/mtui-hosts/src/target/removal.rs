@@ -330,6 +330,15 @@ impl DryRun {
     }
 }
 
+/// Sets `p` to the btrfs default snapshot's path, failing when it is not
+/// one of `/.snapshots/<n>/snapshot`.
+macro_rules! default_snapshot_path {
+    () => {
+        r#"p=$(btrfs subvolume get-default / | sed -n 's,^.* path @\(/\.snapshots/[0-9]*/snapshot\)$,\1,p') && [ -n "$p" ]"#
+    };
+}
+pub(crate) use default_snapshot_path;
+
 /// Prints the root mount line(s) and the btrfs default subvolume, read by
 /// [`root_snapshot`].
 pub const ROOT_SNAPSHOT_PROBE: &str =
@@ -340,7 +349,11 @@ pub const ROOT_SNAPSHOT_PROBE: &str =
 ///
 /// `[ -n "$p" ]` keeps an unparsed default path from reading the booted rpmdb
 /// twice; `gpg-pubkey` entries are left out, as the transaction imports keys.
-pub const CHAIN_BASE_PROBE: &str = r#"grep -E ' / ' /proc/self/mounts && btrfs subvolume get-default / && p=$(btrfs subvolume get-default / | sed -n 's,^.* path @\(/\.snapshots/[0-9]*/snapshot\)$,\1,p') && [ -n "$p" ] && b=$(rpm -qa) && d=$(rpm --root "$p" -qa) && printf 'booted %s\ndefault %s\n' "$(printf '%s\n' "$b" | grep -v '^gpg-pubkey-' | sort | sha256sum | cut -d' ' -f1)" "$(printf '%s\n' "$d" | grep -v '^gpg-pubkey-' | sort | sha256sum | cut -d' ' -f1)""#;
+pub const CHAIN_BASE_PROBE: &str = concat!(
+    r#"grep -E ' / ' /proc/self/mounts && btrfs subvolume get-default / && "#,
+    default_snapshot_path!(),
+    r#" && b=$(rpm -qa) && d=$(rpm --root "$p" -qa) && printf 'booted %s\ndefault %s\n' "$(printf '%s\n' "$b" | grep -v '^gpg-pubkey-' | sort | sha256sum | cut -d' ' -f1)" "$(printf '%s\n' "$d" | grep -v '^gpg-pubkey-' | sort | sha256sum | cut -d' ' -f1)""#
+);
 
 /// Why a host's transaction runs without its removals checked.
 #[derive(Debug, Clone, PartialEq, Eq)]

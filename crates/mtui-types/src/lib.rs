@@ -13,6 +13,7 @@ pub mod fixtures;
 pub mod hostlog;
 pub mod oqaresults;
 pub mod package;
+pub mod package_set;
 pub mod package_spec;
 pub mod product;
 pub mod refhost;

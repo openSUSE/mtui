@@ -1051,6 +1051,14 @@ impl HostsGroup {
         .await;
     }
 
+    /// Runs [`Target::package_diff`] on every host in `scope` concurrently.
+    pub async fn package_diff(&mut self, scope: Scope<'_>) {
+        self.fanout("package_diff", in_scope(scope), |t| {
+            boxed(async move { t.package_diff().await })
+        })
+        .await;
+    }
+
     /// Queries every host's tracked package versions and logs update-sanity warnings.
     ///
     /// The `package_check` step of the update workflow, over the hosts in `scope` (a

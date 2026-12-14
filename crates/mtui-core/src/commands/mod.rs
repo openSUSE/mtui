@@ -68,6 +68,7 @@ mod listsessions;
 mod listtimeout;
 mod listupdatecommands;
 mod listversions;
+mod package_diff;
 mod settimeout;
 mod sftpget;
 mod sftpput;
@@ -142,6 +143,7 @@ pub use listtimeout::ListTimeout;
 pub use listupdatecommands::ListUpdateCommands;
 pub use listversions::ListVersions;
 pub use load_template::{LoadTemplate, saved_edits_notice};
+pub use package_diff::PackageDiff;
 pub use settimeout::SetTimeout;
 pub use sftpget::SftpGet;
 pub use sftpput::SftpPut;
@@ -1829,6 +1831,10 @@ mod mcp_nonempty_success_guard {
                 let (s, b) = hosts();
                 (s, b, argv(&["-t", "h1"]))
             }
+            "package_diff" => {
+                let (s, b) = hosts();
+                (s, b, argv(&["-t", "h1"]))
+            }
             "list_locks" => {
                 let (s, b) = hosts();
                 (s, b, argv(&["-t", "h1"]))
@@ -2109,6 +2115,7 @@ mod explicit_and_fanout_scope_guard {
         "list_timeout",
         "list_update_commands",
         "list_versions",
+        "package_diff",
         "openqa_jobs",
         "openqa_overview",
         "openqa_summary",

@@ -1934,6 +1934,7 @@ impl Session {
                 {
                     return Err((host, failure));
                 }
+                target.record_package_baseline().await;
                 package_meta.reseed(&mut target);
                 target.query_versions().await;
                 let drift = Self::verify_target_products(store, &target);

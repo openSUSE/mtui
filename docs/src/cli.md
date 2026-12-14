@@ -762,6 +762,21 @@ Options:
           Print help
 ```
 
+## `package_diff`
+
+Lists the packages added, removed and changed on each host since mtui connected it, as a log entry a report can quote.
+
+```text
+Usage: package_diff [OPTIONS]
+
+Options:
+  -t, --target <HOST>
+          Host to act on. Can be used multiple times. If omitted all hosts are used
+
+  -h, --help
+          Print help
+```
+
 ## `set_timeout`
 
 Sets the command-execution timeout, in seconds, for the selected hosts.

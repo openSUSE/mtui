@@ -21,6 +21,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   entries without `fanout` not at all.
   **MCP schema note:** output only; `call_log`'s description changes, its
   input schema does not.
+- `package_diff [-t HOST]` lists the packages added, removed and changed
+  (`old -> new`) on each host since mtui connected it, and writes the list
+  to the host's log as a `mtui package_diff` entry that a report can quote
+  with `{{log:HOST:N}}`. mtui reads each host's package set (`rpm -qa`,
+  without `gpg-pubkey`) once at connect, a transactional host's from its
+  btrfs default snapshot; a host whose listing failed or came back
+  incomplete gets an exit-1 entry naming why, and the connect goes on.
+  **MCP schema note:** new tool `package_diff`, in the `core` profile.
 - MCP: the `report_*` read and write tools return `revision`, a token of
   the loaded document's content (a `source: "uncommitted"` read, which
   returns the saved copy, carries none), and every `report_*` write accepts an
