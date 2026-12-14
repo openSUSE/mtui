@@ -86,7 +86,7 @@ fn review_message(rrid: &str, category: &str, note: Option<&str>) -> String {
 /// Build a Slack client from the session config, mapping the refusal reasons
 /// to command errors that say what to do about them.
 fn slack_client(session: &Session) -> Result<Slack, CommandError> {
-    Slack::new(&session.config).map_err(|e| match e {
+    Slack::from_config_with(&session.config, || session.http_client()).map_err(|e| match e {
         SlackError::Disabled => CommandError::Other(
             "Slack integration is disabled; enable it with `config set slack_enabled true` \
              or the `[slack] enabled` config key"

@@ -14,7 +14,7 @@
 //!   minute, so a watch loop polling several templates will meet a `429`;
 //!   [`SlackError::RateLimited`] lets a caller back off and keep watching.
 //!
-//! [`Slack::new`] reads config and [`Slack::with_client`] is the injectable seam
+//! [`Slack::from_config_with`] reads config and [`Slack::with_client`] is the injectable seam
 //! tests aim at `wiremock`.
 
 use mtui_config::Config;
@@ -23,7 +23,7 @@ use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::error::SlackError;
+use crate::error::{HttpError, SlackError};
 use crate::http::{
     HttpClient, MAX_API_BODY, join_url, log_send_error, read_body_capped, sanitize_url,
 };
@@ -163,7 +163,10 @@ pub struct Slack {
 }
 
 impl Slack {
-    /// Build a client from the session configuration.
+    /// Build a client from the session configuration, over the [`HttpClient`]
+    /// `http` yields so its connection pool is shared with the caller's other
+    /// requests. `http` runs only once the integration is enabled and has a
+    /// token.
     ///
     /// The integration is opt-in, so the common case is
     /// [`SlackError::Disabled`] up front, not an authentication failure later.
@@ -171,18 +174,21 @@ impl Slack {
     /// # Errors
     ///
     /// [`SlackError::Disabled`] when `[slack] enabled` is unset or `false`,
-    /// [`SlackError::MissingToken`] when no token is configured, and
+    /// [`SlackError::MissingToken`] when no token is configured,
+    /// [`SlackError::Http`] when `http` fails, and
     /// [`SlackError::UntrustedOrigin`] when the configured API base would put
     /// the token on an unencrypted wire.
-    pub fn new(config: &Config) -> Result<Self, SlackError> {
+    pub fn from_config_with(
+        config: &Config,
+        http: impl FnOnce() -> Result<HttpClient, HttpError>,
+    ) -> Result<Self, SlackError> {
         if !config.slack_enabled {
             return Err(SlackError::Disabled);
         }
         if config.slack_token.is_empty() {
             return Err(SlackError::MissingToken);
         }
-        let http = HttpClient::from_config(config)?;
-        Self::with_client(http, config.slack_token.clone(), &config.slack_api_url)
+        Self::with_client(http()?, config.slack_token.clone(), &config.slack_api_url)
     }
 
     /// Build a client over an existing [`HttpClient`] against `api_base`.
@@ -552,11 +558,12 @@ mod tests {
     }
 
     #[test]
-    fn new_refuses_when_disabled_or_tokenless() {
+    fn from_config_with_refuses_when_disabled_or_tokenless() {
         let mut config = Config::default();
+        let never = || -> Result<HttpClient, HttpError> { panic!("built a client") };
 
         assert!(matches!(
-            Slack::new(&config).unwrap_err(),
+            Slack::from_config_with(&config, never).unwrap_err(),
             SlackError::Disabled
         ));
 
@@ -564,15 +571,35 @@ mod tests {
         // site gets an unambiguous reason.
         config.slack_token = "xoxb-test".to_owned();
         assert!(matches!(
-            Slack::new(&config).unwrap_err(),
+            Slack::from_config_with(&config, never).unwrap_err(),
             SlackError::Disabled
         ));
 
         config.slack_enabled = true;
         config.slack_token = String::new();
         assert!(matches!(
-            Slack::new(&config).unwrap_err(),
+            Slack::from_config_with(&config, never).unwrap_err(),
             SlackError::MissingToken
+        ));
+    }
+
+    #[test]
+    fn from_config_with_uses_the_given_client_and_surfaces_its_failure() {
+        let mut config = Config::default();
+        config.slack_enabled = true;
+        config.slack_token = "xoxb-test".to_owned();
+        config.slack_api_url = "https://slack.com/api/".to_owned();
+        let slack = Slack::from_config_with(&config, || {
+            HttpClient::new(crate::http::VerifyPolicy::Default(true))
+        })
+        .expect("builds over the given client");
+        assert_eq!(slack.base, "https://slack.com/api");
+
+        let failing =
+            || HttpClient::new(crate::http::VerifyPolicy::CaBundle("/nonexistent".into()));
+        assert!(matches!(
+            Slack::from_config_with(&config, failing).unwrap_err(),
+            SlackError::Http(_)
         ));
     }
 

@@ -627,7 +627,7 @@ async fn slack_review_gate(
         )));
     };
 
-    let slack = Slack::new(&session.config)
+    let slack = Slack::from_config_with(&session.config, || session.http_client())
         .map_err(|e| CommandError::Other(format!("could not check the Slack review: {e}")))?;
     let message = slack
         .get_message(&marker.channel, &marker.ts)
