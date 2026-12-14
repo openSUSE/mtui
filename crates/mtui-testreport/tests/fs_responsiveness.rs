@@ -5,7 +5,7 @@
 //! **single-threaded** runtime this is directly observable: a synchronous
 //! `std::fs`-style blocking call on the worker freezes every other task, while
 //! the same work moved off the worker (the pattern these conversions apply) lets
-//! a concurrent heartbeat keep ticking.
+//! a concurrent task run while that work is active.
 //!
 //! These tests pin that invariant with a `thread::sleep` standing in for a slow
 //! filesystem syscall (the seam is "blocking work on the worker thread", which is
@@ -14,7 +14,7 @@
 //! responsive.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -76,7 +76,8 @@ fn inline_blocking_fs_starves_the_worker() {
 }
 
 /// The fix: moving the same blocking work off the worker via `spawn_blocking`
-/// keeps the heartbeat ticking — the invariant the conversions provide.
+/// allows a task scheduled after the blocking closure starts to run before it
+/// is released — the invariant the conversions provide.
 #[test]
 fn spawn_blocking_fs_keeps_the_worker_responsive() {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -84,25 +85,37 @@ fn spawn_blocking_fs_keeps_the_worker_responsive() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let (beats, hb) = spawn_heartbeat();
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let before = beats.load(Ordering::Relaxed);
+        let blocking = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocking_task = {
+            let blocking = Arc::clone(&blocking);
+            tokio::task::spawn_blocking(move || {
+                blocking.store(true, Ordering::SeqCst);
+                started_tx.send(()).unwrap();
+                // Bound the wait so a regression cannot hang the test process.
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                blocking.store(false, Ordering::SeqCst);
+            })
+        };
+        started_rx.await.unwrap();
 
-        // Same 100ms of blocking work, now off the worker.
-        tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(100)))
-            .await
-            .unwrap();
+        // Run a heartbeat after the blocking closure has started and observe
+        // whether it ran before that closure was released.
+        let heartbeat = {
+            let blocking = Arc::clone(&blocking);
+            tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                blocking.load(Ordering::SeqCst)
+            })
+        };
+        let heartbeat_during_block = heartbeat.await.unwrap();
+        release_tx.send(()).unwrap();
+        blocking_task.await.unwrap();
 
-        let after = beats.load(Ordering::Relaxed);
-        hb.abort();
-
-        // A responsive worker accrues ~40-100 ticks over the 100ms window
-        // (1ms-timer granularity + scheduler overhead); the threshold sits well
-        // above the starvation ceiling (<20), so the two cases never overlap.
         assert!(
-            after - before > 30,
-            "heartbeat should keep ticking under spawn_blocking, got {} ticks",
-            after - before
+            heartbeat_during_block,
+            "heartbeat should run while spawn_blocking work is active"
         );
     });
 }
