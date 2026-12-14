@@ -1,6 +1,8 @@
 //! The server copy's keys the typed [`ReportDocument`] does not model, kept to
 //! send back unchanged on upload.
 
+use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -50,7 +52,7 @@ impl Unmodelled {
             Err(_) => return Self::Unreadable,
         };
         let base = serde_json::to_value(document).expect("ReportDocument always serializes");
-        let pointers = dropped_for_keep(&original, &base);
+        let (pointers, _) = dropped_for_keep(&original, &base);
         if pointers.is_empty() {
             Self::None
         } else {
@@ -87,7 +89,7 @@ impl Unmodelled {
                     &keys.raw,
                     &keys.base,
                     &keys.pointers,
-                    &mut String::new(),
+                    &KeptTree::new(&keys.pointers),
                     &mut lost,
                 );
                 Ok(UploadBody {
@@ -117,11 +119,23 @@ pub struct UploadBody {
 /// whose key the model omits is not a kept key: grafting it back would add a
 /// key today's serialisation drops, which the schema rejects everywhere but
 /// `new_issues` items. Also feeds the load log, so explicit nulls are not
-/// logged as unmodelled.
-pub(crate) fn dropped_for_keep(original: &Value, round_tripped: &Value) -> Vec<String> {
+/// logged as unmodelled. Returned beside them, the pointers lost because
+/// their list entry has no content twin: the keys the same-index entry lacks
+/// when that one is unpaired too, else the entry itself.
+pub(crate) fn dropped_for_keep(
+    original: &Value,
+    round_tripped: &Value,
+) -> (Vec<String>, Vec<String>) {
     let mut out = Vec::new();
-    collect_for_keep(original, round_tripped, &mut String::new(), &mut out);
-    out
+    let mut unmatched = Vec::new();
+    collect_for_keep(
+        original,
+        round_tripped,
+        &mut String::new(),
+        &mut out,
+        &mut unmatched,
+    );
+    (out, unmatched)
 }
 
 fn collect_for_keep(
@@ -129,6 +143,7 @@ fn collect_for_keep(
     round_tripped: &Value,
     path: &mut String,
     out: &mut Vec<String>,
+    unmatched: &mut Vec<String>,
 ) {
     match (original, round_tripped) {
         (Value::Object(orig_map), Value::Object(rt_map)) => {
@@ -137,7 +152,7 @@ fn collect_for_keep(
                 path.push('/');
                 path.push_str(&super::escape_token(key));
                 match rt_map.get(key) {
-                    Some(rt_val) => collect_for_keep(orig_val, rt_val, path, out),
+                    Some(rt_val) => collect_for_keep(orig_val, rt_val, path, out, unmatched),
                     None if orig_val.is_null() => {}
                     None => out.push(path.clone()),
                 }
@@ -151,14 +166,30 @@ fn collect_for_keep(
             let rt_to_orig = pair_by_content(rt_arr, orig_arr, |rt_val, orig_val| {
                 stripped_eq(orig_val, rt_val)
             });
+            let mut reached = vec![false; orig_arr.len()];
             for (j, rt_val) in rt_arr.iter().enumerate() {
                 if let Some(k) = rt_to_orig[j] {
+                    reached[k] = true;
                     let mark = path.len();
                     path.push('/');
                     path.push_str(&k.to_string());
-                    collect_for_keep(&orig_arr[k], rt_val, path, out);
+                    collect_for_keep(&orig_arr[k], rt_val, path, out, unmatched);
                     path.truncate(mark);
                 }
+            }
+            for (k, _) in reached.iter().enumerate().filter(|(_, hit)| !**hit) {
+                let mark = path.len();
+                path.push('/');
+                path.push_str(&k.to_string());
+                match rt_arr.get(k) {
+                    Some(rt_val) if rt_to_orig[k].is_none() => {
+                        let mut dropped = Vec::new();
+                        collect_for_keep(&orig_arr[k], rt_val, path, &mut dropped, unmatched);
+                        unmatched.append(&mut dropped);
+                    }
+                    _ => unmatched.push(path.clone()),
+                }
+                path.truncate(mark);
             }
         }
         _ => {}
@@ -193,71 +224,85 @@ fn pair_by_content<T>(
     out
 }
 
-/// Whether `pointer` is `path` or lies under it.
-fn is_under(pointer: &str, path: &str) -> bool {
-    pointer == path
-        || pointer
-            .strip_prefix(path)
-            .is_some_and(|rest| rest.starts_with('/'))
+/// The kept pointers as a tree of their escaped tokens. Each node holds the
+/// range of `pointers` at or under it, contiguous because `collect_for_keep`
+/// walks depth-first.
+#[derive(Debug)]
+struct KeptTree {
+    range: Range<usize>,
+    children: HashMap<String, KeptTree>,
 }
 
-/// Whether any kept pointer lies at or under `path`.
-fn kept_under(kept: &[String], path: &str) -> bool {
-    kept.iter().any(|pointer| is_under(pointer, path))
+impl KeptTree {
+    fn new(pointers: &[String]) -> Self {
+        let mut root = Self {
+            range: 0..pointers.len(),
+            children: HashMap::new(),
+        };
+        for (i, pointer) in pointers.iter().enumerate() {
+            let mut node = &mut root;
+            for token in pointer.split('/').skip(1) {
+                node = node
+                    .children
+                    .entry(token.to_owned())
+                    .or_insert_with(|| Self {
+                        range: i..i,
+                        children: HashMap::new(),
+                    });
+                debug_assert_eq!(node.range.end, i, "kept pointers are not depth-first");
+                node.range.end = i + 1;
+            }
+        }
+        root
+    }
 }
 
 /// Copies every key `raw` has and `base` lacks into `edited`, at any depth.
 /// Typed wins: a key the edit cleared or deleted stays cleared, and values
 /// mtui models are never taken from `raw`. Callers pass the kept pointers
-/// and the current JSON-pointer path: subtrees with nothing kept under them
-/// are taken from the typed value as-is, never descended into. Array elements
-/// pair by content, never by index: each `base` element first finds its `raw`
-/// twin with unknown keys ignored ([`stripped_eq`]), so a re-derived order
-/// such as `new_issues` still pairs each element with its own keys. An
-/// `edited` element pairs with the first unused typed-equal `base` element.
-/// An element edited in place reads the same as one removed and another
-/// added, so an unpaired element's unknown keys go and their pointers are
-/// pushed to `lost`. Elements identical but for unknown keys are
+/// and the [`KeptTree`] node at the current path: subtrees with nothing kept
+/// under them are taken from the typed value as-is, never descended into.
+/// Array elements pair by content, never by index: each `base` element first
+/// finds its `raw` twin with unknown keys ignored ([`stripped_eq`]), so a
+/// re-derived order such as `new_issues` still pairs each element with its
+/// own keys. An `edited` element pairs with the first unused typed-equal
+/// `base` element. An element edited in place reads the same as one removed
+/// and another added, so an unpaired element's unknown keys go and their
+/// pointers are pushed to `lost`. Elements identical but for unknown keys are
 /// interchangeable. An explicit `null` the model omits is never grafted: it
 /// reserializes to nothing.
 fn graft(
     edited: &mut Value,
     raw: &Value,
     base: &Value,
-    kept: &[String],
-    path: &mut String,
+    pointers: &[String],
+    kept: &KeptTree,
     lost: &mut Vec<String>,
 ) {
     match (edited, raw, base) {
         (Value::Object(edited_map), Value::Object(raw_map), Value::Object(base_map)) => {
             for (key, raw_val) in raw_map {
-                let mark = path.len();
-                path.push('/');
-                path.push_str(&super::escape_token(key));
-                if kept_under(kept, path) {
-                    match (base_map.get(key), edited_map.get_mut(key)) {
-                        (None, None) => {
-                            // An explicit `null` the model omits reserializes
-                            // to nothing; grafting it back would add a key
-                            // the schema rejects everywhere but `new_issues`
-                            // items.
-                            if !raw_val.is_null() {
-                                edited_map.insert(key.clone(), raw_val.clone());
-                            }
+                let Some(child) = kept.children.get(&super::escape_token(key)) else {
+                    continue;
+                };
+                match (base_map.get(key), edited_map.get_mut(key)) {
+                    (None, None) => {
+                        // An explicit `null` the model omits reserializes
+                        // to nothing; grafting it back would add a key
+                        // the schema rejects everywhere but `new_issues`
+                        // items.
+                        if !raw_val.is_null() {
+                            edited_map.insert(key.clone(), raw_val.clone());
                         }
-                        (Some(base_val), Some(edited_val)) => {
-                            graft(edited_val, raw_val, base_val, kept, path, lost);
-                        }
-                        _ => {}
                     }
+                    (Some(base_val), Some(edited_val)) => {
+                        graft(edited_val, raw_val, base_val, pointers, child, lost);
+                    }
+                    _ => {}
                 }
-                path.truncate(mark);
             }
         }
         (Value::Array(edited_arr), Value::Array(raw_arr), Value::Array(base_arr)) => {
-            if !kept_under(kept, path) {
-                return;
-            }
             let base_to_raw = pair_by_content(base_arr, raw_arr, |base_val, raw_val| {
                 stripped_eq(raw_val, base_val)
             });
@@ -270,20 +315,16 @@ fn graft(
                     && let Some(k) = base_to_raw[j]
                 {
                     reached[k] = true;
-                    // Pointers are raw-based, so the path follows the raw twin.
-                    let mark = path.len();
-                    path.push('/');
-                    path.push_str(&k.to_string());
-                    graft(edited_val, &raw_arr[k], &base_arr[j], kept, path, lost);
-                    path.truncate(mark);
+                    // Pointers are raw-based, so the tree follows the raw twin.
+                    if let Some(child) = kept.children.get(&k.to_string()) {
+                        graft(edited_val, &raw_arr[k], &base_arr[j], pointers, child, lost);
+                    }
                 }
             }
             for (k, _) in reached.iter().enumerate().filter(|(_, hit)| !**hit) {
-                let mark = path.len();
-                path.push('/');
-                path.push_str(&k.to_string());
-                lost.extend(kept.iter().filter(|p| is_under(p, path)).cloned());
-                path.truncate(mark);
+                if let Some(child) = kept.children.get(&k.to_string()) {
+                    lost.extend_from_slice(&pointers[child.range.clone()]);
+                }
             }
         }
         _ => {}
@@ -661,6 +702,253 @@ mod tests {
 
         let out = unmodelled.body(&edited).unwrap();
         assert_eq!(out.lost, ["/people/testers/0/zz", "/people/testers/1/zz"]);
+    }
+
+    /// The linear-scan graft the [`KeptTree`] replaced: the equivalence oracle.
+    mod reference {
+        use serde_json::Value;
+
+        use super::super::{pair_by_content, stripped_eq};
+
+        fn is_under(pointer: &str, path: &str) -> bool {
+            pointer == path
+                || pointer
+                    .strip_prefix(path)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }
+
+        fn kept_under(kept: &[String], path: &str) -> bool {
+            kept.iter().any(|pointer| is_under(pointer, path))
+        }
+
+        pub(super) fn graft(
+            edited: &mut Value,
+            raw: &Value,
+            base: &Value,
+            kept: &[String],
+            path: &mut String,
+            lost: &mut Vec<String>,
+        ) {
+            match (edited, raw, base) {
+                (Value::Object(edited_map), Value::Object(raw_map), Value::Object(base_map)) => {
+                    for (key, raw_val) in raw_map {
+                        let mark = path.len();
+                        path.push('/');
+                        path.push_str(&crate::report_document::escape_token(key));
+                        if kept_under(kept, path) {
+                            match (base_map.get(key), edited_map.get_mut(key)) {
+                                (None, None) => {
+                                    if !raw_val.is_null() {
+                                        edited_map.insert(key.clone(), raw_val.clone());
+                                    }
+                                }
+                                (Some(base_val), Some(edited_val)) => {
+                                    graft(edited_val, raw_val, base_val, kept, path, lost);
+                                }
+                                _ => {}
+                            }
+                        }
+                        path.truncate(mark);
+                    }
+                }
+                (Value::Array(edited_arr), Value::Array(raw_arr), Value::Array(base_arr)) => {
+                    if !kept_under(kept, path) {
+                        return;
+                    }
+                    let base_to_raw = pair_by_content(base_arr, raw_arr, |base_val, raw_val| {
+                        stripped_eq(raw_val, base_val)
+                    });
+                    let edited_to_base =
+                        pair_by_content(edited_arr, base_arr, |edited_val, base_val| {
+                            edited_val == base_val
+                        });
+                    let mut reached = vec![false; raw_arr.len()];
+                    for (i, edited_val) in edited_arr.iter_mut().enumerate() {
+                        if let Some(j) = edited_to_base[i]
+                            && let Some(k) = base_to_raw[j]
+                        {
+                            reached[k] = true;
+                            let mark = path.len();
+                            path.push('/');
+                            path.push_str(&k.to_string());
+                            graft(edited_val, &raw_arr[k], &base_arr[j], kept, path, lost);
+                            path.truncate(mark);
+                        }
+                    }
+                    for (k, _) in reached.iter().enumerate().filter(|(_, hit)| !**hit) {
+                        let mark = path.len();
+                        path.push('/');
+                        path.push_str(&k.to_string());
+                        lost.extend(kept.iter().filter(|p| is_under(p, path)).cloned());
+                        path.truncate(mark);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn tester(name: &str) -> TesterEntry {
+        TesterEntry {
+            name: name.to_owned(),
+            mtui: None,
+            os: None,
+            kernel: None,
+            at: None,
+        }
+    }
+
+    /// Twelve testers, unknown keys on items 2, 10 and 11, so index `1` is a
+    /// string prefix of kept `10`/`11` and `10` sorts before `2`; `people`
+    /// is likewise a prefix of the kept `people-x`.
+    fn raw_with_twelve_testers() -> Value {
+        let mut raw: Value = serde_json::from_str(MAINTENANCE_OBS).unwrap();
+        raw["people-x"] = json!(1);
+        raw["people"]["testers"] = (0..12)
+            .map(|n| match n {
+                2 | 10 | 11 => json!({"name": format!("t{n}"), "zz": n, "aa": [n]}),
+                _ => json!({"name": format!("t{n}")}),
+            })
+            .collect();
+        raw
+    }
+
+    fn raw_with_twelve_jobs() -> Value {
+        let mut raw: Value = serde_json::from_str(MAINTENANCE_OBS).unwrap();
+        raw["testing-x"] = json!(1);
+        raw["testing"]["openqa"] = json!({"install": {"verdict": null, "jobs": (0..12)
+            .map(|n| match n {
+                2 | 10 | 11 => json!({"scenario": format!("s{n}"), "result": "passed", "zz": n}),
+                _ => json!({"scenario": format!("s{n}"), "result": "passed"}),
+            })
+            .collect::<Value>()}});
+        raw
+    }
+
+    fn jobs(doc: &mut ReportDocument) -> &mut Vec<crate::report_document::OpenqaJob> {
+        &mut doc
+            .testing
+            .openqa
+            .as_mut()
+            .unwrap()
+            .install
+            .as_mut()
+            .unwrap()
+            .jobs
+    }
+
+    #[test]
+    fn the_kept_tree_grafts_and_loses_exactly_what_the_linear_scan_did() {
+        type Edit = fn(&mut ReportDocument);
+        let siblings = {
+            let mut raw: Value = serde_json::from_str(MAINTENANCE_OBS).unwrap();
+            for key in ["a", "a-b", "a/b", "a~1b", "a~b"] {
+                raw["update"][key] = json!(key);
+            }
+            raw["issues"]["bnc#1276308"]["a/b"] = json!({"x": [1]});
+            raw["issues-x"] = json!(1);
+            raw
+        };
+        let new_issues = {
+            let mut raw: Value = serde_json::from_str(MAINTENANCE_NEW_ISSUES).unwrap();
+            raw["issues"]["bsc#1000"] = json!({
+                "comment": null, "new": true, "reproducer": null,
+                "status": null, "title": "other bug", "zz": 1,
+            });
+            raw["new_issues"] = json!([
+                {"comment": "seen on s390x", "id": "bsc#999", "title": "regression in foo"},
+                {"id": "bsc#1000", "title": "other bug"},
+            ]);
+            raw
+        };
+        let cases: [(&str, Value, Edit, usize); 11] = [
+            ("sibling keys, unedited", siblings.clone(), |_| {}, 0),
+            (
+                "sibling keys, update edited",
+                siblings,
+                |doc| doc.update.packager.push('x'),
+                0,
+            ),
+            ("testers unedited", raw_with_twelve_testers(), |_| {}, 0),
+            (
+                "testers reordered",
+                raw_with_twelve_testers(),
+                |doc| doc.people.testers.reverse(),
+                0,
+            ),
+            (
+                "testers 1, 2 and 10 edited",
+                raw_with_twelve_testers(),
+                |doc| {
+                    for n in [1, 2, 10] {
+                        doc.people.testers[n].name.push('x');
+                    }
+                },
+                4,
+            ),
+            (
+                "tester 2 removed",
+                raw_with_twelve_testers(),
+                |doc| drop(doc.people.testers.remove(2)),
+                2,
+            ),
+            (
+                "tester 10 replaced",
+                raw_with_twelve_testers(),
+                |doc| doc.people.testers[10] = tester("new"),
+                2,
+            ),
+            (
+                "tester appended",
+                raw_with_twelve_testers(),
+                |doc| doc.people.testers.push(tester("t12")),
+                0,
+            ),
+            (
+                "jobs reordered and 1, 2, 10 edited",
+                raw_with_twelve_jobs(),
+                |doc| {
+                    let jobs = jobs(doc);
+                    for n in [1, 2, 10] {
+                        jobs[n].result.push('x');
+                    }
+                    jobs.reverse();
+                },
+                2,
+            ),
+            (
+                "jobs removed",
+                raw_with_twelve_jobs(),
+                |doc| jobs(doc).clear(),
+                3,
+            ),
+            ("new_issues re-derived", new_issues, |_| {}, 0),
+        ];
+        for (name, raw, edit, lost_count) in cases {
+            let raw = raw.to_string();
+            let doc = parse(&raw);
+            let unmodelled = Unmodelled::of(&raw, &doc);
+            let Unmodelled::Kept(keys) = &unmodelled else {
+                panic!("{name}: nothing kept");
+            };
+            let mut edited = doc;
+            edit(&mut edited);
+
+            let out = unmodelled.body(&edited).unwrap();
+            let mut body = serde_json::to_value(&edited).unwrap();
+            let mut lost = Vec::new();
+            reference::graft(
+                &mut body,
+                &keys.raw,
+                &keys.base,
+                &keys.pointers,
+                &mut String::new(),
+                &mut lost,
+            );
+            assert_eq!(out.json, serde_json::to_string(&body).unwrap(), "{name}");
+            assert_eq!(out.lost, lost, "{name}");
+            assert_eq!(lost.len(), lost_count, "{name}: {lost:?}");
+        }
     }
 
     #[test]

@@ -247,6 +247,43 @@ fn a_stray_key_is_still_reported_as_dropped() {
 }
 
 #[test]
+fn a_paired_entry_with_an_unknown_key_is_logged_once_and_not_as_unmatched() {
+    let mut value: Value = serde_json::from_str(MAINTENANCE_NEW_ISSUES).unwrap();
+    value["people"]["testers"] = json!([{"name": "t1", "zz": 1}, {"name": "t2"}]);
+    let raw = serde_json::to_string(&value).unwrap();
+
+    let logs = capture_logs(|| {
+        parse_and_log_dropped_keys(&raw).unwrap();
+    });
+
+    assert_eq!(logs.matches("not modelled").count(), 1, "{logs}");
+    assert!(logs.contains("pointer=/people/testers/0/zz "), "{logs}");
+    assert!(!logs.contains("no content twin"), "{logs}");
+}
+
+#[test]
+fn a_stale_new_issues_entry_is_logged_as_unmatched() {
+    let mut value: Value = serde_json::from_str(MAINTENANCE_NEW_ISSUES).unwrap();
+    value["new_issues"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "bsc#1", "title": "gone"}));
+    let raw = serde_json::to_string(&value).unwrap();
+
+    let logs = capture_logs(|| {
+        parse_and_log_dropped_keys(&raw).unwrap();
+    });
+
+    assert!(
+        logs.starts_with("DEBUG ")
+            && logs.contains("no content twin")
+            && logs.contains("pointer=/new_issues/1 "),
+        "{logs}"
+    );
+    assert_eq!(logs.lines().count(), 1, "{logs}");
+}
+
+#[test]
 fn a_body_that_cannot_be_read_whole_is_a_warning() {
     let body = MAINTENANCE_NEW_ISSUES.trim_end().strip_suffix('}').unwrap();
     let raw = format!("{body}, \"zz\": 1e400}}");
