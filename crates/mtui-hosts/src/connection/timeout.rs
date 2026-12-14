@@ -48,6 +48,18 @@ impl Default for CommandTimeout {
     }
 }
 
+impl fmt::Display for CommandTimeout {
+    /// Whole seconds (`60s`), or milliseconds below one second (`300ms`) so a
+    /// short budget does not render as `0s`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 < Duration::from_secs(1) {
+            write!(f, "{}ms", self.0.as_millis())
+        } else {
+            write!(f, "{}s", self.0.as_secs())
+        }
+    }
+}
+
 impl From<Duration> for CommandTimeout {
     fn from(duration: Duration) -> Self {
         Self(duration)
@@ -167,6 +179,20 @@ mod tests {
         // Sub-second remainder is truncated by as_secs but preserved as Duration.
         assert_eq!(t.as_secs(), 1);
         assert_eq!(Duration::from(t), d);
+    }
+
+    #[test]
+    fn command_timeout_displays_whole_seconds() {
+        assert_eq!(CommandTimeout::from_secs(60).to_string(), "60s");
+        assert_eq!(CommandTimeout::from_secs(1).to_string(), "1s");
+    }
+
+    #[test]
+    fn command_timeout_displays_sub_second_in_milliseconds() {
+        assert_eq!(
+            CommandTimeout::new(Duration::from_millis(300)).to_string(),
+            "300ms"
+        );
     }
 
     #[test]

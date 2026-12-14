@@ -1456,7 +1456,7 @@ async fn establish(
         Err(_) => {
             return Err(HostError::Connect {
                 host: hostname.to_owned(),
-                reason: format!("connection timed out after {}s", connect_timeout.as_secs()),
+                reason: format!("connection timed out after {connect_timeout}"),
             });
         }
     };
@@ -1471,10 +1471,7 @@ async fn establish(
         Err(_) => {
             return Err(HostError::Connect {
                 host: hostname.to_owned(),
-                reason: format!(
-                    "authentication timed out after {}s",
-                    connect_timeout.as_secs()
-                ),
+                reason: format!("authentication timed out after {connect_timeout}"),
             });
         }
     };
@@ -2657,6 +2654,34 @@ mod tests {
             "expected HostError::Connect, got {result:?}"
         );
         drop(listener);
+    }
+
+    #[tokio::test]
+    async fn a_sub_second_handshake_timeout_reports_its_budget_in_milliseconds() {
+        // Accept and hold the socket but never speak SSH, so the handshake
+        // budget, not the TCP connect, is what expires.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        let holder = std::thread::spawn(move || listener.accept().map(|(stream, _)| stream));
+
+        let err = SshConnection::connect(
+            "127.0.0.1",
+            port,
+            HostKeyPolicy::AutoAdd,
+            CommandTimeout::new(Duration::from_millis(300)),
+            CommandTimeout::from_secs(300),
+            None,
+        )
+        .await
+        .expect_err("a silent peer cannot complete the handshake");
+
+        match err {
+            HostError::Connect { reason, .. } => {
+                assert_eq!(reason, "connection timed out after 300ms");
+            }
+            other => panic!("expected HostError::Connect, got {other:?}"),
+        }
+        drop(holder.join().expect("accept thread").expect("accept"));
     }
 
     #[tokio::test(start_paused = true)]

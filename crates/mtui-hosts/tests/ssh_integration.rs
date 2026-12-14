@@ -1857,6 +1857,73 @@ async fn connect_to_unreachable_host_maps_to_connect_error() {
     );
 }
 
+/// Completes the SSH handshake but never answers a public-key request.
+struct SilentAuth;
+
+impl russh::server::Handler for SilentAuth {
+    type Error = russh::Error;
+
+    async fn auth_publickey_offered(
+        &mut self,
+        _user: &str,
+        _key: russh::server::PublicKeyOffer<'_>,
+    ) -> Result<Auth, Self::Error> {
+        std::future::pending().await
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        _user: &str,
+        _key: russh::server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn a_sub_second_auth_timeout_reports_its_budget_in_milliseconds() {
+    let config = Arc::new(russh::server::Config {
+        keys: vec![HOST_KEY.clone()],
+        ..Default::default()
+    });
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let cfg = config.clone();
+            tokio::spawn(russh::server::run_stream(cfg, stream, SilentAuth));
+        }
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let identity = dir.path().join("id_ed25519");
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("client key");
+    std::fs::write(
+        &identity,
+        key.to_openssh(Default::default()).expect("encode"),
+    )
+    .expect("write");
+
+    // Sub-second, yet roomy enough that the in-process handshake finishes first.
+    let err = SshConnection::connect_as(
+        "127.0.0.1",
+        port,
+        "root",
+        identity,
+        HostKeyPolicy::AutoAdd,
+        CommandTimeout::new(Duration::from_millis(900)),
+        Some(test_known_hosts()),
+    )
+    .await
+    .expect_err("an unanswered auth request must time out");
+
+    match err {
+        mtui_hosts::HostError::Connect { reason, .. } => {
+            assert_eq!(reason, "authentication timed out after 900ms");
+        }
+        other => panic!("expected HostError::Connect, got {other:?}"),
+    }
+}
+
 /// Regression for the known_hosts test-isolation bug: `AutoAdd` must land the
 /// fixture's host key in the per-test temp file, and must never touch the
 /// developer's real `~/.ssh/known_hosts`.
