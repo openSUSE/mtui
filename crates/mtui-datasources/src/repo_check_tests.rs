@@ -313,7 +313,7 @@ async fn serve(server: &MockServer, at: &str, body: Vec<u8>) {
 
 #[tokio::test]
 async fn a_slow_repository_is_no_answer() {
-    let server = MockServer::builder().start().await;
+    let server = crate::unpooled_server::unpooled_server().await;
     Mock::given(method("GET"))
         .respond_with(
             ResponseTemplate::new(200)

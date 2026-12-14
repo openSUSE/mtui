@@ -572,10 +572,9 @@ mod tests {
     /// (the server accepted the connection and stalled) must say so.
     #[tokio::test]
     async fn read_timeout_is_named_as_such() {
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use wiremock::{Mock, ResponseTemplate};
 
-        // Unpooled: a request that times out must not reach another test's mock.
-        let server = MockServer::builder().start().await;
+        let server = crate::unpooled_server::unpooled_server().await;
         Mock::given(wiremock::matchers::method("GET"))
             .respond_with(
                 ResponseTemplate::new(200).set_delay(std::time::Duration::from_millis(500)),

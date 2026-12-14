@@ -887,9 +887,9 @@ mod tests {
     #[tokio::test]
     async fn patient_client_uses_the_patient_read_timeout() {
         use wiremock::matchers::method;
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use wiremock::{Mock, ResponseTemplate};
 
-        let server = MockServer::builder().start().await;
+        let server = crate::unpooled_server::unpooled_server().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(600)))
             .mount(&server)
