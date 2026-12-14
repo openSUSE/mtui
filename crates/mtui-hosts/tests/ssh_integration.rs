@@ -935,6 +935,14 @@ async fn connect(port: u16, timeout: CommandTimeout) -> SshConnection {
     .expect("connect")
 }
 
+/// Connects with a generous handshake budget, so only the command under test
+/// races the short `command` timeout.
+async fn connect_with_command_timeout(port: u16, command: CommandTimeout) -> SshConnection {
+    connect(port, CommandTimeout::from_secs(30))
+        .await
+        .with_command_timeout(command)
+}
+
 /// Builds a [`Target`] whose live connection is a real [`SshConnection`] to the
 /// in-process fixture on `port`.
 ///
@@ -988,7 +996,8 @@ async fn run_captures_stderr() {
 async fn run_times_out_on_silent_command() {
     let port = start_server(SharedFs::default()).await;
     // Very short window: the silent "sleep-forever" produces no output/exit.
-    let mut conn = connect(port, CommandTimeout::new(Duration::from_millis(300))).await;
+    let mut conn =
+        connect_with_command_timeout(port, CommandTimeout::new(Duration::from_millis(300))).await;
     let err = conn
         .run("sleep-forever")
         .await
@@ -3096,7 +3105,8 @@ async fn run_timeout_error_and_log_mask_the_command_credentials() {
     use crate::repository_redaction::{URL, assert_no_credentials, capture_events};
 
     let port = start_server(SharedFs::default()).await;
-    let mut conn = connect(port, CommandTimeout::new(Duration::from_millis(300))).await;
+    let mut conn =
+        connect_with_command_timeout(port, CommandTimeout::new(Duration::from_millis(300))).await;
     let command = format!("sleep-forever {URL}");
 
     let mut err = None;
@@ -3204,7 +3214,8 @@ async fn target_over_ssh_stores_timeout_and_output_masked() {
     use crate::repository_redaction::{URL, assert_no_credentials};
 
     let port = start_server(SharedFs::default()).await;
-    let conn = connect(port, CommandTimeout::new(Duration::from_millis(300))).await;
+    let conn =
+        connect_with_command_timeout(port, CommandTimeout::new(Duration::from_millis(300))).await;
     let target = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
     let mut group = HostsGroup::new(vec![target], false);
 
