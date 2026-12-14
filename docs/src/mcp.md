@@ -388,8 +388,8 @@ ignored with a server-log warning in 26.4).
 Omitting both parameters resolves per command: a read/annotate tool
 (`list_*` other than the session-level ones above, `show_*`, `openqa_*`,
 `checkers`, `checkout`, `export`, `set_workflow`, `comment`, `analyze_diff`,
-`reload_openqa`, `reload_products`, `set_host_state`, `set_timeout`) fans out
-across every loaded template, prefixing each template's
+`package_diff`, `reload_openqa`, `reload_products`, `set_host_state`,
+`set_timeout`) fans out across every loaded template, prefixing each template's
 output with an `=== <RRID> ===` banner. A host-mutating or remote-write tool
 (`update`, `prepare`, `downgrade`, `install`, `uninstall`, `set_repo`, `run`,
 `reboot`, `lock`, `unlock`, `add_host`, `remove_host`, `approve`, `reject`,

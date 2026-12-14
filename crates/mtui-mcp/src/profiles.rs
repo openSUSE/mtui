@@ -35,6 +35,7 @@ pub const CORE: &[&str] = &[
     "list_packages",
     "list_products",
     "list_versions",
+    "package_diff",
     "list_hosts",
     "updates",
     "show_diff",
@@ -207,6 +208,12 @@ mod tests {
         assert!(keep.contains("run")); // in CORE
         assert!(!keep.contains("set_log_level")); // not in CORE
         assert!(!keep.contains("whoami")); // not in CORE
+    }
+
+    #[test]
+    fn core_keeps_package_diff() {
+        let reg = set(&["package_diff"]);
+        assert!(resolve_keep_set(&reg, "core", &[], &[]).contains("package_diff"));
     }
 
     #[test]

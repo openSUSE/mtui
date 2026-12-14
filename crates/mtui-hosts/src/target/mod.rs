@@ -23,6 +23,7 @@ pub mod lease;
 pub mod locks;
 pub mod operation;
 pub mod package_querier;
+pub mod package_set;
 pub mod parsers;
 pub mod removal;
 pub mod repo_manager;
@@ -167,6 +168,8 @@ pub struct Target {
     earlier_updates: Vec<history::EarlierUpdate>,
     /// The pool claim read with a non-empty history, before this session's own.
     earlier_claim: Option<LockRow>,
+    /// The package set read at connect.
+    package_baseline: Option<package_set::PackageBaseline>,
     /// How far the last [`close`](Target::close) got with releasing the
     /// operation lock.
     lock_release: CloseRelease,
@@ -340,6 +343,7 @@ impl Target {
             prepared: std::collections::BTreeSet::new(),
             earlier_updates: Vec::new(),
             earlier_claim: None,
+            package_baseline: None,
             lock_release: CloseRelease::Unfinished,
             pool_release: CloseRelease::Unfinished,
         }

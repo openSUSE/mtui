@@ -25,6 +25,7 @@ load_template
 openqa_jobs
 openqa_overview
 openqa_summary
+package_diff
 prepare
 reject
 report_artifact_put

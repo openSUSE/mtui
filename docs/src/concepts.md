@@ -176,6 +176,29 @@ addons, or a dangling `baseproduct` symlink — is logged as a **WARNING** and t
 host is **kept** (the check never aborts a connect). The `qa` product is ignored,
 and hosts not listed in `refhosts.yml` are skipped silently.
 
+## Package baseline
+
+When a host connects and its lock is taken, mtui reads its installed package
+set once (`rpm -qa`, leaving out `gpg-pubkey`) and keeps it in memory for the
+session; nothing is written to the host or to its log. A transactional host is
+read from its btrfs default snapshot, where a transaction lands before the
+reboot. A host whose root mode is undecided is read from the booted rpmdb, and
+the diff says so on its second line.
+
+[`package_diff`](cli.md#package_diff) reads the set again from the same place
+and appends one `mtui package_diff` entry to each enabled host's log: a first
+line of counts (`added 3, removed 1, changed 2`, or `no package changes`), then
+the `added:`, `removed:` and `changed:` sections, sorted by `name.arch`, each
+cut at 100 lines with `... and K more`. A changed package reads
+`name.arch old -> new`; a multiversion package such as the kernel lists all its
+installed versions on each side. A report quotes the entry with
+`{{log:HOST:N}}`.
+
+A listing that exits non-zero, times out, is truncated, lacks its end marker,
+has an unreadable line or names no package records no baseline: the connect
+goes on with a warning, and `package_diff` writes an exit-1 entry naming why.
+Disabled hosts are skipped and named.
+
 ## Host state
 
 Each connected host has a state, set with

@@ -164,6 +164,7 @@ pub fn register_all() -> Registry {
     registry.register(Arc::new(commands::ShowLog));
     registry.register(Arc::new(commands::ListVersions));
     registry.register(Arc::new(commands::ListPackages));
+    registry.register(Arc::new(commands::PackageDiff));
     registry.register(Arc::new(commands::SetTimeout));
     registry.register(Arc::new(commands::SftpPut));
     registry.register(Arc::new(commands::SftpGet));
@@ -298,6 +299,7 @@ mod tests {
             "show_log",
             "list_versions",
             "list_packages",
+            "package_diff",
             "set_timeout",
             "put",
             "get",
@@ -333,8 +335,9 @@ mod tests {
         // 9 Wave 1 + 14 Wave 2 + 18 Wave 3 + 12 Wave 4 + 4 follow-ups
         // (export, list_refhosts, load_template, list_locks) + reload_openqa +
         // set_workflow + openqa_summary + review_state + check_hosts + report_check +
-        // report_artifact_put + 3 REPL-only (help, edit, teregen_login) = 67.
-        assert_eq!(register_all().names().count(), 67);
+        // report_artifact_put + package_diff + 3 REPL-only (help, edit,
+        // teregen_login) = 68.
+        assert_eq!(register_all().names().count(), 68);
     }
 
     #[test]
