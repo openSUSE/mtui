@@ -1123,6 +1123,24 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   exactly that section is not drift either. `commit` still refuses a
   document that could not be read whole while the server serves the
   section, because mtui does not carry `statistics` back yet.
+- `commit` no longer aborts on an install log above TeReGen's 16 MiB
+  artifact cap: a `.log` over the cap in the install-log directory or
+  `results/` is gzipped to `<name>.log.gz`, the plain file removed, before
+  anything is collected, and that name is uploaded. `export` packs an
+  oversized log it writes the same way, and a fresh plain log replaces an
+  earlier `.log.gz`. `checkers.log` is never packed. What is still over the
+  cap is refused, naming every such file with its size. Packing changes the
+  working directory even when `commit` then refuses for another reason;
+  rerunning it is a no-op, and it removes the temp file a killed packing
+  run left behind. `report_check` counts a `.log.gz` as an install
+  log. `report_file_read` and `published_file_read` read a gzip file
+  decompressed (`[mcp] max_input_bytes` bounds the decoded bytes; a torn
+  gzip file reads as its decoded prefix with its own notice) and read
+  `<name>.log` as its `.log.gz` when no plain copy exists; on the server,
+  where an upload never deletes the other name, the newer of the two in one
+  directory is read (#1032). **MCP schema note:** no property changes;
+  `report_files` and `published_files` add `"encoding": "gzip"` to a packed
+  file's entry, and the four tools' descriptions say so.
 - With `ssl_verify` set to a CA bundle path that cannot be read, host
   selection, `list_refhosts`, `coverage` and `hosts_unlock` still resolve
   the refhosts inventory from the local `refhosts.path` file or a fresh

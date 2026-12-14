@@ -1801,6 +1801,107 @@ async fn a_server_only_copy_names_the_path_that_reads_it() {
     assert_eq!(read["content"], "pipeline\n");
 }
 
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut enc, bytes).unwrap();
+    enc.finish().unwrap()
+}
+
+fn packed_text() -> String {
+    (0..20).map(|i| format!("zypper line {i}\n")).collect()
+}
+
+/// A packed log reads, by its plain or its packed name, exactly as the plain
+/// file does. Mutation caught: no plain-name fallback, or no gzip sniffing.
+#[tokio::test]
+async fn a_packed_log_reads_like_the_plain_file_by_either_name() {
+    let server = MockServer::start().await;
+    let f = Files::new(&server).await;
+    f.write("install_logs/plain.log", &packed_text());
+    std::fs::write(
+        f.dir.join("install_logs/h.log.gz"),
+        gzip(packed_text().as_bytes()),
+    )
+    .unwrap();
+
+    let read = |path: &str| {
+        call(
+            &f.session,
+            "report_file_read",
+            json!({"path": path, "offset": 3, "limit": 4}),
+        )
+    };
+    let plain = read("install_logs/plain.log").await;
+    assert_eq!(plain["returned_lines"], 4);
+    for path in ["install_logs/h.log", "install_logs/h.log.gz"] {
+        let packed = read(path).await;
+        for key in ["content", "total_lines", "offset", "returned_lines"] {
+            assert_eq!(packed[key], plain[key], "{path} {key}");
+        }
+        assert!(packed.get("source").is_none(), "{packed}");
+    }
+}
+
+/// A plain name the server holds as both `x.log` and the `x.log.gz` a later
+/// commit uploaded reads the newer copy. Mutation caught: preferring the
+/// plain name whatever its age.
+#[tokio::test]
+async fn a_server_read_of_a_plain_name_takes_the_newer_packed_copy() {
+    let server = MockServer::start().await;
+    let f = Files::new(&server).await;
+    let mut old = artifact_in("x.log", "uploaded", "uploads");
+    old["at"] = json!(1_700_000_000);
+    let mut new = artifact_in("x.log.gz", "uploaded", "uploads");
+    new["at"] = json!(1_700_000_100);
+    f.serve_artifacts(&server, 200, json!({"id": f.id, "artifacts": [old, new]}))
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/reports/{}/artifacts/uploads/x.log.gz",
+            f.id
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(gzip(packed_text().as_bytes())))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let out = call(
+        &f.session,
+        "report_file_read",
+        json!({"path": "results/x.log"}),
+    )
+    .await;
+    assert_eq!(out["content"], packed_text());
+    assert_eq!(out["source"], "server");
+}
+
+/// Mutation caught: dropping the marker from any of the three listings.
+#[tokio::test]
+async fn packed_files_are_listed_with_their_encoding() {
+    let server = MockServer::start().await;
+    let f = Files::new(&server).await;
+    f.write("install_logs/h.log.gz", "x");
+    f.write("install_logs/p.log", "x");
+    f.serve_artifacts(
+        &server,
+        200,
+        json!({"id": f.id, "artifacts": [
+            artifact_in("h.log.gz", "uploaded", "uploads"),
+            artifact_in("s.log.gz", "uploaded", "uploads"),
+        ]}),
+    )
+    .await;
+
+    let out = call(&f.session, "report_files", json!({})).await;
+
+    assert_eq!(out["files"][0]["name"], "h.log.gz");
+    assert_eq!(out["files"][0]["encoding"], "gzip");
+    assert_eq!(out["files"][0]["server"]["encoding"], "gzip");
+    assert!(out["files"][1].get("encoding").is_none(), "{out}");
+    assert_eq!(out["server_only"][0]["name"], "s.log.gz");
+    assert_eq!(out["server_only"][0]["encoding"], "gzip");
+}
+
 #[tokio::test]
 async fn files_covers_the_four_roots_and_only_regular_files() {
     let server = MockServer::start().await;

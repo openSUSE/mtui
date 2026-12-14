@@ -32,6 +32,7 @@ fuzzing = []
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
+flate2.workspace = true
 futures.workspace = true
 mtui-config.workspace = true
 mtui-datasources.workspace = true

@@ -525,6 +525,46 @@ async fn the_listing_names_the_path_each_file_is_read_from() {
     );
 }
 
+/// A packed log is listed with its encoding and read decoded by its plain
+/// name. Mutation caught: no marker in published_files, or no plain-name
+/// fallback.
+#[tokio::test]
+async fn a_packed_log_is_marked_and_read_by_its_plain_name() {
+    let server = MockServer::start().await;
+    serve_listing(
+        &server,
+        CLASSIC,
+        vec![
+            artifact("h1.log", "pipeline", Some("install_logs")),
+            artifact("h1.log.gz", "uploaded", Some("uploads")),
+        ],
+    )
+    .await;
+    let text = "zypper -n in foo\ndone\n";
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut enc, text.as_bytes()).unwrap();
+    serve(
+        &server,
+        &format!("/reports/{CLASSIC}/artifacts/uploads/h1.log.gz"),
+        ResponseTemplate::new(200).set_body_bytes(enc.finish().unwrap()),
+    )
+    .await;
+    let session = for_server(&server);
+
+    let out = call(&session, "published_files", json!({"rrid": CLASSIC})).await;
+    assert!(out["files"][0].get("encoding").is_none(), "{out}");
+    assert_eq!(out["files"][1]["encoding"], "gzip");
+
+    let read = call(
+        &session,
+        "published_file_read",
+        json!({"rrid": CLASSIC, "path": "install_logs/h1.log"}),
+    )
+    .await;
+    assert_eq!(read["content"], text);
+    assert_eq!(read["dir"], "uploads");
+}
+
 #[tokio::test]
 async fn an_empty_listing_is_an_empty_list() {
     let server = MockServer::start().await;

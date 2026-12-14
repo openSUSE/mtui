@@ -2268,6 +2268,9 @@ report, by name and server directory.
   same-named copy in `uploads` is read in place of the `install_logs` one, and
   a copy whose `dir` is missing or is not `build_checks`, `install_logs` or
   `uploads`, or whose name is not a plain file name, cannot be read on its own.
+- A gzip-packed file (`<name>.log.gz`, which `commit` and `export` write for
+  a `.log` over TeReGen's 16 MiB artifact cap) carries `"encoding": "gzip"`
+  in its `files` entry, its `server` object and its `server_only` entry.
 - A failed server listing (not found, still generating, unreachable) never
   fails the call: the local list is returned with `server_error` set.
 
@@ -2285,6 +2288,15 @@ Reads one of those files as text.
   (`0` disables the cap), cutting a line that crosses it. A capped read ends
   with a notice, and `total_lines` then counts only the lines read up to the
   cap; the size of the unread rest is unknown.
+- A file whose content starts with the gzip magic is read decompressed,
+  whatever its name, and the caps count decoded bytes. A gzip stream cut by
+  the ranged server fetch returns what it decoded, with the same notice; one
+  that ends early otherwise, a torn file, returns what it decoded with a
+  notice of its own.
+  `<name>.log` with no plain file is read from its packed `<name>.log.gz`;
+  locally a plain file wins. On the server, where an upload never deletes the
+  other name, the first directory listing either name is used, and the newer
+  copy by `at` when that directory lists both.
 - A file the report directory lacks is read from the server instead, and the
   result then carries `"source": "server"` (a local read has no `source` key).
   The listing decides where the file is: mtui takes the first of these server
@@ -2362,7 +2374,8 @@ return the loaded copy's.
   from, by the table under `report_file_read`; it is null when a same-named
   copy in a preferred directory answers every such path, the `dir` is missing
   or not one of `build_checks`, `install_logs` and `uploads`, or the name is not
-  a plain, printable file name. A failed listing is an error, never an empty list; whether
+  a plain, printable file name. A gzip-packed file also carries
+  `"encoding": "gzip"`. A failed listing is an error, never an empty list; whether
   a 404 here means no report is published is not established, so it is an
   error naming the 404.
 
@@ -2376,7 +2389,9 @@ return the loaded copy's.
   directories, the byte caps and the decoding are `report_file_read`'s: the
   fetch asks for one byte past `[mcp] max_input_bytes` and ends a cut read with
   the same notice, and `content` is cut so the whole result fits
-  `[mcp] max_output_bytes` with every other field kept.
+  `[mcp] max_output_bytes` with every other field kept. A gzip file is read
+  decompressed, and a `.log` path also finds its packed `.log.gz`, as
+  `report_file_read` finds it on the server.
 - Only a name the server's listing holds is fetched; any other path is refused
   after the listing and before any file request. A path with `.`, `..`, an
   empty or absolute component, or outside the readable set is refused before

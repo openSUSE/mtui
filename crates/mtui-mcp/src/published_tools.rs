@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::document_tools::{blocking, section_arg, uint_arg};
 use crate::report_files::{
     ListedDir, listed_dir, plain_file_name, read_bytes, readable_report_path, server_read_path,
+    with_encoding,
 };
 use crate::session::{CallScope, McpCommandError, McpSession, ScopeSlot, record_scope};
 use crate::slim::cap_output;
@@ -79,7 +80,8 @@ pub(crate) fn published_tool_descriptors() -> Vec<ToolDescriptor> {
              each with the `path` published_file_read reads it from: null when a same-named copy \
              in a preferred directory answers every such path, the `dir` is missing or not one of \
              `build_checks`, `install_logs` and `uploads`, or the name is not a plain, printable \
-             file name. A failed listing, a 404 included, is an error. {RRID_NOTE}"
+             file name. A gzip-packed `.gz` file carries `\"encoding\": \"gzip\"`. A failed \
+             listing, a 404 included, is an error. {RRID_NOTE}"
         ),
         input_schema: schema(vec![("rrid", rrid_prop())], &["rrid"]),
         read_only: true,
@@ -91,7 +93,9 @@ pub(crate) fn published_tool_descriptors() -> Vec<ToolDescriptor> {
              is a `path` published_files lists (`checkers.log`, or a file directly in \
              `build_checks/`, the install-log directory or `results/`); a name the listing does \
              not hold is refused. `offset`/`limit` page a 1-indexed line window, and the read is \
-             capped and decoded like report_file_read's. `content` is returned as stored: it may \
+             capped and decoded like report_file_read's: a gzip file is read decompressed, and a \
+             `.log` path also finds its packed `.log.gz`, the newer one when a directory lists \
+             both. `content` is returned as stored: it may \
              hold control characters. An empty file has `empty: true`. {RRID_NOTE}"
         ),
         input_schema: schema(
@@ -362,14 +366,17 @@ async fn published_files(reads: &Reads<'_>, config: &Config) -> Result<Value, Mc
             let path = (name == e.name && plain_file_name(&e.name))
                 .then(|| server_read_path(&e.name, e.dir.as_deref(), &listed, &config.install_logs))
                 .flatten();
-            json!({
-                "name": name,
-                "dir": e.dir.as_deref().map(field),
-                "path": path,
-                "origin": e.origin.as_str(),
-                "size": e.size,
-                "at": e.at,
-            })
+            with_encoding(
+                json!({
+                    "name": name,
+                    "dir": e.dir.as_deref().map(field),
+                    "path": path,
+                    "origin": e.origin.as_str(),
+                    "size": e.size,
+                    "at": e.at,
+                }),
+                &e.name,
+            )
         })
         .collect();
     Ok(json!({ "count": files.len(), "files": files }))
@@ -387,11 +394,9 @@ async fn published_file_read(
     let rrid = reads.rrid;
     let install_logs: &Path = &config.install_logs;
     let rel = readable_report_path(path, install_logs)?;
-    let name = rel.rsplit('/').next().unwrap_or(&rel).to_owned();
-
     let entries = listing(reads).await?;
-    let dir = match listed_dir(&rel, &entries, install_logs) {
-        ListedDir::Dir(dir) => dir,
+    let (dir, name) = match listed_dir(&rel, &entries, install_logs) {
+        ListedDir::Dir(dir, name) => (dir, name),
         ListedDir::Missing => {
             return Err(refuse(format!(
                 "TeReGen lists no file {} for {rrid}",
@@ -401,7 +406,7 @@ async fn published_file_read(
         ListedDir::NoDir => {
             return Err(refuse(format!(
                 "{} is listed without a directory; this TeReGen has no endpoint for a single file",
-                one_line(&name, Some(QUOTE_LIMIT))
+                one_line(rel.rsplit('/').next().unwrap_or(&rel), Some(QUOTE_LIMIT))
             )));
         }
     };
@@ -417,7 +422,7 @@ async fn published_file_read(
 
     let empty = bytes.is_empty();
     let window = (offset != 1 || limit.is_some()).then_some((offset, limit));
-    let read = blocking(move || read_bytes(&bytes, max_input, window)).await?;
+    let read = blocking(move || read_bytes(&bytes, max_input, window)).await??;
     let mut out = json!({ "path": rel, "dir": dir, "total_lines": read.line_count });
     if empty {
         out["empty"] = json!(true);
