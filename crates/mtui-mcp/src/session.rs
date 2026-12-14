@@ -8200,7 +8200,9 @@ mod tests {
     /// The budget covers the preamble too: a session mutex held by a live
     /// exclusive dispatch must not block `job_cancel`
     /// for that operation's whole duration.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    // Paused time: the grace and budget are tokio timers, so the bound below
+    // is exact rather than a wall-clock margin.
+    #[tokio::test(start_paused = true)]
     async fn forced_cancel_does_not_block_on_a_busy_session() {
         let alpha = MockConnection::new("host-alpha").with_run_delay(Duration::from_secs(600));
 
@@ -8218,7 +8220,7 @@ mod tests {
         let busy = sess.session().lock().await;
 
         let budget = Duration::from_millis(200);
-        let before = Instant::now();
+        let before = tokio::time::Instant::now();
         // Bounded so the failure reads as "job_cancel blocked" rather than as a
         // hung test.
         let msg = tokio::time::timeout(
@@ -8236,8 +8238,9 @@ mod tests {
             "a skipped release must say so: {msg}"
         );
         assert!(!msg.contains("unlocked:"), "nothing was unlocked: {msg}");
+        // Auto-advance fires the grace, then the budget: nothing else may wait.
         assert!(
-            elapsed < CANCEL_GRACE + budget + Duration::from_millis(700),
+            elapsed <= CANCEL_GRACE + budget + Duration::from_millis(5),
             "the preamble was outside the budget: {elapsed:?}"
         );
         assert!(still_locked(&alpha), "host-alpha's lock is gone after all");
