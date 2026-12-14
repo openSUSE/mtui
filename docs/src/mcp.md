@@ -290,13 +290,22 @@ The three lifecycle tools are always part of the `core` profile.
 - **`call_log`** (read-only) renders the session's in-memory log of its tool
   calls since the session opened, keyed per template: each entry's `tool`
   (capped, `"<unknown>"` for an unrecognised tool), `started` (RFC 3339 UTC),
-  `duration_ms`, `result_bytes` (`null` for a protocol error), `refused` (the
-  call was refused as `session busy` or `template busy` and never ran),
-  `outcome`, plus `job_id`; a background job also appends a terminal entry
-  (`"terminal": true`) with the whole job's duration. `fanout` marks a call
-  that addressed several templates. Without `template`, a per-tool summary of
-  every template (`calls`, errors and durations counting foreground entries
-  only, the `fanout` copy count, and background finishes under `jobs`); with
+  `duration_ms`, `queued_ms` (how long the call waited to hold the session's
+  locks: `0` when it never waited, its wait until refusal when refused),
+  `result_bytes` (`null` for a protocol error), `refused` (the call was refused
+  as `session busy` or `template busy` and never ran), `outcome`, plus
+  `job_id`; a background job also appends a terminal entry (`"terminal":
+  true`) with the whole job's duration and its worker's wait. `fanout` marks a
+  call that addressed several templates. Without `template`, a per-tool
+  summary of every template (`calls`, errors, durations and `queued_ms`
+  counting foreground entries only, the `fanout` copy count, and background
+  finishes under `jobs`). A template's `queued_ms` plus its `jobs.queued_ms`
+  is the time its calls lost to a busy session. Across templates there is no
+  exact total: a call over several templates is filed only as `fanout` copies,
+  each carrying the call's whole `queued_ms`, and no field joins the copies,
+  so summing every template's figures counts such a call once per template
+  (an upper bound) and summing the entries without `fanout` leaves it out (a
+  lower bound). `refused` stays the count of calls that gave up. With
   it, that template's calls oldest first in absolute `[offset, offset +
   limit)` position (`next_offset`, an absolute position, continues the page;
   a page starting past dropped entries carries `"gap": true`) or its summary with `summary`. `template: ""` shows the calls that resolved
@@ -445,6 +454,8 @@ end.
   claims and closing its hosts get 45 seconds each, so their exclusive hold
   can last up to 135 seconds, and every other call on the session waits with
   it.
+- How long each call waited for the session is its `call_log` entry's
+  `queued_ms`.
 - A call refused as `session busy` or `template busy` is counted in the
   `call_log` tool's `refused` count under the template it resolved to, or
   under `template: ""` when it resolved none: a call that names no template,

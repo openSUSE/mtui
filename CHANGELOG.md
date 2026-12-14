@@ -10,6 +10,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- MCP: every `call_log` entry carries `queued_ms`, how long the call waited
+  to hold the session's locks (`0` when it never waited, its wait until
+  refusal when refused); a job's terminal entry carries its worker's wait,
+  and the per-tool summary sums it for foreground calls and under `jobs`.
+  A template's `queued_ms` plus `jobs.queued_ms` is the time its calls lost
+  to a busy session; across templates only bounds exist, since a call over
+  several templates is filed as `fanout` copies that each carry its whole
+  wait: the sum over every template counts it per template, the sum over
+  entries without `fanout` not at all.
+  **MCP schema note:** output only; `call_log`'s description changes, its
+  input schema does not.
 - MCP: the `report_*` read and write tools return `revision`, a token of
   the loaded document's content (a `source: "uncommitted"` read, which
   returns the saved copy, carries none), and every `report_*` write accepts an

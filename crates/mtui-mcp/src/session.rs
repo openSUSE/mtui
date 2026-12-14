@@ -305,6 +305,7 @@ struct Stopped {
     unlock: CallScope,
     started: Instant,
     finished: Instant,
+    queued_ms: u64,
     /// The grace elapsed and the worker was aborted.
     forced: bool,
 }
@@ -376,6 +377,8 @@ struct Job {
     dispatched: Arc<ScopeSlot>,
     state: JobState,
     started: Instant,
+    /// The worker's [`Caller::queued`], read for its terminal entry.
+    queued: Arc<AtomicU64>,
     /// Freezes `elapsed_s` once terminal.
     finished: Option<Instant>,
     /// Captured stdout, on success or up to the failure.
@@ -1441,6 +1444,7 @@ impl McpSession {
         hosts: Option<Vec<String>>,
         started: Instant,
         finished: Instant,
+        queued_ms: u64,
         refused: bool,
     ) {
         let duration_ms = finished.saturating_duration_since(started).as_millis() as u64;
@@ -1454,6 +1458,7 @@ impl McpSession {
                 tool: crate::audit::cap_len(tool, crate::call_log::MAX_TOOL_NAME_LEN),
                 started_ms,
                 duration_ms,
+                queued_ms,
                 result_bytes: None,
                 refused,
                 outcome: outcome.as_str(),
@@ -2272,6 +2277,7 @@ impl McpSession {
             hosts,
             job.started,
             job.finished,
+            job.queued_ms,
             false,
         )
         .await;
@@ -2746,6 +2752,7 @@ impl McpSession {
     ) -> String {
         let cancel = CancellationToken::new();
         let dispatched = Arc::new(ScopeSlot::new());
+        let queued = Arc::new(AtomicU64::new(0));
         let job = Arc::new(StdMutex::new(Job {
             id: job_id.clone(),
             command: name.to_owned(),
@@ -2753,6 +2760,7 @@ impl McpSession {
             dispatched: Arc::clone(&dispatched),
             state: JobState::Running,
             started: Instant::now(),
+            queued: Arc::clone(&queued),
             finished: None,
             result: None,
             error: None,
@@ -2771,6 +2779,7 @@ impl McpSession {
             let caller = Caller {
                 tool: name.clone(),
                 job: Some(terminal_job_id.clone()),
+                queued,
             };
             // The worker is contained too: a panic outside the dispatch must
             // still settle the record, wake its waiters and free its slot.
@@ -2825,6 +2834,7 @@ impl McpSession {
                         ran_scope(&j.dispatched),
                         j.started,
                         j.finished.expect("just set"),
+                        j.queued.load(Ordering::Relaxed),
                         refused,
                     ))
                 } else {
@@ -2843,7 +2853,7 @@ impl McpSession {
                     None
                 }
             };
-            if let Some((state, command, scope, started, finished, refused)) = settled {
+            if let Some((state, command, scope, started, finished, queued_ms, refused)) = settled {
                 let outcome = if state == JobState::Done {
                     crate::audit::AuditOutcome::Ok
                 } else if panicked {
@@ -2861,6 +2871,7 @@ impl McpSession {
                         None,
                         started,
                         finished,
+                        queued_ms,
                         refused,
                     )
                     .await;
@@ -3168,6 +3179,7 @@ impl McpSession {
             None,
             stopped.started,
             stopped.finished,
+            stopped.queued_ms,
             false,
         )
         .await;
@@ -3189,7 +3201,7 @@ impl McpSession {
     ///
     /// The job's state when it was no longer running.
     async fn stop_job(&self, job: &StdMutex<Job>, grace: Duration) -> Result<Stopped, JobState> {
-        let (handle, token, command, scope, dispatched, started, finished) = {
+        let (handle, token, command, scope, dispatched, started, finished, queued) = {
             let mut j = lock_unpoisoned(job);
             if j.state != JobState::Running {
                 return Err(j.state);
@@ -3208,6 +3220,7 @@ impl McpSession {
                 Arc::clone(&j.dispatched),
                 j.started,
                 j.finished.expect("just set"),
+                Arc::clone(&j.queued),
             )
         };
         // Cooperative stage: signal the seam before touching the task.
@@ -3233,6 +3246,8 @@ impl McpSession {
             unlock: unlock_scope(&dispatched, &scope),
             started,
             finished,
+            // Read once the worker is gone, so a wait it was still in counts.
+            queued_ms: queued.load(Ordering::Relaxed),
             forced,
         })
     }
@@ -4135,6 +4150,7 @@ mod tests {
                 tool: "run".to_owned(),
                 started_ms: 0,
                 duration_ms: 1,
+                queued_ms: 0,
                 result_bytes: None,
                 refused: false,
                 outcome: "ok",
@@ -4163,6 +4179,7 @@ mod tests {
             tool: "run".to_owned(),
             started_ms: 0,
             duration_ms: 1,
+            queued_ms: 0,
             result_bytes: None,
             refused: false,
             outcome: "ok",
@@ -4216,6 +4233,7 @@ mod tests {
                 Some(Vec::new()),
                 now,
                 now,
+                0,
                 false,
             )
             .await;
@@ -4241,6 +4259,7 @@ mod tests {
             tool: tool.to_owned(),
             started_ms: 0,
             duration_ms: 1,
+            queued_ms: 0,
             result_bytes: None,
             refused: false,
             outcome: "ok",
@@ -4448,6 +4467,7 @@ mod tests {
         let holder = Caller {
             tool: "run".to_owned(),
             job: Some("7".to_owned()),
+            ..Default::default()
         }
         .scope(sess.scoped_lock(Some(RRID_A)))
         .await;
@@ -5054,6 +5074,7 @@ mod tests {
                 dispatched: Arc::default(),
                 state,
                 started: base,
+                queued: Arc::default(),
                 finished,
                 result: None,
                 error: None,
@@ -5110,6 +5131,7 @@ mod tests {
                         dispatched: Arc::default(),
                         state: JobState::Done,
                         started: Instant::now(),
+                        queued: Arc::default(),
                         finished: Some(Instant::now()),
                         result: None,
                         error: None,
@@ -5144,6 +5166,7 @@ mod tests {
                 dispatched: Arc::default(),
                 state: JobState::Done,
                 started: base,
+                queued: Arc::default(),
                 finished: Some(finished),
                 result: None,
                 error: None,
@@ -5198,6 +5221,7 @@ mod tests {
                     dispatched: Arc::default(),
                     state: JobState::Running,
                     started: Instant::now(),
+                    queued: Arc::default(),
                     finished: None,
                     result: None,
                     error: None,
@@ -5261,6 +5285,7 @@ mod tests {
                     dispatched: Arc::default(),
                     state: JobState::Running,
                     started: Instant::now(),
+                    queued: Arc::default(),
                     finished: None,
                     result: None,
                     error: None,
@@ -5314,6 +5339,7 @@ mod tests {
             dispatched: Arc::default(),
             state: JobState::Running,
             started: Instant::now(),
+            queued: Arc::default(),
             finished: None,
             result: None,
             error: None,
@@ -6026,6 +6052,7 @@ mod tests {
                 dispatched: Arc::default(),
                 state,
                 started: Instant::now(),
+                queued: Arc::default(),
                 finished: Some(Instant::now()),
                 result: None,
                 error: None,
@@ -6058,6 +6085,7 @@ mod tests {
             dispatched: Arc::default(),
             state: JobState::Cancelled,
             started: Instant::now(),
+            queued: Arc::default(),
             finished: Some(Instant::now()),
             result: None,
             error: None,
@@ -8254,6 +8282,7 @@ mod tests {
             dispatched: Arc::default(),
             state: JobState::Running,
             started: Instant::now(),
+            queued: Arc::default(),
             finished: None,
             result: None,
             error: None,
