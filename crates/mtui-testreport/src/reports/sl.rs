@@ -7,6 +7,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use mtui_config::options::Config;
+use mtui_datasources::HttpClient;
 use mtui_datasources::error::GiteaError;
 use mtui_datasources::gitea::Gitea;
 use mtui_hosts::{RepoOp, SetRepo, Target};
@@ -58,14 +59,24 @@ impl TestReport for SlReport {
         Some(self)
     }
 
-    async fn check_hash(&self) -> HashCheck {
+    async fn check_hash(&self, http: &HttpClient) -> HashCheck {
         let old = self.base.giteacohash.clone().unwrap_or_default();
         let giteaprapi = self.base.giteaprapi.clone().unwrap_or_default();
-        let gitea = match Gitea::new(&self.base.config, &giteaprapi, None) {
+        let config = &self.base.config;
+        // A missing token is a distinct, actionable failure; anything else
+        // failing to build the client is a failed call.
+        if config.gitea_token.is_empty() {
+            return HashCheck::MissingToken;
+        }
+        let gitea = match Gitea::with_client(
+            http.clone(),
+            config.gitea_token.clone(),
+            config.session_user.clone(),
+            &giteaprapi,
+            &config.gitea_url,
+            None,
+        ) {
             Ok(g) => g,
-            // A missing token is a distinct, actionable failure; anything else
-            // failing to build the client is a failed call.
-            Err(GiteaError::MissingToken) => return HashCheck::MissingToken,
             Err(e) => {
                 debug!(error = %e, "check_hash: could not build Gitea client");
                 return HashCheck::Failed(e.to_string());

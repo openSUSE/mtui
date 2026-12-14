@@ -8,7 +8,7 @@ use clap::{Arg, ArgAction, ArgMatches};
 use mtui_datasources::obs::gates_on_report_document;
 use mtui_datasources::obs::qam::OpenReview;
 use mtui_datasources::teregen::{Decision, DocumentFetch, TeregenV2, VerdictRefusal, verdict_gate};
-use mtui_datasources::{Gitea, GiteaError, Osc, Slack, is_ack_reaction, is_commit_id};
+use mtui_datasources::{Gitea, GiteaError, HttpClient, Osc, Slack, is_ack_reaction, is_commit_id};
 use mtui_testreport::{HashCheck, collect_artifacts};
 use mtui_types::report_document::check::{Finding, FindingSeverity, check};
 use mtui_types::report_document::{ReportDocument, Req, policy};
@@ -17,7 +17,7 @@ use mtui_types::{RequestReviewID, Workflow};
 
 use crate::command::{Command, Scope};
 use crate::commands::apicall::{
-    approve_content_check, gitea_client, is_gitea_workflow, obs_failure, osc_client,
+    approve_content_check, gitea_client_and_http, is_gitea_workflow, obs_failure, osc_client,
     require_committed_report, require_gitea_verdict_checked, slow_answer_note, teregen_reader,
     teregen_v2_writer,
 };
@@ -170,9 +170,10 @@ impl Command for Approve {
         }
         slack_review_gate(session, &rrid).await?;
         let backend = if is_gitea_workflow(session) {
-            let gitea = gitea_client(session)?;
+            let (gitea, http) = gitea_client_and_http(session)?;
             let head = hash_gate(
                 session,
+                &http,
                 args.get_one::<String>("accept_head").map(String::as_str),
             )
             .await?;
@@ -704,10 +705,11 @@ fn message_mentions_rrid(text: &str, rrid: &str) -> bool {
 /// stand in for the head.
 async fn hash_gate(
     session: &mut Session,
+    http: &HttpClient,
     accept_head: Option<&str>,
 ) -> Result<Option<String>, CommandError> {
     let accept_head = accept_head.map(str::trim);
-    match session.metadata().check_hash().await {
+    match session.metadata().check_hash(http).await {
         HashCheck::Ok => {
             // A match means the live head is the recorded hash.
             let head = session
@@ -790,6 +792,10 @@ async fn hash_gate(
 mod tests {
     use super::*;
     use crate::commands::testkit::{empty_session, matches, session_with_hosts};
+
+    fn http() -> HttpClient {
+        HttpClient::new(mtui_datasources::VerifyPolicy::Default(true)).unwrap()
+    }
 
     const NEW: &str = "89abcdef0123456789abcdef0123456789abcdef";
     const MOVED: &str = "fedcba9876543210fedcba9876543210fedcba98";
@@ -1317,7 +1323,7 @@ mod tests {
         fn update_repos_parser(&self) -> HashMap<mtui_types::SystemProduct, String> {
             HashMap::new()
         }
-        async fn check_hash(&self) -> HashCheck {
+        async fn check_hash(&self, _http: &mtui_datasources::HttpClient) -> HashCheck {
             self.verdict.clone()
         }
     }
@@ -2025,10 +2031,12 @@ mod tests {
             };
             let (mut session, _tmp) = gitea_session(verdict, &server.uri(), &teregen);
 
-            hash_gate(&mut session, Some(" abcdef0123\n"))
+            hash_gate(&mut session, &http(), Some(" abcdef0123\n"))
                 .await
                 .unwrap();
-            let err = hash_gate(&mut session, Some("abcdef")).await.unwrap_err();
+            let err = hash_gate(&mut session, &http(), Some("abcdef"))
+                .await
+                .unwrap_err();
 
             assert!(err.to_string().contains("not abcdef;"), "{err}");
         }
@@ -2050,7 +2058,9 @@ mod tests {
                 session.templates.add(Box::new(report));
                 assert!(session.activate(ID).is_active());
 
-                let err = hash_gate(&mut session, accept_head).await.unwrap_err();
+                let err = hash_gate(&mut session, &http(), accept_head)
+                    .await
+                    .unwrap_err();
 
                 assert_eq!(
                     err.to_string(),
@@ -2097,7 +2107,9 @@ mod tests {
                 &teregen,
             );
 
-            let err = hash_gate(&mut session, Some(NEW)).await.unwrap_err();
+            let err = hash_gate(&mut session, &http(), Some(NEW))
+                .await
+                .unwrap_err();
 
             assert!(err.to_string().contains("boom"), "{err}");
         }

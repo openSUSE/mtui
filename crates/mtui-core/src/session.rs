@@ -1506,6 +1506,7 @@ impl Session {
                 prompter: self.prompter.as_ref(),
                 force_continue,
                 cancel: self.cancel_token(),
+                http: self.http_client().ok(),
             },
         )
         .await?;

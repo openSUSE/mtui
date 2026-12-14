@@ -127,6 +127,14 @@ fn user_override(args: &ArgMatches) -> Option<String> {
 /// [`HttpClient`](mtui_datasources::HttpClient) via [`Gitea::with_client`],
 /// while preserving [`Gitea::new`]'s empty-token guard.
 pub(crate) fn gitea_client(session: &Session) -> Result<Gitea, CommandError> {
+    gitea_client_and_http(session).map(|(gitea, _)| gitea)
+}
+
+/// [`gitea_client`] plus the session [`HttpClient`](mtui_datasources::HttpClient)
+/// it was built over, for a caller making further requests of its own.
+pub(crate) fn gitea_client_and_http(
+    session: &Session,
+) -> Result<(Gitea, mtui_datasources::HttpClient), CommandError> {
     let apiurl = session
         .metadata()
         .giteaprapi()
@@ -141,15 +149,16 @@ pub(crate) fn gitea_client(session: &Session) -> Result<Gitea, CommandError> {
     let http = session
         .http_client()
         .map_err(|e| CommandError::Other(format!("could not build Gitea client: {e}")))?;
-    Gitea::with_client(
-        http,
+    let gitea = Gitea::with_client(
+        http.clone(),
         session.config.gitea_token.clone(),
         session.config.session_user.clone(),
         &apiurl,
         &session.config.gitea_url,
         None,
     )
-    .map_err(|e| CommandError::Other(format!("could not build Gitea client: {e}")))
+    .map_err(|e| CommandError::Other(format!("could not build Gitea client: {e}")))?;
+    Ok((gitea, http))
 }
 
 /// The native OBS backend for `rrid` over the session-scoped

@@ -55,7 +55,7 @@ fn update_repos_parser_empty_when_no_repositories() {
 async fn check_hash_always_true() {
     let mut r = PiReport::new(config());
     r.base_mut().rrid = Some(rrid("SUSE:PI:42:99"));
-    assert_eq!(r.check_hash().await, HashCheck::Ok);
+    assert_eq!(r.check_hash(&http()).await, HashCheck::Ok);
 }
 
 // --- set_repo (SetRepo impl -> RepoManager::run_zypper) ---------------------
@@ -124,4 +124,8 @@ async fn set_repo_remove_uses_rr() {
         "expected `zypper -n rr <url>`, got {:?}",
         handle.commands()
     );
+}
+
+fn http() -> mtui_datasources::HttpClient {
+    mtui_datasources::HttpClient::new(mtui_datasources::VerifyPolicy::Default(true)).unwrap()
 }

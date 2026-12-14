@@ -154,7 +154,7 @@ impl TestReport for FakeReport {
     fn update_repos_parser(&self) -> HashMap<SystemProduct, String> {
         HashMap::new()
     }
-    async fn check_hash(&self) -> HashCheck {
+    async fn check_hash(&self, _http: &mtui_datasources::HttpClient) -> HashCheck {
         HashCheck::Ok
     }
 }
