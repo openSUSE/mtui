@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use async_trait::async_trait;
@@ -70,32 +70,62 @@ impl Clock for SystemClock {
     }
 }
 
-/// [`Fetcher`] backed by the shared [`HttpClient`], whose TLS posture is fixed
-/// at build time from the effective [`VerifyPolicy`].
+/// [`Fetcher`] backed by an [`HttpClient`], either the caller's or one built
+/// from a [`VerifyPolicy`] on the first download, so a fresh cache builds none.
 #[derive(Debug)]
 pub struct HttpFetcher {
-    client: HttpClient,
+    client: FetchClient,
+}
+
+#[derive(Debug)]
+enum FetchClient {
+    Shared(HttpClient),
+    OnDemand {
+        verify: VerifyPolicy,
+        built: OnceLock<HttpClient>,
+    },
 }
 
 impl HttpFetcher {
-    /// Build a fetcher whose client verifies TLS per `verify`.
-    ///
+    fn shared(client: HttpClient) -> Self {
+        Self {
+            client: FetchClient::Shared(client),
+        }
+    }
+
+    fn on_demand(verify: VerifyPolicy) -> Self {
+        Self {
+            client: FetchClient::OnDemand {
+                verify,
+                built: OnceLock::new(),
+            },
+        }
+    }
+
     /// # Errors
     /// Returns [`RefhostError`] wrapping any client-build failure (e.g. an
     /// unreadable CA bundle).
-    fn new(verify: VerifyPolicy) -> Result<Self, RefhostError> {
-        let client = HttpClient::new(verify).map_err(|e| RefhostError::Io {
-            path: "<http client>".to_string(),
-            source: std::io::Error::other(e.to_string()),
-        })?;
-        Ok(Self { client })
+    fn client(&self) -> Result<&HttpClient, RefhostError> {
+        match &self.client {
+            FetchClient::Shared(client) => Ok(client),
+            FetchClient::OnDemand { verify, built } => {
+                if let Some(client) = built.get() {
+                    return Ok(client);
+                }
+                let client = HttpClient::new(verify.clone()).map_err(|e| RefhostError::Io {
+                    path: "<http client>".to_string(),
+                    source: std::io::Error::other(e.to_string()),
+                })?;
+                Ok(built.get_or_init(|| client))
+            }
+        }
     }
 }
 
 #[async_trait]
 impl Fetcher for HttpFetcher {
     async fn fetch(&self, uri: &str) -> Result<Vec<u8>, RefhostError> {
-        self.client
+        self.client()?
             .get_bytes(uri)
             .await
             .map_err(|e| RefhostError::Io {
@@ -304,17 +334,28 @@ pub struct RefhostsFactory {
 impl RefhostsFactory {
     /// The production factory, caching the https download at `cache_path`.
     ///
-    /// # Errors
-    /// Returns [`RefhostError`] if the HTTPS fetcher's client cannot be built
-    /// (e.g. an unreadable configured CA bundle).
-    pub fn production(cache_path: PathBuf, verify: VerifyPolicy) -> Result<Self, RefhostError> {
-        Ok(Self {
+    /// The download's client is built from `verify` only when a download is
+    /// needed, so an unusable posture costs nothing while the cache is fresh.
+    #[must_use]
+    pub fn production(cache_path: PathBuf, verify: VerifyPolicy) -> Self {
+        Self::with_fetcher(cache_path, HttpFetcher::on_demand(verify))
+    }
+
+    /// As [`production`](Self::production), downloading over `http` so its
+    /// connection pool is shared with the caller's other requests.
+    #[must_use]
+    pub fn production_with_client(cache_path: PathBuf, http: HttpClient) -> Self {
+        Self::with_fetcher(cache_path, HttpFetcher::shared(http))
+    }
+
+    fn with_fetcher(cache_path: PathBuf, fetcher: HttpFetcher) -> Self {
+        Self {
             https: HttpsResolver {
                 clock: Box::new(SystemClock),
-                fetcher: Box::new(HttpFetcher::new(verify)?),
+                fetcher: Box::new(fetcher),
                 cache_path,
             },
-        })
+        }
     }
 
     /// Try each configured resolver in order; return the first success.
@@ -485,7 +526,7 @@ default:
 
     #[tokio::test]
     async fn a_failed_download_does_not_echo_the_uri_userinfo() {
-        let fetcher = HttpFetcher::new(VerifyPolicy::Default(true)).unwrap();
+        let fetcher = HttpFetcher::on_demand(VerifyPolicy::Default(true));
         let err = fetcher
             .fetch("http://bot:s3cret@127.0.0.1:1/refhosts.yml")
             .await

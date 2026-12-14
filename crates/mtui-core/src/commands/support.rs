@@ -1230,21 +1230,31 @@ pub(crate) fn ssh_target(config: &mtui_config::Config, name: &str) -> mtui_hosts
     )
 }
 
+/// The refhosts inventory factory, downloading over the session's pooled
+/// `http` when there is one.
+pub(crate) fn refhosts_factory(
+    config: &mtui_config::Config,
+    http: Option<mtui_datasources::HttpClient>,
+) -> mtui_datasources::refhost::RefhostsFactory {
+    use mtui_datasources::http::VerifyPolicy;
+    use mtui_datasources::refhost::RefhostsFactory;
+    let cache = config.refhosts_path.clone();
+    match http {
+        Some(http) => RefhostsFactory::production_with_client(cache, http),
+        None => RefhostsFactory::production(cache, VerifyPolicy::from_config(&config.ssl_verify)),
+    }
+}
+
 /// The refhost inventory, resolved through the configured resolvers.
 ///
 /// # Errors
-/// [`CommandError::Other`] when the resolver cannot be built or resolve.
+/// [`CommandError::Other`] when the resolvers all fail.
 pub(crate) async fn resolve_inventory(
     config: &mtui_config::Config,
+    http: Option<mtui_datasources::HttpClient>,
 ) -> Result<mtui_datasources::Refhosts, CommandError> {
-    use mtui_datasources::http::VerifyPolicy;
-    use mtui_datasources::refhost::{RefhostsFactory, ResolveConfig};
-    let factory = RefhostsFactory::production(
-        config.refhosts_path.clone(),
-        VerifyPolicy::from_config(&config.ssl_verify),
-    )
-    .map_err(|e| CommandError::Other(format!("refhosts resolver init failed: {e}")))?;
-    factory
+    use mtui_datasources::refhost::ResolveConfig;
+    refhosts_factory(config, http)
         .resolve(ResolveConfig {
             refhosts_resolvers: &config.refhosts_resolvers,
             refhosts_path: &config.refhosts_path,

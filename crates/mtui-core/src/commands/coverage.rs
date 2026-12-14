@@ -5,13 +5,12 @@ use std::collections::HashSet;
 use async_trait::async_trait;
 use clap::ArgMatches;
 use mtui_config::Config;
-use mtui_datasources::http::VerifyPolicy;
-use mtui_datasources::refhost::{Attributes, RefhostsFactory, ResolveConfig};
-use mtui_datasources::{RefhostError, Refhosts};
+use mtui_datasources::refhost::{Attributes, ResolveConfig};
+use mtui_datasources::{HttpClient, RefhostError, Refhosts};
 use mtui_types::enums::Workflow;
 use mtui_types::report_document::{InstallCheck, PlatformRef, ReportDocument, TestPlatform};
 
-use super::support::one_line;
+use super::support::{one_line, refhosts_factory};
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
 use crate::session::{Session, match_slots};
@@ -352,18 +351,18 @@ fn render(
 }
 
 /// The refhosts inventory, resolved as `list_refhosts` does.
-async fn resolve_inventory(config: &Config) -> Result<Refhosts, RefhostError> {
-    RefhostsFactory::production(
-        config.refhosts_path.clone(),
-        VerifyPolicy::from_config(&config.ssl_verify),
-    )?
-    .resolve(ResolveConfig {
-        refhosts_resolvers: &config.refhosts_resolvers,
-        refhosts_path: &config.refhosts_path,
-        refhosts_https_uri: &config.refhosts_https_uri,
-        refhosts_https_expiration: config.refhosts_https_expiration,
-    })
-    .await
+async fn resolve_inventory(
+    config: &Config,
+    http: Option<HttpClient>,
+) -> Result<Refhosts, RefhostError> {
+    refhosts_factory(config, http)
+        .resolve(ResolveConfig {
+            refhosts_resolvers: &config.refhosts_resolvers,
+            refhosts_path: &config.refhosts_path,
+            refhosts_https_uri: &config.refhosts_https_uri,
+            refhosts_https_expiration: config.refhosts_https_expiration,
+        })
+        .await
 }
 
 #[async_trait]
@@ -393,7 +392,7 @@ impl Command for Coverage {
         }
         let workflow = session.metadata().workflow();
         let config = session.config.clone();
-        let inventory = resolve_inventory(&config).await;
+        let inventory = resolve_inventory(&config, session.http_client().ok()).await;
         // An empty store (an empty file, or every row dropped as malformed)
         // would excuse every slot as `no-refhost`.
         let (store, error) = match &inventory {

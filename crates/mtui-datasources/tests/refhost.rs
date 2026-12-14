@@ -71,3 +71,102 @@ fn malformed_document_is_parse_error() {
     let err = Refhosts::from_path(&path).unwrap_err();
     assert!(matches!(err, RefhostError::Parse(_)));
 }
+
+mod production_factory {
+    use std::path::Path;
+
+    use mtui_config::SslVerify;
+    use mtui_datasources::Refhosts;
+    use mtui_datasources::error::RefhostError;
+    use mtui_datasources::http::{HttpClient, VerifyPolicy};
+    use mtui_datasources::refhost::{RefhostsFactory, ResolveConfig};
+
+    use crate::keepalive_host::{counting_host, warm_pool};
+
+    const HOSTS: &str = "\
+default:
+  - name: host.example.com
+    arch: x86_64
+    product:
+      name: sles
+      version:
+        major: 15
+        minor: 5
+";
+
+    async fn resolve_https(
+        factory: RefhostsFactory,
+        cache: &Path,
+        uri: &str,
+    ) -> Result<Refhosts, RefhostError> {
+        factory
+            .resolve(ResolveConfig {
+                refhosts_resolvers: "https",
+                refhosts_path: cache,
+                refhosts_https_uri: uri,
+                refhosts_https_expiration: 3600,
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn production_with_client_reuses_the_pool() {
+        let host = counting_host(HOSTS).await;
+        let http = HttpClient::new(VerifyPolicy::Default(true)).unwrap();
+        warm_pool(&http, &host).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("refhosts.yml");
+
+        let store = resolve_https(
+            RefhostsFactory::production_with_client(cache.clone(), http),
+            &cache,
+            &format!("{}/refhosts.yml", host.base),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(store.hosts().len(), 1);
+        assert_eq!(host.accepts(), 1, "the download opened its own connection");
+    }
+
+    #[tokio::test]
+    async fn a_fresh_disk_cache_builds_no_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("refhosts.yml");
+        std::fs::write(&cache, HOSTS).unwrap();
+        let verify =
+            VerifyPolicy::from_config(&SslVerify::CaBundle("/nonexistent/mtui-ca.pem".into()));
+        assert!(
+            HttpClient::new(verify.clone()).is_err(),
+            "premise gone: the fixture posture builds a client"
+        );
+
+        let store = resolve_https(
+            RefhostsFactory::production(cache.clone(), verify),
+            &cache,
+            "https://unused.invalid/refhosts.yml",
+        )
+        .await
+        .expect("a fresh cache needs no download");
+
+        assert_eq!(store.hosts().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stale_cache_with_an_unbuildable_posture_fails_the_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("missing.yml");
+        let verify =
+            VerifyPolicy::from_config(&SslVerify::CaBundle("/nonexistent/mtui-ca.pem".into()));
+
+        let err = resolve_https(
+            RefhostsFactory::production(cache.clone(), verify),
+            &cache,
+            "https://unused.invalid/refhosts.yml",
+        )
+        .await
+        .expect_err("no cache and no usable client");
+
+        assert!(matches!(err, RefhostError::ResolveFailed));
+    }
+}

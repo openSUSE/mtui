@@ -1051,6 +1051,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- With `ssl_verify` set to a CA bundle path that cannot be read, host
+  selection, `list_refhosts`, `coverage` and `hosts_unlock` still resolve
+  the refhosts inventory from the local `refhosts.path` file or a fresh
+  download cache; only a download that is actually needed fails. A failed
+  resolve is now always reported as `refhosts resolve failed: ...` (it was
+  `refhosts resolver init failed: <CA error>` for this case); the cause is
+  in the log.
 - Uploads (`put` in the REPL and the MCP `put` tool) no longer fail on SFTP
   servers that advertise a maximum write or packet length below what a
   32 KiB write needs: writes now fit the advertised limits.
