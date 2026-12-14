@@ -54,12 +54,11 @@ impl Queue {
         }
     }
 
-    /// The RRID kind whose review id is a pull request number of this queue;
-    /// `None`: no kind names the kernel queue's pull requests yet.
+    /// The RRID kind whose review id is a pull request number of this queue.
     const fn kind(self) -> Option<RequestKind> {
         match self {
             Self::Slfo => Some(RequestKind::Slfo),
-            Self::Kernel => None,
+            Self::Kernel => Some(RequestKind::SlfoKernel),
         }
     }
 
@@ -690,19 +689,23 @@ mod tests {
     }
 
     /// Pull request numbers are per repository: an SLFO row's number is
-    /// tracked in the SLFO queue only, and another kind's row is not tracked
-    /// in it.
+    /// tracked in the SLFO queue only, an SLFO_Kernel row's in the kernel
+    /// queue only, and another kind's row in neither.
     #[test]
     fn a_review_id_is_tracked_only_in_its_own_queue() {
         let rows = [
             json!({"id": "SUSE:SLFO:1.2:12"}),
-            json!({"id": "SUSE:Maintenance:1:13"}),
+            json!({"id": "SUSE:SLFO_Kernel:1.0:13"}),
+            json!({"id": "SUSE:Maintenance:1:14"}),
         ];
         assert_eq!(
             tracked_numbers(&rows, Queue::Slfo),
             [12].into_iter().collect()
         );
-        assert!(!tracked_numbers(&rows, Queue::Kernel).contains(&12));
+        assert_eq!(
+            tracked_numbers(&rows, Queue::Kernel),
+            [13].into_iter().collect()
+        );
     }
 
     #[test]

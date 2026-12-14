@@ -531,7 +531,8 @@ row, four rows at a time — and adds its `owner`, `gate`, `since`, `created` an
   lists that repository's open pull requests the same way, as a second list
   under `Untracked (kernel)` with its own `untracked kernel list` line, after
   the first. Pull request numbers are per repository, so an SLFO row never
-  keeps a kernel pull request of the same number out of it. TeReGen's testing
+  keeps a kernel pull request of the same number out of it; a
+  `SUSE:SLFO_Kernel` row keeps its own. TeReGen's testing
   list is read once for both lists; a kernel listing that fails, or a cancel
   before it, is reported like the first list's. Without the setting the text
   listing does not mention it.
