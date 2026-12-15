@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use mtui_types::hostlog::CommandLog;
-use mtui_types::package_set::PackageSet;
+use mtui_types::package_set::{PackageDiff, PackageSet};
 
 use super::Target;
 use super::removal::default_snapshot_path;
@@ -150,27 +150,29 @@ impl Target {
 
     /// Compares the host's packages with its baseline and appends the result
     /// to the host log as a [`PACKAGE_DIFF_COMMAND`] entry: exit 0 with the
-    /// diff, or exit 1 with why there is none.
-    pub async fn package_diff(&mut self) {
+    /// diff, or exit 1 with why there is none. Returns the diff, or that why.
+    pub async fn package_diff(&mut self) -> Result<PackageDiff, String> {
         let started = std::time::SystemTime::now();
         let at = tokio::time::Instant::now();
-        let (exit, text) = match self.package_baseline.clone() {
-            None => (
-                1,
-                "no package baseline: none was recorded at connect\n".to_owned(),
-            ),
-            Some(PackageBaseline::Unavailable(why)) => (1, format!("no package baseline: {why}\n")),
+        let outcome = match self.package_baseline.clone() {
+            None => Err("no package baseline: none was recorded at connect".to_owned()),
+            Some(PackageBaseline::Unavailable(why)) => Err(format!("no package baseline: {why}")),
             Some(PackageBaseline::Recorded { root, set }) => {
                 match self.read_package_set(root).await {
-                    Ok(now) => (0, set.diff(&now).render(root.note())),
-                    Err(why) => (1, format!("the current package set was not read: {why}\n")),
+                    Ok(now) => Ok((set.diff(&now), root)),
+                    Err(why) => Err(format!("the current package set was not read: {why}")),
                 }
             }
+        };
+        let (exit, text) = match &outcome {
+            Ok((diff, root)) => (0, diff.render(root.note())),
+            Err(why) => (1, format!("{why}\n")),
         };
         let runtime = i64::try_from(at.elapsed().as_secs()).unwrap_or(i64::MAX);
         self.out.push(
             CommandLog::new(PACKAGE_DIFF_COMMAND, text, "", exit, runtime).with_started(started),
         );
+        outcome.map(|(diff, _)| diff)
     }
 }
 
@@ -210,7 +212,7 @@ mod tests {
         t.record_package_baseline().await;
         assert!(t.out().is_empty(), "the baseline read was logged");
 
-        t.package_diff().await;
+        let _ = t.package_diff().await;
 
         assert_eq!(
             conn.commands(),
@@ -238,7 +240,7 @@ mod tests {
                 "the listing did not run to its end".to_owned()
             ))
         );
-        t.package_diff().await;
+        let _ = t.package_diff().await;
         assert_eq!(last(&t).exitcode, 1);
         assert_eq!(
             last(&t).stdout,
@@ -315,7 +317,7 @@ mod tests {
         let conn = MockConnection::new("h");
         let mut t = enabled_with(conn);
         t.record_package_baseline().await;
-        t.package_diff().await;
+        let _ = t.package_diff().await;
         assert_eq!(last(&t).exitcode, 1, "{:?}", last(&t));
         assert!(
             last(&t).stdout.starts_with("no package baseline:"),
@@ -329,7 +331,7 @@ mod tests {
         let (mut t, conn) = host(complete("a 0:1-1 x86_64\n"), complete("a 0:1-2 x86_64\n"));
         t.record_package_baseline().await;
         t.record_package_baseline().await;
-        t.package_diff().await;
+        let _ = t.package_diff().await;
         assert_eq!(conn.commands().len(), 2, "{:?}", conn.commands());
         assert_eq!(
             last(&t).stdout,
@@ -341,7 +343,7 @@ mod tests {
     async fn a_failed_current_read_is_reported() {
         let (mut t, _) = host(complete("a 0:1-1 x86_64\n"), listing(""));
         t.record_package_baseline().await;
-        t.package_diff().await;
+        let _ = t.package_diff().await;
         assert_eq!(last(&t).exitcode, 1);
         assert_eq!(
             last(&t).stdout,
@@ -352,7 +354,7 @@ mod tests {
     #[tokio::test]
     async fn no_record_names_the_missing_baseline() {
         let mut t = enabled_with(MockConnection::new("h"));
-        t.package_diff().await;
+        let _ = t.package_diff().await;
         assert_eq!(last(&t).exitcode, 1);
         assert_eq!(
             last(&t).stdout,
@@ -415,7 +417,7 @@ mod tests {
             "{:?}",
             t.package_baseline()
         );
-        t.package_diff().await;
+        let _ = t.package_diff().await;
         assert_eq!(
             t.lastout(),
             format!(

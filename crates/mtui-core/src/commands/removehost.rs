@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 
 use super::support::{
-    Removal, add_hosts_arg, host_completion, host_op_budget, leftover_notices, select_hosts,
-    update_left_guard,
+    Removal, add_hosts_arg, host_completion, host_op_budget, leftover_notices,
+    package_diff_notices, select_hosts, update_left_guard,
 };
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
@@ -30,7 +30,9 @@ use crate::session::Session;
 /// torn down, while an update this session applied, or packages its `prepare`
 /// ran for, are not rolled back on a selected host. The reply warns about
 /// anything this session left on a removed host (see
-/// [`HostLeftovers`](mtui_hosts::HostLeftovers)).
+/// [`HostLeftovers`](mtui_hosts::HostLeftovers)), and about each enabled host
+/// whose packages changed since connect or could not be compared; that
+/// comparison is written to the host's log first, as `package_diff` does.
 pub struct RemoveHost;
 
 #[async_trait]
@@ -79,6 +81,8 @@ impl Command for RemoveHost {
         // Best-effort: the target is being dropped anyway, so the budget only
         // bounds how long a dead peer can hold the session.
         let budget = host_op_budget();
+        // Before the close, so the entry lands in the log retained below.
+        let diffs = doomed.package_diff_since_connect(budget).await;
         // Caller-owned, so hosts that finished before the budget expired are
         // still attributed once the fan-out future is dropped.
         let collected = std::sync::Mutex::new(BTreeMap::new());
@@ -109,7 +113,8 @@ impl Command for RemoveHost {
         if let Some(rrid) = session.templates.active_rrid() {
             session.retain_detached_logs(rrid, &doomed);
         }
-        let notices = leftover_notices(&doomed.leftovers());
+        let mut notices = leftover_notices(&doomed.leftovers());
+        notices.extend(package_diff_notices(&diffs));
         drop(doomed);
         *session.targets_mut() = rest;
 
@@ -505,6 +510,117 @@ mod tests {
         let (mut session, _buf) = session_with_targets("SUSE:Maintenance:1:1", vec![t]);
         remove_all(&mut session).await;
         assert!(session.targets().is_empty());
+    }
+
+    const A1: &str = "a 0:1-1 x86_64\n";
+    const A2_C1: &str = "a 0:1-2 x86_64\nc 0:1-1 noarch\n";
+
+    /// Catches a removal that skips the comparison (no warning, one listing) or
+    /// runs it after the close (the listing follows the lock's release).
+    #[tokio::test]
+    async fn a_changed_host_is_diffed_into_its_log_and_named() {
+        use mtui_hosts::{MockEvent, MockSftpOp, TARGET_LOCK_PATH};
+
+        let (mut t, conn) = testkit::baselined("h1", A1, A2_C1).await;
+        t.lock("").await.expect("operation lock taken");
+        let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", vec![t]);
+        remove_all(&mut session).await;
+        assert_eq!(
+            buf.contents(),
+            "Removed h1\nwarning: h1: packages changed since mtui connected it: added 1, \
+             removed 0, changed 1\n"
+        );
+        assert_eq!(testkit::listings(&conn), 2);
+        let events = conn.events();
+        let at = |hit: &dyn Fn(&MockEvent) -> bool| events.iter().rposition(hit);
+        let listed = at(&|e| matches!(e, MockEvent::Command(c) if c.contains("rpm")));
+        let released = at(
+            &|e| matches!(e, MockEvent::Sftp(MockSftpOp::Remove(p)) if p.as_path() == std::path::Path::new(TARGET_LOCK_PATH)),
+        );
+        assert!(
+            listed.zip(released).is_some_and(|(l, r)| l < r),
+            "{events:?}"
+        );
+        let (_, log) = session
+            .detached_window("SUSE:Maintenance:1:1", "h1", 0, usize::MAX)
+            .expect("the log is retained");
+        let entry = log.last().expect("an entry");
+        assert_eq!(
+            entry.command,
+            mtui_hosts::target::package_set::PACKAGE_DIFF_COMMAND
+        );
+        assert_eq!(entry.exitcode, 0);
+        assert!(entry.stdout.starts_with("added 1, removed 0, changed 1\n"));
+    }
+
+    /// Catches a warning printed whatever the diff holds.
+    #[tokio::test]
+    async fn an_unchanged_host_is_diffed_without_a_warning() {
+        let (t, conn) = testkit::baselined("h1", A1, A1).await;
+        let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", vec![t]);
+        remove_all(&mut session).await;
+        assert_eq!(buf.contents(), "Removed h1\n");
+        assert_eq!(testkit::listings(&conn), 2);
+        let (_, log) = session
+            .detached_window("SUSE:Maintenance:1:1", "h1", 0, usize::MAX)
+            .expect("the log is retained");
+        assert_eq!(log.last().unwrap().stdout, "no package changes\n");
+    }
+
+    /// Catches a failed comparison that refuses the removal, or one that
+    /// passes silently as an empty diff.
+    #[tokio::test]
+    async fn a_host_that_could_not_be_compared_is_named_and_removed() {
+        let (no_baseline, _) = testkit::baselined("h1", "", A1).await;
+        let (unread, _) = testkit::baselined("h2", A1, "a 0:1-1\n").await;
+        let (mut session, buf) =
+            session_with_targets("SUSE:Maintenance:1:1", vec![no_baseline, unread]);
+        remove_all(&mut session).await;
+        assert!(session.targets().is_empty());
+        assert_eq!(
+            buf.contents(),
+            "Removed h1, h2\n\
+             warning: h1: packages not compared with those at connect: no package baseline: \
+             the listing named no package\n\
+             warning: h2: packages not compared with those at connect: the current package \
+             set was not read: the listing has an unreadable line \"a 0:1-1\"\n"
+        );
+    }
+
+    /// Catches a comparison outside the budget, which would hold the call for
+    /// the whole 10 s listing.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_that_answers_past_the_budget_is_named_and_removed() {
+        let slow = |c: MockConnection| c.with_run_delay(Duration::from_secs(10));
+        let (t, _) = testkit::baselined_with("h1", A1, A2_C1, slow).await;
+        let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", vec![t]);
+        let start = tokio::time::Instant::now();
+        testkit::with_shrunk_budget(50, remove_all(&mut session)).await;
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(session.targets().is_empty());
+        assert!(
+            buf.contents().contains(
+                "warning: h1: packages not compared with those at connect: no answer within \
+                 the budget\n"
+            ),
+            "{}",
+            buf.contents()
+        );
+    }
+
+    /// Catches a comparison that reaches a disabled host.
+    #[tokio::test]
+    async fn a_disabled_host_is_removed_without_a_comparison() {
+        let (mut t, conn) = testkit::baselined("h1", A1, A2_C1).await;
+        t.set_state(TargetState::Disabled);
+        let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", vec![t]);
+        remove_all(&mut session).await;
+        assert_eq!(buf.contents(), "Removed h1\n");
+        assert_eq!(testkit::listings(&conn), 1);
     }
 
     #[test]

@@ -681,6 +681,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- `remove_host` and `unload` compare each enabled host's packages with
+  those it held at connect before disconnecting it, and print
+  `warning: HOST: packages changed since mtui connected it: added N, removed N,
+  changed N` when they differ, or `warning: HOST: packages not compared with
+  those at connect: <why>` when the connect-time or current listing failed
+  or the host gave no answer within the 45 s the close has; neither ever
+  refuses. `remove_host` also writes the comparison to the host's log as the
+  `mtui package_diff` entry, which `show_log` and `{{log:HOST:N}}` still
+  reach after the removal; a host that did not answer in time gets no entry. `quit`, `unlock`, a reload
+  and an MCP session close do not compare.
 - REPL and MCP: the warning a host's history gives at attach for an update
   or prepare that nothing later settled now says whether that session is
   still testing, from the host's pool claim of the same user and RRID: a

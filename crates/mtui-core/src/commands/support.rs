@@ -1026,6 +1026,36 @@ pub(crate) fn update_left_guard(
     )))
 }
 
+/// One `warning:` line per host whose packages changed since connect, or
+/// that could not be compared; an unchanged host gets none.
+pub(crate) fn package_diff_notices(
+    diffs: &std::collections::BTreeMap<
+        String,
+        Result<mtui_types::package_set::PackageDiff, String>,
+    >,
+) -> Vec<String> {
+    diffs
+        .iter()
+        .filter_map(|(host, outcome)| {
+            let host = one_line(host, None);
+            match outcome {
+                Ok(diff) if diff.is_empty() => None,
+                Ok(diff) => Some(format!(
+                    "warning: {host}: packages changed since mtui connected it: added {}, \
+                     removed {}, changed {}",
+                    diff.added.len(),
+                    diff.removed.len(),
+                    diff.changed.len()
+                )),
+                Err(why) => Some(format!(
+                    "warning: {host}: packages not compared with those at connect: {}",
+                    one_line(why, Some(crate::review::TEXT_LIMIT))
+                )),
+            }
+        })
+        .collect()
+}
+
 /// One `warning:` line per item this session left on a closed host, shared by
 /// `remove_host`, `unload`, `quit` and a reload that replaces a template. The
 /// update line is the one `remove_host` and `unload` refuse on unless
@@ -1358,6 +1388,22 @@ mod tests {
             unless_cancelled(&cancel, std::future::pending::<()>()).await,
             None
         );
+    }
+
+    /// Catches a host's unreadable line quoted at whatever length it has.
+    #[test]
+    fn package_diff_notices_bound_a_quoted_host_line() {
+        let why = format!(
+            "the current package set was not read: the listing has an unreadable line \"{}\nx\"",
+            "x".repeat(5000)
+        );
+        let lines = package_diff_notices(&std::collections::BTreeMap::from([(
+            "h1".to_owned(),
+            Err(why),
+        )]));
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].contains('\n'), "{:?}", lines[0]);
+        assert!(lines[0].len() < 500, "{}", lines[0].len());
     }
 
     #[test]

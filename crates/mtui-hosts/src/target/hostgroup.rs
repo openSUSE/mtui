@@ -29,6 +29,7 @@ use crate::error::{HostError, LockRefusal, Result};
 
 use mtui_types::hostlog::{Build, CommandLog};
 use mtui_types::package::VersionCheck;
+use mtui_types::package_set::PackageDiff;
 use mtui_types::system::System;
 use mtui_types::url_redaction::sanitize_urls_in_text;
 
@@ -1051,12 +1052,51 @@ impl HostsGroup {
         .await;
     }
 
-    /// Runs [`Target::package_diff`] on every host in `scope` concurrently.
-    pub async fn package_diff(&mut self, scope: Scope<'_>) {
-        self.fanout("package_diff", in_scope(scope), |t| {
-            boxed(async move { t.package_diff().await })
+    /// Runs [`Target::package_diff`] on every host in `scope` concurrently,
+    /// returning each host's outcome.
+    pub async fn package_diff(
+        &mut self,
+        scope: Scope<'_>,
+    ) -> BTreeMap<String, std::result::Result<PackageDiff, String>> {
+        self.collect_fanout("package_diff", in_scope(scope), |t| {
+            boxed(async move { Some(t.package_diff().await) })
         })
-        .await;
+        .await
+    }
+
+    /// [`package_diff`](Self::package_diff) over the enabled hosts that
+    /// recorded a baseline at connect, bounded by `budget`: a host that has
+    /// not finished by then is reported as having no answer, and its remote
+    /// `rpm` may keep running after it is abandoned.
+    pub async fn package_diff_since_connect(
+        &mut self,
+        budget: std::time::Duration,
+    ) -> BTreeMap<String, std::result::Result<PackageDiff, String>> {
+        let scope: BTreeSet<String> = self
+            .data
+            .values()
+            .filter(|t| {
+                t.state() == mtui_types::enums::TargetState::Enabled
+                    && t.package_baseline().is_some()
+            })
+            .map(|t| t.hostname().to_owned())
+            .collect();
+        // Caller-owned, so the hosts that finished survive the abandoned fan-out.
+        let sink = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        let fanout = self.collect_fanout_into(
+            "package_diff",
+            in_scope(Some(&scope)),
+            Arc::clone(&sink),
+            |t| boxed(async move { Some(t.package_diff().await) }),
+        );
+        let _ = tokio::time::timeout(budget, fanout).await;
+        let mut outcomes = std::mem::take(&mut *sink.lock().unwrap());
+        for host in scope {
+            outcomes
+                .entry(host)
+                .or_insert_with(|| Err("no answer within the budget".to_owned()));
+        }
+        outcomes
     }
 
     /// Queries every host's tracked package versions and logs update-sanity warnings.
