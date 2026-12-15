@@ -1138,6 +1138,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   public field, `failed` (a request TeReGen answered with an error status
   other than 409), so code building it with a struct literal must name it or
   use `..Default::default()`.
+- `openqa_overview` and `export` fetch the openQA job-group list once per
+  session and openQA URL and reuse it for 10 minutes, where each call fetched
+  it again. A job group created on openQA inside that window shows as a
+  `missing` row ("no openQA job group found for version …") until the list
+  expires; restart mtui or open a new MCP session to see it at once.
 
 ### Removed
 

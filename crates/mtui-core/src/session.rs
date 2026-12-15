@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use mtui_config::Config;
 use mtui_datasources::HttpError;
 use mtui_datasources::http::{HttpClient, VerifyPolicy};
+use mtui_datasources::oqa_search::JobGroups;
 use mtui_datasources::refhost::{Attributes, Refhosts, ResolveConfig, compare};
 use mtui_datasources::teregen::TokenStore;
 #[cfg(test)]
@@ -89,6 +90,48 @@ type HttpClientCache = Arc<Mutex<Option<(VerifyPolicy, HttpClient)>>>;
 /// Cache slot for [`Session::openqa_transport`], shared across
 /// [`fork_for_call`](Session::fork_for_call).
 type OpenqaTransportCache = Arc<Mutex<Option<(VerifyPolicy, reqwest::Client)>>>;
+
+/// How long a fetched openQA job-group list is reused. A group created on openQA
+/// within this window is not seen until it expires.
+const JOB_GROUPS_TTL: Duration = Duration::from_secs(600);
+
+/// The last openQA job-group list, keyed by the base URL it came from.
+///
+/// One slot, shared across [`fork_for_call`](Session::fork_for_call): the list is
+/// the overview's largest download, and one overview is usually followed by an
+/// export that wants it again.
+#[derive(Clone, Default)]
+pub(crate) struct JobGroupsCache(Arc<Mutex<JobGroupsSlot>>);
+
+/// `(base URL, fetched at, list)`.
+type JobGroupsSlot = Option<(String, Instant, Arc<JobGroups>)>;
+
+impl JobGroupsCache {
+    pub(crate) fn get(&self, base_url: &str) -> Option<Arc<JobGroups>> {
+        self.get_at(base_url, Instant::now())
+    }
+
+    pub(crate) fn put(&self, base_url: &str, groups: Arc<JobGroups>) {
+        self.put_at(base_url, groups, Instant::now());
+    }
+
+    fn get_at(&self, base_url: &str, now: Instant) -> Option<Arc<JobGroups>> {
+        let slot = self.slot();
+        let (url, fetched, groups) = slot.as_ref()?;
+        (url == base_url && now.saturating_duration_since(*fetched) < JOB_GROUPS_TTL)
+            .then(|| Arc::clone(groups))
+    }
+
+    fn put_at(&self, base_url: &str, groups: Arc<JobGroups>, now: Instant) {
+        *self.slot() = Some((base_url.to_owned(), now, groups));
+    }
+
+    fn slot(&self) -> std::sync::MutexGuard<'_, JobGroupsSlot> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
 
 /// One command-log entry as show_log renders it.
 pub(crate) type LogEntry = mtui_types::hostlog::CommandLog;
@@ -179,6 +222,9 @@ pub struct Session {
     /// no-reqwest-retry `reqwest::Client`), cached and shared across forks like
     /// [`http_client`](Self::http_client) so back-to-back connectors share a pool.
     openqa_transport: OpenqaTransportCache,
+    /// The last fetched openQA job-group list, shared across forks like
+    /// [`http_client`](Self::http_client).
+    job_groups: JobGroupsCache,
     /// Command logs kept past their host, and how far the live ones are
     /// written to disk ([`crate::protocol_store`]).
     ///
@@ -675,6 +721,7 @@ impl Session {
             cancel: CancellationToken::new(),
             http_client: Arc::new(Mutex::new(None)),
             openqa_transport: Arc::new(Mutex::new(None)),
+            job_groups: JobGroupsCache::default(),
             log_archive: Arc::new(Mutex::new(LogArchive::default())),
             op_lock_holders: OpLockHolders::default(),
             load_publisher: None,
@@ -738,6 +785,7 @@ impl Session {
             cancel: self.cancel.clone(),
             http_client: Arc::clone(&self.http_client),
             openqa_transport: Arc::clone(&self.openqa_transport),
+            job_groups: self.job_groups.clone(),
             log_archive: Arc::clone(&self.log_archive),
             op_lock_holders: self.op_lock_holders.clone(),
             load_publisher: None,
@@ -932,6 +980,11 @@ impl Session {
     #[allow(clippy::unused_self)]
     fn injected_connections(&self) -> std::collections::HashMap<String, Box<dyn Connection>> {
         std::collections::HashMap::new()
+    }
+
+    /// The session's openQA job-group cache handle (see [`JobGroupsCache`]).
+    pub(crate) fn job_groups_cache(&self) -> JobGroupsCache {
+        self.job_groups.clone()
     }
 
     /// The session-scoped openQA transport, built lazily and reused.
@@ -2878,6 +2931,37 @@ mod tests {
             path,
             "each session gets its own store"
         );
+    }
+
+    #[test]
+    fn job_groups_cache_serves_one_url_until_the_ttl() {
+        let cache = JobGroupsCache::default();
+        let groups = Arc::new(JobGroups::default());
+        let t0 = Instant::now();
+        assert!(cache.get_at("https://a", t0).is_none(), "empty");
+
+        cache.put_at("https://a", Arc::clone(&groups), t0);
+        let hit = cache.get_at("https://a", t0 + JOB_GROUPS_TTL - Duration::from_secs(1));
+        assert!(hit.is_some_and(|g| Arc::ptr_eq(&g, &groups)), "within TTL");
+        assert!(
+            cache.get_at("https://a", t0 + JOB_GROUPS_TTL).is_none(),
+            "expired"
+        );
+        assert!(cache.get_at("https://b", t0).is_none(), "other base URL");
+    }
+
+    #[test]
+    fn fork_for_call_shares_the_job_groups_cache() {
+        use crate::display::{ColorMode, CommandPromptDisplay};
+
+        let s = Session::new(config(), false);
+        let fork = s.fork_for_call(CommandPromptDisplay::with_sink(
+            Box::new(Vec::new()),
+            ColorMode::Never,
+        ));
+        fork.job_groups_cache()
+            .put("https://a", Arc::new(JobGroups::default()));
+        assert!(s.job_groups_cache().get("https://a").is_some());
     }
 
     /// Guards against a regression to per-command client construction: a stable

@@ -1,5 +1,7 @@
 //! The `openqa_overview` command — openQA / Dashboard / build-check overview.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 use mtui_datasources::oqa_search as oqa;
@@ -12,7 +14,7 @@ use crate::commands::support::{
 };
 use crate::display::sanitize_line;
 use crate::error::{CommandError, CommandResult};
-use crate::session::Session;
+use crate::session::{JobGroupsCache, Session};
 
 use super::row_budget::crush_slice;
 
@@ -323,6 +325,7 @@ pub(crate) struct OverviewParams {
     pr_url: Option<String>,
     http: mtui_datasources::HttpClient,
     openqa_transport: reqwest::Client,
+    job_groups: JobGroupsCache,
 }
 
 impl OverviewParams {
@@ -355,6 +358,7 @@ impl OverviewParams {
             pr_url: session.metadata().base().giteapr.clone(),
             http,
             openqa_transport,
+            job_groups: session.job_groups_cache(),
         })
     }
 }
@@ -379,6 +383,7 @@ pub(crate) async fn fetch_overview(
         pr_url,
         http,
         openqa_transport,
+        job_groups: job_groups_cache,
     } = params;
 
     let oqa_client =
@@ -422,25 +427,29 @@ pub(crate) async fn fetch_overview(
         let Some(versions) = openqa_versions else {
             return (Vec::new(), Vec::new());
         };
-        // The group list is large, so it is fetched once for both sections.
-        let job_groups = oqa::fetch_job_groups(&oqa_client).await;
-        if let Err(e) = &job_groups {
-            tracing::warn!("openQA job-group fetch failed: {e}");
-        }
-        let single_fut = oqa::single_incidents(
-            &oqa_client,
-            job_groups.as_ref(),
-            &build,
-            versions,
-            max_oqa_parallel,
-        );
+        // The group list is large, so it is fetched once for both sections and
+        // reused across overviews.
+        let job_groups = match job_groups_cache.get(&url_openqa) {
+            Some(cached) => Ok(cached),
+            None => {
+                let fetched = oqa::fetch_job_groups(&oqa_client).await.map(Arc::new);
+                match &fetched {
+                    Ok(groups) => job_groups_cache.put(&url_openqa, Arc::clone(groups)),
+                    Err(e) => tracing::warn!("openQA job-group fetch failed: {e}"),
+                }
+                fetched
+            }
+        };
+        let job_groups = job_groups.as_ref().map(Arc::as_ref);
+        let single_fut =
+            oqa::single_incidents(&oqa_client, job_groups, &build, versions, max_oqa_parallel);
         let aggregated_fut = async {
             if no_aggregated {
                 return Vec::new();
             }
             oqa::aggregated_updates(
                 &oqa_client,
-                job_groups.as_ref(),
+                job_groups,
                 &effective_incident_id,
                 versions,
                 days,
@@ -1075,6 +1084,103 @@ mod tests {
         let saved = session.metadata().openqa().overview.clone().unwrap();
         assert_eq!(saved.single_incidents[0].status, "passed", "{saved:?}");
         assert_eq!(saved.aggregated_updates.len(), 1, "both sections ran");
+    }
+
+    async fn mount_overview_server(job_groups_hits: u64) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/api/incident_settings/.*$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"version": "15-SP5", "settings": {"BUILD": "20260101-1", "DISTRI": "sle"}}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/job_groups"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": 490, "name": "SLE 15 SP5 Core Incidents", "template": "tpl"}
+            ])))
+            .expect(job_groups_hits)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn run_overview(session: &mut Session, dashboard: &str, openqa: &str) {
+        let args = matches(
+            &OpenQAOverview,
+            &[
+                "--no-aggregated",
+                "--url-dashboard-qam",
+                dashboard,
+                "--url-openqa",
+                openqa,
+                "--url-qam",
+                dashboard,
+            ],
+        );
+        OpenQAOverview.call(session, &args).await.unwrap();
+    }
+
+    /// The group list is the overview's largest download, so back-to-back
+    /// overviews (and the export that follows one) share a single fetch.
+    #[tokio::test]
+    async fn overview_fetches_job_groups_once_per_ttl() {
+        let server = mount_overview_server(1).await;
+        let uri = server.uri();
+        let (mut session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        run_overview(&mut session, &uri, &uri).await;
+        run_overview(&mut session, &uri, &uri).await;
+        let saved = session.metadata().openqa().overview.clone().unwrap();
+        assert_eq!(saved.single_incidents[0].status, "passed", "{saved:?}");
+    }
+
+    /// A list fetched from one openQA is never served for another.
+    #[tokio::test]
+    async fn job_groups_cache_is_keyed_by_base_url() {
+        let first = mount_overview_server(1).await;
+        let second = mount_overview_server(1).await;
+        let dashboard = first.uri();
+        let (mut session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        run_overview(&mut session, &dashboard, &first.uri()).await;
+        run_overview(&mut session, &dashboard, &second.uri()).await;
+    }
+
+    /// A failed fetch is not cached: the next overview asks again.
+    #[tokio::test]
+    async fn failed_job_group_fetch_is_not_cached() {
+        use wiremock::matchers::{method, path, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/api/incident_settings/.*$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"version": "15-SP5", "settings": {"BUILD": "20260101-1", "DISTRI": "sle"}}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/job_groups"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        let uri = server.uri();
+        let (mut session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        run_overview(&mut session, &uri, &uri).await;
+        run_overview(&mut session, &uri, &uri).await;
     }
 
     /// A failed group-list fetch shows as `error` rows with the cause, not as
