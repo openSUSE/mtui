@@ -477,3 +477,201 @@ fn leap_seconds_match_the_schema() {
         assert_eq!(validate(&statistics).is_ok(), valid, "{timestamp}");
     }
 }
+
+/// Mutations caught: `under` winning (`wall.total`), `self` replacing
+/// `under` wholesale (`wall.active`, `by_phase.refute`, `harness`), and lists
+/// merged entry by entry (`by_tool`).
+#[test]
+fn over_keeps_the_local_value_per_part_and_every_server_only_part() {
+    let local = Statistics {
+        time: Some(Time {
+            wall: Some(Wall {
+                total: secs(5.0),
+                ..Wall::default()
+            }),
+            by_phase: Some(BTreeMap::from([(name("validate"), Seconds(1.0))])),
+            ..Time::default()
+        }),
+        tokens: Some(Tokens {
+            by_tool: Some(vec![ToolUse {
+                tool: "a".into(),
+                calls: Some(1),
+                result_bytes: None,
+                est_tokens: None,
+            }]),
+            ..Tokens::default()
+        }),
+    };
+    let server = Statistics {
+        time: Some(Time {
+            wall: Some(Wall {
+                total: secs(9.0),
+                active: secs(3.0),
+                waiting: None,
+            }),
+            by_phase: Some(BTreeMap::from([
+                (name("validate"), Seconds(7.0)),
+                (name("refute"), Seconds(2.0)),
+            ])),
+            ..Time::default()
+        }),
+        tokens: Some(Tokens {
+            harness: Some("h".into()),
+            by_tool: Some(vec![ToolUse {
+                tool: "b".into(),
+                calls: Some(2),
+                result_bytes: None,
+                est_tokens: None,
+            }]),
+            ..Tokens::default()
+        }),
+    };
+
+    let merged = local.clone().over(server);
+
+    let time = merged.time.unwrap();
+    assert_eq!(
+        time.wall,
+        Some(Wall {
+            total: secs(5.0),
+            active: secs(3.0),
+            waiting: None,
+        })
+    );
+    assert_eq!(
+        time.by_phase,
+        Some(BTreeMap::from([
+            (name("refute"), Seconds(2.0)),
+            (name("validate"), Seconds(1.0)),
+        ]))
+    );
+    let tokens = merged.tokens.unwrap();
+    assert_eq!(tokens.harness.as_deref(), Some("h"));
+    assert_eq!(tokens.by_tool, local.tokens.unwrap().by_tool);
+}
+
+/// A body `serde_json::Value` cannot hold still yields its section.
+/// Mutation caught: reading the section through a whole-body `Value`.
+#[test]
+fn of_document_reads_the_section_of_a_body_that_cannot_be_read_whole() {
+    let mut document: Value = serde_json::from_str(MAXIMAL).unwrap();
+    document["statistics"] = serde_json::to_value(full()).unwrap();
+    let body = document.to_string();
+    let raw = format!("{}, \"zz\": 1e400}}", body.strip_suffix('}').unwrap());
+    assert!(serde_json::from_str::<Value>(&raw).is_err());
+
+    assert_eq!(
+        Statistics::of_document(&raw).unwrap(),
+        Some((full(), Vec::new()))
+    );
+}
+
+/// Mutations caught: a malformed section read as absent, and one unreadable
+/// part losing the parts beside it.
+#[test]
+fn of_document_keeps_the_parts_it_can_read() {
+    assert_eq!(Statistics::of_document(MAXIMAL).unwrap(), None);
+    let mut document: Value = serde_json::from_str(MAXIMAL).unwrap();
+    document["statistics"] = json!({
+        "time": {"wall": {"total": 2}, "waits": {"x": "long"}},
+        "tokens": {"zz": 1, "harness": "h"},
+        "zz": {},
+    });
+
+    let (read, dropped) = Statistics::of_document(&document.to_string())
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        read,
+        Statistics {
+            time: Some(Time {
+                wall: Some(Wall {
+                    total: secs(2.0),
+                    ..Wall::default()
+                }),
+                ..Time::default()
+            }),
+            tokens: Some(Tokens {
+                harness: Some("h".into()),
+                ..Tokens::default()
+            }),
+        }
+    );
+    let pointers: Vec<&str> = dropped.iter().map(|d| d.pointer.as_str()).collect();
+    assert_eq!(
+        pointers,
+        [
+            "/statistics/time/waits",
+            "/statistics/tokens/zz",
+            "/statistics/zz"
+        ]
+    );
+}
+
+/// A null is no value: it is named, and a part holding only nulls is not
+/// read as an empty one. Mutation caught: nulls passed to the typed read,
+/// which stores `{"time": {}}` for an all-null write.
+#[test]
+fn read_names_each_null_and_keeps_no_part_of_nulls_alone() {
+    let (read, dropped) = Statistics::read(json!({
+        "time": {"wall": null, "waits": {"a": null}},
+    }));
+
+    assert_eq!(read, Statistics::default());
+    let pointers: Vec<&str> = dropped.iter().map(|d| d.pointer.as_str()).collect();
+    assert_eq!(
+        pointers,
+        ["/statistics/time/waits/a", "/statistics/time/wall"]
+    );
+}
+
+/// A C0 control other than tab, newline and carriage return is refused in the
+/// free-text fields, as in the document's own text; DEL is not C0 and is kept.
+/// Mutation caught: the control check removed from the text fit, which keeps
+/// every string below.
+#[test]
+fn read_drops_text_holding_a_control_character() {
+    let (one, dropped_one) = Statistics::read(json!({
+        "tokens": {
+            "harness": "a\u{1b}[31mb",
+            "model": "m\u{7}",
+            "by_tool": [{"tool": "ok\tname"}, {"tool": "x\u{0}y"}, {"tool": "del\u{7f}"}],
+        },
+    }));
+    let (many, dropped_many) = Statistics::read(json!({
+        "tokens": {"model": ["fine", "bad\u{1b}"]},
+    }));
+
+    let pointers = |d: &[mtui_types::report_document::statistics::Dropped]| {
+        d.iter().map(|d| d.pointer.clone()).collect::<Vec<_>>()
+    };
+    let tokens = one.tokens.expect("the tab-holding tool is kept");
+    assert_eq!(tokens.harness, None);
+    assert_eq!(tokens.model, None);
+    let tools: Vec<&str> = tokens
+        .by_tool
+        .iter()
+        .flatten()
+        .map(|t| t.tool.as_str())
+        .collect();
+    assert_eq!(tools, ["ok\tname", "del\u{7f}"]);
+    assert!(
+        dropped_one.iter().all(|d| d.reason
+            == "holds a C0 control character (U+0000–U+001F) other than tab, newline and carriage return"),
+        "{dropped_one:?}"
+    );
+    assert_eq!(
+        pointers(&dropped_one),
+        [
+            "/statistics/tokens/model",
+            "/statistics/tokens/harness",
+            "/statistics/tokens/by_tool/1",
+        ]
+    );
+    assert_eq!(
+        many.tokens.and_then(|t| t.model),
+        Some(Model::Many(vec!["fine".to_owned()]))
+    );
+    assert_eq!(pointers(&dropped_many), ["/statistics/tokens/model/1"]);
+}

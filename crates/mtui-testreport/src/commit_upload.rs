@@ -14,9 +14,11 @@ use std::path::{Path, PathBuf};
 
 use mtui_datasources::MAX_API_BODY;
 use mtui_datasources::teregen::{
-    ArtifactStored, ArtifactUploadError, Precondition, TeregenV2, TeregenV2WriteError,
-    is_valid_artifact_name,
+    ArtifactStored, ArtifactUploadError, DocumentFetch, Precondition, TeregenV2, TeregenV2Error,
+    TeregenV2WriteError, is_valid_artifact_name,
 };
+use mtui_types::report_document::Unmodelled;
+use mtui_types::report_document::statistics::Statistics;
 use thiserror::Error;
 
 use crate::testreport::TestReportBase;
@@ -268,6 +270,21 @@ pub struct CommitReport {
     pub etag: Option<String>,
     /// `(artifact name, upload result)`, in the order artifacts were sent.
     pub artifacts: Vec<(String, Result<ArtifactStored, ArtifactUploadError>)>,
+    /// What became of the report's statistics.
+    pub statistics: StatisticsOutcome,
+}
+
+/// What [`upload_current`] did with the report's statistics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatisticsOutcome {
+    /// Sent with the document, or there were none to send.
+    Sent,
+    /// TeReGen refused these parts, so the document was stored with the
+    /// server's section as it came.
+    Rejected(Vec<String>),
+    /// TeReGen's section could not be read, so it went back as it came and
+    /// none of mtui's parts were sent.
+    ServerUnreadable,
 }
 
 /// Errors from [`upload_current`] that abort before any artifact is sent — an
@@ -317,14 +334,47 @@ pub async fn upload_current(
     };
     let id = document.id.clone();
 
-    let outcome = client
-        .upload_document_with(
+    // Unserved, nothing of mtui's is written: the server's section goes back
+    // as it came, in case a schema that could not be checked serves it.
+    let server = base.statistics.clone().unwrap_or_default();
+    let raw = base.statistics_raw.as_deref();
+    let (sent, written) = if base.statistics_served {
+        base.statistics_to_send()
+            .unwrap_or_default()
+            .onto(&server, raw)
+    } else {
+        (server.onto(&server, raw).0, true)
+    };
+    let mut statistics = if written {
+        StatisticsOutcome::Sent
+    } else {
+        StatisticsOutcome::ServerUnreadable
+    };
+    let precondition = Precondition::Match(etag);
+    let upload = |statistics| {
+        client.upload_document_with(
             &id,
             &document,
             &base.document_unmodelled,
-            &Precondition::Match(etag),
+            Some(statistics),
+            &precondition,
         )
-        .await?;
+    };
+    let outcome = match upload(&sent).await {
+        Err(TeregenV2WriteError::Invalid { pointers, omitted })
+            if omitted == 0
+                && !pointers.is_empty()
+                && pointers.iter().all(|p| p.starts_with("/statistics")) =>
+        {
+            tracing::warn!(
+                pointers = %pointers.join(", "),
+                "statistics: TeReGen refused these parts; storing the document with its own section"
+            );
+            statistics = StatisticsOutcome::Rejected(pointers);
+            upload(&server.onto(&server, raw).0).await?
+        }
+        other => other?,
+    };
     let new_etag = outcome.etag;
     let raw = outcome.raw;
     let outcome_document = outcome.document;
@@ -351,7 +401,93 @@ pub async fn upload_current(
     Ok(CommitReport {
         etag: new_etag,
         artifacts: results,
+        statistics,
     })
+}
+
+/// TeReGen's copy a [`sync_statistics`] wrote onto, and the copy it stored.
+#[derive(Debug)]
+pub struct Synced {
+    /// The `ETag` of the copy the section was written onto.
+    pub based_on: String,
+    /// The stored copy's `ETag`.
+    pub etag: Option<String>,
+    /// The stored copy, as the server sent it.
+    pub raw: String,
+}
+
+/// Why [`sync_statistics`] stored nothing.
+#[derive(Debug, Error)]
+pub enum SyncError {
+    /// Reading TeReGen's copy failed.
+    #[error("reading the report failed: {0}")]
+    Fetch(#[from] TeregenV2Error),
+    /// TeReGen's copy came without an `ETag` to write against.
+    #[error("teregen sent the report without an ETag")]
+    NoEtag,
+    /// TeReGen's copy could not be read whole, so its other keys could not
+    /// be sent back.
+    #[error("teregen's copy could not be read whole; commit sends the statistics instead")]
+    Unreadable,
+    /// TeReGen's section is not a JSON object, so none of mtui's parts
+    /// could be written into it.
+    #[error("teregen's statistics section could not be read; nothing was written")]
+    SectionUnreadable,
+    /// The write itself failed.
+    #[error(transparent)]
+    Upload(#[from] TeregenV2WriteError),
+}
+
+/// Writes `local` over the `statistics` of TeReGen's current copy of `rrid`,
+/// conditional on that copy's `ETag`; the rest of the document goes back as
+/// the server holds it, so uncommitted edits are not sent. `None` when the
+/// copy already holds `local`: nothing is written, so its `ETag` stays.
+///
+/// # Errors
+///
+/// See [`SyncError`].
+pub async fn sync_statistics(
+    client: &TeregenV2,
+    rrid: &str,
+    local: Statistics,
+) -> Result<Option<Synced>, SyncError> {
+    let DocumentFetch::Fresh {
+        document,
+        raw,
+        etag,
+    } = client.fetch_document(rrid, None).await?
+    else {
+        return Err(SyncError::NoEtag);
+    };
+    let based_on = etag.ok_or(SyncError::NoEtag)?;
+    let unmodelled = Unmodelled::of(&raw, &document);
+    if matches!(unmodelled, Unmodelled::Unreadable) {
+        return Err(SyncError::Unreadable);
+    }
+    let server = crate::testreport::document_statistics(&raw).unwrap_or_default();
+    let (merged, dropped) = local.over(server.clone()).fit();
+    crate::testreport::log_dropped("the merged section", &dropped);
+    if merged == server {
+        return Ok(None);
+    }
+    let (sent, written) = merged.onto(&server, Statistics::raw_of_document(&raw).as_deref());
+    if !written {
+        return Err(SyncError::SectionUnreadable);
+    }
+    let outcome = client
+        .upload_document_with(
+            rrid,
+            &document,
+            &unmodelled,
+            Some(&sent),
+            &Precondition::Match(based_on.clone()),
+        )
+        .await?;
+    Ok(Some(Synced {
+        based_on,
+        etag: outcome.etag,
+        raw: outcome.raw,
+    }))
 }
 
 #[cfg(test)]

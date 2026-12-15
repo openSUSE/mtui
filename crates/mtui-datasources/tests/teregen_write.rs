@@ -209,6 +209,7 @@ async fn upload_document_with_sends_kept_keys_and_returns_raw() {
             RRID,
             &doc,
             &unmodelled,
+            None,
             &Precondition::Match("\"x\"".to_owned()),
         )
         .await
@@ -256,6 +257,7 @@ async fn upload_document_with_warns_of_kept_keys_it_could_not_send() {
             RRID,
             &edited,
             &unmodelled,
+            None,
             &Precondition::Match("\"x\"".to_owned()),
         )
         .await
@@ -302,6 +304,7 @@ async fn kept_keys_not_sent_are_warned_of_even_when_the_202_body_is_bad() {
                 RRID,
                 &edited,
                 &unmodelled,
+                None,
                 &Precondition::Match("\"x\"".to_owned()),
             )
             .await

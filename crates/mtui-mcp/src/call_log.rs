@@ -272,6 +272,16 @@ impl CallLog {
         }
     }
 
+    /// Milliseconds `rrid`'s kept calls and jobs waited for their locks, run
+    /// or refused.
+    pub(crate) fn queued_ms(&self, rrid: &str) -> u64 {
+        self.rings.get(&canon_key(rrid)).map_or(0, |ring| {
+            let live = ring.live.values().map(|tool| tool.queued_ms);
+            let jobs = ring.jobs.values().map(|tool| tool.queued_ms);
+            live.chain(jobs).fold(0, u64::saturating_add)
+        })
+    }
+
     /// Clone the viewed rings under the call-log lock for [`render_log`].
     pub(crate) fn extract(
         &self,
@@ -607,6 +617,23 @@ mod tests {
         // The totals follow the drop: the summary counts the kept calls.
         let out = log.view(Some("A"), true, 0, 10);
         assert_eq!(out["templates"][0]["by_tool"]["run"]["calls"], PER_TEMPLATE);
+    }
+
+    /// Kills: a background job's queue time left out of a template's total.
+    #[test]
+    fn a_templates_queue_time_counts_calls_and_jobs() {
+        let mut log = log();
+        let mut call = entry("run");
+        call.queued_ms = 5000;
+        log.record(&["A".to_owned()], call, false);
+        let mut job = entry("run");
+        job.terminal = true;
+        job.job_id = Some("run-1".to_owned());
+        job.queued_ms = 700;
+        log.record(&["A".to_owned()], job, false);
+
+        assert_eq!(log.queued_ms("A"), 5700);
+        assert_eq!(log.queued_ms("B"), 0);
     }
 
     /// Kills: `queued_ms` missing from a sum, from an entry, or kept in the

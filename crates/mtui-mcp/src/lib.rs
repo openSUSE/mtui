@@ -75,7 +75,7 @@ pub use provider::{LogLevelControl, SessionRegistry};
 #[cfg(feature = "mcp")]
 pub use server::McpServer;
 #[cfg(feature = "mcp")]
-pub use session::{JobState, JobView, McpCommandError, McpSession};
+pub use session::{JobState, JobView, McpCommandError, McpSession, TeregenWriter};
 #[cfg(feature = "mcp")]
 pub use session_tools::session_tool_descriptors;
 #[cfg(feature = "mcp")]

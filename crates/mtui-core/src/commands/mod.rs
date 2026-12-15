@@ -85,6 +85,7 @@ mod teregen_login;
 mod edit;
 mod help;
 
+pub use apicall::teregen_v2_writer;
 pub use downgrade::Downgrade;
 pub use prepare::Prepare;
 pub use reboot::Reboot;

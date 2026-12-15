@@ -4,7 +4,9 @@
 use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 use mtui_datasources::teregen::{ArtifactStored, TeregenV2};
-use mtui_testreport::{RevisionError, collect_artifacts, pack_oversized, upload_current};
+use mtui_testreport::{
+    RevisionError, StatisticsOutcome, collect_artifacts, pack_oversized, upload_current,
+};
 use mtui_types::report_document::check::{Finding, FindingCode, Tally};
 use mtui_types::report_document::{ReportDocument, Req, Unmodelled, control, policy};
 
@@ -178,8 +180,7 @@ pub(crate) struct UploadSummary {
 /// Uploads the loaded document and every local artifact, printing the
 /// "document stored", per-artifact and "skipped" lines. A document failure is
 /// an `Err`, and so are a report schema that drifted from this build's, an
-/// unreadable document with a schema addition, a served `statistics` section
-/// or an unchecked schema, a
+/// unreadable document with a schema addition or an unchecked schema, a
 /// comment field holding an unexpanded `{{log:` reference, and a
 /// tester-writable field holding a C0 control character other than tab,
 /// newline and carriage return, refused before anything is sent; an artifact
@@ -196,7 +197,7 @@ pub(crate) async fn upload_and_report(
     }
     let base = session.metadata().base();
     if matches!(base.document_unmodelled, Unmodelled::Unreadable)
-        && (!base.schema_additions.is_empty() || base.schema_unchecked || base.statistics_served)
+        && (!base.schema_additions.is_empty() || base.schema_unchecked)
     {
         return Err(CommandError::Other(
             "teregen's report schema adds properties this mtui does not model, and the loaded document could not be read whole to keep them; upgrade mtui before writing"
@@ -268,6 +269,16 @@ pub(crate) async fn upload_and_report(
          within ~10 min",
         report.etag.as_deref().unwrap_or("<none>")
     ));
+    match &report.statistics {
+        StatisticsOutcome::Sent => {}
+        StatisticsOutcome::Rejected(pointers) => session.display.println(&format!(
+            "statistics not stored: teregen refused {}; the document was stored with teregen's own",
+            one_line(&pointers.join(", "), Some(500))
+        )),
+        StatisticsOutcome::ServerUnreadable => session.display.println(
+            "statistics not stored: teregen's copy could not be read, so it was sent back unchanged",
+        ),
+    }
 
     let total = report.artifacts.len();
     let mut failed = 0usize;
@@ -1203,40 +1214,221 @@ mod tests {
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
-    /// The deployed schema serves `statistics`, which an unreadable document
-    /// cannot carry back. Mutation caught: the gate ignoring `statistics_served`.
+    /// The deployed schema serves `statistics`, which mtui carries apart from
+    /// the document, so an unreadable document still sends them back.
+    /// Mutation caught: the gate still refusing on `statistics_served`.
     #[tokio::test]
-    async fn served_statistics_with_an_unreadable_document_sends_nothing() {
+    async fn served_statistics_with_an_unreadable_document_are_sent_back() {
+        use crate::commands::testkit::teregen::document_put_body;
+
         let server = MockServer::start().await;
         let (_dir, store_file) = store_path();
+        mount_auth_success(&server).await;
         let doc_id = "SUSE:Maintenance:1:1";
         let (mut session, _buf) = session_with_hosts(doc_id, &["h1"], "ok");
         let _tmp = set_bare_report_wd(&mut session);
         let live: serde_json::Value =
             serde_json::from_str(mtui_types::report_document::SCHEMA_JSON).unwrap();
         let drift = mtui_types::report_document::classify_drift(&live);
+        let doc = minimal_document(doc_id);
         let base = session.metadata_mut().base_mut();
-        base.document = Some(minimal_document(doc_id));
+        base.document = Some(doc.clone());
         base.document_etag = Some("\"x\"".to_owned());
         base.document_unmodelled = Unmodelled::Unreadable;
         base.schema_additions = drift.additive;
         base.statistics_served = drift.statistics_served;
+        let section = r#"{"time":{"wall":{"total":5}}}"#;
+        base.statistics = Some(serde_json::from_str(section).unwrap());
+        base.statistics_raw =
+            Some(serde_json::value::RawValue::from_string(section.to_owned()).unwrap());
         Mock::given(method("PUT"))
             .and(wpath(format!("/reports/{doc_id}")))
-            .respond_with(ResponseTemplate::new(202))
-            .expect(0)
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .set_body_string(serde_json::to_string(&doc).unwrap())
+                    .insert_header("etag", "\"fresh\""),
+            )
             .mount(&server)
             .await;
 
         let client = teregen_v2_client(&server, store_file);
-        let err = commit_document(&mut session, &client).await.unwrap_err();
+        commit_document(&mut session, &client).await.unwrap();
 
-        assert!(
-            matches!(&err, CommandError::Other(m)
-                if m == "teregen's report schema adds properties this mtui does not model, and the loaded document could not be read whole to keep them; upgrade mtui before writing"),
-            "{err:?}"
+        let body = document_put_body(&server, doc_id).await;
+        assert_eq!(
+            body.pointer("/statistics/time/wall/total"),
+            Some(&serde_json::json!(5))
         );
-        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// A served section carries each host's seconds per step and the waits
+    /// mtui measured. Each command runs a different number of seconds, so a
+    /// step summed into another shows. Mutations caught: the measured parts
+    /// left out, and any step's seconds taken from another step.
+    #[tokio::test]
+    async fn a_served_commit_sends_host_time_and_waits() {
+        use crate::commands::testkit::session_with_targets;
+        use crate::commands::testkit::teregen::document_put_body;
+        use mtui_hosts::{MockConnection, Target};
+        use mtui_types::enums::TargetState;
+        use mtui_types::hostlog::CommandLog;
+        use mtui_types::report_document::statistics::{Name, Seconds};
+
+        let server = MockServer::start().await;
+        let (_dir, store_file) = store_path();
+        mount_auth_success(&server).await;
+        let doc_id = "SUSE:Maintenance:1:1";
+        let doc = minimal_document(doc_id);
+        Mock::given(method("PUT"))
+            .and(wpath(format!("/reports/{doc_id}")))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .set_body_string(serde_json::to_string(&doc).unwrap())
+                    .insert_header("etag", "\"fresh\""),
+            )
+            .mount(&server)
+            .await;
+        let steps = [
+            ("prepare", 1),
+            ("update", 2),
+            ("run", 4),
+            ("downgrade", 8),
+            ("reboot", 16),
+        ];
+        let conn = steps
+            .iter()
+            .fold(MockConnection::new("h1"), |conn, (cmd, secs)| {
+                conn.with_response(*cmd, CommandLog::new(*cmd, "", "", 0, *secs))
+            });
+        let target = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+        let (mut session, _buf) = session_with_targets(doc_id, vec![target]);
+        let _tmp = set_bare_report_wd(&mut session);
+        let base = session.metadata_mut().base_mut();
+        for (cmd, _) in steps {
+            base.targets.mark_origin_all(cmd);
+            base.targets.run(cmd).await;
+        }
+        base.document = Some(doc);
+        base.document_etag = Some("\"x\"".to_owned());
+        base.statistics_served = true;
+        base.statistics_waits = [(Name("session_busy".to_owned()), Seconds(2.5))].into();
+
+        let client = teregen_v2_client(&server, store_file);
+        commit_document(&mut session, &client).await.unwrap();
+
+        let body = document_put_body(&server, doc_id).await;
+        assert_eq!(
+            body.pointer("/statistics/time"),
+            Some(&serde_json::json!({
+                "host_time": {"h1": {
+                    "install": 1.0, "update": 2.0, "test": 4.0, "cleanup": 8.0, "reboot": 16.0,
+                }},
+                "waits": {"session_busy": 2.5},
+            }))
+        );
+    }
+
+    /// Without the section on the server, the commit sends none and says
+    /// nothing about statistics. Mutation caught: the measured waits sent
+    /// regardless of `statistics_served`.
+    #[tokio::test]
+    async fn an_unserved_commit_sends_and_prints_no_statistics() {
+        use crate::commands::testkit::teregen::document_put_body;
+        use mtui_types::report_document::statistics::{Name, Seconds};
+
+        let server = MockServer::start().await;
+        let (_dir, store_file) = store_path();
+        mount_auth_success(&server).await;
+        let doc_id = "SUSE:Maintenance:1:1";
+        let doc = minimal_document(doc_id);
+        Mock::given(method("PUT"))
+            .and(wpath(format!("/reports/{doc_id}")))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .set_body_string(serde_json::to_string(&doc).unwrap())
+                    .insert_header("etag", "\"fresh\""),
+            )
+            .mount(&server)
+            .await;
+        let (mut session, buf) = session_with_hosts(doc_id, &["h1"], "ok");
+        let _tmp = set_bare_report_wd(&mut session);
+        let base = session.metadata_mut().base_mut();
+        base.document = Some(doc);
+        base.document_etag = Some("\"x\"".to_owned());
+        base.statistics_waits = [(Name("session_busy".to_owned()), Seconds(2.5))].into();
+
+        let client = teregen_v2_client(&server, store_file);
+        commit_document(&mut session, &client).await.unwrap();
+
+        let body = document_put_body(&server, doc_id).await;
+        assert_eq!(body.get("statistics"), None);
+        let out = buf.contents();
+        assert!(!out.contains("statistics"), "{out}");
+    }
+
+    /// The tester is told which statistics TeReGen refused, and that a
+    /// section it could not read went back unchanged. Mutations caught: either
+    /// line not printed.
+    #[tokio::test]
+    async fn statistics_not_stored_are_printed() {
+        let doc_id = "SUSE:Maintenance:1:1";
+        let doc = minimal_document(doc_id);
+        let mut raw = serde_json::to_string(&doc).unwrap();
+        raw.pop();
+        raw.push_str(r#","statistics":{"time":{"wall":{"total":1e400}}}}"#);
+        for (refuse, raw, expected) in [
+            (
+                true,
+                serde_json::to_string(&doc).unwrap(),
+                "statistics not stored: teregen refused /statistics/time/wall/total",
+            ),
+            (
+                false,
+                raw,
+                "statistics not stored: teregen's copy could not be read",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            let (_dir, store_file) = store_path();
+            mount_auth_success(&server).await;
+            if refuse {
+                Mock::given(method("PUT"))
+                    .and(wpath(format!("/reports/{doc_id}")))
+                    .and(wiremock::matchers::body_string_contains("\"total\""))
+                    .respond_with(ResponseTemplate::new(422).set_body_json(
+                        serde_json::json!({"pointers": ["/statistics/time/wall/total"]}),
+                    ))
+                    .with_priority(1)
+                    .mount(&server)
+                    .await;
+            }
+            Mock::given(method("PUT"))
+                .and(wpath(format!("/reports/{doc_id}")))
+                .respond_with(
+                    ResponseTemplate::new(202)
+                        .set_body_string(serde_json::to_string(&doc).unwrap())
+                        .insert_header("etag", "\"fresh\""),
+                )
+                .mount(&server)
+                .await;
+            let (mut session, buf) = session_with_hosts(doc_id, &["h1"], "ok");
+            let _tmp = set_bare_report_wd(&mut session);
+            let base = session.metadata_mut().base_mut();
+            base.document = Some(doc.clone());
+            base.document_etag = Some("\"x\"".to_owned());
+            base.adopt_unmodelled(&raw);
+            base.statistics_served = true;
+            base.statistics_local = Some(
+                serde_json::from_value(serde_json::json!({"time": {"wall": {"total": 5}}}))
+                    .unwrap(),
+            );
+
+            let client = teregen_v2_client(&server, store_file);
+            commit_document(&mut session, &client).await.unwrap();
+
+            let out = buf.contents();
+            assert!(out.contains(expected), "{out}");
+        }
     }
 
     #[tokio::test]

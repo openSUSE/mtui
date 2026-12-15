@@ -7,10 +7,14 @@ use std::path::{Path, PathBuf};
 use mtui_config::options::Config;
 use mtui_datasources::teregen::{ArtifactUploadError, TeregenAuth, TeregenV2, TokenStore};
 use mtui_datasources::{HttpClient, VerifyPolicy};
-use mtui_testreport::{CommitUploadError, TestReportBase, upload_current};
+use mtui_testreport::{
+    CommitUploadError, StatisticsOutcome, SyncError, TestReportBase, sync_statistics,
+    upload_current,
+};
 use mtui_types::report_document::ReportDocument;
+use mtui_types::report_document::statistics::Statistics;
 use std::str::FromStr;
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const RRID: &str = "SUSE:Maintenance:1:2";
@@ -412,4 +416,449 @@ async fn no_document_sends_zero_requests() {
 
     let requests = server.received_requests().await.unwrap();
     assert!(requests.is_empty());
+}
+
+// --- statistics ---
+
+fn statistics(value: serde_json::Value) -> Statistics {
+    serde_json::from_value(value).unwrap()
+}
+
+/// A base loaded from a server copy carrying `server_statistics`.
+fn base_with_statistics(server_statistics: Option<serde_json::Value>) -> TestReportBase {
+    let mut raw = serde_json::to_value(minimal_document(RRID)).unwrap();
+    if let Some(section) = server_statistics {
+        raw["statistics"] = section;
+    }
+    let raw = raw.to_string();
+    let mut base = TestReportBase::new(Config::default());
+    base.document = Some(ReportDocument::from_str(&raw).unwrap());
+    base.document_etag = Some("\"x\"".to_owned());
+    base.adopt_unmodelled(&raw);
+    base
+}
+
+async fn mount_document_put(server: &MockServer) {
+    Mock::given(method("PUT"))
+        .and(path(format!("/reports/{RRID}")))
+        .respond_with(
+            ResponseTemplate::new(202)
+                .set_body_string(serde_json::to_string(&minimal_document(RRID)).unwrap())
+                .insert_header("etag", "\"fresh\""),
+        )
+        .mount(server)
+        .await;
+}
+
+async fn sent_documents(server: &MockServer) -> Vec<serde_json::Value> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r.method == wiremock::http::Method::PUT && r.url.path() == format!("/reports/{RRID}")
+        })
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect()
+}
+
+/// Mutations caught: the local values not written in (`total`), a server-only
+/// part lost (`active`), and a server value mtui's model refuses not sent
+/// back as it came (`session_busy`).
+#[tokio::test]
+async fn served_statistics_go_back_with_local_values_written_into_the_server_section() {
+    let server = MockServer::start().await;
+    let (_dir, store_file) = store_path();
+    mount_auth_success(&server).await;
+    mount_document_put(&server).await;
+    let mut base = base_with_statistics(Some(serde_json::json!({"time": {
+        "wall": {"total": 9, "active": 3},
+        "waits": {"session_busy": -1, "host_locked": 4},
+    }})));
+    base.statistics_served = true;
+    base.statistics_local = Some(statistics(
+        serde_json::json!({"time": {"wall": {"total": 5}}}),
+    ));
+
+    let report = upload_current(&mut base, &client(&server, store_file), vec![])
+        .await
+        .unwrap();
+
+    assert_eq!(report.statistics, StatisticsOutcome::Sent);
+    let sent = sent_documents(&server).await;
+    assert_eq!(
+        sent[0]["statistics"],
+        serde_json::json!({"time": {
+            "wall": {"total": 5.0, "active": 3},
+            "waits": {"session_busy": -1, "host_locked": 4},
+        }})
+    );
+}
+
+/// Unserved, mtui writes nothing of its own but the server's section goes
+/// back as it came. Mutation caught: the section left out of the PUT.
+#[tokio::test]
+async fn an_unserved_commit_sends_the_server_section_back_as_it_came() {
+    let server = MockServer::start().await;
+    let (_dir, store_file) = store_path();
+    mount_auth_success(&server).await;
+    mount_document_put(&server).await;
+    let section = serde_json::json!({"time": {"wall": {"active": 3}}, "zz": 1});
+    let mut base = base_with_statistics(Some(section.clone()));
+    base.statistics_local = Some(statistics(
+        serde_json::json!({"time": {"wall": {"total": 5}}}),
+    ));
+
+    upload_current(&mut base, &client(&server, store_file), vec![])
+        .await
+        .unwrap();
+
+    assert_eq!(sent_documents(&server).await[0]["statistics"], section);
+}
+
+/// Mutation caught: statistics sent to a server whose schema would refuse
+/// the whole document for them.
+#[tokio::test]
+async fn unserved_statistics_are_not_sent() {
+    let server = MockServer::start().await;
+    let (_dir, store_file) = store_path();
+    mount_auth_success(&server).await;
+    mount_document_put(&server).await;
+    let mut base = base_with_statistics(None);
+    base.statistics_local = Some(statistics(
+        serde_json::json!({"time": {"wall": {"total": 5}}}),
+    ));
+
+    let report = upload_current(&mut base, &client(&server, store_file), vec![])
+        .await
+        .unwrap();
+
+    assert_eq!(report.statistics, StatisticsOutcome::Sent);
+    assert_eq!(sent_documents(&server).await[0].get("statistics"), None);
+}
+
+/// A 422 naming only statistics parts stores the document without them.
+/// Mutations caught: the 422 failing the commit, and a retry that still
+/// carries the section.
+#[tokio::test]
+async fn a_refused_statistics_part_is_dropped_and_the_document_still_goes() {
+    let server = MockServer::start().await;
+    let (_dir, store_file) = store_path();
+    mount_auth_success(&server).await;
+    Mock::given(method("PUT"))
+        .and(path(format!("/reports/{RRID}")))
+        .and(body_string_contains("\"statistics\""))
+        .respond_with(
+            ResponseTemplate::new(422)
+                .set_body_json(serde_json::json!({"pointers": ["/statistics/time/wall/total"]})),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    mount_document_put(&server).await;
+    let mut base = base_with_statistics(None);
+    base.statistics_served = true;
+    base.statistics_local = Some(statistics(
+        serde_json::json!({"time": {"wall": {"total": 5}}}),
+    ));
+
+    let report = upload_current(&mut base, &client(&server, store_file), vec![])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        report.statistics,
+        StatisticsOutcome::Rejected(vec!["/statistics/time/wall/total".to_owned()])
+    );
+    let sent = sent_documents(&server).await;
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].get("statistics"), None);
+    assert_eq!(base.document_etag.as_deref(), Some("\"fresh\""));
+}
+
+/// The retry after a refusal keeps the section TeReGen already holds.
+/// Mutation caught: the retry sent without any section, erasing `active`.
+#[tokio::test]
+async fn a_refused_statistics_part_keeps_the_server_section_on_the_retry() {
+    let server = MockServer::start().await;
+    let (_dir, store_file) = store_path();
+    mount_auth_success(&server).await;
+    Mock::given(method("PUT"))
+        .and(path(format!("/reports/{RRID}")))
+        .and(body_string_contains("\"total\""))
+        .respond_with(
+            ResponseTemplate::new(422)
+                .set_body_json(serde_json::json!({"pointers": ["/statistics/time/wall/total"]})),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    mount_document_put(&server).await;
+    let mut base = base_with_statistics(Some(serde_json::json!({"time": {"wall": {"active": 3}}})));
+    base.statistics_served = true;
+    base.statistics_local = Some(statistics(
+        serde_json::json!({"time": {"wall": {"total": 5}}}),
+    ));
+
+    let report = upload_current(&mut base, &client(&server, store_file), vec![])
+        .await
+        .unwrap();
+
+    assert!(matches!(report.statistics, StatisticsOutcome::Rejected(_)));
+    let sent = sent_documents(&server).await;
+    assert_eq!(sent.len(), 2);
+    assert_eq!(
+        sent[1]["statistics"],
+        serde_json::json!({"time": {"wall": {"active": 3}}})
+    );
+}
+
+/// A refusal whose pointer list was cut short may name more than statistics,
+/// so it fails the commit. Mutation caught: retrying with `omitted` ignored.
+#[tokio::test]
+async fn a_refusal_with_omitted_pointers_still_fails_the_commit() {
+    let server = MockServer::start().await;
+    let (_dir, store_file) = store_path();
+    mount_auth_success(&server).await;
+    Mock::given(method("PUT"))
+        .and(path(format!("/reports/{RRID}")))
+        .respond_with(ResponseTemplate::new(422).set_body_json(serde_json::json!({
+            "pointers": ["/statistics/time/wall/total", 7]
+        })))
+        .mount(&server)
+        .await;
+    let mut base = base_with_statistics(None);
+    base.statistics_served = true;
+    base.statistics_local = Some(statistics(
+        serde_json::json!({"time": {"wall": {"total": 5}}}),
+    ));
+
+    let err = upload_current(&mut base, &client(&server, store_file), vec![])
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, CommitUploadError::Document(_)), "{err:?}");
+    assert_eq!(sent_documents(&server).await.len(), 1);
+}
+
+/// A 422 naming any other part still fails the commit, with one PUT.
+/// Mutation caught: retrying whenever statistics were sent.
+#[tokio::test]
+async fn a_refusal_beyond_statistics_still_fails_the_commit() {
+    let server = MockServer::start().await;
+    let (_dir, store_file) = store_path();
+    mount_auth_success(&server).await;
+    Mock::given(method("PUT"))
+        .and(path(format!("/reports/{RRID}")))
+        .respond_with(ResponseTemplate::new(422).set_body_json(serde_json::json!({
+            "pointers": ["/statistics/time/wall/total", "/comment"]
+        })))
+        .mount(&server)
+        .await;
+    let mut base = base_with_statistics(None);
+    base.statistics_served = true;
+    base.statistics_local = Some(statistics(
+        serde_json::json!({"time": {"wall": {"total": 5}}}),
+    ));
+
+    let err = upload_current(&mut base, &client(&server, store_file), vec![])
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, CommitUploadError::Document(_)), "{err:?}");
+    assert_eq!(sent_documents(&server).await.len(), 1);
+}
+
+/// Parts of the server's section mtui's model lacks go back as they came,
+/// beside the local values. Mutations caught: an unmodelled key dropped
+/// (`zz`, `extra`), and the local value not written in (`total`).
+#[tokio::test]
+async fn an_unmodelled_server_part_goes_back_beside_the_local_values() {
+    let server = MockServer::start().await;
+    let (_dir, store_file) = store_path();
+    mount_auth_success(&server).await;
+    mount_document_put(&server).await;
+    let mut base = base_with_statistics(Some(serde_json::json!({
+        "time": {"wall": {"total": 2, "zz": 1}},
+        "extra": {"a": [1]},
+    })));
+    base.statistics_served = true;
+    base.statistics_local = Some(statistics(
+        serde_json::json!({"time": {"wall": {"total": 5}}}),
+    ));
+
+    upload_current(&mut base, &client(&server, store_file), vec![])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        sent_documents(&server).await[0]["statistics"],
+        serde_json::json!({
+            "time": {"wall": {"total": 5.0, "zz": 1}},
+            "extra": {"a": [1]},
+        })
+    );
+}
+
+/// A server section that is not JSON mtui can read goes back unchanged and
+/// the local parts are not sent. Mutations caught: the local section sent
+/// over it, and the outcome claiming they were sent.
+#[tokio::test]
+async fn an_unreadable_server_section_goes_back_unchanged() {
+    let server = MockServer::start().await;
+    let (_dir, store_file) = store_path();
+    mount_auth_success(&server).await;
+    mount_document_put(&server).await;
+    let section = r#"{"time":{"wall":{"total":1e400}}}"#;
+    let mut raw = serde_json::to_string(&minimal_document(RRID)).unwrap();
+    raw.pop();
+    raw.push_str(&format!(r#","statistics":{section}}}"#));
+    let mut base = TestReportBase::new(Config::default());
+    base.document = Some(ReportDocument::from_str(&raw).unwrap());
+    base.document_etag = Some("\"x\"".to_owned());
+    base.adopt_unmodelled(&raw);
+    base.statistics_served = true;
+    base.statistics_local = Some(statistics(
+        serde_json::json!({"time": {"wall": {"active": 5}}}),
+    ));
+
+    let report = upload_current(&mut base, &client(&server, store_file), vec![])
+        .await
+        .unwrap();
+
+    assert_eq!(report.statistics, StatisticsOutcome::ServerUnreadable);
+    let requests = server.received_requests().await.unwrap();
+    let put = requests
+        .iter()
+        .find(|r| r.method == wiremock::http::Method::PUT)
+        .expect("the document was sent");
+    let body = String::from_utf8(put.body.clone()).unwrap();
+    assert!(
+        body.contains(&format!(r#""statistics":{section}"#)),
+        "{body}"
+    );
+}
+
+/// Sync stores nothing over a copy it cannot read whole. Mutation caught: the
+/// `Unreadable` guard removed, which writes over keys it could not keep.
+#[tokio::test]
+async fn sync_refuses_a_copy_it_cannot_read_whole() {
+    let server = MockServer::start().await;
+    let (_dir, store_file) = store_path();
+    mount_auth_success(&server).await;
+    let mut current = serde_json::to_string(&minimal_document(RRID)).unwrap();
+    current.pop();
+    current.push_str(r#","zz":1e400}"#);
+    Mock::given(method("GET"))
+        .and(path(format!("/reports/{RRID}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(current)
+                .insert_header("etag", "\"srv\""),
+        )
+        .mount(&server)
+        .await;
+    mount_document_put(&server).await;
+    let local = statistics(serde_json::json!({"time": {"wall": {"total": 5}}}));
+
+    let err = sync_statistics(&client(&server, store_file), RRID, local)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, SyncError::Unreadable), "{err:?}");
+    assert!(sent_documents(&server).await.is_empty());
+}
+
+/// Sync stores nothing over a section that is JSON but not an object.
+/// Mutation caught: `onto`'s flag ignored, which PUTs the server's section
+/// back and reports it stored.
+#[tokio::test]
+async fn sync_refuses_a_section_it_cannot_write_into() {
+    for section in [
+        serde_json::json!("oops"),
+        serde_json::json!([1, 2]),
+        serde_json::json!(7),
+    ] {
+        let server = MockServer::start().await;
+        let (_dir, store_file) = store_path();
+        mount_auth_success(&server).await;
+        let mut current = serde_json::to_value(minimal_document(RRID)).unwrap();
+        current["statistics"] = section.clone();
+        Mock::given(method("GET"))
+            .and(path(format!("/reports/{RRID}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(current.to_string())
+                    .insert_header("etag", "\"srv\""),
+            )
+            .mount(&server)
+            .await;
+        mount_document_put(&server).await;
+        let local = statistics(serde_json::json!({"time": {"wall": {"total": 5}}}));
+
+        let err = sync_statistics(&client(&server, store_file), RRID, local)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, SyncError::SectionUnreadable),
+            "{section}: {err:?}"
+        );
+        assert!(sent_documents(&server).await.is_empty(), "{section}");
+    }
+}
+
+/// Sync writes onto TeReGen's current copy, not the loaded one, and adopts the
+/// result only onto the copy it was written over. Mutations caught: the
+/// loaded document sent (`comment`), the server's section not kept
+/// (`active`), the write not conditional on the fetched `ETag`, and adopting
+/// onto a stale loaded copy.
+#[tokio::test]
+async fn sync_writes_the_section_onto_the_current_copy_only() {
+    let server = MockServer::start().await;
+    let (_dir, store_file) = store_path();
+    mount_auth_success(&server).await;
+    let mut current = serde_json::to_value(minimal_document(RRID)).unwrap();
+    current["comment"] = serde_json::json!("stored");
+    current["statistics"] = serde_json::json!({"time": {"wall": {"active": 3}}});
+    Mock::given(method("GET"))
+        .and(path(format!("/reports/{RRID}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(current.to_string())
+                .insert_header("etag", "\"srv\""),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(format!("/reports/{RRID}")))
+        .and(header("if-match", "\"srv\""))
+        .respond_with(
+            ResponseTemplate::new(202)
+                .set_body_string(current.to_string())
+                .insert_header("etag", "\"new\""),
+        )
+        .mount(&server)
+        .await;
+    let local = statistics(serde_json::json!({"time": {"wall": {"total": 5}}}));
+
+    let synced = sync_statistics(&client(&server, store_file), RRID, local)
+        .await
+        .unwrap()
+        .expect("a section to write");
+
+    let sent = sent_documents(&server).await;
+    assert_eq!(sent[0]["comment"], serde_json::json!("stored"));
+    assert_eq!(
+        sent[0]["statistics"],
+        serde_json::json!({"time": {"wall": {"total": 5.0, "active": 3}}})
+    );
+    let mut stale = base_with_document("\"old\"");
+    assert!(!stale.adopt_synced(&synced));
+    assert_eq!(stale.document_etag.as_deref(), Some("\"old\""));
+    let mut loaded = base_with_document("\"srv\"");
+    assert!(loaded.adopt_synced(&synced));
+    assert_eq!(loaded.document_etag.as_deref(), Some("\"new\""));
+    assert!(loaded.statistics.is_some());
 }

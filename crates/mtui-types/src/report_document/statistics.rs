@@ -4,19 +4,26 @@
 //! Not a field of [`ReportDocument`](super::ReportDocument): a malformed server
 //! copy must never fail a load.
 //!
-//! Deserialising refuses the whole section when a round's `n` is not a
+//! [`Statistics::read`] reads each part of `time` and `tokens` on its own, so
+//! one that fails to deserialise is dropped alone. Deserialising refuses a part when a round's `n` is not a
 //! non-negative integer, a token count is not one, `attribution` is not
 //! `exact` or `inferred`, a number is not finite, `model` is neither a string
-//! nor a list of strings, or any object carries a key the model lacks:
-//! unknown keys under `statistics` are refused today, not kept. Any string
-//! parses as a name, timestamp, host key or text, and any finite number as
-//! seconds. [`Statistics::fit`] only sees a section that parsed, and removes
-//! from it whatever the schema would refuse, a round with `n` of 0 included.
+//! nor a list of strings, or any object carries a key the model lacks. Any
+//! string parses as a name, timestamp, host key or text, and any finite number
+//! as seconds. A `null` is dropped and named. [`Statistics::fit`] only sees a
+//! section that parsed, and removes from it whatever the schema would refuse,
+//! a round with `n` of 0 included.
+//!
+//! What the typed model refuses is only left out of mtui's own reading: an
+//! upload writes mtui's parts into the server's section with
+//! [`Statistics::onto`], which sends every other part back as it came.
 
 use std::collections::BTreeMap;
 
 use chrono::Timelike;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use serde_json::{Map, Value, json};
 
 use super::escape_token;
 
@@ -237,6 +244,82 @@ pub fn is_valid_host(host: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
+/// The `statistics` member an upload writes.
+#[derive(Debug, Clone)]
+pub enum Section {
+    /// No `statistics` member.
+    Omitted,
+    /// This section, as JSON.
+    Json(Box<RawValue>),
+}
+
+/// Sets in `section` each part of `sent` that differs from `server`; an
+/// object `section` already holds is written key by key.
+fn write_changed(section: &mut Value, sent: Value, server: &Value) {
+    let (Value::Object(sent), Value::Object(target)) = (sent, &mut *section) else {
+        return;
+    };
+    for (key, value) in sent {
+        let before = server.get(&key);
+        if before.is_some_and(|before| same(before, &value)) {
+            continue;
+        }
+        match (target.get_mut(&key), &value) {
+            (Some(here @ Value::Object(_)), Value::Object(_)) => {
+                let unread = Value::Object(Map::new());
+                write_changed(
+                    here,
+                    value,
+                    before.filter(|b| b.is_object()).unwrap_or(&unread),
+                );
+            }
+            _ => {
+                target.insert(key, value);
+            }
+        }
+    }
+}
+
+/// JSON equality, except that numbers compare by value: `3` and `3.0` match.
+fn same(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len() && a.iter().all(|(k, a)| b.get(k).is_some_and(|b| same(a, b)))
+        }
+        (a, b) => a == b,
+    }
+}
+
+/// Removes every `null` member under `value`, naming each, and every object
+/// that held only nulls, which would read as a part holding nothing.
+fn drop_nulls(value: &mut Value, at: &mut String, dropped: &mut Vec<Dropped>) {
+    let Value::Object(members) = value else {
+        return;
+    };
+    members.retain(|key, member| {
+        let mark = at.len();
+        at.push('/');
+        at.push_str(&escape_token(key));
+        let keep = if member.is_null() {
+            dropped.push(Dropped {
+                pointer: at.clone(),
+                reason: "null is not a value".to_owned(),
+            });
+            false
+        } else {
+            let held = !matches!(member, Value::Object(m) if m.is_empty());
+            drop_nulls(member, at, dropped);
+            !held || !matches!(member, Value::Object(m) if m.is_empty())
+        };
+        at.truncate(mark);
+        keep
+    });
+}
+
 /// A part [`Statistics::fit`] removed, by its document pointer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dropped {
@@ -256,6 +339,124 @@ impl Statistics {
             tokens: self.tokens.map(|t| fit.tokens(t, "/statistics/tokens")),
         };
         (fitted, fit.dropped)
+    }
+
+    /// `self` laid over `under`: per part, a value `self` sets wins and one
+    /// only `under` sets is kept. Objects merge key by key; a list or a
+    /// `model` is one part.
+    #[must_use]
+    pub fn over(self, under: Self) -> Self {
+        fn lay(over: Value, under: Value) -> Value {
+            match (over, under) {
+                (Value::Object(over), Value::Object(mut under)) => {
+                    for (key, value) in over {
+                        let merged = match under.remove(&key) {
+                            Some(below) => lay(value, below),
+                            None => value,
+                        };
+                        under.insert(key, merged);
+                    }
+                    Value::Object(under)
+                }
+                (over, _) => over,
+            }
+        }
+        let to_value = |s: Self| serde_json::to_value(s).expect("Statistics always serializes");
+        serde_json::from_value(lay(to_value(self), to_value(under)))
+            .expect("two sections merged object by object read back as one")
+    }
+
+    /// The `statistics` member of the document body `raw`, read as by
+    /// [`read`](Self::read), or `None` when it has none. Read on its own, so a
+    /// body that cannot be read whole still yields its section.
+    ///
+    /// # Errors
+    ///
+    /// When `raw`, or its `statistics`, is not JSON.
+    pub fn of_document(raw: &str) -> Result<Option<(Self, Vec<Dropped>)>, serde_json::Error> {
+        #[derive(Deserialize)]
+        struct Body {
+            #[serde(default)]
+            statistics: Option<Value>,
+        }
+        Ok(serde_json::from_str::<Body>(raw)?
+            .statistics
+            .map(Self::read))
+    }
+
+    /// The `statistics` member of the document body `raw` as it came, or
+    /// `None` when it has none or `raw` is not JSON at all.
+    #[must_use]
+    pub fn raw_of_document(raw: &str) -> Option<Box<RawValue>> {
+        #[derive(Deserialize)]
+        struct Body {
+            #[serde(default)]
+            statistics: Option<Box<RawValue>>,
+        }
+        serde_json::from_str::<Body>(raw).ok()?.statistics
+    }
+
+    /// `self` written into the server's section `raw`, which mtui read as
+    /// `server`: each part `self` sets differently from `server` is set, and
+    /// every other part of `raw`, keys this model lacks included, goes back
+    /// as it came. A list or a `model` is one part. When `raw` is not a JSON
+    /// object mtui can read, it goes back unchanged and the flag is `false`:
+    /// none of `self` was written.
+    #[must_use]
+    pub fn onto(&self, server: &Self, raw: Option<&RawValue>) -> (Section, bool) {
+        let mut section = match raw {
+            None => Value::Object(Map::new()),
+            Some(raw) => match serde_json::from_str::<Value>(raw.get()) {
+                Ok(section @ Value::Object(_)) => section,
+                _ => return (Section::Json(raw.to_owned()), false),
+            },
+        };
+        let to_value = |s: &Self| serde_json::to_value(s).expect("Statistics always serializes");
+        write_changed(&mut section, to_value(self), &to_value(server));
+        let section = match section {
+            Value::Object(parts) if parts.is_empty() => return (Section::Omitted, true),
+            section => section,
+        };
+        let json = serde_json::value::to_raw_value(&section).expect("a Value always serializes");
+        (Section::Json(json), true)
+    }
+
+    /// The parts of `section` this model reads, less what the schema would
+    /// refuse ([`fit`](Self::fit)). Each part of `time` and `tokens` is read
+    /// on its own, so one that cannot be read is dropped and named without
+    /// losing the rest.
+    #[must_use]
+    pub fn read(mut section: Value) -> (Self, Vec<Dropped>) {
+        let mut out = Self::default();
+        let mut dropped = Vec::new();
+        drop_nulls(&mut section, &mut String::from("/statistics"), &mut dropped);
+        let mut unreadable = |pointer: String| {
+            dropped.push(Dropped {
+                pointer,
+                reason: "not a part this model reads".to_owned(),
+            });
+        };
+        let Value::Object(section) = section else {
+            unreadable("/statistics".to_owned());
+            return (out, dropped);
+        };
+        for (key, parts) in section {
+            let at = format!("/statistics/{}", escape_token(&key));
+            let (Value::Object(parts), "time" | "tokens") = (parts, key.as_str()) else {
+                unreadable(at);
+                continue;
+            };
+            for (part, value) in parts {
+                let one = json!({ key.clone(): { part.clone(): value } });
+                match serde_json::from_value::<Self>(one) {
+                    Ok(read) => out = read.over(out),
+                    Err(_) => unreadable(format!("{at}/{}", escape_token(&part))),
+                }
+            }
+        }
+        let (fit, mut refused) = out.fit();
+        dropped.append(&mut refused);
+        (fit, dropped)
     }
 }
 
@@ -433,11 +634,18 @@ impl Fitter {
 
     fn text(&mut self, text: Option<String>, at: String) -> Option<String> {
         let text = text?;
-        if text.chars().count() <= CAP {
-            Some(text)
-        } else {
+        if text.chars().count() > CAP {
             self.drop(at, "longer than 256 characters");
             None
+        } else if text.chars().any(super::control::is_refused) {
+            self.drop(
+                at,
+                "holds a C0 control character (U+0000–U+001F) other than tab, newline and \
+                 carriage return",
+            );
+            None
+        } else {
+            Some(text)
         }
     }
 

@@ -18,6 +18,7 @@ use mtui_testreport::{
     PendingEdits, RestoreError, RevisionError, SaveError, SaveJob, SavedEdits, TestReportBase,
 };
 use mtui_types::report_document::patch::{self, Seams, Selector};
+use mtui_types::report_document::statistics::Statistics;
 use mtui_types::report_document::{Section, SectionWriteError, policy};
 use mtui_types::sanitize::{MESSAGE_LIMIT, POINTER_LIMIT, QUOTE_LIMIT, one_line};
 use serde_json::{Map, Value, json};
@@ -526,6 +527,54 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
         read_only: true,
     };
 
+    let statistics_write = ToolDescriptor {
+        name: "report_statistics_write".to_owned(),
+        description: format!(
+            "Merge `statistics`, parts of the report's `statistics` section (`time`: \
+             `timeline`, `wall`, `by_phase`, `by_activity`, `rounds`, `waits`, `host_time`; \
+             `tokens`: `model`, `harness`, `attribution`, `by_phase`, `by_activity`, `rounds`, \
+             `by_tool`), into this session's copy for the template: a value written here wins \
+             over an earlier one and over TeReGen's, part by part, and a part only TeReGen holds \
+             is kept. A part the report schema would refuse, one that cannot be read, or a text \
+             holding a C0 control character (U+0000–U+001F) other than tab, newline and \
+             carriage return is dropped and named in `dropped`; the call is refused only when nothing fits. mtui \
+             adds the `waits.session_busy` and per-host `host_time` it measured; `tokens.by_tool` \
+             is the client's to fill. Kept in memory while the template is loaded; `commit` \
+             sends it and report_statistics_sync back-fills it. Refused, storing nothing, while \
+             TeReGen's schema is not confirmed to serve the section. {DOCUMENT_NOTE} \
+             {TEMPLATE_NOTE}"
+        ),
+        input_schema: schema(
+            vec![
+                (
+                    "statistics",
+                    json!({ "type": "object", "description": "Parts of the `statistics` section, e.g. `{\"tokens\": {\"harness\": \"opencode\"}}`." }),
+                ),
+                ("template", template_prop()),
+            ],
+            &["statistics"],
+        ),
+        read_only: false,
+    };
+
+    let statistics_sync = ToolDescriptor {
+        name: "report_statistics_sync".to_owned(),
+        description: "Write each loaded template's statistics (report_statistics_write's, laid \
+             over what mtui measured) to TeReGen: every loaded template whose section TeReGen \
+             serves is written on each call, decided reports included. Each is written onto \
+             TeReGen's current copy, so uncommitted document edits are not sent, and parts of \
+             the section mtui does not model go back as TeReGen holds them. `results` names \
+             each template: `stored`, `nothing to send` (also when TeReGen's copy already \
+             holds it, which is not written again), or why it was refused; a refused \
+             template keeps its copy. `not_served` names the templates whose schema was not \
+             confirmed to serve the section; nothing is uploaded for them. A cancel stops the \
+             call before the next template; one already being written is finished. Refused when no report is \
+             loaded."
+            .to_owned(),
+        input_schema: schema(vec![], &[]),
+        read_only: false,
+    };
+
     vec![
         sections,
         section_read,
@@ -540,6 +589,8 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
         new_issue_delete,
         files,
         file_read,
+        statistics_write,
+        statistics_sync,
     ]
     .into_iter()
     .chain(crate::published_tools::published_tool_descriptors())
@@ -738,6 +789,15 @@ async fn dispatch_document_tool_inner(
                 opt_str(kwargs, "issue_id")?.ok_or_else(|| refuse("`issue_id` is required"))?;
             report_new_issue_delete(session, issue_id, template, if_revision, ran_under).await?
         }
+        "report_statistics_write" => {
+            let value = kwargs
+                .get("statistics")
+                .filter(|v| v.is_object())
+                .cloned()
+                .ok_or_else(|| refuse("`statistics` must be an object"))?;
+            report_statistics_write(session, value, template, ran_under).await?
+        }
+        "report_statistics_sync" => report_statistics_sync(session, cancel, ran_under).await?,
         "report_files" => report_files(session, template, ran_under).await?,
         "report_file_read" => {
             let path = opt_str(kwargs, "path")?.ok_or_else(|| refuse("`path` is required"))?;
@@ -1860,6 +1920,144 @@ async fn report_field_patch(
         },
     )
     .await
+}
+
+async fn report_statistics_write(
+    session: &McpSession,
+    value: Value,
+    template: Option<&str>,
+    ran_under: Option<&ScopeSlot>,
+) -> Result<Value, McpCommandError> {
+    let (written, dropped) = Statistics::read(value);
+    let dropped: Vec<Value> = dropped
+        .iter()
+        .map(
+            |d| json!({ "pointer": one_line(&d.pointer, Some(POINTER_LIMIT)), "reason": d.reason }),
+        )
+        .collect();
+    if written == Statistics::default() {
+        return Err(refuse(format!(
+            "nothing in `statistics` fits the report schema: {}",
+            one_line(&Value::from(dropped).to_string(), Some(MESSAGE_LIMIT))
+        )));
+    }
+    let _scope = session.scoped_lock(template).await;
+    let mut guard = session.session().lock().await;
+    let rrid = resolve_rrid(&guard, template)?;
+    record_scope(ran_under, || CallScope::Templates(vec![rrid.clone()]));
+    let waits = session.measured_waits(&rrid);
+    guard
+        .with_report_mut(&rrid, |report| {
+            let base = report.base_mut();
+            let id = base.document.as_ref().ok_or_else(no_document)?.id.clone();
+            if !base.statistics_served {
+                return Err(refuse(
+                    "TeReGen's schema was not confirmed to serve the `statistics` section, so \
+                     nothing was stored",
+                ));
+            }
+            let earlier = base.statistics_local.take().unwrap_or_default();
+            base.statistics_local = Some(written.over(earlier));
+            base.statistics_waits = waits;
+            Ok(json!({ "id": id, "dropped": dropped }))
+        })
+        .map_err(|access| access_refusal(access, &rrid))?
+}
+
+/// Back-fills every loaded template's statistics; see the tool's description.
+///
+/// The session mutex is held only to read and adopt: each template's round
+/// trip runs under its own per-RRID lock, so other calls are not held up.
+async fn report_statistics_sync(
+    session: &McpSession,
+    cancel: Option<&CancellationToken>,
+    ran_under: Option<&ScopeSlot>,
+) -> Result<Value, McpCommandError> {
+    let rrids = session.session().lock().await.templates.rrids();
+    if rrids.is_empty() {
+        return Err(refuse("no report loaded, please use load_template first"));
+    }
+    record_scope(ran_under, || CallScope::Templates(rrids.clone()));
+    let mut results = Map::new();
+    let mut not_served = Vec::new();
+    let mut client = None;
+    let mut cancelled = false;
+    for rrid in rrids {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            cancelled = true;
+            break;
+        }
+        let scope = session.scoped_lock(Some(&rrid)).await;
+        let waits = session.measured_waits(&rrid);
+        let (ready, built) = {
+            let mut guard = session.session().lock().await;
+            let ready = guard.with_report_mut(&rrid, |report| {
+                let base = report.base_mut();
+                base.statistics_waits = waits;
+                if let Some(drift) = &base.schema_drift {
+                    return Err(format!(
+                        "teregen's report schema differs from this mtui's ({})",
+                        one_line(drift, Some(POINTER_LIMIT))
+                    ));
+                }
+                Ok((base.statistics_served, base.statistics_over(None)))
+            });
+            let needs_client = client.is_none() && matches!(ready, Ok(Ok((true, Some(_)))));
+            let built = needs_client.then(|| session.teregen_writer(&guard));
+            (ready, built)
+        };
+        if let Some(built) = built {
+            client = Some(std::sync::Arc::new(built.map_err(refuse)?));
+        }
+        let outcome = match ready {
+            Err(access) => access_refusal(access, &rrid).stderr,
+            Ok(Err(drift)) => drift,
+            Ok(Ok((false, _))) => {
+                not_served.push(rrid);
+                continue;
+            }
+            Ok(Ok((true, None))) => "nothing to send".to_owned(),
+            Ok(Ok((true, Some(local)))) => {
+                let client = std::sync::Arc::clone(client.as_ref().expect("built above"));
+                let shared = std::sync::Arc::clone(session.session());
+                let target = rrid.clone();
+                // A spawned task, so a dropped call cannot land between the
+                // PUT and its adoption, which would leave a stale ETag.
+                let write = tokio::spawn(async move {
+                    let _scope = scope;
+                    let Some(synced) =
+                        mtui_testreport::sync_statistics(&client, &target, local).await?
+                    else {
+                        return Ok(false);
+                    };
+                    let _ = shared
+                        .lock()
+                        .await
+                        .with_report_mut(&target, |report| report.base_mut().adopt_synced(&synced));
+                    Ok::<_, mtui_testreport::SyncError>(true)
+                });
+                match write.await {
+                    Ok(Ok(true)) => "stored".to_owned(),
+                    Ok(Ok(false)) => "nothing to send".to_owned(),
+                    Ok(Err(e)) => one_line(&e.to_string(), Some(MESSAGE_LIMIT)),
+                    Err(e) => one_line(&format!("the write failed: {e}"), Some(MESSAGE_LIMIT)),
+                }
+            }
+        };
+        results.insert(rrid, Value::String(outcome));
+    }
+    let mut out = json!({ "results": results });
+    if !not_served.is_empty() {
+        out["not_served"] = json!(format!(
+            "TeReGen's schema was not confirmed to serve the statistics section; nothing was \
+             uploaded for {}",
+            not_served.join(", ")
+        ));
+    }
+    if cancelled {
+        out["cancelled"] = json!(true);
+    }
+    Ok(out)
 }
 
 async fn report_issue_write(
