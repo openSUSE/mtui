@@ -572,12 +572,34 @@ fn other_builds(
 
 // --- openQA job-group enumeration ---
 
-/// The openQA job-group list, as fetched by [`fetch_job_groups`].
+/// The openQA job-group lookup tables, as fetched by [`fetch_job_groups`].
 ///
 /// Opaque on purpose: it is fetched once and handed to [`single_incidents`] and
-/// [`aggregated_updates`], which resolve group ids from it.
-#[derive(Debug, Clone)]
-pub struct JobGroups(Vec<serde_json::Value>);
+/// [`aggregated_updates`], which resolve group ids from it. Only the id maps are
+/// kept; the response's per-group YAML templates are dropped after the fetch.
+#[derive(Debug, Clone, Default)]
+pub struct JobGroups {
+    incident: HashMap<String, i64>,
+    aggregated: HashMap<String, i64>,
+}
+
+impl JobGroups {
+    fn from_list(groups: &[serde_json::Value]) -> Self {
+        Self {
+            incident: incident_groups(groups),
+            aggregated: aggregated_groups(groups),
+        }
+    }
+
+    /// Resolve a SLE version or aggregated-group name to its openQA group id,
+    /// an incident group taking precedence. `None` when the key is unknown.
+    fn group_id(&self, key: &str) -> Option<i64> {
+        self.incident
+            .get(key)
+            .or_else(|| self.aggregated.get(key))
+            .copied()
+    }
+}
 
 /// Fetch the full openQA job-group list for a host.
 ///
@@ -590,10 +612,10 @@ pub struct JobGroups(Vec<serde_json::Value>);
 /// an error status, or its response exceeds the client's size cap.
 pub async fn fetch_job_groups(oqa: &ruoqa::Client) -> Result<JobGroups, OqaSearchError> {
     let data = oqa_request(oqa, "/api/v1/job_groups").await?;
-    Ok(JobGroups(match data {
-        serde_json::Value::Array(groups) => groups,
-        _ => Vec::new(),
-    }))
+    Ok(match data {
+        serde_json::Value::Array(groups) => JobGroups::from_list(&groups),
+        _ => JobGroups::from_list(&[]),
+    })
 }
 
 /// A job-group has a usable template that is not a SLE-Micro one.
@@ -689,8 +711,8 @@ fn aggregated_groups(groups: &[serde_json::Value]) -> HashMap<String, i64> {
     })
 }
 
-/// Resolve a SLE version or aggregated-group name to its openQA group id.
-/// Returns `None` when the key is unknown.
+/// Reference implementation of [`JobGroups::group_id`] over the raw list.
+#[cfg(test)]
 fn get_group_id(groups: &[serde_json::Value], key: &str) -> Option<i64> {
     incident_groups(groups)
         .get(key)
@@ -982,7 +1004,7 @@ pub async fn single_incidents(
     let jobs: Vec<(usize, String, Option<i64>)> = versions
         .iter()
         .enumerate()
-        .map(|(idx, version)| (idx, version.clone(), get_group_id(&groups.0, version)))
+        .map(|(idx, version)| (idx, version.clone(), groups.group_id(version)))
         .collect();
     let build = build.to_owned();
     let mut indexed: Vec<(usize, VersionResult)> = stream::iter(jobs)
@@ -1079,7 +1101,7 @@ pub async fn aggregated_updates(
     // skipped), so each survivor has a stable output position.
     let mut valid_groups: Vec<(String, i64)> = Vec::new();
     for group in groups_wanted {
-        let Some(group_id) = get_group_id(&groups.0, group) else {
+        let Some(group_id) = groups.group_id(group) else {
             tracing::warn!(
                 "Not a valid version (single incident) or group (aggregated updates): {group}"
             );
@@ -1550,5 +1572,40 @@ mod tests {
         assert_eq!(get_group_id(&groups, "15-SP5"), Some(490));
         assert_eq!(get_group_id(&groups, "core"), Some(333));
         assert_eq!(get_group_id(&groups, "99-SP99"), None);
+    }
+
+    #[test]
+    fn slim_lookup_matches_reference() {
+        let list = vec![
+            group(1, "SLE 15 SP5 Core Incidents", "first"),
+            group(2, "SLE 15 SP5 Core Incidents", "second"),
+            json!({"name": "SLE 15 SP4 Core Incidents", "template": "tpl"}),
+            json!({"id": 3, "template": "tpl"}),
+            group(4, "SLE 15 SP3 Core Incidents", "sle-micro-5.3"),
+            group(5, "SLE 15 SP2 Core Incidents", ""),
+            group(6, "SLE 16.0 Core Incidents", "tpl"),
+            group(7, "16.0 Maintenance Updates", "tpl"),
+            group(8, "Core Maintenance Updates", "tpl"),
+            group(9, "Core Maintenance Updates", "later"),
+            group(10, "SAP/HA Maintenance Updates", "tpl"),
+            group(11, "Public Cloud Maintenance Updates", "tpl"),
+            group(12, "SLE 15 SP6 Core Incidents DEV", "tpl"),
+        ];
+        let slim = JobGroups::from_list(&list);
+        let keys = [
+            "15-SP5", "15-SP4", "15-SP3", "15-SP2", "15-SP6", "16.0", "core", "sap", "cloud", "",
+            "99-SP99",
+        ];
+        for key in keys {
+            assert_eq!(slim.group_id(key), get_group_id(&list, key), "key {key:?}");
+        }
+        assert_eq!(slim.group_id("15-SP5"), Some(2), "last duplicate wins");
+        assert_eq!(
+            slim.group_id("16.0"),
+            Some(6),
+            "incident outranks aggregated"
+        );
+        assert_eq!(slim.group_id("15-SP4"), Some(0), "missing id is 0");
+        assert_eq!(slim.group_id("15-SP3"), None, "micro template is skipped");
     }
 }

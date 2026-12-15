@@ -467,7 +467,7 @@ async fn job_groups_gzip_parses() {
         .expect("a gzip job_groups body parses");
 
     assert!(
-        format!("{groups:?}").contains("SLE 15 SP5 Core Incidents"),
+        format!("{groups:?}").contains(r#""15-SP5": 1"#),
         "{groups:?}"
     );
 }
