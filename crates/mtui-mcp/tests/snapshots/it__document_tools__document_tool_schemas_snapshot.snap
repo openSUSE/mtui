@@ -431,6 +431,38 @@ expression: pretty
     "read_only": true
   },
   {
+    "description": "Merge `statistics`, parts of the report's `statistics` section (`time`: `timeline`, `wall`, `by_phase`, `by_activity`, `rounds`, `waits`, `host_time`; `tokens`: `model`, `harness`, `attribution`, `by_phase`, `by_activity`, `rounds`, `by_tool`), into this session's copy for the template: a value written here wins over an earlier one and over TeReGen's, part by part, and a part only TeReGen holds is kept. A part the report schema would refuse, one that cannot be read, or a text holding a C0 control character (U+0000–U+001F) other than tab, newline and carriage return is dropped and named in `dropped`; the call is refused only when nothing fits. mtui adds the `waits.session_busy` and per-host `host_time` it measured; `tokens.by_tool` is the client's to fill. Kept in memory while the template is loaded; `commit` sends it and report_statistics_sync back-fills it. Refused, storing nothing, while TeReGen's schema is not confirmed to serve the section. Needs a loaded report document; without one it refuses (run load_template or regenerate). Pass `template=<rrid>` to target a specific loaded template; required when more than one is loaded.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "statistics": {
+          "description": "Parts of the `statistics` section, e.g. `{\"tokens\": {\"harness\": \"opencode\"}}`.",
+          "type": "object"
+        },
+        "template": {
+          "description": "RRID of a loaded template to target (required when >1 loaded).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "statistics"
+      ],
+      "type": "object"
+    },
+    "name": "report_statistics_write",
+    "read_only": false
+  },
+  {
+    "description": "Write each loaded template's statistics (report_statistics_write's, laid over what mtui measured) to TeReGen: every loaded template whose section TeReGen serves is written on each call, decided reports included. Each is written onto TeReGen's current copy, so uncommitted document edits are not sent, and parts of the section mtui does not model go back as TeReGen holds them. `results` names each template: `stored`, `nothing to send` (also when TeReGen's copy already holds it, which is not written again), or why it was refused; a refused template keeps its copy. `not_served` names the templates whose schema was not confirmed to serve the section; nothing is uploaded for them. A cancel stops the call before the next template; one already being written is finished. Refused when no report is loaded.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "name": "report_statistics_sync",
+    "read_only": false
+  },
+  {
     "description": "Without `section`, list the published report document's sections (`name`, byte `size`, `has_unanswered`) and its completeness (`complete`, `unfilled`); with it, return that section as JSON (`data`), as stored: its strings may hold control characters. `published` is false, with a `message`, when TeReGen holds no report for the RRID; any other failure (still generating, stale, unreadable, a schema this mtui does not read) is an error. Reads TeReGen's published copy by `rrid`; needs nothing loaded and changes nothing, locally or on the server. Every result carries `rrid` and `\"source\": \"published\"`, and a `note` when this session holds unsaved report-document edits to the same update that the published copy does not include.",
     "input_schema": {
       "additionalProperties": false,

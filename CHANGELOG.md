@@ -10,6 +10,31 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- MCP: `report_statistics_write` merges a client's parts of the report's
+  `statistics` section into this session's copy for a loaded template, part
+  by part over TeReGen's, dropping and naming each part the schema refuses
+  (a `null` included) and each text holding a C0 control other than tab,
+  newline and carriage return, and is refused while TeReGen's schema is not
+  confirmed to serve the section; mtui adds `waits.session_busy` and
+  per-host `host_time` (prepare counted as install, downgrade as cleanup);
+  `commit` and `report_statistics_sync` measure the waits again as they
+  start.
+  `report_statistics_sync` writes the statistics of every loaded template
+  TeReGen serves the section for, decided ones included, onto TeReGen's
+  current copy on each call, skipping a template whose copy already holds
+  the section (`nothing to send`, its `ETag` unchanged) and refusing one
+  whose section is not an object mtui can write into; it stops before the
+  next template on a cancel, and is refused with no report loaded.
+  **MCP schema note:** two new tools, both in the `core` profile.
+- `commit` sends the report's `statistics` while TeReGen serves the section,
+  writing mtui's parts into TeReGen's section and sending every other part of
+  it back as it came, keys mtui does not model included. A section mtui
+  cannot read goes back unchanged, without mtui's parts, and `commit` says
+  so. A statistics part TeReGen refuses is not stored: the document is stored
+  with TeReGen's own section and `commit` names the refused pointers. Without
+  the section on the server, `commit` writes none of mtui's. A document that
+  could not be read whole is no longer refused only because TeReGen serves
+  the section.
 - MCP: every `call_log` entry carries `queued_ms`, how long the call waited
   to hold the session's locks (`0` when it never waited, its wait until
   refusal when refused); a job's terminal entry carries its worker's wait,

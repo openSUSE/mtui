@@ -8,7 +8,7 @@
 //! document ingest [`crate::ingest`], per-report host-connect logic
 //! [`crate::reports`].
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -21,6 +21,8 @@ use mtui_datasources::oqa_search::results::OpenQAOverviewResult;
 use mtui_datasources::qem_dashboard::dashboard_openqa::DashboardAutoOpenQA;
 use mtui_hosts::{HostArbiter, HostsGroup, Owner, SetRepo};
 use mtui_types::package::Package;
+use mtui_types::report_document::statistics::{Dropped, Name, Seconds, Statistics, Time};
+use mtui_types::sanitize::sanitize_log;
 use mtui_types::{OpenQAResults, RequestReviewID, System, SystemProduct, UpdateSource, Workflow};
 
 use crate::reports::update_flow;
@@ -167,10 +169,19 @@ pub struct TestReportBase {
     /// cannot be ruled out. While set with an unreadable document, every write
     /// to teregen is refused.
     pub schema_unchecked: bool,
-    /// The live report schema serves `statistics`, which
-    /// [`document`](Self::document) does not carry yet. While set with an
-    /// unreadable document, every write to teregen is refused.
+    /// The live report schema serves `statistics`, so `commit` sends them.
     pub statistics_served: bool,
+    /// The server copy's `statistics`, less every part the schema would
+    /// refuse; `None` when it had none or none could be read.
+    pub statistics: Option<mtui_types::report_document::statistics::Statistics>,
+    /// The server copy's `statistics` as it came, which an upload writes
+    /// mtui's parts into; `None` when it had none.
+    pub statistics_raw: Option<Box<serde_json::value::RawValue>>,
+    /// The statistics written in this session, laid over
+    /// [`statistics`](Self::statistics) on upload.
+    pub statistics_local: Option<mtui_types::report_document::statistics::Statistics>,
+    /// The waits mtui measured for this template, by wait name.
+    pub statistics_waits: BTreeMap<Name, Seconds>,
     /// `true` while [`document`](Self::document) holds authored edits that no
     /// `commit` has uploaded yet.
     pub document_dirty: bool,
@@ -248,17 +259,90 @@ impl TestReportBase {
             schema_additions: Vec::new(),
             schema_unchecked: false,
             statistics_served: false,
+            statistics: None,
+            statistics_raw: None,
+            statistics_local: None,
+            statistics_waits: BTreeMap::new(),
         }
     }
 
     /// Keeps the server copy `document` was parsed from beside it, so its
-    /// unmodelled keys are sent back unchanged on upload. A report without a
-    /// document keeps nothing.
+    /// unmodelled keys are sent back unchanged on upload, and reads its
+    /// [`statistics`](Self::statistics). A report without a document keeps
+    /// nothing.
     pub fn adopt_unmodelled(&mut self, raw: &str) {
         self.document_unmodelled = self.document.as_ref().map_or_else(
             mtui_types::report_document::Unmodelled::default,
             |document| mtui_types::report_document::Unmodelled::of(raw, document),
         );
+        let read = self.document.is_some();
+        self.statistics = read.then(|| document_statistics(raw)).flatten();
+        self.statistics_raw = read.then(|| Statistics::raw_of_document(raw)).flatten();
+    }
+
+    /// [`statistics_local`](Self::statistics_local) laid over what mtui
+    /// measured, laid over `server`, less what the schema would refuse.
+    #[must_use]
+    pub fn statistics_over(&self, server: Option<Statistics>) -> Option<Statistics> {
+        let local = self.statistics_local.clone().unwrap_or_default();
+        let merged = local
+            .over(self.measured_statistics())
+            .over(server.unwrap_or_default());
+        let (fit, dropped) = merged.fit();
+        log_dropped("the merged section", &dropped);
+        (fit != Statistics::default()).then_some(fit)
+    }
+
+    /// Adopts `synced` when it was written onto the copy this report holds,
+    /// so the next `commit` writes against the stored one; `false` otherwise.
+    pub fn adopt_synced(&mut self, synced: &crate::commit_upload::Synced) -> bool {
+        if self.document_etag.as_deref() != Some(synced.based_on.as_str()) {
+            return false;
+        }
+        self.document_etag.clone_from(&synced.etag);
+        self.statistics = document_statistics(&synced.raw);
+        self.statistics_raw = Statistics::raw_of_document(&synced.raw);
+        true
+    }
+
+    /// [`statistics_over`](Self::statistics_over) the server copy.
+    #[must_use]
+    pub fn statistics_to_send(&self) -> Option<Statistics> {
+        self.statistics_over(self.statistics.clone())
+    }
+
+    /// The waits mtui measured, and each host's logged seconds per validation
+    /// step, prepare counted as install and downgrade as cleanup.
+    fn measured_statistics(&self) -> Statistics {
+        let host_time: BTreeMap<String, BTreeMap<Name, Seconds>> = self
+            .targets
+            .names()
+            .into_iter()
+            .filter_map(|host| {
+                let spent = mtui_types::hostlog::host_time(self.targets.get(&host)?.out());
+                let steps: BTreeMap<Name, Seconds> = [
+                    ("install", spent.install),
+                    ("update", spent.update),
+                    ("test", spent.test),
+                    ("cleanup", spent.cleanup),
+                    ("reboot", spent.reboot),
+                ]
+                .into_iter()
+                .filter(|(_, seconds)| *seconds > 0)
+                .map(|(step, seconds)| (Name(step.to_owned()), Seconds(seconds as f64)))
+                .collect();
+                (!steps.is_empty()).then_some((host, steps))
+            })
+            .collect();
+        let time = Time {
+            waits: (!self.statistics_waits.is_empty()).then(|| self.statistics_waits.clone()),
+            host_time: (!host_time.is_empty()).then_some(host_time),
+            ..Time::default()
+        };
+        Statistics {
+            time: (time != Time::default()).then_some(time),
+            tokens: None,
+        }
     }
 
     /// Records that the pointers in `touched` were authored onto the document
@@ -522,7 +606,7 @@ pub trait TestReport {
 
     /// The Bugzilla `id -> title` and Jira `id -> title` maps.
     ///
-    /// Sorted [`BTreeMap`](std::collections::BTreeMap)s so the display renders
+    /// Sorted [`BTreeMap`]s so the display renders
     /// ids in a stable order.
     fn bug_maps(
         &self,
@@ -897,6 +981,33 @@ pub enum HashCheck {
     /// The PR head Gitea sent is missing or not a commit id; carries the
     /// error text, which never quotes the head.
     BadHead(String),
+}
+
+/// Logs each part of `whose` statistics that was dropped.
+pub(crate) fn log_dropped(whose: &str, dropped: &[Dropped]) {
+    for part in dropped {
+        tracing::warn!(
+            pointer = %sanitize_log(&part.pointer, Some(200)),
+            reason = %part.reason,
+            "statistics: dropped a part of {whose} the report schema refuses"
+        );
+    }
+}
+
+/// The `statistics` of the document body `raw`, each dropped part logged;
+/// `None` when it has none or none could be read.
+pub(crate) fn document_statistics(raw: &str) -> Option<Statistics> {
+    match Statistics::of_document(raw) {
+        Ok(read) => {
+            let (statistics, dropped) = read?;
+            log_dropped("teregen's copy", &dropped);
+            (statistics != Statistics::default()).then_some(statistics)
+        }
+        Err(e) => {
+            tracing::warn!(error = %sanitize_log(&e.to_string(), Some(200)), "statistics: dropped teregen's copy, which could not be read");
+            None
+        }
+    }
 }
 
 #[cfg(test)]

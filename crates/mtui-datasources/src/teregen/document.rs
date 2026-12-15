@@ -17,6 +17,7 @@
 use mtui_config::Config;
 use mtui_types::report_document::{
     DocumentError, ReportDocument, Unmodelled, UploadBody, parse_and_log_dropped_keys,
+    statistics::Section,
 };
 use mtui_types::sanitize::{sanitize_external, sanitize_log};
 use reqwest::StatusCode;
@@ -504,12 +505,13 @@ impl TeregenV2 {
         document: &ReportDocument,
         precondition: &Precondition,
     ) -> Result<UploadOutcome, TeregenV2WriteError> {
-        self.upload_document_with(rrid, document, &Unmodelled::None, precondition)
+        self.upload_document_with(rrid, document, &Unmodelled::None, None, precondition)
             .await
     }
 
     /// [`upload_document`](Self::upload_document) with `unmodelled`'s keys
-    /// sent back as the server last sent them.
+    /// sent back as the server last sent them, and `statistics`, when given,
+    /// as the `statistics` member (see [`Unmodelled::body_with`]).
     ///
     /// # Errors
     ///
@@ -519,6 +521,7 @@ impl TeregenV2 {
         rrid: &str,
         document: &ReportDocument,
         unmodelled: &Unmodelled,
+        statistics: Option<&Section>,
         precondition: &Precondition,
     ) -> Result<UploadOutcome, TeregenV2WriteError> {
         let Some(auth) = &self.auth else {
@@ -527,9 +530,10 @@ impl TeregenV2 {
         if document.id != rrid {
             return Err(TeregenV2WriteError::IdMismatch);
         }
-        let UploadBody { json: body, lost } = unmodelled.body(document).map_err(|e| {
-            TeregenV2WriteError::Transport(format!("failed to serialize the document: {e}"))
-        })?;
+        let UploadBody { json: body, lost } =
+            unmodelled.body_with(document, statistics).map_err(|e| {
+                TeregenV2WriteError::Transport(format!("failed to serialize the document: {e}"))
+            })?;
         if body.len() > MAX_API_BODY {
             return Err(TeregenV2WriteError::TooLarge);
         }

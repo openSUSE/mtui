@@ -765,9 +765,10 @@ impl McpServer {
                 }
             }
             // A hand-written report-document or in-band transfer (get/put)
-            // tool. The document tools edit the loaded document in memory, never the
-            // engine or a host, so a plain drop on cancel strands nothing; a transfer
-            // holds only per-call locks.
+            // tool. The document tools touch no engine or host, so a plain drop
+            // on cancel strands nothing: report_statistics_sync writes each
+            // template and adopts the result on a spawned task, which a drop
+            // does not split. A transfer holds only per-call locks.
             else if self.surface.document_tools.contains(name)
                 || self.surface.transfer_tools.contains(name)
             {

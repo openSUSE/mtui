@@ -934,10 +934,17 @@ pub struct McpSession {
     shutdown: CancellationToken,
     /// The grace a call or job cancelled by the shutdown gets before its abort.
     shutdown_grace: std::sync::OnceLock<Duration>,
+    /// Builds the TeReGen write client in place of the session's credentials;
+    /// see [`set_teregen_writer`](Self::set_teregen_writer).
+    teregen_writer: StdMutex<Option<TeregenWriter>>,
     /// Test hook run as soon as a call takes the hold its fork is built in.
     #[cfg(test)]
     fork_hook: StdMutex<Option<ForkHook>>,
 }
+
+/// Builds an authenticated TeReGen client for a session.
+pub type TeregenWriter =
+    Arc<dyn Fn(&Session) -> Result<mtui_datasources::teregen::TeregenV2, String> + Send + Sync>;
 
 /// An acquired hold on the concurrency gate for one command/tool invocation.
 ///
@@ -1160,9 +1167,29 @@ impl McpSession {
             faults: StdMutex::new(Vec::new()),
             shutdown: CancellationToken::new(),
             shutdown_grace: std::sync::OnceLock::new(),
+            teregen_writer: StdMutex::new(None),
             #[cfg(test)]
             fork_hook: StdMutex::new(None),
         })
+    }
+
+    /// Builds TeReGen write clients with `writer` instead of from the user's
+    /// credentials, so a test never reads them.
+    #[doc(hidden)]
+    pub fn set_teregen_writer(&self, writer: TeregenWriter) {
+        *lock_unpoisoned(&self.teregen_writer) = Some(writer);
+    }
+
+    /// The TeReGen write client for `session`.
+    pub(crate) fn teregen_writer(
+        &self,
+        session: &Session,
+    ) -> Result<mtui_datasources::teregen::TeregenV2, String> {
+        let writer = lock_unpoisoned(&self.teregen_writer).clone();
+        match writer {
+            Some(writer) => writer(session),
+            None => mtui_core::commands::teregen_v2_writer(session).map_err(|e| e.to_string()),
+        }
     }
 
     /// Whether this handle session's close has begun.
@@ -1319,6 +1346,41 @@ impl McpSession {
         let keys = log.keys_for(scope, &serde_json::Map::new(), refused, loaded.as_deref());
         let fanout = keys.len() > 1;
         log.record(&keys, entry, fanout);
+    }
+
+    /// The waits this session measured for `rrid`, as the report's
+    /// `statistics.time.waits`: `session_busy`, the seconds its calls queued
+    /// for their locks.
+    pub(crate) fn measured_waits(
+        &self,
+        rrid: &str,
+    ) -> std::collections::BTreeMap<
+        mtui_types::report_document::statistics::Name,
+        mtui_types::report_document::statistics::Seconds,
+    > {
+        use mtui_types::report_document::statistics::{Name, Seconds};
+        let queued = lock_unpoisoned(&self.call_log).queued_ms(rrid);
+        (queued > 0)
+            .then(|| {
+                (
+                    Name("session_busy".to_owned()),
+                    Seconds(queued as f64 / 1000.0),
+                )
+            })
+            .into_iter()
+            .collect()
+    }
+
+    /// Before a `commit`, the waits its upload sends: those logged so far.
+    fn refresh_commit_waits(&self, session: &mut Session, name: &str, scope: &CallScope) {
+        let (CallScope::Templates(rrids), "commit") = (scope, name) else {
+            return;
+        };
+        for rrid in rrids {
+            let waits = self.measured_waits(rrid);
+            // A busy template refuses the commit itself.
+            let _ = session.with_report_mut(rrid, |r| r.base_mut().statistics_waits = waits);
+        }
     }
 
     /// The loaded templates, or `None` when the session mutex is held.
@@ -2443,6 +2505,7 @@ impl McpSession {
                 if !crate::tools::is_read_only(name) {
                     suspected = suspects(&call_session, &scope);
                 }
+                self.refresh_commit_waits(&mut call_session, name, &scope);
                 let argv_owned = argv.to_vec();
                 let mut handle = AbortOnDrop(tokio::spawn(async move {
                     panic_guard::contain(dispatch_command(
@@ -2475,6 +2538,7 @@ impl McpSession {
                     if !crate::tools::is_read_only(name) {
                         suspected = suspects(&session, &scope);
                     }
+                    self.refresh_commit_waits(&mut session, name, &scope);
                     let prev_display =
                         std::mem::replace(&mut session.display, display_into(&call_buf));
                     // Installed unconditionally rather than swapped-and-restored, for
@@ -3744,6 +3808,97 @@ mod tests {
 
     fn session(config: Config) -> Arc<McpSession> {
         McpSession::new(config)
+    }
+
+    /// A template's queue time becomes its `session_busy` wait in seconds,
+    /// and an unqueued one names no wait. Kills: the milliseconds not divided,
+    /// and a zero wait reported.
+    #[test]
+    fn measured_waits_are_the_queue_time_in_seconds() {
+        use crate::call_log::CallEntry;
+        use mtui_types::report_document::statistics::{Name, Seconds};
+        let session = McpSession::new(Config::default());
+        let entry = CallEntry {
+            tool: "run".to_owned(),
+            started_ms: 0,
+            duration_ms: 10,
+            queued_ms: 2500,
+            result_bytes: Some(1),
+            refused: false,
+            outcome: "ok",
+            job_id: None,
+            terminal: false,
+        };
+        lock_unpoisoned(&session.call_log).record(
+            &["SUSE:Maintenance:1:1".to_owned()],
+            entry,
+            false,
+        );
+
+        assert_eq!(
+            session.measured_waits("SUSE:Maintenance:1:1"),
+            [(Name("session_busy".to_owned()), Seconds(2.5))].into()
+        );
+        assert!(session.measured_waits("SUSE:Maintenance:2:2").is_empty());
+    }
+
+    /// A `commit` sends the waits logged up to its dispatch, not those of the
+    /// last statistics call, on one template (scoped) and on several
+    /// (exclusive). Kills: either refresh before `commit` dropped.
+    #[tokio::test]
+    async fn commit_sends_the_waits_logged_before_it() {
+        use crate::call_log::CallEntry;
+        use mtui_testreport::{ObsReport, TestReport};
+        use mtui_types::RequestReviewID;
+        use mtui_types::report_document::statistics::{Name, Seconds};
+        let (a, b) = ("SUSE:Maintenance:1:1", "SUSE:Maintenance:2:2");
+        let sess = McpSession::new(Config::default());
+        {
+            let mut guard = sess.session().lock().await;
+            for rrid in [a, b] {
+                let mut report = ObsReport::new(guard.config.clone());
+                let base = report.base_mut();
+                base.rrid = Some(RequestReviewID::parse(rrid).unwrap());
+                base.statistics_waits = [(Name("stale".to_owned()), Seconds(9.0))].into();
+                guard.templates.add(Box::new(report));
+            }
+            guard.templates.set_active(a);
+        }
+        for (rrid, queued_ms) in [(a, 2500), (b, 1000)] {
+            let entry = CallEntry {
+                tool: "run".to_owned(),
+                started_ms: 0,
+                duration_ms: 10,
+                queued_ms,
+                result_bytes: Some(1),
+                refused: false,
+                outcome: "ok",
+                job_id: None,
+                terminal: false,
+            };
+            lock_unpoisoned(&sess.call_log).record(&[rrid.to_owned()], entry, false);
+        }
+        let waits = async |rrid: &str| {
+            let guard = sess.session().lock().await;
+            guard
+                .with_report(rrid, |r| r.base().statistics_waits.clone())
+                .unwrap()
+        };
+        let busy = |s: f64| [(Name("session_busy".to_owned()), Seconds(s))].into();
+        let registry = register_all();
+
+        // No document, so each commit refuses after its dispatch began.
+        let one = ["-T".to_owned(), a.to_owned()];
+        assert!(sess.run_command(&registry, "commit", &one).await.is_err());
+        assert_eq!(waits(a).await, busy(2.5));
+        assert_eq!(
+            waits(b).await,
+            [(Name("stale".to_owned()), Seconds(9.0))].into()
+        );
+
+        let all = ["--all-templates".to_owned()];
+        assert!(sess.run_command(&registry, "commit", &all).await.is_err());
+        assert_eq!(waits(b).await, busy(1.0));
     }
 
     const RRID_A: &str = "SUSE:Maintenance:1:1";

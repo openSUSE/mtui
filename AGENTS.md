@@ -282,9 +282,12 @@ next actionable task before working on a subsystem.
   resent.
   A live schema lacking exactly `/properties/statistics` and its six `$defs`
   (a rollback or staging server) is not drift; it is recorded as
-  `SchemaDrift::statistics_served = false`. While `ReportDocument` does not
-  carry `statistics`, a served section keeps `commit` refusing an unreadable
-  document.
+  `SchemaDrift::statistics_served = false`. `statistics` is carried beside
+  `ReportDocument` (`TestReportBase::statistics`), read part by part so a
+  malformed server copy never fails a load or a commit. An upload writes only
+  mtui's changed parts into the server's section as it came
+  (`Statistics::onto`), so keys the model lacks survive, and an unreadable
+  section goes back byte for byte; mtui's parts are sent only while served.
 - **Remote lock wire format** — one line `timestamp:user:pid[:comment]` (parsed
   with a 3-way split so the comment keeps embedded colons). Two locks share this
   layout: the operation lock `/var/lock/mtui.lock` (PID-based ownership, guards

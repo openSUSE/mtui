@@ -43,6 +43,8 @@ report_section_clear
 report_section_read
 report_section_write
 report_sections
+report_statistics_sync
+report_statistics_write
 run
 session_close
 session_info

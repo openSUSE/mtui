@@ -1832,9 +1832,9 @@ and nothing is written there.
 
 ## Report document tools
 
-Thirteen hand-written tools work on the loaded report as a **document**: eleven read
-and edit it as named sections and issues rather than lines of text, and two list
-and read its files. Each accepts an optional
+Fifteen hand-written tools work on the loaded report as a **document**: eleven read
+and edit it as named sections and issues rather than lines of text, two list
+and read its files, and two write and back-fill its `statistics`. Each accepts an optional
 **`template="<RRID>"`** selecting which loaded template to act on; with more than
 one template loaded an unscoped call is refused — the same "one template, or
 refuse" rule described under [Multiple templates: scoping and
@@ -2375,6 +2375,67 @@ Reads one of those files as text.
 A result larger than `[mcp] max_output_bytes` comes back as `{ "truncated":
 true, "size", "content" }`, where `content` is the capped JSON text, rather than
 as clipped (invalid) JSON.
+
+### `report_statistics_write`
+
+`report_statistics_write(statistics={...})` merges parts of the report's
+optional `statistics` section (where the validation's time and model tokens
+went) into this session's copy for the template. The copy lives in memory
+while the template is loaded; it is not part of the document the other tools
+edit and is not saved to disk.
+
+- **Merge:** a value written here wins over an earlier write and over
+  TeReGen's copy, object by object; a list (`rounds`, `by_tool`) or `model` is
+  one part. A part only TeReGen holds is kept.
+- **Leniency:** each part of `time` and `tokens` is read on its own. A
+  `null`, a part that cannot be read, or one that the report schema would refuse (a bad name, a
+  negative duration, a timestamp that is not RFC 3339, past a 256-entry cap),
+  is dropped and named in `dropped` as `{pointer, reason}`, as is a text
+  (`harness`, a `model` name, a `by_tool` name) holding a C0 control other
+  than tab, newline and carriage return, which report text may not hold. The call is
+  refused only when nothing fits.
+- **What mtui adds:** `time.waits.session_busy`, the seconds this session's
+  calls on the template queued for their locks (from `call_log`), and
+  `time.host_time`, each host's logged seconds per step: `install` (prepare,
+  install, set_repo), `update`, `test` (run), `cleanup` (downgrade,
+  uninstall) and `reboot`. A value the client writes for the same part wins.
+  The waits are the calls logged before the call that sends them: `commit`
+  and `report_statistics_sync` each measure them again as they start, so a
+  call's own wait is counted by the next one.
+  `tokens.by_tool` is left to the client.
+- **Not served:** while TeReGen's schema is not confirmed to serve the
+  section (it lacks it, could not be fetched, or there is no document), the
+  call is refused and nothing is stored; like the rest of the report,
+  statistics that cannot be posted are not kept, and `commit` writes none of
+  mtui's.
+- **On upload:** `commit` writes mtui's parts into TeReGen's section; every
+  other part of it, keys mtui does not model included, goes back as it came.
+  A section mtui cannot read goes back unchanged without mtui's parts, and
+  `commit` says so. A statistics part TeReGen refuses with a 422 is not
+  stored: the document is stored with TeReGen's own section and `commit`
+  names the refused pointers.
+
+### `report_statistics_sync`
+
+`report_statistics_sync()` writes the statistics of every loaded template
+whose section TeReGen serves, decided reports included, on each call: what
+mtui measured with `report_statistics_write`'s parts laid over it. Each is
+written onto TeReGen's current copy under that copy's `ETag`, so uncommitted
+document edits are not sent, and parts of the section mtui does not model go
+back as TeReGen holds them; when the loaded copy was the current one, the
+next `commit` writes against the stored copy. `results` maps each template to
+`stored`, `nothing to send` (nothing measured or written, or TeReGen's copy
+already holds it, which is not written again so its `ETag` stays), or why it
+was refused (schema drift, a busy
+template, a section TeReGen holds that is not an object mtui can write
+into, a failed write); a refused template keeps its copy. `not_served`
+names the templates whose schema was not confirmed to serve the section, and
+nothing is uploaded for them. Each template's round trip runs under its own
+lock, not the session's, so calls on other templates go on meanwhile. A
+cancel stops the call before its next template; a template already being
+written is finished. An MCP client that cancels the call gets no reply to it,
+so `"cancelled": true` with the results so far is seen only when the call
+ended as the cancel landed. Refused when no report is loaded.
 
 ## Published report tools
 

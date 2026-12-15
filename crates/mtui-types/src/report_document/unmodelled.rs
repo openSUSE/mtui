@@ -8,6 +8,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::ReportDocument;
+use super::statistics::Section;
 
 /// What the server copy behind the typed document carries beyond the model.
 ///
@@ -80,6 +81,45 @@ impl Unmodelled {
     ///
     /// When the edited document itself does not serialize.
     pub fn body(&self, edited: &ReportDocument) -> Result<UploadBody, serde_json::Error> {
+        self.body_with(edited, None)
+    }
+
+    /// [`body`](Self::body), with its `statistics` member replaced by
+    /// `statistics` when given.
+    ///
+    /// # Errors
+    ///
+    /// When the edited document itself does not serialize.
+    pub fn body_with(
+        &self,
+        edited: &ReportDocument,
+        statistics: Option<&Section>,
+    ) -> Result<UploadBody, serde_json::Error> {
+        let Some(statistics) = statistics else {
+            return self.graft_body(edited);
+        };
+        let UploadBody { json, lost } = self.graft_body(edited)?;
+        let mut body: Value = serde_json::from_str(&json)?;
+        if let Value::Object(root) = &mut body {
+            root.remove("statistics");
+        }
+        let mut json = serde_json::to_string(&body)?;
+        // Spliced as text into the document's object: a section mtui cannot
+        // read goes back as it came.
+        if let Section::Json(section) = statistics
+            && json.pop() == Some('}')
+        {
+            if !json.ends_with('{') {
+                json.push(',');
+            }
+            json.push_str("\"statistics\":");
+            json.push_str(section.get());
+            json.push('}');
+        }
+        Ok(UploadBody { json, lost })
+    }
+
+    fn graft_body(&self, edited: &ReportDocument) -> Result<UploadBody, serde_json::Error> {
         match self {
             Self::Kept(keys) => {
                 let mut body = serde_json::to_value(edited)?;

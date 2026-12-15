@@ -5114,6 +5114,10 @@ async fn a_refused_stale_write_changes_nothing() {
     );
 }
 
+/// Write tools on the statistics, which live beside the document, so no
+/// revision names them.
+const BESIDE_THE_DOCUMENT: [&str; 2] = ["report_statistics_write", "report_statistics_sync"];
+
 /// Mutations caught: a writer that drops `if_revision`; a new write tool
 /// without the property.
 #[tokio::test]
@@ -5122,13 +5126,17 @@ async fn every_write_tool_takes_if_revision() {
         .into_iter()
         .filter(|d| !d.read_only)
         .map(|d| d.name)
+        .filter(|name| !BESIDE_THE_DOCUMENT.contains(&name.as_str()))
         .collect();
     assert_eq!(
         writers,
         WRITE_TOOLS.iter().map(|t| (*t).to_owned()).collect(),
         "every write tool is in the table"
     );
-    for d in document_tool_descriptors().iter().filter(|d| !d.read_only) {
+    for d in document_tool_descriptors()
+        .iter()
+        .filter(|d| !d.read_only && !BESIDE_THE_DOCUMENT.contains(&d.name.as_str()))
+    {
         let prop = &d.input_schema["properties"]["if_revision"];
         assert_eq!(prop["type"], "string", "{}", d.name);
         let required = d.input_schema.get("required").cloned().unwrap_or_default();
@@ -5407,4 +5415,541 @@ async fn a_stale_refusal_quotes_the_given_revision_on_one_bounded_line() {
     assert!(msg.starts_with(STALE), "{msg}");
     assert!(!msg.contains('\n') && !msg.contains('\u{1b}'), "{msg}");
     assert!(msg.len() < 250, "{msg}");
+}
+
+/// This session's statistics for `rrid`, as JSON.
+async fn local_statistics(session: &McpSession, rrid: &str) -> Value {
+    let guard = session.session().lock().await;
+    guard
+        .with_report(rrid, |r| json!(r.base().statistics_local))
+        .expect("report reachable")
+}
+
+async fn serve_statistics(session: &McpSession, rrid: &str) {
+    let mut guard = session.session().lock().await;
+    guard
+        .with_report_mut(rrid, |r| r.base_mut().statistics_served = true)
+        .expect("report reachable");
+}
+
+/// Statistics TeReGen cannot take are not kept. Mutation caught: a write
+/// stored while the section is not served.
+#[tokio::test]
+async fn statistics_write_is_refused_while_teregen_does_not_serve_the_section() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+
+    let msg = refusal(
+        &session,
+        "report_statistics_write",
+        json!({"statistics": {"tokens": {"harness": "h"}}}),
+    )
+    .await;
+
+    assert!(
+        msg.contains("TeReGen's schema was not confirmed to serve the `statistics` section"),
+        "{msg}"
+    );
+    assert_eq!(local_statistics(&session, RRID).await, Value::Null);
+}
+
+/// Mutations caught: a later write replacing the whole copy (`active`), an
+/// earlier value winning (`total`), and a dropped part not named.
+#[tokio::test]
+async fn statistics_write_merges_part_by_part_and_names_what_it_dropped() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    serve_statistics(&session, RRID).await;
+    call(
+        &session,
+        "report_statistics_write",
+        json!({"statistics": {"time": {"wall": {"total": 5, "active": 1}}}}),
+    )
+    .await;
+
+    let out = call(
+        &session,
+        "report_statistics_write",
+        json!({"statistics": {
+            "time": {"wall": {"total": 6}, "waits": {"Bad": 1}},
+            "tokens": {"zz": 1},
+        }}),
+    )
+    .await;
+
+    let pointers: Vec<&str> = out["dropped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["pointer"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        pointers,
+        ["/statistics/tokens/zz", "/statistics/time/waits/Bad"]
+    );
+    assert_eq!(
+        local_statistics(&session, RRID).await,
+        json!({"time": {"wall": {"total": 6.0, "active": 1.0}, "waits": {}}})
+    );
+}
+
+/// Mutations caught: an empty write accepted, and a write without a
+/// document.
+#[tokio::test]
+async fn statistics_write_refuses_when_nothing_fits_or_no_document() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    let msg = refusal(
+        &session,
+        "report_statistics_write",
+        json!({"statistics": {"tokens": {"zz": 1}}}),
+    )
+    .await;
+    assert!(msg.contains("nothing in `statistics` fits"), "{msg}");
+    assert_eq!(local_statistics(&session, RRID).await, Value::Null);
+    let msg = refusal(
+        &session,
+        "report_statistics_write",
+        json!({"statistics": {"time": {"wall": null}}}),
+    )
+    .await;
+    assert!(msg.contains("/statistics/time/wall"), "{msg}");
+    assert_eq!(local_statistics(&session, RRID).await, Value::Null);
+
+    let bare = loaded(None).await;
+    let msg = refusal(
+        &bare,
+        "report_statistics_write",
+        json!({"statistics": {"tokens": {"harness": "h"}}}),
+    )
+    .await;
+    assert!(msg.contains("no report document loaded"), "{msg}");
+}
+
+/// Without the section on the server, sync names every template once and
+/// sends nothing; a served template with nothing to send needs no client.
+/// Mutation caught: uploading regardless of `statistics_served`.
+#[tokio::test]
+async fn report_statistics_sync_uploads_nothing_the_server_cannot_take() {
+    let server = MockServer::start().await;
+    let mut config = Config::default();
+    config.teregen_api_v2 = server.uri();
+    let session = McpSession::new(config);
+    {
+        let mut guard = session.session().lock().await;
+        for (rrid, served) in [(RRID, false), (OTHER, true)] {
+            let mut report = report(&guard, rrid, Some(MAINTENANCE_OBS));
+            report.base_mut().statistics_served = served;
+            if !served {
+                report.base_mut().statistics_local =
+                    Some(serde_json::from_value(json!({"tokens": {"harness": "h"}})).unwrap());
+            }
+            guard.templates.add(Box::new(report));
+        }
+    }
+
+    let out = call(&session, "report_statistics_sync", json!({})).await;
+
+    assert_eq!(
+        out,
+        json!({
+            "results": {OTHER: "nothing to send"},
+            "not_served": format!(
+                "TeReGen's schema was not confirmed to serve the statistics section; nothing \
+                 was uploaded for {RRID}"
+            ),
+        })
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+const NONCE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// A TeReGen write client against `server`, signed with a fixture key, so no
+/// test reads the user's credentials.
+fn fixture_writer(server: &MockServer, store: std::path::PathBuf) -> mtui_mcp::TeregenWriter {
+    use mtui_datasources::teregen::{TeregenAuth, TeregenV2, TokenStore};
+    use mtui_datasources::{HttpClient, VerifyPolicy};
+    let uri = server.uri();
+    let key =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/obs/id_ed25519");
+    Arc::new(move |_| {
+        let http = HttpClient::new(VerifyPolicy::Default(false)).map_err(|e| e.to_string())?;
+        let auth = TeregenAuth::new(
+            uri.clone(),
+            "alice".to_owned(),
+            Some(key.clone()),
+            None,
+            http.clone(),
+        )
+        .with_store(Some(TokenStore::at(store.clone())));
+        Ok(TeregenV2::with_client(http, &uri).with_auth(auth))
+    })
+}
+
+async fn mount_teregen_auth(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/auth/ssh/challenge"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"nonce": NONCE})))
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/auth/ssh/verify"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"token": "a".repeat(64)})))
+        .mount(server)
+        .await;
+}
+
+/// TeReGen's copy of `rrid`, served at `etag` and stored as `"new"`.
+async fn mount_teregen_copy(server: &MockServer, rrid: &str) {
+    mount_teregen_copy_with(server, rrid, |get| get).await;
+}
+
+/// [`mount_teregen_copy`], with the GET's answer handed to `get` to respond.
+async fn mount_teregen_copy_with<R: wiremock::Respond + 'static>(
+    server: &MockServer,
+    rrid: &str,
+    get: impl FnOnce(ResponseTemplate) -> R,
+) {
+    let mut copy: Value = serde_json::from_str(MAINTENANCE_OBS).unwrap();
+    copy["id"] = json!(rrid);
+    Mock::given(method("GET"))
+        .and(path(format!("/reports/{rrid}")))
+        .respond_with(get(ResponseTemplate::new(200)
+            .set_body_string(copy.to_string())
+            .insert_header("etag", "\"srv\"")))
+        .mount(server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(format!("/reports/{rrid}")))
+        .and(header("if-match", "\"srv\""))
+        .respond_with(
+            ResponseTemplate::new(202)
+                .set_body_string(copy.to_string())
+                .insert_header("etag", "\"new\""),
+        )
+        .mount(server)
+        .await;
+}
+
+/// A session against `server` holding RRID and OTHER, both served; RRID has
+/// statistics to send and was loaded at TeReGen's current `ETag`.
+async fn sync_session(server: &MockServer, store: std::path::PathBuf) -> Arc<McpSession> {
+    let mut config = Config::default();
+    config.teregen_api_v2 = server.uri();
+    let session = McpSession::new(config);
+    session.set_teregen_writer(fixture_writer(server, store));
+    {
+        let mut guard = session.session().lock().await;
+        for rrid in [RRID, OTHER] {
+            let mut report = report(&guard, rrid, Some(MAINTENANCE_OBS));
+            let base = report.base_mut();
+            base.statistics_served = true;
+            base.document_etag = Some("\"srv\"".to_owned());
+            guard.templates.add(Box::new(report));
+        }
+        guard
+            .with_report_mut(RRID, |r| {
+                r.base_mut().statistics_local =
+                    Some(serde_json::from_value(json!({"tokens": {"harness": "h"}})).unwrap());
+            })
+            .unwrap();
+    }
+    session
+}
+
+fn puts_to(requests: &[wiremock::Request], rrid: &str) -> Vec<Value> {
+    requests
+        .iter()
+        .filter(|r| {
+            r.method == wiremock::http::Method::PUT && r.url.path() == format!("/reports/{rrid}")
+        })
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect()
+}
+
+/// Sync writes a served template, adopts the stored copy, and refuses one
+/// whose schema drifted. Mutations caught: the result not adopted (`ETag`),
+/// the drift refusal dropped, and the waits not replaced by this session's
+/// (an earlier `stale` wait sent).
+#[tokio::test]
+async fn report_statistics_sync_writes_adopts_and_refuses_a_drifted_schema() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    mount_teregen_auth(&server).await;
+    mount_teregen_copy(&server, RRID).await;
+    let session = sync_session(&server, dir.path().join("token.json")).await;
+    {
+        let mut guard = session.session().lock().await;
+        guard
+            .with_report_mut(RRID, |r| {
+                r.base_mut().statistics_waits =
+                    serde_json::from_value(json!({"stale": 9})).unwrap();
+            })
+            .unwrap();
+        guard
+            .with_report_mut(OTHER, |r| {
+                let base = r.base_mut();
+                base.schema_drift = Some("/properties/zz".to_owned());
+                base.statistics_local =
+                    Some(serde_json::from_value(json!({"tokens": {"harness": "o"}})).unwrap());
+            })
+            .unwrap();
+    }
+
+    let out = call(&session, "report_statistics_sync", json!({})).await;
+
+    assert_eq!(out["results"][RRID], json!("stored"), "{out}");
+    let other = out["results"][OTHER].as_str().unwrap();
+    assert!(other.contains("differs"), "{other}");
+    let requests = server.received_requests().await.unwrap();
+    let sent = puts_to(&requests, RRID);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["statistics"], json!({"tokens": {"harness": "h"}}));
+    assert!(requests.iter().all(|r| !r.url.path().ends_with(OTHER)));
+    let etag = {
+        let guard = session.session().lock().await;
+        guard
+            .with_report(RRID, |r| r.base().document_etag.clone())
+            .unwrap()
+    };
+    assert_eq!(etag.as_deref(), Some("\"new\""));
+}
+
+/// A section TeReGen already holds is not written again, so its `ETag` stays.
+/// Mutation caught: the early return dropped, which PUTs the same section.
+#[tokio::test]
+async fn report_statistics_sync_sends_nothing_teregen_already_holds() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    mount_teregen_auth(&server).await;
+    let mut copy: Value = serde_json::from_str(MAINTENANCE_OBS).unwrap();
+    copy["id"] = json!(RRID);
+    copy["statistics"] = json!({"tokens": {"harness": "h"}});
+    Mock::given(method("GET"))
+        .and(path(format!("/reports/{RRID}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(copy.to_string())
+                .insert_header("etag", "\"srv\""),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(202).insert_header("etag", "\"new\""))
+        .mount(&server)
+        .await;
+    let session = sync_session(&server, dir.path().join("token.json")).await;
+
+    let out = call(&session, "report_statistics_sync", json!({})).await;
+
+    assert_eq!(out["results"][RRID], json!("nothing to send"), "{out}");
+    assert!(puts_to(&server.received_requests().await.unwrap(), RRID).is_empty());
+    let etag = {
+        let guard = session.session().lock().await;
+        guard
+            .with_report(RRID, |r| r.base().document_etag.clone())
+            .unwrap()
+    };
+    assert_eq!(etag.as_deref(), Some("\"srv\""));
+}
+
+/// Tells the test its request arrived, then answers only once the test
+/// releases it (or drops the release).
+struct HeldOpen {
+    arrived: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    response: ResponseTemplate,
+}
+
+impl wiremock::Respond for HeldOpen {
+    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+        if let Some(arrived) = self.arrived.lock().unwrap().take() {
+            let _ = arrived.send(());
+        }
+        let _ = self.release.lock().unwrap().recv();
+        self.response.clone()
+    }
+}
+
+/// Another template's call returns while the sync's GET is still open.
+/// Mutation caught: the session mutex held across the round trip, which
+/// leaves the other call waiting on a GET that waits for it.
+#[tokio::test]
+async fn report_statistics_sync_does_not_hold_the_session_across_its_round_trip() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    mount_teregen_auth(&server).await;
+    let (arrived, on_arrival) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    mount_teregen_copy_with(&server, RRID, |response| HeldOpen {
+        arrived: std::sync::Mutex::new(Some(arrived)),
+        release: std::sync::Mutex::new(released),
+        response,
+    })
+    .await;
+    let session = sync_session(&server, dir.path().join("token.json")).await;
+
+    let syncing = {
+        let session = Arc::clone(&session);
+        tokio::spawn(async move { call(&session, "report_statistics_sync", json!({})).await })
+    };
+    on_arrival.await.unwrap();
+    let probe = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        call(&session, "report_sections", json!({"template": OTHER})),
+    )
+    .await;
+    release.send(()).unwrap();
+
+    assert!(probe.is_ok(), "the other call waited for the sync's GET");
+    assert_eq!(syncing.await.unwrap()["results"][RRID], json!("stored"));
+}
+
+/// A call dropped while its PUT is open still adopts the stored copy, so the
+/// next `commit` does not meet a stale `ETag`. Mutation caught: the write
+/// awaited inline instead of spawned, which drops it with the call.
+#[tokio::test]
+async fn report_statistics_sync_dropped_mid_put_still_adopts_the_write() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    mount_teregen_auth(&server).await;
+    let mut copy: Value = serde_json::from_str(MAINTENANCE_OBS).unwrap();
+    copy["id"] = json!(RRID);
+    Mock::given(method("GET"))
+        .and(path(format!("/reports/{RRID}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(copy.to_string())
+                .insert_header("etag", "\"srv\""),
+        )
+        .mount(&server)
+        .await;
+    let (arrived, on_arrival) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    Mock::given(method("PUT"))
+        .and(path(format!("/reports/{RRID}")))
+        .and(header("if-match", "\"srv\""))
+        .respond_with(HeldOpen {
+            arrived: std::sync::Mutex::new(Some(arrived)),
+            release: std::sync::Mutex::new(released),
+            response: ResponseTemplate::new(202)
+                .set_body_string(copy.to_string())
+                .insert_header("etag", "\"new\""),
+        })
+        .mount(&server)
+        .await;
+    let session = sync_session(&server, dir.path().join("token.json")).await;
+
+    tokio::select! {
+        out = call(&session, "report_statistics_sync", json!({})) => {
+            panic!("the call returned while its PUT was held open: {out}")
+        }
+        put = on_arrival => put.unwrap(),
+    }
+    release.send(()).unwrap();
+    let landed = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.scoped_lock(Some(RRID)),
+    )
+    .await
+    .expect("the write still holds RRID's lock");
+    drop(landed);
+
+    let etag = {
+        let guard = session.session().lock().await;
+        guard
+            .with_report(RRID, |r| r.base().document_etag.clone())
+            .unwrap()
+    };
+    assert_eq!(etag.as_deref(), Some("\"new\""));
+}
+
+/// A cancel stops the sync before its next template and says so. Mutation
+/// caught: the token not checked, which writes RRID.
+#[tokio::test]
+async fn report_statistics_sync_stops_on_a_cancel() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    mount_teregen_auth(&server).await;
+    mount_teregen_copy(&server, RRID).await;
+    let session = sync_session(&server, dir.path().join("token.json")).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+
+    let out = mtui_mcp::dispatch_document_tool_cancellable(
+        &session,
+        "report_statistics_sync",
+        &Map::new(),
+        None,
+        &cancel,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(out, json!({"results": {}, "cancelled": true}));
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+/// Cancels `token` as its request arrives: a cancel caused by the request,
+/// not by a timer.
+struct CancelOnRequest {
+    token: tokio_util::sync::CancellationToken,
+    response: ResponseTemplate,
+}
+
+impl wiremock::Respond for CancelOnRequest {
+    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+        self.token.cancel();
+        self.response.clone()
+    }
+}
+
+/// A cancel during one template's write finishes that template and stops
+/// before the next. Mutation caught: the token checked only before the first
+/// template, which writes OTHER too.
+#[tokio::test]
+async fn report_statistics_sync_stops_before_the_next_template_on_a_cancel() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    mount_teregen_auth(&server).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    mount_teregen_copy_with(&server, RRID, |response| CancelOnRequest {
+        token: cancel.clone(),
+        response,
+    })
+    .await;
+    mount_teregen_copy(&server, OTHER).await;
+    let session = sync_session(&server, dir.path().join("token.json")).await;
+    {
+        let mut guard = session.session().lock().await;
+        guard
+            .with_report_mut(OTHER, |r| {
+                r.base_mut().statistics_local =
+                    Some(serde_json::from_value(json!({"tokens": {"harness": "o"}})).unwrap());
+            })
+            .unwrap();
+    }
+
+    let out = mtui_mcp::dispatch_document_tool_cancellable(
+        &session,
+        "report_statistics_sync",
+        &Map::new(),
+        None,
+        &cancel,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(out, json!({"results": {RRID: "stored"}, "cancelled": true}));
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(puts_to(&requests, RRID).len(), 1);
+    assert!(requests.iter().all(|r| !r.url.path().ends_with(OTHER)));
+}
+
+/// Mutation caught: an empty success with nothing loaded.
+#[tokio::test]
+async fn report_statistics_sync_is_refused_with_nothing_loaded() {
+    let session = McpSession::new(Config::default());
+
+    let msg = refusal(&session, "report_statistics_sync", json!({})).await;
+
+    assert!(msg.contains("no report loaded"), "{msg}");
 }
