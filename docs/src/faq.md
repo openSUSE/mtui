@@ -166,6 +166,32 @@ the update ships packages for none of the products installed there; running
 registered on the host, `reload_products` makes the host track its packages.
 `--allow-unverified` writes the unverified scaffold anyway.
 
+## When is my committed report in SVN?
+
+TeReGen stores an upload at once and commits it to its SVN mirror itself.
+After each document upload mtui reads the mirror state once and prints it.
+Every command that uploads the document does: `commit`, `approve --reviewer`,
+`reject --reviewer`, `approve --override` (recording its reason in the
+report comment) and `request_review` (recording the Slack review marker),
+over MCP too. The line is `SVN mirror: commit pending`, `published`,
+`disabled`, `state unknown` when TeReGen has no recent mirror commit
+recorded, or the state TeReGen sent when this mtui does not know it. A failed mirror
+commit prints a warning with the job and its error (TeReGen re-queues failed
+commits itself, a few times), and so does a degraded mirror queue. A TeReGen
+without the mirror endpoint gives `SVN mirror: mirror state unavailable (no
+mirror endpoint on this TeReGen)`, and any other failed read names its cause;
+the upload has still succeeded.
+
+`commit --wait-published` then waits, reading every 10 s, until the mirror has
+published this upload, at most `--publish-timeout` seconds (1 to 3600, 900 by default).
+It fails on a failed mirror commit, on the timeout, on a `404` from the mirror
+endpoint, on the fourth failed read in a row (a `503`, TeReGen being busy, is
+retried without counting), and when TeReGen's document changed after your upload (someone else
+wrote it), since the mirror state then no longer describes your copy. Ctrl-C
+stops the wait; the upload stays stored. The wait is REPL-only: over MCP,
+`commit` returns after the upload and `published_status` reads the same state,
+so a client polls it instead of holding the template's lock while it waits.
+
 ## Where do OBS/Gitea credentials come from?
 
 - **OBS/IBS**: from your `oscrc`, located like `osc` itself — `$OSC_CONFIG`, then

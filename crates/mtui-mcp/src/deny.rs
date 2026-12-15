@@ -51,6 +51,9 @@ pub(crate) fn is_denied(name: &str) -> bool {
 ///
 /// `report_artifact_put` drops `all_templates`, which it always refuses.
 ///
+/// `commit` drops `wait_published` and `publish_timeout`: the wait would hold
+/// the template's lock for up to an hour; a client polls `published_status`.
+///
 /// Each tool lists exactly the overrides its own command declares, so a
 /// renamed flag fails the `denied_args_name_live_tool_args` pin instead of
 /// silently re-exposing.
@@ -67,6 +70,7 @@ pub const MCP_DENIED_ARGS: &[(&str, &[&str])] = &[
     ),
     ("openqa_jobs", &["url_openqa", "url_dashboard_qam"]),
     ("report_artifact_put", &["all_templates"]),
+    ("commit", &["wait_published", "publish_timeout"]),
 ];
 
 /// The denied args of `tool` (empty for every other tool).

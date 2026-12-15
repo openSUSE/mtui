@@ -759,3 +759,70 @@ async fn gzip_document_is_decoded_and_its_etag_passed_through() {
     assert_eq!(etag.as_deref(), Some("\"abc\""));
     assert_eq!(raw, json);
 }
+
+fn mirror_path(id: &str) -> String {
+    format!("/reports/{id}/mirror")
+}
+
+async fn serve_mirror(server: &MockServer, response: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path(mirror_path(RRID)))
+        .respond_with(response)
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn mirror_status_parses_a_200_and_sends_no_auth() {
+    use mtui_datasources::teregen::MirrorState;
+    let server = MockServer::start().await;
+    serve_mirror(
+        &server,
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": RRID, "state": "pending", "document_etag": "e1", "job": {"id": 4},
+            "last_failure": null, "last_success": null, "queue": {"degraded": false},
+        })),
+    )
+    .await;
+
+    let status = client(&server).mirror_status(RRID).await.unwrap();
+
+    assert_eq!(status.state, MirrorState::Pending);
+    assert_eq!(status.document_etag.as_deref(), Some("e1"));
+    assert_eq!(status.job.and_then(|j| j.id), Some(4));
+    let requests = server.received_requests().await.unwrap();
+    assert!(!requests[0].headers.contains_key("authorization"));
+}
+
+/// Mutation caught: mapping a status to the wrong variant, which would make a
+/// 503 end `commit --wait-published` instead of being retried.
+#[tokio::test]
+async fn mirror_status_maps_each_refusal() {
+    for (response, want) in [
+        (ResponseTemplate::new(404), "NotFound"),
+        (
+            ResponseTemplate::new(503).set_body_json(serde_json::json!({"error": "generating"})),
+            "Generating",
+        ),
+        (
+            ResponseTemplate::new(503).set_body_json(serde_json::json!({"error": "busy"})),
+            "Busy",
+        ),
+        (
+            ResponseTemplate::new(400).set_body_json(serde_json::json!({"error": "invalid id"})),
+            "RejectedId",
+        ),
+        (ResponseTemplate::new(500), "Transport"),
+        (
+            ResponseTemplate::new(200).set_body_string("<html>"),
+            "Transport",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        serve_mirror(&server, response).await;
+        let err = client(&server).mirror_status(RRID).await.unwrap_err();
+        assert!(format!("{err:?}").starts_with(want), "{want}: {err:?}");
+    }
+    let err = unreachable_client().mirror_status(RRID).await.unwrap_err();
+    assert!(matches!(err, TeregenV2Error::Transport(_)), "{err:?}");
+}

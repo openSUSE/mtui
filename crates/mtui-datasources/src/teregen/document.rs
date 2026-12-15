@@ -30,6 +30,7 @@ use crate::http::{
     HTTP_TIMEOUT, HttpClient, MAX_API_BODY, read_body_capped, read_body_prefix, sanitize_url,
 };
 use crate::teregen::auth::{TeregenAuth, TeregenAuthError};
+use crate::teregen::mirror::MirrorStatus;
 
 /// The outcome of a successful [`TeregenV2::fetch_document`] call.
 #[derive(Debug, Clone, PartialEq)]
@@ -419,6 +420,48 @@ impl TeregenV2 {
         serde_json::from_slice::<ArtifactList>(&bytes)
             .map(|list| list.artifacts)
             .map_err(|e| TeregenV2Error::Transport(format!("malformed artifact list: {e}")))
+    }
+
+    /// `GET /reports/{rrid}/mirror`: the report's SVN mirror state. Anonymous.
+    ///
+    /// # Errors
+    ///
+    /// [`TeregenV2Error::RejectedId`] (`400`), [`TeregenV2Error::NotFound`]
+    /// (`404`: nothing on disk, or a server without the endpoint),
+    /// [`TeregenV2Error::Generating`] or [`TeregenV2Error::Busy`] (`503`); a
+    /// transport failure, any other status or a body that is not a JSON object
+    /// is [`TeregenV2Error::Transport`].
+    pub async fn mirror_status(&self, rrid: &str) -> Result<MirrorStatus, TeregenV2Error> {
+        let url = format!("{}/reports/{rrid}/mirror", self.base);
+        let label = format!("reports/{rrid}/mirror");
+        let response =
+            send_get(self.http.inner().get(&url).timeout(HTTP_TIMEOUT.1), &label).await?;
+
+        match response.status() {
+            StatusCode::NOT_FOUND => return Err(TeregenV2Error::NotFound),
+            StatusCode::SERVICE_UNAVAILABLE => return Err(unavailable_error(response).await),
+            StatusCode::BAD_REQUEST => {
+                return Err(TeregenV2Error::RejectedId {
+                    detail: rejected_detail(response).await,
+                });
+            }
+            _ => {}
+        }
+
+        let response = response
+            .error_for_status()
+            .map_err(|e| transport_error(&label, e))?;
+        let bytes = read_capped(
+            response,
+            TeregenV2Error::BodyTooLarge,
+            TeregenV2Error::Transport,
+        )
+        .await?;
+        serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .as_ref()
+            .and_then(MirrorStatus::from_json)
+            .ok_or_else(|| TeregenV2Error::Transport("malformed mirror state".to_owned()))
     }
 
     /// The URL [`read_artifact`](Self::read_artifact) reads `name` in `dir`

@@ -546,5 +546,20 @@ expression: pretty
     },
     "name": "published_file_read",
     "read_only": true
+  },
+  {
+    "description": "Read TeReGen's SVN mirror state of the report: `state` (`published`, `pending`, `failed`, `disabled` or `unknown`), the `document_etag` it describes, the current `job`, `last_failure`, `last_success` and `queue_degraded`. `published` counts for an upload only when `document_etag` is that upload's ETag; with the update loaded, `loaded_etag_matches` says whether it is the loaded document's. `available` is false, with a `message`, when TeReGen answers 404 (no report on disk, or a TeReGen without the mirror endpoint) or is busy with the report; any other failure is an error. Poll this after `commit` to follow the mirror; `commit` does not wait for it here. `rrid` defaults to the active template's. Reads TeReGen's published copy by `rrid`; needs nothing loaded and changes nothing, locally or on the server. Every result carries `rrid` and `\"source\": \"published\"`, and a `note` when this session holds unsaved report-document edits to the same update that the published copy does not include.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "rrid": {
+          "description": "RRID of the update, such as `SUSE:Maintenance:1234:567890`; defaults to the active template's.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "published_status",
+    "read_only": true
   }
 ]

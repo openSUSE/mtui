@@ -35,6 +35,32 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   the section on the server, `commit` writes none of mtui's. A document that
   could not be read whole is no longer refused only because TeReGen serves
   the section.
+- After each report-document upload, mtui reads TeReGen's SVN mirror state
+  once and prints it in place of the fixed "SVN mirror pending — teregen
+  commits it itself within ~10 min" line. Every command that uploads the
+  document does so: `commit`, `approve --reviewer`, `reject --reviewer`,
+  `approve --override` (recording its reason in the report comment) and
+  `request_review` (recording the Slack review marker), over MCP too. The
+  line is `SVN mirror: commit pending`, `published`, `disabled`, `state
+  unknown` when TeReGen has no recent mirror commit recorded, or the state
+  TeReGen sent when this mtui does not know it, a warning naming the job and
+  its error when the mirror commit failed, and a warning when TeReGen's
+  mirror queue is degraded.
+  A TeReGen without the mirror endpoint gives `SVN mirror: mirror state
+  unavailable (no mirror endpoint on this TeReGen)`, and a read that fails
+  otherwise names why; the upload never fails on it.
+  `commit --wait-published [--publish-timeout SECS]` (1 to 3600, default
+  900) then polls every 10 s until the mirror has published this upload. It
+  fails on a failed mirror commit, on a timeout, when TeReGen's document
+  changed after the upload (another ETag), on a `404` from the mirror
+  endpoint, and on the fourth failed read in a row (a `503` is retried
+  without counting); a cancel stops the wait and says the upload is stored. The wait is
+  REPL-only: the MCP `commit` tool does not offer `wait_published` or
+  `publish_timeout`, since the call would hold the template's lock for the
+  whole wait.
+  **MCP schema note:** new read-only tool `published_status` (full profile,
+  like the other `published_*` tools), whose `rrid` defaults to the active
+  template's; poll it after `commit` to follow the mirror.
 - MCP: every `call_log` entry carries `queued_ms`, how long the call waited
   to hold the session's locks (`0` when it never waited, its wait until
   refusal when refused); a job's terminal entry carries its worker's wait,

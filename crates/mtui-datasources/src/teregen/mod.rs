@@ -34,6 +34,7 @@ use crate::http::{
 
 pub mod auth;
 pub mod document;
+pub mod mirror;
 pub mod tokens;
 pub mod verdict;
 
@@ -46,6 +47,7 @@ pub use document::{
     Precondition, TeregenV2, TeregenV2Error, TeregenV2WriteError, UPLOADS_DIR, UploadOutcome,
     is_valid_artifact_name,
 };
+pub use mirror::{MirrorFailure, MirrorJob, MirrorState, MirrorStatus, MirrorSuccess, same_etag};
 pub use tokens::{CachedToken, TokenStore, describe_age};
 pub use verdict::{Decision, VerdictRefusal, verdict_gate};
 
