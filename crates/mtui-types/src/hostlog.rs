@@ -413,6 +413,21 @@ mod tests {
     }
 
     #[test]
+    fn with_urls_masked_masks_a_password_with_metacharacters() {
+        let c = CommandLog::new(
+            "zypper ar https://u:se$cret@h/r x; echo \"$URL\"",
+            "https://u:a(b)c@h/r\n",
+            "https://u:x;y'z@h/r\n",
+            0,
+            0,
+        )
+        .with_urls_masked();
+        assert_eq!(c.command, "zypper ar https://***@h/r x; echo \"$URL\"");
+        assert_eq!(c.stdout, "https://***@h/r\n");
+        assert_eq!(c.stderr, "https://***@h/r\n");
+    }
+
+    #[test]
     fn with_urls_masked_leaves_url_free_text_alone() {
         let c = CommandLog::new("ls", "a@b: x\n", "", 0, 0);
         assert_eq!(c.clone().with_urls_masked(), c);
