@@ -2439,8 +2439,9 @@ ended as the cancel landed. Refused when no report is loaded.
 
 ## Published report tools
 
-Three hand-written read-only tools read TeReGen's published copy of a report
-by **`rrid`**, with nothing loaded: a status table over several updates, a
+Four hand-written read-only tools read TeReGen's published copy of a report,
+and its SVN mirror state, by **`rrid`**, with nothing loaded (`published_status`
+also defaults to the active template's): a status table over several updates, a
 second tester reviewing a colleague's report, a look before picking an update
 up. They never touch the loaded templates, the active template or a host, and
 send only anonymous `GET` requests to `[url] teregen_api_v2`. An `rrid` is
@@ -2512,6 +2513,29 @@ return the loaded copy's.
 - An empty file has `"total_lines": 0`, `"empty": true` and a `message` saying
   it is empty. Bytes are decoded as lossy UTF-8, as `report_file_read` decodes
   them.
+
+### `published_status` (read-only)
+
+- Parameters: `rrid` (optional; defaults to the active template's, and is
+  refused with nothing loaded).
+- Returns TeReGen's SVN mirror state of the report (`GET
+  /reports/{id}/mirror`): `{ "rrid", "source", "available": true, "state",
+  "document_etag", "job", "last_failure", "last_success", "queue_degraded" }`.
+  `state` is `published`, `pending`, `failed`, `disabled` or `unknown` (also
+  for a state this mtui does not know). `job` is `{id, state, created,
+  finished, retries, attempts, result}` (`attempts` counts the attempts left),
+  `last_failure` `{job, error, finished}`, `last_success` `{job, finished}`;
+  each may be null. `result` and `error` are cut to one printable line of 300
+  characters.
+- This is how an MCP client follows the mirror after `commit`: the `commit`
+  tool does not offer the REPL's `wait_published`/`publish_timeout`, because
+  a call holds its template's lock until it returns.
+- `published` describes an upload only when `document_etag` is that upload's
+  ETag. With the update loaded, `loaded_etag_matches` says whether it is the
+  loaded document's.
+- A 404 (no report on disk, or a TeReGen without the endpoint) and a 503
+  (TeReGen busy with the report) answer `{ "available": false, "message" }`.
+  Any other failure is an error.
 
 Like the report document tools, a `published_report` or `published_files`
 result larger than `[mcp] max_output_bytes` comes back as `{ "truncated": true,

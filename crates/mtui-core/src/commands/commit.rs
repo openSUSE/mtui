@@ -1,6 +1,8 @@
 //! The `commit` command: uploads the report document and its artifacts to
 //! teregen's v2 API.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 use mtui_datasources::teregen::{ArtifactStored, TeregenV2};
@@ -11,6 +13,7 @@ use mtui_types::report_document::check::{Finding, FindingCode, Tally};
 use mtui_types::report_document::{ReportDocument, Req, Unmodelled, control, policy};
 
 use super::apicall::teregen_v2_writer;
+use super::mirror::{self, MirrorRead, POLL_INTERVAL, PublishWait, WaitOutcome};
 use super::report_check::{ReportCheckError, local_findings};
 use super::support::{
     complete_with_templates, one_line, pending_edits_guard, require_document, stale_hash_gate,
@@ -63,12 +66,35 @@ impl Command for Commit {
                      `revision` the MCP report_* tools return); nothing is uploaded otherwise.",
                 ),
         )
+        .arg(
+            Arg::new("wait_published")
+                .long("wait-published")
+                .action(ArgAction::SetTrue)
+                .help(
+                    "After the upload, wait until TeReGen's SVN mirror has published it; fails \
+                     on a failed mirror commit, a timeout, or a mirror state that cannot be read \
+                     four times in a row.",
+                ),
+        )
+        .arg(
+            Arg::new("publish_timeout")
+                .long("publish-timeout")
+                .value_name("SECS")
+                .value_parser(clap::value_parser!(u64).range(1..=3600))
+                .default_value("900")
+                .help("Seconds --wait-published waits at most (1-3600, default 900)."),
+        )
     }
 
     fn complete(&self, session: &Session, text: &str, line: &str) -> Vec<String> {
         complete_with_templates(
             session,
-            &[&["--allow-stale"], &["--if-revision"]],
+            &[
+                &["--allow-stale"],
+                &["--if-revision"],
+                &["--wait-published"],
+                &["--publish-timeout"],
+            ],
             Vec::new(),
             line,
             text,
@@ -94,7 +120,15 @@ impl Command for Commit {
                 })?;
         }
         let client = teregen_v2_writer(session)?;
-        commit_document(session, &client).await
+        let wait = args.get_flag("wait_published").then(|| PublishWait {
+            timeout: Duration::from_secs(
+                args.get_one::<u64>("publish_timeout")
+                    .copied()
+                    .unwrap_or(900),
+            ),
+            interval: POLL_INTERVAL,
+        });
+        commit_document(session, &client, wait).await
     }
 }
 
@@ -109,7 +143,13 @@ impl Command for Commit {
 /// and the command fails only afterwards, naming how many failed. Re-running
 /// `commit` is the recovery path: every upload is replace-by-name, so it is
 /// idempotent.
-async fn commit_document(session: &mut Session, client: &TeregenV2) -> CommandResult {
+///
+/// With `wait`, a stored upload is followed by [`mirror::wait_published`].
+async fn commit_document(
+    session: &mut Session,
+    client: &TeregenV2,
+    wait: Option<PublishWait>,
+) -> CommandResult {
     let doc = session
         .metadata()
         .base()
@@ -136,7 +176,48 @@ async fn commit_document(session: &mut Session, client: &TeregenV2) -> CommandRe
             summary.failed, summary.total
         )));
     }
-    Ok(())
+    let Some(wait) = wait else {
+        return Ok(());
+    };
+    let id = doc_id(session);
+    let etag = summary.etag.as_deref();
+    let cancel = session.cancel_token();
+    let stored = format!(
+        "the document is stored in teregen (etag {})",
+        one_line(etag.unwrap_or("<none>"), Some(80))
+    );
+    match mirror::wait_published(
+        || client.mirror_status(&id),
+        summary.mirror,
+        etag,
+        wait,
+        &cancel,
+    )
+    .await
+    {
+        WaitOutcome::Published => {
+            session.display.println(&format!(
+                "SVN mirror: published (etag {})",
+                one_line(etag.unwrap_or("<none>"), Some(80))
+            ));
+            Ok(())
+        }
+        WaitOutcome::Stopped(why) => Err(CommandError::Other(format!("{why}; {stored}"))),
+        WaitOutcome::Cancelled(last) => Err(CommandError::Cancelled(format!(
+            "stopped waiting for the SVN mirror (last state: {last}); {stored}"
+        ))),
+    }
+}
+
+/// The loaded document's id, which its uploads are filed under.
+fn doc_id(session: &Session) -> String {
+    session
+        .metadata()
+        .base()
+        .document
+        .as_ref()
+        .map(|doc| doc.id.clone())
+        .unwrap_or_default()
 }
 
 /// [`check_line`] for `doc`, the loaded document, checked as `report_check`
@@ -171,15 +252,19 @@ fn check_line(tally: Result<Tally, ReportCheckError>) -> String {
     }
 }
 
-/// How many artifacts an [`upload_and_report`] sent and how many of those failed.
+/// How many artifacts an [`upload_and_report`] sent and how many of those
+/// failed, the stored document's ETag and the mirror state read after it.
 pub(crate) struct UploadSummary {
     pub total: usize,
     pub failed: usize,
+    pub etag: Option<String>,
+    pub mirror: MirrorRead,
 }
 
 /// Uploads the loaded document and every local artifact, printing the
-/// "document stored", per-artifact and "skipped" lines. A document failure is
-/// an `Err`, and so are a report schema that drifted from this build's, an
+/// "document stored", per-artifact, "skipped" and SVN mirror lines. The mirror
+/// state is read once, best-effort: it never fails the upload. A document
+/// failure is an `Err`, and so are a report schema that drifted from this build's, an
 /// unreadable document with a schema addition or an unchecked schema, a
 /// comment field holding an unexpanded `{{log:` reference, and a
 /// tester-writable field holding a C0 control character other than tab,
@@ -265,8 +350,7 @@ pub(crate) async fn upload_and_report(
     }
 
     session.display.println(&format!(
-        "document stored in teregen (etag {}); SVN mirror pending — teregen commits it itself \
-         within ~10 min",
+        "document stored in teregen (etag {})",
         report.etag.as_deref().unwrap_or("<none>")
     ));
     match &report.statistics {
@@ -305,7 +389,16 @@ pub(crate) async fn upload_and_report(
             .display
             .println(&format!("skipped {} (not a regular file)", path.display()));
     }
-    Ok(UploadSummary { total, failed })
+    let mirror = client.mirror_status(&doc_id(session)).await;
+    for line in mirror::report_lines(&mirror, report.etag.as_deref()) {
+        session.display.println(&line);
+    }
+    Ok(UploadSummary {
+        total,
+        failed,
+        etag: report.etag,
+        mirror,
+    })
 }
 
 /// Why [`record_onto_document`] did not finish.
@@ -556,7 +649,7 @@ mod tests {
         session.metadata_mut().base_mut().document_etag = Some("\"stale\"".to_owned());
 
         let client = teregen_v2_client(&server, store_file);
-        commit_document(&mut session, &client).await.unwrap();
+        commit_document(&mut session, &client, None).await.unwrap();
 
         let out = buf.contents();
         assert!(
@@ -607,12 +700,16 @@ mod tests {
         session.metadata_mut().base_mut().document_etag = Some("\"x\"".to_owned());
 
         let client = teregen_v2_client(&server, store_file);
-        commit_document(&mut session, &client).await.unwrap();
+        commit_document(&mut session, &client, None).await.unwrap();
 
         assert!(buf.contents().contains("artifact h1.log.gz: new"));
         assert!(!tmp.path().join("install_logs/h1.log").exists());
         let sent = server.received_requests().await.unwrap();
-        let body = &sent.last().unwrap().body;
+        let body = &sent
+            .iter()
+            .rfind(|r| r.method.as_str() == "PUT")
+            .unwrap()
+            .body;
         let mut unpacked = Vec::new();
         std::io::Read::read_to_end(
             &mut mtui_testreport::maybe_gunzip(body.as_slice()).unwrap(),
@@ -656,7 +753,7 @@ mod tests {
             session.metadata_mut().base_mut().document_etag = Some("\"stale\"".to_owned());
 
             let client = teregen_v2_client(&server, store_file);
-            commit_document(&mut session, &client).await.unwrap();
+            commit_document(&mut session, &client, None).await.unwrap();
 
             let out = buf.contents();
             let warning = "warning host-unaccounted /testing/install/checks: h1: commit uploads \
@@ -721,7 +818,7 @@ mod tests {
 
         session.metadata_mut().base_mut().workflow = mtui_types::Workflow::Manual;
         let client = teregen_v2_client(&server, store_file);
-        commit_document(&mut session, &client).await.unwrap();
+        commit_document(&mut session, &client, None).await.unwrap();
 
         let out = buf.contents();
         assert!(out.contains("document stored in teregen"), "{out}");
@@ -769,7 +866,7 @@ mod tests {
         session.metadata_mut().base_mut().document = Some(doc);
         session.metadata_mut().base_mut().document_etag = Some("\"stale\"".to_owned());
         let client = teregen_v2_client(&server, store_file);
-        commit_document(&mut session, &client).await.unwrap();
+        commit_document(&mut session, &client, None).await.unwrap();
         let out = buf.contents();
         assert!(out.contains("document stored in teregen"), "{out}");
         assert!(out.lines().any(|l| l == offline), "{offline}\n{out}");
@@ -807,7 +904,7 @@ mod tests {
         session.metadata_mut().base_mut().document_etag = Some("\"stale\"".to_owned());
         session.metadata_mut().base_mut().workflow = mtui_types::Workflow::Manual;
         let client = teregen_v2_client(&server, store_file);
-        commit_document(&mut session, &client).await.unwrap();
+        commit_document(&mut session, &client, None).await.unwrap();
 
         let out = buf.contents();
         // The plural test's findings, and h1's block that no log holds.
@@ -841,7 +938,9 @@ mod tests {
         let before_etag = session.metadata().base().document_etag.clone();
 
         let client = teregen_v2_client(&server, store_file);
-        let err = commit_document(&mut session, &client).await.unwrap_err();
+        let err = commit_document(&mut session, &client, None)
+            .await
+            .unwrap_err();
         assert!(matches!(err, CommandError::Other(_)));
         assert_eq!(session.metadata().base().document, before_doc);
         assert_eq!(session.metadata().base().document_etag, before_etag);
@@ -870,7 +969,9 @@ mod tests {
         base.schema_drift = Some("/properties/kind: \"a\" != \"b\"".to_owned());
 
         let client = teregen_v2_client(&server, store_file);
-        let err = commit_document(&mut session, &client).await.unwrap_err();
+        let err = commit_document(&mut session, &client, None)
+            .await
+            .unwrap_err();
 
         assert!(
             matches!(&err, CommandError::Other(m)
@@ -906,7 +1007,9 @@ mod tests {
         base.document_etag = Some("\"x\"".to_owned());
 
         let client = teregen_v2_client(&server, store_file);
-        let err = commit_document(&mut session, &client).await.unwrap_err();
+        let err = commit_document(&mut session, &client, None)
+            .await
+            .unwrap_err();
 
         assert!(
             matches!(&err, CommandError::Other(m)
@@ -948,7 +1051,9 @@ mod tests {
         let before = base.document.clone();
 
         let client = teregen_v2_client(&server, store_file);
-        let err = commit_document(&mut session, &client).await.unwrap_err();
+        let err = commit_document(&mut session, &client, None)
+            .await
+            .unwrap_err();
 
         assert!(
             matches!(&err, CommandError::Other(m) if m == "/comment line 1: U+0000 is a control character, which makes the report unreadable on TeReGen, so nothing was sent; remove it with the `edit` editor, or on MCP with report_field_write (report_section_write where that refuses the field, report_new_issue_write for a bug you filed). The edits stay saved"),
@@ -991,7 +1096,7 @@ mod tests {
         base.document_etag = Some("\"x\"".to_owned());
 
         let client = teregen_v2_client(&server, store_file);
-        commit_document(&mut session, &client).await.unwrap();
+        commit_document(&mut session, &client, None).await.unwrap();
 
         let sent = server.received_requests().await.unwrap();
         let puts: Vec<_> = sent
@@ -1027,7 +1132,9 @@ mod tests {
         base.document_etag = Some("\"x\"".to_owned());
 
         let client = teregen_v2_client(&server, store_file);
-        let err = commit_document(&mut session, &client).await.unwrap_err();
+        let err = commit_document(&mut session, &client, None)
+            .await
+            .unwrap_err();
 
         assert!(
             matches!(&err, CommandError::Other(m) if m.starts_with("/new_issues/0/comment line 1: U+0000 is a control character") && !m.contains("report_check lists each")),
@@ -1068,7 +1175,7 @@ mod tests {
         base.document_etag = Some("\"x\"".to_owned());
 
         let client = teregen_v2_client(&server, store_file);
-        commit_document(&mut session, &client).await.unwrap();
+        commit_document(&mut session, &client, None).await.unwrap();
 
         let sent = server.received_requests().await.unwrap();
         let put = sent
@@ -1099,7 +1206,9 @@ mod tests {
         base.schema_drift = Some("/k\u{9b}2Jey\u{202e}\nFORGED: added to live".to_owned());
 
         let client = teregen_v2_client(&server, store_file);
-        let err = commit_document(&mut session, &client).await.unwrap_err();
+        let err = commit_document(&mut session, &client, None)
+            .await
+            .unwrap_err();
 
         assert!(
             matches!(&err, CommandError::Other(m)
@@ -1142,7 +1251,7 @@ mod tests {
         base.schema_additions = vec!["/properties/zz_top: added to live as optional".to_owned()];
 
         let client = teregen_v2_client(&server, store_file);
-        commit_document(&mut session, &client).await.unwrap();
+        commit_document(&mut session, &client, None).await.unwrap();
 
         let body = document_put_body(&server, doc_id).await;
         assert_eq!(body.pointer("/zz_top"), Some(&serde_json::json!(1)));
@@ -1171,7 +1280,9 @@ mod tests {
             .await;
 
         let client = teregen_v2_client(&server, store_file);
-        let err = commit_document(&mut session, &client).await.unwrap_err();
+        let err = commit_document(&mut session, &client, None)
+            .await
+            .unwrap_err();
 
         assert!(
             matches!(&err, CommandError::Other(m)
@@ -1204,7 +1315,9 @@ mod tests {
             .await;
 
         let client = teregen_v2_client(&server, store_file);
-        let err = commit_document(&mut session, &client).await.unwrap_err();
+        let err = commit_document(&mut session, &client, None)
+            .await
+            .unwrap_err();
 
         assert!(
             matches!(&err, CommandError::Other(m)
@@ -1252,7 +1365,7 @@ mod tests {
             .await;
 
         let client = teregen_v2_client(&server, store_file);
-        commit_document(&mut session, &client).await.unwrap();
+        commit_document(&mut session, &client, None).await.unwrap();
 
         let body = document_put_body(&server, doc_id).await;
         assert_eq!(
@@ -1314,7 +1427,7 @@ mod tests {
         base.statistics_waits = [(Name("session_busy".to_owned()), Seconds(2.5))].into();
 
         let client = teregen_v2_client(&server, store_file);
-        commit_document(&mut session, &client).await.unwrap();
+        commit_document(&mut session, &client, None).await.unwrap();
 
         let body = document_put_body(&server, doc_id).await;
         assert_eq!(
@@ -1358,7 +1471,7 @@ mod tests {
         base.statistics_waits = [(Name("session_busy".to_owned()), Seconds(2.5))].into();
 
         let client = teregen_v2_client(&server, store_file);
-        commit_document(&mut session, &client).await.unwrap();
+        commit_document(&mut session, &client, None).await.unwrap();
 
         let body = document_put_body(&server, doc_id).await;
         assert_eq!(body.get("statistics"), None);
@@ -1424,7 +1537,7 @@ mod tests {
             );
 
             let client = teregen_v2_client(&server, store_file);
-            commit_document(&mut session, &client).await.unwrap();
+            commit_document(&mut session, &client, None).await.unwrap();
 
             let out = buf.contents();
             assert!(out.contains(expected), "{out}");
@@ -1459,7 +1572,9 @@ mod tests {
         session.metadata_mut().base_mut().document_etag = Some("\"x\"".to_owned());
 
         let client = teregen_v2_client(&server, store_file);
-        let err = commit_document(&mut session, &client).await.unwrap_err();
+        let err = commit_document(&mut session, &client, None)
+            .await
+            .unwrap_err();
         assert!(
             matches!(&err, CommandError::Other(m) if m.contains("1 of 1 artifacts failed")),
             "{err:?}"
@@ -1495,7 +1610,9 @@ mod tests {
         session.metadata_mut().base_mut().document = Some(doc.clone());
         session.metadata_mut().base_mut().document_etag = Some("\"x\"".to_owned());
         let client = teregen_v2_client(&server, store_file);
-        let err = commit_document(&mut session, &client).await.unwrap_err();
+        let err = commit_document(&mut session, &client, None)
+            .await
+            .unwrap_err();
         assert!(
             matches!(&err, CommandError::Other(m)
                 if m.contains("bad id") && !m.contains(unsafe_chars)),
@@ -1524,7 +1641,9 @@ mod tests {
         session.metadata_mut().base_mut().document = Some(doc);
         session.metadata_mut().base_mut().document_etag = Some("\"x\"".to_owned());
         let client = teregen_v2_client(&server, store_file);
-        commit_document(&mut session, &client).await.unwrap_err();
+        commit_document(&mut session, &client, None)
+            .await
+            .unwrap_err();
         let out = buf.contents();
         assert!(
             out.contains("artifact h1.log: FAILED") && out.contains("bad id"),
@@ -1554,7 +1673,9 @@ mod tests {
         session.metadata_mut().base_mut().document = Some(minimal_document(doc_id));
         session.metadata_mut().base_mut().document_etag = Some("\"x\"".to_owned());
         let client = teregen_v2_client(&server, store_file);
-        let err = commit_document(&mut session, &client).await.unwrap_err();
+        let err = commit_document(&mut session, &client, None)
+            .await
+            .unwrap_err();
         let CommandError::Other(m) = &err else {
             panic!("{err:?}");
         };
@@ -1577,7 +1698,9 @@ mod tests {
         // document_etag stays unset.
 
         let client = teregen_v2_client(&server, store_file);
-        let err = commit_document(&mut session, &client).await.unwrap_err();
+        let err = commit_document(&mut session, &client, None)
+            .await
+            .unwrap_err();
         assert!(matches!(err, CommandError::Other(_)));
 
         let requests = server.received_requests().await.unwrap();
@@ -2083,6 +2206,467 @@ mod tests {
                     .iter()
                     .all(|r| r.method.as_str() != "PUT")
             );
+        }
+    }
+
+    /// The SVN mirror state read once after each document upload.
+    mod mirror_state {
+        use serde_json::json;
+        use wiremock::matchers::{method, path as wpath};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        use super::super::*;
+        use crate::commands::testkit::session_with_hosts;
+        use crate::commands::testkit::teregen::{
+            minimal_document, mount_auth_success, set_bare_report_wd, store_path, teregen_v2_client,
+        };
+
+        pub(super) const ID: &str = "SUSE:Maintenance:1:1";
+
+        /// A session holding [`ID`]'s document, a server that stores it under
+        /// `"fresh"`, and its client.
+        pub(super) async fn uploading(
+            server: &MockServer,
+        ) -> (
+            Session,
+            crate::commands::testkit::Buffer,
+            TeregenV2,
+            tempfile::TempDir,
+            tempfile::TempDir,
+        ) {
+            let (store, store_file) = store_path();
+            mount_auth_success(server).await;
+            let doc = minimal_document(ID);
+            Mock::given(method("PUT"))
+                .and(wpath(format!("/reports/{ID}")))
+                .respond_with(
+                    ResponseTemplate::new(202)
+                        .set_body_string(serde_json::to_string(&doc).unwrap())
+                        .insert_header("etag", "\"fresh\""),
+                )
+                .mount(server)
+                .await;
+            let (mut session, buf) = session_with_hosts(ID, &["h1"], "ok");
+            let wd = set_bare_report_wd(&mut session);
+            session.metadata_mut().base_mut().document = Some(doc);
+            session.metadata_mut().base_mut().document_etag = Some("\"stale\"".to_owned());
+            let client = teregen_v2_client(server, store_file);
+            (session, buf, client, wd, store)
+        }
+
+        pub(super) async fn serve_mirror(server: &MockServer, response: ResponseTemplate) {
+            Mock::given(method("GET"))
+                .and(wpath(format!("/reports/{ID}/mirror")))
+                .respond_with(response)
+                .mount(server)
+                .await;
+        }
+
+        pub(super) fn state(state: &str, etag: &str) -> serde_json::Value {
+            json!({
+                "id": ID, "state": state, "document_etag": etag, "job": null,
+                "last_failure": null, "last_success": null, "queue": {"degraded": false},
+            })
+        }
+
+        pub(super) fn failed() -> serde_json::Value {
+            json!({
+                "id": ID, "state": "failed", "document_etag": "fresh",
+                "job": {"id": 41, "state": "failed", "retries": 3, "attempts": 0,
+                        "result": "svn: E170013\nsecond line"},
+                "last_failure": {"job": 41, "error": "svn: E170013: Unable to connect\u{1b}[2J",
+                                 "finished": "2026-12-15T10:00:00Z"},
+                "last_success": null, "queue": {"degraded": false},
+            })
+        }
+
+        async fn mirror_requests(server: &MockServer) -> usize {
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.url.path().ends_with("/mirror"))
+                .count()
+        }
+
+        /// Mutations caught: dropping the read (no warning), keeping the fixed
+        /// "pending" line, or printing the server's error unbounded (the escape
+        /// and the newline would reach the terminal).
+        #[tokio::test]
+        async fn a_failed_mirror_warns_with_the_job_and_its_error() {
+            let server = MockServer::start().await;
+            let (mut session, buf, client, _wd, _store) = uploading(&server).await;
+            serve_mirror(&server, ResponseTemplate::new(200).set_body_json(failed())).await;
+
+            commit_document(&mut session, &client, None).await.unwrap();
+
+            let out = buf.contents();
+            let warning = out
+                .lines()
+                .find(|l| l.starts_with("warning: SVN mirror commit failed"))
+                .unwrap_or_else(|| panic!("{out}"));
+            assert!(warning.contains("job 41"), "{warning}");
+            assert!(
+                warning.contains("svn: E170013: Unable to connect"),
+                "{warning}"
+            );
+            assert!(!warning.contains('\u{1b}'), "{warning:?}");
+            assert!(!out.contains("SVN mirror pending"), "{out}");
+            assert!(!out.contains("~10 min"), "{out}");
+            assert_eq!(mirror_requests(&server).await, 1);
+        }
+
+        /// Mutation caught: ignoring `queue.degraded`.
+        #[tokio::test]
+        async fn a_degraded_queue_warns() {
+            let server = MockServer::start().await;
+            let (mut session, buf, client, _wd, _store) = uploading(&server).await;
+            let mut body = state("pending", "fresh");
+            body["queue"]["degraded"] = json!(true);
+            serve_mirror(&server, ResponseTemplate::new(200).set_body_json(body)).await;
+
+            commit_document(&mut session, &client, None).await.unwrap();
+
+            let out = buf.contents();
+            assert!(
+                out.lines()
+                    .any(|l| l.starts_with("warning:") && l.contains("queue is degraded")),
+                "{out}"
+            );
+            assert!(out.contains("SVN mirror: commit pending"), "{out}");
+        }
+
+        /// Mutations caught: failing the commit on a missing endpoint, or
+        /// still printing the fixed "pending" claim.
+        #[tokio::test]
+        async fn a_404_prints_the_neutral_line_and_the_commit_succeeds() {
+            let server = MockServer::start().await;
+            let (mut session, buf, client, _wd, _store) = uploading(&server).await;
+            serve_mirror(&server, ResponseTemplate::new(404)).await;
+
+            commit_document(&mut session, &client, None).await.unwrap();
+
+            let out = buf.contents();
+            assert!(
+                out.lines()
+                    .any(|l| l.starts_with("SVN mirror: mirror state unavailable")),
+                "{out}"
+            );
+            assert!(
+                out.contains("document stored in teregen (etag \"fresh\")"),
+                "{out}"
+            );
+            assert!(!out.contains("SVN mirror pending"), "{out}");
+        }
+
+        /// `approve --reviewer` and `reject --reviewer` store the document
+        /// through the same upload, so each reads the state once and warns.
+        /// Mutation caught: reading only on `commit`.
+        #[tokio::test]
+        async fn approve_and_reject_read_the_state_once_and_warn_on_failed() {
+            for action in [ReviewAction::Approve, ReviewAction::Reject] {
+                let server = MockServer::start().await;
+                let (mut session, buf, client, _wd, _store) = uploading(&server).await;
+                serve_mirror(&server, ResponseTemplate::new(200).set_body_json(failed())).await;
+
+                record_reviewer_document(&mut session, &client, "alice", action, false)
+                    .await
+                    .unwrap();
+
+                let out = buf.contents();
+                assert!(
+                    out.lines()
+                        .any(|l| l.starts_with("warning: SVN mirror commit failed")),
+                    "{}: {out}",
+                    action.verb()
+                );
+                assert_eq!(mirror_requests(&server).await, 1, "{}", action.verb());
+            }
+        }
+
+        fn fast(timeout_ms: u64) -> Option<PublishWait> {
+            Some(PublishWait {
+                timeout: Duration::from_millis(timeout_ms),
+                interval: Duration::from_millis(20),
+            })
+        }
+
+        async fn serve_mirror_times(server: &MockServer, response: ResponseTemplate, n: u64) {
+            Mock::given(method("GET"))
+                .and(wpath(format!("/reports/{ID}/mirror")))
+                .respond_with(response)
+                .up_to_n_times(n)
+                .mount(server)
+                .await;
+        }
+
+        fn ok(body: serde_json::Value) -> ResponseTemplate {
+            ResponseTemplate::new(200).set_body_json(body)
+        }
+
+        #[test]
+        fn the_wait_flags_parse() {
+            let args = crate::commands::testkit::matches(
+                &Commit,
+                &["--wait-published", "--publish-timeout", "5"],
+            );
+            assert!(args.get_flag("wait_published"));
+            assert_eq!(args.get_one::<u64>("publish_timeout"), Some(&5));
+            let args = crate::commands::testkit::matches(&Commit, &[]);
+            assert_eq!(args.get_one::<u64>("publish_timeout"), Some(&900));
+        }
+
+        /// A timeout past the bound is a parse error naming the bound, so
+        /// `call` (and the upload) never runs. Mutation caught: the bound
+        /// dropped from the parser.
+        #[test]
+        fn publish_timeout_past_the_bound_is_refused() {
+            let cmd = Commit.configure(clap::Command::new("commit").no_binary_name(true));
+            for refused in ["0", "3601", "18446744073709551615"] {
+                let err = cmd
+                    .clone()
+                    .try_get_matches_from(["--publish-timeout", refused])
+                    .expect_err(refused);
+                assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+                assert!(err.to_string().contains("1..=3600"), "{err}");
+            }
+            assert!(
+                cmd.try_get_matches_from(["--publish-timeout", "3600"])
+                    .is_ok()
+            );
+        }
+
+        /// One line per way the single read can fail. Mutations caught:
+        /// folding `NotFound` into the generic arm, or dropping the reason.
+        #[tokio::test]
+        async fn each_unreadable_mirror_state_says_why() {
+            for (response, want) in [
+                (
+                    ResponseTemplate::new(404),
+                    "SVN mirror: mirror state unavailable (no mirror endpoint on this TeReGen)",
+                ),
+                (
+                    ResponseTemplate::new(503).set_body_json(json!({"error": "busy"})),
+                    "SVN mirror: state not available yet (TeReGen is busy with this report)",
+                ),
+                (
+                    ResponseTemplate::new(500),
+                    "SVN mirror: mirror state unavailable (read failed: teregen v2 request failed",
+                ),
+            ] {
+                let server = MockServer::start().await;
+                let (mut session, buf, client, _wd, _store) = uploading(&server).await;
+                serve_mirror(&server, response).await;
+
+                commit_document(&mut session, &client, None).await.unwrap();
+
+                let out = buf.contents();
+                assert!(out.lines().any(|l| l.starts_with(want)), "{want}\n{out}");
+            }
+        }
+
+        /// The single read checks the ETag too. Mutation caught: a `published`
+        /// state taken as this upload's whatever document it names.
+        #[tokio::test]
+        async fn a_published_state_for_another_document_is_not_ours() {
+            let server = MockServer::start().await;
+            let (mut session, buf, client, _wd, _store) = uploading(&server).await;
+            serve_mirror(&server, ok(state("published", "someone-else"))).await;
+
+            commit_document(&mut session, &client, None).await.unwrap();
+
+            let out = buf.contents();
+            assert!(
+                out.lines().any(|l| l
+                    == "SVN mirror: published, but for another document than this upload \
+                        (etag someone-else)"),
+                "{out}"
+            );
+            assert!(!out.lines().any(|l| l == "SVN mirror: published"), "{out}");
+        }
+
+        /// Without a `last_failure` the warning names the current job and its
+        /// result. Mutation caught: dropping that fallback.
+        #[tokio::test]
+        async fn a_failed_mirror_without_last_failure_names_the_job() {
+            let server = MockServer::start().await;
+            let (mut session, buf, client, _wd, _store) = uploading(&server).await;
+            let mut body = failed();
+            body["last_failure"] = serde_json::Value::Null;
+            serve_mirror(&server, ok(body)).await;
+
+            commit_document(&mut session, &client, None).await.unwrap();
+
+            let out = buf.contents();
+            assert!(
+                out.lines().any(|l| l.starts_with(
+                    "warning: SVN mirror commit failed (job 41: svn: E170013 second line)"
+                )),
+                "{out}"
+            );
+        }
+
+        /// Mutation caught: returning before the mirror publishes, or never
+        /// polling again after the first read.
+        #[tokio::test]
+        async fn wait_returns_once_pending_turns_published_for_this_upload() {
+            let server = MockServer::start().await;
+            let (mut session, buf, client, _wd, _store) = uploading(&server).await;
+            serve_mirror_times(&server, ok(state("pending", "fresh")), 2).await;
+            serve_mirror(&server, ok(state("published", "fresh"))).await;
+
+            commit_document(&mut session, &client, fast(5_000))
+                .await
+                .unwrap();
+
+            assert_eq!(mirror_requests(&server).await, 3);
+            let out = buf.contents();
+            assert!(
+                out.lines().last() == Some("SVN mirror: published (etag \"fresh\")"),
+                "{out}"
+            );
+        }
+
+        /// Mutation caught: treating `failed` as still pending (the wait would
+        /// run into its timeout and name it instead of the failed job).
+        #[tokio::test]
+        async fn wait_fails_on_a_failed_mirror() {
+            let server = MockServer::start().await;
+            let (mut session, _buf, client, _wd, _store) = uploading(&server).await;
+            serve_mirror_times(&server, ok(state("pending", "fresh")), 1).await;
+            serve_mirror(&server, ok(failed())).await;
+
+            let err = commit_document(&mut session, &client, fast(5_000))
+                .await
+                .unwrap_err();
+
+            let msg = err.to_string();
+            assert!(msg.contains("SVN mirror commit failed (job 41"), "{msg}");
+            assert!(!msg.contains("timed out"), "{msg}");
+            assert!(msg.contains("document is stored"), "{msg}");
+        }
+
+        /// The timeout end to end; `mirror::tests` pins it on paused time.
+        #[tokio::test]
+        async fn wait_fails_on_a_timeout() {
+            let server = MockServer::start().await;
+            let (mut session, _buf, client, _wd, _store) = uploading(&server).await;
+            serve_mirror(&server, ok(state("pending", "fresh"))).await;
+
+            let err = commit_document(&mut session, &client, fast(100))
+                .await
+                .unwrap_err();
+
+            assert!(
+                err.to_string().contains("timed out") && err.to_string().contains("pending"),
+                "{err}"
+            );
+        }
+
+        /// Mutation caught: stopping on a 503 instead of reading again.
+        #[tokio::test]
+        async fn wait_retries_a_503() {
+            let server = MockServer::start().await;
+            let (mut session, _buf, client, _wd, _store) = uploading(&server).await;
+            serve_mirror_times(
+                &server,
+                ResponseTemplate::new(503).set_body_json(json!({"error": "generating"})),
+                2,
+            )
+            .await;
+            serve_mirror(&server, ok(state("published", "fresh"))).await;
+
+            commit_document(&mut session, &client, fast(5_000))
+                .await
+                .unwrap();
+
+            assert_eq!(mirror_requests(&server).await, 3);
+        }
+
+        /// Mutation caught: taking `published` without comparing the ETag,
+        /// which would claim another writer's copy as this upload's.
+        #[tokio::test]
+        async fn wait_reports_an_etag_mismatch_instead_of_published() {
+            let server = MockServer::start().await;
+            let (mut session, buf, client, _wd, _store) = uploading(&server).await;
+            serve_mirror_times(&server, ok(state("pending", "fresh")), 1).await;
+            serve_mirror(&server, ok(state("published", "someone-else"))).await;
+
+            let err = commit_document(&mut session, &client, fast(5_000))
+                .await
+                .unwrap_err();
+
+            assert!(
+                err.to_string()
+                    .contains("TeReGen's document changed after this upload"),
+                "{err}"
+            );
+            assert!(err.to_string().contains("someone-else"), "{err}");
+            assert!(
+                !buf.contents()
+                    .lines()
+                    .any(|l| l.starts_with("SVN mirror: published")),
+                "{}",
+                buf.contents()
+            );
+        }
+
+        /// Without the endpoint the upload stands and the wait fails after it.
+        #[tokio::test]
+        async fn wait_fails_after_the_upload_without_the_endpoint() {
+            let server = MockServer::start().await;
+            let (mut session, buf, client, _wd, _store) = uploading(&server).await;
+            serve_mirror(&server, ResponseTemplate::new(404)).await;
+
+            let err = commit_document(&mut session, &client, fast(5_000))
+                .await
+                .unwrap_err();
+
+            assert!(
+                err.to_string().contains("mirror state unavailable"),
+                "{err}"
+            );
+            assert!(buf.contents().contains("document stored in teregen"));
+            assert_eq!(
+                session.metadata().base().document_etag.as_deref(),
+                Some("\"fresh\"")
+            );
+        }
+
+        /// A cancel landing between two reads ends the wait promptly as
+        /// `Cancelled`, naming the stored upload. Mutation caught: a sleep
+        /// that ignores the token (the wait would run its full minute).
+        #[tokio::test]
+        async fn a_cancel_between_polls_is_cancelled() {
+            let server = MockServer::start().await;
+            let (mut session, _buf, client, _wd, _store) = uploading(&server).await;
+            serve_mirror(&server, ok(state("pending", "fresh"))).await;
+            let token = session.cancel_token();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                token.cancel();
+            });
+            let wait = Some(PublishWait {
+                timeout: Duration::from_secs(900),
+                interval: Duration::from_secs(60),
+            });
+            let start = std::time::Instant::now();
+
+            let err = commit_document(&mut session, &client, wait)
+                .await
+                .unwrap_err();
+
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "{:?}",
+                start.elapsed()
+            );
+            let CommandError::Cancelled(msg) = &err else {
+                panic!("{err:?}");
+            };
+            assert!(msg.contains("document is stored"), "{msg}");
+            assert!(msg.contains("pending"), "{msg}");
         }
     }
 }

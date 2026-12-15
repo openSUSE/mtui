@@ -1189,3 +1189,179 @@ async fn a_busy_local_copy_of_the_same_update_is_noted_as_unknown() {
     let note = out["note"].as_str().unwrap_or_else(|| panic!("{out}"));
     assert!(note.contains("busy") && note.contains("unknown"), "{note}");
 }
+
+// ---- published_status ---------------------------------------------------- //
+
+fn mirror_body(state: &str, etag: &str) -> Value {
+    json!({
+        "id": CLASSIC, "state": state, "document_etag": etag,
+        "job": {"id": 9, "state": "failed", "created": "c", "finished": "f",
+                "retries": 3, "attempts": 0, "result": "svn: E1\nmore\u{1b}[2J"},
+        "last_failure": {"job": 9, "error": "svn: E1\tdetail", "finished": "f"},
+        "last_success": {"job": 2, "finished": "s"},
+        "queue": {"degraded": true},
+        "new_field": 1,
+    })
+}
+
+/// Mutations caught: dropping a field, passing server text through unbounded
+/// (the escape and newline survive), or reading the queue flag wrongly.
+#[tokio::test]
+async fn published_status_returns_the_mirror_fields() {
+    let server = MockServer::start().await;
+    serve(
+        &server,
+        &format!("/reports/{CLASSIC}/mirror"),
+        ResponseTemplate::new(200).set_body_json(mirror_body("failed", "e1")),
+    )
+    .await;
+
+    let out = call(
+        &for_server(&server),
+        "published_status",
+        json!({"rrid": CLASSIC}),
+    )
+    .await;
+
+    assert_eq!(out["available"], true);
+    assert_eq!(out["state"], "failed");
+    assert_eq!(out["document_etag"], "e1");
+    assert_eq!(out["job"]["id"], 9);
+    assert_eq!(out["job"]["attempts"], 0);
+    assert_eq!(out["job"]["result"], "svn: E1 more");
+    assert_eq!(out["last_failure"]["error"], "svn: E1 detail");
+    assert_eq!(out["last_success"]["job"], 2);
+    assert_eq!(out["queue_degraded"], true);
+    assert_eq!(out["rrid"], CLASSIC);
+    assert_eq!(out["source"], "published");
+    assert!(out.get("loaded_etag_matches").is_none(), "{out}");
+    assert_eq!(only_anonymous_gets(&server).await, 1);
+}
+
+/// The short server fields reach the client as one line each. Mutation
+/// caught: passing them through unbounded (`text.clone()`).
+#[tokio::test]
+async fn published_status_bounds_the_short_server_fields() {
+    let server = MockServer::start().await;
+    let forged = "a\u{1b}[2J\nb";
+    let mut body = mirror_body("failed", forged);
+    for pointer in [
+        "/job/state",
+        "/job/created",
+        "/job/finished",
+        "/last_failure/finished",
+        "/last_success/finished",
+    ] {
+        *body.pointer_mut(pointer).unwrap() = json!(forged);
+    }
+    serve(
+        &server,
+        &format!("/reports/{CLASSIC}/mirror"),
+        ResponseTemplate::new(200).set_body_json(body),
+    )
+    .await;
+
+    let out = call(
+        &for_server(&server),
+        "published_status",
+        json!({"rrid": CLASSIC}),
+    )
+    .await;
+
+    for pointer in [
+        "/document_etag",
+        "/job/state",
+        "/job/created",
+        "/job/finished",
+        "/last_failure/finished",
+        "/last_success/finished",
+    ] {
+        assert_eq!(
+            out.pointer(pointer),
+            Some(&json!("a b")),
+            "{pointer}: {out}"
+        );
+    }
+}
+
+/// Without `rrid` the active template is read, and its stored ETag is
+/// compared. Mutation caught: comparing the ETags with their quotes.
+#[tokio::test]
+async fn published_status_defaults_to_the_loaded_template() {
+    for (served, matches) in [("e1", true), ("e2", false)] {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            &format!("/reports/{LOADED}/mirror"),
+            ResponseTemplate::new(200).set_body_json(mirror_body("published", served)),
+        )
+        .await;
+        let session = for_server(&server);
+        {
+            let mut guard = session.session().lock().await;
+            let mut report = ObsReport::new(guard.config.clone());
+            report.base_mut().rrid = Some(RequestReviewID::parse(LOADED).unwrap());
+            report.base_mut().document_etag = Some("\"e1\"".to_owned());
+            guard.templates.add(Box::new(report));
+            guard.templates.set_active(LOADED);
+        }
+
+        let out = call(&session, "published_status", json!({})).await;
+
+        assert_eq!(out["rrid"], LOADED);
+        assert_eq!(out["state"], "published");
+        assert_eq!(out["loaded_etag_matches"], matches, "{served}");
+    }
+}
+
+#[tokio::test]
+async fn published_status_without_rrid_or_template_is_refused() {
+    let server = MockServer::start().await;
+    let msg = refusal(&for_server(&server), "published_status", json!({})).await;
+    assert!(msg.contains("`rrid` is required"), "{msg}");
+    assert_eq!(only_anonymous_gets(&server).await, 0);
+}
+
+/// A 404 (an older TeReGen) and a 503 are answers, not errors; a 500 is one.
+#[tokio::test]
+async fn published_status_404_and_503_are_unavailable() {
+    for (response, said) in [
+        (ResponseTemplate::new(404), "no report on disk"),
+        (
+            ResponseTemplate::new(503).set_body_json(json!({"error": "generating"})),
+            "not available yet",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        serve(&server, &format!("/reports/{CLASSIC}/mirror"), response).await;
+        let out = call(
+            &for_server(&server),
+            "published_status",
+            json!({"rrid": CLASSIC}),
+        )
+        .await;
+        assert_eq!(out["available"], false, "{said}");
+        assert!(out["message"].as_str().unwrap().contains(said), "{out}");
+    }
+    let server = MockServer::start().await;
+    serve(
+        &server,
+        &format!("/reports/{CLASSIC}/mirror"),
+        ResponseTemplate::new(500),
+    )
+    .await;
+    let msg = refusal(
+        &for_server(&server),
+        "published_status",
+        json!({"rrid": CLASSIC}),
+    )
+    .await;
+    assert!(msg.contains("failed to read the mirror state"), "{msg}");
+}
+
+/// Like its siblings, `published_status` is a full-profile tool.
+#[test]
+fn published_status_is_not_in_the_core_profile() {
+    assert!(!mtui_mcp::CORE.contains(&"published_status"));
+    assert!(!mtui_mcp::CORE.contains(&"published_report"));
+}

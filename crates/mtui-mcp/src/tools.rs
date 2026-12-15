@@ -1275,6 +1275,37 @@ mod tests {
         }
     }
 
+    /// `commit --wait-published` would hold the template's lock for up to
+    /// an hour, so MCP neither offers nor accepts it; `published_status` is
+    /// the poll. Mutation caught: dropping `commit`'s deny row.
+    #[tokio::test]
+    async fn commit_offers_no_publish_wait() {
+        let props = prop_names(&build_tools(&register_all()), "commit");
+        for denied in ["wait_published", "publish_timeout"] {
+            assert!(!props.contains(&denied.to_owned()), "{denied}: {props:?}");
+        }
+        for kept in ["allow_stale", "if_revision", "template"] {
+            assert!(props.contains(&kept.to_owned()), "{kept}: {props:?}");
+        }
+        let registry = Arc::new(register_all());
+        let routes = tool_routes(&registry);
+        let session = McpSession::new(Config::default());
+        let err = completed(
+            dispatch_tool(
+                &registry,
+                &session,
+                routes.get("commit").expect("commit route"),
+                json!({ "wait_published": true }).as_object().unwrap(),
+                None,
+                None,
+            )
+            .await
+            .outcome,
+        )
+        .expect_err("refused");
+        assert_eq!(err.stderr, "unknown argument(s): wait_published");
+    }
+
     #[tokio::test]
     async fn dispatch_refuses_unknown_property_instead_of_dropping_it() {
         // Silently discarding it would run `config show` with no filter.

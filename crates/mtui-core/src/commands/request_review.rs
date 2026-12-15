@@ -978,6 +978,48 @@ mod tests {
             assert!(!tmp.path().join("log").exists());
         }
 
+        /// The marker upload is a document upload, so it prints the SVN mirror
+        /// line too. Mutation caught: reading the mirror only on `commit`.
+        #[tokio::test]
+        async fn recording_the_marker_prints_the_mirror_state() {
+            let server = MockServer::start().await;
+            let (_store, store_file) = store_path();
+            mount_auth_success(&server).await;
+            Mock::given(method("PUT"))
+                .and(wpath(format!("/reports/{ID}")))
+                .respond_with(
+                    ResponseTemplate::new(202)
+                        .set_body_string(serde_json::to_string(&minimal_document(ID)).unwrap())
+                        .insert_header("etag", "\"fresh\""),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(wpath(format!("/reports/{ID}/mirror")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    json!({"state": "pending", "document_etag": "fresh", "job": {"id": 7}}),
+                ))
+                .mount(&server)
+                .await;
+            let (mut session, buf) = session_with_hosts(ID, &["h1"], "ok");
+            let _tmp = set_bare_report_wd(&mut session);
+            let base = session.metadata_mut().base_mut();
+            base.document = Some(minimal_document(ID));
+            base.document_etag = Some("\"stale\"".to_owned());
+            let client = teregen_v2_client(&server, store_file);
+
+            record_marker_document(&mut session, &client, &marker(), false)
+                .await
+                .unwrap();
+
+            let out = buf.contents();
+            assert!(
+                out.lines()
+                    .any(|l| l == "SVN mirror: commit pending (job 7)"),
+                "{out}"
+            );
+        }
+
         #[tokio::test]
         async fn a_412_leaves_the_marker_unset() {
             let server = MockServer::start().await;

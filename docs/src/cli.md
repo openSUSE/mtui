@@ -477,6 +477,14 @@ Options:
       --if-revision <REVISION>
           Commit only while the document is the one this revision names (the `revision` the MCP report_* tools return); nothing is uploaded otherwise.
 
+      --wait-published
+          After the upload, wait until TeReGen's SVN mirror has published it; fails on a failed mirror commit, a timeout, or a mirror state that cannot be read four times in a row.
+
+      --publish-timeout <SECS>
+          Seconds --wait-published waits at most (1-3600, default 900).
+          
+          [default: 900]
+
   -h, --help
           Print help
 ```

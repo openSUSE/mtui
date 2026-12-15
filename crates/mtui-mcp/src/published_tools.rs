@@ -9,7 +9,9 @@ use std::path::Path;
 
 use mtui_config::Config;
 use mtui_core::commands::support::{one_line, unloaded_rrid};
-use mtui_datasources::teregen::{ArtifactEntry, DocumentFetch, TeregenV2, TeregenV2Error};
+use mtui_datasources::teregen::{
+    ArtifactEntry, DocumentFetch, MirrorStatus, TeregenV2, TeregenV2Error, same_etag,
+};
 use mtui_types::report_document::{ReportDocument, Section};
 use mtui_types::sanitize::QUOTE_LIMIT;
 use serde_json::{Map, Value, json};
@@ -36,7 +38,12 @@ const RRID_NOTE: &str = "Reads TeReGen's published copy by `rrid`; needs nothing
      update that the published copy does not include.";
 
 /// The `published_*` tool names.
-const NAMES: [&str; 3] = ["published_report", "published_files", "published_file_read"];
+const NAMES: [&str; 4] = [
+    "published_report",
+    "published_files",
+    "published_file_read",
+    "published_status",
+];
 
 /// The `published_*` tool descriptors.
 #[must_use]
@@ -118,7 +125,33 @@ pub(crate) fn published_tool_descriptors() -> Vec<ToolDescriptor> {
         ),
         read_only: true,
     };
-    vec![report, files, file_read]
+    let status = ToolDescriptor {
+        name: "published_status".to_owned(),
+        description: format!(
+            "Read TeReGen's SVN mirror state of the report: `state` (`published`, `pending`, \
+             `failed`, `disabled` or `unknown`), the `document_etag` it describes, the current \
+             `job`, `last_failure`, `last_success` and `queue_degraded`. `published` counts for \
+             an upload only when `document_etag` is that upload's ETag; with the update loaded, \
+             `loaded_etag_matches` says whether it is the loaded document's. `available` is \
+             false, with a `message`, when TeReGen answers 404 (no report on disk, or a TeReGen \
+             without the mirror endpoint) or is busy with the report; any other failure is an \
+             error. Poll this after `commit` to follow the mirror; `commit` does not wait for it \
+             here. `rrid` defaults to the active template's. {RRID_NOTE}"
+        ),
+        input_schema: schema(
+            vec![(
+                "rrid",
+                json!({
+                    "type": "string",
+                    "description": "RRID of the update, such as `SUSE:Maintenance:1234:567890`; \
+                        defaults to the active template's.",
+                }),
+            )],
+            &[],
+        ),
+        read_only: true,
+    };
+    vec![report, files, file_read, status]
 }
 
 /// Runs the `published_*` tool `name`; `None` when `name` is not one. Each
@@ -134,18 +167,38 @@ pub(crate) async fn dispatch_published_tool(
         return None;
     }
     let run = async {
-        let raw = opt_str(kwargs, "rrid")?.ok_or_else(|| refuse("`rrid` is required"))?;
+        let active;
+        let raw = match opt_str(kwargs, "rrid")? {
+            Some(raw) => raw,
+            None if name == "published_status" => {
+                active = session
+                    .session()
+                    .lock()
+                    .await
+                    .templates
+                    .active_rrid()
+                    .map(str::to_owned);
+                active.as_deref().ok_or_else(|| {
+                    refuse("`rrid` is required: no template is loaded to default to")
+                })?
+            }
+            None => return Err(refuse("`rrid` is required")),
+        };
         let rrid = unloaded_rrid(raw)
             .map_err(|why| refuse(format!("invalid rrid {:?}: {why}", one_line(raw, Some(80)))))?
             .to_string();
         record_scope(ran_under, || CallScope::Unloaded(rrid.clone()));
-        let (config, note, http) = {
+        let (config, note, http, loaded_etag) = {
             let guard = session.session().lock().await;
             let dirty = guard.with_report(&rrid, |r| r.base().document_dirty);
             (
                 guard.config.clone(),
                 local_note(&rrid, dirty),
                 guard.http_client(),
+                guard
+                    .with_report(&rrid, |r| r.base().document_etag.clone())
+                    .ok()
+                    .flatten(),
             )
         };
         let http = http.map_err(|e| refuse(format!("could not build the TeReGen client: {e}")))?;
@@ -164,6 +217,7 @@ pub(crate) async fn dispatch_published_tool(
                 published_report(&reads, section).await
             }
             "published_files" => published_files(&reads, &config).await,
+            "published_status" => published_status(&reads, loaded_etag.as_deref()).await,
             _ => {
                 let path = opt_str(kwargs, "path")?.ok_or_else(|| refuse("`path` is required"))?;
                 let offset = uint_arg(kwargs, "offset")?.unwrap_or(1);
@@ -343,6 +397,78 @@ fn check_id(rrid: &str, doc: &ReportDocument) -> Result<(), McpCommandError> {
         "TeReGen answered the read of {rrid} with the report of {}",
         one_line(&doc.id, Some(80))
     )))
+}
+
+async fn published_status(
+    reads: &Reads<'_>,
+    loaded_etag: Option<&str>,
+) -> Result<Value, McpCommandError> {
+    let rrid = reads.rrid;
+    let status = match reads
+        .guarded("the mirror state", reads.client.mirror_status(rrid))
+        .await?
+    {
+        Ok(status) => status,
+        Err(TeregenV2Error::NotFound) => {
+            return Ok(json!({
+                "available": false,
+                "message": format!(
+                    "TeReGen holds no mirror state for {rrid} (no report on disk, or a TeReGen \
+                     without the mirror endpoint)"
+                ),
+            }));
+        }
+        Err(TeregenV2Error::Generating | TeregenV2Error::Busy) => {
+            return Ok(json!({
+                "available": false,
+                "message": format!(
+                    "the mirror state of {rrid} is not available yet: TeReGen is busy with the \
+                     report; retry shortly"
+                ),
+            }));
+        }
+        Err(e) => return Err(read_failure(rrid, "the mirror state", e)),
+    };
+    Ok(mirror_json(&status, loaded_etag))
+}
+
+/// A mirror state as the tool's result, server text bounded to one line.
+fn mirror_json(status: &MirrorStatus, loaded_etag: Option<&str>) -> Value {
+    let opt = |text: &Option<String>| text.as_deref().map(field);
+    let detail = |text: &Option<String>| text.as_deref().map(|t| one_line(t, Some(DETAIL_LIMIT)));
+    let mut out = json!({
+        "available": true,
+        "state": status.state.as_str(),
+        "document_etag": opt(&status.document_etag),
+        "job": status.job.as_ref().map(|j| json!({
+            "id": j.id,
+            "state": opt(&j.state),
+            "created": opt(&j.created),
+            "finished": opt(&j.finished),
+            "retries": j.retries,
+            "attempts": j.attempts,
+            "result": detail(&j.result),
+        })),
+        "last_failure": status.last_failure.as_ref().map(|f| json!({
+            "job": f.job,
+            "error": detail(&f.error),
+            "finished": opt(&f.finished),
+        })),
+        "last_success": status.last_success.as_ref().map(|s| json!({
+            "job": s.job,
+            "finished": opt(&s.finished),
+        })),
+        "queue_degraded": status.queue_degraded,
+    });
+    if let Some(loaded) = loaded_etag {
+        out["loaded_etag_matches"] = json!(
+            status
+                .document_etag
+                .as_deref()
+                .is_some_and(|theirs| same_etag(theirs, loaded))
+        );
+    }
+    out
 }
 
 async fn listing(reads: &Reads<'_>) -> Result<Vec<ArtifactEntry>, McpCommandError> {

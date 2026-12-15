@@ -69,6 +69,7 @@ mod listsessions;
 mod listtimeout;
 mod listupdatecommands;
 mod listversions;
+mod mirror;
 mod package_diff;
 mod settimeout;
 mod sftpget;
