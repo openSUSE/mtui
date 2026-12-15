@@ -181,6 +181,16 @@ pub trait Command: Send + Sync {
         None
     }
 
+    /// Whether this invocation, finding its [`loaded_target`](Self::loaded_target)
+    /// already loaded, may only make it active again when its server copy is
+    /// unchanged. The MCP gate then takes that RRID's lock instead of the
+    /// exclusive hold; a body that finds a change there answers
+    /// [`CommandError::ReloadNeedsSession`], and the call is run again
+    /// exclusively with `--reload` appended. `false` by default.
+    fn reactivates_loaded(&self, _args: &ArgMatches) -> bool {
+        false
+    }
+
     /// Contributes this command's arguments to its `clap` subcommand.
     ///
     /// The identity by default. The shared base parser is

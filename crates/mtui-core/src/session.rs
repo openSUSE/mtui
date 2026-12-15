@@ -65,6 +65,11 @@ pub trait LoadPublisher: Send + Sync {
         entry: ReportEntry,
     ) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>>;
 
+    /// Makes `rrid`, already loaded there, the active template of the session
+    /// the fork came from, or answers `false` when it is not loaded there or
+    /// that session began to close.
+    fn activate(&self, rrid: String) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>>;
+
     /// Whether that session has begun to close.
     fn closed(&self) -> bool;
 }
@@ -810,6 +815,25 @@ impl Session {
     /// hosts it attached, pool claims first, and stop the same way.
     pub fn set_load_publisher(&mut self, publisher: Arc<dyn LoadPublisher>) {
         self.load_publisher = Some(publisher);
+    }
+
+    /// Whether a load here lands on another session through a
+    /// [`LoadPublisher`], as on a fork.
+    #[must_use]
+    pub(crate) fn loads_through_publisher(&self) -> bool {
+        self.load_publisher.is_some()
+    }
+
+    /// Makes the loaded `rrid` active where a load would land it: here, or
+    /// through the [`LoadPublisher`]. `false` when it is not loaded there or
+    /// that session began to close.
+    pub(crate) async fn reactivate(&mut self, rrid: &str) -> bool {
+        if let Some(publisher) = self.load_publisher.clone() {
+            return publisher.activate(rrid.to_owned()).await;
+        }
+        let active = self.templates.set_active(rrid);
+        self.refresh_active_guard();
+        active
     }
 
     /// Registers `entry`, a template a fork loaded, under `rrid` and makes it

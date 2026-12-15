@@ -4,12 +4,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgGroup, ArgMatches};
+use mtui_datasources::teregen::{DocumentFetch, TeregenV2};
 use mtui_testreport::uncommitted::DiskHandle;
 use mtui_testreport::{
-    Discarded, LoadCancelled, RestoreError, SavedEdits, TestReportBase, UpdateKind,
+    Discarded, HashCheck, LoadCancelled, RestoreError, SavedEdits, TestReportBase, UpdateKind,
     restore_uncommitted,
 };
-use mtui_types::{RequestKind, UpdateID};
+use mtui_types::{RequestKind, UpdateID, Workflow};
+use tracing::debug;
 
 use crate::command::{Command, Scope};
 use crate::commands::apicall::{is_gitea_workflow, osc_client};
@@ -25,7 +27,12 @@ use crate::session::{LoadStopped, Session};
 /// `-k`/`--kernel-review-id` (a kernel/live-patch update) is required. The
 /// template is **added** to the registry (keyed by RRID) and made active;
 /// re-loading an already-loaded RRID replaces its stored report and re-activates
-/// it, leaving siblings untouched.
+/// it, leaving siblings untouched. Without `--reload`, `--force-continue`,
+/// `--discard-authored` or `--restore-uncommitted`, a re-load only re-activates
+/// the loaded copy, keeping its hosts and edits, when its server copy is
+/// unchanged, its template hash holds and it is on the kernel workflow exactly
+/// when `-k` is asked for; `-a` reloads a manual one without openQA results in
+/// full.
 ///
 /// It names its own target RRID and connects only that template's reference
 /// hosts, so it runs once ([`Scope::Single`]); fanning out under MCP would
@@ -73,6 +80,19 @@ impl Command for LoadTemplate {
         true
     }
 
+    /// Any of `--reload`, `--force-continue`, `--discard-authored` and
+    /// `--restore-uncommitted` asks for a full reload.
+    fn reactivates_loaded(&self, args: &ArgMatches) -> bool {
+        ![
+            "reload",
+            "force_continue",
+            "discard_authored",
+            "restore_uncommitted",
+        ]
+        .into_iter()
+        .any(|flag| args.get_flag(flag))
+    }
+
     fn loaded_target(&self, args: &ArgMatches) -> Option<String> {
         let raw = args
             .get_one::<String>("auto")
@@ -107,6 +127,16 @@ impl Command for LoadTemplate {
                 .args(["auto", "kernel"])
                 .required(true)
                 .multiple(false),
+        )
+        .arg(
+            Arg::new("reload")
+                .long("reload")
+                .action(ArgAction::SetTrue)
+                .help(
+                    "reload an already-loaded template in full, re-reading openQA and QEM \
+                     results, the review state and arch notes, even when TeReGen reports \
+                     it unchanged",
+                ),
         )
         .arg(
             Arg::new("force_continue")
@@ -147,6 +177,7 @@ impl Command for LoadTemplate {
             "--auto-review-id",
             "-k",
             "--kernel-review-id",
+            "--reload",
             "--force-continue",
             "--discard-authored",
             "--restore-uncommitted",
@@ -189,6 +220,25 @@ impl LoadTemplate {
         let discard = args.get_flag("discard_authored");
         let restore = args.get_flag("restore_uncommitted");
         let key = update.to_string();
+        if session.templates.contains(&key) && self.reactivates_loaded(args) {
+            if let Some(connected) = current_copy(session, &key, kind)
+                .await
+                .map_err(|e| load_cancelled(&update, e))?
+            {
+                if !session.reactivate(&key).await {
+                    return Err(CommandError::Other(LoadStopped::Closed(key).to_string()));
+                }
+                session.display.println(&format!(
+                    "activated {key}, already loaded and unchanged on the server \
+                     ({connected} hosts connected); openQA and QEM results and the review \
+                     state were not re-read, --reload re-reads them"
+                ));
+                return Ok(());
+            }
+            if session.loads_through_publisher() {
+                return Err(CommandError::ReloadNeedsSession(key));
+            }
+        }
         // The reload re-reads the pending copy, so restoring it drops nothing.
         let restoring = restore && matches!(session.pending_uncommitted(&key), Some(Some(_)));
         document_edits_guard(session, &key, discard || restoring)?;
@@ -271,6 +321,86 @@ impl LoadTemplate {
             .println(&format!("loaded {loaded} ({connected} hosts connected)"));
         Ok(())
     }
+}
+
+/// How many hosts `key`'s loaded copy holds, when it is the copy a load would
+/// give now: TeReGen answers its `ETag` with `304`, it is on the kernel
+/// workflow exactly when `kind` is, it is not a manual one without openQA
+/// results under `-a`, and its template hash still holds. `None` on any
+/// doubt, a held entry or a failed call included, which leaves it to the full
+/// reload; an error when the session's cancel token fires first.
+async fn current_copy(
+    session: &mut Session,
+    key: &str,
+    kind: UpdateKind,
+) -> Result<Option<usize>, LoadCancelled> {
+    let http = match session.http_client() {
+        Ok(http) => http,
+        Err(e) => {
+            debug!(rrid = key, error = %e, "full reload: no HTTP client");
+            return Ok(None);
+        }
+    };
+    let teregen = TeregenV2::with_client(http.clone(), &session.config.teregen_api_v2);
+    let cancel = session.cancel_token();
+    // Our own guard may hold the entry; the check below needs it across awaits.
+    session.release_active_guard();
+    let held = session
+        .templates
+        .handle(key)
+        .and_then(|entry| entry.try_lock_owned().ok());
+    let check = async {
+        let Some(report) = held else {
+            debug!(rrid = key, "full reload: the loaded copy is held");
+            return None;
+        };
+        let base = report.base();
+        if (kind == UpdateKind::Kernel) != (base.workflow == Workflow::Kernel) {
+            debug!(rrid = key, "full reload: another workflow asked for");
+            return None;
+        }
+        // Only `-a` gets here on manual; without openQA results that may be its load's
+        // downgrade, which `-a` retries.
+        if base.workflow == Workflow::Manual
+            && base
+                .openqa
+                .auto
+                .as_ref()
+                .is_none_or(|auto| auto.results.is_none())
+        {
+            debug!(rrid = key, "full reload: openQA had no results");
+            return None;
+        }
+        let Some(etag) = base.document_etag.clone() else {
+            debug!(rrid = key, "full reload: no stored ETag");
+            return None;
+        };
+        match teregen.fetch_document(key, Some(&etag)).await {
+            Ok(DocumentFetch::NotModified) => {}
+            Ok(_) => {
+                debug!(rrid = key, "full reload: TeReGen's copy changed");
+                return None;
+            }
+            Err(e) => {
+                debug!(rrid = key, error = %e, "full reload: the TeReGen check failed");
+                return None;
+            }
+        }
+        match report.check_hash(&http).await {
+            HashCheck::Ok => Some(report.base().targets.len()),
+            other => {
+                debug!(rrid = key, hash = ?other, "full reload: the template hash check failed");
+                None
+            }
+        }
+    };
+    let current = tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(LoadCancelled::Document),
+        current = check => Ok(current),
+    };
+    session.refresh_active_guard();
+    current
 }
 
 /// Acts on the uncommitted edits an earlier run saved for `rrid`, found by the
@@ -1700,5 +1830,517 @@ mod tests {
             format!("loaded {OBS_RRID} (0 hosts connected)\n")
         );
         assert!(session.metadata().base().review_snapshot.is_none());
+    }
+
+    /// A reload of an already-loaded template whose server copy is unchanged.
+    mod reactivation {
+        use super::*;
+        use std::sync::Arc;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        const ACTIVE: &str = "SUSE:Maintenance:1:1";
+        const RELOADED: &str = "SUSE:Maintenance:2:2";
+
+        /// A teregen serving `RELOADED`, answering a request for the copy
+        /// already loaded with `304` when `unchanged`.
+        async fn teregen(session: &mut Session, unchanged: bool) -> MockServer {
+            let server = serving(session, RELOADED, "maintenance").await;
+            if unchanged {
+                Mock::given(method("GET"))
+                    .and(path(format!("/reports/{RELOADED}")))
+                    .and(header("if-none-match", "\"fixture\""))
+                    .respond_with(ResponseTemplate::new(304))
+                    .with_priority(1)
+                    .mount(&server)
+                    .await;
+            }
+            server
+        }
+
+        /// `ACTIVE` with a host, `RELOADED` loaded beside it, `ACTIVE` active
+        /// again, and `RELOADED`'s entry before the reload.
+        async fn loaded_beside(
+            unchanged: bool,
+        ) -> (
+            Session,
+            crate::commands::testkit::Buffer,
+            MockServer,
+            tempfile::TempDir,
+            crate::ReportEntry,
+        ) {
+            let (mut session, buf) = session_with_hosts(ACTIVE, &["h1"], "ok");
+            let tmp = tempfile::tempdir().unwrap();
+            session.config.template_dir = tmp.path().to_path_buf();
+            let server = teregen(&mut session, unchanged).await;
+            let args = matches(&LoadTemplate, &["-k", RELOADED]);
+            LoadTemplate.run(&mut session, &args).await.unwrap();
+            assert_eq!(session.activate(ACTIVE), crate::Activation::Active);
+            session.release_active_guard();
+            let entry = session.templates.handle(RELOADED).expect("loaded");
+            (session, buf, server, tmp, entry)
+        }
+
+        fn edit(session: &mut Session) {
+            session
+                .with_report_mut(RELOADED, |r| {
+                    let base = r.base_mut();
+                    base.document.as_mut().expect("document").comment =
+                        mtui_types::report_document::Req(Some("local".to_owned()));
+                    base.document_dirty = true;
+                })
+                .unwrap();
+        }
+
+        fn comment(session: &Session) -> Option<String> {
+            session
+                .with_report(RELOADED, |r| {
+                    r.base().document.as_ref().and_then(|d| d.comment.0.clone())
+                })
+                .unwrap()
+        }
+
+        /// Mutation caught: the fast path disabled (a full reload replaces the
+        /// entry and prints `loaded`), or a reply that does not name what it
+        /// skipped and the flag that re-reads it.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn an_unchanged_reload_only_activates_the_loaded_copy() {
+            let _oscrc = NoOscrc::set();
+            let (mut session, buf, _teregen, _tmp, before) = loaded_beside(true).await;
+            let skip = buf.contents().len();
+
+            let args = matches(&LoadTemplate, &["-k", RELOADED]);
+            LoadTemplate.run(&mut session, &args).await.unwrap();
+
+            assert_eq!(session.templates.active_rrid(), Some(RELOADED));
+            let after = session.templates.handle(RELOADED).expect("still loaded");
+            assert!(Arc::ptr_eq(&before, &after), "the loaded copy was replaced");
+            assert_eq!(
+                buf.contents()[skip..],
+                format!(
+                    "activated {RELOADED}, already loaded and unchanged on the server \
+                     (0 hosts connected); openQA and QEM results and the review state \
+                     were not re-read, --reload re-reads them\n"
+                )
+            );
+        }
+
+        /// `add_host` leaves a template on the manual workflow, its openQA
+        /// results kept; a plain `-a` reload of it reactivates it and keeps
+        /// that workflow. Mutation caught: requiring the exact workflow `-a`
+        /// starts in.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_manual_template_is_reactivated_by_an_auto_reload() {
+            use mtui_datasources::{
+                DashboardAutoOpenQA, QemDashboardClient, QemIncident, VerifyPolicy,
+            };
+            let _oscrc = NoOscrc::set();
+            let (mut session, _buf, _teregen, _tmp, before) = loaded_beside(true).await;
+            let rrid: mtui_types::RequestReviewID = RELOADED.parse().unwrap();
+            let incident = QemIncident {
+                rrid: rrid.clone(),
+                incident_number: "2".to_owned(),
+                key: None,
+                source: mtui_types::UpdateSource::Obs,
+                client: QemDashboardClient::new(
+                    "http://dashboard.invalid/api",
+                    VerifyPolicy::Default(false),
+                )
+                .unwrap(),
+                data: None,
+            };
+            let mut auto = DashboardAutoOpenQA::new("http://oqa.invalid", &incident, rrid, 1);
+            auto.results = Some(vec![mtui_types::URLs::new(
+                "SLES",
+                "x86_64",
+                "15-SP5",
+                "",
+                "http://oqa.invalid/log",
+                "passed",
+            )]);
+            session
+                .with_report_mut(RELOADED, |r| {
+                    let base = r.base_mut();
+                    base.workflow = Workflow::Manual;
+                    base.openqa.auto = Some(auto);
+                })
+                .unwrap();
+
+            let args = matches(&LoadTemplate, &["-a", RELOADED]);
+            LoadTemplate.run(&mut session, &args).await.unwrap();
+
+            let after = session.templates.handle(RELOADED).expect("still loaded");
+            assert!(Arc::ptr_eq(&before, &after), "the loaded copy was replaced");
+            assert_eq!(
+                session
+                    .with_report(RELOADED, |r| r.base().workflow)
+                    .unwrap(),
+                Workflow::Manual
+            );
+        }
+
+        /// An `-a` load that found no openQA results downgraded the template
+        /// to manual; retrying `-a` asks openQA again even when the copy is
+        /// unchanged. Mutation caught: the fast path taken for it.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn an_auto_reload_of_a_downgraded_template_reloads_in_full() {
+            let _oscrc = NoOscrc::set();
+            let (mut session, _buf) = session_with_hosts(ACTIVE, &["h1"], "ok");
+            let tmp = tempfile::tempdir().unwrap();
+            session.config.template_dir = tmp.path().to_path_buf();
+            session.config.qem_dashboard_api = "http://127.0.0.1:1".to_owned();
+            let _teregen = teregen(&mut session, true).await;
+            let args = matches(&LoadTemplate, &["-a", RELOADED]);
+            LoadTemplate.run(&mut session, &args).await.unwrap();
+            let downgraded = session
+                .with_report(RELOADED, |r| {
+                    let base = r.base();
+                    (
+                        base.workflow,
+                        base.openqa.auto.as_ref().map(|a| a.results.is_none()),
+                    )
+                })
+                .unwrap();
+            assert_eq!(downgraded, (Workflow::Manual, Some(true)));
+            session.release_active_guard();
+            let before = session.templates.handle(RELOADED).expect("loaded");
+
+            LoadTemplate.run(&mut session, &args).await.unwrap();
+
+            let after = session.templates.handle(RELOADED).expect("reloaded");
+            assert!(!Arc::ptr_eq(&before, &after), "the copy was not replaced");
+        }
+
+        /// A manual template that never asked openQA is reloaded in full by
+        /// `-a` too. Mutation caught: only a stored openQA query without
+        /// results counted as having none.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn an_auto_reload_of_a_manual_template_without_openqa_reloads_in_full() {
+            let _oscrc = NoOscrc::set();
+            let (mut session, _buf, _teregen, _tmp, before) = loaded_beside(true).await;
+            session.config.qem_dashboard_api = "http://127.0.0.1:1".to_owned();
+            session
+                .with_report_mut(RELOADED, |r| {
+                    let base = r.base_mut();
+                    base.workflow = Workflow::Manual;
+                    base.openqa.auto = None;
+                })
+                .unwrap();
+
+            let args = matches(&LoadTemplate, &["-a", RELOADED]);
+            LoadTemplate.run(&mut session, &args).await.unwrap();
+
+            let after = session.templates.handle(RELOADED).expect("reloaded");
+            assert!(!Arc::ptr_eq(&before, &after), "the copy was not replaced");
+        }
+
+        /// Mutation caught: the edits guard run before the fast path, which
+        /// refuses the reload, or a fast path that reloads anyway.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn local_edits_survive_an_unchanged_reload() {
+            let _oscrc = NoOscrc::set();
+            let (mut session, _buf, _teregen, _tmp, _before) = loaded_beside(true).await;
+            edit(&mut session);
+
+            let args = matches(&LoadTemplate, &["-k", RELOADED]);
+            LoadTemplate.run(&mut session, &args).await.unwrap();
+
+            assert_eq!(comment(&session).as_deref(), Some("local"));
+            assert!(
+                session
+                    .with_report(RELOADED, |r| r.base().document_dirty)
+                    .unwrap()
+            );
+            assert_eq!(session.templates.active_rrid(), Some(RELOADED));
+        }
+
+        /// Mutation caught: the server's answer ignored, so a changed copy is
+        /// only re-activated.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_changed_copy_reloads_in_full() {
+            let _oscrc = NoOscrc::set();
+            let (mut session, buf, _teregen, _tmp, before) = loaded_beside(false).await;
+            let skip = buf.contents().len();
+
+            let args = matches(&LoadTemplate, &["-k", RELOADED]);
+            LoadTemplate.run(&mut session, &args).await.unwrap();
+
+            let after = session.templates.handle(RELOADED).expect("reloaded");
+            assert!(!Arc::ptr_eq(&before, &after), "the copy was not replaced");
+            assert!(
+                buf.contents()[skip..].contains(&format!("loaded {RELOADED} (")),
+                "{}",
+                buf.contents()
+            );
+        }
+
+        /// Mutation caught: the edits guard skipped for a changed copy, which
+        /// would replace the edits.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_changed_copy_with_local_edits_is_refused_as_before() {
+            let _oscrc = NoOscrc::set();
+            let (mut session, _buf, _teregen, _tmp, before) = loaded_beside(false).await;
+            edit(&mut session);
+
+            let args = matches(&LoadTemplate, &["-k", RELOADED]);
+            let err = LoadTemplate.run(&mut session, &args).await.unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::Other(m) if m.contains("--discard-authored")),
+                "{err:?}"
+            );
+            assert_eq!(comment(&session).as_deref(), Some("local"));
+            let after = session.templates.handle(RELOADED).expect("still loaded");
+            assert!(Arc::ptr_eq(&before, &after));
+        }
+
+        /// Mutation caught: the flags ignored, so a forced reload of an
+        /// unchanged copy is only re-activated.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn force_continue_reloads_an_unchanged_copy_in_full() {
+            let _oscrc = NoOscrc::set();
+            let (mut session, _buf, _teregen, _tmp, before) = loaded_beside(true).await;
+
+            let args = matches(&LoadTemplate, &["-k", RELOADED, "--force-continue"]);
+            assert!(!LoadTemplate.reactivates_loaded(&args));
+            LoadTemplate.run(&mut session, &args).await.unwrap();
+
+            let after = session.templates.handle(RELOADED).expect("reloaded");
+            assert!(!Arc::ptr_eq(&before, &after), "the copy was not replaced");
+        }
+
+        /// Mutation caught: `--reload` not opting out of the fast path.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn reload_rereads_an_unchanged_copy_in_full() {
+            let _oscrc = NoOscrc::set();
+            let (mut session, buf, _teregen, _tmp, before) = loaded_beside(true).await;
+            let skip = buf.contents().len();
+
+            let args = matches(&LoadTemplate, &["-k", RELOADED, "--reload"]);
+            LoadTemplate.run(&mut session, &args).await.unwrap();
+
+            let after = session.templates.handle(RELOADED).expect("reloaded");
+            assert!(!Arc::ptr_eq(&before, &after), "the copy was not replaced");
+            assert!(
+                buf.contents()[skip..].contains(&format!("loaded {RELOADED} (")),
+                "{}",
+                buf.contents()
+            );
+        }
+
+        #[test]
+        fn every_reload_flag_opts_out_of_reactivation() {
+            for flag in [
+                "--reload",
+                "--force-continue",
+                "--discard-authored",
+                "--restore-uncommitted",
+            ] {
+                let args = matches(&LoadTemplate, &["-k", RELOADED, flag]);
+                assert!(!LoadTemplate.reactivates_loaded(&args), "{flag}");
+            }
+            let args = matches(&LoadTemplate, &["-k", RELOADED]);
+            assert!(LoadTemplate.reactivates_loaded(&args));
+        }
+
+        /// Mutation caught: the workflow comparison dropped, so a reload asking
+        /// for another workflow keeps the loaded one.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_reload_into_another_workflow_reloads_in_full() {
+            let _oscrc = NoOscrc::set();
+            let (mut session, _buf, _teregen, _tmp, before) = loaded_beside(true).await;
+            session
+                .with_report_mut(RELOADED, |r| r.base_mut().workflow = Workflow::Manual)
+                .unwrap();
+
+            let args = matches(&LoadTemplate, &["-k", RELOADED]);
+            LoadTemplate.run(&mut session, &args).await.unwrap();
+
+            let after = session.templates.handle(RELOADED).expect("reloaded");
+            assert!(!Arc::ptr_eq(&before, &after), "the copy was not replaced");
+            assert_eq!(
+                session
+                    .with_report(RELOADED, |r| r.base().workflow)
+                    .unwrap(),
+                Workflow::Kernel
+            );
+        }
+
+        /// A cancel while TeReGen is still answering stops the reload at once,
+        /// and leaves the active template as it was. Mutation caught: the
+        /// fetch not raced against the session's cancel token.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_cancel_during_the_server_check_reactivates_nothing() {
+            let _oscrc = NoOscrc::set();
+            let (mut session, _buf, teregen, _tmp, before) = loaded_beside(false).await;
+            Mock::given(method("GET"))
+                .and(path(format!("/reports/{RELOADED}")))
+                .and(header("if-none-match", "\"fixture\""))
+                .respond_with(ResponseTemplate::new(304).set_delay(Duration::from_secs(4)))
+                .with_priority(1)
+                .mount(&teregen)
+                .await;
+            let cancel = session.cancel_token();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                cancel.cancel();
+            });
+
+            let started = std::time::Instant::now();
+            let args = matches(&LoadTemplate, &["-k", RELOADED]);
+            let err = LoadTemplate.run(&mut session, &args).await.unwrap_err();
+
+            assert!(matches!(err, CommandError::Cancelled(_)), "{err:?}");
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "the cancel waited"
+            );
+            assert_eq!(session.templates.active_rrid(), Some(ACTIVE));
+            let after = session.templates.handle(RELOADED).expect("still loaded");
+            assert!(Arc::ptr_eq(&before, &after));
+        }
+
+        /// A template hash that no longer holds sends an unchanged copy to the
+        /// full reload, which then reports the hash. Mutation caught: the hash
+        /// check dropped from the fast path.
+        #[tokio::test]
+        async fn a_failed_hash_check_reloads_an_unchanged_copy_in_full() {
+            const SLFO: &str = "SUSE:SLFO:1.2:4413";
+            const HEAD: &str = "89abcdef0123456789abcdef0123456789abcdef";
+            async fn gitea_head(gitea: &MockServer, sha: &str) {
+                gitea.reset().await;
+                Mock::given(method("GET"))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .set_body_json(serde_json::json!({ "head": { "sha": sha } })),
+                    )
+                    .mount(gitea)
+                    .await;
+            }
+            let gitea = MockServer::start().await;
+            gitea_head(&gitea, HEAD).await;
+            let (mut session, buf) = empty_session();
+            let tmp = tempfile::tempdir().unwrap();
+            session.config.template_dir = tmp.path().to_path_buf();
+            session.config.gitea_token = "tok".to_owned();
+            session.config.gitea_url = gitea.uri();
+            let teregen = MockServer::start().await;
+            let doc = document_json(SLFO, "slfo").replace(
+                "\"origin\": {}",
+                &format!(
+                    "\"origin\": {{\"api\": \"{}/pulls/1\", \"commit\": \"{HEAD}\", \
+                     \"pull_request\": \"https://example.com/pr/1\"}}",
+                    gitea.uri()
+                ),
+            );
+            mount_document(&teregen, SLFO, &doc).await;
+            mount_schema(&teregen).await;
+            Mock::given(method("GET"))
+                .and(path(format!("/reports/{SLFO}")))
+                .and(header("if-none-match", "\"fixture\""))
+                .respond_with(ResponseTemplate::new(304))
+                .with_priority(1)
+                .mount(&teregen)
+                .await;
+            session.config.teregen_api_v2 = teregen.uri();
+            let args = matches(&LoadTemplate, &["-k", SLFO]);
+            LoadTemplate.run(&mut session, &args).await.unwrap();
+            LoadTemplate.run(&mut session, &args).await.unwrap();
+            assert!(
+                buf.contents().contains(&format!("activated {SLFO}")),
+                "the fixture reaches the fast path: {}",
+                buf.contents()
+            );
+
+            gitea_head(&gitea, "not-a-commit").await;
+            let err = LoadTemplate.run(&mut session, &args).await.unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::Other(m) if m.contains("check the pull request")),
+                "{err:?}"
+            );
+        }
+
+        /// A fork with a publisher in front of `session`, as MCP runs a reload.
+        fn fork_of(
+            session: &Session,
+            accept: bool,
+        ) -> (Session, Arc<crate::commands::testkit::TestPublisher>) {
+            let mut fork = session.fork_for_call(crate::display::CommandPromptDisplay::with_sink(
+                Box::new(std::io::sink()),
+                crate::display::ColorMode::Never,
+            ));
+            let publisher = Arc::new(crate::commands::testkit::TestPublisher {
+                accept,
+                ..Default::default()
+            });
+            fork.set_load_publisher(publisher.clone());
+            (fork, publisher)
+        }
+
+        /// Mutation caught: a fork activating only its own snapshot.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn on_a_fork_the_publisher_activates_an_unchanged_copy() {
+            let _oscrc = NoOscrc::set();
+            let (session, _buf, _teregen, _tmp, _before) = loaded_beside(true).await;
+            let (mut fork, publisher) = fork_of(&session, true);
+
+            let args = matches(&LoadTemplate, &["-k", RELOADED]);
+            LoadTemplate.run(&mut fork, &args).await.unwrap();
+
+            assert_eq!(*publisher.activated.lock().unwrap(), [RELOADED]);
+            assert!(publisher.published.lock().unwrap().is_empty());
+        }
+
+        /// A refused activation (the session closing) is an error, not a
+        /// silent success.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_refused_activation_fails_the_reload() {
+            let _oscrc = NoOscrc::set();
+            let (session, _buf, _teregen, _tmp, _before) = loaded_beside(true).await;
+            let (mut fork, _publisher) = fork_of(&session, false);
+
+            let args = matches(&LoadTemplate, &["-k", RELOADED]);
+            let err = LoadTemplate.run(&mut fork, &args).await.unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::Other(m) if m.contains("session closed")),
+                "{err:?}"
+            );
+        }
+
+        /// Mutation caught: a fork reloading a changed copy in place, where
+        /// the new copy would never reach the session it came from.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn on_a_fork_a_changed_copy_asks_for_the_whole_session() {
+            let _oscrc = NoOscrc::set();
+            let (session, _buf, _teregen, _tmp, before) = loaded_beside(false).await;
+            let (mut fork, publisher) = fork_of(&session, true);
+
+            let args = matches(&LoadTemplate, &["-k", RELOADED]);
+            let err = LoadTemplate.run(&mut fork, &args).await.unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::ReloadNeedsSession(r) if r == RELOADED),
+                "{err:?}"
+            );
+            assert!(publisher.activated.lock().unwrap().is_empty());
+            let after = fork.templates.handle(RELOADED).expect("still loaded");
+            assert!(Arc::ptr_eq(&before, &after));
+        }
     }
 }

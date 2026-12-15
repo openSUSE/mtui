@@ -1363,6 +1363,9 @@ Options:
   -k, --kernel-review-id <RequestReviewID>
           OBS kernel/live-patch request review id, e.g. SUSE:Maintenance:1:1
 
+      --reload
+          reload an already-loaded template in full, re-reading openQA and QEM results, the review state and arch notes, even when TeReGen reports it unchanged
+
       --force-continue
           Load a stale checked-out template as-is, instead of aborting, once TeReGen has refused to regenerate it non-interactively.
 

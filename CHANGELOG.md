@@ -767,6 +767,25 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - MCP: a `session busy` refusal now times each holder from when it took the
   session, not from when it asked for it, so `holding 697s` is how long a job
   has held the session.
+- `load_template` of an RRID that is already loaded, with none of
+  `--reload`, `--force-continue`, `--discard-authored` and
+  `--restore-uncommitted`, now only makes it active again when TeReGen
+  answers its stored `ETag` with "not modified", it is on the kernel
+  workflow exactly when `-k` is asked for (a manual template with openQA
+  results, such as one `add_host` switched to manual, is reactivated by
+  `-a` and stays manual; a manual template with no openQA results is
+  reloaded in full under `-a`, asking openQA again) and its template hash
+  still holds. Hosts, logs and document
+  edits are kept, and the reply is `activated <RRID>, already loaded and
+  unchanged on the server (N hosts connected); openQA and QEM results and
+  the review state were not re-read, --reload re-reads them` instead of
+  `loaded …`; arch notes are not re-read either. The new `--reload` (MCP:
+  `reload`) forces the full reload. A cancel while TeReGen or Gitea is
+  still answering stops the call as cancelled, activating nothing. Over
+  MCP this runs under that template's own lock rather than the exclusive
+  gate, so a background job on another template no longer refuses it; a
+  changed copy is reloaded under the exclusive gate as before (#1014).
+
 - `remove_host` and `unload` compare each enabled host's packages with
   those it held at connect before disconnecting it, and print
   `warning: HOST: packages changed since mtui connected it: added N, removed N,

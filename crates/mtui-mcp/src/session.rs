@@ -989,6 +989,9 @@ pub enum CommandLock {
         /// The template the call loads, when it loads one the session did
         /// not hold.
         loads: Option<String>,
+        /// The call reloads a loaded template that may only need making
+        /// active again ([`Command::reactivates_loaded`]).
+        reactivates: bool,
     },
     /// A session-level hold: the registry gate shared, no per-RRID lock, for
     /// a command addressing no template
@@ -1017,8 +1020,19 @@ enum LockPlan {
     Scoped(TemplateKey),
     /// As [`Scoped`](Self::Scoped), for a load of a template not loaded yet.
     Load(TemplateKey),
+    /// As [`Scoped`](Self::Scoped), for a reload of a loaded template that
+    /// may only make it active again.
+    Reactivate(TemplateKey),
     /// The gate exclusive.
     Exclusive,
+}
+
+/// Which scoped [`LockPlan`] a hold was taken for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScopedKind {
+    Call,
+    Load,
+    Reactivate,
 }
 
 /// A per-RRID lock key and its lock, resolved under the session mutex so a
@@ -1064,6 +1078,15 @@ impl LoadPublisher for CanonicalPublisher {
             // The load holds the RRID's lock and the gate, so none got there first.
             debug_assert!(adopted, "{rrid} was registered under its load's lock");
             adopted
+        })
+    }
+
+    fn activate(&self, rrid: String) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+        let canonical = Arc::clone(&self.canonical);
+        let retired = Arc::clone(&self.retired);
+        Box::pin(async move {
+            let mut session = canonical.lock().await;
+            !retired.load(Ordering::SeqCst) && session.templates.set_active(&rrid)
         })
     }
 
@@ -1716,6 +1739,7 @@ impl McpSession {
         name: &str,
         argv: &[String],
         fork: Option<(&SharedBuf, &CancellationToken)>,
+        exclusive_reload: bool,
     ) -> Result<(CommandLock, Option<Session>), McpCommandError> {
         let mut ticket = self.locks.open_resolving(Caller::current_or(name));
         // Forgets a load's lock if the call is dropped while it waits; declared
@@ -1726,13 +1750,17 @@ impl McpSession {
             loads: None,
         };
         loop {
-            let plan = ticket
-                .wait(
-                    Phase::WaitingResolve,
-                    self.lock_plan(&ticket, registry, name, argv),
-                )
-                .await?;
-            let (target, loads) = match plan {
+            let plan = if exclusive_reload {
+                LockPlan::Exclusive
+            } else {
+                ticket
+                    .wait(
+                        Phase::WaitingResolve,
+                        self.lock_plan(&ticket, registry, name, argv),
+                    )
+                    .await?
+            };
+            let (target, kind) = match plan {
                 LockPlan::Shared => {
                     ticket.retarget(None, GateMode::Shared);
                     let shared = self.gate_shared(&ticket).await;
@@ -1751,8 +1779,9 @@ impl McpSession {
                     ticket.retarget(target.as_deref(), GateMode::Exclusive);
                     return Ok((self.exclusive_with(ticket).await?, None));
                 }
-                LockPlan::Scoped(target) => (target, false),
-                LockPlan::Load(target) => (target, true),
+                LockPlan::Scoped(target) => (target, ScopedKind::Call),
+                LockPlan::Load(target) => (target, ScopedKind::Load),
+                LockPlan::Reactivate(target) => (target, ScopedKind::Reactivate),
             };
             let command = registry
                 .get(name)
@@ -1760,8 +1789,9 @@ impl McpSession {
             let still = async || {
                 let session = self.fork_hold().await;
                 let stands = match self.plan_in(&session, command.as_ref(), argv) {
-                    LockPlan::Scoped(now) => !loads && now == target,
-                    LockPlan::Load(now) => loads && now == target,
+                    LockPlan::Scoped(now) => kind == ScopedKind::Call && now == target,
+                    LockPlan::Load(now) => kind == ScopedKind::Load && now == target,
+                    LockPlan::Reactivate(now) => kind == ScopedKind::Reactivate && now == target,
                     LockPlan::Shared | LockPlan::Exclusive => false,
                 };
                 stands.then(|| {
@@ -1770,9 +1800,13 @@ impl McpSession {
                     })
                 })
             };
-            let key = loads.then(|| target.key.clone());
+            let key = (kind == ScopedKind::Load).then(|| target.key.clone());
             interned.loads.clone_from(&key);
-            match self.scoped_attempt(ticket, &target, key, still).await {
+            let reactivates = kind == ScopedKind::Reactivate;
+            match self
+                .scoped_attempt(ticket, &target, key, reactivates, still)
+                .await
+            {
                 Ok(held) => return Ok(held),
                 Err(back) => ticket = back,
             }
@@ -1833,6 +1867,15 @@ impl McpSession {
                     key,
                     known: false,
                 }),
+                // An unchanged copy is only made active again, which touches
+                // no other template; a changed one is retried exclusively.
+                Some(key) if reactivates_loaded(command, argv) => {
+                    LockPlan::Reactivate(TemplateKey {
+                        lock: self.lock_for(&key),
+                        key,
+                        known: true,
+                    })
+                }
                 _ => LockPlan::Exclusive,
             };
         }
@@ -1864,12 +1907,14 @@ impl McpSession {
     /// caller holding both follows — and keeps them with what `still` returns
     /// if it confirms the target, else releases both and hands `ticket` back
     /// for the caller to retry with. `loads` names the template a load of one
-    /// not yet loaded is for.
+    /// not yet loaded is for; `reactivates` marks a reload that may only make
+    /// its loaded template active again.
     async fn scoped_attempt<T>(
         &self,
         ticket: Ticket,
         target: &TemplateKey,
         loads: Option<String>,
+        reactivates: bool,
         still: impl AsyncFnOnce() -> Option<T>,
     ) -> Result<(CommandLock, T), Ticket> {
         let named = (!target.key.is_empty()).then_some(target.key.as_str());
@@ -1894,6 +1939,7 @@ impl McpSession {
                 _rrid: rrid,
                 _claim: ticket,
                 loads,
+                reactivates,
             },
             kept,
         ))
@@ -1969,7 +2015,10 @@ impl McpSession {
                 .wait(Phase::WaitingResolve, self.scope_key(rrid))
                 .await;
             let still = async || (self.scope_key(rrid).await == target).then_some(());
-            match self.scoped_attempt(ticket, &target, None, still).await {
+            match self
+                .scoped_attempt(ticket, &target, None, false, still)
+                .await
+            {
                 Ok((held, ())) => return held,
                 Err(back) => ticket = back,
             }
@@ -2453,7 +2502,10 @@ impl McpSession {
     /// panic in the dispatch apart from an ordinary failure.
     ///
     /// The panicked call's own operation locks are released before its holds
-    /// drop, so a queued successor never finds them taken.
+    /// drop, so a queued successor never finds them taken. A reload that
+    /// found its loaded template changed under that template's own lock runs
+    /// again under the exclusive gate, with `--reload` so that it does not ask
+    /// TeReGen about the change again.
     async fn run_command_contained(
         &self,
         registry: &Registry,
@@ -2461,6 +2513,31 @@ impl McpSession {
         argv: &[String],
         cancel: Option<CancellationToken>,
         ran_under: Option<&ScopeSlot>,
+    ) -> Result<Result<String, McpCommandError>, PanickedCall> {
+        let mut reload = false;
+        let first = self
+            .run_command_attempt(registry, name, argv, cancel.clone(), ran_under, &mut reload)
+            .await;
+        if !reload {
+            return first;
+        }
+        let mut full = argv.to_vec();
+        full.push("--reload".to_owned());
+        self.run_command_attempt(registry, name, &full, cancel, ran_under, &mut reload)
+            .await
+    }
+
+    /// One dispatch of [`run_command_contained`](Self::run_command_contained),
+    /// under the exclusive gate when `reload` is set. Sets `reload` when the
+    /// body asks for that.
+    async fn run_command_attempt(
+        &self,
+        registry: &Registry,
+        name: &str,
+        argv: &[String],
+        cancel: Option<CancellationToken>,
+        ran_under: Option<&ScopeSlot>,
+        reload: &mut bool,
     ) -> Result<Result<String, McpCommandError>, PanickedCall> {
         if self.is_shutting_down() {
             return Ok(Err(shutting_down()));
@@ -2471,16 +2548,24 @@ impl McpSession {
         // Taken *before* touching the session, so same-RRID and unscoped calls
         // serialise and canonical-session commands drain in-flight per-RRID work.
         let (lock, fork) = match self
-            .command_lock_forking(registry, name, argv, Some((&call_buf, &call_cancel)))
+            .command_lock_forking(
+                registry,
+                name,
+                argv,
+                Some((&call_buf, &call_cancel)),
+                *reload,
+            )
             .await
         {
             Ok(held) => held,
             Err(err) => return Ok(Err(err)),
         };
         let claim_id = lock.claim_id();
-        let loading = match &lock {
-            CommandLock::Scoped { loads, .. } => loads.clone(),
-            _ => None,
+        let (loading, reactivating) = match &lock {
+            CommandLock::Scoped {
+                loads, reactivates, ..
+            } => (loads.clone(), *reactivates),
+            _ => (None, false),
         };
         // Held to the end of the call, or until a cancelled call is dropped.
         let hold = CallHold {
@@ -2513,7 +2598,7 @@ impl McpSession {
                     .expect("shared/scoped lock implies a resolvable command")
                     .clone();
                 let mut call_session = fork.expect("a shared hold comes with its fork");
-                if loading.is_some() {
+                if loading.is_some() || reactivating {
                     // On no template, so the load claims no sibling's entry
                     // while it waits for TeReGen.
                     let _ = call_session.activate("");
@@ -2624,6 +2709,14 @@ impl McpSession {
                 });
             }
         };
+        if reactivating
+            && matches!(
+                result,
+                Err(EngineError::Command(CommandError::ReloadNeedsSession(_)))
+            )
+        {
+            *reload = true;
+        }
         Ok(match result {
             Ok(()) => Ok(text),
             // argparse-exit-0. clap renders help into the `Parse` message rather
@@ -3744,6 +3837,14 @@ fn session_busy(text: String) -> McpCommandError {
     }
 }
 
+/// Whether `argv` may only make its loaded target active again
+/// ([`Command::reactivates_loaded`]).
+fn reactivates_loaded(command: &dyn Command, argv: &[String]) -> bool {
+    command_parser(command)
+        .try_get_matches_from(argv)
+        .is_ok_and(|matches| command.reactivates_loaded(&matches))
+}
+
 /// The template `argv` loads ([`Command::loaded_target`]), if it parses.
 fn loaded_target(command: &dyn Command, argv: &[String]) -> Option<String> {
     let matches = command_parser(command).try_get_matches_from(argv).ok()?;
@@ -3817,7 +3918,7 @@ impl McpSession {
         argv: &[String],
     ) -> Result<CommandLock, McpCommandError> {
         Ok(self
-            .command_lock_forking(registry, name, argv, None)
+            .command_lock_forking(registry, name, argv, None, false)
             .await?
             .0)
     }
@@ -9106,6 +9207,210 @@ mod tests {
         sess.job_cancel(&ids[0]).await.expect("cancel answers");
     }
 
+    /// `RRID_B` loaded through the tool on a TeReGen answering a request for
+    /// that copy with `304` when `unchanged`, then `RRID_A` seeded active
+    /// and held by a background job.
+    async fn reload_behind_a_job(
+        unchanged: bool,
+    ) -> (
+        Arc<McpSession>,
+        Arc<Registry>,
+        String,
+        wiremock::MockServer,
+        tempfile::TempDir,
+    ) {
+        use wiremock::matchers::{header, method, path};
+        let (teregen, dir, config) = teregen_serving(RRID_B).await;
+        if unchanged {
+            wiremock::Mock::given(method("GET"))
+                .and(path(format!("/reports/{RRID_B}")))
+                .and(header("if-none-match", "\"fixture\""))
+                .respond_with(wiremock::ResponseTemplate::new(304))
+                .with_priority(1)
+                .mount(&teregen)
+                .await;
+        }
+        let sess = session(config);
+        let registry = registry_with(Probe::forever("park_probe"));
+        sess.run_command(&registry, "load_template", &load_argv(RRID_B))
+            .await
+            .expect("the first load");
+        seed_one_template(&sess, RRID_A).await;
+        let ids = sess
+            .start_jobs(
+                Arc::clone(&registry),
+                "park_probe",
+                vec!["-T".to_owned(), RRID_A.to_owned()],
+            )
+            .await
+            .expect("start_jobs succeeds");
+        assert_eq!(ids.len(), 1, "the job holds RRID_A alone");
+        await_job_holding(&sess, &ids[0]).await;
+        (sess, registry, ids[0].clone(), teregen, dir)
+    }
+
+    /// A reload of a loaded, unchanged template only makes it active again,
+    /// under its own lock, while another template's background job runs.
+    /// Mutation caught: the fast path disabled, which takes the exclusive
+    /// gate and is refused behind the job.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn an_unchanged_reload_activates_while_a_background_job_runs() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
+        let (sess, registry, job, _teregen, _dir) = reload_behind_a_job(true).await;
+
+        let out = sess
+            .run_command(&registry, "load_template", &load_argv(RRID_B))
+            .await
+            .expect("the reload is not refused");
+
+        assert!(
+            out.contains(&format!("activated {RRID_B}, already loaded and unchanged")),
+            "{out}"
+        );
+        assert_eq!(
+            sess.session().lock().await.templates.active_rrid(),
+            Some(RRID_B)
+        );
+        let status = sess
+            .job_status_wait(&job, Duration::ZERO)
+            .await
+            .expect("the job exists");
+        assert_eq!(status.state, JobState::Running);
+        sess.job_cancel(&job).await.expect("cancel answers");
+    }
+
+    /// A reload of a template whose server copy changed still needs the
+    /// exclusive gate, and is refused behind the job as before. Mutation
+    /// caught: the changed copy only re-activated.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_changed_reload_is_still_refused_behind_a_background_job() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
+        let (sess, registry, job, _teregen, _dir) = reload_behind_a_job(false).await;
+
+        let err = sess
+            .run_command(&registry, "load_template", &load_argv(RRID_B))
+            .await
+            .expect_err("the reload needs the whole session");
+
+        assert!(
+            err.stderr
+                .starts_with("session busy: background jobs hold the session"),
+            "{}",
+            err.stderr
+        );
+        assert_eq!(
+            sess.session().lock().await.templates.active_rrid(),
+            Some(RRID_A)
+        );
+        sess.job_cancel(&job).await.expect("cancel answers");
+    }
+
+    /// `force_continue` still reloads under the exclusive gate. Mutation
+    /// caught: the flag ignored by the plan.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_forced_reload_is_still_refused_behind_a_background_job() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
+        let (sess, registry, job, _teregen, _dir) = reload_behind_a_job(true).await;
+        let mut argv = load_argv(RRID_B);
+        argv.push("--force-continue".to_owned());
+
+        let err = sess
+            .run_command(&registry, "load_template", &argv)
+            .await
+            .expect_err("a forced reload needs the whole session");
+
+        assert!(
+            err.stderr
+                .starts_with("session busy: background jobs hold the session"),
+            "{}",
+            err.stderr
+        );
+        sess.job_cancel(&job).await.expect("cancel answers");
+    }
+
+    /// An unchanged reload on a session that began to close is refused by the
+    /// canonical session, and leaves the active template as it was. Mutation
+    /// caught: the publisher's activation ignoring the retired flag.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn an_unchanged_reload_on_a_closing_session_is_refused() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
+        let (sess, registry, job, _teregen, _dir) = reload_behind_a_job(true).await;
+        sess.retired.store(true, Ordering::SeqCst);
+
+        let err = sess
+            .run_command(&registry, "load_template", &load_argv(RRID_B))
+            .await
+            .expect_err("a closing session refuses the activation");
+
+        assert!(err.stderr.contains("session closed"), "{}", err.stderr);
+        assert_eq!(
+            sess.session().lock().await.templates.active_rrid(),
+            Some(RRID_A)
+        );
+        sess.job_cancel(&job).await.expect("cancel answers");
+    }
+
+    /// With nothing else running, a changed reload found under its own lock
+    /// runs again exclusively and replaces the loaded copy. Mutation caught:
+    /// the retry dropped, which surfaces the fork's refusal.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_changed_reload_is_retried_on_the_whole_session() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
+        let (_teregen, _dir, config) = teregen_serving(RRID_B).await;
+        let sess = session(config);
+        let registry = register_all();
+        sess.run_command(&registry, "load_template", &load_argv(RRID_B))
+            .await
+            .expect("the first load");
+        let before = sess.session().lock().await.templates.handle(RRID_B);
+
+        let out = sess
+            .run_command(&registry, "load_template", &load_argv(RRID_B))
+            .await
+            .expect("the reload");
+
+        assert!(out.contains(&format!("loaded {RRID_B} (")), "{out}");
+        let after = sess.session().lock().await.templates.handle(RRID_B);
+        assert!(!Arc::ptr_eq(&before.unwrap(), &after.unwrap()));
+    }
+
+    /// The retry of a changed reload trusts the fork's check: the document is
+    /// fetched once by that check and once by the full load. Mutation caught:
+    /// the retry asking TeReGen again.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_changed_reload_fetches_the_document_twice() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
+        let (teregen, _dir, config) = teregen_serving(RRID_B).await;
+        let sess = session(config);
+        let registry = register_all();
+        sess.run_command(&registry, "load_template", &load_argv(RRID_B))
+            .await
+            .expect("the first load");
+        let document = format!("/reports/{RRID_B}");
+        let fetches = async || {
+            teregen
+                .received_requests()
+                .await
+                .expect("requests are recorded")
+                .iter()
+                .filter(|r| r.method == wiremock::http::Method::GET && r.url.path() == document)
+                .count()
+        };
+        let before = fetches().await;
+
+        sess.run_command(&registry, "load_template", &load_argv(RRID_B))
+            .await
+            .expect("the reload");
+
+        assert_eq!(fetches().await - before, 2);
+    }
+
     /// A slow foreground call holding the gate shared, not a job, does not
     /// keep a load of a template not loaded yet out either.
     #[tokio::test]
@@ -9382,17 +9687,34 @@ mod tests {
     }
 
     /// A load of a template not loaded yet takes that template's lock and the
-    /// gate shared; a reload of a loaded one stays exclusive.
+    /// gate shared; so does a plain reload of a loaded one, which may only
+    /// make it active again; a forced reload stays exclusive.
     #[tokio::test]
-    async fn only_a_load_of_a_template_not_loaded_yet_skips_the_exclusive_gate() {
+    async fn only_a_forced_reload_takes_the_exclusive_gate() {
         let sess = session(Config::default());
         seed_one_template(&sess, RRID_A).await;
         let registry = register_all();
 
+        let mut forced = load_argv("S:M:1:1");
+        forced.push("--discard-authored".to_owned());
+        let reload = sess.command_lock(&registry, "load_template", &forced).await;
+        assert!(matches!(reload, Ok(CommandLock::Exclusive(..))));
+        drop(reload);
+
         let reload = sess
             .command_lock(&registry, "load_template", &load_argv("S:M:1:1"))
             .await;
-        assert!(matches!(reload, Ok(CommandLock::Exclusive(..))));
+        assert!(
+            matches!(
+                &reload,
+                Ok(CommandLock::Scoped {
+                    loads: None,
+                    reactivates: true,
+                    ..
+                })
+            ),
+            "a plain reload takes the template's own lock"
+        );
         drop(reload);
 
         let load = sess
@@ -9416,9 +9738,9 @@ mod tests {
     }
 
     /// Two loads of one new template run one after the other, and the second,
-    /// finding it loaded, reloads it under the exclusive gate.
+    /// finding it loaded, holds it as a reload that may only re-activate it.
     #[tokio::test]
-    async fn a_second_load_of_a_template_waits_and_then_reloads_it_exclusively() {
+    async fn a_second_load_of_a_template_waits_and_then_holds_it_as_a_reload() {
         let sess = session(Config::default());
         let registry = register_all();
         let first = sess
@@ -9432,7 +9754,16 @@ mod tests {
             async move {
                 sess.command_lock(&registry, "load_template", &load_argv(RRID_B))
                     .await
-                    .map(|lock| matches!(lock, CommandLock::Exclusive(..)))
+                    .map(|lock| {
+                        matches!(
+                            lock,
+                            CommandLock::Scoped {
+                                loads: None,
+                                reactivates: true,
+                                ..
+                            }
+                        )
+                    })
             }
         });
         await_lock_row(&sess, |r| {
@@ -9444,7 +9775,7 @@ mod tests {
 
         assert!(
             second.await.expect("joins").expect("not refused"),
-            "the second load must see the first's template and go exclusive"
+            "the second load must see the first's template and hold it as a reload"
         );
     }
 
