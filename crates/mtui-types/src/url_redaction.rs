@@ -89,21 +89,32 @@ fn rest_after_at(s: &str) -> Option<&str> {
 /// For free-form text — a shell command line, command output, an error message
 /// — that may carry any number of URLs. Everything outside the masked
 /// userinfo, quoting and punctuation included, is returned byte for byte.
+///
+/// The authority ends at whitespace, control characters, `/ ? #`, a `"`
+/// closing a JSON string (followed by `, : } ]`), or the scheme of the next
+/// URL. Shell metacharacters do not end it, because userinfo may hold them,
+/// so an `@` later in the same word is read as userinfo and masked
+/// fail-closed: `https://host;echo@x` becomes `https://***@x`.
 #[must_use]
 pub fn sanitize_urls_in_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(sep) = rest.find("://") {
-        let scheme_start = rest[..sep]
-            .char_indices()
-            .rev()
-            .take_while(|&(_, c)| is_scheme_char(c))
-            .last()
-            .map_or(sep, |(i, _)| i);
+        let scheme_start = scheme_start_of(rest, sep);
         let authority_start = sep + "://".len();
-        let end = rest[authority_start..]
-            .find(ends_authority)
-            .map_or(rest.len(), |i| authority_start + i);
+        let authority = &rest[authority_start..];
+        let mut len = authority.find(ends_authority).unwrap_or(authority.len());
+        if let Some(i) = authority[..len]
+            .match_indices('"')
+            .map(|(i, _)| i)
+            .find(|&i| authority[i + 1..len].starts_with([',', ':', '}', ']']))
+        {
+            len = i;
+        }
+        if let Some(next) = authority.find("://").filter(|&i| i < len) {
+            len = scheme_start_of(authority, next);
+        }
+        let end = authority_start + len;
         out.push_str(&rest[..scheme_start]);
         out.push_str(&mask_userinfo(&rest[scheme_start..end]));
         rest = &rest[end..];
@@ -112,34 +123,27 @@ pub fn sanitize_urls_in_text(text: &str) -> String {
     out
 }
 
+/// Where the scheme ending at `sep` (the index of its `://`) starts in `text`.
+fn scheme_start_of(text: &str, sep: usize) -> usize {
+    text[..sep]
+        .char_indices()
+        .rev()
+        .take_while(|&(_, c)| is_scheme_char(c))
+        .last()
+        .map_or(sep, |(i, _)| i)
+}
+
 fn is_scheme_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
 }
 
-/// Whether `c` cannot be part of a URL authority embedded in text: the URL's
-/// own path/query/fragment delimiters, whitespace and control characters, and
-/// the quoting and shell metacharacters a command line wraps a URL in.
+/// Whether `c` ends a URL authority embedded in text: the URL's own
+/// path/query/fragment delimiters, whitespace and control characters.
+///
+/// Not quotes or shell metacharacters: userinfo may hold `$ ( ) ; '`, and a
+/// span without an `@` is returned unchanged wherever it stops.
 fn ends_authority(c: char) -> bool {
-    c.is_whitespace()
-        || c.is_control()
-        || matches!(
-            c,
-            '/' | '?'
-                | '#'
-                | '\''
-                | '"'
-                | '`'
-                | '\\'
-                | '<'
-                | '>'
-                | ';'
-                | '|'
-                | '$'
-                | '('
-                | ')'
-                | '{'
-                | '}'
-        )
+    c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#')
 }
 
 #[cfg(test)]
@@ -283,6 +287,137 @@ mod tests {
             ("ünï https://u:p@h/ü", "ünï https://***@h/ü"),
         ] {
             assert_eq!(sanitize_urls_in_text(input), want, "input {input:?}");
+        }
+    }
+
+    /// RFC 3986 allows these sub-delims in userinfo; a scan that stops at them
+    /// never reaches the `@`.
+    #[test]
+    fn text_masks_a_password_with_shell_metacharacters() {
+        let got: Vec<_> = ["se$cret", "se(cret", "se)cret", "se;cret", "se'cret"]
+            .map(|pw| sanitize_urls_in_text(&format!("zypper ar https://user:{pw}@host/repo x")))
+            .into();
+        assert_eq!(got, vec!["zypper ar https://***@host/repo x"; 5]);
+        assert_eq!(
+            sanitize_urls_in_text("'https://u:it'\\''s@h/r'"),
+            "'https://***@h/r'"
+        );
+    }
+
+    #[test]
+    fn text_without_userinfo_next_to_metacharacters_is_untouched() {
+        for t in [
+            "curl https://host; echo done",
+            "curl https://host;echo done",
+            "(see https://host)",
+            "(https://host/x)",
+            "echo \"$URL\" https://h\"$X\"",
+            "a https://h$(b) c",
+            "curl https://host/a; echo user@example",
+            "curl https://host; echo user@example",
+            "curl https://host?to=user@example",
+            "curl https://host#user@example",
+            "https://host user@example https://h2",
+        ] {
+            assert_eq!(sanitize_urls_in_text(t), t);
+        }
+    }
+
+    /// No real userinfo, but an `@` inside the authority span is masked
+    /// fail-closed; nothing past the span changes.
+    #[test]
+    fn text_false_positive_mask_stays_inside_the_authority() {
+        assert_eq!(
+            sanitize_urls_in_text("\"https://host\"@foo/x y@z"),
+            "\"https://***@foo/x y@z"
+        );
+        assert_eq!(
+            sanitize_urls_in_text("https://host;echo@x rest"),
+            "https://***@x rest"
+        );
+    }
+
+    #[test]
+    fn text_masks_a_url_that_follows_another_without_whitespace() {
+        for (input, want) in [
+            (
+                r#"{"a":"https://host","b":"https://u:p@h2/x"}"#,
+                r#"{"a":"https://host","b":"https://***@h2/x"}"#,
+            ),
+            (
+                "https://host;https://u:p@h2/x",
+                "https://host;https://***@h2/x",
+            ),
+            (
+                "'https://host''https://u:p@h2/x'",
+                "'https://host''https://***@h2/x'",
+            ),
+            (
+                "(https://host)(https://u:p@h2/x)",
+                "(https://host)(https://***@h2/x)",
+            ),
+            (
+                "https://host|https://u:p@h2/x",
+                "https://host|https://***@h2/x",
+            ),
+            (
+                "https://host https://u:p@h2/x",
+                "https://host https://***@h2/x",
+            ),
+            (
+                r#"{"a":"https://u:p@h1","b":"https://u:q@h2/x"}"#,
+                r#"{"a":"https://***@h1","b":"https://***@h2/x"}"#,
+            ),
+            (
+                "https://u:p@h1;https://u:q@h2/x",
+                "https://***@h1;https://***@h2/x",
+            ),
+        ] {
+            assert_eq!(sanitize_urls_in_text(input), want, "input {input:?}");
+        }
+    }
+
+    /// Whatever sits between two URLs, neither password survives.
+    #[test]
+    fn text_leaks_no_password_between_adjacent_urls() {
+        let seps = [
+            "",
+            " ",
+            ";",
+            "|",
+            ",",
+            "'",
+            "''",
+            ")(",
+            "\",\"b\":\"",
+            "\"",
+            "$(",
+        ];
+        for first in [
+            "https://host",
+            "https://u:s3cret@h1",
+            "https://u:s3cret@h1/p",
+        ] {
+            for sep in seps {
+                let input = format!("{first}{sep}https://u:s3cret@h2/x");
+                let got = sanitize_urls_in_text(&input);
+                assert!(!got.contains("s3cret"), "{input:?} -> {got:?}");
+            }
+        }
+    }
+
+    /// `"` cannot occur unencoded in userinfo, so a `"` closing a JSON string
+    /// ends the authority and a later `@` in the record is left alone.
+    #[test]
+    fn text_keeps_a_json_record_after_a_bare_host_url() {
+        for t in [
+            r#"{"a":"https://host","email":"a@b.c"}"#,
+            r#"["https://host","a@b.c"]"#,
+            r#"{"https://host":"a@b.c"}"#,
+            r#"{"a":"https://host"}@x"#,
+            r#"["https://host"]a@b.c"#,
+        ] {
+            assert_eq!(sanitize_urls_in_text(t), t);
         }
     }
 
