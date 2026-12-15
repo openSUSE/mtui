@@ -868,6 +868,11 @@ expression: pretty
           "description": "OBS kernel/live-patch request review id, e.g. SUSE:Maintenance:1:1",
           "type": "string"
         },
+        "reload": {
+          "default": false,
+          "description": "reload an already-loaded template in full, re-reading openQA and QEM results, the review state and arch notes, even when TeReGen reports it unchanged",
+          "type": "boolean"
+        },
         "restore_uncommitted": {
           "default": false,
           "description": "restore the uncommitted edits an earlier run saved for this template, when they were made on the server's current copy",

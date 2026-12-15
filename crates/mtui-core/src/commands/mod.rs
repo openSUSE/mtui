@@ -988,13 +988,14 @@ pub(crate) mod testkit {
 
     /// A [`LoadPublisher`](crate::LoadPublisher) answering `accept`, reporting
     /// `closed`, and recording each publish with how many events `watch` had
-    /// seen at that moment.
+    /// seen at that moment, and each activation.
     #[derive(Default)]
     pub(crate) struct TestPublisher {
         pub(crate) accept: bool,
         pub(crate) closed: bool,
         pub(crate) watch: Option<MockConnection>,
         pub(crate) published: Mutex<Vec<(String, crate::ReportEntry, usize)>>,
+        pub(crate) activated: Mutex<Vec<String>>,
     }
 
     impl crate::LoadPublisher for TestPublisher {
@@ -1005,6 +1006,15 @@ pub(crate) mod testkit {
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
             let seen = self.watch.as_ref().map_or(0, |c| c.events().len());
             self.published.lock().unwrap().push((rrid, entry, seen));
+            let accept = self.accept;
+            Box::pin(async move { accept })
+        }
+
+        fn activate(
+            &self,
+            rrid: String,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
+            self.activated.lock().unwrap().push(rrid);
             let accept = self.accept;
             Box::pin(async move { accept })
         }

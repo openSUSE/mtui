@@ -132,6 +132,13 @@ pub enum CommandError {
     #[error(transparent)]
     ReviewNotHeld(#[from] crate::commands::HoldRefusal),
 
+    /// A reload of an already-loaded template whose server copy changed, run
+    /// on a fork that can only make it active again
+    /// ([`Command::reactivates_loaded`](crate::Command::reactivates_loaded)):
+    /// the caller retries it on the whole session.
+    #[error("{0} changed since it was loaded; reloading it needs the whole session")]
+    ReloadNeedsSession(String),
+
     /// A command-specific failure whose message the command supplies directly.
     #[error("{0}")]
     Other(String),

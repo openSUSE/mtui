@@ -363,7 +363,8 @@ so the retry has no claim left to release and the claim stays on the host until
 ## Multiple templates: scoping and fan-out
 
 A session can hold several loaded templates at once (call `load_template` more
-than once; loading an already-loaded RRID reloads it). `list_templates` lists the
+than once; loading an already-loaded RRID reloads it, or only makes it active
+again when its server copy is unchanged). `list_templates` lists the
 set, and each template keeps its own test report and SSH host group.
 
 Every command that acts on a loaded template carries the shared `-T/--template`
@@ -414,7 +415,7 @@ Each session serialises its calls with two kinds of lock. A call on one
 template takes that template's lock, then the session's registry gate shared:
 calls on different templates run in parallel, calls on the same template run
 one after another. A call that addresses no template takes the gate shared
-only. `load_template` of a loaded template (a reload), `unload`,
+only. A forced or changed reload of a loaded template, `unload`,
 `regenerate`, the setters and a fan-out over several templates take the
 gate exclusively, so they wait for every running call on the session to
 end.
@@ -426,11 +427,31 @@ end.
   with `session busy: the session stayed held for 60s; held by: …`. The
   template joins the session once TeReGen has sent it, before its hosts
   connect; a call on it waits for the load to end. A second load of the same
-  template waits for the first and then reloads it, exclusively. If the
+  template waits for the first and then handles it as a reload. If the
   session begins to close while the load runs, the load fails with `the
   session closed while loading <RRID>`: before the template joins the
   session it connects no host, and after that it releases the pool claims
   and disconnects the hosts it attached.
+- `load_template` of a loaded template without `reload`, `force_continue`,
+  `discard_authored` or `restore_uncommitted` takes that template's lock,
+  then the gate shared, and asks TeReGen whether its copy changed (a
+  conditional fetch on the stored `ETag`). When it has not, the template is
+  on the kernel workflow exactly when `-k` is asked for (a manual template
+  with openQA results, such as one `add_host` switched to manual, is
+  reactivated by `-a` and stays manual; a manual template with no openQA
+  results is reloaded in full under `-a`, asking openQA again) and the
+  template hash still holds, the call only makes
+  the template active again, keeping its hosts, logs and document edits, and
+  replies `activated <RRID>, already loaded and unchanged on the server (N
+  hosts connected); openQA and QEM results and the review state were not
+  re-read, --reload re-reads them`; arch notes are not re-read either, and
+  `reload` forces the full reload. A `job_cancel` while TeReGen or Gitea is
+  still answering stops the call as cancelled, activating nothing. A
+  background job on another template does not hold it up; one on the same
+  template makes it wait. Otherwise it runs again as a
+  full reload under the exclusive gate, refused as below while another call
+  holds the session; with document edits not yet committed that reload is
+  refused unless `discard_authored` is passed.
 - A call waiting for a busy template holds no gate while it waits.
 - An exclusive call never makes other calls wait for it: while it waits, new
   calls on the session keep running. It retries for at most 60 seconds and is
