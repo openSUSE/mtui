@@ -199,6 +199,17 @@ has an unreadable line or names no package records no baseline: the connect
 goes on with a warning, and `package_diff` writes an exit-1 entry naming why.
 Disabled hosts are skipped and named.
 
+[`remove_host`](cli.md#remove_host) and [`unload`](cli.md#unload) run the same
+comparison on each enabled host before disconnecting it, writing the same
+entry, and print `warning: HOST: packages changed since mtui connected it:
+added N, removed N, changed N` when the sets differ, or `warning: HOST:
+packages not compared with those at connect: <why>` when either listing
+failed or the host did not answer within the 45 s the close has; such a host
+gets no entry. Neither ever refuses, and disabled hosts are skipped silently.
+The entry `remove_host` writes stays quotable until `unload`, like the rest of a
+removed host's log; `unload` drops it with the template. `quit`, `unlock`, a
+reload and an MCP session close or shutdown do not compare.
+
 ## Host state
 
 Each connected host has a state, set with

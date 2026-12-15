@@ -184,6 +184,40 @@ pub(crate) mod testkit {
         Target::with_connection(host, TargetState::Enabled, Box::new(conn))
     }
 
+    /// A target whose package listing names `first` at connect, recorded as
+    /// its baseline (none when `first` is empty), and `then` afterwards.
+    pub(crate) async fn baselined(host: &str, first: &str, then: &str) -> (Target, MockConnection) {
+        baselined_with(host, first, then, |c| c).await
+    }
+
+    /// [`baselined`] over a mock further scripted with `build`.
+    pub(crate) async fn baselined_with(
+        host: &str,
+        first: &str,
+        then: &str,
+        build: impl FnOnce(MockConnection) -> MockConnection,
+    ) -> (Target, MockConnection) {
+        use mtui_hosts::target::package_set::{BOOTED_PACKAGES_PROBE, PACKAGE_SET_END};
+        let listing = |packages: &str| {
+            CommandLog::new("", format!("{packages}{PACKAGE_SET_END}\n"), "", 0, 0)
+        };
+        let conn = build(MockConnection::new(host))
+            .with_response(BOOTED_PACKAGES_PROBE, listing(first))
+            .with_response_from(BOOTED_PACKAGES_PROBE, 2, listing(then));
+        let mut t = Target::with_connection(host, TargetState::Enabled, Box::new(conn.clone()));
+        t.record_package_baseline().await;
+        (t, conn)
+    }
+
+    /// How many package listings `conn` ran.
+    pub(crate) fn listings(conn: &MockConnection) -> usize {
+        use mtui_hosts::target::package_set::PACKAGE_SET_END;
+        conn.commands()
+            .iter()
+            .filter(|c| c.contains(PACKAGE_SET_END))
+            .count()
+    }
+
     /// The `mtui_types::fixtures` inventory with every host renamed to
     /// `<name>.<tag>.invalid`, which fails DNS at once instead of waiting out
     /// the connect timeout on a resolver search domain. `tag` keeps tests that

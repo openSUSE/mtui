@@ -5,7 +5,8 @@ use clap::{Arg, ArgAction, ArgMatches};
 
 use crate::command::{Command, Scope};
 use crate::commands::support::{
-    Removal, discard_saved_copy, document_edits_guard, leftover_notices, update_left_guard,
+    Removal, discard_saved_copy, document_edits_guard, leftover_notices, package_diff_notices,
+    update_left_guard,
 };
 use crate::error::{CommandError, CommandResult};
 use crate::session::{ReportAccess, Session};
@@ -23,6 +24,8 @@ use crate::template_scope::canonical_template_name;
 /// refused before anything is torn down, unless `--discard-authored` is passed;
 /// so is one whose update this session applied, or packages its `prepare` ran
 /// for, are not rolled back on one of its hosts, unless `--force` is passed.
+/// The reply warns about each enabled host whose packages changed since
+/// connect or could not be compared.
 pub struct Unload;
 
 #[async_trait]
@@ -141,7 +144,10 @@ impl Command for Unload {
             tracing::warn!("still disconnecting from {host}");
         }
         session.display.println(&summary(&rrid, &removed));
-        for line in leftover_notices(&removed.leftovers) {
+        for line in leftover_notices(&removed.leftovers)
+            .into_iter()
+            .chain(package_diff_notices(&removed.package_diffs))
+        {
             session.display.println(&line);
         }
         Ok(())
@@ -339,6 +345,94 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("h2:"), "h2 released its lock: {out}");
+    }
+
+    /// Catches an unload that skips the comparison, warns on an unchanged
+    /// host, or refuses on a host it could not compare.
+    #[tokio::test]
+    async fn unload_names_each_changed_or_uncompared_host() {
+        use crate::commands::testkit::{baselined, listings, session_with_targets};
+
+        let (changed, c1) = baselined("h1", "a 0:1-1 x86_64\n", "a 0:1-2 x86_64\n").await;
+        let (same, c2) = baselined("h2", "a 0:1-1 x86_64\n", "a 0:1-1 x86_64\n").await;
+        let (unread, _) = baselined("h3", "", "a 0:1-1 x86_64\n").await;
+        let (mut session, buf) =
+            session_with_targets("SUSE:Maintenance:1:1", vec![changed, same, unread]);
+
+        let args = matches(&Unload, &["SUSE:Maintenance:1:1"]);
+        Unload.call(&mut session, &args).await.unwrap();
+
+        assert!(!session.templates.contains("SUSE:Maintenance:1:1"));
+        assert_eq!(
+            buf.contents(),
+            "unloaded SUSE:Maintenance:1:1\n\
+             warning: h1: packages changed since mtui connected it: added 0, removed 0, \
+             changed 1\n\
+             warning: h3: packages not compared with those at connect: no package baseline: \
+             the listing named no package\n"
+        );
+        assert_eq!((listings(&c1), listings(&c2)), (2, 2));
+    }
+
+    /// Catches a comparison outside the close budget, which would hold the
+    /// call, and the report's entry, for the whole 10 s listing.
+    #[tokio::test(start_paused = true)]
+    async fn unload_names_a_host_that_answers_past_the_budget() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        use crate::commands::testkit::{baselined_with, session_with_targets};
+        use crate::template_registry::tests::{CLOSE_TIMEOUT_LOCK, CLOSE_TIMEOUT_MS};
+
+        let _budget = CLOSE_TIMEOUT_LOCK.lock().await;
+        let slow = |c: mtui_hosts::MockConnection| c.with_run_delay(Duration::from_secs(10));
+        let (t, _) = baselined_with("h1", "a 0:1-1 x86_64\n", "a 0:1-2 x86_64\n", slow).await;
+        let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", vec![t]);
+
+        CLOSE_TIMEOUT_MS.store(50, Ordering::SeqCst);
+        let start = tokio::time::Instant::now();
+        let args = matches(&Unload, &["SUSE:Maintenance:1:1"]);
+        let unloaded = Unload.call(&mut session, &args).await;
+        let elapsed = start.elapsed();
+        CLOSE_TIMEOUT_MS.store(u64::MAX, Ordering::SeqCst);
+
+        unloaded.unwrap();
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+        assert!(!session.templates.contains("SUSE:Maintenance:1:1"));
+        assert!(
+            buf.contents().contains(
+                "warning: h1: packages not compared with those at connect: no answer within \
+                 the budget\n"
+            ),
+            "{}",
+            buf.contents()
+        );
+    }
+
+    /// A template other than the active one is compared through its own entry.
+    #[tokio::test]
+    async fn unload_compares_a_non_active_template() {
+        use crate::commands::testkit::{baselined, listings};
+
+        let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        let (t, conn) = baselined("h2", "a 0:1-1 x86_64\n", "b 0:1-1 noarch\n").await;
+        let mut base = mtui_testreport::TestReportBase::new(mtui_config::Config::default());
+        base.targets = mtui_hosts::HostsGroup::new(vec![t], false);
+        base.rrid = "SUSE:Maintenance:2:2".parse().ok();
+        session
+            .templates
+            .add(crate::commands::testkit::fake_report_from_base(base));
+
+        let args = matches(&Unload, &["SUSE:Maintenance:2:2"]);
+        Unload.call(&mut session, &args).await.unwrap();
+
+        assert_eq!(listings(&conn), 2);
+        assert_eq!(
+            buf.contents(),
+            "unloaded SUSE:Maintenance:2:2\n\
+             warning: h2: packages changed since mtui connected it: added 1, removed 1, \
+             changed 0\n"
+        );
     }
 
     fn applied(host: &str) -> mtui_hosts::Target {

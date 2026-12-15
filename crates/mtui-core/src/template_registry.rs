@@ -65,6 +65,10 @@ pub struct RemoveReport {
     pub(crate) stragglers: Vec<String>,
     /// What the session left on each closed host, read after the close.
     pub(crate) leftovers: std::collections::BTreeMap<String, mtui_hosts::HostLeftovers>,
+    /// Each compared host's packages against those at connect, read before
+    /// the close; only [`remove`](TemplateRegistry::remove) compares.
+    pub(crate) package_diffs:
+        std::collections::BTreeMap<String, Result<mtui_types::package_set::PackageDiff, String>>,
 }
 
 /// Holds the loaded templates and tracks the active one.
@@ -151,7 +155,7 @@ impl TemplateRegistry {
             return Ok(RemoveReport::default());
         }
         let removed = if self.entries.contains_key(&rrid) {
-            self.teardown(&rrid).await?
+            self.teardown(&rrid, false).await?
         } else {
             RemoveReport::default()
         };
@@ -180,18 +184,26 @@ impl TemplateRegistry {
         if !self.entries.contains_key(rrid) {
             return Ok(RemoveReport::default());
         }
-        self.teardown(rrid).await
+        self.teardown(rrid, true).await
     }
 
     /// Shared body of [`remove`](Self::remove) and
     /// [`add_or_replace`](Self::add_or_replace); assumes `rrid` is loaded.
-    async fn teardown(&mut self, rrid: &str) -> Result<RemoveReport, CommandError> {
+    /// `compare` diffs each host's packages against connect first.
+    async fn teardown(&mut self, rrid: &str, compare: bool) -> Result<RemoveReport, CommandError> {
         let mut result = RemoveReport::default();
         let timeout = remove_close_timeout();
         if let Some(entry) = self.entries.get(rrid).cloned() {
             let Ok(mut report) = tokio::time::timeout(timeout, entry.lock_owned()).await else {
                 return Err(CommandError::TemplateBusy(rrid.to_owned()));
             };
+            if compare {
+                result.package_diffs = report
+                    .base_mut()
+                    .targets
+                    .package_diff_since_connect(timeout)
+                    .await;
+            }
             // Before disconnecting; a no-op without pooling.
             result.release_unfinished = report.release_pool_claims(timeout).await;
             let secs = timeout.as_secs();
@@ -633,6 +645,27 @@ pub(crate) mod tests {
         assert!(arbiter.owner_of("arb-replace-h2").is_none());
         assert_eq!(reg.len(), 1);
         assert_eq!(reg.active_rrid(), Some("SUSE:Maintenance:1:1"));
+    }
+
+    /// Only `unload` compares packages: a reload's teardown of the old report
+    /// reads no package set.
+    #[tokio::test]
+    async fn add_or_replace_reads_no_package_set() {
+        use crate::commands::testkit::{baselined, listings};
+
+        let (t, conn) = baselined("h1", "a 0:1-1 x86_64\n", "a 0:1-2 x86_64\n").await;
+        let mut base = mtui_testreport::TestReportBase::new(Config::default());
+        base.targets = mtui_hosts::HostsGroup::new(vec![t], false);
+        base.rrid = "SUSE:Maintenance:1:1".parse().ok();
+        let mut reg = registry();
+        reg.add(fake_report_from_base(base));
+
+        reg.add_or_replace(fake_report("SUSE:Maintenance:1:1", &["h2"], "ok"))
+            .await
+            .expect("not busy");
+
+        assert!(conn.is_closed(), "the old report was torn down");
+        assert_eq!(listings(&conn), 1, "{:?}", conn.commands());
     }
 
     #[tokio::test]
