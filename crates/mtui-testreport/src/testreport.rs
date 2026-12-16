@@ -596,12 +596,20 @@ pub trait TestReport {
 
     /// The plain-text test-report log URL: `{reports_url}/{id}/log`.
     fn testreport_url(&self) -> String {
-        format!("{}/{}/log", self.base().config.reports_url, self.id())
+        mtui_datasources::teregen::report_log_url(&self.base().config.reports_url, &self.id())
     }
 
     /// The "fancy" test-report log URL: `{fancy_reports_url}/{id}/log`.
     fn fancy_report_url(&self) -> String {
         format!("{}/{}/log", self.base().config.fancy_reports_url, self.id())
+    }
+
+    /// The document viewer URL: `{fancy_reports_url}/{id}/report`.
+    fn document_viewer_url(&self) -> String {
+        mtui_datasources::teregen::document_viewer_url(
+            &self.base().config.fancy_reports_url,
+            &self.id(),
+        )
     }
 
     /// The Bugzilla `id -> title` and Jira `id -> title` maps.
@@ -637,10 +645,15 @@ pub trait TestReport {
         let mut jira_ids: Vec<&String> = base.jira.keys().collect();
         jira_ids.sort();
 
-        let build_checks = {
-            let url = self.testreport_url();
-            // Strips the trailing "log" and appends "build_checks".
-            format!("{}build_checks", &url[..url.len().saturating_sub(3)])
+        let build_checks = format!(
+            "{}/{}/build_checks",
+            self.base().config.reports_url.trim_end_matches('/'),
+            self.id()
+        );
+        let testreport = if base.document.is_some() {
+            self.document_viewer_url()
+        } else {
+            self.testreport_url()
         };
 
         let mut rows: Vec<(String, String)> = vec![
@@ -684,7 +697,7 @@ pub trait TestReport {
             ),
             ("Packages".to_owned(), self.get_package_list().join(" ")),
             ("Build checks".to_owned(), build_checks),
-            ("Testreport".to_owned(), self.testreport_url()),
+            ("Testreport".to_owned(), testreport),
             ("Repository".to_owned(), base.repository.clone()),
         ];
         rows.extend(
@@ -1351,8 +1364,15 @@ mod tests {
     #[test]
     fn report_urls_are_derived_from_id_and_config() {
         let r = meta_report();
-        assert!(r.testreport_url().ends_with("/SUSE:Maintenance:1:1/log"));
+        assert_eq!(
+            r.testreport_url(),
+            "https://qam.suse.de/testreports/SUSE:Maintenance:1:1/log"
+        );
         assert!(r.fancy_report_url().ends_with("/SUSE:Maintenance:1:1/log"));
+        assert_eq!(
+            r.document_viewer_url(),
+            "https://qam.suse.de/reports/SUSE:Maintenance:1:1/report"
+        );
     }
 
     #[test]
@@ -1365,7 +1385,7 @@ mod tests {
 
     #[test]
     fn show_yourself_data_drops_empty_and_sorts() {
-        let r = meta_report();
+        let mut r = meta_report();
         let rows = r.show_yourself_data();
         assert!(rows.iter().all(|(_, v)| !v.is_empty()));
         let labels: Vec<&str> = rows.iter().map(|(l, _)| l.as_str()).collect();
@@ -1383,7 +1403,40 @@ mod tests {
         assert!(has("Gitea PR"));
         assert!(!has("Packager"));
         let build = rows.iter().find(|(l, _)| l == "Build checks").unwrap();
-        assert!(build.1.ends_with("build_checks"), "{}", build.1);
+        assert_eq!(
+            build.1,
+            "https://qam.suse.de/testreports/SUSE:Maintenance:1:1/build_checks"
+        );
+        assert_eq!(
+            rows.iter().find(|(l, _)| l == "Testreport").unwrap().1,
+            "https://qam.suse.de/testreports/SUSE:Maintenance:1:1/log"
+        );
+        r.base.document = Some(mtui_types::fixtures::MAINTENANCE_OPENQA_L3.parse().unwrap());
+        let rows = r.show_yourself_data();
+        assert_eq!(
+            rows.iter().find(|(l, _)| l == "Testreport").unwrap().1,
+            "https://qam.suse.de/reports/SUSE:Maintenance:1:1/report"
+        );
+        assert_eq!(
+            rows.iter().find(|(l, _)| l == "Build checks").unwrap().1,
+            "https://qam.suse.de/testreports/SUSE:Maintenance:1:1/build_checks"
+        );
+    }
+
+    #[test]
+    fn build_checks_url_trims_trailing_slash_from_reports_base() {
+        let mut r = meta_report();
+        r.base.config.reports_url.push('/');
+
+        let rows = r.show_yourself_data();
+
+        assert_eq!(
+            rows.iter()
+                .find(|(label, _)| label == "Build checks")
+                .unwrap()
+                .1,
+            "https://qam.suse.de/testreports/SUSE:Maintenance:1:1/build_checks"
+        );
     }
 
     #[test]

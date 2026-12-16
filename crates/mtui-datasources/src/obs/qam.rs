@@ -36,6 +36,7 @@ use crate::obs::models::{
 
 use crate::teregen::document::TeregenV2;
 use crate::teregen::verdict::{Decision, verdict_gate};
+use crate::teregen::{document_viewer_url, report_log_url};
 
 const PREFIX: &str = "[oscqam] ";
 
@@ -64,10 +65,13 @@ fn reqid(rrid: &RequestReviewID) -> String {
     rrid.review_id.to_string()
 }
 
-/// The fancy testreport log URL for approve/reject comments:
-/// `fancy_reports_url.rstrip('/') + "/" + rrid + "/log"`.
-fn fancy_url(fancy_reports_url: &str, rrid: &RequestReviewID) -> String {
-    format!("{}/{rrid}/log", fancy_reports_url.trim_end_matches('/'))
+/// The report URL for approve/reject comments, selected by request kind.
+fn comment_report_url(fancy_reports_url: &str, rrid: &RequestReviewID) -> String {
+    if gates_on_report_document(rrid) {
+        document_viewer_url(fancy_reports_url, &rrid.to_string())
+    } else {
+        report_log_url(fancy_reports_url, &rrid.to_string())
+    }
 }
 
 /// GET `request/{id}?withfullhistory=1` and parse it: the one read the gate
@@ -754,7 +758,7 @@ pub async fn approve(
     }
     let comment = format!(
         "{PREFIX}Approving {rrid} for {user}. Testreport: {}",
-        fancy_url(fancy_reports_url, rrid)
+        comment_report_url(fancy_reports_url, rrid)
     );
     changereviewstate(client, rrid, "accepted", user, &comment, false).await
 }
@@ -890,7 +894,7 @@ pub async fn reject(
     // Parity: the reviewer's -M message is not recorded in the decline comment.
     let comment = format!(
         "{PREFIX}Declining request {rrid} for {user}. See Testreport: {}",
-        fancy_url(fancy_reports_url, rrid)
+        comment_report_url(fancy_reports_url, rrid)
     );
     // Once the reason is written, the decline must follow it even on a cancel.
     changereviewstate(client, rrid, "declined", user, &comment, written.is_some())
@@ -917,6 +921,21 @@ mod tests {
     fn maintenance_still_requires_the_testreport() {
         let rrid = RequestReviewID::parse("SUSE:Maintenance:1:56789").unwrap();
         assert!(!skips_maintenance_testreport(&rrid));
+    }
+
+    #[test]
+    fn review_comment_urls_follow_report_document_presence() {
+        let maintenance = RequestReviewID::parse("SUSE:Maintenance:1:56789").unwrap();
+        assert_eq!(
+            comment_report_url("https://qam.suse.de/reports/", &maintenance),
+            "https://qam.suse.de/reports/SUSE:Maintenance:1:56789/report"
+        );
+
+        let pi = RequestReviewID::parse("SUSE:PI:1:56789").unwrap();
+        assert_eq!(
+            comment_report_url("https://qam.suse.de/reports/", &pi),
+            "https://qam.suse.de/reports/SUSE:PI:1:56789/log"
+        );
     }
 
     /// A transport failure after the reason was written names it too.

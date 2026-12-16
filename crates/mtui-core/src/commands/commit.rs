@@ -176,6 +176,11 @@ async fn commit_document(
             summary.failed, summary.total
         )));
     }
+    let viewer_url = session.metadata().document_viewer_url();
+    session
+        .display
+        .println(&format!("document viewer: {viewer_url}"));
+
     let Some(wait) = wait else {
         return Ok(());
     };
@@ -657,6 +662,12 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("artifact h1.log: new"), "{out}");
+        assert!(
+            out.contains(
+                "document viewer: https://qam.suse.de/reports/SUSE:Maintenance:1:1/report"
+            ),
+            "{out}"
+        );
         assert!(out.contains("legacy log view may lag"), "{out}");
         // The verdict and the manual workflow's two sections; nothing names h1.
         assert!(
@@ -1624,6 +1635,7 @@ mod tests {
         let out = buf.contents();
         assert!(out.contains("document stored in teregen"), "{out}");
         assert!(out.contains("artifact h1.log: FAILED"), "{out}");
+        assert!(!out.contains("document viewer:"), "{out}");
     }
 
     /// A 400's error message is TeReGen's text, on the document and on an
