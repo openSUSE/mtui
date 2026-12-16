@@ -2734,6 +2734,12 @@ impl McpSession {
                     }
                     other => (other.to_string(), 1),
                 };
+                // Parse and command errors can quote the caller's argv verbatim.
+                // Cleaned before the cut too: an escape string opened before it would eat the notice.
+                let stderr = one_line(
+                    &cap_output(one_line(&stderr, None), self.max_output_bytes),
+                    None,
+                );
                 Err(McpCommandError {
                     stdout: text,
                     stderr,
@@ -5229,6 +5235,86 @@ mod tests {
             err.stderr.contains("bogus") || err.to_string().contains("bogus"),
             "stderr should name the bad flag: {err:?}"
         );
+    }
+
+    /// Fails with the argument it was given, as a refusal quoting it does.
+    struct EchoingRefusal;
+
+    #[async_trait::async_trait]
+    impl Command for EchoingRefusal {
+        fn name(&self) -> &'static str {
+            "echoing_refusal_probe"
+        }
+        fn scope(&self) -> mtui_core::Scope {
+            mtui_core::Scope::Single
+        }
+        fn reads_resolved_report(&self) -> bool {
+            false
+        }
+        fn configure(&self, cmd: clap::Command) -> clap::Command {
+            cmd.arg(clap::Arg::new("value").required(true))
+        }
+        async fn call(
+            &self,
+            _session: &mut Session,
+            args: &clap::ArgMatches,
+        ) -> mtui_core::CommandResult {
+            let value = args.get_one::<String>("value").expect("required");
+            Err(CommandError::Other(format!("refused {value}")))
+        }
+    }
+
+    /// Parse and command errors quote the caller's argv: one line, no escape,
+    /// within the output budget.
+    #[tokio::test]
+    async fn run_command_errors_clean_and_bound_the_echoed_argv() {
+        let mut config = Config::default();
+        config.mcp_max_output_bytes = 400;
+        let sess = session(config);
+        let registry = registry_with(EchoingRefusal);
+        let argv = [crate::testkit::hostile_text()];
+
+        for (name, code, head) in [
+            ("whoami", 2, "error: unexpected argument 'ab FORGED y"),
+            ("echoing_refusal_probe", 1, "refused ab FORGED y"),
+        ] {
+            let err = sess
+                .run_command(&registry, name, &argv)
+                .await
+                .expect_err("refused");
+            assert_eq!(err.exit_code, code, "{err:?}");
+            assert!(err.stderr.starts_with(head), "{:?}", err.stderr);
+            assert!(
+                !err.stderr.contains('\u{1b}'),
+                "escape kept: {:?}",
+                err.stderr
+            );
+            assert!(!err.stderr.contains('\n'), "newline kept: {:?}", err.stderr);
+            assert!(
+                err.stderr.contains("max_output_bytes=400"),
+                "not cut: {} bytes",
+                err.stderr.len()
+            );
+        }
+
+        // An OSC opened before the cut and closed after it must not eat the
+        // truncation notice.
+        let argv = [format!(
+            "{}\u{1b}]52;c;{}\u{7}{}",
+            "x".repeat(300),
+            "A".repeat(500),
+            "z".repeat(600)
+        )];
+        let err = sess
+            .run_command(&registry, "echoing_refusal_probe", &argv)
+            .await
+            .expect_err("refused");
+        assert!(
+            err.stderr.contains("max_output_bytes=400"),
+            "notice lost: {:?}",
+            err.stderr
+        );
+        assert!(!err.stderr.contains("52;c;"), "{:?}", err.stderr);
     }
 
     /// An unknown command is exit 1, not a parse error.

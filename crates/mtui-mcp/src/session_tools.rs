@@ -16,6 +16,7 @@ use crate::provider::SessionRegistry;
 use crate::session::{JobState, McpCommandError, McpSession, SessionKind};
 use crate::tool_args::{opt_str, refuse, reject_unknown_for, schema};
 use crate::tools::ToolDescriptor;
+use mtui_types::sanitize::{QUOTE_LIMIT, one_line};
 
 /// The `_meta` key that carries a handle when a client cannot add a tool argument.
 pub(crate) const SESSION_META_KEY: &str = "org.opensuse.mtui/session";
@@ -220,7 +221,10 @@ fn bool_arg(kwargs: &Map<String, Value>, key: &str) -> Result<bool, McpCommandEr
     match kwargs.get(key) {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(b)) => Ok(*b),
-        Some(other) => Err(refuse(format!("{key} must be a boolean, got {other}"))),
+        Some(other) => Err(refuse(format!(
+            "{key} must be a boolean, got {}",
+            one_line(&other.to_string(), Some(QUOTE_LIMIT))
+        ))),
     }
 }
 
@@ -491,6 +495,24 @@ mod tests {
             .expect("defaults answer");
         assert_eq!(out["evicted_templates"], 0);
         assert_eq!(out["templates"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn call_log_summary_refusal_bounds_the_value() {
+        let session = McpSession::new(Config::default());
+        let ctx = SessionToolCtx {
+            session: &session,
+            sessions: None,
+        };
+        let kwargs = json!({ "summary": crate::testkit::hostile_text() });
+        let err = dispatch_session_tool(ctx, "call_log", kwargs.as_object().unwrap())
+            .await
+            .expect_err("a string summary is refused");
+        assert!(
+            err.stderr.starts_with("summary must be a boolean, got "),
+            "{err:?}"
+        );
+        crate::testkit::assert_cleaned_and_bounded(&err.stderr);
     }
 
     #[tokio::test(start_paused = true)]

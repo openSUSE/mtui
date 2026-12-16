@@ -372,6 +372,32 @@ async fn an_invalid_rrid_is_refused_before_any_request() {
     }
 }
 
+/// The parse error quotes the offending component whole; the refusal cuts it.
+#[tokio::test]
+async fn an_invalid_rrid_refusal_is_cleaned_and_bounded() {
+    let long = "y".repeat(5000);
+    for bad in [
+        format!("a\u{1b}[31mb\nFORGED{long}"),
+        format!("SUSE:{long}:1:1"),
+        format!("SUSE:Maintenance:1:{long}"),
+    ] {
+        for tool in ["published_report", "published_files", "published_file_read"] {
+            let server = MockServer::start().await;
+            let mut kwargs = json!({"rrid": bad});
+            if tool == "published_file_read" {
+                kwargs["path"] = json!("checkers.log");
+            }
+            let msg = refusal(&for_server(&server), tool, kwargs).await;
+            assert!(msg.starts_with("invalid rrid "), "{tool}: {msg}");
+            assert!(
+                !msg.contains('\u{1b}') && !msg.contains('\n'),
+                "{tool}: {msg:?}"
+            );
+            assert!(msg.len() < 1000, "{tool}: unbounded, {} bytes", msg.len());
+        }
+    }
+}
+
 #[tokio::test]
 async fn rrid_is_required() {
     let server = MockServer::start().await;
