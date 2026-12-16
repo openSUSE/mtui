@@ -168,12 +168,18 @@ async fn a_configured_list_extends_rather_than_replaces_the_built_ins() {
 }
 
 /// The control: the same fixture without a protected removal commits, so the
-/// refusals above are the guard's and not the fixture's.
+/// refusals above are the guard's and not the fixture's. `downgrade` refuses
+/// any removal outside the update, so its control removes only `pkg-a`.
 #[tokio::test]
 async fn an_unconfigured_package_is_not_refused() {
     let config = config_from_file();
     for (line, probe, commit) in GUARDED {
-        let (err, commands) = run(config.clone(), line, probe, &["pkg-a", "libbar"]).await;
+        let removed: &[&str] = if line == "downgrade" {
+            &["pkg-a"]
+        } else {
+            &["pkg-a", "libbar"]
+        };
+        let (err, commands) = run(config.clone(), line, probe, removed).await;
         assert!(!err.contains("protected package"), "{line}: {err}");
         assert!(
             commands
@@ -182,4 +188,23 @@ async fn an_unconfigured_package_is_not_refused() {
             "{line}: the transaction did not run: {commands:?}"
         );
     }
+}
+
+/// Catches `downgrade` committing through the dispatch path although its dry
+/// run removes an unprotected package outside the update.
+#[tokio::test]
+async fn downgrade_refuses_an_unprotected_removal_outside_the_update() {
+    let (line, probe, commit) = GUARDED[2];
+    let (err, commands) = run(config_from_file(), line, probe, &["pkg-a", "libbar"]).await;
+    assert!(
+        err.contains("package(s) libbar that are not among the update's packages"),
+        "{err}"
+    );
+    assert!(err.contains("--allow-removal"), "{err}");
+    assert!(
+        !commands
+            .iter()
+            .any(|c| c.contains(commit) && !c.contains("--dry-run")),
+        "the transaction ran: {commands:?}"
+    );
 }

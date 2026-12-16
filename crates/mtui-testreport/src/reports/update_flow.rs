@@ -1980,8 +1980,9 @@ async fn narrow_to_installed(
 /// downgrade has dispatched a command (`None` when no RRID is available).
 ///
 /// Unless `allow_removal`, each host first resolves its downgrade with one dry
-/// run of all its packages, as for [`perform_install`]; the per-package
-/// downgrades on a non-transactional host are judged by that combined dry run.
+/// run of all its packages, as for [`perform_install`], which also refuses any
+/// removal outside `packages`; the per-package downgrades on a
+/// non-transactional host are judged by that combined dry run.
 pub async fn perform_downgrade(
     targets: &mut HostsGroup,
     report: &dyn SetRepo,
@@ -17781,6 +17782,39 @@ mod tests {
         }
     }
 
+    /// Catches a transactional downgrade dispatched although its dry run
+    /// removes an unprotected package the update does not ship.
+    #[tokio::test]
+    async fn a_transactional_downgrade_refuses_a_removal_outside_the_update() {
+        let base = chain_base_output(true);
+        let probe = transactional_downgrade_probe();
+        let removes = dry_run_removing(&["docker"]);
+        for product in TRANSACTIONAL_PRODUCTS {
+            let (res, h, _) = downgrade_pkg_a(
+                product,
+                &[(CHAIN_BASE_PROBE, &base, 0), (&probe, &removes, 0)],
+            )
+            .await;
+            let err = res.expect_err("the dry run removes docker");
+            assert_eq!(err.host.as_deref(), Some("h1"), "{product:?}: {err:?}");
+            assert!(
+                err.reason.contains("package(s) docker that are not"),
+                "{err:?}"
+            );
+            assert!(
+                position(&h, &probe).is_some(),
+                "{product:?}: {:?}",
+                h.commands()
+            );
+            assert_eq!(
+                position(&h, &transactional_downgrade()),
+                None,
+                "{product:?}"
+            );
+            assert!(!rebooted(&h), "{product:?}: {:?}", h.fired_commands());
+        }
+    }
+
     #[tokio::test]
     async fn a_transactional_downgrade_off_its_chain_base_runs_unchecked_and_says_why() {
         let differs = chain_base_output(false);
@@ -18265,6 +18299,55 @@ mod tests {
         };
         assert!(!downgraded(&h1), "{:?}", h1.commands());
         assert!(downgraded(&h2), "{:?}", h2.commands());
+    }
+
+    /// Catches a downgrade dispatched on a host whose dry run removes an
+    /// unprotected package the update does not ship, or one refused for
+    /// removing a package it does ship.
+    #[tokio::test]
+    async fn downgrade_refuses_a_host_whose_dry_run_removes_a_package_outside_the_update() {
+        let probe = format!(
+            "zypper -x -n in --dry-run -C --force-resolution --oldpackage -y {}",
+            quote_args(&["pkg-a=1.0-1"])
+        );
+        let versions = "pkg-a = 1.0-1\n";
+        let (t1, h1) = target_answering(
+            "h1",
+            &probe,
+            &dry_run_removing(&["docker", "container-selinux"]),
+            0,
+            versions,
+        );
+        let (t2, h2) = target_answering("h2", &probe, &dry_run_removing(&["pkg-b"]), 0, versions);
+        let mut group = HostsGroup::new(vec![t1, t2], false);
+        let mut diagnostics = Vec::new();
+
+        let err = super::perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned(), "pkg-b".to_owned()],
+            None,
+            false,
+            &mut diagnostics,
+        )
+        .await
+        .expect_err("h1 was refused");
+
+        assert_eq!(err.host.as_deref(), Some("h1"), "{err:?}");
+        assert!(
+            err.reason
+                .contains("package(s) docker, container-selinux that are not"),
+            "{err:?}"
+        );
+        assert!(err.reason.contains("--allow-removal"), "{err:?}");
+        let downgraded = |h: &MockConnection| {
+            h.commands()
+                .iter()
+                .any(|c| c.contains("&& zypper -n in -C --force-resolution --oldpackage"))
+        };
+        assert!(!downgraded(&h1), "{:?}", h1.commands());
+        assert!(downgraded(&h2), "{:?}", h2.commands());
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
 
     const PREPARE_PROBE: &str = "zypper -x -n in --dry-run -y -l pkg-a";

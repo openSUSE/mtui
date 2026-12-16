@@ -79,9 +79,12 @@ pub(crate) fn dry_run(
             Role::Prepare => Some(DryRun::on_chain_base(format!(
                 "{DRY_RUN_IN_NO_REFRESH} -y -l{force} $packages"
             ))),
-            Role::Downgrade => Some(DryRun::on_chain_base(format!(
-                "{DRY_RUN_IN_NO_REFRESH} --force-resolution --oldpackage -y $packages"
-            ))),
+            Role::Downgrade => Some(
+                DryRun::on_chain_base(format!(
+                    "{DRY_RUN_IN_NO_REFRESH} --force-resolution --oldpackage -y $packages"
+                ))
+                .refusing_unrequested(),
+            ),
             Role::Update => None,
         },
         Family::Zypper if release != "11" => {
@@ -90,7 +93,12 @@ pub(crate) fn dry_run(
                 Role::Uninstall => format!("{DRY_RUN_RM} $packages"),
                 Role::Prepare => format!("{DRY_RUN_IN} -y -l{force} $packages"),
                 Role::Downgrade => {
-                    format!("{DRY_RUN_IN} -C --force-resolution --oldpackage -y $packages")
+                    return Some(
+                        DryRun::new(format!(
+                            "{DRY_RUN_IN} -C --force-resolution --oldpackage -y $packages"
+                        ))
+                        .refusing_unrequested(),
+                    );
                 }
                 Role::Update => return None,
             };
@@ -128,11 +136,17 @@ mod tests {
             command(Role::Prepare, "15", false, false).as_deref(),
             Some("zypper -x -n in --dry-run -y -l $packages")
         );
-        assert!(
-            command(Role::Downgrade, "15", false, false)
-                .unwrap()
-                .contains("-C --force-resolution --oldpackage")
-        );
+        for force in [false, true] {
+            assert_eq!(
+                dry_run(Role::Downgrade, "15", false, force),
+                Some(
+                    DryRun::new(
+                        "zypper -x -n in --dry-run -C --force-resolution --oldpackage -y $packages"
+                    )
+                    .refusing_unrequested()
+                )
+            );
+        }
     }
 
     #[test]
@@ -174,10 +188,13 @@ mod tests {
             for force in [false, true] {
                 assert_eq!(
                     dry_run(Role::Downgrade, release, true, force),
-                    Some(DryRun::on_chain_base(
-                        "zypper -x -n --no-refresh in --dry-run --force-resolution \
-                         --oldpackage -y $packages"
-                    ))
+                    Some(
+                        DryRun::on_chain_base(
+                            "zypper -x -n --no-refresh in --dry-run --force-resolution \
+                             --oldpackage -y $packages"
+                        )
+                        .refusing_unrequested()
+                    )
                 );
             }
         }

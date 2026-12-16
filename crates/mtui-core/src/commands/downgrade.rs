@@ -44,7 +44,15 @@ impl Command for Downgrade {
     }
 
     fn configure(&self, cmd: clap::Command) -> clap::Command {
-        add_allow_unassigned_arg(add_allow_removal_arg(add_hosts_arg(cmd)))
+        add_allow_unassigned_arg(add_allow_removal_arg(add_hosts_arg(cmd))).mut_arg(
+            "allow_removal",
+            |arg| {
+                arg.help(
+                    "commit the rollback even when its dry run would remove a package outside \
+                     the update's package list or a protected one, or cannot be read",
+                )
+            },
+        )
     }
 
     fn complete(&self, session: &Session, text: &str, line: &str) -> Vec<String> {

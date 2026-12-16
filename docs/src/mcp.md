@@ -960,7 +960,9 @@ and nothing is written there.
   host's transaction with a dry run first and fail by name a host where it
   would remove a protected package the call did not name, or where the dry run
   fails (a `104` "not found" dry run is not a failure; see [Removal
-  guard](concepts.md#removal-guard)); other removals come
+  guard](concepts.md#removal-guard)); `downgrade` also fails a host where it
+  would remove any package outside the update's package list, while
+  `install`, `uninstall` and `prepare` only report those. Other removals come
   back as `<host>: the transaction also removes …`. `update` does the same in
   both its prepares: a host its first prepare refuses is left out of the patch,
   its reason comes back once as `<host>: its prepare was refused: …` however

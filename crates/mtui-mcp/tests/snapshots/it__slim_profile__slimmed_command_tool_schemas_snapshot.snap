@@ -332,7 +332,7 @@ expression: pretty
         },
         "allow_removal": {
           "default": false,
-          "description": "commit the transaction even when its dry run would remove a protected package (kernel, systemd, glibc, rpm, zypper, openssh, grub2, ...) or cannot be read",
+          "description": "commit the rollback even when its dry run would remove a package outside the update's package list or a protected one, or cannot be read",
           "type": "boolean"
         },
         "allow_unassigned": {

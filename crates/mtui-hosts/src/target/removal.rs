@@ -29,8 +29,9 @@ use super::operation::OperationGroup;
 /// Matched exactly: their siblings (`kernel-default-devel`, `glibc-locale`,
 /// `systemd-doc`) are routinely removed as dependants and are not needed to
 /// boot, reach or repair the host. The list covers the kernel flavours, the
-/// base system, the boot chain, the package and snapshot stack, and the
-/// network, SSH and `sudo` access.
+/// base system, the boot chain, the package and snapshot stack, the
+/// SELinux policy store, without which every later rpm transaction fails on an
+/// enforcing host, and the network, SSH and `sudo` access.
 const PROTECTED: &[&str] = &[
     "NetworkManager",
     "aaa_base",
@@ -56,6 +57,8 @@ const PROTECTED: &[&str] = &[
     "pam",
     "rpm",
     "rpm-ndb",
+    "selinux-policy",
+    "selinux-policy-targeted",
     "shim",
     "snapper",
     "sudo",
@@ -220,12 +223,38 @@ pub fn judge_dry_run(
     ))
 }
 
+/// Refuses `removed` when it holds a package not in `requested`.
+///
+/// # Errors
+///
+/// Returns the refusal reason naming each such package.
+pub fn refuse_unrequested(
+    removed: Vec<String>,
+    requested: &[String],
+) -> Result<Vec<String>, String> {
+    let unrequested: Vec<&str> = removed
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !requested.iter().any(|r| r == name))
+        .collect();
+    if unrequested.is_empty() {
+        return Ok(removed);
+    }
+    Err(format!(
+        "the rollback would remove package(s) {} that are not among the update's packages \
+         (all removals: {})",
+        unrequested.join(", "),
+        removed.join(", ")
+    ))
+}
+
 /// A host's dry run as the removal guard runs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DryRun {
     command: String,
     gate: Gate,
     cached_metadata: bool,
+    refuse_unrequested: bool,
 }
 
 /// The check a host passes before its dry run is run and judged.
@@ -269,6 +298,7 @@ impl DryRun {
             command: command.into(),
             gate: Gate::None,
             cached_metadata: false,
+            refuse_unrequested: false,
         }
     }
 
@@ -284,6 +314,7 @@ impl DryRun {
             command: command.into(),
             gate: Gate::DefaultSnapshot,
             cached_metadata: false,
+            refuse_unrequested: false,
         }
     }
 
@@ -298,6 +329,7 @@ impl DryRun {
             command: command.into(),
             gate: Gate::ChainBase,
             cached_metadata: false,
+            refuse_unrequested: false,
         }
     }
 
@@ -309,6 +341,18 @@ impl DryRun {
     pub fn against_cached_metadata(self) -> Self {
         Self {
             cached_metadata: true,
+            ..self
+        }
+    }
+
+    /// This dry run refusing every removal of a package the command was not
+    /// asked to change, for a rollback: it only puts back older versions of
+    /// what an update shipped, so any other removal is the solver working
+    /// around a conflict, not a dependant.
+    #[must_use]
+    pub fn refusing_unrequested(self) -> Self {
+        Self {
+            refuse_unrequested: true,
             ..self
         }
     }
@@ -326,6 +370,7 @@ impl DryRun {
             command: self.command.replace("$packages", packages),
             gate: self.gate,
             cached_metadata: self.cached_metadata,
+            refuse_unrequested: self.refuse_unrequested,
         }
     }
 }
@@ -588,10 +633,18 @@ pub async fn probe_removals(
                 unchecked.insert(host, why);
                 continue;
             }
-            let verdict = output.map_or_else(
-                || Err("no dry-run output was recorded".to_owned()),
-                |o| judge_dry_run(o.exitcode, &o.stdout, requested, extra),
-            );
+            let verdict = output
+                .map_or_else(
+                    || Err("no dry-run output was recorded".to_owned()),
+                    |o| judge_dry_run(o.exitcode, &o.stdout, requested, extra),
+                )
+                .and_then(|removed| {
+                    if probe.refuse_unrequested {
+                        refuse_unrequested(removed, requested)
+                    } else {
+                        Ok(removed)
+                    }
+                });
             match &verdict {
                 Ok(removed) if !removed.is_empty() => {
                     tracing::info!(host = %host, removes = %removed.join(", "), "dry run");
@@ -764,6 +817,43 @@ mod tests {
         ] {
             assert!(!is_protected(name), "{name}");
         }
+    }
+
+    /// Catches `selinux-policy` or `selinux-policy-targeted` dropped from [`PROTECTED`].
+    #[test]
+    fn the_selinux_policy_store_is_protected_exactly() {
+        for name in ["selinux-policy", "selinux-policy-targeted"] {
+            assert!(is_protected(name), "{name}");
+        }
+        for name in ["selinux-policy-devel", "container-selinux"] {
+            assert!(!is_protected(name), "{name}");
+        }
+    }
+
+    /// Catches [`refuse_unrequested`] passing a removal nobody asked for,
+    /// matching names by prefix, or refusing one of the requested packages.
+    #[test]
+    fn a_rollback_refuses_only_the_removals_it_was_not_asked_for() {
+        let requested = strs(&["cockpit-ws", "cockpit"]);
+        assert_eq!(
+            refuse_unrequested(strs(&["cockpit"]), &requested),
+            Ok(strs(&["cockpit"]))
+        );
+        assert!(refuse_unrequested(strs(&["cockpit-podman"]), &requested).is_err());
+        assert_eq!(refuse_unrequested(Vec::new(), &requested), Ok(Vec::new()));
+        let reason = refuse_unrequested(
+            strs(&["cockpit", "container-selinux", "docker"]),
+            &requested,
+        )
+        .unwrap_err();
+        assert!(
+            reason.contains("package(s) container-selinux, docker that are not"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("(all removals: cockpit, container-selinux, docker)"),
+            "{reason}"
+        );
     }
 
     #[test]
