@@ -1279,8 +1279,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - Document-backed report links in `list_metadata`, `commit`, and OBS
   approve/decline comments use the document viewer; legacy report links and PI
-  review comments retain their respective text-log views. Build checks URLs
-  trim trailing slashes from the configured reports base URL (#1120).
+  review comments retain their respective text-log views. Testreport and Build
+  checks URLs trim trailing slashes from the configured reports base URL (#1120).
 - `report_check` no longer reads a script run after `sh -c "cd DIR"` from
   `DIR`: a `cd` inside `sh -c`/`bash -c` ends with that script, and a
   `sudo cd` or `env cd` leaves the directory unknown.

@@ -1437,6 +1437,13 @@ mod tests {
                 .1,
             "https://qam.suse.de/testreports/SUSE:Maintenance:1:1/build_checks"
         );
+        assert_eq!(
+            rows.iter()
+                .find(|(label, _)| label == "Testreport")
+                .unwrap()
+                .1,
+            "https://qam.suse.de/testreports/SUSE:Maintenance:1:1/log"
+        );
     }
 
     #[test]
