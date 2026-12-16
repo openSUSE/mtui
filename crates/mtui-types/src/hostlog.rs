@@ -41,6 +41,70 @@ pub struct CommandLog {
     /// When the producer dispatched the command, by this machine's clock;
     /// `None` when nothing stamped it (a disabled host's placeholder, a fixture).
     pub started: Option<SystemTime>,
+    /// The file `put` sent, when the entry records an upload.
+    pub upload: Option<Upload>,
+}
+
+/// Uploads larger than this are not recorded.
+pub const UPLOAD_RECORD_LIMIT: usize = 8 * 1024 * 1024;
+/// Text uploads up to this size keep their content.
+pub const UPLOAD_CONTENT_LIMIT: usize = 256 * 1024;
+
+/// What a recorded upload keeps of the bytes sent.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum UploadContent {
+    /// UTF-8 text, as sent.
+    Text(String),
+    /// Not UTF-8, or a control character other than tab and newline.
+    Binary,
+    /// Text over [`UPLOAD_CONTENT_LIMIT`].
+    TooLarge,
+    /// Text holding a URL with credentials, which no log keeps.
+    Credentials,
+}
+
+/// One file `put` sent to a host.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Upload {
+    /// The remote path written.
+    pub path: String,
+    /// Bytes sent.
+    pub size: u64,
+    /// Lower-case hex SHA-256 of the bytes sent.
+    pub sha256: String,
+    pub content: UploadContent,
+}
+
+impl Upload {
+    /// The record of sending `bytes` to `path`; `None` past
+    /// [`UPLOAD_RECORD_LIMIT`].
+    #[must_use]
+    pub fn of(path: &str, bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > UPLOAD_RECORD_LIMIT {
+            return None;
+        }
+        let content = match std::str::from_utf8(bytes) {
+            Ok(text)
+                if text
+                    .chars()
+                    .any(|c| c.is_control() && c != '\t' && c != '\n') =>
+            {
+                UploadContent::Binary
+            }
+            Ok(text) if text.len() > UPLOAD_CONTENT_LIMIT => UploadContent::TooLarge,
+            Ok(text) if text.contains("://") && sanitize_urls_in_text(text) != text => {
+                UploadContent::Credentials
+            }
+            Ok(text) => UploadContent::Text(text.to_owned()),
+            Err(_) => UploadContent::Binary,
+        };
+        Some(Self {
+            path: path.to_owned(),
+            size: bytes.len() as u64,
+            sha256: crate::digest::sha256_hex(bytes),
+            content,
+        })
+    }
 }
 
 impl CommandLog {
@@ -64,7 +128,23 @@ impl CommandLog {
             truncated: false,
             timed_out: false,
             started: None,
+            upload: None,
         }
+    }
+
+    /// The entry recording `upload`: `put <path>`, its size and hash as stdout.
+    #[must_use]
+    pub fn uploaded(upload: Upload) -> Self {
+        let unit = if upload.size == 1 { "byte" } else { "bytes" };
+        let mut entry = Self::new(
+            format!("put {}", upload.path),
+            format!("{} {unit}, sha256 {}\n", upload.size, upload.sha256),
+            "",
+            0,
+            0,
+        );
+        entry.upload = Some(upload);
+        entry
     }
 
     /// Sets the [`truncated`](Self::truncated) / [`timed_out`](Self::timed_out)
@@ -223,6 +303,14 @@ impl HostLog {
     #[must_use]
     pub fn first_install(&self) -> Option<FirstInstall> {
         self.first_install
+    }
+
+    /// The recorded uploads to `path`, in log order.
+    pub fn uploads_of<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'a Upload> + 'a {
+        self.entries
+            .iter()
+            .filter_map(|e| e.upload.as_ref())
+            .filter(move |u| u.path == path)
     }
 }
 
@@ -410,6 +498,69 @@ mod tests {
             (c.exitcode, c.runtime, c.truncated, c.timed_out),
             (4, 9, true, true)
         );
+    }
+
+    /// Mutations caught: keeping content past the text limit, recording a
+    /// file past the record limit, keeping binary or credential-bearing
+    /// text, or hashing anything but the bytes given.
+    #[test]
+    fn an_upload_keeps_only_short_plain_text() {
+        let up = Upload::of("/tmp/wd/t.sh", b"#!/bin/sh\necho ok\n").unwrap();
+        assert_eq!(up.path, "/tmp/wd/t.sh");
+        assert_eq!(up.size, 18);
+        assert_eq!(
+            up.sha256,
+            crate::digest::sha256_hex(b"#!/bin/sh\necho ok\n")
+        );
+        assert_eq!(
+            up.content,
+            UploadContent::Text("#!/bin/sh\necho ok\n".into())
+        );
+        let at_limit = "x".repeat(UPLOAD_CONTENT_LIMIT);
+        assert!(matches!(
+            Upload::of("/f", at_limit.as_bytes()).unwrap().content,
+            UploadContent::Text(_)
+        ));
+        let over = "x".repeat(UPLOAD_CONTENT_LIMIT + 1);
+        assert_eq!(
+            Upload::of("/f", over.as_bytes()).unwrap().content,
+            UploadContent::TooLarge
+        );
+        for binary in [&b"\xff\xfe"[..], b"a\0b", b"a\x1b[0m", b"a\r\n"] {
+            assert_eq!(
+                Upload::of("/f", binary).unwrap().content,
+                UploadContent::Binary,
+                "{binary:?}"
+            );
+        }
+        assert_eq!(
+            Upload::of("/f", b"curl https://u:p@example.com/x\n")
+                .unwrap()
+                .content,
+            UploadContent::Credentials
+        );
+        assert!(Upload::of("/f", &vec![b'x'; UPLOAD_RECORD_LIMIT]).is_some());
+        assert!(Upload::of("/f", &vec![b'x'; UPLOAD_RECORD_LIMIT + 1]).is_none());
+    }
+
+    /// Mutations caught: numbering another path's uploads, or reading
+    /// commands as uploads.
+    #[test]
+    fn uploads_of_a_path_are_listed_in_log_order() {
+        let first = Upload::of("/a", b"1").unwrap();
+        let other = Upload::of("/b", b"2").unwrap();
+        let second = Upload::of("/a", b"3").unwrap();
+        let log: HostLog = [
+            CommandLog::uploaded(first.clone()),
+            CommandLog::new("put /a", "", "", 0, 0),
+            CommandLog::uploaded(other),
+            CommandLog::uploaded(second.clone()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(log.uploads_of("/a").collect::<Vec<_>>(), [&first, &second]);
+        assert_eq!(log[0].command, "put /a");
+        assert_eq!(log[0].stdout, format!("1 byte, sha256 {}\n", first.sha256));
     }
 
     #[test]

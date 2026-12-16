@@ -1,7 +1,11 @@
 //! QE policy over issues, stated gaps, openQA claims, scripts and bug ids.
 
-use super::blocks::{Piece, block_header, commands, is_command_line, pieces, typed_command};
+use super::blocks::{
+    Piece, block_header, commands, file_blocks, file_header, is_command_line, pieces,
+    quoted_blocks, typed_command,
+};
 use super::classify::{Simple, basename, parse_commands, sends_stdout};
+use super::evidence::same_host;
 use super::slots::{Slot, not_on_host, scenario_parts};
 use super::{Field, LintPolicy, quote};
 use crate::report_document::check::{Finding, FindingCode};
@@ -739,6 +743,10 @@ pub(super) fn script_rules(
                     }
                 }
                 Piece::Block(body) => {
+                    if let Some((_, path, _)) = body.first().and_then(|l| file_header(l)) {
+                        shown.insert(basename(path).to_owned());
+                        continue;
+                    }
                     let lines: Vec<&str> = if block_header(&body).is_some() {
                         vec![typed_command(body[1])]
                     } else {
@@ -801,6 +809,7 @@ pub(super) fn script_rules(
             }
         }
     }
+    shown.extend(renamed_copies(doc));
     // A reproducer that runs a built program owes its sources, and theirs.
     let mut queue: Vec<(String, String)> = runs
         .iter()
@@ -841,6 +850,34 @@ pub(super) fn script_rules(
             ),
         ));
     }
+}
+
+/// The names of the copies of an uploaded file: a quoted `sha256sum` on the
+/// host a file block shows prints the block's hash for them.
+fn renamed_copies(doc: &ReportDocument) -> Vec<String> {
+    let files = file_blocks(doc);
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for b in quoted_blocks(doc) {
+        if b.command().split_whitespace().next().map(basename) != Some("sha256sum") {
+            continue;
+        }
+        for line in b.body.lines().skip(2) {
+            let Some((hash, name)) = line.split_once(' ') else {
+                continue;
+            };
+            let name = name.strip_prefix([' ', '*']).unwrap_or(name);
+            if files
+                .iter()
+                .any(|f| f.sha256 == hash && same_host(&f.host, &b.host))
+            {
+                out.push(basename(name).to_owned());
+            }
+        }
+    }
+    out
 }
 
 /// Trackers whose ids are numbers.
@@ -900,6 +937,8 @@ mod tests {
     use super::*;
     use crate::report_document::lint::testkit::*;
 
+    /// Mutation caught: reading an uploaded file's `$` lines as commands run
+    /// makes its repeated line a before and after pair.
     #[test]
     fn a_fixed_security_bug_needs_a_before_and_after_run_or_a_blocker() {
         let pointer = "/issues/bsc#1234567/comment".to_owned();
@@ -908,6 +947,12 @@ mod tests {
             pipeline_issue("Verified the fix."),
             pipeline_issue(&format!("After:\n{}", run("examplepkg --check", 2))),
             pipeline_issue("Blocker: no reproducer environment."),
+            pipeline_issue(&file_block(
+                "h2",
+                "/tmp/check.sh",
+                1,
+                "$ examplepkg --check\n$ examplepkg --check\n",
+            )),
         ];
         for v in &tripped {
             assert_eq!(
@@ -1530,6 +1575,47 @@ mod tests {
         );
         let elsewhere = block("h2", 1, "sh ./repro.sh", "ok\n", 0);
         assert_eq!(codes(&with_regression_line(&elsewhere)), []);
+    }
+
+    /// Mutations caught: not reading a file block as showing its path, or
+    /// reading a script its content runs as one that must be shown.
+    #[test]
+    fn a_file_block_shows_the_uploaded_script() {
+        let ran = block("h2", 1, "sh /tmp/repro.sh", "ok\n", 0);
+        let shown = file_block("h2", "/tmp/repro.sh", 1, "echo ok\n$ sh /tmp/inner.sh\n");
+        assert_eq!(
+            codes(&with_regression_line(&format!("{shown}\n\n{ran}"))),
+            []
+        );
+        let other = file_block("h2", "/tmp/other.sh", 1, "echo ok\n");
+        assert_eq!(
+            codes(&with_regression_line(&format!("{other}\n\n{ran}"))),
+            [(FindingCode::UnshownScript, REGRESSION.to_owned())]
+        );
+    }
+
+    /// Mutations caught: accepting a copy whose `sha256sum` prints another
+    /// hash, or one printed on another host.
+    #[test]
+    fn a_file_block_shows_a_renamed_copy_with_the_same_hash() {
+        let content = "echo ok\n";
+        let sha = crate::digest::sha256_hex(content.as_bytes());
+        let shown = file_block("h2", "/tmp/repro.sh", 1, content);
+        let ran = block("h2", 3, "sh /tmp/copy.sh", "ok\n", 0);
+        let summed = |host: &str, hash: &str| {
+            block(
+                host,
+                2,
+                "sha256sum /tmp/copy.sh",
+                &format!("{hash}  /tmp/copy.sh\n"),
+                0,
+            )
+        };
+        let text = |sum: String| with_regression_line(&format!("{shown}\n\n{sum}\n\n{ran}"));
+        assert_eq!(codes(&text(summed("h2", &sha))), []);
+        let unshown = [(FindingCode::UnshownScript, REGRESSION.to_owned())];
+        assert_eq!(codes(&text(summed("h2", &"0".repeat(64)))), unshown);
+        assert_eq!(codes(&text(summed("h3", &sha))), unshown);
     }
 
     /// Mutations caught: not reading a heredoc's target as shown, reading

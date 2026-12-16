@@ -801,7 +801,9 @@ A payload above `[mcp] max_input_bytes` is refused outright: truncating an
 upload would corrupt it. Any host failure fails the call with the host named.
 Pass `hosts` (a list of connected hostnames) to write to a subset; unknown or
 disabled names refuse the call before anything is written, and the reply lists
-only the hosts written.
+only the hosts written. Each host written records the upload in its command
+log, so a report can quote it with `{{file:}}` (see
+[Quoting the command log](#quoting-the-command-log)).
 
 `put` neither takes nor checks the operation lock (`/var/lock/mtui.lock`): it
 writes to a host even when another owner holds that host's lock, because an
@@ -1395,6 +1397,17 @@ and nothing is written there.
   `log-mismatch` error saying it was changed after mtui wrote it, and the
   local comparison adds no second error for it. The reply says how many
   blocks were not compared and why, and never reads that as clean.
+  A block a `{{file:}}` reference wrote (first line
+  `<host> (file:<host>:<path>:upload=<k>)`) is a `file-mismatch` **error**
+  on either copy when its seal does not match its text, when it carries no
+  seal (mtui seals every file block it writes), when its content does not
+  have the sha256 and size its footer states, or when a sealed block has
+  lost that header line; on the `local` copy also when the host's logs
+  record upload `<k>` of `<path>` with another sha256. On the `local` copy a
+  sealed block whose upload none of its host's logs records is a
+  `log-unverified` warning; on the `server` copy it is judged by its seal
+  alone. A file block is never
+  `unreferenced-evidence`, and its content is not read as commands run.
   `fix-evidence-one-build` (a warning, local copy only) reads which build
   each compared block ran on: mtui records in each host's log where its
   `update` ran the patch and where a `downgrade`, the update's rollback
@@ -1724,7 +1737,10 @@ and nothing is written there.
   `aarch64-linux-gnu-gcc`, is not recognised), with no quoted `cat` of a
   file of that name, no quoted `cat` heredoc writing a file of that name on
   its stdout (`cat > /tmp/x.sh <<EOF`, `>|` or glued operators too), no
-  fenced listing under a line naming it and no reproducer of that basename
+  fenced listing under a line naming it, no `{{file:}}` block of a path of
+  that name, no `{{file:}}` block whose sha256 a quoted `sha256sum` on the
+  same host prints for a file of that name (a renamed copy of the upload),
+  and no reproducer of that basename
   attached with `report_artifact_put`), `secret-in-text` (best effort, so a
   secret in another form
   goes unseen: a `password`, `passwd`, `secret`, `token`, `api_key`,
@@ -2055,6 +2071,33 @@ each cut host resumes at with `-t`/`--offset`. Narrow a large log with
   together exceed `[mcp] max_input_bytes` (trim the entry). A placeholder a
   write adds is never written through.
 - Only string values are expanded; booleans and numbers are kept as given.
+
+`put` (and the MCP `put` tool) records each upload it sent in the host's
+command log: an entry `put <remote path>` whose output is the size and
+sha256 of the bytes sent, numbered like any other. The content is kept when
+the file is UTF-8 text of at most 256 KiB with no control character other
+than tab and newline and no `scheme://` URL with credentials; a file over
+8 MiB is not recorded at all. Heredocs a `run` command writes are not
+recorded: `{{log:}}` already quotes them. A file reference quotes an upload:
+
+```
+{{file:h1:/tmp/mtui/repro.sh}}            the last upload of that path to h1
+{{file:h1:/tmp/mtui/repro.sh:upload=1}}   the first one
+```
+
+- It becomes a fenced `text` block: `<host> (file:<host>:<path>:upload=<k>)`,
+  the content as sent, and a closing `[sha256 <hex>, <n> bytes, seal <hex>]`
+  line (`, no newline at end` before the seal when the content has none),
+  the seal made as for a log block.
+- Hosts resolve as for `{{log:}}`, and the uploads are counted per path in
+  that host's log from 1. The write is refused, naming the reason, for a
+  path not uploaded to that host in the session, an `upload=` past the
+  last upload, an upload whose content was not kept (not text, over
+  256 KiB, or holding a URL with credentials), content holding `{{log:` or
+  `{{file:`, a path holding whitespace or braces, which no reference can
+  name, or a malformed reference (the path must be absolute). A C0 control
+  character other than tab, newline and carriage return in the path is
+  shown as `\xNN` in the block's first line.
 
 ### `report_sections` (read-only)
 

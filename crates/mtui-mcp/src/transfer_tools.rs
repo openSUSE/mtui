@@ -1666,6 +1666,41 @@ mod tests {
         }
     }
 
+    /// The in-band upload is recorded where `{{file:}}` reads it. Mutation
+    /// caught: the MCP path not recording the bytes it sent.
+    #[tokio::test]
+    async fn put_records_the_upload_for_a_file_reference() {
+        let (session, tmp) = session_with(|_| {});
+        load_with_targets(
+            &session,
+            &tmp,
+            RRID,
+            vec![enabled("h1", MockConnection::new("h1"))],
+        )
+        .await;
+        let v = call(
+            &session,
+            "put",
+            json!({ "filename": "t.sh", "content": "echo ok\n" }),
+        )
+        .await
+        .unwrap();
+        let remote = v["remote"].as_str().unwrap();
+        let guard = session.session().lock().await;
+        let block = guard
+            .expand_log_refs(
+                RRID,
+                "/comment",
+                json!(format!("{{{{file:h1:{remote}}}}}")),
+                0,
+            )
+            .unwrap();
+        assert!(
+            block.as_str().unwrap().contains("\necho ok\n[sha256 "),
+            "{block}"
+        );
+    }
+
     #[tokio::test]
     async fn put_b64_roundtrip() {
         let payload = vec![0u8, 159, 146, 150];

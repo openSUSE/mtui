@@ -52,7 +52,10 @@ pub fn sealed(unsealed_body: &str) -> String {
 
 /// The footer before its seal clause, when `line` is a sealed footer.
 fn sealed_footer(line: &str) -> Option<(&str, &str)> {
-    if !(line.starts_with("[exit code ") || line.starts_with("[no exit code recorded")) {
+    if !(line.starts_with("[exit code ")
+        || line.starts_with("[no exit code recorded")
+        || line.starts_with(FILE_FOOTER))
+    {
         return None;
     }
     let (head, seal) = line.strip_suffix(']')?.rsplit_once(SEAL_CLAUSE)?;
@@ -85,6 +88,120 @@ pub fn split_seal(body: &str) -> (String, Seal) {
         Seal::Broken
     };
     (unsealed, state)
+}
+
+/// One fenced block a file reference expanded to, as the document holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileBlock {
+    /// The field holding it.
+    pub pointer: String,
+    /// The host its header names.
+    pub host: String,
+    /// The remote path its header names.
+    pub path: String,
+    /// Which upload of `path` to `host` it shows, from 1.
+    pub upload: usize,
+    /// The hash its footer states; empty when the footer is gone.
+    pub sha256: String,
+    /// How the block's seal stands against its text.
+    pub seal: Seal,
+    /// Whether the content shown has the footer's hash and size.
+    pub hash_holds: bool,
+}
+
+const FILE_FOOTER: &str = "[sha256 ";
+const NO_FINAL_NEWLINE: &str = ", no newline at end";
+
+fn bytes_noun(n: usize) -> &'static str {
+    if n == 1 { "byte" } else { "bytes" }
+}
+
+/// The sealed text between the fences of a file block: the header, the
+/// content and a footer with its hash and size.
+#[must_use]
+pub fn file_body(host: &str, path: &str, upload: usize, content: &str, sha256: &str) -> String {
+    let mut body = format!("{host} (file:{host}:{path}:upload={upload})\n{content}");
+    let mut footer = format!(
+        "{FILE_FOOTER}{sha256}, {} {}",
+        content.len(),
+        bytes_noun(content.len())
+    );
+    if !content.is_empty() && !content.ends_with('\n') {
+        body.push('\n');
+        footer.push_str(NO_FINAL_NEWLINE);
+    }
+    body.push_str(&footer);
+    body.push_str("]\n");
+    sealed(&body)
+}
+
+/// The host, path and upload of a `<host> (file:<host>:<path>:upload=<k>)`
+/// header line.
+pub(super) fn file_header(line: &str) -> Option<(&str, &str, usize)> {
+    let (host, rest) = line.split_once(" (file:")?;
+    let (named, upload) = rest.strip_suffix(')')?.rsplit_once(":upload=")?;
+    let path = named.strip_prefix(host)?.strip_prefix(':')?;
+    let positive = !upload.is_empty() && upload.bytes().all(|b| b.is_ascii_digit());
+    let upload: usize = upload.parse().ok().filter(|n| positive && *n > 0)?;
+    (!host.is_empty() && path.starts_with('/')).then_some((host, path, upload))
+}
+
+/// The hash a file block's footer states, and whether its content has that
+/// hash and the stated size.
+fn file_hash(unsealed: &str) -> (String, bool) {
+    let lines: Vec<&str> = unsealed.lines().collect();
+    let Some(footer) = lines
+        .last()
+        .filter(|_| lines.len() >= 2)
+        .and_then(|l| l.strip_prefix(FILE_FOOTER)?.strip_suffix(']'))
+    else {
+        return (String::new(), false);
+    };
+    let (footer, no_final_newline) = match footer.strip_suffix(NO_FINAL_NEWLINE) {
+        Some(f) => (f, true),
+        None => (footer, false),
+    };
+    let Some((sha256, size)) = footer.split_once(", ") else {
+        return (String::new(), false);
+    };
+    let mut content: String = lines[1..lines.len() - 1]
+        .iter()
+        .map(|l| format!("{l}\n"))
+        .collect();
+    if no_final_newline {
+        content.pop();
+    }
+    let holds = sha256_hex(content.as_bytes()) == sha256
+        && size == format!("{} {}", content.len(), bytes_noun(content.len()));
+    (sha256.to_owned(), holds)
+}
+
+/// Every block a file reference wrote, in document order.
+#[must_use]
+pub fn file_blocks(doc: &ReportDocument) -> Vec<FileBlock> {
+    let mut out = Vec::new();
+    for field in fields(doc) {
+        for piece in pieces(&field.text) {
+            if let Piece::Block(body) = piece
+                && let Some((host, path, upload)) = body.first().and_then(|l| file_header(l))
+            {
+                let mut text = body.join("\n");
+                text.push('\n');
+                let (unsealed, seal) = split_seal(&text);
+                let (sha256, hash_holds) = file_hash(&unsealed);
+                out.push(FileBlock {
+                    pointer: field.pointer.clone(),
+                    host: host.to_owned(),
+                    path: path.to_owned(),
+                    upload,
+                    sha256,
+                    seal,
+                    hash_holds,
+                });
+            }
+        }
+    }
+    out
 }
 
 /// How a block that is no run on a reference host opens: the tester's reason
@@ -275,7 +392,7 @@ pub(super) fn commands(text: &str) -> Vec<String> {
         if let Piece::Block(body) = piece {
             if block_header(&body).is_some() {
                 out.push(typed_command(body[1]).to_owned());
-            } else {
+            } else if !body.first().is_some_and(|l| file_header(l).is_some()) {
                 out.extend(
                     body.iter()
                         .filter(|l| is_command_line(l))
@@ -379,6 +496,73 @@ mod tests {
             body.replace(", started 2026-12-12T10:31:07.412Z", ""),
         ] {
             assert_eq!(split_seal(&edited).1, Seal::Broken, "{edited}");
+        }
+    }
+
+    /// Mutations caught: dropping a line or the final-newline clause on the
+    /// way back, sealing without the hash, or reading a re-sealed edit as
+    /// intact.
+    #[test]
+    fn a_file_block_reads_back_its_content_and_hash() {
+        for content in ["#!/bin/sh\necho ok\n", "no newline", "", "```\n$ x\n"] {
+            let sha = crate::digest::sha256_hex(content.as_bytes());
+            let body = file_body("fe80::1", "/tmp/wd/a:b.sh", 2, content, &sha);
+            let mut v = clean();
+            v["comment"] = serde_json::json!(format!("````text\n{body}````"));
+            let doc: ReportDocument = v.to_string().parse().unwrap();
+            let blocks = file_blocks(&doc);
+            assert_eq!(blocks.len(), 1, "{body}");
+            let b = &blocks[0];
+            assert_eq!(
+                (
+                    b.pointer.as_str(),
+                    b.host.as_str(),
+                    b.path.as_str(),
+                    b.upload
+                ),
+                ("/comment", "fe80::1", "/tmp/wd/a:b.sh", 2)
+            );
+            assert_eq!(
+                (b.sha256.as_str(), b.seal, b.hash_holds),
+                (sha.as_str(), Seal::Valid, true)
+            );
+        }
+        let sha = crate::digest::sha256_hex(b"echo ok\n");
+        let body = file_body("h1", "/tmp/t.sh", 1, "echo ok\n", &sha);
+        assert_eq!(
+            body,
+            sealed(&format!(
+                "h1 (file:h1:/tmp/t.sh:upload=1)\necho ok\n[sha256 {sha}, 8 bytes]\n"
+            ))
+        );
+        let read = |body: &str| {
+            let mut v = clean();
+            v["comment"] = serde_json::json!(format!("```text\n{body}```"));
+            let doc: ReportDocument = v.to_string().parse().unwrap();
+            let b = file_blocks(&doc).remove(0);
+            (b.seal, b.hash_holds)
+        };
+        let edited = body.replace("echo ok", "echo no");
+        assert_eq!(read(&edited), (Seal::Broken, false));
+        let resealed = sealed(&split_seal(&edited).0);
+        assert_eq!(read(&resealed), (Seal::Valid, false));
+        assert_eq!(read(&split_seal(&body).0).0, Seal::Absent);
+    }
+
+    #[test]
+    fn a_file_header_names_one_host_twice_an_absolute_path_and_an_upload() {
+        assert_eq!(
+            file_header("h1 (file:h1:/tmp/a b:upload=3)"),
+            Some(("h1", "/tmp/a b", 3))
+        );
+        for line in [
+            "h1 (file:h2:/tmp/a:upload=1)",
+            "h1 (file:h1:tmp/a:upload=1)",
+            "h1 (file:h1:/tmp/a:upload=0)",
+            "h1 (file:h1:/tmp/a)",
+            "h1 (log:h1:1)",
+        ] {
+            assert_eq!(file_header(line), None, "{line}");
         }
     }
 

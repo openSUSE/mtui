@@ -68,7 +68,8 @@ impl ManualExport {
         if let Some(host) = self.results.iter().find(|h| h.hostname == target) {
             for cmd_log in &host.hostlog {
                 let cmd = &cmd_log.command;
-                if (cmd.contains("zypper ") || cmd.contains("transactional-update"))
+                if cmd_log.upload.is_none()
+                    && (cmd.contains("zypper ") || cmd.contains("transactional-update"))
                     && !is_dry_run(cmd)
                 {
                     let head = match cmd_log.started_utc() {
@@ -180,6 +181,17 @@ mod tests {
             .push(CommandLog::new("rpm -q wicked", "wicked-0.6\n", "", 0, 1));
         h.hostlog
             .push(CommandLog::new("cat /var/lock/mtui.lock", "", "", 0, 1));
+        let ex = ManualExport::new(ctx(), vec![h]);
+        let out = ex.host_installog_to_template("h1");
+        assert_eq!(out, ["log from h1:\n", NO_UPDATE_RECORDED]);
+    }
+
+    #[test]
+    fn install_log_leaves_out_an_upload_named_like_an_update() {
+        use mtui_types::hostlog::Upload;
+        let mut h = host(vec![]);
+        let upload = Upload::of("/tmp/mtui/transactional-update-check.sh", b"echo ok\n").unwrap();
+        h.hostlog.push(CommandLog::uploaded(upload));
         let ex = ManualExport::new(ctx(), vec![h]);
         let out = ex.host_installog_to_template("h1");
         assert_eq!(out, ["log from h1:\n", NO_UPDATE_RECORDED]);

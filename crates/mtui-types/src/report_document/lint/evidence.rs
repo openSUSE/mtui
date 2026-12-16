@@ -1,8 +1,8 @@
 //! Rules over the evidence blocks a report quotes and the hosts they name.
 
 use super::blocks::{
-    Piece, QuotedBlock, Seal, block_header, declared_off_log, holds_sealed_footer, is_command_line,
-    pieces, quoted_blocks,
+    Piece, QuotedBlock, Seal, block_header, declared_off_log, file_blocks, file_header,
+    holds_sealed_footer, is_command_line, pieces, quoted_blocks, split_seal,
 };
 use super::classify::{
     ARCHES, Class, Simple, basename, classify, parse_commands, removes_packages, short_flag,
@@ -15,7 +15,7 @@ use crate::report_document::check::{Finding, FindingCode};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// `log-mismatch` for each quoted block whose seal is broken and each sealed
-/// block whose header is gone, then
+/// block whose header is gone, `file-mismatch` likewise for file blocks, then
 /// `unreferenced-evidence`, `run-order` and `borrowed-evidence` per evidence
 /// field.
 pub(super) fn evidence_rules(doc: &ReportDocument, fields: &[Field], out: &mut Vec<Finding>) {
@@ -33,17 +33,59 @@ pub(super) fn evidence_rules(doc: &ReportDocument, fields: &[Field], out: &mut V
             ),
         ));
     }
+    for b in file_blocks(doc) {
+        let why = match b.seal {
+            Seal::Broken => "the block was changed after mtui wrote it (its seal does not match)",
+            Seal::Absent => "it carries no seal, so it was not written by mtui",
+            Seal::Valid if !b.hash_holds => {
+                "its content does not have the sha256 its footer states"
+            }
+            Seal::Valid => continue,
+        };
+        out.push(Finding::new(
+            FindingCode::FileMismatch,
+            b.pointer,
+            format!(
+                "{} {} upload {}: {why}; quote the upload again",
+                b.host, b.path, b.upload
+            ),
+        ));
+    }
     for field in fields {
-        let headless = pieces(&field.text).into_iter().any(|p| {
-            matches!(p, Piece::Block(body) if block_header(&body).is_none()
-                && holds_sealed_footer(body.iter().copied()))
-        });
-        if headless {
+        let mut headless = (false, false);
+        for p in pieces(&field.text) {
+            if let Piece::Block(body) = p
+                && block_header(&body).is_none()
+                && !body.first().is_some_and(|l| file_header(l).is_some())
+                && holds_sealed_footer(body.iter().copied())
+            {
+                let text = body.join("\n");
+                let file = split_seal(&text)
+                    .0
+                    .lines()
+                    .next_back()
+                    .is_some_and(|l| l.starts_with("[sha256 "));
+                if file {
+                    headless.1 = true;
+                } else {
+                    headless.0 = true;
+                }
+            }
+        }
+        if headless.0 {
             out.push(Finding::new(
                 FindingCode::LogMismatch,
                 field.pointer.clone(),
                 "a block mtui sealed has lost its `<host> (log:<host>:<n>)` header, so it was \
                  changed after mtui wrote it; quote the entry again",
+            ));
+        }
+        if headless.1 {
+            out.push(Finding::new(
+                FindingCode::FileMismatch,
+                field.pointer.clone(),
+                "a file block mtui sealed has lost its `<host> (file:<host>:<path>:upload=<k>)` \
+                 header, so it was changed after mtui wrote it; quote the upload again",
             ));
         }
     }
@@ -70,8 +112,9 @@ pub(super) fn evidence_rules(doc: &ReportDocument, fields: &[Field], out: &mut V
                         }
                         *before = (*before).max(entry);
                     }
-                    // A sealed block is judged by its seal, never exempted.
+                    // A sealed or file block is judged by its seal, never exempted.
                     None if holds_sealed_footer(body.iter().copied()) => {}
+                    None if body.first().is_some_and(|l| file_header(l).is_some()) => {}
                     None if declared_off_log(&body) => {}
                     None => {
                         if let Some(line) = body.iter().find(|l| is_command_line(l)) {
@@ -1362,5 +1405,55 @@ mod tests {
                 )]
             );
         }
+    }
+
+    /// Mutations caught: not judging a file block, letting its content read
+    /// as typed evidence, accepting one with no seal, or trusting a seal
+    /// over content that does not have the stated hash.
+    #[test]
+    fn a_file_block_is_judged_by_its_seal_and_hash() {
+        use crate::report_document::lint::{sealed, split_seal};
+        const ISSUE: &str = "/issues/bsc#1234567/comment";
+        let shown = file_block("h2", "/tmp/repro.sh", 1, "$ not run here\necho ok\n");
+        let mut v = clean();
+        v["issues"]["bsc#1234567"]["comment"] = json!(shown.clone());
+        assert_eq!(codes(&v), []);
+        let body = shown
+            .strip_prefix("```text\n")
+            .and_then(|b| b.strip_suffix("```"))
+            .unwrap();
+        let edited = body.replace("echo ok", "echo no");
+        let resealed = sealed(&split_seal(&edited).0);
+        let unsealed = split_seal(body).0;
+        for (block, why) in [
+            (
+                edited,
+                "the block was changed after mtui wrote it (its seal does not match)",
+            ),
+            (
+                resealed,
+                "its content does not have the sha256 its footer states",
+            ),
+            (
+                unsealed,
+                "it carries no seal, so it was not written by mtui",
+            ),
+        ] {
+            v["issues"]["bsc#1234567"]["comment"] = json!(format!("```text\n{block}```"));
+            assert_eq!(
+                codes(&v),
+                [(FindingCode::FileMismatch, ISSUE.to_owned())],
+                "{block}"
+            );
+            assert_eq!(
+                messages(&v),
+                [format!(
+                    "h2 /tmp/repro.sh upload 1: {why}; quote the upload again"
+                )]
+            );
+        }
+        let headless = shown.replacen("h2 (file:h2:/tmp/repro.sh:upload=1)\n", "", 1);
+        v["issues"]["bsc#1234567"]["comment"] = json!(headless);
+        assert_eq!(codes(&v), [(FindingCode::FileMismatch, ISSUE.to_owned())]);
     }
 }
