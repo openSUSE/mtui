@@ -2580,6 +2580,163 @@ mod tests {
         );
     }
 
+    /// A background job whose template scope does not resolve is refused
+    /// before any job is minted; an explicit `all_templates` fan-out is not.
+    /// Kills a refusal after minting, one that skips the ambiguous case, and
+    /// one that also refuses `all_templates`.
+    #[tokio::test]
+    async fn a_background_job_whose_scope_does_not_resolve_is_refused() {
+        let session = McpSession::new(test_config());
+        seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
+        let server = McpServer::new(Arc::new(register_all()), session.clone());
+
+        let response = audited_call(
+            &server,
+            "run",
+            json!({"background": true, "command": ["true"], "template": "SUSE:Maintenance:2:2"}),
+        )
+        .await
+        .expect("a refusal is a result");
+        let text = response_text(&response);
+        assert!(
+            text.contains(
+                "not started: template SUSE:Maintenance:2:2 is not loaded; load it, or pass \
+                 template=<a loaded RRID>"
+            ),
+            "{text}"
+        );
+        assert!(session.job_list().is_empty(), "no job minted");
+
+        {
+            let mut guard = session.session().lock().await;
+            let mut report = ObsReport::new(guard.config.clone());
+            report.base_mut().rrid =
+                Some(RequestReviewID::parse("SUSE:Maintenance:2:2").expect("rrid"));
+            guard.templates.add(Box::new(report));
+        }
+        let response = audited_call(
+            &server,
+            "run",
+            json!({"background": true, "command": ["true"]}),
+        )
+        .await
+        .expect("a refusal is a result");
+        let text = response_text(&response);
+        assert!(
+            text.contains(
+                "not started: several templates are loaded and `run` acts on one template; \
+                 pass template=<RRID>, or all_templates=true for every one"
+            ),
+            "{text}"
+        );
+        assert!(session.job_list().is_empty(), "no job minted");
+
+        audited_call(
+            &server,
+            "run",
+            json!({"background": true, "command": ["true"], "all_templates": true}),
+        )
+        .await
+        .expect("background start answers");
+        assert_eq!(session.job_list().len(), 2, "one job per template");
+    }
+
+    /// A command that fans out on its own starts one job per loaded template
+    /// in the background. Kills the ambiguity refusal applied to every command.
+    #[tokio::test]
+    async fn a_background_fanout_command_is_not_refused_while_several_are_loaded() {
+        let session = McpSession::new(test_config());
+        seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
+        {
+            let mut guard = session.session().lock().await;
+            let mut report = ObsReport::new(guard.config.clone());
+            report.base_mut().rrid =
+                Some(RequestReviewID::parse("SUSE:Maintenance:2:2").expect("rrid"));
+            guard.templates.add(Box::new(report));
+        }
+        let server = McpServer::new(Arc::new(register_all()), session.clone());
+
+        let response = audited_call(&server, "check_hosts", json!({"background": true}))
+            .await
+            .expect("background start answers");
+        let text = response_text(&response);
+        assert!(!text.contains("not started"), "{text}");
+        assert_eq!(session.job_list().len(), 2, "one job per template: {text}");
+    }
+
+    /// `regenerate` lands on the canonical session, so the unresolved-scope
+    /// refusal skips it: its job starts and fails at dispatch. Kills dropping
+    /// the canonical-session exemption.
+    #[tokio::test]
+    async fn a_background_regenerate_of_an_unloaded_template_starts_and_fails() {
+        let session = McpSession::new(test_config());
+        seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
+        let server = McpServer::new(Arc::new(register_all()), session.clone());
+
+        let response = audited_call(
+            &server,
+            "regenerate",
+            json!({"background": true, "template": "SUSE:Maintenance:2:2"}),
+        )
+        .await
+        .expect("background start answers");
+        let text = response_text(&response);
+        let jobs = session.job_list();
+        assert_eq!(jobs.len(), 1, "{text}");
+        let err = session
+            .job_result_wait(&jobs[0].id, std::time::Duration::from_secs(10))
+            .await
+            .expect_err("the job fails at dispatch");
+        assert!(
+            err.stderr
+                .contains("Template not loaded: SUSE:Maintenance:2:2"),
+            "{err:?}"
+        );
+    }
+
+    /// A `session busy` refusal times a holding job from when it took the
+    /// gate. Kills timing it from when its request was filed.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_refusal_names_how_long_the_job_has_held_the_session() {
+        let session = McpSession::new(test_config());
+        seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
+        let registry = registry_with(Probe::forever("park_probe").session_level());
+        let held = session.exclusive_lock().await.expect("the gate is free");
+        let ids = session
+            .start_jobs(Arc::clone(&registry), "park_probe", Vec::new())
+            .await
+            .expect("start_jobs succeeds");
+        let state_is = |state: &str| {
+            session.lock_view().as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|r| r["job"] == ids[0].as_str() && r["state"] == state)
+            })
+        };
+        while !state_is("waiting_gate") {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(std::time::Duration::from_secs(300)).await;
+        drop(held);
+        while !state_is("holding") {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(std::time::Duration::from_secs(697)).await;
+        let server = McpServer::new(registry, session.clone());
+
+        let response = audited_call(&server, "regenerate", json!({"template": AUDIT_RRID}))
+            .await
+            .expect("a refusal is a result");
+        let text = response_text(&response);
+        assert!(
+            text.contains(&format!(
+                "session busy: background jobs hold the session: park_probe (job {}, holding 697s)",
+                ids[0]
+            )),
+            "{text}"
+        );
+        session.job_cancel(&ids[0]).await.expect("cancel answers");
+    }
+
     /// A background dispatch on one template is not a fan-out: `mint_jobs`
     /// mints one id, so the stamped path runs with one key. Kills a
     /// hard-coded `fanout` on that path.

@@ -132,6 +132,8 @@ struct Claim {
     phase: Phase,
     started: Instant,
     started_ms: u64,
+    /// When it took the registry gate; `None` while it does not hold it.
+    held: Option<Instant>,
     /// Its wait is already added to the caller's `queued`.
     counted: bool,
 }
@@ -174,7 +176,8 @@ impl Claim {
         extra.push(format!(
             "{} {}s",
             self.phase.as_str(),
-            now.saturating_duration_since(self.started).as_secs()
+            now.saturating_duration_since(self.held.unwrap_or(self.started))
+                .as_secs()
         ));
         let _ = write!(out, " ({})", extra.join(", "));
         out
@@ -208,6 +211,7 @@ impl LockBoard {
                 phase: Phase::WaitingResolve,
                 started: Instant::now(),
                 started_ms: crate::audit::now_millis(),
+                held: None,
                 counted: false,
             },
         );
@@ -320,6 +324,11 @@ impl Ticket {
             c.phase = phase;
             if phase == Phase::Holding {
                 c.count_queued();
+            }
+            if !c.holds_gate() {
+                c.held = None;
+            } else if c.held.is_none() {
+                c.held = Some(Instant::now());
             }
             if phase == Phase::WaitingResolve {
                 c.gate = None;
@@ -487,6 +496,41 @@ mod tests {
         assert_eq!(board.template_holders("A", None), None);
     }
 
+    /// Kills: a holder timed from its filing, from `Holding` only, and a
+    /// hold time kept across a retry.
+    #[tokio::test(start_paused = true)]
+    async fn a_holder_is_timed_from_when_it_took_the_gate() {
+        let board = LockBoard::default();
+        let job = board.open(
+            Caller {
+                tool: "run".to_owned(),
+                job: Some("7".to_owned()),
+                ..Default::default()
+            },
+            Some("S:M:1:1"),
+            GateMode::Shared,
+        );
+        tokio::time::advance(Duration::from_secs(300)).await;
+        job.advance(Phase::WaitingSession);
+        tokio::time::advance(Duration::from_secs(90)).await;
+        job.advance(Phase::Holding);
+        tokio::time::advance(Duration::from_secs(607)).await;
+        assert_eq!(
+            board.job_holders(u64::MAX).as_deref(),
+            Some("run (S:M:1:1, job 7, holding 697s)")
+        );
+
+        job.advance(Phase::WaitingResolve);
+        job.retarget(Some("S:M:1:1"), GateMode::Shared);
+        tokio::time::advance(Duration::from_secs(50)).await;
+        job.advance(Phase::Holding);
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(
+            board.job_holders(u64::MAX).as_deref(),
+            Some("run (S:M:1:1, job 7, holding 5s)")
+        );
+    }
+
     #[test]
     fn a_caller_outside_any_scope_is_unnamed_and_takes_the_fallback_name() {
         assert!(Caller::current().tool.is_empty());
@@ -574,6 +618,32 @@ mod tests {
             "{named}"
         );
         drop(held);
+    }
+
+    /// Kills capping at the limit itself (`and 0 more`) or one past it.
+    #[test]
+    fn exactly_five_holders_are_all_named() {
+        for (count, tail) in [
+            (HOLDERS_LISTED, None),
+            (HOLDERS_LISTED + 1, Some(" and 1 more")),
+        ] {
+            let board = LockBoard::default();
+            let held: Vec<Ticket> = (0..count)
+                .map(|i| {
+                    let t = board.open(Caller::tool(&format!("run{i}")), None, GateMode::Shared);
+                    t.advance(Phase::Holding);
+                    t
+                })
+                .collect();
+            let waiter = board.open(Caller::tool("unload"), None, GateMode::Exclusive);
+            let named = waiter.holders(Phase::WaitingGate);
+            assert!(named.contains("run4 ("), "{named}");
+            match tail {
+                None => assert!(!named.contains(" more"), "{named}"),
+                Some(tail) => assert!(named.ends_with(tail), "{named}"),
+            }
+            drop(held);
+        }
     }
 
     #[test]

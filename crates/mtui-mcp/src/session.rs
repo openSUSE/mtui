@@ -750,6 +750,28 @@ fn call_scope(registry: &Registry, session: &Session, name: &str, argv: &[String
     }
 }
 
+/// Why `argv`, which parses, names no loaded template to run on.
+fn unresolved_scope(command: &dyn Command, session: &Session, argv: &[String]) -> Option<String> {
+    let matches = command_parser(command).try_get_matches_from(argv).ok()?;
+    command.invocation_scope(&matches).ok()?;
+    if resolve_command_templates(command, session, argv) != ResolvedTemplates::Unresolved {
+        return None;
+    }
+    Some(
+        match matches.try_get_one::<String>("template").ok().flatten() {
+            Some(raw) => format!(
+                "template {} is not loaded; load it, or pass template=<a loaded RRID>",
+                canonical_template_name(raw)
+            ),
+            None => format!(
+                "several templates are loaded and `{}` acts on one template; pass template=<RRID>, \
+                 or all_templates=true for every one",
+                command.name()
+            ),
+        },
+    )
+}
+
 /// The scope a job ran under, for its terminal record: the one its dispatch
 /// resolved under its lock, or none if it never got that far.
 fn ran_scope(dispatched: &ScopeSlot) -> CallScope {
@@ -2691,6 +2713,37 @@ impl McpSession {
         }
         let session = self.session.lock().await;
         call_scope(registry, &session, name, argv)
+    }
+
+    /// [`resolve_call_scope`](Self::resolve_call_scope) for a background job.
+    ///
+    /// # Errors
+    ///
+    /// Refuses, minting no job, a job whose template scope does not resolve:
+    /// its dispatch would fail at once, or behind another job's `session busy`.
+    pub(crate) async fn background_scope(
+        &self,
+        registry: &Registry,
+        name: &str,
+        argv: &[String],
+    ) -> Result<CallScope, McpCommandError> {
+        let Some(command) = registry
+            .get(name)
+            .filter(|command| addresses_template(command.as_ref()))
+        else {
+            return Ok(CallScope::None);
+        };
+        let session = self.session.lock().await;
+        if !command.requires_canonical_session(argv)
+            && let Some(why) = unresolved_scope(command.as_ref(), &session, argv)
+        {
+            return Err(McpCommandError {
+                stdout: String::new(),
+                stderr: format!("not started: {why}"),
+                exit_code: 1,
+            });
+        }
+        Ok(call_scope(registry, &session, name, argv))
     }
 
     /// Reject a spawn of `n` new jobs when it would breach the active cap.

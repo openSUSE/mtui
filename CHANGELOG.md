@@ -694,6 +694,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- MCP: a background job whose template does not resolve is refused with
+  `not started: …`, naming the fix, and no job id. Before, it started a job
+  that failed at once, or that reported `session busy` when another
+  background job held the session. This covers a named template that is not
+  loaded, and no template named while several are loaded for a tool that
+  never fans out on its own (`run`, `update`, `install`, `set_repo`,
+  `add_host`, …; a plain `check_hosts` still starts one job per template).
+  `all_templates=true`, `regenerate` and foreground calls are unchanged.
+- MCP: a `session busy` refusal now times each holder from when it took the
+  session, not from when it asked for it, so `holding 697s` is how long a job
+  has held the session.
 - `remove_host` and `unload` compare each enabled host's packages with
   those it held at connect before disconnecting it, and print
   `warning: HOST: packages changed since mtui connected it: added N, removed N,

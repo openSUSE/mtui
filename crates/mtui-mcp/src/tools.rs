@@ -361,11 +361,16 @@ pub(crate) async fn dispatch_tool(
 
     if background {
         // The scope the jobs are minted with is the one the call records.
-        let scope = session
-            .resolve_call_scope(registry, route.command, &argv)
-            .await;
-        return match session.mint_jobs(Arc::clone(registry), route.command, argv, scope.clone()) {
-            Ok(job_ids) => {
+        let minted = session
+            .background_scope(registry, route.command, &argv)
+            .await
+            .and_then(|scope| {
+                session
+                    .mint_jobs(Arc::clone(registry), route.command, argv, scope.clone())
+                    .map(|ids| (ids, scope))
+            });
+        return match minted {
+            Ok((job_ids, scope)) => {
                 let reply = started_jobs_reply(route.command, &job_ids);
                 ToolDispatch {
                     outcome: ToolOutcome::Completed(Ok(reply)),

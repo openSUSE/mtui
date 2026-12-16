@@ -438,8 +438,35 @@ end.
   for. Under a steady stream of overlapping calls it may therefore never get
   its turn; retry it when the session is quieter.
 - A background `run`, `update` or `downgrade` holds the gate for its whole
-  run, so an exclusive call refuses at once while one runs, naming the job:
-  wait for it (`job_status`) or stop it with `job_cancel`, then retry.
+  run, so an exclusive call refuses at once while one runs, naming the job
+  and how long it has held the session, as in `session busy: background jobs
+  hold the session: update (<RRID>, job <id>, holding 697s)`: wait for it
+  (`job_status`) or stop it with `job_cancel`, then retry.
+- A `held by: …` or job list in a refusal names each call by its tool, then
+  its RRID and job id when it has them, its state and a time in whole
+  seconds: how long it has held the session, or for a call still waiting, how
+  long it has waited. At most five are named, then `and N more`.
+- A background job whose template does not resolve is refused when it is
+  called, and no job id is minted. Such a job would fail at once anyway;
+  refusing it up front returns the real error synchronously, where a job
+  minted while another background job holds the session would instead get
+  `session busy: background jobs hold the session: …`. It is refused with
+  `not started: template <RRID> is not loaded; …` when the template it names
+  is not loaded (or its load failed), and with ``not started: several
+  templates are loaded and `<tool>` acts on one template; …`` when it names
+  none, several are loaded and the call does not fan out on its own: a tool that [never
+  implicitly fans out](#multiple-templates-scoping-and-fan-out) (`run`,
+  `update`, `downgrade`, `prepare`, `install`, `uninstall`, `set_repo`,
+  `reboot`, `add_host`, `request_review`), `check_hosts` with `json=true`, or
+  any tool given `all_templates=false`. A plain `check_hosts` fans out
+  instead, one job per template. Pass `template=` a loaded RRID, or
+  `all_templates=true`, which is not refused. This is not a `session busy`
+  refusal: the same call is refused again until the template is loaded.
+  `regenerate` is not checked, since it always runs on the whole session: its
+  job starts and fails with `Template not loaded: <RRID>`. Foreground calls
+  are not checked either. With nothing loaded, a background job still starts
+  and runs on the hosts added with `add_host`, holding the session
+  exclusively while it runs.
 - `unload`, `load_template`, `regenerate`, `checkout`, `approve` and `reject`
   on a template another call holds are refused with `template busy: <RRID>`,
   naming the holder when the lock view knows it. Their check for uncommitted
