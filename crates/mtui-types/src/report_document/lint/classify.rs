@@ -25,6 +25,12 @@ pub(super) struct Simple {
     /// Its redirections, each operator (such as `>`, `2>&` or `<<`) with
     /// its target unquoted.
     pub(super) redirections: Vec<(String, String)>,
+    /// Whether a `sudo` or `env` before it was dropped.
+    pub(super) prefixed: bool,
+    /// How many `sh -c` scripts begin with it.
+    pub(super) opens: usize,
+    /// How many `sh -c` scripts end with it.
+    pub(super) closes: usize,
 }
 
 impl Simple {
@@ -47,15 +53,24 @@ pub(super) fn parse_commands(line: &str) -> Vec<Simple> {
         .into_iter()
         .flat_map(|(part, piped)| {
             let (words, redirections) = words_and_redirections(part);
+            let mut prefixed = false;
             let words: Vec<String> = words
                 .into_iter()
-                .skip_while(|w| w == "sudo" || w == "env" || is_assignment(w))
+                .skip_while(|w| {
+                    let wrapper = w == "sudo" || w == "env";
+                    prefixed |= wrapper;
+                    wrapper || is_assignment(w)
+                })
                 .collect();
             match shell_script(&words) {
                 Some(script) => {
                     let mut inner = parse_commands(script);
+                    if let Some(first) = inner.first_mut() {
+                        first.opens += 1;
+                    }
                     if let Some(last) = inner.last_mut() {
                         last.piped = piped;
+                        last.closes += 1;
                     }
                     inner
                 }
@@ -63,6 +78,9 @@ pub(super) fn parse_commands(line: &str) -> Vec<Simple> {
                     words,
                     piped,
                     redirections,
+                    prefixed,
+                    opens: 0,
+                    closes: 0,
                 }],
             }
         })

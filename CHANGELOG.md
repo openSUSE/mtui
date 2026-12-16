@@ -1157,6 +1157,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- `report_check` no longer reads a script run after `sh -c "cd DIR"` from
+  `DIR`: a `cd` inside `sh -c`/`bash -c` ends with that script, and a
+  `sudo cd` or `env cd` leaves the directory unknown.
 - TeReGen's report schema now carries an optional `statistics` section, and
   mtui accepts it as its own: loading a report no longer logs schema drift
   for it, and `cargo xtask schema-check` passes. A server whose schema lacks
