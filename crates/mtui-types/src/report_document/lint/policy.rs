@@ -568,22 +568,29 @@ fn resolve(cwd: Option<&str>, word: &str) -> Option<String> {
 
 /// The simple commands of `line`, each with the directory a plain
 /// `cd <dir>` before it in the line left it in; any other `cd` leaves it
-/// unknown.
+/// unknown, and a `cd` inside `sh -c` ends with the script.
 fn with_cwd(line: &str) -> Vec<(Simple, Option<String>)> {
     let mut cwd: Option<String> = None;
+    let mut outer = Vec::new();
     let mut piped = false;
     let mut out = Vec::new();
     for command in parse_commands(line) {
+        outer.extend(std::iter::repeat_n(cwd.clone(), command.opens));
         let in_pipeline = piped || command.piped;
         piped = command.piped;
         // A pipeline runs its `cd` in a subshell.
         if command.words[0] == "cd" && !in_pipeline {
             cwd = match &command.words[1..] {
-                [dir] if !dir.starts_with('-') && !expands(dir) => resolve(cwd.as_deref(), dir),
+                [dir] if !command.prefixed && !dir.starts_with('-') && !expands(dir) => {
+                    resolve(cwd.as_deref(), dir)
+                }
                 _ => None,
             };
         }
         let at = cwd.clone();
+        for _ in 0..command.closes {
+            cwd = outer.pop().flatten();
+        }
         out.push((command, at));
     }
     out
@@ -1999,6 +2006,54 @@ mod tests {
                 )],
                 "{cmd}"
             );
+        }
+    }
+
+    /// A `cd` inside `sh -c` ends with the script. Mutation caught: dropping
+    /// the script boundary, which reads the outer `./r.sh` from `/tmp/x`.
+    #[test]
+    fn a_cd_inside_sh_c_does_not_leak_into_the_outer_line() {
+        for cmd in [
+            "sh -c \"cd /tmp/x\"; ./r.sh",
+            "bash -lc 'cd /tmp/x' && ./r.sh",
+            "sh -c \"bash -c 'cd /tmp/x'; cd /tmp/y\"; ./r.sh",
+        ] {
+            let v = with_regression_line(&block("h2", 1, cmd, "ok\n", 0));
+            assert_eq!(codes(&v), [], "{cmd}");
+        }
+        for (cmd, path) in [
+            ("cd /tmp/y; sh -c \"cd /tmp/x\"; ./r.sh", "/tmp/y/r.sh"),
+            (
+                "cd /tmp/y; sh -c \"bash -c 'cd /tmp/z'; ./r.sh\"",
+                "/tmp/y/r.sh",
+            ),
+            ("sh -c \"cd /tmp/x; ./r.sh\"", "/tmp/x/r.sh"),
+            ("sh -c \"cd /tmp; sh -c 'cd x; ./r.sh'\"", "/tmp/x/r.sh"),
+        ] {
+            let v = with_regression_line(&block("h2", 1, cmd, "ok\n", 0));
+            assert_eq!(
+                messages(&v),
+                [format!(
+                    "runs {path}, whose source the report does not show: quote a `cat` of it, \
+                     list it under a line naming it, or attach it with report_artifact_put"
+                )],
+                "{cmd}"
+            );
+        }
+    }
+
+    /// A `sudo cd` or `env cd` changes no directory the line can rely on.
+    /// Mutation caught: stripping the prefix and reading it as a plain `cd`.
+    #[test]
+    fn a_sudo_or_env_cd_leaves_the_directory_unknown() {
+        for cmd in [
+            "sudo cd /tmp/x; ./r.sh",
+            "env cd /tmp/x && ./r.sh",
+            "cd /tmp/y; sudo cd /tmp/x; ./r.sh",
+            "cd /tmp/y; env FOO=1 cd /tmp/x; ./r.sh",
+        ] {
+            let v = with_regression_line(&block("h2", 1, cmd, "ok\n", 0));
+            assert_eq!(codes(&v), [], "{cmd}");
         }
     }
 

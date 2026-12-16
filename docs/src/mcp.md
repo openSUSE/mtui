@@ -1655,8 +1655,9 @@ and nothing is written there.
   compiles, as its own; a relative
   output, source, script or path-like command word (`./repro.sh`) is read
   against a `cd <dir>` earlier in the same command line, `sh -c` scripts
-  included, and is not judged with no `cd` before it or after any other
-  (`cd`, `cd -` or another option, a directory the shell expands, or a
+  included (a `cd` inside one ends with that script), and is not judged
+  with no `cd` before it or after any other (`cd`, `cd -` or another
+  option, `sudo cd` or `env cd`, a directory the shell expands, or a
   relative one with no directory known), a `cd` in a pipeline changing
   nothing, nor when the
   word itself expands (`~`, `$`, a backtick, a glob or brace), while such an
