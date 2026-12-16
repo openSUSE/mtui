@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use mtui_core::commands::support::one_line;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::util::lock_unpoisoned;
@@ -136,6 +137,9 @@ struct Claim {
     held: Option<Instant>,
     /// Its wait is already added to the caller's `queued`.
     counted: bool,
+    /// Shared, it holds back for exclusive requests filed before it; a
+    /// release is exempt, so it never strands a host lock behind them.
+    yields: bool,
 }
 
 impl Claim {
@@ -153,6 +157,11 @@ impl Claim {
     /// Holds its template's lock: taken before the gate, so from `WaitingGate` on.
     fn holds_template(&self) -> bool {
         self.gate == Some(GateMode::Shared) && self.phase != Phase::WaitingTemplate
+    }
+
+    /// Waits for the registry gate in exclusive mode.
+    fn waits_exclusive(&self) -> bool {
+        self.gate == Some(GateMode::Exclusive) && self.phase == Phase::WaitingGate
     }
 
     /// Holds the registry gate (shared or exclusive).
@@ -189,6 +198,8 @@ impl Claim {
 pub(crate) struct LockBoard {
     claims: Arc<StdMutex<BTreeMap<u64, Claim>>>,
     next: Arc<AtomicU64>,
+    /// Notified on every ticket drop, for [`yield_to_exclusive`](Self::yield_to_exclusive).
+    changed: Arc<Notify>,
 }
 
 impl LockBoard {
@@ -213,6 +224,7 @@ impl LockBoard {
                 started_ms: crate::audit::now_millis(),
                 held: None,
                 counted: false,
+                yields: true,
             },
         );
         Ticket {
@@ -243,8 +255,52 @@ impl LockBoard {
         )
     }
 
+    /// The exclusive requests waiting for the gate, oldest first.
+    pub(crate) fn waiting_exclusive(&self) -> Value {
+        let now = Instant::now();
+        let claims = lock_unpoisoned(&self.claims);
+        Value::Array(
+            claims
+                .values()
+                .filter(|c| c.waits_exclusive())
+                .map(|c| {
+                    json!({
+                        "tool": one_line(&c.caller.tool, Some(NAME_LIMIT)),
+                        "rrid": c.rrid.as_deref().map(|r| one_line(r, Some(NAME_LIMIT))),
+                        "job": c.caller.job.as_deref().map(|j| one_line(j, Some(NAME_LIMIT))),
+                        "waited_s": now.saturating_duration_since(c.started).as_secs(),
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    /// Waits while an exclusive request filed before claim `own` waits for
+    /// the gate, for at most [`GATE_EXCLUSIVE_WAIT`].
+    pub(crate) async fn yield_to_exclusive(&self, own: u64) {
+        let yielded = async {
+            loop {
+                let changed = self.changed.notified();
+                let ahead = exclusive_ahead(&lock_unpoisoned(&self.claims), own)
+                    .next()
+                    .is_some();
+                if !ahead {
+                    return;
+                }
+                changed.await;
+            }
+        };
+        let _ = tokio::time::timeout(GATE_EXCLUSIVE_WAIT, yielded).await;
+    }
+
     /// The holders a request in `phase` on `rrid` waits behind, described.
     fn holders(&self, own: u64, phase: Phase, rrid: Option<&str>) -> String {
+        if phase == Phase::WaitingGate {
+            let claims = lock_unpoisoned(&self.claims);
+            if let Some(ahead) = describe(exclusive_ahead(&claims, own)) {
+                return format!("the exclusive calls it lets go first: {ahead}");
+            }
+        }
         self.describe_holding(own, |c| {
             if phase == Phase::WaitingTemplate {
                 c.holds_template() && c.rrid.as_deref() == rrid
@@ -281,26 +337,45 @@ impl LockBoard {
     /// The claims other than `own` that `keep` selects, described and
     /// capped at [`HOLDERS_LISTED`], or `None` when there are none.
     fn describe_holding(&self, own: u64, keep: impl Fn(&Claim) -> bool) -> Option<String> {
-        let now = Instant::now();
         let claims = lock_unpoisoned(&self.claims);
-        let named: Vec<String> = claims
-            .iter()
-            .filter(|(id, c)| **id != own && keep(c))
-            .map(|(_, c)| c.describe(now))
-            .collect();
-        match named.len() {
-            0 => None,
-            n if n > HOLDERS_LISTED => Some(format!(
-                "{} and {} more",
-                named[..HOLDERS_LISTED].join("; "),
-                n - HOLDERS_LISTED
-            )),
-            _ => Some(named.join("; ")),
-        }
+        describe(
+            claims
+                .iter()
+                .filter(|(id, c)| **id != own && keep(c))
+                .map(|(_, c)| c),
+        )
     }
 
     fn with<R>(&self, id: u64, f: impl FnOnce(&mut Claim) -> R) -> Option<R> {
         lock_unpoisoned(&self.claims).get_mut(&id).map(f)
+    }
+}
+
+/// The exclusive requests filed before claim `own` and still waiting for
+/// the gate, when `own` is a shared request that yields to them.
+fn exclusive_ahead(claims: &BTreeMap<u64, Claim>, own: u64) -> impl Iterator<Item = &Claim> {
+    let yields = claims
+        .get(&own)
+        .is_some_and(|c| c.yields && c.gate == Some(GateMode::Shared));
+    claims
+        .range(..own)
+        .map(|(_, c)| c)
+        .filter(move |c| yields && c.waits_exclusive())
+}
+
+/// `claims` described and capped at [`HOLDERS_LISTED`], or `None` when
+/// there are none.
+fn describe<'a>(claims: impl Iterator<Item = &'a Claim>) -> Option<String> {
+    let now = Instant::now();
+    let named: Vec<String> = claims.map(|c| c.describe(now)).collect();
+    match named.len() {
+        0 => None,
+        n if n > HOLDERS_LISTED => Some(format!(
+            "{} and {} more",
+            named[..HOLDERS_LISTED].join("; "),
+            n - HOLDERS_LISTED
+        )),
+        _ => Some(named.join("; ")),
     }
 }
 
@@ -315,6 +390,11 @@ impl Ticket {
     /// This request's id on its board.
     pub(crate) fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Exempts the request from yielding to waiting exclusive requests.
+    pub(crate) fn never_yield(&self) {
+        self.board.with(self.id, |c| c.yields = false);
     }
 
     /// Records that the request moved on to `phase`; back to resolving drops
@@ -389,6 +469,7 @@ impl Drop for Ticket {
         if let Some(mut claim) = lock_unpoisoned(&self.board.claims).remove(&self.id) {
             claim.count_queued();
         }
+        self.board.changed.notify_waiters();
     }
 }
 
@@ -414,6 +495,65 @@ mod tests {
         assert_eq!(board.view()[0]["tool"], "run");
         drop(ticket);
         assert_eq!(board.view(), json!([]));
+    }
+
+    /// While a shared request yields, its holders text names the exclusive
+    /// request it lets go first, not the gate holders. Kills: the yield not
+    /// named, a release or an exclusive request named as yielding, and a
+    /// later exclusive request counted as ahead.
+    #[test]
+    fn a_yielding_request_names_the_exclusive_request_it_lets_go_first() {
+        let board = LockBoard::default();
+        let holder = board.open(Caller::tool("run"), Some("S:M:1:1"), GateMode::Shared);
+        holder.advance(Phase::Holding);
+        let unload = board.open(Caller::tool("unload"), None, GateMode::Exclusive);
+        let shared = board.open(Caller::tool("list_hosts"), None, GateMode::Shared);
+        let release = board.open(Caller::tool("job_cancel"), None, GateMode::Shared);
+        release.never_yield();
+        let setter = board.open(Caller::tool("set_timeout"), None, GateMode::Exclusive);
+
+        let yielding = shared.holders(Phase::WaitingGate);
+        assert!(
+            yielding.starts_with("the exclusive calls it lets go first: unload ("),
+            "{yielding}"
+        );
+        assert!(!yielding.contains("set_timeout"), "{yielding}");
+        for ticket in [&release, &setter] {
+            let text = ticket.holders(Phase::WaitingGate);
+            assert!(text.starts_with("run ("), "{text}");
+        }
+        drop(unload);
+        assert!(shared.holders(Phase::WaitingGate).starts_with("run ("));
+    }
+
+    /// Kills: `waiting_exclusive` leaving out the job a waiter runs for.
+    #[test]
+    fn waiting_exclusive_names_the_job() {
+        let board = LockBoard::default();
+        let job = Caller {
+            tool: "unload".to_owned(),
+            job: Some("7".to_owned()),
+            ..Default::default()
+        };
+        let _t = board.open(job, None, GateMode::Exclusive);
+        assert_eq!(board.waiting_exclusive()[0]["job"], "7");
+    }
+
+    #[test]
+    fn waiting_exclusive_caps_an_over_long_tool_rrid_and_job() {
+        let board = LockBoard::default();
+        let long = "x".repeat(NAME_LIMIT * 3);
+        let caller = Caller {
+            tool: long.clone(),
+            job: Some(long.clone()),
+            ..Default::default()
+        };
+        let t = board.open(caller, Some(&long), GateMode::Exclusive);
+        t.advance(Phase::WaitingGate);
+        let view = board.waiting_exclusive();
+        for key in ["tool", "rrid", "job"] {
+            assert_eq!(view[0][key], one_line(&long, Some(NAME_LIMIT)), "{key}");
+        }
     }
 
     #[tokio::test]

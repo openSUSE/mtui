@@ -273,7 +273,8 @@ The three lifecycle tools are always part of the `core` profile.
   server restarted, see [Instance ids](#instance-ids)), the session's `kind`
   (`process`, `connection` or `handle`), `transport`, `idle_timeout_s`, `idle_remaining_s`
   (`null` on stdio, where nothing sweeps), the loaded `templates`, the
-  `active` one, `jobs_running`, `locks` and `faults`. `templates` and `active` are
+  `active` one, `jobs_running`, `locks`, `waiting_exclusive` and `faults`.
+  `templates` and `active` are
   `null` while an exclusive call holds the session. `locks` lists every call
   holding or waiting on this session's registry gate, a template lock or the
   session itself, oldest first: its `tool`, `rrid` (`null` for a gate-only
@@ -282,6 +283,13 @@ The three lifecycle tools are always part of the `core` profile.
   `waiting_gate`, `waiting_session` or `holding`; a `waiting_resolve` call
   waits for the session to work out which locks it needs, so its `gate` and
   `rrid` are still `null`), `started_ms` (Unix milliseconds) and `elapsed_s`.
+  `waiting_exclusive` lists each exclusive call waiting for the session's
+  registry gate, oldest first: its `tool`, `rrid` (`null` when it acts on no
+  one template), `job` (as in `locks`) and `waited_s`, how long it has
+  waited. A call leaves the list
+  once it holds the gate, is refused or is cancelled; while one is listed,
+  shared calls that arrived after it wait for it (see
+  [Locking](#locking-and-busy-sessions)).
   `faults` lists each template a non-read-only tool panicked on (`rrid`,
   `tool`, `location`; see [A call that panics](#a-call-that-panics)).
   `session_info` waits for none of them, so it answers while the session is
@@ -422,7 +430,9 @@ end.
 
 - `load_template` of a template the session does not hold yet takes that
   template's lock, then the gate shared, so it runs alongside every other
-  call, background jobs included. A running exclusive call holds the whole
+  call, background jobs included; like any shared call, it first waits for an
+  exclusive call that was already waiting when it arrived (below). A running
+  exclusive call holds the whole
   session, so the load waits for it at most 60 seconds and is then refused
   with `session busy: the session stayed held for 60s; held by: …`. The
   template joins the session once TeReGen has sent it, before its hosts
@@ -453,11 +463,21 @@ end.
   holds the session; with document edits not yet committed that reload is
   refused unless `discard_authored` is passed.
 - A call waiting for a busy template holds no gate while it waits.
-- An exclusive call never makes other calls wait for it: while it waits, new
-  calls on the session keep running. It retries for at most 60 seconds and is
-  then refused with `session busy: … held by: …`, naming the calls it waited
-  for. Under a steady stream of overlapping calls it may therefore never get
-  its turn; retry it when the session is quieter.
+- An exclusive call waits for the calls already running on the session to
+  end, for at most 60 seconds, and is then refused with `session busy: …
+  held by: …`, naming the calls it waited for. While it waits, a call that
+  needs the gate shared and arrived after it, background job included, waits
+  too, so the running calls drain and the exclusive call gets its turn. Such
+  a call waits only for exclusive calls that were already waiting when it
+  arrived: at most 60 seconds before they are admitted, then for as long as
+  they hold the gate. It goes on once they have released the gate, are
+  refused or are cancelled. Calls that arrived before the exclusive call are
+  not held back. The release of host locks after an aborted call (see
+  [Cancelling a call](#cancelling-a-foreground-call)) does not yield to a
+  waiting exclusive call itself, but it still waits for a same-template call
+  that holds the template's lock. `session_info` lists the exclusive
+  calls waiting under `waiting_exclusive`; while a call waits for one, the
+  `lock wait over 30s` warning names it.
 - A background `run`, `update` or `downgrade` holds the gate for its whole
   run, so an exclusive call refuses at once while one runs, naming the job
   and how long it has held the session, as in `session busy: background jobs

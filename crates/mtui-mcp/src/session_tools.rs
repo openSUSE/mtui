@@ -62,7 +62,10 @@ pub fn session_tool_descriptors() -> Vec<ToolDescriptor> {
                           sweeps it), loaded `templates`, the `active` one, `jobs_running` \
                           and `locks`: every call holding or waiting on the session's registry \
                           gate, a template lock or the session itself (`tool`, `rrid`, `job`, \
-                          `gate`, `state`, `started_ms`, `elapsed_s`), and `faults`: every \
+                          `gate`, `state`, `started_ms`, `elapsed_s`), `waiting_exclusive`: \
+                          every exclusive call waiting for the gate, which shared calls \
+                          arriving after it wait for (`tool`, `rrid`, `job`, `waited_s`), and \
+                          `faults`: every \
                           template a non-read-only tool panicked on (`rrid`, `tool`, \
                           `location`), which refuses all but read-only tools, `unlock` and \
                           `unload` until it is unloaded or loaded again. Waits for none of them."
@@ -261,6 +264,7 @@ async fn info(session: &Arc<McpSession>) -> Value {
         "jobs_running": jobs_running,
         "locks": session.lock_view(),
         "faults": session.fault_view(),
+        "waiting_exclusive": session.waiting_exclusive_view(),
     })
 }
 
@@ -376,6 +380,7 @@ mod tests {
                 "locks",
                 "templates",
                 "transport",
+                "waiting_exclusive",
             ]
             .into()
         );
@@ -397,6 +402,30 @@ mod tests {
         assert_eq!(info["jobs_running"], 0);
         assert_eq!(info["locks"], json!([]));
         assert_eq!(info["faults"], json!([]));
+        assert_eq!(info["waiting_exclusive"], json!([]));
+    }
+
+    /// Kills: `waiting_exclusive` not read from the session's lock board.
+    #[tokio::test(start_paused = true)]
+    async fn info_lists_a_waiting_exclusive_request() {
+        let session = McpSession::new(Config::default());
+        let _held = session.scoped_lock(Some("SUSE:Maintenance:1:1")).await;
+        let waiter = tokio::spawn({
+            let session = Arc::clone(&session);
+            crate::lock_board::Caller::tool("unload")
+                .scope(async move { session.exclusive_lock().await.map(drop) })
+        });
+        session.await_exclusive_waiter().await;
+        let ctx = SessionToolCtx {
+            session: &session,
+            sessions: None,
+        };
+        let info = dispatch_session_tool(ctx, "session_info", &none())
+            .await
+            .expect("info");
+        assert_eq!(info["waiting_exclusive"][0]["tool"], "unload", "{info}");
+        waiter.abort();
+        let _ = waiter.await;
     }
 
     #[tokio::test]
