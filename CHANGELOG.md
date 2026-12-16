@@ -773,6 +773,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- MCP: an exclusive call (`unload`, a full reload, `regenerate`, the setters,
+  a fan-out) waiting for the session no longer has later calls overtake it:
+  a call that arrives while one waits, a background job included, waits for
+  it to hold and release the session, be refused or be cancelled: at most 60
+  seconds before the exclusive call gets the session, then for as long as it
+  holds it. Calls already running or queued before it are not held back,
+  and the release of host locks after a call is aborted does not yield to a
+  waiting exclusive call itself, but it still waits for a same-template call
+  that holds the template's lock. An exclusive call behind a running
+  background job is still refused at once. `session_info`
+  gains `waiting_exclusive`: each exclusive call waiting for the session, with
+  its `tool`, `rrid`, `job` and `waited_s`.
 - MCP: a background job whose template does not resolve is refused with
   `not started: …`, naming the fix, and no job id. Before, it started a job
   that failed at once, or that reported `session busy` when another

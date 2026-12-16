@@ -43,9 +43,14 @@
 //! session waits that long with it. An exclusive request never queues on the
 //! gate, where it would stall every later call: it polls `try_write` for at
 //! most `GATE_EXCLUSIVE_WAIT` (60 s), refusing at once when a background job
-//! holds the gate. Each request is filed on the session's lock board before it
-//! takes the session mutex to resolve its locks, so `session_info`, which reads
-//! the board without waiting for any lock, lists that wait too.
+//! holds the gate. While it waits, a shared request filed after it holds back
+//! before taking the gate, so the running holders drain and the exclusive
+//! request gets its turn. That wait ends once every exclusive request filed
+//! earlier has held and released the gate, is refused or is dropped, and
+//! after `GATE_EXCLUSIVE_WAIT` at most; the post-abort release never holds
+//! back. Each request is filed on the session's lock board before it takes the
+//! session mutex to resolve its locks, so `session_info`, which reads the
+//! board without waiting for any lock, lists that wait too.
 //!
 //! **Background jobs.** [`start_jobs`](McpSession::start_jobs) backgrounds a slow
 //! `run`/`update`/`downgrade` as one `-T`-scoped job per resolved template,
@@ -1945,22 +1950,26 @@ impl McpSession {
         ))
     }
 
-    /// The registry gate in shared mode. Exclusive requests never queue on it
-    /// (see [`gate_exclusive`](Self::gate_exclusive)), so this waits only for
-    /// an exclusive call that already holds the gate.
+    /// The registry gate in shared mode, once no exclusive request filed
+    /// before `ticket` still waits for it (at once for a release, see
+    /// [`release_lock`](Self::release_lock)). Exclusive requests never queue
+    /// on the gate itself (see [`gate_exclusive`](Self::gate_exclusive)).
     async fn gate_shared(&self, ticket: &Ticket) -> OwnedRwLockReadGuard<()> {
-        ticket
-            .wait(Phase::WaitingGate, Arc::clone(&self.gate).read_owned())
-            .await
+        let shared = async {
+            self.locks.yield_to_exclusive(ticket.id()).await;
+            Arc::clone(&self.gate).read_owned().await
+        };
+        ticket.wait(Phase::WaitingGate, shared).await
     }
 
     /// The registry gate in exclusive mode, polled rather than queued for.
     ///
     /// `tokio`'s `RwLock` is fair, so a queued writer would block every later
-    /// shared caller for as long as it waits. Polling `try_write` with a
-    /// backoff lets shared calls keep flowing; the cost is that a steady stream
-    /// of overlapping calls can keep the exclusive call out until its
-    /// [`GATE_EXCLUSIVE_WAIT`] budget runs out.
+    /// shared caller for as long as the holders before it run, unbounded.
+    /// Polling `try_write` with a backoff keeps the wait to the
+    /// [`GATE_EXCLUSIVE_WAIT`] budget; shared calls filed after this one hold
+    /// back meanwhile ([`gate_shared`](Self::gate_shared)), so the running
+    /// holders can drain.
     ///
     /// # Errors
     ///
@@ -2009,7 +2018,21 @@ impl McpSession {
     /// is canonicalized, so short spellings take the same lock as the full RRID.
     /// Resolve and validate the target report *inside* the body.
     pub async fn scoped_lock(&self, rrid: Option<&str>) -> CommandLock {
-        let mut ticket = self.locks.open_resolving(Caller::current());
+        self.scoped_lock_filed(rrid, self.locks.open_resolving(Caller::current()))
+            .await
+    }
+
+    /// [`scoped_lock`](Self::scoped_lock) for a release, which never yields to
+    /// a waiting exclusive request: its budget is shorter than that wait, so
+    /// yielding would leave the host lock it exists to release held.
+    async fn release_lock(&self, rrid: &str) -> CommandLock {
+        let ticket = self.locks.open_resolving(Caller::current());
+        ticket.never_yield();
+        self.scoped_lock_filed(Some(rrid), ticket).await
+    }
+
+    /// [`scoped_lock`](Self::scoped_lock) for the request `ticket` files.
+    async fn scoped_lock_filed(&self, rrid: Option<&str>, mut ticket: Ticket) -> CommandLock {
         loop {
             let target = ticket
                 .wait(Phase::WaitingResolve, self.scope_key(rrid))
@@ -2088,6 +2111,11 @@ impl McpSession {
     /// The live lock requests, holders and waiters, for `session_info`.
     pub(crate) fn lock_view(&self) -> serde_json::Value {
         self.locks.view()
+    }
+
+    /// The exclusive requests waiting for the gate, for `session_info`.
+    pub(crate) fn waiting_exclusive_view(&self) -> serde_json::Value {
+        self.locks.waiting_exclusive()
     }
 
     /// Quarantines `suspects` after `tool` panicked on them.
@@ -3636,7 +3664,7 @@ impl McpSession {
         // The holds `command_lock` takes, in its order, and only one rrid lock
         // at a time, so this cannot deadlock against a concurrent dispatch.
         let _holds = Caller::current_or("job_cancel")
-            .scope(self.scoped_lock(Some(rrid)))
+            .scope(self.release_lock(rrid))
             .await;
         self.unlock_template_held(rrid).await
     }
@@ -4089,35 +4117,117 @@ mod tests {
         assert!(completes(sess.scoped_lock(Some(RRID_A))).await);
     }
 
-    /// A waiting exclusive call lets later shared calls through, and takes the
-    /// gate once the shared holders drain.
-    #[tokio::test]
-    async fn a_waiting_exclusive_call_lets_later_readers_through() {
+    /// A shared call arriving after a waiting exclusive one queues behind it:
+    /// the exclusive call takes the gate once the running holder drains, and
+    /// the later call only after it. Kills: no yield before the shared gate.
+    #[tokio::test(start_paused = true)]
+    async fn a_shared_call_after_a_waiting_exclusive_one_does_not_overtake_it() {
         let sess = session(Config::default());
         let held = sess.scoped_lock(Some(RRID_A)).await;
-
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
         let writer = tokio::spawn({
             let sess = Arc::clone(&sess);
             async move {
                 let _excl = sess.exclusive_lock().await.expect("exclusive hold");
+                let _ = released.await;
+                tokio::time::Instant::now()
             }
         });
         sess.await_exclusive_waiter().await;
-
-        assert!(
-            completes(sess.scoped_lock(Some(RRID_B))).await,
-            "a later reader waited behind the exclusive call"
-        );
-        assert!(
-            !writer.is_finished(),
-            "the writer waits for the live reader"
-        );
+        let later = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            async move {
+                let _b = sess.scoped_lock(Some(RRID_B)).await;
+                tokio::time::Instant::now()
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(!later.is_finished(), "the later call overtook the writer");
 
         drop(held);
-        tokio::time::timeout(Duration::from_secs(5), writer)
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!later.is_finished(), "the later call ran beside the writer");
+        let freed = tokio::time::Instant::now();
+        release.send(()).expect("the writer holds the gate");
+        let writer_done = writer.await.expect("writer ran");
+        assert_eq!(writer_done, freed);
+        assert_eq!(later.await.expect("later ran"), freed);
+    }
+
+    /// A shared call filed before the exclusive one started waiting is not
+    /// held back by it. Kills: yielding to every waiting exclusive request,
+    /// not only those filed first.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_filed_before_a_waiting_exclusive_one_is_not_held_back() {
+        let sess = session(test_config());
+        seed_one_template(&sess, RRID_B).await;
+        let held = sess.scoped_lock(Some(RRID_A)).await;
+        let b_lock = sess.lock_for(RRID_B).lock_owned().await;
+        let earlier = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            async move {
+                let _b = sess.scoped_lock(Some(RRID_B)).await;
+            }
+        });
+        tokio::task::yield_now().await;
+        let writer = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            async move { sess.exclusive_lock().await.map(drop) }
+        });
+        sess.await_exclusive_waiter().await;
+        drop(b_lock);
+        tokio::time::timeout(Duration::from_secs(1), earlier)
             .await
-            .expect("the writer took the gate once it drained")
-            .expect("writer ran");
+            .expect("the earlier call waited for the exclusive one")
+            .expect("earlier ran");
+        drop(held);
+        writer.await.expect("writer ran").expect("exclusive hold");
+    }
+
+    /// The bound: a shared call queued behind an exclusive one that is refused
+    /// runs the moment the refusal lands, not when its own wait runs out.
+    /// Kills: a refusal (ticket drop) that wakes no queued call.
+    #[tokio::test(start_paused = true)]
+    async fn a_shared_call_behind_a_refused_exclusive_one_runs_at_the_refusal() {
+        let sess = session(Config::default());
+        let _held = sess.scoped_lock(Some(RRID_A)).await;
+        let start = tokio::time::Instant::now();
+        let writer = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            async move { sess.exclusive_lock().await.map(drop) }
+        });
+        sess.await_exclusive_waiter().await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let later = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            async move {
+                let _b = sess.scoped_lock(Some(RRID_B)).await;
+                tokio::time::Instant::now()
+            }
+        });
+        let refused = writer.await.expect("writer ran").expect_err("refused");
+        assert!(
+            refused.stderr.starts_with("session busy"),
+            "{}",
+            refused.stderr
+        );
+        assert_eq!(later.await.expect("later ran") - start, GATE_EXCLUSIVE_WAIT);
+    }
+
+    /// A request filed as a waiting exclusive one that never takes the gate
+    /// nor leaves holds a later shared call back for at most
+    /// `GATE_EXCLUSIVE_WAIT`. Kills: an unbounded yield.
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_exclusive_waiter_holds_a_shared_call_back_at_most_the_budget() {
+        let sess = session(Config::default());
+        let _stale = sess
+            .locks
+            .open(Caller::tool("unload"), None, GateMode::Exclusive);
+        let start = tokio::time::Instant::now();
+        let got =
+            tokio::time::timeout(GATE_EXCLUSIVE_WAIT * 2, sess.scoped_lock(Some(RRID_B))).await;
+        assert!(got.is_ok(), "the shared call never ran");
+        assert_eq!(start.elapsed(), GATE_EXCLUSIVE_WAIT);
     }
 
     /// The exclusive poll backs off from 50 ms to 500 ms: polls fall at
@@ -4161,8 +4271,9 @@ mod tests {
         );
     }
 
-    /// A cancelled queued writer must not leave later readers blocked.
-    #[tokio::test]
+    /// A cancelled waiting writer releases the calls queued behind it at once.
+    /// Kills: a dropped ticket that wakes no queued call.
+    #[tokio::test(start_paused = true)]
     async fn gate_cancelled_writer_does_not_block_readers() {
         let sess = session(Config::default());
         let held = sess.scoped_lock(Some(RRID_A)).await;
@@ -4174,21 +4285,31 @@ mod tests {
             }
         });
         sess.await_exclusive_waiter().await;
+        let later = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            async move {
+                let _b = sess.scoped_lock(Some(RRID_B)).await;
+                tokio::time::Instant::now()
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!later.is_finished(), "the later call overtook the writer");
+        let cancelled = tokio::time::Instant::now();
         writer.abort();
         let _ = writer.await;
 
-        assert!(completes(sess.scoped_lock(Some(RRID_B))).await);
+        assert_eq!(later.await.expect("later ran"), cancelled);
         drop(held);
         assert!(completes(sess.exclusive_lock()).await);
     }
 
     /// The convoy: a long holder of A, a second call queued on A and a waiting
-    /// exclusive call must not delay calls on other templates or session-level
-    /// reads at all; the exclusive call is refused once its budget runs out.
+    /// exclusive call delay calls on other templates and session-level reads
+    /// only until the exclusive call is refused once its budget runs out.
     #[tokio::test(start_paused = true)]
-    async fn a_waiting_exclusive_behind_a_busy_template_does_not_stall_unrelated_calls() {
+    async fn a_waiting_exclusive_behind_a_busy_template_stalls_unrelated_calls_only_until_refused()
+    {
         const RRID_C: &str = "SUSE:Maintenance:3:3";
-        let bound = Duration::from_secs(1);
         let sess = session(test_config());
         for rrid in [RRID_A, RRID_B, RRID_C] {
             seed_one_template(&sess, rrid).await;
@@ -4202,6 +4323,7 @@ mod tests {
             }
         });
         tokio::task::yield_now().await;
+        let start = tokio::time::Instant::now();
         let unload = tokio::spawn({
             let sess = Arc::clone(&sess);
             let registry = Arc::clone(&registry);
@@ -4212,20 +4334,29 @@ mod tests {
         });
         sess.await_exclusive_waiter().await;
 
-        assert!(
-            tokio::time::timeout(bound, sess.scoped_lock(Some(RRID_C)))
-                .await
-                .is_ok(),
-            "a call on an unrelated template stalled behind the queued exclusive call"
-        );
-        assert!(
-            tokio::time::timeout(bound, sess.run_command(&registry, "list_templates", &[]))
-                .await
-                .is_ok(),
-            "list_templates stalled behind the queued exclusive call"
-        );
-        assert!(!unload.is_finished(), "unload is still waiting");
+        let unrelated = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            async move {
+                let _c = sess.scoped_lock(Some(RRID_C)).await;
+                tokio::time::Instant::now()
+            }
+        });
+        let session_level = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            let registry = Arc::clone(&registry);
+            async move {
+                sess.run_command(&registry, "list_templates", &[])
+                    .await
+                    .expect("list_templates");
+                tokio::time::Instant::now()
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!unrelated.is_finished() && !session_level.is_finished());
         let refused = unload.await.expect("unload task").expect_err("refused");
+        for queued in [unrelated, session_level] {
+            assert_eq!(queued.await.expect("ran") - start, GATE_EXCLUSIVE_WAIT);
+        }
         assert!(
             refused
                 .stderr
@@ -4238,6 +4369,261 @@ mod tests {
         same_template
             .await
             .expect("the call on A ran once A was free");
+    }
+
+    /// `waiting_exclusive` lists an exclusive request while it waits for the
+    /// gate and drops it once it is refused, admitted or cancelled. Kills: the
+    /// RRID or wait left out or mis-timed, and a holder still listed.
+    #[tokio::test(start_paused = true)]
+    async fn waiting_exclusive_lists_a_waiter_until_refused_admitted_or_cancelled() {
+        let sess = session(test_config());
+        seed_one_template(&sess, RRID_B).await;
+        let registry = Arc::new(register_all());
+        let held = sess.scoped_lock(Some(RRID_A)).await;
+        assert_eq!(sess.waiting_exclusive_view(), serde_json::json!([]));
+
+        let unload = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            let registry = Arc::clone(&registry);
+            async move {
+                sess.run_command(&registry, "unload", &[RRID_B.to_owned()])
+                    .await
+            }
+        });
+        sess.await_exclusive_waiter().await;
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert_eq!(
+            sess.waiting_exclusive_view(),
+            serde_json::json!([{ "tool": "unload", "rrid": RRID_B, "job": null, "waited_s": 7 }])
+        );
+        unload.await.expect("unload task").expect_err("refused");
+        assert_eq!(sess.waiting_exclusive_view(), serde_json::json!([]));
+
+        let writer = |release: tokio::sync::oneshot::Receiver<()>| {
+            let sess = Arc::clone(&sess);
+            tokio::spawn(Caller::tool("set_timeout").scope(async move {
+                let _excl = sess.exclusive_lock().await.expect("exclusive hold");
+                let _ = release.await;
+            }))
+        };
+        let (release, released) = tokio::sync::oneshot::channel();
+        let admitted = writer(released);
+        sess.await_exclusive_waiter().await;
+        assert_eq!(sess.waiting_exclusive_view()[0]["tool"], "set_timeout");
+        assert_eq!(
+            sess.waiting_exclusive_view()[0]["rrid"],
+            serde_json::Value::Null
+        );
+        drop(held);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            !admitted.is_finished(),
+            "fixture: the writer holds the gate"
+        );
+        assert_eq!(sess.waiting_exclusive_view(), serde_json::json!([]));
+        release.send(()).expect("the writer holds the gate");
+        admitted.await.expect("writer ran");
+
+        let _held = sess.scoped_lock(Some(RRID_A)).await;
+        let (_release, released) = tokio::sync::oneshot::channel();
+        let cancelled = writer(released);
+        sess.await_exclusive_waiter().await;
+        cancelled.abort();
+        let _ = cancelled.await;
+        assert_eq!(sess.waiting_exclusive_view(), serde_json::json!([]));
+    }
+
+    /// A shared call behind two waiting exclusive calls waits for both, not
+    /// only the first to be admitted. Kills: going on after the first wake-up
+    /// instead of checking again for an exclusive call still ahead.
+    #[tokio::test(start_paused = true)]
+    async fn a_shared_call_waits_for_every_exclusive_call_ahead_of_it() {
+        let sess = session(Config::default());
+        let held = sess.scoped_lock(Some(RRID_A)).await;
+        let writer = || {
+            let sess = Arc::clone(&sess);
+            tokio::spawn(async move {
+                let _excl = sess.exclusive_lock().await.expect("exclusive hold");
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                tokio::time::Instant::now()
+            })
+        };
+        let writers = [writer(), writer()];
+        while sess.waiting_exclusive_view().as_array().map(Vec::len) != Some(2) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let later = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            async move {
+                let _b = sess.scoped_lock(Some(RRID_B)).await;
+                tokio::time::Instant::now()
+            }
+        });
+        drop(held);
+        let mut released = Vec::new();
+        for w in writers {
+            released.push(w.await.expect("writer ran"));
+        }
+        released.sort();
+        assert!(
+            released[0] < released[1],
+            "fixture: the writers ran in turn"
+        );
+        assert_eq!(later.await.expect("later ran"), released[1]);
+    }
+
+    /// A shared call whose template changed while it yielded retries with its
+    /// own ticket, so it keeps its place ahead of an exclusive call filed
+    /// after it, and lands on the new template. Kills: the retry filing a new
+    /// ticket, and the scope recheck skipped after the wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_yielding_call_whose_template_changed_retries_in_its_place() {
+        let sess = session(test_config());
+        seed_one_template(&sess, RRID_B).await;
+        seed_one_template(&sess, RRID_A).await;
+        let held = sess.scoped_lock(Some("SUSE:Maintenance:3:3")).await;
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let switcher = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            async move {
+                let _excl = sess.exclusive_lock().await.expect("exclusive hold");
+                sess.session().lock().await.templates.set_active(RRID_B);
+                let _ = released.await;
+            }
+        });
+        sess.await_exclusive_waiter().await;
+        let active = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            async move { sess.scoped_lock(None).await }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!active.is_finished(), "fixture: the call yields");
+        drop(held);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(sess.waiting_exclusive_view(), serde_json::json!([]));
+        let (release_later, later_released) = tokio::sync::oneshot::channel::<()>();
+        let later = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            async move {
+                let _excl = sess.exclusive_lock().await.expect("exclusive hold");
+                let _ = later_released.await;
+            }
+        });
+        sess.await_exclusive_waiter().await;
+        release.send(()).expect("the switcher holds the gate");
+        switcher.await.expect("switcher ran");
+
+        let hold = tokio::time::timeout(Duration::from_secs(1), active)
+            .await
+            .expect("the retry queued behind the later exclusive call")
+            .expect("call ran");
+        let rows = sess.lock_view();
+        assert!(
+            rows.as_array().expect("rows").iter().any(|r| {
+                r["rrid"] == RRID_B && r["gate"] == "shared" && r["state"] == "holding"
+            }),
+            "{rows}"
+        );
+        drop(hold);
+        release_later
+            .send(())
+            .expect("the later call holds the gate");
+        later.await.expect("later ran");
+    }
+
+    /// The dispatch path of the retry above: a command whose resolved template
+    /// changed while it yielded keeps its ticket, so it stays ahead of an
+    /// exclusive call filed after it. Kills: the retry filing a new ticket.
+    #[tokio::test(start_paused = true)]
+    async fn a_yielding_dispatch_whose_template_changed_retries_in_its_place() {
+        let sess = session(test_config());
+        seed_one_template(&sess, RRID_A).await;
+        let registry = Arc::new(register_all());
+        let held = sess.scoped_lock(Some("SUSE:Maintenance:3:3")).await;
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let switcher = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            async move {
+                let _excl = sess.exclusive_lock().await.expect("exclusive hold");
+                seed_one_template(&sess, RRID_B).await;
+                let removed = sess.session().lock().await.templates.remove(RRID_A).await;
+                removed.expect("A unloaded");
+                let _ = released.await;
+            }
+        });
+        sess.await_exclusive_waiter().await;
+        let active = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            let registry = Arc::clone(&registry);
+            async move { sess.command_lock(&registry, "list_hosts", &[]).await }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!active.is_finished(), "fixture: the dispatch yields");
+        drop(held);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(sess.waiting_exclusive_view(), serde_json::json!([]));
+        let (release_later, later_released) = tokio::sync::oneshot::channel::<()>();
+        let later = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            async move {
+                let _excl = sess.exclusive_lock().await.expect("exclusive hold");
+                let _ = later_released.await;
+            }
+        });
+        sess.await_exclusive_waiter().await;
+        release.send(()).expect("the switcher holds the gate");
+        switcher.await.expect("switcher ran");
+
+        let hold = tokio::time::timeout(Duration::from_secs(1), active)
+            .await
+            .expect("the retry queued behind the later exclusive call")
+            .expect("dispatch ran")
+            .expect("its locks were taken");
+        let rows = sess.lock_view();
+        assert!(
+            rows.as_array().expect("rows").iter().any(|r| {
+                r["rrid"] == RRID_B && r["gate"] == "shared" && r["state"] == "holding"
+            }),
+            "{rows}"
+        );
+        drop(hold);
+        release_later
+            .send(())
+            .expect("the later call holds the gate");
+        later.await.expect("later ran");
+    }
+
+    /// While a shared call yields, the slow-wait warning names the exclusive
+    /// call it lets go first. Kills: the warning reading the gate holders.
+    #[tokio::test(start_paused = true)]
+    async fn a_yielding_wait_past_the_threshold_warns_naming_the_exclusive_call() {
+        let sess = session(test_config());
+        let held = Caller::tool("run")
+            .scope(sess.scoped_lock(Some(RRID_A)))
+            .await;
+        let writer = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            async move { Caller::tool("unload").scope(sess.exclusive_lock()).await }
+        });
+        sess.await_exclusive_waiter().await;
+        let ((), logs) = crate::test_log::capture_logs_at(tracing::Level::WARN, async {
+            let waited = tokio::time::timeout(
+                crate::lock_board::LOCK_WAIT_WARN + Duration::from_secs(1),
+                Caller::tool("list_hosts").scope(sess.scoped_lock(Some(RRID_B))),
+            )
+            .await;
+            assert!(waited.is_err(), "the call yields for the whole window");
+        })
+        .await;
+        assert!(
+            logs.contains(
+                "waits for the session's registry gate, held by: the exclusive calls it \
+                 lets go first: unload ("
+            ),
+            "{logs}"
+        );
+        drop(held);
+        drop(writer.await.expect("writer ran").expect("exclusive hold"));
     }
 
     /// A background job holding the gate refuses an exclusive call at once,
@@ -6581,6 +6967,53 @@ mod tests {
             "anti-vacuity: the fallback releases it"
         );
         assert!(!still_locked(&mock));
+    }
+
+    /// The post-abort release does not yield to an exclusive call waiting for
+    /// the gate: that wait outlasts its budget, so the host lock would stay
+    /// held. Kills: the release yielding like an ordinary shared call.
+    #[tokio::test(start_paused = true)]
+    async fn the_post_abort_release_does_not_wait_behind_a_waiting_exclusive_call() {
+        use mtui_hosts::{HostsGroup, Target};
+        use mtui_testreport::{ObsReport, TestReport};
+        use mtui_types::RequestReviewID;
+        use mtui_types::enums::TargetState;
+
+        let mock = MockConnection::new("h1");
+        let mut target =
+            Target::with_connection("h1", TargetState::Enabled, Box::new(mock.clone()));
+        target.lock("").await.expect("operation lock taken");
+        let sess = McpSession::new(Config::default());
+        {
+            let mut guard = sess.session().lock().await;
+            let mut report = ObsReport::new(guard.config.clone());
+            report.base_mut().rrid = Some(RequestReviewID::parse(LOCK_RRID_A).unwrap());
+            report.base_mut().targets = HostsGroup::new(vec![target], false);
+            guard.templates.add(Box::new(report));
+            guard.templates.set_active(LOCK_RRID_A);
+        }
+        let busy = sess.scoped_lock(Some(LOCK_RRID_B)).await;
+        let writer = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            async move { sess.exclusive_lock().await.map(drop) }
+        });
+        sess.await_exclusive_waiter().await;
+
+        let summary = sess
+            .unlock_after_abort(
+                &CallScope::Templates(vec![LOCK_RRID_A.to_owned()]),
+                ABORT_UNLOCK_BUDGET,
+            )
+            .await;
+        assert_eq!(summary.unlocked, ["h1"], "{summary:?}");
+        assert!(summary.unknown.is_empty(), "{summary:?}");
+        assert!(!still_locked(&mock));
+        assert!(
+            !writer.is_finished(),
+            "fixture: the exclusive call still waits"
+        );
+        drop(busy);
+        writer.await.expect("writer ran").expect("exclusive hold");
     }
 
     /// Blocks until `mock` records the exclusive lockfile create. Anti-vacuity
