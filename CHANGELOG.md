@@ -786,6 +786,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   gate, so a background job on another template no longer refuses it; a
   changed copy is reloaded under the exclusive gate as before (#1014).
 
+- `load_template` of an already-loaded update, and `regenerate`'s reload,
+  now refuse like `unload` while an update this session applied, or
+  packages its `prepare` ran for, are not rolled back on one of the loaded
+  report's hosts: the reload closed those hosts and dropped that record, so
+  a later `remove_host` or `unload` no longer refused. The refusal comes
+  before any request and names each such host. `load_template --force`
+  (`force=true`) and `regenerate --force-reload` (`force_reload=true`;
+  `regenerate --force` stays TeReGen's overwrite) reload anyway and still
+  warn; `regenerate --no-wait` does not reload and is never refused.
+  **MCP schema note:** `load_template` gains `force`, `regenerate` gains
+  `force_reload`.
 - `remove_host` and `unload` compare each enabled host's packages with
   those it held at connect before disconnecting it, and print
   `warning: HOST: packages changed since mtui connected it: added N, removed N,

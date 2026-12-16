@@ -13,7 +13,8 @@ use tracing::info;
 use crate::command::{Command, Scope};
 use crate::commands::apicall::teregen_client;
 use crate::commands::support::{
-    discard_saved_copy, document_edits_guard, one_line, require_update, template_completion,
+    discard_saved_copy, document_edits_guard, one_line, reload_update_left_guard, require_update,
+    template_completion,
 };
 use crate::error::{CommandError, CommandResult};
 use crate::session::{LoadStopped, Session};
@@ -36,6 +37,11 @@ use crate::template_scope::canonical_template_name;
 /// [`UpdateKind::Auto`], or [`UpdateKind::Kernel`] with `-k/--kernel`. The
 /// regenerated RRID then becomes the active template unconditionally,
 /// announced in the output when it moves the pointer.
+///
+/// Unless `--force-reload` is passed, a reload of a template is refused before
+/// any request while an update this session applied, or packages its `prepare`
+/// ran for, are still not rolled back on one of its hosts; `--no-wait` never
+/// reloads.
 ///
 /// It names its own target and never fans out ([`Scope::Single`]).
 pub struct Regenerate;
@@ -108,6 +114,15 @@ impl Command for Regenerate {
                 ),
         )
         .arg(
+            Arg::new("force_reload")
+                .long("force-reload")
+                .action(ArgAction::SetTrue)
+                .help(
+                    "reload a loaded template even though an update this session applied, or \
+                     packages its prepare ran for, were not rolled back on one of its hosts",
+                ),
+        )
+        .arg(
             Arg::new("rrid")
                 .value_name("RRID")
                 .help("template to regenerate even if not loaded (default: the loaded template)"),
@@ -121,6 +136,7 @@ impl Command for Regenerate {
             "--no-wait",
             "-k",
             "--discard-authored",
+            "--force-reload",
         ]
         .iter()
         .filter(|f| f.starts_with(text))
@@ -154,6 +170,15 @@ impl Command for Regenerate {
         // only, so it runs before the gate's server read.
         document_edits_guard(session, &rrid_str, discard_authored)?;
         saved_edits_gate(session, &rrid_str, discard_authored)?;
+        if !no_wait {
+            reload_update_left_guard(
+                session,
+                "regenerate",
+                &rrid_str,
+                "force_reload",
+                args.get_flag("force_reload"),
+            )?;
+        }
 
         tester_content_gate(session, &rrid_str, discard_authored).await?;
 
@@ -585,6 +610,7 @@ mod tests {
         out.retain(|c| c.starts_with("--"));
         assert!(out.contains(&"--force".to_owned()));
         assert!(out.contains(&"--no-wait".to_owned()));
+        assert!(out.contains(&"--force-reload".to_owned()));
     }
 
     #[tokio::test]
@@ -901,6 +927,141 @@ mod tests {
 
         // autoconnect=false: the regen-reload grabs no additional pool hosts.
         assert_eq!(session.targets().len(), before);
+    }
+
+    /// `rrid` loaded with `h1`, on which this session's update is (`applied`)
+    /// or is not left, and a teregen that regenerates it and serves it clean.
+    async fn regenerate_over_h1(
+        rrid: &str,
+        applied: bool,
+    ) -> (
+        Session,
+        crate::commands::testkit::Buffer,
+        tempfile::TempDir,
+        MockServer,
+    ) {
+        use crate::commands::testkit::teregen;
+        let server = MockServer::start().await;
+        mount_success(&server, rrid).await;
+        teregen::mount_document(&server, rrid, &teregen::document_json(rrid, "maintenance")).await;
+        teregen::mount_schema(&server).await;
+        let mut h1 = mtui_hosts::Target::with_connection(
+            "h1",
+            mtui_types::enums::TargetState::Enabled,
+            Box::new(mtui_hosts::MockConnection::new("h1")),
+        );
+        if applied {
+            h1.note_update_applied(
+                Some(rrid),
+                &["pkg-a".to_owned()],
+                mtui_hosts::Applied::Confirmed,
+            );
+        }
+        let (mut session, buf) = crate::commands::testkit::session_with_targets(rrid, vec![h1]);
+        let tmp = tempfile::tempdir().unwrap();
+        session.config = config_for(&server);
+        session.config.template_dir = tmp.path().to_path_buf();
+        (session, buf, tmp, server)
+    }
+
+    #[tokio::test]
+    async fn an_update_left_applied_refuses_before_any_request() {
+        let rrid = "SUSE:Maintenance:1:1";
+        let (mut session, buf, _tmp, server) = regenerate_over_h1(rrid, true).await;
+
+        let args = matches(&Regenerate, &[]);
+        let err = Regenerate.call(&mut session, &args).await.unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "regenerate refused, {rrid} was not reloaded: this session's update or \
+                 `prepare` is still on h1; run `downgrade` there first (`uninstall` also \
+                 settles packages only `prepare` ran for), or pass --force-reload \
+                 (force_reload=true over MCP) to reload anyway"
+            )
+        );
+        assert_eq!(
+            buf.contents(),
+            format!("h1: {rrid} applied (pkg-a) and not rolled back\n")
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(session.targets().contains("h1"));
+    }
+
+    #[tokio::test]
+    async fn force_reload_regenerates_over_an_update_left_applied() {
+        let rrid = "SUSE:Maintenance:1:1";
+        let (mut session, buf, _tmp, _server) = regenerate_over_h1(rrid, true).await;
+
+        let args = matches(&Regenerate, &["--force-reload"]);
+        Regenerate.call(&mut session, &args).await.unwrap();
+
+        assert!(!session.targets().contains("h1"));
+        let out = buf.contents();
+        assert!(
+            out.contains(&format!(
+                "warning: h1: {rrid} applied (pkg-a) and not rolled back"
+            )),
+            "{out}"
+        );
+        assert!(out.contains("regenerated — reloading"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn settled_hosts_regenerate_and_reload() {
+        let rrid = "SUSE:Maintenance:1:1";
+        let (mut session, buf, _tmp, _server) = regenerate_over_h1(rrid, false).await;
+
+        let args = matches(&Regenerate, &[]);
+        Regenerate.call(&mut session, &args).await.unwrap();
+
+        assert!(!session.targets().contains("h1"));
+        assert!(buf.contents().contains("regenerated — reloading"));
+    }
+
+    /// `--no-wait` never reloads, so it drops no host and is not refused.
+    #[tokio::test]
+    async fn no_wait_is_not_refused_over_an_update_left_applied() {
+        let rrid = "SUSE:Maintenance:1:1";
+        let (mut session, buf, _tmp, _server) = regenerate_over_h1(rrid, true).await;
+
+        let args = matches(&Regenerate, &["--no-wait"]);
+        Regenerate.call(&mut session, &args).await.unwrap();
+
+        assert!(session.targets().contains("h1"));
+        assert!(buf.contents().contains("Regeneration job 5 enqueued"));
+    }
+
+    /// `--discard-authored` skips the edits checks, so only the update check
+    /// reads a held entry: it must refuse at once, before any request.
+    #[tokio::test]
+    async fn a_held_template_is_busy_before_any_request() {
+        let rrid = "SUSE:Maintenance:2:2";
+        let server = MockServer::start().await;
+        mount_success(&server, rrid).await;
+        let (mut session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        session.templates.add(fake_report(rrid, &["h2"], "ok"));
+        let tmp = tempfile::tempdir().unwrap();
+        session.config = config_for(&server);
+        session.config.template_dir = tmp.path().to_path_buf();
+        let entry = session.templates.handle(rrid).unwrap();
+        let _held = entry.lock().await;
+
+        let args = matches(&Regenerate, &[rrid, "--discard-authored"]);
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            Regenerate.call(&mut session, &args),
+        )
+        .await
+        .expect("refused at once")
+        .unwrap_err();
+
+        assert!(
+            matches!(&err, CommandError::TemplateBusy(r) if r == rrid),
+            "{err:?}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     /// Signals the test the first time the mocked endpoint is hit, so a cancel

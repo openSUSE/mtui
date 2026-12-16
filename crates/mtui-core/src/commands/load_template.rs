@@ -16,7 +16,9 @@ use tracing::debug;
 use crate::command::{Command, Scope};
 use crate::commands::apicall::{is_gitea_workflow, osc_client};
 use crate::commands::open_groups::{self, LOAD_REVIEW_BUDGET};
-use crate::commands::support::{arch_notes, discard_saved_copy, document_edits_guard, one_line};
+use crate::commands::support::{
+    arch_notes, discard_saved_copy, document_edits_guard, one_line, reload_update_left_guard,
+};
 use crate::error::{CommandError, CommandResult};
 use crate::session::{LoadStopped, Session};
 
@@ -48,6 +50,10 @@ use crate::session::{LoadStopped, Session};
 /// Re-loading an RRID whose document holds edits no `commit` has uploaded
 /// would silently replace them, so it is refused before any I/O unless
 /// `--discard-authored` is passed.
+///
+/// So is re-loading one while an update this session applied, or packages its
+/// `prepare` ran for, are still not rolled back on one of its hosts, unless
+/// `--force` is passed: the reload closes them and drops that record.
 ///
 /// Uncommitted edits an earlier run saved for the RRID are reported and leave
 /// the report dirty until `--restore-uncommitted` restores them (only when
@@ -158,6 +164,16 @@ impl Command for LoadTemplate {
                 ),
         )
         .arg(
+            Arg::new("force")
+                .long("force")
+                .action(ArgAction::SetTrue)
+                .help(
+                    "re-load an already-loaded template even though an update this session \
+                     applied, or packages its prepare ran for, were not rolled back on one of \
+                     its hosts",
+                ),
+        )
+        .arg(
             Arg::new("restore_uncommitted")
                 .long("restore-uncommitted")
                 .action(ArgAction::SetTrue)
@@ -179,6 +195,7 @@ impl Command for LoadTemplate {
             "--kernel-review-id",
             "--reload",
             "--force-continue",
+            "--force",
             "--discard-authored",
             "--restore-uncommitted",
         ]
@@ -242,6 +259,13 @@ impl LoadTemplate {
         // The reload re-reads the pending copy, so restoring it drops nothing.
         let restoring = restore && matches!(session.pending_uncommitted(&key), Some(Some(_)));
         document_edits_guard(session, &key, discard || restoring)?;
+        reload_update_left_guard(
+            session,
+            "load_template",
+            &key,
+            "force",
+            args.get_flag("force"),
+        )?;
         // The reload must be able to take the saved copy's lock this report
         // holds; a reload that does not replace the report hands it back.
         let handle = session.with_report(&key, |r| r.base().disk_handle()).ok();
@@ -947,6 +971,142 @@ mod tests {
             matches!(&err, CommandError::Other(m) if m.contains("no document yet")),
             "{err:?}"
         );
+    }
+
+    /// `rrid` loaded with `h1`, on which this session's update is (`applied`)
+    /// or is not left, and a teregen serving `rrid`'s document.
+    async fn reload_over_h1(
+        rrid: &str,
+        applied: bool,
+    ) -> (
+        Session,
+        crate::commands::testkit::Buffer,
+        tempfile::TempDir,
+        MockServer,
+    ) {
+        let mut h1 = mtui_hosts::Target::with_connection(
+            "h1",
+            mtui_types::enums::TargetState::Enabled,
+            Box::new(mtui_hosts::MockConnection::new("h1")),
+        );
+        if applied {
+            h1.note_update_applied(
+                Some(rrid),
+                &["pkg-a".to_owned()],
+                mtui_hosts::Applied::Confirmed,
+            );
+        }
+        let (mut session, buf) = crate::commands::testkit::session_with_targets(rrid, vec![h1]);
+        let tmp = tempfile::tempdir().unwrap();
+        session.config.template_dir = tmp.path().to_path_buf();
+        let server = serving(&mut session, rrid, "maintenance").await;
+        (session, buf, tmp, server)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn reload_over_an_update_left_applied_is_refused_before_any_load() {
+        let _oscrc = NoOscrc::set();
+        let rrid = "SUSE:Maintenance:1:1";
+        let (mut session, buf, _tmp, teregen) = reload_over_h1(rrid, true).await;
+
+        let args = matches(&LoadTemplate, &["-k", rrid]);
+        let err = LoadTemplate.call(&mut session, &args).await.unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "load_template refused, {rrid} was not reloaded: this session's update or \
+                 `prepare` is still on h1; run `downgrade` there first (`uninstall` also \
+                 settles packages only `prepare` ran for), or pass --force (force=true over \
+                 MCP) to reload anyway"
+            )
+        );
+        assert_eq!(
+            buf.contents(),
+            format!("h1: {rrid} applied (pkg-a) and not rolled back\n")
+        );
+        assert!(teregen.received_requests().await.unwrap().is_empty());
+        assert!(session.targets().contains("h1"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn force_reloads_over_an_update_left_applied() {
+        let _oscrc = NoOscrc::set();
+        let rrid = "SUSE:Maintenance:1:1";
+        let (mut session, buf, _tmp, _teregen) = reload_over_h1(rrid, true).await;
+
+        let args = matches(&LoadTemplate, &["-k", rrid, "--force"]);
+        LoadTemplate.call(&mut session, &args).await.unwrap();
+
+        assert!(!session.targets().contains("h1"));
+        let out = buf.contents();
+        assert!(
+            out.contains(&format!(
+                "warning: h1: {rrid} applied (pkg-a) and not rolled back"
+            )),
+            "{out}"
+        );
+        assert!(out.contains(&format!("loaded {rrid}")), "{out}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn reload_over_settled_hosts_is_not_refused() {
+        let _oscrc = NoOscrc::set();
+        let rrid = "SUSE:Maintenance:1:1";
+        let (mut session, buf, _tmp, _teregen) = reload_over_h1(rrid, false).await;
+
+        let args = matches(&LoadTemplate, &["-k", rrid]);
+        LoadTemplate.call(&mut session, &args).await.unwrap();
+
+        assert!(!session.targets().contains("h1"));
+        assert!(buf.contents().contains(&format!("loaded {rrid}")));
+    }
+
+    /// `--discard-authored` skips the edits check, so only the update check
+    /// reads a held entry: it must refuse at once, before any request.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_held_template_is_busy_before_any_load() {
+        let _oscrc = NoOscrc::set();
+        let rrid = "SUSE:Maintenance:2:2";
+        let (mut session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        session
+            .templates
+            .add(crate::commands::testkit::fake_report(rrid, &["h2"], "ok"));
+        let tmp = tempfile::tempdir().unwrap();
+        session.config.template_dir = tmp.path().to_path_buf();
+        let teregen = serving(&mut session, rrid, "maintenance").await;
+        let entry = session.templates.handle(rrid).unwrap();
+        let _held = entry.lock().await;
+
+        let args = matches(&LoadTemplate, &["-k", rrid, "--discard-authored"]);
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            LoadTemplate.call(&mut session, &args),
+        )
+        .await
+        .expect("refused at once")
+        .unwrap_err();
+
+        assert!(
+            matches!(&err, CommandError::TemplateBusy(r) if r == rrid),
+            "{err:?}"
+        );
+        assert!(teregen.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn force_flag_is_offered_and_defaults_false() {
+        let (session, _buf) = empty_session();
+        assert_eq!(
+            LoadTemplate.complete(&session, "--force", ""),
+            ["--force-continue", "--force"]
+        );
+        let args = matches(&LoadTemplate, &["-k", "SUSE:Maintenance:1:1"]);
+        assert!(!args.get_flag("force"));
     }
 
     /// Reloading an RRID starts a fresh generation: the retained removed-host
