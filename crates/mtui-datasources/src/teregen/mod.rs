@@ -51,6 +51,18 @@ pub use mirror::{MirrorFailure, MirrorJob, MirrorState, MirrorStatus, MirrorSucc
 pub use tokens::{CachedToken, TokenStore, describe_age};
 pub use verdict::{Decision, VerdictRefusal, verdict_gate};
 
+/// Build a plain-text report log URL from its base URL and id.
+#[must_use]
+pub fn report_log_url(base_url: &str, id: &str) -> String {
+    format!("{}/{id}/log", base_url.trim_end_matches('/'))
+}
+
+/// Build a document viewer URL from its base URL and id.
+#[must_use]
+pub fn document_viewer_url(base_url: &str, id: &str) -> String {
+    format!("{}/{id}/report", base_url.trim_end_matches('/'))
+}
+
 /// What TeReGen answered to `POST /reports/{id}/regenerate`.
 ///
 /// Anything but [`Enqueued`](Self::Enqueued) means no job was started. Only a
