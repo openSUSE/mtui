@@ -21,6 +21,13 @@ pub(super) fn sealed_block(host: &str, n: usize, cmd: &str, out: &str, code: i16
     format!("```text\n{}```", super::sealed(&body))
 }
 
+/// A block as a file reference expands it, sealed.
+pub(super) fn file_block(host: &str, path: &str, upload: usize, content: &str) -> String {
+    let sha = crate::digest::sha256_hex(content.as_bytes());
+    let body = super::file_body(host, path, upload, content, &sha);
+    format!("```text\n{body}```")
+}
+
 pub(super) fn rollback(n: usize) -> String {
     block(
         HOST,

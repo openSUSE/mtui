@@ -18,7 +18,10 @@ mod slots;
 mod testkit;
 
 pub(crate) use blocks::block_spans;
-pub use blocks::{OFF_LOG_PREFIX, QuotedBlock, Seal, quoted_blocks, sealed, split_seal};
+pub use blocks::{
+    FileBlock, OFF_LOG_PREFIX, QuotedBlock, Seal, file_blocks, file_body, quoted_blocks, sealed,
+    split_seal,
+};
 pub use evidence::same_host;
 pub use leftover::{QuoteFinding, leftover_file, leftover_quote_findings, marked_file};
 pub use slots::{GapReason, StatedGap, UnlistedArch, stated_gaps, uncovered_arches};

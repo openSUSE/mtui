@@ -13,14 +13,18 @@
 //! it is kept as it is, neither judged nor expanded, unless the caller hands
 //! in a whole written value ([`Session::expand_written_log_refs`]). A C0
 //! control other than tab, newline and carriage return shows as `\xNN`.
+//!
+//! `{{file:<host>:<path>[:upload=<k>]}}` expands, the same way, to the
+//! content `put` recorded for upload `k` of `path` to `host` (by default
+//! its last), with the content's sha256 and a seal.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
 use mtui_types::enums::TargetState;
-use mtui_types::hostlog::{CommandLog, HostLog};
-use mtui_types::report_document::lint::{sealed, split_seal};
+use mtui_types::hostlog::{CommandLog, HostLog, UploadContent};
+use mtui_types::report_document::lint::{file_body, sealed, split_seal};
 use mtui_types::report_document::{control, policy};
 use serde_json::Value;
 
@@ -29,6 +33,7 @@ use crate::session::{ReportAccess, Session};
 
 /// What opens a reference; text holding it is read as one.
 const OPEN: &str = policy::LOG_REF_OPEN;
+const FILE_OPEN: &str = policy::FILE_REF_OPEN;
 const CLOSE: &str = "}}";
 /// Per host, the logs a quoted block may come from; `true` marks a kept one.
 pub(crate) type ProtocolLogs = BTreeMap<String, Vec<(Arc<HostLog>, bool)>>;
@@ -52,6 +57,62 @@ pub enum LogRefError {
     Malformed {
         /// The offending text, one line and bounded.
         text: String,
+    },
+    /// Text opens a file reference but is not one.
+    #[error(
+        "malformed file reference {text}: expected {{{{file:<host>:<absolute path>}}}}, \
+         optionally with :upload=<k>"
+    )]
+    MalformedFile {
+        /// The offending text, one line and bounded.
+        text: String,
+    },
+    /// The file reference holds whitespace or a brace, which no reference can.
+    #[error("file reference {text}: a path holding whitespace or braces cannot be referenced")]
+    UnreferenceablePath {
+        /// The offending text, one line and bounded.
+        text: String,
+    },
+    /// The host's log records no upload to the path.
+    #[error(
+        "file reference {reference}: nothing was uploaded to {path} on {host} in this session \
+         (uploads over 8 MiB are not recorded)"
+    )]
+    NotUploaded {
+        /// The reference as written, one line and bounded.
+        reference: String,
+        /// The path it names, one line and bounded.
+        path: String,
+        /// The host it names, one line and bounded.
+        host: String,
+    },
+    /// `upload=` is past the path's last recorded upload.
+    #[error("file reference {reference}: {path} was uploaded to {host} {total} time(s)")]
+    UploadOutOfRange {
+        /// The reference as written, one line and bounded.
+        reference: String,
+        /// The path it names, one line and bounded.
+        path: String,
+        /// The host it names, one line and bounded.
+        host: String,
+        /// How many uploads to the path the host's log records.
+        total: usize,
+    },
+    /// The upload's content was not recorded.
+    #[error(
+        "file reference {reference}: upload {upload} of {path} to {host} recorded no content: {why}"
+    )]
+    NotRecorded {
+        /// The reference as written, one line and bounded.
+        reference: String,
+        /// Which upload of the path.
+        upload: usize,
+        /// The path it names, one line and bounded.
+        path: String,
+        /// The host it names, one line and bounded.
+        host: String,
+        /// Why no content was kept.
+        why: &'static str,
     },
     /// The host has no protocol in the template written to.
     #[error("log reference {reference}: host {host} has no command log in {rrid}")]
@@ -89,25 +150,26 @@ pub enum LogRefError {
         /// How many stdout lines the entry holds.
         total: usize,
     },
-    /// The kept stdout holds `{{log:` itself, which a later write would read
-    /// as a reference.
+    /// The kept stdout holds `{{log:` or `{{file:` itself, which a later
+    /// write would read as a reference.
     #[error(
-        "log reference {reference}: the entry's stdout contains `{{{{log:`, which a later \
-         write would read as a reference; cut it out with lines=, head= or tail="
+        "log reference {reference}: the entry's stdout contains `{{{{log:` or `{{{{file:`, \
+         which a later write would read as a reference; cut it out with lines=, head= or tail="
     )]
     SelfReferencing {
         /// The reference as written, one line and bounded.
         reference: String,
     },
-    /// The command or stderr holds `{{log:`; a trim cuts stdout only.
+    /// The command, stderr or an upload's content holds `{{log:` or
+    /// `{{file:`; a trim cuts stdout only.
     #[error(
-        "log reference {reference}: the entry's {part} contains `{{{{log:`, which a later \
-         write would read as a reference, so the entry cannot be quoted"
+        "log reference {reference}: the entry's {part} contains `{{{{log:` or `{{{{file:`, \
+         which a later write would read as a reference, so the entry cannot be quoted"
     )]
     Unquotable {
         /// The reference as written, one line and bounded.
         reference: String,
-        /// `command` or `stderr`.
+        /// `command`, `stderr` or `content`.
         part: &'static str,
     },
     /// An object key holds `{{log:`; only comment fields are expanded.
@@ -182,6 +244,88 @@ struct LogRef<'a> {
     host: &'a str,
     entry: usize,
     trim: Option<Trim>,
+}
+
+/// One parsed file reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileRef<'a> {
+    /// The reference as written, braces included, for error messages.
+    text: &'a str,
+    host: &'a str,
+    path: &'a str,
+    upload: Option<usize>,
+}
+
+/// Parses the text between `{{file:` and `}}`; `text` is the whole
+/// reference. The host is everything before the path's leading `:/`.
+fn parse_file_ref<'a>(text: &'a str, inner: &'a str) -> Result<FileRef<'a>, LogRefError> {
+    let malformed = || LogRefError::MalformedFile { text: quote(text) };
+    let unnameable = |c: char| c.is_whitespace() || c == '{' || c == '}';
+    let (rest, upload) = match inner.rsplit_once(":upload=") {
+        Some((rest, k)) => (rest, Some(positive(k).ok_or_else(malformed)?)),
+        None => (inner, None),
+    };
+    let (host, _) = rest.split_once(":/").ok_or_else(malformed)?;
+    let path = &rest[host.len() + 1..];
+    // Whitespace at the path's ends is a typo in the reference, not a name.
+    if host.is_empty() || host.contains(unnameable) || path.trim() != path {
+        return Err(malformed());
+    }
+    if path.contains(unnameable) {
+        return Err(LogRefError::UnreferenceablePath { text: quote(text) });
+    }
+    Ok(FileRef {
+        text,
+        host,
+        path,
+        upload,
+    })
+}
+
+/// Renders the upload `r` names in `log` as a fenced block.
+fn render_file(r: &FileRef<'_>, log: &HostLog) -> Result<String, LogRefError> {
+    let uploads: Vec<_> = log.uploads_of(r.path).collect();
+    if uploads.is_empty() {
+        return Err(LogRefError::NotUploaded {
+            reference: quote(r.text),
+            path: quote(r.path),
+            host: quote(r.host),
+        });
+    }
+    let k = r.upload.unwrap_or(uploads.len());
+    let Some(upload) = uploads.get(k - 1) else {
+        return Err(LogRefError::UploadOutOfRange {
+            reference: quote(r.text),
+            path: quote(r.path),
+            host: quote(r.host),
+            total: uploads.len(),
+        });
+    };
+    let why = match &upload.content {
+        UploadContent::Text(text) if policy::find_ref_open(text).is_some() => {
+            return Err(LogRefError::Unquotable {
+                reference: quote(r.text),
+                part: "content",
+            });
+        }
+        UploadContent::Text(text) => {
+            let body = file_body(r.host, &control::render(r.path), k, text, &upload.sha256);
+            let fence = "`".repeat(longest_backtick_run(&body).max(2) + 1);
+            return Ok(format!("{fence}text\n{body}{fence}"));
+        }
+        UploadContent::Binary => {
+            "it is not text (not UTF-8, or a control character other than tab and newline)"
+        }
+        UploadContent::TooLarge => "it is text over 256 KiB",
+        UploadContent::Credentials => "it holds a URL with credentials, which no log keeps",
+    };
+    Err(LogRefError::NotRecorded {
+        reference: quote(r.text),
+        upload: k,
+        path: quote(r.path),
+        host: quote(r.host),
+        why,
+    })
 }
 
 /// A strictly positive decimal with no sign (`str::parse` would take `+1`).
@@ -304,7 +448,7 @@ fn unsealed_body(r: &LogRef<'_>, entry: &CommandLog) -> Result<String, LogRefErr
         });
     }
     for (part, text) in [("command", &entry.command), ("stderr", &entry.stderr)] {
-        if text.contains(OPEN) {
+        if policy::find_ref_open(text).is_some() {
             return Err(LogRefError::Unquotable {
                 reference: quote(r.text),
                 part,
@@ -312,7 +456,7 @@ fn unsealed_body(r: &LogRef<'_>, entry: &CommandLog) -> Result<String, LogRefErr
         }
     }
     let stdout = trimmed(&entry.stdout, r.trim, r.text)?;
-    if stdout.contains(OPEN) {
+    if policy::find_ref_open(&stdout).is_some() {
         return Err(LogRefError::SelfReferencing {
             reference: quote(r.text),
         });
@@ -439,26 +583,45 @@ fn quote_trims(rest: &str, entry: &CommandLog) -> Vec<Option<Trim>> {
 /// output is never read again. `None` when `text` holds no reference.
 fn expand_text<'l>(
     text: &str,
-    lookup: &dyn Fn(&LogRef<'_>) -> Result<&'l CommandLog, LogRefError>,
+    lookup: &dyn Fn(&str, &str) -> Result<&'l HostLog, LogRefError>,
     budget: &mut Budget,
 ) -> Result<Option<String>, LogRefError> {
-    if !text.contains(OPEN) {
+    if policy::find_ref_open(text).is_none() {
         return Ok(None);
     }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(at) = rest.find(OPEN) {
+    while let Some(at) = policy::find_ref_open(rest) {
         let (before, tail) = rest.split_at(at);
         out.push_str(before);
-        let Some(close) = tail[OPEN.len()..].find(CLOSE) else {
-            return Err(LogRefError::Malformed {
-                text: one_line(tail, Some(QUOTE_LIMIT)),
+        let file = tail.starts_with(FILE_OPEN);
+        let open = if file { FILE_OPEN } else { OPEN };
+        let Some(close) = tail[open.len()..].find(CLOSE) else {
+            let text = one_line(tail, Some(QUOTE_LIMIT));
+            return Err(if file {
+                LogRefError::MalformedFile { text }
+            } else {
+                LogRefError::Malformed { text }
             });
         };
-        let end = OPEN.len() + close + CLOSE.len();
-        let reference = parse_ref(&tail[..end], &tail[OPEN.len()..OPEN.len() + close])?;
-        let block = render(&reference, lookup(&reference)?)?;
-        budget.spend(block.len(), reference.text)?;
+        let end = open.len() + close + CLOSE.len();
+        let (whole, inner) = (&tail[..end], &tail[open.len()..open.len() + close]);
+        let block = if file {
+            let r = parse_file_ref(whole, inner)?;
+            render_file(&r, lookup(r.host, r.text)?)?
+        } else {
+            let r = parse_ref(whole, inner)?;
+            let log = lookup(r.host, r.text)?;
+            let entry = log
+                .get(r.entry - 1)
+                .ok_or_else(|| LogRefError::OutOfRange {
+                    reference: quote(r.text),
+                    host: quote(r.host),
+                    total: log.len(),
+                })?;
+            render(&r, entry)?
+        };
+        budget.spend(block.len(), whole)?;
         // A fence only opens and closes at the start of a line.
         if !(out.is_empty() || out.ends_with('\n')) {
             out.push('\n');
@@ -503,7 +666,7 @@ fn unchanged(text: &str, stored: Option<&Value>) -> bool {
 fn expand_value<'l>(
     value: &mut Value,
     stored: Option<&Value>,
-    lookup: &dyn Fn(&LogRef<'_>) -> Result<&'l CommandLog, LogRefError>,
+    lookup: &dyn Fn(&str, &str) -> Result<&'l HostLog, LogRefError>,
     budget: &mut Budget,
 ) -> Result<(), LogRefError> {
     match value {
@@ -542,7 +705,7 @@ fn first_reference(
 ) -> Result<Option<String>, LogRefError> {
     match value {
         Value::String(text) => {
-            let Some(at) = text.find(OPEN).filter(|_| !unchanged(text, stored)) else {
+            let Some(at) = policy::find_ref_open(text).filter(|_| !unchanged(text, stored)) else {
                 return Ok(None);
             };
             if !policy::quotes_log(pointer) {
@@ -567,7 +730,7 @@ fn first_reference(
             Ok(first)
         }
         Value::Object(map) => {
-            if let Some(key) = map.keys().find(|key| key.contains(OPEN)) {
+            if let Some(key) = map.keys().find(|key| policy::find_ref_open(key).is_some()) {
                 return Err(LogRefError::KeyReference {
                     key: one_line(key, Some(QUOTE_LIMIT)),
                 });
@@ -691,29 +854,24 @@ impl Session {
                 .filter(|host| !targets.contains(host))
                 .filter_map(|host| self.detached_log(rrid, &host).map(|log| (host, log)))
                 .collect();
-            let lookup = |r: &LogRef<'_>| -> Result<&CommandLog, LogRefError> {
-                let log: &HostLog = if let Some(target) = targets.get(r.host) {
+            let lookup = |host: &str, text: &str| -> Result<&HostLog, LogRefError> {
+                if let Some(target) = targets.get(host) {
                     if target.state() == TargetState::Disabled {
                         return Err(LogRefError::Disabled {
-                            reference: quote(r.text),
-                            host: quote(r.host),
+                            reference: quote(text),
+                            host: quote(host),
                         });
                     }
-                    target.out()
-                } else if let Some(log) = retained.get(r.host) {
-                    log
+                    Ok(target.out())
+                } else if let Some(log) = retained.get(host) {
+                    Ok(log)
                 } else {
-                    return Err(LogRefError::UnknownHost {
-                        reference: quote(r.text),
-                        host: quote(r.host),
+                    Err(LogRefError::UnknownHost {
+                        reference: quote(text),
+                        host: quote(host),
                         rrid: rrid.to_owned(),
-                    });
-                };
-                log.get(r.entry - 1).ok_or_else(|| LogRefError::OutOfRange {
-                    reference: quote(r.text),
-                    host: quote(r.host),
-                    total: log.len(),
-                })
+                    })
+                }
             };
             expand_value(&mut value, stored.as_ref(), &lookup, &mut budget)
         })
@@ -942,6 +1100,181 @@ mod tests {
         assert_eq!(msg, "log reference {{log:h1:1}}: host h1 is disabled");
     }
 
+    /// `put` of `content` as `name` to every host of `session`, through the
+    /// `put` command; the remote path written.
+    async fn put(session: &mut Session, name: &str, content: &[u8]) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(name);
+        std::fs::write(&file, content).unwrap();
+        let args = matches(&crate::commands::SftpPut, &[file.to_str().unwrap()]);
+        crate::commands::SftpPut.call(session, &args).await.unwrap();
+        session.metadata().target_wd(&[name]).display().to_string()
+    }
+
+    fn file_block(host: &str, path: &str, k: usize, content: &str) -> String {
+        let sha = mtui_types::digest::sha256_hex(content.as_bytes());
+        let body = mtui_types::report_document::lint::file_body(host, path, k, content, &sha);
+        format!("```text\n{body}```")
+    }
+
+    /// Mutations caught: not recording `put`'s upload, defaulting to the
+    /// first upload, numbering uploads of other paths, or expanding with a
+    /// fence the content can close.
+    #[tokio::test]
+    async fn a_file_reference_quotes_an_upload_put_recorded() {
+        let mut session = session().await;
+        let path = put(&mut session, "t.sh", b"echo one\n").await;
+        put(&mut session, "u.sh", b"other\n").await;
+        put(&mut session, "t.sh", b"```\necho two").await;
+        assert_eq!(
+            expand(&session, &format!("{{{{file:h2:{path}:upload=1}}}}")).unwrap(),
+            file_block("h2", &path, 1, "echo one\n")
+        );
+        let last = expand(
+            &session,
+            &format!("see {{{{file:h1:{path}}}}} and {{{{log:h1:1}}}}"),
+        )
+        .unwrap();
+        let body = mtui_types::report_document::lint::file_body(
+            "h1",
+            &path,
+            2,
+            "```\necho two",
+            &mtui_types::digest::sha256_hex(b"```\necho two"),
+        );
+        assert!(
+            last.starts_with(&format!(
+                "see \n````text\n{body}````\n and \n```text\nh1 (log:h1:1)"
+            )),
+            "{last}"
+        );
+    }
+
+    /// Mutations caught: resolving a path never uploaded, an upload past
+    /// the last, or one whose content was not recorded; and dropping the
+    /// reason from the error.
+    #[tokio::test]
+    async fn a_file_reference_that_does_not_resolve_says_why() {
+        let mut session = session().await;
+        let path = put(&mut session, "t.sh", b"echo ok\n").await;
+        let bin = put(&mut session, "b.bin", b"\x7fELF\0").await;
+        let creds = put(&mut session, "c.sh", b"curl https://u:p@example.com/\n").await;
+        let err = |text: String| expand(&session, &text).unwrap_err().to_string();
+        assert_eq!(
+            err(format!("{{{{file:h1:{path}x}}}}")),
+            format!(
+                "file reference {{{{file:h1:{path}x}}}}: nothing was uploaded to {path}x on h1 \
+                 in this session (uploads over 8 MiB are not recorded)"
+            )
+        );
+        assert_eq!(
+            err(format!("{{{{file:h1:{path}:upload=2}}}}")),
+            format!(
+                "file reference {{{{file:h1:{path}:upload=2}}}}: {path} was uploaded to h1 1 time(s)"
+            )
+        );
+        assert_eq!(
+            err(format!("{{{{file:h1:{bin}}}}}")),
+            format!(
+                "file reference {{{{file:h1:{bin}}}}}: upload 1 of {bin} to h1 recorded no \
+                 content: it is not text (not UTF-8, or a control character other than tab and \
+                 newline)"
+            )
+        );
+        assert!(
+            err(format!("{{{{file:h1:{creds}}}}}")).ends_with(
+                "recorded no content: it holds a URL with credentials, which no log keeps"
+            ),
+        );
+        for bad in [
+            "{{file:h1:tmp/t.sh}}",
+            "{{file:h1:/t.sh:upload=0}}",
+            "{{file::/t.sh}}",
+        ] {
+            assert_eq!(
+                err(bad.to_owned()),
+                format!(
+                    "malformed file reference {bad}: expected {{{{file:<host>:<absolute path>}}}}, \
+                     optionally with :upload=<k>"
+                )
+            );
+        }
+        assert!(err("{{file:h9:/t.sh}}".to_owned()).contains("host h9 has no command log"));
+    }
+
+    /// Mutations caught: refusing a path with whitespace or a brace as a
+    /// malformed reference, which does not say why, or blaming the path for
+    /// whitespace outside it.
+    #[tokio::test]
+    async fn a_file_reference_to_a_path_with_whitespace_or_braces_says_why() {
+        let mut session = session().await;
+        let path = put(&mut session, "ok.sh", b"echo ok\n").await;
+        for bad in [
+            format!("{{{{file:h1:{path} }}}}"),
+            format!("{{{{file: h1:{path}}}}}"),
+            format!("{{{{file:h1:{path}:upload=1 }}}}"),
+            format!("{{{{file:h{{1:{path}}}}}"),
+        ] {
+            assert_eq!(
+                expand(&session, &bad).unwrap_err().to_string(),
+                format!(
+                    "malformed file reference {bad}: expected {{{{file:<host>:<absolute path>}}}}, \
+                     optionally with :upload=<k>"
+                )
+            );
+        }
+        for name in ["my script.sh", "x{y}.sh"] {
+            let path = put(&mut session, name, b"echo ok\n").await;
+            let text = format!("{{{{file:h1:{path}}}}}");
+            assert_eq!(
+                expand(&session, &text).unwrap_err().to_string(),
+                format!(
+                    "file reference {text}: a path holding whitespace or braces cannot be \
+                     referenced"
+                )
+            );
+        }
+    }
+
+    /// Mutation caught: writing the path into the header raw, control
+    /// characters and all.
+    #[tokio::test]
+    async fn a_file_blocks_header_shows_controls_in_its_path_escaped() {
+        let mut session = session().await;
+        let path = put(&mut session, "a\x1b[31m.sh", b"echo ok\n").await;
+        let block = expand(&session, &format!("{{{{file:h1:{path}}}}}")).unwrap();
+        let shown = path.replace('\x1b', "\\x1b");
+        assert_eq!(block, file_block("h1", &shown, 1, "echo ok\n"));
+    }
+
+    /// Mutations caught: letting a quoted entry carry a file reference a
+    /// later write would expand.
+    #[tokio::test]
+    async fn an_entry_holding_a_file_reference_cannot_be_quoted_whole() {
+        let (mut session, _buf) = session_with_targets(
+            RRID,
+            vec![target("h1", &[("c", "see {{file:h1:/x}}\n", "", 0)])],
+        );
+        session.targets_mut().run("c").await;
+        assert!(matches!(
+            expand(&session, "{{log:h1:1}}"),
+            Err(LogRefError::SelfReferencing { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_removed_hosts_upload_resolves_from_its_kept_log() {
+        let mut session = session().await;
+        assert_eq!(session.config.command_log_dir, None);
+        let path = put(&mut session, "t.sh", b"echo ok\n").await;
+        let args = matches(&RemoveHost, &["-t", "h2"]);
+        RemoveHost.call(&mut session, &args).await.unwrap();
+        assert_eq!(
+            expand(&session, &format!("{{{{file:h2:{path}}}}}")).unwrap(),
+            file_block("h2", &path, 1, "echo ok\n")
+        );
+    }
+
     #[tokio::test]
     async fn a_removed_host_resolves_until_unload() {
         let mut session = session().await;
@@ -1019,13 +1352,14 @@ mod tests {
             expand(&session, "{{log:h1:1:head=1}}")
                 .unwrap_err()
                 .to_string(),
-            "log reference {{log:h1:1:head=1}}: the entry's command contains `{{log:`, which a \
-             later write would read as a reference, so the entry cannot be quoted"
+            "log reference {{log:h1:1:head=1}}: the entry's command contains `{{log:` or \
+             `{{file:`, which a later write would read as a reference, so the entry cannot be \
+             quoted"
         );
         assert_eq!(
             expand(&session, "{{log:h1:2}}").unwrap_err().to_string(),
-            "log reference {{log:h1:2}}: the entry's stderr contains `{{log:`, which a later \
-             write would read as a reference, so the entry cannot be quoted"
+            "log reference {{log:h1:2}}: the entry's stderr contains `{{log:` or `{{file:`, \
+             which a later write would read as a reference, so the entry cannot be quoted"
         );
     }
 

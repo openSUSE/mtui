@@ -320,11 +320,15 @@ fn prepare_override(
              shorten it; not approving"
         )));
     }
-    if reason.contains(policy::LOG_REF_OPEN) {
-        return Err(CommandError::Other(format!(
-            "--override's reason holds `{}`, which the report would take for a log \
-             reference; reword it; not approving",
+    if let Some(at) = policy::find_ref_open(reason) {
+        let open = if reason[at..].starts_with(policy::FILE_REF_OPEN) {
+            policy::FILE_REF_OPEN
+        } else {
             policy::LOG_REF_OPEN
+        };
+        return Err(CommandError::Other(format!(
+            "--override's reason holds `{open}`, which the report would take for a log \
+             reference; reword it; not approving"
         )));
     }
     let Some(workflow) = approve_content_check(session) else {
@@ -2588,6 +2592,18 @@ mod tests {
                 matches!(&err, CommandError::Other(m) if m
                     == "--override's reason holds `{{log:`, which the report would take for a \
                         log reference; reword it; not approving"),
+                "{err:?}"
+            );
+            let err = Approve
+                .call(
+                    &mut session,
+                    &matches(&Approve, &["--override", "see {{file:h1:/t.sh}}"]),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, CommandError::Other(m) if m.starts_with(
+                    "--override's reason holds `{{file:`")),
                 "{err:?}"
             );
             assert_eq!(gitea.received_requests().await.unwrap().len(), 0);

@@ -55,6 +55,25 @@ fn a_save_holding_a_log_reference_is_refused_at_its_field() {
     );
 }
 
+/// The refusal names the reference kind it found. Mutation caught: a fixed
+/// `{{log:` in the message misnames a `{{file:` reference.
+#[test]
+fn a_save_holding_a_file_reference_names_it() {
+    let mut form = form(OPENQA_L3);
+
+    form.set_text("/comment", "ran {{file:h1:/tmp/t.sh}}")
+        .unwrap();
+    let refused = form.save().unwrap_err();
+
+    assert_eq!(refused.pointer, "/comment");
+    assert!(
+        refused
+            .message
+            .starts_with("`{{file:` references are expanded only by the MCP"),
+        "{refused:?}"
+    );
+}
+
 /// A pipeline title the editor shows read-only is not the tester's text.
 /// Mutation caught: judging the whole changed section refuses the save.
 #[test]

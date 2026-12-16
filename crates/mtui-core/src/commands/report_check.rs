@@ -18,10 +18,10 @@ use mtui_types::report_document::check::{
     Finding, FindingCode, Tally, check, host_unaccounted_findings, install_log_finding,
 };
 use mtui_types::report_document::lint::{
-    LintPolicy, QuotedBlock, Seal, leftover_file, leftover_quote_findings, lint, marked_file,
-    quoted_blocks, same_host,
+    FileBlock, LintPolicy, QuotedBlock, Seal, file_blocks, leftover_file, leftover_quote_findings,
+    lint, marked_file, quoted_blocks, same_host,
 };
-use mtui_types::report_document::{IssueStatus, ReportDocument, Verdict};
+use mtui_types::report_document::{IssueStatus, ReportDocument, Verdict, control};
 use serde::Serialize;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
@@ -560,6 +560,7 @@ fn local_check(
     findings.extend(local_lint(session, doc)?);
     let (protocol, blocks, compared) = protocol_findings(session, doc)?;
     findings.extend(protocol);
+    findings.extend(upload_findings(session, doc)?);
     findings.extend(
         leftover_quote_findings(doc)
             .into_iter()
@@ -587,6 +588,72 @@ fn local_check(
         }
     }
     Ok((findings, blocks))
+}
+
+/// `file-mismatch` for each intact file block whose hash is not the one its
+/// host's logs record for the upload it names, and `log-unverified` for one
+/// whose upload no log records.
+fn upload_findings(
+    session: &Session,
+    doc: &ReportDocument,
+) -> Result<Vec<Finding>, ReportCheckError> {
+    let files: Vec<FileBlock> = file_blocks(doc)
+        .into_iter()
+        .filter(|b| b.seal == Seal::Valid && b.hash_holds)
+        .collect();
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let logs = match session.metadata().rrid() {
+        Some(rrid) => session
+            .protocol_logs(&rrid.to_string())
+            .map_err(ReportCheckError::Protocol)?,
+        None => Default::default(),
+    };
+    let mut out = Vec::new();
+    for b in files {
+        let gens = logs.get(&b.host).or_else(|| {
+            logs.iter()
+                .find(|(h, _)| same_host(h, &b.host))
+                .map(|(_, g)| g)
+        });
+        let recorded: Vec<&str> = gens
+            .into_iter()
+            .flatten()
+            .filter_map(|(log, _)| {
+                // The block's header shows the path rendered.
+                log.iter()
+                    .filter_map(|e| e.upload.as_ref())
+                    .filter(|u| control::render(&u.path) == b.path)
+                    .nth(b.upload - 1)
+            })
+            .map(|u| u.sha256.as_str())
+            .collect();
+        let Some(first) = recorded.first() else {
+            out.push(Finding::new(
+                FindingCode::LogUnverified,
+                b.pointer.clone(),
+                format!(
+                    "{} {} upload {}: none of the host's logs, this session's or kept ones, \
+                     records this upload, so the block cannot be compared with what was sent",
+                    b.host, b.path, b.upload
+                ),
+            ));
+            continue;
+        };
+        if !recorded.contains(&b.sha256.as_str()) {
+            out.push(Finding::new(
+                FindingCode::FileMismatch,
+                b.pointer.clone(),
+                format!(
+                    "{} {} upload {}: the content differs from the upload the command protocol \
+                     records, sha256 {first}; quote the upload again",
+                    b.host, b.path, b.upload
+                ),
+            ));
+        }
+    }
+    Ok(out)
 }
 
 /// The hosts whose blocks the protocol compared.
@@ -1767,6 +1834,277 @@ mod tests {
             out["log_blocks"],
             json!({"quoted": 4, "sealed": 0, "compared": 1, "from_kept": 0, "not_compared": 3, "reasons": ["server-copy"]})
         );
+    }
+
+    /// A file block as `{{file:}}` writes it, of `content` sent as upload
+    /// `k` of `/tmp/t.sh` to [`HOST`].
+    fn file_quoted(k: usize, content: &str) -> String {
+        let sha = mtui_types::digest::sha256_hex(content.as_bytes());
+        let body =
+            mtui_types::report_document::lint::file_body(HOST, "/tmp/t.sh", k, content, &sha);
+        format!("```text\n{body}```")
+    }
+
+    /// Mutation caught: not judging a file block on the server copy.
+    #[tokio::test]
+    async fn an_edited_file_block_is_a_mismatch_on_the_server_copy() {
+        let edited = file_quoted(1, "echo ok\n").replacen("echo ok", "echo no", 1);
+        let v = with_regression(|t| format!("{t}\n{edited}\n"));
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            ResponseTemplate::new(200).set_body_string(v.to_string()),
+        )
+        .await;
+        artifacts(json!([{"name": "h1.log", "size": 1, "at": 1, "origin": "uploaded"}]))
+            .mount(&server)
+            .await;
+        let (mut s, buf) = server_session(&server.uri()).await;
+        run_owing(&mut s, &["--source", "server", "--json"], "1 errors").await;
+        let out = json_out(&buf);
+        assert_eq!(out["findings"][0]["code"], "file-mismatch", "{out}");
+    }
+
+    /// A file block whose content and hash agree, sealed anew, still
+    /// differs from the upload the protocol records. Mutations caught: not
+    /// comparing with the recorded upload, comparing with another upload of
+    /// the path, or reporting the block that matches.
+    #[tokio::test]
+    async fn a_file_block_of_other_content_is_a_mismatch_on_the_local_copy() {
+        for (k, content, mismatch) in [
+            (1, "echo ok\n", false),
+            (2, "echo two\n", false),
+            (1, "echo two\n", true),
+            (3, "echo ok\n", false),
+        ] {
+            let v = with_regression(|t| format!("{t}\n{}\n", file_quoted(k, content)));
+            let (mut s, buf, _wd) = session_with_protocol(&v).await;
+            for sent in [&b"echo ok\n"[..], b"echo two\n"] {
+                s.targets_mut()
+                    .sftp_put_bytes(sent, std::path::Path::new("/tmp/t.sh"), None)
+                    .await;
+            }
+            let _ = run(&mut s, &["--json"]).await;
+            let out = json_out(&buf);
+            let found: Vec<&Value> = out["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|f| f["code"] == "file-mismatch")
+                .collect();
+            assert_eq!(found.len(), usize::from(mismatch), "{k} {content}: {out}");
+            if mismatch {
+                assert_eq!(
+                    found[0]["message"],
+                    format!(
+                        "{HOST} /tmp/t.sh upload 1: the content differs from the upload the \
+                         command protocol records, sha256 {}; quote the upload again",
+                        mtui_types::digest::sha256_hex(b"echo ok\n")
+                    )
+                );
+            }
+        }
+    }
+
+    /// A sealed file block naming an upload no log records cannot be compared
+    /// and says so, as a log block does; one only a detached host's older kept
+    /// log records is compared with it. Mutations caught: staying silent when
+    /// no log records the upload, pairing a block with another path's upload
+    /// or another host's log, or reading only a host's first log.
+    #[tokio::test]
+    async fn a_file_block_no_log_records_is_unverified_on_the_local_copy() {
+        const OTHER: &str = "h2.example.com";
+        let sent = &b"echo ok\n"[..];
+        let unverified = |host: &str, path: &str, k: usize| {
+            json!([{
+                "code": "log-unverified",
+                "severity": "warning",
+                "pointer": "/testing/regression/comment",
+                "message": format!(
+                    "{host} {path} upload {k}: none of the host's logs, this session's or \
+                     kept ones, records this upload, so the block cannot be compared with \
+                     what was sent"
+                ),
+            }])
+        };
+        let mismatch = json!([{
+            "code": "file-mismatch",
+            "severity": "error",
+            "pointer": "/testing/regression/comment",
+            "message": format!(
+                "{OTHER} /tmp/t.sh upload 1: the content differs from the upload the command \
+                 protocol records, sha256 {}; quote the upload again",
+                mtui_types::digest::sha256_hex(sent)
+            ),
+        }]);
+        // (block host, path, k and content; put to HOST; kept for OTHER; expected)
+        let cases = [
+            (
+                HOST,
+                "/tmp/t.sh",
+                2,
+                "echo ok\n",
+                false,
+                false,
+                unverified(HOST, "/tmp/t.sh", 2),
+            ),
+            (
+                HOST,
+                "/tmp/t.sh",
+                2,
+                "echo ok\n",
+                true,
+                false,
+                unverified(HOST, "/tmp/t.sh", 2),
+            ),
+            (
+                HOST,
+                "/tmp/b.sh",
+                1,
+                "echo ok\n",
+                true,
+                false,
+                unverified(HOST, "/tmp/b.sh", 1),
+            ),
+            (
+                OTHER,
+                "/tmp/t.sh",
+                1,
+                "echo ok\n",
+                true,
+                false,
+                unverified(OTHER, "/tmp/t.sh", 1),
+            ),
+            (OTHER, "/tmp/t.sh", 1, "echo ok\n", false, true, json!([])),
+            (OTHER, "/tmp/t.sh", 1, "echo two\n", false, true, mismatch),
+        ];
+        for (host, path, k, content, put, kept, expected) in cases {
+            let sha = mtui_types::digest::sha256_hex(content.as_bytes());
+            let body = mtui_types::report_document::lint::file_body(host, path, k, content, &sha);
+            let v = with_regression(|t| format!("{t}\n```text\n{body}```\n"));
+            let (mut s, buf, _wd) = session_with_protocol(&v).await;
+            if put {
+                s.targets_mut()
+                    .sftp_put_bytes(sent, std::path::Path::new("/tmp/t.sh"), None)
+                    .await;
+            }
+            if kept {
+                // The newest kept log, read first, lacks the upload.
+                let upload = mtui_types::hostlog::Upload::of("/tmp/t.sh", sent).unwrap();
+                for entry in [
+                    CommandLog::uploaded(upload),
+                    CommandLog::new("true", "", "", 0, 1),
+                ] {
+                    let mut log = HostLog::new();
+                    log.push(entry);
+                    s.keep_logs(RRID, vec![(OTHER.to_owned(), Arc::new(log))]);
+                }
+            }
+            let _ = run(&mut s, &["--json"]).await;
+            let out = json_out(&buf);
+            let found: Vec<&Value> = out["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|f| f["message"].as_str().unwrap().contains(path))
+                .collect();
+            assert_eq!(json!(found), expected, "{host} {path} {content:?}: {out}");
+        }
+    }
+
+    /// A file block is paired with its host's log under another spelling of
+    /// the host, and with any generation that records its upload. Mutations
+    /// caught: looking the host up only by its exact name, or comparing with
+    /// only the first generation's record.
+    #[tokio::test]
+    async fn a_file_block_matches_any_generation_of_its_host_under_any_spelling() {
+        const OTHER: &str = "h2.example.com";
+        let sha = |c: &str| mtui_types::digest::sha256_hex(c.as_bytes());
+        let mismatch = |host: &str, recorded: &str| {
+            json!([{
+                "code": "file-mismatch",
+                "severity": "error",
+                "pointer": "/testing/regression/comment",
+                "message": format!(
+                    "{host} /tmp/t.sh upload 1: the content differs from the upload the command \
+                     protocol records, sha256 {}; quote the upload again",
+                    sha(recorded)
+                ),
+            }])
+        };
+        // (block host and content; expected). HOST's live log holds "echo ok";
+        // OTHER's kept logs hold "echo old", then the newer "echo new".
+        let cases = [
+            ("host-x86-1", "echo ok\n", json!([])),
+            (
+                "HOST-X86-1",
+                "echo no\n",
+                mismatch("HOST-X86-1", "echo ok\n"),
+            ),
+            (OTHER, "echo old\n", json!([])),
+            (OTHER, "echo new\n", json!([])),
+            (OTHER, "echo no\n", mismatch(OTHER, "echo new\n")),
+        ];
+        for (host, content, expected) in cases {
+            let body = mtui_types::report_document::lint::file_body(
+                host,
+                "/tmp/t.sh",
+                1,
+                content,
+                &sha(content),
+            );
+            let v = with_regression(|t| format!("{t}\n```text\n{body}```\n"));
+            let (mut s, buf, _wd) = session_with_protocol(&v).await;
+            s.targets_mut()
+                .sftp_put_bytes(b"echo ok\n", std::path::Path::new("/tmp/t.sh"), None)
+                .await;
+            for sent in ["echo old\n", "echo new\n"] {
+                let upload = mtui_types::hostlog::Upload::of("/tmp/t.sh", sent.as_bytes()).unwrap();
+                let mut log = HostLog::new();
+                log.push(CommandLog::uploaded(upload));
+                s.keep_logs(RRID, vec![(OTHER.to_owned(), Arc::new(log))]);
+            }
+            let _ = run(&mut s, &["--json"]).await;
+            let out = json_out(&buf);
+            let found: Vec<&Value> = out["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|f| f["message"].as_str().unwrap().contains("/tmp/t.sh"))
+                .collect();
+            assert_eq!(json!(found), expected, "{host} {content:?}: {out}");
+        }
+    }
+
+    /// A file block shows a control character in its path rendered, and is
+    /// still paired with the upload. Mutation caught: comparing the raw
+    /// recorded path with the block's.
+    #[tokio::test]
+    async fn a_file_block_of_a_path_with_a_control_is_paired_with_its_upload() {
+        let raw = "/tmp/a\x1bb.sh";
+        let content = "echo ok\n";
+        let sha = mtui_types::digest::sha256_hex(content.as_bytes());
+        let body = mtui_types::report_document::lint::file_body(
+            HOST,
+            &control::render(raw),
+            1,
+            content,
+            &sha,
+        );
+        let v = with_regression(|t| format!("{t}\n```text\n{body}```\n"));
+        let (mut s, buf, _wd) = session_with_protocol(&v).await;
+        s.targets_mut()
+            .sftp_put_bytes(content.as_bytes(), std::path::Path::new(raw), None)
+            .await;
+        let _ = run(&mut s, &["--json"]).await;
+        let out = json_out(&buf);
+        let found: Vec<&Value> = out["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["message"].as_str().unwrap().contains("/tmp/a"))
+            .collect();
+        assert!(found.is_empty(), "{out}");
     }
 
     /// A block whose seal clause was deleted is an unsealed block: the server

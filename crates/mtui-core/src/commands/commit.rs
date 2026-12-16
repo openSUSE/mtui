@@ -266,7 +266,7 @@ pub(crate) struct UploadSummary {
 /// state is read once, best-effort: it never fails the upload. A document
 /// failure is an `Err`, and so are a report schema that drifted from this build's, an
 /// unreadable document with a schema addition or an unchecked schema, a
-/// comment field holding an unexpanded `{{log:` reference, and a
+/// comment field holding an unexpanded `{{log:` or `{{file:` reference, and a
 /// tester-writable field holding a C0 control character other than tab,
 /// newline and carriage return, refused before anything is sent; an artifact
 /// failure is only counted, so every artifact is still attempted.
@@ -295,9 +295,9 @@ pub(crate) async fn upload_and_report(
             .ok()
             .and_then(|value| policy::unexpanded_log_comment(&value, ""))
     });
-    if let Some(pointer) = placeholder {
+    if let Some((pointer, open)) = placeholder {
         return Err(CommandError::Other(format!(
-            "{} holds an unexpanded `{{{{log:` reference; remove it, or on MCP rewrite the \
+            "{} holds an unexpanded `{open}` reference; remove it, or on MCP rewrite the \
              field with report_field_write, which expands the references it is sent",
             one_line(&pointer, Some(200))
         )));
@@ -1014,6 +1014,47 @@ mod tests {
         assert!(
             matches!(&err, CommandError::Other(m)
                 if m == "/comment holds an unexpanded `{{log:` reference; remove it, or on \
+                         MCP rewrite the field with report_field_write, which expands the \
+                         references it is sent"),
+            "{err:?}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// A `{{file:` placeholder never reaches teregen either, and the refusal
+    /// names its kind. Mutation caught: a guard matching only `{{log:` sends
+    /// the document PUT.
+    #[tokio::test]
+    async fn document_path_file_placeholder_sends_nothing() {
+        let server = MockServer::start().await;
+        let (_dir, store_file) = store_path();
+        mount_auth_success(&server).await;
+        let doc_id = "SUSE:Maintenance:1:1";
+        let mut doc = minimal_document(doc_id);
+        Mock::given(method("PUT"))
+            .and(wpath(format!("/reports/{doc_id}")))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .set_body_string(serde_json::to_string(&doc).unwrap())
+                    .insert_header("etag", "\"fresh\""),
+            )
+            .mount(&server)
+            .await;
+        doc.comment = Req(Some("ran {{file:h1:/tmp/t.sh}}".to_owned()));
+        let (mut session, _buf) = session_with_hosts(doc_id, &["h1"], "ok");
+        let _tmp = set_bare_report_wd(&mut session);
+        let base = session.metadata_mut().base_mut();
+        base.document = Some(doc);
+        base.document_etag = Some("\"x\"".to_owned());
+
+        let client = teregen_v2_client(&server, store_file);
+        let err = commit_document(&mut session, &client, None)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&err, CommandError::Other(m)
+                if m == "/comment holds an unexpanded `{{file:` reference; remove it, or on \
                          MCP rewrite the field with report_field_write, which expands the \
                          references it is sent"),
             "{err:?}"

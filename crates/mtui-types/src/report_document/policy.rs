@@ -37,6 +37,30 @@ const EDITABLE: &[&str] = &[
 /// report writers expand one, and never into a leaf [`quotes_log`] refuses.
 pub const LOG_REF_OPEN: &str = "{{log:";
 
+/// Opens a reference to a recorded upload, `{{file:<host>:<path>}}`;
+/// expanded and refused where [`LOG_REF_OPEN`] is.
+pub const FILE_REF_OPEN: &str = "{{file:";
+
+/// Where the first reference of either kind opens in `text`.
+#[must_use]
+pub fn find_ref_open(text: &str) -> Option<usize> {
+    first_ref(text).map(|(at, _)| at)
+}
+
+/// The opener ([`LOG_REF_OPEN`] or [`FILE_REF_OPEN`]) of the first reference
+/// in `text`.
+#[must_use]
+pub fn ref_open(text: &str) -> Option<&'static str> {
+    first_ref(text).map(|(_, open)| open)
+}
+
+fn first_ref(text: &str) -> Option<(usize, &'static str)> {
+    [LOG_REF_OPEN, FILE_REF_OPEN]
+        .into_iter()
+        .filter_map(|open| text.find(open).map(|at| (at, open)))
+        .min()
+}
+
 /// The free-text leaves a log reference may expand into: the schema's
 /// `comment` fields. Every other string is one line or a fixed word.
 const LOG_QUOTABLE: &[&str] = &[
@@ -91,23 +115,27 @@ pub fn stored_item<'a>(item: &Value, i: usize, stored: Option<&'a Value>) -> Opt
 }
 
 /// The pointer of the first string under `value`, which sits at `base`,
-/// holding [`LOG_REF_OPEN`] and differing from the string at the same place
+/// holding a reference ([`ref_open`]) and differing from the string at the same place
 /// in `stored` (array items paired by [`stored_item`]), or of the first
-/// object key holding it.
+/// object key holding it, with that reference's opener.
 /// Text sent back as stored is not the writer's, so it is not judged.
 #[must_use]
-pub fn log_placeholder(value: &Value, stored: Option<&Value>, base: &str) -> Option<String> {
+pub fn log_placeholder(
+    value: &Value,
+    stored: Option<&Value>,
+    base: &str,
+) -> Option<(String, &'static str)> {
     match value {
-        Value::String(text) => (text.contains(LOG_REF_OPEN)
-            && stored.and_then(Value::as_str) != Some(text.as_str()))
-        .then(|| base.to_owned()),
+        Value::String(text) => ref_open(text)
+            .filter(|_| stored.and_then(Value::as_str) != Some(text.as_str()))
+            .map(|open| (base.to_owned(), open)),
         Value::Array(items) => items.iter().enumerate().find_map(|(i, item)| {
             log_placeholder(item, stored_item(item, i, stored), &format!("{base}/{i}"))
         }),
         Value::Object(map) => map.iter().find_map(|(key, item)| {
             let pointer = format!("{base}/{}", key.replace('~', "~0").replace('/', "~1"));
-            if key.contains(LOG_REF_OPEN) {
-                Some(pointer)
+            if let Some(open) = ref_open(key) {
+                Some((pointer, open))
             } else {
                 log_placeholder(item, stored.and_then(|s| s.get(key)), &pointer)
             }
@@ -117,13 +145,14 @@ pub fn log_placeholder(value: &Value, stored: Option<&Value>, base: &str) -> Opt
 }
 
 /// The pointer of the first comment field ([`quotes_log`]) under `value`,
-/// which sits at `base`, holding [`LOG_REF_OPEN`].
+/// which sits at `base`, holding a reference ([`ref_open`]), with that
+/// reference's opener.
 #[must_use]
-pub fn unexpanded_log_comment(value: &Value, base: &str) -> Option<String> {
+pub fn unexpanded_log_comment(value: &Value, base: &str) -> Option<(String, &'static str)> {
     match value {
-        Value::String(text) => {
-            (text.contains(LOG_REF_OPEN) && quotes_log(base)).then(|| base.to_owned())
-        }
+        Value::String(text) => ref_open(text)
+            .filter(|_| quotes_log(base))
+            .map(|open| (base.to_owned(), open)),
         Value::Array(items) => items
             .iter()
             .enumerate()
@@ -312,17 +341,34 @@ mod tests {
             "z": "{{log:h1:2}}",
         });
         assert_eq!(
-            log_placeholder(&value, None, "/s").as_deref(),
-            Some("/s/a/1/b~1c")
+            log_placeholder(&value, None, "/s"),
+            Some(("/s/a/1/b~1c".to_owned(), LOG_REF_OPEN))
         );
         let key = serde_json::json!({"k": {"{{log:h1:1}}": 1}});
         assert_eq!(
-            log_placeholder(&key, None, "").as_deref(),
-            Some("/k/{{log:h1:1}}")
+            log_placeholder(&key, None, ""),
+            Some(("/k/{{log:h1:1}}".to_owned(), LOG_REF_OPEN))
         );
         assert_eq!(
             log_placeholder(&serde_json::json!({"a": "{log:"}), None, ""),
             None
+        );
+    }
+
+    #[test]
+    fn a_placeholder_names_the_opener_of_its_first_reference() {
+        let file = serde_json::json!({"comment": "{{file:h1:/t.sh}} then {{log:h1:1}}"});
+        assert_eq!(
+            unexpanded_log_comment(&file, ""),
+            Some(("/comment".to_owned(), FILE_REF_OPEN))
+        );
+        assert_eq!(
+            log_placeholder(&file, None, ""),
+            Some(("/comment".to_owned(), FILE_REF_OPEN))
+        );
+        assert_eq!(
+            ref_open("{{log:h1:1}} {{file:h1:/t.sh}}"),
+            Some(LOG_REF_OPEN)
         );
     }
 
@@ -338,14 +384,14 @@ mod tests {
         assert_eq!(log_placeholder(&shifted, Some(&stored), "/n"), None);
         let unknown = serde_json::json!([{"id": "c", "comment": "see {{log:h1:1}}"}]);
         assert_eq!(
-            log_placeholder(&unknown, Some(&stored), "/n").as_deref(),
-            Some("/n/0/comment")
+            log_placeholder(&unknown, Some(&stored), "/n"),
+            Some(("/n/0/comment".to_owned(), LOG_REF_OPEN))
         );
         let plain = serde_json::json!(["see {{log:h1:1}}"]);
         let stored_plain = serde_json::json!(["x", "see {{log:h1:1}}"]);
         assert_eq!(
-            log_placeholder(&plain, Some(&stored_plain), "/n").as_deref(),
-            Some("/n/0")
+            log_placeholder(&plain, Some(&stored_plain), "/n"),
+            Some(("/n/0".to_owned(), LOG_REF_OPEN))
         );
     }
 

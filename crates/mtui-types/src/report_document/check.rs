@@ -69,6 +69,9 @@ pub enum FindingCode {
     /// A quoted block differs from the protocol entry it names, or from its
     /// own seal.
     LogMismatch,
+    /// A file block whose content does not have its recorded hash, or whose
+    /// seal is broken or gone.
+    FileMismatch,
     /// Quoted blocks that cannot be compared with what ran: their entry or
     /// host is missing from the template's protocol, or, on the server copy,
     /// they carry no seal.
@@ -160,12 +163,13 @@ pub enum FindingCode {
 impl FindingCode {
     /// Every code, errors first.
     #[cfg(test)]
-    const ALL: [Self; 44] = [
+    const ALL: [Self; 45] = [
         Self::Unanswered,
         Self::MissingSection,
         Self::Contradiction,
         Self::RejectReason,
         Self::LogMismatch,
+        Self::FileMismatch,
         Self::UnreferencedEvidence,
         Self::ReproducerUnshown,
         Self::RollbackIncomplete,
@@ -216,6 +220,7 @@ impl FindingCode {
             | Self::Contradiction
             | Self::RejectReason
             | Self::LogMismatch
+            | Self::FileMismatch
             | Self::UnreferencedEvidence
             | Self::ReproducerUnshown
             | Self::RollbackIncomplete
@@ -271,6 +276,7 @@ impl FindingCode {
             Self::OpenqaRunning => "openqa-running",
             Self::NoInstallLog => "no-install-log",
             Self::LogMismatch => "log-mismatch",
+            Self::FileMismatch => "file-mismatch",
             Self::LogUnverified => "log-unverified",
             Self::UnreferencedEvidence => "unreferenced-evidence",
             Self::RunOrder => "run-order",
@@ -1553,6 +1559,7 @@ mod tests {
                 "contradiction",
                 "reject-reason",
                 "log-mismatch",
+                "file-mismatch",
                 "unreferenced-evidence",
                 "reproducer-unshown",
                 "rollback-incomplete",

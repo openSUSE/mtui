@@ -61,6 +61,23 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   **MCP schema note:** new read-only tool `published_status` (full profile,
   like the other `published_*` tools), whose `rrid` defaults to the active
   template's; poll it after `commit` to follow the mirror.
+- `put` and the MCP `put` tool record each upload in the host's command
+  log: an entry `put <path>` with the size and sha256 of the bytes sent,
+  and the content when it is UTF-8 text of at most 256 KiB without
+  credentials in a URL (files over 8 MiB are not recorded). A report
+  comment's `{{file:<host>:<path>[:upload=<k>]}}` expands to that content
+  with its sha256 in a sealed block (the last upload by default), and is
+  refused, writing nothing, for a path not uploaded in the session, a path
+  holding whitespace or braces, an upload whose content was not kept, or a
+  bad `k`; `commit` and the `edit` editor refuse an unexpanded one as they
+  do `{{log:`, naming which kind. `report_check` gains the
+  **error** `file-mismatch` for a file block that was edited, carries no
+  seal, does not have its stated hash or, on the `local` copy, differs from
+  the recorded upload, and on the `local` copy warns `log-unverified` for a
+  file block whose upload no log records; `unshown-script` accepts a file block of the script,
+  or of a copy whose quoted `sha256sum` on the same host prints its hash.
+  **MCP schema note:** no parameter changes; the report writer descriptions
+  change.
 - MCP: every `call_log` entry carries `queued_ms`, how long the call waited
   to hold the session's locks (`0` when it never waited, its wait until
   refusal when refused); a job's terminal entry carries its worker's wait,

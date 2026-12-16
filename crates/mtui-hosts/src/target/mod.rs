@@ -55,7 +55,7 @@ use std::path::{Path, PathBuf};
 
 use mtui_config::Config;
 use mtui_types::enums::TargetState;
-use mtui_types::hostlog::{CommandLog, HostLog};
+use mtui_types::hostlog::{CommandLog, HostLog, Upload};
 use mtui_types::package::{Package, VersionCheck};
 use mtui_types::system::{System, SystemProduct};
 use mtui_types::url_redaction::sanitize_urls_in_text;
@@ -1422,10 +1422,17 @@ impl Target {
         data: &[u8],
         remote: &Path,
     ) -> Option<std::result::Result<(), String>> {
+        let sent = std::time::SystemTime::now();
         let outcome = match self.upload_target() {
             Ok(conn) => conn.sftp_put_bytes(data, remote).await,
             Err(skipped) => return skipped,
         };
+        if outcome.is_ok()
+            && let Some(upload) = Upload::of(&remote.to_string_lossy(), data)
+        {
+            self.out
+                .push(CommandLog::uploaded(upload).with_started(sent));
+        }
         self.record_upload(remote, outcome)
     }
 
@@ -2011,6 +2018,28 @@ mod tests {
         t.sftp_put_bytes(b"payload", Path::new("/remote")).await;
 
         assert_eq!(t.last_upload(), Some(&Ok(())));
+    }
+
+    /// Mutations caught: recording an upload that failed, recording past
+    /// the record limit, or hashing other bytes than the ones sent.
+    #[tokio::test]
+    async fn a_sent_upload_is_recorded_in_the_host_log() {
+        let mut t = enabled_with(MockConnection::new("h1"));
+        t.sftp_put_bytes(b"echo ok\n", Path::new("/tmp/wd/t.sh"))
+            .await;
+        let entry = t.out().last().expect("an entry");
+        assert_eq!(
+            entry.upload,
+            mtui_types::hostlog::Upload::of("/tmp/wd/t.sh", b"echo ok\n")
+        );
+        assert!(entry.started.is_some());
+
+        let big = vec![b'x'; mtui_types::hostlog::UPLOAD_RECORD_LIMIT + 1];
+        t.sftp_put_bytes(&big, Path::new("/tmp/wd/big")).await;
+        let mut bad = enabled_with(MockConnection::new("h2").with_sftp_put_failure("disk full"));
+        bad.sftp_put_bytes(b"echo ok\n", Path::new("/tmp/wd/t.sh"))
+            .await;
+        assert_eq!((t.out().len(), bad.out().len()), (1, 0));
     }
 
     /// The returned outcome must mirror what is recorded — dropping either

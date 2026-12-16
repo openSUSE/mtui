@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mtui_hosts::HostsGroup;
-use mtui_types::hostlog::{Build, CommandLog, HostLog};
+use mtui_types::hostlog::{Build, CommandLog, HostLog, Upload, UploadContent};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
 
@@ -58,6 +58,58 @@ struct Line {
     /// The generation's first `prepare` or `update`, once dispatched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     first_install: Option<StoredInstall>,
+    /// The file `put` sent, when the entry records an upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upload: Option<StoredUpload>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredUpload {
+    path: String,
+    size: u64,
+    sha256: String,
+    content: StoredContent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum StoredContent {
+    Text(String),
+    Binary,
+    TooLarge,
+    Credentials,
+}
+
+impl From<Upload> for StoredUpload {
+    fn from(u: Upload) -> Self {
+        Self {
+            path: u.path,
+            size: u.size,
+            sha256: u.sha256,
+            content: match u.content {
+                UploadContent::Text(text) => StoredContent::Text(text),
+                UploadContent::Binary => StoredContent::Binary,
+                UploadContent::TooLarge => StoredContent::TooLarge,
+                UploadContent::Credentials => StoredContent::Credentials,
+            },
+        }
+    }
+}
+
+impl From<StoredUpload> for Upload {
+    fn from(u: StoredUpload) -> Self {
+        Self {
+            path: u.path,
+            size: u.size,
+            sha256: u.sha256,
+            content: match u.content {
+                StoredContent::Text(text) => UploadContent::Text(text),
+                StoredContent::Binary => UploadContent::Binary,
+                StoredContent::TooLarge => UploadContent::TooLarge,
+                StoredContent::Credentials => UploadContent::Credentials,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,6 +357,7 @@ fn lines(claim: &Claim, log: &HostLog, at: u64) -> Vec<Line> {
                     at: f.at,
                     when: f.when,
                 }),
+                upload: e.upload.map(StoredUpload::from),
             }
         })
         .collect()
@@ -519,6 +572,7 @@ fn parse(text: &str, path: &Path) -> BTreeMap<String, Vec<HostLog>> {
         {
             entry = entry.with_started(at);
         }
+        entry.upload = line.upload.map(Upload::from);
         g.log.push(entry);
     }
     if torn > 0 || gaps > 0 {
@@ -893,6 +947,29 @@ mod tests {
             .unwrap();
         let read = read(dir.path(), "R", READ_CAP).await.unwrap();
         assert_eq!(read["h"][0][0], ran);
+    }
+
+    /// Mutations caught: an upload's record or any kind of its content not
+    /// written, so `{{file:}}` no longer resolves from a kept log.
+    #[tokio::test]
+    async fn a_kept_upload_reads_back_as_it_was_sent() {
+        use mtui_types::hostlog::Upload;
+        let dir = tempfile::tempdir().unwrap();
+        let live: HostLog = [
+            &b"echo ok\n"[..],
+            b"\0bin",
+            b"curl https://u:p@example.com/\n",
+            "x".repeat(300 * 1024).as_bytes(),
+        ]
+        .iter()
+        .map(|bytes| CommandLog::uploaded(Upload::of("/tmp/f", bytes).unwrap()))
+        .collect();
+        let mut archive = LogArchive::default();
+        append(dir.path(), "R", &archive.claim("R", "h", &live, 1))
+            .await
+            .unwrap();
+        let read = read(dir.path(), "R", READ_CAP).await.unwrap();
+        assert_eq!(read["h"][0], live);
     }
 
     /// A line kept before entries carried their flags and start stamp reads

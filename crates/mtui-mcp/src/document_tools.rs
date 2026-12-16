@@ -62,9 +62,11 @@ const IF_REVISION_NOTE: &str = "With `if_revision`, the write is refused and not
 const LOG_REF_NOTE: &str = "In a `comment` field, `{{log:<host>:<n>}}` is replaced by entry <n> of <host>'s \
      command log as show_log numbers it (`log:<host>:<n>`): a fenced block with the command, its \
      output, exit code, runtime, start time and a seal that shows any later edit. `:lines=<a>-<b>`, \
-     `:head=<n>` or `:tail=<n>` after <n> trims stdout. In an issue or testing comment, a fenced \
-     block with a command line and no reference is a report_check error unless its first line \
-     is `[not from the mtui log: <why>]`.";
+     `:head=<n>` or `:tail=<n>` after <n> trims stdout. `{{file:<host>:<path>}}` is replaced by \
+     the content `put` sent to <path> on <host> in this session, with its sha256 and a seal; \
+     `:upload=<k>` picks the k-th upload of <path> (default: the last). In an issue or testing \
+     comment, a fenced block with a command line and no reference is a report_check error \
+     unless its first line is `[not from the mtui log: <why>]`.";
 
 const LOG_REF_KEPT: &str = "Text sent back as stored is kept as it is; a reference newly written in any \
      other field, or one that does not resolve, refuses the whole write.";
@@ -1910,16 +1912,21 @@ async fn report_field_write(
     .await
 }
 
-/// Whether `text` opens and closes with a log reference, each expanding to
-/// a fenced block.
+/// Whether `text` opens and closes with a log or file reference, each
+/// expanding to a fenced block.
 fn reference_seams(text: &str) -> Seams {
-    let closes = text.rfind(policy::LOG_REF_OPEN).is_some_and(|at| {
-        text[at..]
-            .find("}}")
-            .is_some_and(|close| at + close + 2 == text.len())
-    });
+    let opens = [policy::LOG_REF_OPEN, policy::FILE_REF_OPEN];
+    let closes = opens
+        .iter()
+        .filter_map(|open| text.rfind(open))
+        .max()
+        .is_some_and(|at| {
+            text[at..]
+                .find("}}")
+                .is_some_and(|close| at + close + 2 == text.len())
+        });
     Seams {
-        start: text.starts_with(policy::LOG_REF_OPEN),
+        start: opens.iter().any(|open| text.starts_with(open)),
         end: closes,
     }
 }
@@ -2240,6 +2247,12 @@ mod tests {
         assert_eq!(seams("{{log:h1:1}} then"), (true, false));
         assert_eq!(seams("{{log:h1:1}} and {{log:h2:1}} then"), (true, false));
         assert_eq!(seams("plain }}"), (false, false));
+        assert_eq!(seams("{{file:h1:/t.sh}}"), (true, true));
+        assert_eq!(
+            seams("{{file:h1:/t.sh}} and {{log:h1:1}} then"),
+            (true, false)
+        );
+        assert_eq!(seams("{{log:h1:1}} then {{file:h1:/t.sh}}"), (true, true));
     }
 
     /// The document-tool `template busy` refusal is a busy refusal; the
