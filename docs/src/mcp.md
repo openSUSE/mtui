@@ -491,17 +491,18 @@ end.
 - `unload`, `load_template`, `regenerate`, `checkout`, `approve` and `reject`
   on a template another call holds are refused with `template busy: <RRID>`,
   naming the holder when the lock view knows it. Their check for uncommitted
-  edits refuses at once, and so does `unload`'s check for an update this
-  session did not roll back (`unload` and `remove_host` take `force=true` to
-  remove anyway; see [Locking](concepts.md#locking)); with `discard_authored`
-  and `force`, or when the template is taken after those checks, `unload` and
-  a reload wait at most the host-close budget (45 seconds) for it. Either way
-  a refused template stays loaded with its hosts and locks as they were; a `regenerate` refused this way
-  after TeReGen rebuilt the template says so first (`regenerated <RRID>, but
-  another call holds it, …`). Once they have the template, releasing its pool
-  claims and closing its hosts get 45 seconds each, so their exclusive hold
-  can last up to 135 seconds, and every other call on the session waits with
-  it.
+  edits refuses at once, and so does the check of `unload` and a reload for an
+  update this session did not roll back (`unload`, `remove_host` and
+  `load_template` take `force=true`, `regenerate` `force_reload=true`, to go on
+  anyway; see [Locking](concepts.md#locking)); with `discard_authored` and that
+  override, or when the template is taken after those checks, `unload` and a
+  reload wait at most the host-close budget (45 seconds) for it. Either way a
+  refused template stays loaded with its hosts and locks as they were; a
+  `regenerate` refused this way after TeReGen rebuilt the template says so
+  first (`regenerated <RRID>, but another call holds it, …`). Once they have
+  the template, releasing its pool claims and closing its hosts get 45 seconds
+  each, so their exclusive hold can last up to 135 seconds, and every other
+  call on the session waits with it.
 - How long each call waited for the session is its `call_log` entry's
   `queued_ms`.
 - A call refused as `session busy` or `template busy` is counted in the

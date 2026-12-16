@@ -859,6 +859,11 @@ expression: pretty
           "description": "re-load an already-loaded template even though its report document holds edits that were never committed, and delete the uncommitted edits an earlier run saved for it",
           "type": "boolean"
         },
+        "force": {
+          "default": false,
+          "description": "re-load an already-loaded template even though an update this session applied, or packages its prepare ran for, were not rolled back on one of its hosts",
+          "type": "boolean"
+        },
         "force_continue": {
           "default": false,
           "description": "Load a stale checked-out template as-is, instead of aborting, once TeReGen has refused to regenerate it non-interactively.",
@@ -1178,6 +1183,11 @@ expression: pretty
         "force": {
           "default": false,
           "description": "overwrite an existing (but unedited) template",
+          "type": "boolean"
+        },
+        "force_reload": {
+          "default": false,
+          "description": "reload a loaded template even though an update this session applied, or packages its prepare ran for, were not rolled back on one of its hosts",
           "type": "boolean"
         },
         "ignore_inconsistent": {

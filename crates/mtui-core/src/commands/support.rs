@@ -987,6 +987,13 @@ pub(crate) enum Removal<'a> {
     Hosts,
     /// `unload` of the template loaded under this RRID.
     Template(&'a str),
+    /// `command`'s reload of the template loaded under `rrid`, overridden by
+    /// the boolean argument `flag`.
+    Reload {
+        command: &'a str,
+        rrid: &'a str,
+        flag: &'a str,
+    },
 }
 
 /// Refuses, before anything is torn down, a removal that would drop a host
@@ -1011,19 +1018,62 @@ pub(crate) fn update_left_guard(
     if hosts.is_empty() {
         return Ok(());
     }
-    let (refused, anyway) = match removal {
+    let (refused, anyway, flag) = match removal {
         Removal::Hosts => (
             "remove_host refused, nothing was removed".to_owned(),
             "remove",
+            "force",
         ),
-        Removal::Template(rrid) => (format!("unload refused, {rrid} stays loaded"), "unload"),
+        Removal::Template(rrid) => (
+            format!("unload refused, {rrid} stays loaded"),
+            "unload",
+            "force",
+        ),
+        Removal::Reload {
+            command,
+            rrid,
+            flag,
+        } => (
+            format!("{command} refused, {rrid} was not reloaded"),
+            "reload",
+            flag,
+        ),
     };
     Err(CommandError::Other(format!(
         "{refused}: this session's update or `prepare` is still on {}; run `downgrade` there \
-         first (`uninstall` also settles packages only `prepare` ran for), or pass --force \
-         (force=true over MCP) to {anyway} anyway",
-        hosts.join(", ")
+         first (`uninstall` also settles packages only `prepare` ran for), or pass --{} \
+         ({flag}=true over MCP) to {anyway} anyway",
+        hosts.join(", "),
+        flag.replace('_', "-")
     )))
+}
+
+/// [`update_left_guard`] for `command`'s reload of `rrid`, which tears down
+/// the loaded report's hosts; nothing to refuse when `rrid` is not loaded.
+pub(crate) fn reload_update_left_guard(
+    session: &mut Session,
+    command: &str,
+    rrid: &str,
+    flag: &str,
+    force: bool,
+) -> Result<(), CommandError> {
+    if force {
+        return Ok(());
+    }
+    match session.with_report(rrid, |r| r.base().targets.leftovers()) {
+        Ok(leftovers) => update_left_guard(
+            session,
+            &leftovers,
+            Removal::Reload {
+                command,
+                rrid,
+                flag,
+            },
+            false,
+        ),
+        Err(crate::session::ReportAccess::Busy) => Err(CommandError::TemplateBusy(rrid.to_owned())),
+        Err(crate::session::ReportAccess::NotLoaded) => Ok(()),
+    }
 }
 
 /// One `warning:` line per host whose packages changed since connect, or
