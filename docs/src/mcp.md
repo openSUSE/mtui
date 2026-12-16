@@ -165,7 +165,8 @@ A session's teardown releases its pool claims, removes its operation locks
 the session ends: on stdin EOF, `SIGINT`, `SIGTERM` or `SIGHUP` under stdio;
 under HTTP when the client ends the session (`DELETE`, or `session_close` for a
 handle session), when the transport's keep-alive gives up on it, at the idle sweep, and for every session at server
-shutdown on the same signals. A teardown other than a shutdown gives up after 45
+shutdown on the same signals. Under either transport, every session is also
+torn down at a shutdown a failed server task starts (see [Shutdown](#shutdown)). A teardown other than a shutdown gives up after 45
 seconds; a shutdown has its own budget (see [Shutdown](#shutdown)). None of these is ever refused. Every
 teardown logs at WARN, prefixed `close:` or `shutdown:`, what it left on a host
 and each template with uncommitted document edits: where the saved copy is, or
@@ -223,8 +224,10 @@ only exist for as long as something holds it.
 
 ### Shutdown
 
-A shutdown starts on stdin EOF, `SIGINT`, `SIGTERM` or `SIGHUP` and has
-`[mcp] shutdown_timeout` seconds (default 8) in all:
+A shutdown starts on stdin EOF, `SIGINT`, `SIGTERM` or `SIGHUP`, or when a
+task the server cannot run without ends: the service loop (under HTTP, the
+HTTP server) failing, or the signal forwarder or the idle-session sweeper
+panicking. It has `[mcp] shutdown_timeout` seconds (default 8) in all:
 
 - From its start every tool call is refused with `server shutting down; the
   call was not started`, no job starts and no new HTTP session opens.
@@ -243,9 +246,10 @@ A shutdown starts on stdin EOF, `SIGINT`, `SIGTERM` or `SIGHUP` and has
 A repeat of the signal that started the shutdown, at least 500 ms after it,
 exits at once with status 128 plus the signal number (130, 143, 129) and a
 warning that operation locks and pool claims may be left on the hosts. Any
-other signal, and any signal after a shutdown stdin EOF started, is logged and
-the shutdown continues. Under stdio, a signal that arrives before the client
+other signal, and any signal after a shutdown stdin EOF or a failed task
+started, is logged and the shutdown continues. Under stdio, a signal that arrives before the client
 has sent `initialize` exits at once with that status: nothing is loaded yet.
+A shutdown a failed task started exits with status 1 once it is done.
 
 The shutdown logs at WARN, prefixed `shutdown:`, each job it interrupted (id,
 tool, templates, hosts, and whether it stopped at a checkpoint or was aborted
@@ -567,10 +571,12 @@ so they are quarantined. Until a template is unloaded or loaded again with
 panic, or one that happened before the call knew its templates, quarantines
 nothing. `session_info` lists the quarantined templates under `faults`.
 
-A panic cannot always be contained: a stack overflow, running out of memory
-or a panic inside the server's own transport still end the process, and a
-lock taken on a host in the instant before the panic may not be known yet;
-`list_locks` shows it.
+A panic cannot always be contained: a stack overflow or running out of memory
+still end the process at once, and a lock taken on a host in the instant
+before the panic may not be known yet; `list_locks` shows it. A panic that
+ends the server's own transport, signal forwarder or idle-session sweeper
+ends the process too, but only after the [shutdown](#shutdown) has torn every
+session down, with status 1.
 
 ### Diagnosing a stuck process
 
