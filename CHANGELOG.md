@@ -184,6 +184,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   running mtui owns is refused. A restore refused over a changed server
   copy now says to read the saved values before the discard. **MCP schema
   note:** both tools gain the optional enum `source` (#1027).
+- MCP: `report_field_read` takes the same `source`, so a saved field larger
+  than `[mcp] max_output_bytes` pages whole instead of reading cut off. Its
+  `uncommitted` reply adds `"source": "uncommitted"` and `differs`, and
+  carries no `revision`. An over-budget `uncommitted` read of a section, an
+  issue or a container field elides its largest text fields as a `local`
+  one does, and each stub carries `"source": "uncommitted"` to pass back to
+  `report_field_read`. A reply that cannot elide enough and is cut keeps
+  `source` and `differs`, and its notice names `source: "uncommitted"`; a
+  cut `published_report` or `published_files` reply keeps its `source`.
+  **MCP schema note:** `report_field_read` gains the optional enum `source`
+  (#1068).
 - Host log entries record when each command started (UTC, RFC 3339 with
   milliseconds). `{{log:}}` blocks end `[exit code N, runtime S s, started
   <ts>]`, `show_log` prints `[runtime S s, started <ts>]` under each

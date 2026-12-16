@@ -179,7 +179,7 @@ expression: pretty
     "read_only": false
   },
   {
-    "description": "Read one field of the report document by its RFC 6901 `pointer`, such as one an over-budget report_section_read or report_issue_read reply lists under `elided`. A text field returns `size` (bytes), `total_lines`, `offset`, `returned_lines` and `content`, its stored text exactly; `offset`/`limit` page a 1-indexed line window, and a reply that stops early, at `limit` or at the `[mcp] max_output_bytes` budget, carries `next_offset`, so concatenated pages are the whole field. A line over the budget is cut and flagged with `cut_line` and `truncated`; its reply's `next_offset` names the same line and `next_byte` the byte to resume it at, passed back as `byte`. Any other field returns `value`; over the budget its largest text fields come back as `elided` stubs, each read here by its pointer. Every page carries `revision`; pass it as a write's `if_revision`. Needs a loaded report document; without one it refuses (run load_template or regenerate). Pass `template=<rrid>` to target a specific loaded template; required when more than one is loaded.",
+    "description": "Read one field of the report document by its RFC 6901 `pointer`, such as one an over-budget report_section_read or report_issue_read reply lists under `elided`. A text field returns `size` (bytes), `total_lines`, `offset`, `returned_lines` and `content`, its stored text exactly; `offset`/`limit` page a 1-indexed line window, and a reply that stops early, at `limit` or at the `[mcp] max_output_bytes` budget, carries `next_offset`, so concatenated pages are the whole field. A line over the budget is cut and flagged with `cut_line` and `truncated`; its reply's `next_offset` names the same line and `next_byte` the byte to resume it at, passed back as `byte`. Any other field returns `value`; over the budget its largest text fields come back as `elided` stubs, each read here by its pointer and `source`, if any. Every page carries `revision`; pass it as a write's `if_revision`. `source: \"uncommitted\"` reads the edits an earlier run saved instead (see load_template's notice), with `differs` against the loaded document, so they can be re-applied after `discard_authored`; it refuses when none is waiting. That reply carries no `revision`, as the token names the loaded document. Needs a loaded report document; without one it refuses (run load_template or regenerate). Pass `template=<rrid>` to target a specific loaded template; required when more than one is loaded.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -202,6 +202,15 @@ expression: pretty
         },
         "pointer": {
           "description": "RFC 6901 pointer of the field, such as `/testing/regression/comment`.",
+          "type": "string"
+        },
+        "source": {
+          "default": "local",
+          "description": "`local`: the loaded document. `uncommitted`: the copy an earlier run saved, while load_template reports one waiting; read-only.",
+          "enum": [
+            "local",
+            "uncommitted"
+          ],
           "type": "string"
         },
         "template": {

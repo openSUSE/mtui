@@ -23,6 +23,17 @@ use serde_json::{Map, Value};
 /// `total − limit`, independent of the bytes the boundary trim sheds.
 #[must_use]
 pub(crate) fn cap_output(text: String, limit: usize) -> String {
+    cap_naming(text, limit, "report_field_read")
+}
+
+/// [`cap_output`] of a reply read from the saved copy: its notice pages it
+/// with `source: "uncommitted"`, not from the loaded document.
+#[must_use]
+pub(crate) fn cap_saved_output(text: String, limit: usize) -> String {
+    cap_naming(text, limit, "report_field_read with source \"uncommitted\"")
+}
+
+fn cap_naming(text: String, limit: usize, field_read: &str) -> String {
     if limit == 0 {
         return text;
     }
@@ -38,7 +49,7 @@ pub(crate) fn cap_output(text: String, limit: usize) -> String {
     let dropped = total - limit;
     let mut head = text;
     head.truncate(cut);
-    head.push_str(&truncation_notice(dropped, limit));
+    head.push_str(&notice(dropped, limit, field_read));
     head
 }
 
@@ -51,11 +62,15 @@ pub(crate) fn cap_output(text: String, limit: usize) -> String {
 /// tool-conditional.
 #[must_use]
 pub(crate) fn truncation_notice(dropped: usize, limit: usize) -> String {
+    notice(dropped, limit, "report_field_read")
+}
+
+fn notice(dropped: usize, limit: usize, field_read: &str) -> String {
     format!(
         "\n…[truncated {dropped} bytes; output exceeded the \
          [mcp] max_output_bytes={limit} budget — narrow the call (fewer hosts, \
          a less verbose command), page with offset/limit where the tool offers \
-         it (show_log, report_file_read, report_field_read), or raise [mcp] max_output_bytes]"
+         it (show_log, report_file_read, {field_read}), or raise [mcp] max_output_bytes]"
     )
 }
 
