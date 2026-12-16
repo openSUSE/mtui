@@ -515,11 +515,9 @@ impl SessionRegistry {
         let live = Arc::clone(&self.live);
         let timeout = self.idle_timeout;
         let parallel = self.sweep_parallel;
-        // Fatal: without it idle sessions would hold their hosts for good.
-        Some(tokio::spawn(crate::panic_guard::fatal(
-            "idle-session sweeper",
-            sweep_loop(live, timeout, parallel, cancel),
-        )))
+        // Its handle ending before the cancel is a panic, which the serve loop
+        // turns into the shutdown: without it idle sessions would hold their hosts for good.
+        Some(tokio::spawn(sweep_loop(live, timeout, parallel, cancel)))
     }
 
     /// Whether the server's shutdown has begun.
@@ -551,10 +549,11 @@ impl SessionRegistry {
         // Repeated until both are empty: a guard may drop while we wait.
         loop {
             let (sessions, closing) = {
-                let mut state = match self.live.lock() {
-                    Ok(s) => s,
-                    Err(_) => return false,
-                };
+                // Taken over from a panicked sweeper: the shutdown is what
+                // releases the hosts' locks, and the closes that guards spawn
+                // during it must still be tracked.
+                let mut state = crate::util::lock_unpoisoned(&self.live);
+                self.live.clear_poison();
                 let mut sessions = state.upgrades();
                 sessions.append(&mut state.retired);
                 state.clear();
@@ -663,6 +662,9 @@ fn collect_stale(live: &LiveSet, timeout: Duration, now: u64) -> Vec<(u64, Arc<M
         .collect()
 }
 
+/// The name the idle sweeper's panic is logged under.
+pub(crate) const SWEEPER_TASK: &str = "idle-session sweeper";
+
 /// The idle-sweeper body: periodically evict + close quiet sessions.
 async fn sweep_loop(live: LiveSet, timeout: Duration, parallel: usize, cancel: CancellationToken) {
     let interval = Duration::from_millis((timeout.as_millis() as u64 / 2).max(1000));
@@ -691,7 +693,10 @@ async fn sweep_once(live: &LiveSet, timeout: Duration, parallel: usize) {
     // removed here are closed, so a spared session is never torn down.
     let mut to_close: Vec<Arc<McpSession>> = live
         .lock()
-        .map(|mut state| std::mem::take(&mut state.retired))
+        .map(|mut state| {
+            crate::panic_guard::trip_task(SWEEPER_TASK);
+            std::mem::take(&mut state.retired)
+        })
         .unwrap_or_default();
     for (id, session) in collect_stale(live, timeout, now) {
         let mut state = match live.lock() {
@@ -1170,6 +1175,30 @@ mod tests {
         for path in [TARGET_LOCK_PATH, POOL_LOCK_PATH] {
             assert!(probe.file_contents(path).is_none(), "{path} released");
         }
+    }
+
+    /// A shutdown that took the live set over from a panicked holder clears
+    /// the poison, so a session that ends after it still has its close tracked.
+    #[tokio::test]
+    async fn a_shutdown_after_a_poisoning_still_tracks_later_closes() {
+        let reg = reg_with_idle(Duration::from_secs(3600));
+        let (server, _probe) = server_holding_h1(&reg).await;
+        let live = Arc::clone(&reg.live);
+        let _ = std::thread::spawn(move || {
+            let _held = live.lock();
+            panic!("{} holding the live set", crate::testkit::PANIC_MARKER);
+        })
+        .join();
+        assert!(reg.live.is_poisoned());
+
+        assert!(reg.shutdown_all(Duration::from_secs(5)).await);
+        assert!(!reg.live.is_poisoned(), "the shutdown clears the poison");
+        drop(server);
+        assert_eq!(
+            reg.live.lock().unwrap().closing.len(),
+            1,
+            "a drop after the shutdown spawned one tracked close"
+        );
     }
 
     /// A session swept (or shut down) while rmcp kept serving it may attach

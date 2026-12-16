@@ -22,6 +22,7 @@ use mtui_core::{
     resolve_log_directives,
 };
 use rmcp::ServiceExt;
+use rmcp::service::QuitReason;
 use rmcp::transport::streamable_http_server::session::local::{LocalSessionManager, SessionConfig};
 use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
 use tokio_util::sync::CancellationToken;
@@ -49,10 +50,14 @@ pub async fn run() -> anyhow::Result<()> {
     let color = ColorMode::from(args.color);
     let log_level = init_tracing(args.debug, color);
     tracing::debug!(debug = args.debug, "mtui-mcp starting");
+    serve(&args, log_level).await
+}
 
+/// Serves on the transport `args` selects.
+async fn serve(args: &McpArgs, log_level: Option<LogLevelControl>) -> anyhow::Result<()> {
     match args.transport {
-        Transport::Stdio => serve_stdio(&args, log_level).await,
-        Transport::Http => serve_http(&args, log_level).await,
+        Transport::Stdio => serve_stdio(args, log_level).await,
+        Transport::Http => serve_http(args, log_level, std::process::exit).await,
     }
 }
 
@@ -74,39 +79,209 @@ async fn serve_stdio(args: &McpArgs, log_level: Option<LogLevelControl>) -> anyh
     // finds nothing to tear down.
     let running = tokio::select! {
         r = server.serve((tokio::io::stdin(), tokio::io::stdout())) => r?,
-        Some(name) = signals.recv() => {
-            tracing::info!("mtui-mcp: received {name} before the client initialized; exiting");
+        name = signals.recv() => {
+            let code = match name {
+                Some(name) => {
+                    tracing::info!(
+                        "mtui-mcp: received {name} before the client initialized; exiting"
+                    );
+                    signal_exit_code(name)
+                }
+                None => {
+                    tracing::error!("mtui-mcp: the {FORWARDER_TASK} ended; exiting");
+                    Stop::Fault(FORWARDER_TASK, None).exit_code()
+                }
+            };
             flush_otel(otel, tokio::time::Instant::now()).await;
-            std::process::exit(signal_exit_code(name));
+            std::process::exit(code);
         }
     };
 
-    // Block until stdin EOF or a signal, then tear down: without this the
-    // loaded template's remote pool claims leak until a manual `unlock -f -p`
+    // Block until stdin EOF, a signal or a fault, then tear down: without this
+    // the loaded template's remote pool claims leak until a manual `unlock -f -p`
     // (or the pool stale-reap). The service loop runs on in its own task after
     // a signal, so the calls the shutdown interrupts still get their replies.
-    let mut waiting = tokio::spawn(running.waiting());
-    let first = tokio::select! {
-        r = &mut waiting => {
-            r??;
-            None
+    let code = stdio_until_stopped(
+        tokio::spawn(running.waiting()),
+        &session,
+        budget,
+        otel,
+        &mut signals,
+    )
+    .await;
+    // Returning would drop the runtime, which waits on the blocking stdin read
+    // of a client that keeps stdin open.
+    std::process::exit(code);
+}
+
+/// Waits for the stdio service loop `waiting` to end, a signal or a fault,
+/// then tears `session` down: the status to exit with.
+async fn stdio_until_stopped(
+    waiting: tokio::task::JoinHandle<Result<QuitReason, tokio::task::JoinError>>,
+    session: &Arc<McpSession>,
+    budget: Duration,
+    otel: Option<Arc<crate::otel::OtelExporter>>,
+    signals: &mut tokio::sync::mpsc::UnboundedReceiver<&'static str>,
+) -> i32 {
+    let stop = wait_for_stop(
+        SERVICE_TASK,
+        async { service_outcome(waiting.await) },
+        &mut None,
+        signals,
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + budget;
+    match shut_down(&stop, session.shutdown(budget), signals).await {
+        Ok(code) => {
+            flush_otel(otel, deadline).await;
+            code
         }
-        Some(name) = signals.recv() => {
-            tracing::info!("mtui-mcp: received {name}");
-            Some(name)
-        }
-    };
+        Err(force) => force.code,
+    }
+}
+
+/// Tears the sessions down once serving stopped for `stop`: the end both
+/// serve loops share. Returns the status to exit with, or the forced exit a
+/// repeat of `stop`'s signal asked for.
+async fn shut_down<T>(
+    stop: &Stop,
+    teardown: impl Future<Output = T>,
+    signals: &mut tokio::sync::mpsc::UnboundedReceiver<&'static str>,
+) -> Result<i32, ForceExit> {
     tracing::info!(
         "mtui-mcp: shutting down; stopping jobs, releasing pool claims and disconnecting hosts"
     );
-    let deadline = tokio::time::Instant::now() + budget;
-    if let Err(force) = run_shutdown(session.shutdown(budget), first, &mut signals).await {
-        std::process::exit(force.code);
+    run_shutdown(teardown, stop.signal(), signals).await?;
+    Ok(stop.exit_code())
+}
+
+/// Why the server stops serving.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Stop {
+    /// The client disconnected, or the listener stopped on its own.
+    Closed,
+    /// A termination signal.
+    Signal(&'static str),
+    /// A task the server cannot run without ended: the service loop, the
+    /// HTTP server, the signal forwarder or the idle-session sweeper; with the
+    /// error it failed with, where it returned one.
+    Fault(&'static str, Option<String>),
+}
+
+impl Stop {
+    /// The signal that started the shutdown, for [`run_shutdown`].
+    fn signal(&self) -> Option<&'static str> {
+        match *self {
+            Self::Signal(name) => Some(name),
+            Self::Closed | Self::Fault(..) => None,
+        }
     }
-    flush_otel(otel, deadline).await;
-    // Returning would drop the runtime, which waits on the blocking stdin read
-    // of a client that keeps stdin open.
-    std::process::exit(first.map_or(0, signal_exit_code));
+
+    /// The exit status once the sessions are torn down.
+    fn exit_code(&self) -> i32 {
+        match *self {
+            Self::Closed => 0,
+            Self::Signal(name) => signal_exit_code(name),
+            Self::Fault(..) => 1,
+        }
+    }
+}
+
+/// The name the stdio service loop's failure is logged under.
+const SERVICE_TASK: &str = "service loop";
+
+/// The name the HTTP server task's failure is logged under.
+const SERVER_TASK: &str = "HTTP server";
+
+/// The name the signal forwarder's panic is logged under.
+const FORWARDER_TASK: &str = "signal forwarder";
+
+/// Waits for the first reason to stop: the `service` task, named
+/// `service_task`, ending (`Err` when it failed), a signal, or the signal
+/// forwarder or the idle `sweeper` dying.
+///
+/// Every one of them leads to the same teardown, so a dead background task
+/// releases the hosts' locks instead of aborting past them. A sweeper that
+/// ended is taken out of `sweeper`.
+async fn wait_for_stop(
+    service_task: &'static str,
+    service: impl Future<Output = Result<(), String>>,
+    sweeper: &mut Option<tokio::task::JoinHandle<()>>,
+    signals: &mut tokio::sync::mpsc::UnboundedReceiver<&'static str>,
+) -> Stop {
+    async fn ended(
+        sweeper: Option<&mut tokio::task::JoinHandle<()>>,
+    ) -> Result<(), tokio::task::JoinError> {
+        match sweeper {
+            Some(handle) => handle.await,
+            None => std::future::pending().await,
+        }
+    }
+    let stop = tokio::select! {
+        r = service => match r {
+            Ok(()) => Stop::Closed,
+            Err(error) => {
+                tracing::error!(%error, "mtui-mcp: the {service_task} failed");
+                Stop::Fault(service_task, Some(error))
+            }
+        },
+        name = signals.recv() => match name {
+            Some(name) => {
+                tracing::info!("mtui-mcp: received {name}");
+                Stop::Signal(name)
+            }
+            None => Stop::Fault(FORWARDER_TASK, None),
+        },
+        r = ended(sweeper.as_mut()) => {
+            let cause = r.err().map(|error| error.to_string());
+            if let Some(error) = &cause {
+                tracing::error!(%error, "mtui-mcp: the {} failed", crate::provider::SWEEPER_TASK);
+            }
+            Stop::Fault(crate::provider::SWEEPER_TASK, cause)
+        }
+    };
+    if matches!(stop, Stop::Fault(crate::provider::SWEEPER_TASK, _)) {
+        *sweeper = None;
+    }
+    if let Stop::Fault(task, _) = stop {
+        tracing::error!("mtui-mcp: the {task} ended; shutting down");
+    }
+    stop
+}
+
+/// How the stdio service loop ended: `Err` for a panic in it or in its own
+/// tasks, `Ok` for a disconnect or a cancel.
+fn service_outcome(
+    joined: Result<Result<QuitReason, tokio::task::JoinError>, tokio::task::JoinError>,
+) -> Result<(), String> {
+    match joined {
+        Ok(Ok(QuitReason::JoinError(error)) | Err(error)) | Err(error) => Err(error.to_string()),
+        Ok(Ok(_)) => Ok(()),
+    }
+}
+
+/// How the HTTP server task ended: `Err` for a failure or a panic in it.
+fn server_outcome(
+    joined: Result<std::io::Result<()>, tokio::task::JoinError>,
+) -> Result<(), String> {
+    match joined {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// What `serve_http` returns once its sessions are torn down after `stop`.
+fn http_outcome(stop: Stop) -> anyhow::Result<()> {
+    match stop {
+        Stop::Fault(task, Some(cause)) => Err(anyhow::anyhow!(
+            "the {task} failed: {cause}; sessions were torn down before exiting"
+        )),
+        Stop::Fault(task, None) => Err(anyhow::anyhow!(
+            "the {task} ended; sessions were torn down before exiting"
+        )),
+        Stop::Closed | Stop::Signal(_) => Ok(()),
+    }
 }
 
 /// Prove the configured `[mcp] audit_log` can be opened, before serving.
@@ -220,15 +395,17 @@ impl Signals {
     /// both read.
     fn forward(mut self) -> tokio::sync::mpsc::UnboundedReceiver<&'static str> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        // Fatal: without it no signal would ever reach the shutdown.
-        tokio::spawn(crate::panic_guard::fatal("signal forwarder", async move {
+        // A panic drops `tx`, which the serve loop turns into the shutdown:
+        // without the task no signal would ever reach it.
+        tokio::spawn(async move {
             loop {
+                crate::panic_guard::trip_task(FORWARDER_TASK);
                 let name = self.recv().await;
                 if tx.send(name).is_err() {
                     return;
                 }
             }
-        }));
+        });
         rx
     }
 }
@@ -253,7 +430,8 @@ struct ForceExit {
 /// Only a repeat of `first`, the signal that started the shutdown, at least
 /// [`REPEAT_DEBOUNCE`] after the shutdown began cuts it short: another kind
 /// (clients commonly close stdin and then send `SIGTERM`), or any signal after
-/// a shutdown stdin EOF started, is logged and the teardown continues.
+/// a shutdown stdin EOF or a failed task started, is logged and the teardown
+/// continues.
 async fn run_shutdown<T>(
     teardown: impl Future<Output = T>,
     first: Option<&'static str>,
@@ -302,8 +480,13 @@ async fn flush_otel(otel: Option<Arc<crate::otel::OtelExporter>>, deadline: toki
 /// # Errors
 ///
 /// Returns an error if the TCP listener cannot bind `--host:--port`, or if the
-/// server loop fails for a reason other than Ctrl-C.
-async fn serve_http(args: &McpArgs, log_level: Option<LogLevelControl>) -> anyhow::Result<()> {
+/// server loop fails for a reason other than Ctrl-C. A repeated signal that
+/// cuts the teardown short calls `exit` with its status.
+async fn serve_http(
+    args: &McpArgs,
+    log_level: Option<LogLevelControl>,
+    exit: fn(i32) -> !,
+) -> anyhow::Result<()> {
     let config = args.resolve_config();
     mtui_hosts::lease::init(mtui_core::Instance::current().id(), &config);
     probe_audit_sink(&config).await?;
@@ -324,6 +507,8 @@ async fn serve_http(args: &McpArgs, log_level: Option<LogLevelControl>) -> anyho
     let budget = Duration::from_secs(config.mcp_shutdown_timeout);
     let mut signals = Signals::install().forward();
     let sessions = http_sessions(config, log_level);
+    #[cfg(test)]
+    tests::SERVED.with(|slot| *slot.borrow_mut() = Some(sessions.clone()));
 
     // No-op when session_idle_timeout == 0.
     let sweeper_cancel = CancellationToken::new();
@@ -336,22 +521,72 @@ async fn serve_http(args: &McpArgs, log_level: Option<LogLevelControl>) -> anyho
 
     // Kept serving through the teardown, so interrupted calls get their
     // replies and new ones their refusal; stopped once it is done.
-    let stop = CancellationToken::new();
-    let mut server = tokio::spawn(
-        axum::serve(listener, app)
-            .with_graceful_shutdown(stop.clone().cancelled_owned())
-            .into_future(),
-    );
-    let first = tokio::select! {
-        r = &mut server => {
-            r??;
-            None
-        }
-        Some(name) = signals.recv() => {
-            tracing::info!("mtui-mcp: received {name}");
-            Some(name)
-        }
+    let serving = CancellationToken::new();
+    let server = HttpServer {
+        task: tokio::spawn(
+            axum::serve(listener, app)
+                .with_graceful_shutdown(serving.clone().cancelled_owned())
+                .into_future(),
+        ),
+        serving,
     };
+    let stopped = http_until_stopped(
+        server,
+        sweeper,
+        sweeper_cancel,
+        sessions.shutdown_all(budget),
+        budget,
+        otel,
+        &mut signals,
+    )
+    .await;
+    match stopped {
+        Ok(outcome) => outcome,
+        Err(force) => exit(force.code),
+    }
+}
+
+/// The HTTP server task and the token that starts its graceful shutdown.
+struct HttpServer {
+    task: tokio::task::JoinHandle<std::io::Result<()>>,
+    serving: CancellationToken,
+}
+
+impl HttpServer {
+    /// Starts the graceful shutdown and aborts a server still running after a
+    /// short grace. A task that already ended is not polled again: its handle
+    /// may have been awaited, and a second poll panics.
+    async fn stop(mut self) {
+        self.serving.cancel();
+        if !self.task.is_finished()
+            && tokio::time::timeout(Duration::from_millis(500), &mut self.task)
+                .await
+                .is_err()
+        {
+            self.task.abort();
+        }
+    }
+}
+
+/// Serves until the first reason to stop, then tears the sessions down with
+/// `teardown` while `server` still answers, and stops it. `Err` is the forced
+/// exit a repeated signal asked for.
+async fn http_until_stopped<T>(
+    mut server: HttpServer,
+    mut sweeper: Option<tokio::task::JoinHandle<()>>,
+    sweeper_cancel: CancellationToken,
+    teardown: impl Future<Output = T>,
+    budget: Duration,
+    otel: Option<Arc<crate::otel::OtelExporter>>,
+    signals: &mut tokio::sync::mpsc::UnboundedReceiver<&'static str>,
+) -> Result<anyhow::Result<()>, ForceExit> {
+    let stop = wait_for_stop(
+        SERVER_TASK,
+        async { server_outcome((&mut server.task).await) },
+        &mut sweeper,
+        signals,
+    )
+    .await;
 
     sweeper_cancel.cancel();
     if let Some(handle) = sweeper {
@@ -360,22 +595,11 @@ async fn serve_http(args: &McpArgs, log_level: Option<LogLevelControl>) -> anyho
     // Cancelling the sweeper does not release live sessions (its cancel branch is
     // a bare return, and the registry holds only `Weak` handles whose `Drop`
     // cannot run the async pool-claim release), so tear them down explicitly.
-    tracing::info!(
-        "mtui-mcp: shutting down; stopping jobs, releasing pool claims and disconnecting hosts"
-    );
     let deadline = tokio::time::Instant::now() + budget;
-    if let Err(force) = run_shutdown(sessions.shutdown_all(budget), first, &mut signals).await {
-        std::process::exit(force.code);
-    }
-    stop.cancel();
-    if tokio::time::timeout(Duration::from_millis(500), &mut server)
-        .await
-        .is_err()
-    {
-        server.abort();
-    }
+    shut_down(&stop, teardown, signals).await?;
+    server.stop().await;
     flush_otel(otel, deadline).await;
-    Ok(())
+    Ok(http_outcome(stop))
 }
 
 /// The [`SessionRegistry`] `serve_http` mints its sessions from,
@@ -1190,6 +1414,620 @@ mod tests {
             run_shutdown(teardown(), Some("SIGINT"), &mut signals).await,
             Ok(7)
         );
+    }
+
+    /// Loads a template whose one host `h1` is `conn` into `session`.
+    async fn load_host(session: &McpSession, conn: mtui_hosts::MockConnection) {
+        use mtui_hosts::{HostsGroup, Target};
+        use mtui_testreport::{ObsReport, TestReport};
+        use mtui_types::RequestReviewID;
+        use mtui_types::enums::TargetState;
+
+        let target = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+        let mut guard = session.session().lock().await;
+        let mut report = ObsReport::new(guard.config.clone());
+        report.base_mut().rrid = Some(RequestReviewID::parse("SUSE:Maintenance:1:1").unwrap());
+        report.base_mut().targets = HostsGroup::new(vec![target], false);
+        guard.templates.add(Box::new(report));
+        guard.templates.set_active("SUSE:Maintenance:1:1");
+    }
+
+    /// Waits for the stop the way the serve loops do, bounded so a missed
+    /// fault fails rather than hangs.
+    async fn stop_within(
+        service: impl Future<Output = Result<(), String>>,
+        sweeper: &mut Option<tokio::task::JoinHandle<()>>,
+        signals: &mut tokio::sync::mpsc::UnboundedReceiver<&'static str>,
+    ) -> Stop {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            wait_for_stop(SERVICE_TASK, service, sweeper, signals),
+        )
+        .await
+        .expect("the fault must stop the server")
+    }
+
+    #[tokio::test]
+    async fn a_failed_service_loop_tears_the_session_down_and_exits_non_zero() {
+        let conn = mtui_hosts::MockConnection::new("h1");
+        let handle = conn.clone();
+        let session = McpSession::new(mtui_config::Config::default());
+        load_host(&session, conn).await;
+        let (_tx, mut signals) = tokio::sync::mpsc::unbounded_channel();
+
+        let waiting = tokio::spawn(async {
+            if true {
+                panic!("{} in the service loop", crate::testkit::PANIC_MARKER);
+            }
+            Ok(QuitReason::Closed)
+        });
+        let budget = Duration::from_secs(5);
+        let otel = exporter();
+        let code = tokio::time::timeout(
+            Duration::from_secs(10),
+            stdio_until_stopped(
+                waiting,
+                &session,
+                budget,
+                Some(Arc::clone(&otel)),
+                &mut signals,
+            ),
+        )
+        .await
+        .expect("the fault must stop the server");
+        assert!(handle.is_closed(), "the teardown must release the host");
+        assert_eq!(code, 1);
+        assert!(
+            otel.is_shut_down(),
+            "the exporter is flushed before the exit"
+        );
+    }
+
+    /// An OTLP exporter with no flush loop and nowhere to send.
+    fn exporter() -> Arc<crate::otel::OtelExporter> {
+        crate::otel::OtelExporter::with_client_no_flush(
+            crate::otel::OtelConfig::for_tests("http://127.0.0.1:9/v1/logs", "mtui"),
+            reqwest::Client::new(),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_repeat_of_the_stopping_signal_cuts_the_stdio_teardown_short() {
+        let session = McpSession::new(mtui_config::Config::default());
+        let conn = mtui_hosts::MockConnection::new("h1").with_close_delay(Duration::from_secs(30));
+        load_host(&session, conn).await;
+        let mut signals = signals_at(&[(0, "SIGHUP"), (600, "SIGHUP")]);
+        let began = tokio::time::Instant::now();
+        let code = stdio_until_stopped(
+            tokio::spawn(std::future::pending()),
+            &session,
+            Duration::from_secs(5),
+            None,
+            &mut signals,
+        )
+        .await;
+        assert_eq!(code, 129);
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "the repeat must cut the teardown short"
+        );
+    }
+
+    /// A server task that ends with `outcome` as soon as it runs.
+    fn http_server(outcome: std::io::Result<()>) -> HttpServer {
+        HttpServer {
+            task: tokio::spawn(async { outcome }),
+            serving: CancellationToken::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_http_server_tears_every_session_down_and_returns_the_fault() {
+        let sessions = http_sessions(mtui_config::Config::default(), None);
+        let conn = mtui_hosts::MockConnection::new("h1");
+        let handle = conn.clone();
+        let session = sessions.mint_handle_session().expect("under the cap");
+        load_host(&session, conn).await;
+        let (_tx, mut signals) = tokio::sync::mpsc::unbounded_channel();
+
+        let budget = Duration::from_secs(5);
+        let server = http_server(Err(std::io::Error::other("accept failed")));
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(10),
+            http_until_stopped(
+                server,
+                None,
+                CancellationToken::new(),
+                sessions.shutdown_all(budget),
+                budget,
+                None,
+                &mut signals,
+            ),
+        )
+        .await
+        .expect("the fault must stop the server");
+        assert!(handle.is_closed(), "the teardown must release the host");
+        let error = stopped
+            .expect("no signal forced the exit")
+            .expect_err("serve_http reports the fault");
+        let error = error.to_string();
+        assert!(
+            error.contains("the HTTP server failed: accept failed;"),
+            "the error names the task and its cause: {error}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_signal_stops_the_sweeper_and_after_the_teardown_the_server() {
+        let mut config = mtui_config::Config::default();
+        config.mcp_session_idle_timeout = 2;
+        let sessions = http_sessions(config, None);
+        let sweeper_cancel = CancellationToken::new();
+        let sweeper = sessions.spawn_sweeper(sweeper_cancel.clone());
+        assert!(sweeper.is_some(), "a live sweeper");
+
+        let serving = CancellationToken::new();
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = HttpServer {
+            task: tokio::spawn({
+                let serving = serving.clone();
+                let finished = Arc::clone(&finished);
+                async move {
+                    serving.cancelled().await;
+                    finished.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                }
+            }),
+            serving: serving.clone(),
+        };
+        let served_through = std::sync::atomic::AtomicBool::new(false);
+        let teardown = async {
+            let serving = !serving.is_cancelled();
+            served_through.store(serving, std::sync::atomic::Ordering::SeqCst);
+        };
+        let (tx, mut signals) = tokio::sync::mpsc::unbounded_channel();
+        tx.send("SIGTERM").expect("receiver alive");
+        let otel = exporter();
+
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(60),
+            http_until_stopped(
+                server,
+                sweeper,
+                sweeper_cancel,
+                teardown,
+                Duration::from_secs(5),
+                Some(Arc::clone(&otel)),
+                &mut signals,
+            ),
+        )
+        .await
+        .expect("the sweeper must be cancelled, not awaited forever");
+        assert!(
+            stopped.expect("no repeat forced the exit").is_ok(),
+            "a signal is a clean stop"
+        );
+        assert!(
+            served_through.load(std::sync::atomic::Ordering::SeqCst),
+            "the server answers through the teardown"
+        );
+        assert!(
+            finished.load(std::sync::atomic::Ordering::SeqCst),
+            "the server is stopped gracefully after the teardown"
+        );
+        assert!(
+            otel.is_shut_down(),
+            "the exporter is flushed before the exit"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_repeat_of_the_stopping_signal_cuts_the_http_teardown_short() {
+        let mut signals = signals_at(&[(0, "SIGTERM"), (600, "SIGTERM")]);
+        let server = HttpServer {
+            task: tokio::spawn(std::future::pending()),
+            serving: CancellationToken::new(),
+        };
+        let stopped = http_until_stopped(
+            server,
+            None,
+            CancellationToken::new(),
+            teardown(),
+            Duration::from_secs(5),
+            None,
+            &mut signals,
+        )
+        .await;
+        assert_eq!(stopped.err(), Some(ForceExit { code: 143 }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_sweeper_has_ended_before_the_teardown_starts() {
+        let sweeper_cancel = CancellationToken::new();
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sweeper = tokio::spawn({
+            let cancel = sweeper_cancel.clone();
+            let ended = Arc::clone(&ended);
+            async move {
+                cancel.cancelled().await;
+                // A sweep still closing a session when the cancel lands.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                ended.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let ended_first = std::sync::atomic::AtomicBool::new(false);
+        let teardown = async {
+            let first = ended.load(std::sync::atomic::Ordering::SeqCst);
+            ended_first.store(first, std::sync::atomic::Ordering::SeqCst);
+        };
+        let (tx, mut signals) = tokio::sync::mpsc::unbounded_channel();
+        tx.send("SIGTERM").expect("receiver alive");
+
+        let server = HttpServer {
+            task: tokio::spawn(std::future::pending()),
+            serving: CancellationToken::new(),
+        };
+        let stopped = http_until_stopped(
+            server,
+            Some(sweeper),
+            sweeper_cancel,
+            teardown,
+            Duration::from_secs(5),
+            None,
+            &mut signals,
+        )
+        .await;
+        assert!(stopped.expect("no repeat forced the exit").is_ok());
+        assert!(
+            ended_first.load(std::sync::atomic::Ordering::SeqCst),
+            "the sweeper must have ended before the teardown starts"
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_an_awaited_server_task_does_not_poll_it_again() {
+        let mut server = http_server(Ok(()));
+        (&mut server.task)
+            .await
+            .expect("it ran")
+            .expect("it served");
+        server.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_a_stuck_server_task_aborts_it() {
+        let (held, dropped) = tokio::sync::oneshot::channel::<()>();
+        let server = HttpServer {
+            task: tokio::spawn(async move {
+                let _held = held;
+                std::future::pending().await
+            }),
+            serving: CancellationToken::new(),
+        };
+        server.stop().await;
+        tokio::time::timeout(Duration::from_secs(10), dropped)
+            .await
+            .expect("the stuck task must be aborted")
+            .expect_err("aborting drops its future");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_a_server_task_lets_it_finish_gracefully() {
+        let serving = CancellationToken::new();
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = HttpServer {
+            task: tokio::spawn({
+                let serving = serving.clone();
+                let finished = Arc::clone(&finished);
+                async move {
+                    serving.cancelled().await;
+                    finished.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                }
+            }),
+            serving,
+        };
+        server.stop().await;
+        assert!(
+            finished.load(std::sync::atomic::Ordering::SeqCst),
+            "the cancel must reach the server before the abort"
+        );
+    }
+
+    thread_local! {
+        /// The registry the last `serve_http` on this thread serves from.
+        pub(super) static SERVED: std::cell::RefCell<Option<SessionRegistry>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The registry `serve_http` serves from, once it has made it.
+    async fn served() -> SessionRegistry {
+        loop {
+            if let Some(sessions) = SERVED.with(|slot| slot.borrow_mut().take()) {
+                return sessions;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The exit `serve_http` takes on a forced exit, as a panic a test can catch.
+    fn exit_by_panic(code: i32) -> ! {
+        panic!("{} exit {code}", crate::testkit::PANIC_MARKER)
+    }
+
+    /// `serve_http` arguments on an ephemeral port that leave no process-wide
+    /// state behind. Callers must hold `#[serial(signal, env)]`.
+    #[allow(unsafe_code)]
+    fn hermetic_http_args(dir: &std::path::Path, idle_timeout: u64) -> McpArgs {
+        // Other `env` tests leave an endpoint set; an exporter built from it
+        // would audit every later session in this binary.
+        // SAFETY: `#[serial(env)]` makes the mutation exclusive.
+        unsafe {
+            std::env::remove_var("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT");
+            std::env::remove_var("OTEL_EXPORTER_OTLP_ENDPOINT");
+        }
+        let cfg = dir.join("mtui.toml");
+        // No lease keeper: it would be process-wide, leasing every later test's locks.
+        let toml = format!("[mcp]\nsession_idle_timeout = {idle_timeout}\n[lock]\nlease_age = 0\n");
+        std::fs::write(&cfg, toml).expect("write config");
+        let cfg = cfg.to_str().expect("utf-8 path");
+        args(&["--transport", "http", "--port", "0", "-c", cfg])
+    }
+
+    /// Asserts `serve_http` left no lease keeper or OTLP exporter behind.
+    fn assert_nothing_leaked() {
+        assert!(
+            mtui_hosts::lease::current().is_none(),
+            "no lease keeper leaked"
+        );
+        assert!(
+            crate::otel::OtelExporter::global().is_none(),
+            "no OTLP exporter leaked"
+        );
+    }
+
+    #[tokio::test]
+    // `serve_http` installs signal handlers and, from `OTEL_*`, a process-wide exporter.
+    #[serial_test::serial(signal, env)]
+    async fn serve_http_releases_the_hosts_and_returns_the_fault_after_a_sweeper_panic() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = hermetic_http_args(dir.path(), 2);
+        let conn = mtui_hosts::MockConnection::new("h1");
+        let handle = conn.clone();
+
+        let drive = async {
+            let session = served().await.mint_handle_session().expect("under the cap");
+            load_host(&session, conn).await;
+            // Its first cycle, a second in, trips.
+            crate::panic_guard::arm_task_trip(crate::provider::SWEEPER_TASK);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(serve_http(&a, None, exit_by_panic), drive)
+        })
+        .await
+        .expect("the sweeper's panic must stop the server");
+        let error = result
+            .expect_err("serve_http reports the fault")
+            .to_string();
+        assert!(
+            error.contains(crate::provider::SWEEPER_TASK)
+                && error.contains(crate::testkit::PANIC_MARKER),
+            "the error names the task and its panic: {error}"
+        );
+        assert!(handle.is_closed(), "the teardown must release the host");
+        assert_nothing_leaked();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(signal, env)]
+    async fn serve_http_exits_at_once_on_a_repeat_of_the_stopping_signal() {
+        use futures::FutureExt as _;
+        use nix::sys::signal::{Signal, raise};
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A live sweeper that never gets to sweep before the exit.
+        let a = hermetic_http_args(dir.path(), 3600);
+        // Holds the teardown well past the repeat.
+        let conn = mtui_hosts::MockConnection::new("h1").with_close_delay(Duration::from_secs(30));
+
+        let serve = std::panic::AssertUnwindSafe(serve_http(&a, None, exit_by_panic));
+        let drive = async {
+            // Made after the signal handlers are installed.
+            let session = served().await.mint_handle_session().expect("under the cap");
+            load_host(&session, conn).await;
+            raise(Signal::SIGTERM).expect("raise");
+            tokio::time::sleep(REPEAT_DEBOUNCE + Duration::from_millis(200)).await;
+            raise(Signal::SIGTERM).expect("raise");
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(serve.catch_unwind(), drive)
+        })
+        .await
+        .expect("serve_http must stop");
+        let panic = result.expect_err("the repeat must take the forced exit");
+        let message = panic
+            .downcast_ref::<String>()
+            .expect("a formatted panic message");
+        assert!(message.ends_with(" exit 143"), "{message}");
+        assert_nothing_leaked();
+    }
+
+    /// Hands the child [`a_forced_http_exit_ends_the_process_with_the_signal_status`] spawns
+    /// its config directory, which the parent owns and removes.
+    const FORCED_EXIT_CHILD: &str = "MTUI_MCP_FORCED_EXIT_CHILD";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_forced_http_exit_ends_the_process_with_the_signal_status() {
+        if let Some(dir) = std::env::var_os(FORCED_EXIT_CHILD) {
+            return forced_http_exit_child(std::path::Path::new(&dir));
+        }
+        // The real exit ends the process, so it runs in a copy of this test binary.
+        let name = "runner::tests::a_forced_http_exit_ends_the_process_with_the_signal_status";
+        // Owned here: the child's exit skips destructors, so its own would leak.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut log = tempfile::tempfile().expect("stderr file");
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", name, "--test-threads=1", "--nocapture"])
+            .env(FORCED_EXIT_CHILD, dir.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(log.try_clone().expect("stderr file"))
+            .spawn()
+            .expect("spawn the child");
+        let began = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                break status;
+            }
+            if began.elapsed() > Duration::from_secs(30) {
+                let _ = child.kill();
+                break child.wait().expect("wait");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut stderr = String::new();
+        std::io::Seek::rewind(&mut log).expect("rewind stderr");
+        std::io::Read::read_to_string(&mut log, &mut stderr).expect("read stderr");
+        assert_eq!(status.code(), Some(143), "{status:?}\n{stderr}");
+    }
+
+    /// The child's body: `serve` over HTTP with a host whose close outlasts a
+    /// repeated `SIGTERM`.
+    #[cfg(unix)]
+    fn forced_http_exit_child(dir: &std::path::Path) {
+        use nix::sys::signal::{Signal, raise};
+        let a = hermetic_http_args(dir, 3600);
+        let conn = mtui_hosts::MockConnection::new("h1").with_close_delay(Duration::from_secs(30));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let drive = async {
+                let session = served().await.mint_handle_session().expect("under the cap");
+                load_host(&session, conn).await;
+                raise(Signal::SIGTERM).expect("raise");
+                tokio::time::sleep(REPEAT_DEBOUNCE + Duration::from_millis(200)).await;
+                raise(Signal::SIGTERM).expect("raise");
+            };
+            let (result, ()) = tokio::join!(serve(&a, None), drive);
+            panic!("serve returned instead of exiting: {result:?}");
+        });
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(signal)]
+    async fn a_panicking_signal_forwarder_tears_the_session_down_and_exits_non_zero() {
+        let conn = mtui_hosts::MockConnection::new("h1");
+        let handle = conn.clone();
+        let session = McpSession::new(mtui_config::Config::default());
+        load_host(&session, conn).await;
+
+        crate::panic_guard::arm_task_trip(FORWARDER_TASK);
+        let mut signals = Signals::install().forward();
+        let stop = stop_within(std::future::pending(), &mut None, &mut signals).await;
+        assert_eq!(stop, Stop::Fault(FORWARDER_TASK, None));
+
+        let code = shut_down(
+            &stop,
+            session.shutdown(Duration::from_secs(5)),
+            &mut signals,
+        )
+        .await;
+        assert!(handle.is_closed(), "the teardown must release the host");
+        assert_eq!(code, Ok(1));
+    }
+
+    #[tokio::test]
+    async fn a_panicking_sweeper_tears_every_session_down_and_exits_non_zero() {
+        let mut config = mtui_config::Config::default();
+        // Its first cycle, a second in: too soon to find the session idle.
+        config.mcp_session_idle_timeout = 2;
+        let sessions = http_sessions(config, None);
+        let conn = mtui_hosts::MockConnection::new("h1");
+        let handle = conn.clone();
+        let session = sessions.mint_handle_session().expect("under the cap");
+        load_host(&session, conn).await;
+        let (_tx, mut signals) = tokio::sync::mpsc::unbounded_channel();
+
+        // Trips under the live-set lock, poisoning it.
+        crate::panic_guard::arm_task_trip(crate::provider::SWEEPER_TASK);
+        let mut sweeper = sessions.spawn_sweeper(CancellationToken::new());
+        let stop = stop_within(std::future::pending(), &mut sweeper, &mut signals).await;
+        assert!(
+            matches!(&stop, Stop::Fault(crate::provider::SWEEPER_TASK, Some(cause))
+                if cause.contains(crate::testkit::PANIC_MARKER)),
+            "the fault carries the panic: {stop:?}"
+        );
+        assert!(sweeper.is_none(), "the ended sweeper is not awaited again");
+
+        let released = std::sync::atomic::AtomicBool::new(false);
+        let teardown = async {
+            let all = sessions.shutdown_all(Duration::from_secs(5)).await;
+            released.store(all, std::sync::atomic::Ordering::SeqCst);
+        };
+        let code = shut_down(&stop, teardown, &mut signals).await;
+        assert!(
+            released.load(std::sync::atomic::Ordering::SeqCst),
+            "every session must be released"
+        );
+        assert!(handle.is_closed(), "the teardown must release the host");
+        assert_eq!(code, Ok(1));
+        assert!(http_outcome(stop).is_err(), "serve_http reports the fault");
+    }
+
+    #[tokio::test]
+    async fn service_outcome_fails_only_on_a_panic() {
+        let panicked = || async {
+            tokio::spawn(async { panic!("{}", crate::testkit::PANIC_MARKER) })
+                .await
+                .expect_err("it panicked")
+        };
+        assert_eq!(service_outcome(Ok(Ok(QuitReason::Closed))), Ok(()));
+        assert_eq!(service_outcome(Ok(Ok(QuitReason::Cancelled))), Ok(()));
+        assert!(service_outcome(Ok(Ok(QuitReason::JoinError(panicked().await)))).is_err());
+        assert!(service_outcome(Ok(Err(panicked().await))).is_err());
+        assert!(service_outcome(Err(panicked().await)).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_signal_or_a_disconnect_stops_with_its_own_exit_code() {
+        let (tx, mut signals) = tokio::sync::mpsc::unbounded_channel();
+        tx.send("SIGTERM").expect("receiver alive");
+        let stop = stop_within(std::future::pending(), &mut None, &mut signals).await;
+        assert_eq!(stop, Stop::Signal("SIGTERM"));
+        assert_eq!(shut_down(&stop, async {}, &mut signals).await, Ok(143));
+        assert!(http_outcome(stop).is_ok());
+
+        let stop = stop_within(async { Ok(()) }, &mut None, &mut signals).await;
+        assert_eq!(stop, Stop::Closed);
+        assert_eq!(shut_down(&stop, async {}, &mut signals).await, Ok(0));
+        assert!(http_outcome(stop).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_repeat_of_the_stopping_signal_cuts_the_shut_down_short() {
+        let mut signals = signals_at(&[(600, "SIGTERM")]);
+        assert_eq!(
+            shut_down(&Stop::Signal("SIGTERM"), teardown(), &mut signals).await,
+            Err(ForceExit { code: 143 })
+        );
+        let mut signals = signals_at(&[(600, "SIGTERM")]);
+        assert_eq!(
+            shut_down(&Stop::Fault(SERVICE_TASK, None), teardown(), &mut signals).await,
+            Ok(1),
+            "a signal after a fault does not force the exit"
+        );
+    }
+
+    #[tokio::test]
+    async fn server_outcome_fails_on_an_error_or_a_panic() {
+        assert_eq!(server_outcome(Ok(Ok(()))), Ok(()));
+        assert!(server_outcome(Ok(Err(std::io::Error::other("accept failed")))).is_err());
+        let panicked = tokio::spawn(async { panic!("{}", crate::testkit::PANIC_MARKER) })
+            .await
+            .expect_err("it panicked");
+        assert!(server_outcome(Err(panicked)).is_err());
     }
 
     #[test]

@@ -1320,6 +1320,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   tools' (#1061). A command's usage or error message,
   clap's multi-line usage text included, now comes back as one clean line, cut
   at `max_output_bytes` (0 disables the cut).
+- `mtui-mcp` no longer aborts when its signal forwarder or idle-session
+  sweeper panics, or exits past the teardown when its service loop (under
+  HTTP, the HTTP server) fails: it shuts down as on a signal, releasing the
+  hosts of every session it still holds, then exits 1, naming the task that
+  ended, and the error where it returned one. A session the sweeper had
+  already taken out to close when it panicked keeps its locks until they are
+  reaped.
 - TeReGen's report schema now carries an optional `statistics` section, and
   mtui accepts it as its own: loading a report no longer logs schema drift
   for it, and `cargo xtask schema-check` passes. A server whose schema lacks

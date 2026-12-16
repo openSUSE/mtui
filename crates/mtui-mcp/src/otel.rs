@@ -900,6 +900,11 @@ impl OtelExporter {
     }
 
     #[cfg(test)]
+    pub(crate) fn is_shut_down(&self) -> bool {
+        self.shutdown.is_cancelled()
+    }
+
+    #[cfg(test)]
     fn probe_finished(&self) -> bool {
         self.probe_task
             .lock()

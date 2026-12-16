@@ -110,19 +110,6 @@ pub(crate) fn resume(panicked: Panicked) -> ! {
     std::panic::resume_unwind(Box::new(()))
 }
 
-/// Runs a task the whole process depends on; a panic in it aborts the process
-/// rather than leaving it running without the task.
-pub(crate) async fn fatal<F: Future<Output = ()>>(name: &'static str, fut: F) {
-    if let Err(panicked) = contain(fut).await {
-        tracing::error!(
-            task = name,
-            location = panicked.location.as_deref().unwrap_or("unknown"),
-            "background task panicked; aborting"
-        );
-        std::process::abort();
-    }
-}
-
 /// The test-only `Caller` job that makes a blocking task panic: the tests'
 /// way into a closure no input can make panic.
 #[cfg(test)]
@@ -151,6 +138,33 @@ pub(crate) fn trip(armed: bool) {
 
 #[cfg(not(test))]
 pub(crate) fn trip(_armed: bool) {}
+
+#[cfg(test)]
+thread_local! {
+    /// The background task [`trip_task`] makes panic on this thread.
+    static TRIPPED_TASK: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Makes the background task `name` panic at its next [`trip_task`] on this
+/// thread: the tests' way into a task no input can make panic.
+#[cfg(test)]
+pub(crate) fn arm_task_trip(name: &'static str) {
+    TRIPPED_TASK.with(|slot| slot.set(Some(name)));
+}
+
+/// Panics when [`arm_task_trip`] armed the task `name` on this thread.
+#[cfg(test)]
+pub(crate) fn trip_task(name: &'static str) {
+    assert!(
+        TRIPPED_TASK.with(std::cell::Cell::get) != Some(name),
+        "{} in the {name}",
+        crate::testkit::PANIC_MARKER
+    );
+}
+
+#[cfg(not(test))]
+pub(crate) const fn trip_task(_name: &'static str) {}
 
 #[cfg(test)]
 mod tests {
