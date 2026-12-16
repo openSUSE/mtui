@@ -13,7 +13,7 @@ use mtui_datasources::teregen::{
     ArtifactEntry, DocumentFetch, MirrorStatus, TeregenV2, TeregenV2Error, same_etag,
 };
 use mtui_types::report_document::{ReportDocument, Section};
-use mtui_types::sanitize::QUOTE_LIMIT;
+use mtui_types::sanitize::{MESSAGE_LIMIT, QUOTE_LIMIT};
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -185,7 +185,13 @@ pub(crate) async fn dispatch_published_tool(
             None => return Err(refuse("`rrid` is required")),
         };
         let rrid = unloaded_rrid(raw)
-            .map_err(|why| refuse(format!("invalid rrid {:?}: {why}", one_line(raw, Some(80)))))?
+            .map_err(|why| {
+                refuse(format!(
+                    "invalid rrid {:?}: {}",
+                    one_line(raw, Some(80)),
+                    one_line(&why, Some(MESSAGE_LIMIT))
+                ))
+            })?
             .to_string();
         record_scope(ran_under, || CallScope::Unloaded(rrid.clone()));
         let (config, note, http, loaded_etag) = {

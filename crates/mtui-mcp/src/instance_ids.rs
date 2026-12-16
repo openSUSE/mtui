@@ -7,6 +7,7 @@
 //! says the outcome is unknown here, rather than "no such job".
 
 use mtui_core::Instance;
+use mtui_types::sanitize::{QUOTE_LIMIT, one_line};
 
 /// The remedy for an outcome this process cannot see.
 const CHECK_HOSTS: &str =
@@ -43,7 +44,9 @@ pub(crate) fn unknown_job(
     evicted: bool,
     max_completed_jobs: usize,
 ) -> String {
-    match instance_of(id) {
+    let other = instance_of(id);
+    let id = one_line(id, Some(QUOTE_LIMIT));
+    match other {
         Some(other) if other != instance.id() => format!(
             "job {id} belonged to another mtui-mcp instance {other} ({}); {CHECK_HOSTS}",
             this(instance)
@@ -257,6 +260,21 @@ mod tests {
                 .stderr
                 .starts_with(&format!("no such job: {} (evicted: ", ids[1])),
         );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_job_id_is_echoed_clean_and_bounded() {
+        let session = McpSession::with_instance(test_config(), Instance::mint());
+        let err = session
+            .job_status_wait(&crate::testkit::hostile_text(), Duration::ZERO)
+            .await
+            .expect_err("unknown");
+        assert!(
+            err.stderr.starts_with("no such job: ab FORGED y"),
+            "{}",
+            err.stderr
+        );
+        crate::testkit::assert_cleaned_and_bounded(&err.stderr);
     }
 
     /// An id with no instance at all (an older release's shape) is still `no

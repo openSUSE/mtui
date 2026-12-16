@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use base64ct::{Base64, Encoding};
 use mtui_core::{Activation, SingleTemplate, ambiguous_template_message};
-use mtui_types::sanitize::{QUOTE_LIMIT, one_line};
+use mtui_types::sanitize::{POINTER_LIMIT, QUOTE_LIMIT, one_line, one_line_list};
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedMutexGuard;
 use tokio_util::sync::CancellationToken;
@@ -207,14 +207,18 @@ fn opt_hosts(kwargs: &Map<String, Value>) -> Result<Option<BTreeSet<String>>, Mc
             let mut names = BTreeSet::new();
             for item in items {
                 let Some(s) = item.as_str() else {
-                    return Err(refuse(format!("hosts entries must be strings, got {item}")));
+                    return Err(refuse(format!(
+                        "hosts entries must be strings, got {}",
+                        one_line(&item.to_string(), Some(QUOTE_LIMIT))
+                    )));
                 };
                 names.insert(s.to_owned());
             }
             Ok(Some(names))
         }
         Some(other) => Err(refuse(format!(
-            "hosts must be an array of strings, got {other}"
+            "hosts must be an array of strings, got {}",
+            one_line(&other.to_string(), Some(QUOTE_LIMIT))
         ))),
     }
 }
@@ -227,15 +231,15 @@ fn check_hosts(
     disabled_tail: &str,
 ) -> Result<(), McpCommandError> {
     let known = targets.names();
-    let unknown: Vec<&str> = names
+    let unknown: Vec<String> = names
         .iter()
-        .map(String::as_str)
-        .filter(|n| !known.iter().any(|k| k == n))
+        .filter(|n| !known.iter().any(|k| k == *n))
+        .cloned()
         .collect();
     if !unknown.is_empty() {
         return Err(refuse(format!(
             "unknown host(s): {} (connected: {})",
-            unknown.join(", "),
+            one_line_list(&unknown, QUOTE_LIMIT),
             known.join(", ")
         )));
     }
@@ -475,7 +479,11 @@ async fn transfer_get(
     // failure fails the call, with attribution; `hosts` is the retry path).
     let failures: Vec<String> = outcome
         .iter()
-        .filter_map(|(host, res)| res.as_ref().err().map(|e| format!("{host} ({e})")))
+        .filter_map(|(host, res)| {
+            res.as_ref()
+                .err()
+                .map(|e| format!("{host} ({})", one_line(&e.to_string(), Some(POINTER_LIMIT))))
+        })
         .collect();
     if !failures.is_empty() {
         return Err(refuse(format!(
@@ -578,14 +586,15 @@ fn resolve_put_source(dirs: &[PathBuf], source: &str) -> Result<PathBuf, McpComm
         ));
     }
     let path = Path::new(source);
+    let shown = one_line(source, Some(POINTER_LIMIT));
     if !path.is_absolute() {
         return Err(refuse(format!(
-            "`source` must be an absolute path: {source:?}"
+            "`source` must be an absolute path: {shown:?}"
         )));
     }
     let outside = || {
         refuse(format!(
-            "`source` {source:?} is not inside an allowed directory (put_dirs: {})",
+            "`source` {shown:?} is not inside an allowed directory (put_dirs: {})",
             listed(dirs)
         ))
     };
@@ -598,7 +607,7 @@ fn resolve_put_source(dirs: &[PathBuf], source: &str) -> Result<PathBuf, McpComm
     }
     let resolved = path
         .canonicalize()
-        .map_err(|e| refuse(format!("cannot resolve source {source:?}: {e}")))?;
+        .map_err(|e| refuse(format!("cannot resolve source {shown:?}: {e}")))?;
     if !strictly_under(&resolved, &canonical_dirs) {
         return Err(outside());
     }
@@ -633,14 +642,12 @@ fn read_put_source(path: &Path, max_input: usize) -> Result<Vec<u8>, McpCommandE
              truncating an upload would corrupt it, so it is refused"
         ))
     };
-    let io_err = |e: std::io::Error| refuse(format!("cannot read source {}: {e}", path.display()));
+    let shown = one_line(&path.display().to_string(), Some(POINTER_LIMIT));
+    let io_err = |e: std::io::Error| refuse(format!("cannot read source {shown}: {e}"));
     let file = open_source(path).map_err(io_err)?;
     let meta = file.metadata().map_err(io_err)?;
     if !meta.is_file() {
-        return Err(refuse(format!(
-            "source {} is not a regular file",
-            path.display()
-        )));
+        return Err(refuse(format!("source {shown} is not a regular file")));
     }
     let cap = u64::try_from(max_input).unwrap_or(u64::MAX);
     if max_input > 0 && meta.len() > cap {
@@ -758,7 +765,11 @@ async fn transfer_put(
     }
     let failures: Vec<String> = map
         .iter()
-        .filter_map(|(host, res)| res.as_ref().err().map(|e| format!("{host} ({e})")))
+        .filter_map(|(host, res)| {
+            res.as_ref()
+                .err()
+                .map(|e| format!("{host} ({})", one_line(&e.to_string(), Some(POINTER_LIMIT))))
+        })
         .collect();
     if !failures.is_empty() {
         return Err(refuse(format!("upload failed on: {}", failures.join(", "))));
@@ -1470,6 +1481,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_host_failure_cleans_and_bounds_the_quoted_remote() {
+        let (session, tmp) = session_with(|_| {});
+        load_with_targets(
+            &session,
+            &tmp,
+            RRID,
+            vec![enabled("h1", MockConnection::new("h1"))],
+        )
+        .await;
+        let remote = format!("/{}", crate::testkit::hostile_text());
+
+        let err = refusal(call(&session, "get", json!({ "remote": remote })).await);
+
+        assert!(
+            err.starts_with("download failed on: h1 (sftp path not found on h1: /ab FORGED y"),
+            "{err}"
+        );
+        crate::testkit::assert_cleaned_and_bounded(&err);
+    }
+
+    #[tokio::test]
     async fn get_unknown_host_refused_and_nothing_transferred() {
         let m1 = MockConnection::new("h1").with_file("/f", b"alpha".to_vec());
         let h1 = m1.clone();
@@ -1743,6 +1775,30 @@ mod tests {
         assert!(!err.stderr.contains("h1 ("), "{}", err.stderr);
         // The healthy host's upload still happened before the call failed.
         assert_eq!(h1.sftp_ops().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn put_host_failure_cleans_and_bounds_the_quoted_filename() {
+        let hostile = crate::testkit::hostile_text();
+        // The mock's error stands in for a server reason that quotes the path.
+        let bad = MockConnection::new("h1").with_sftp_put_failure(format!("open {hostile}"));
+        let (session, tmp) = session_with(|_| {});
+        load_with_targets(&session, &tmp, RRID, vec![enabled("h1", bad)]).await;
+
+        let err = refusal(
+            call(
+                &session,
+                "put",
+                json!({ "filename": hostile, "content": "x" }),
+            )
+            .await,
+        );
+
+        assert!(
+            err.starts_with("upload failed on: h1 (sftp error on h1: open ab FORGED y"),
+            "{err}"
+        );
+        crate::testkit::assert_cleaned_and_bounded(&err);
     }
 
     // ---- put source ------------------------------------------------------
@@ -2738,5 +2794,74 @@ mod tests {
         assert_eq!(names, vec!["get", "put"]);
         assert!(d[0].read_only, "get writes nothing anywhere");
         assert!(!d[1].read_only, "put mutates the hosts");
+    }
+
+    #[tokio::test]
+    async fn hosts_refusals_clean_and_bound_the_echoed_value() {
+        let (session, tmp) = session_with(|_| {});
+        load_with_targets(
+            &session,
+            &tmp,
+            RRID,
+            vec![enabled("h1", MockConnection::new("h1"))],
+        )
+        .await;
+        let hostile = crate::testkit::hostile_text();
+
+        for (hosts, expect) in [
+            (json!([hostile]), "unknown host(s): ab FORGED y"),
+            (
+                json!([{ "k": hostile }]),
+                "hosts entries must be strings, got ",
+            ),
+            (json!(hostile), "hosts must be an array of strings, got "),
+        ] {
+            let err = call(&session, "get", json!({ "remote": "/f", "hosts": hosts }))
+                .await
+                .unwrap_err();
+            assert!(err.stderr.starts_with(expect), "{}", err.stderr);
+            crate::testkit::assert_cleaned_and_bounded(&err.stderr);
+        }
+    }
+
+    #[tokio::test]
+    async fn put_source_refusals_clean_and_bound_the_path() {
+        let env = SourceEnv::new(None, true).await;
+        let hostile = crate::testkit::hostile_text();
+
+        let err = refusal(call(&env.session, "put", json!({ "source": hostile })).await);
+        assert!(
+            err.starts_with("`source` must be an absolute path: "),
+            "{err}"
+        );
+        crate::testkit::assert_cleaned_and_bounded(&err);
+
+        let err = refusal(env.put_source(&env.outside(&hostile)).await);
+        assert!(err.contains("is not inside an allowed directory"), "{err}");
+        crate::testkit::assert_cleaned_and_bounded(&err);
+
+        let err = refusal(env.put_source(&env.allowed(&hostile)).await);
+        assert!(err.starts_with("cannot resolve source "), "{err}");
+        crate::testkit::assert_cleaned_and_bounded(&err);
+
+        let component = format!("a\u{1b}[31mb\nFORGED {}", "y".repeat(200));
+        let dir = env.allowed(&component).join(&component);
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = refusal(env.put_source(&dir).await);
+        assert!(err.contains("is not a regular file"), "{err}");
+        crate::testkit::assert_cleaned_and_bounded(&err);
+
+        // Root can open a mode-000 file, so there the open would not fail.
+        #[cfg(unix)]
+        if !nix::unistd::geteuid().is_root() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let file = env.allowed(&component).join(format!("f{component}"));
+            std::fs::write(&file, b"x").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let err = refusal(env.put_source(&file).await);
+            assert!(err.starts_with("cannot read source "), "{err}");
+            crate::testkit::assert_cleaned_and_bounded(&err);
+        }
+        env.assert_nothing_transferred();
     }
 }

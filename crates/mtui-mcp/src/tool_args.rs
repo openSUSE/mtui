@@ -2,7 +2,7 @@
 
 use serde_json::{Map, Value, json};
 
-use mtui_types::sanitize::{QUOTE_LIMIT, one_line};
+use mtui_types::sanitize::{QUOTE_LIMIT, one_line, one_line_list};
 
 use crate::session::McpCommandError;
 use crate::tools::ToolDescriptor;
@@ -71,16 +71,16 @@ pub(crate) fn reject_unknown_kwargs<'a>(
     allowed: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), McpCommandError> {
     let allowed: std::collections::BTreeSet<&str> = allowed.into_iter().collect();
-    let mut unknown: Vec<&str> = kwargs
+    let mut unknown: Vec<String> = kwargs
         .keys()
-        .map(String::as_str)
-        .filter(|k| !allowed.contains(k))
+        .filter(|k| !allowed.contains(k.as_str()))
+        .cloned()
         .collect();
     if unknown.is_empty() {
         return Ok(());
     }
     unknown.sort_unstable();
-    let names = unknown.join(", ");
+    let names = one_line_list(&unknown, QUOTE_LIMIT);
     Err(McpCommandError {
         stdout: String::new(),
         stderr: format!("unknown argument(s): {names}"),

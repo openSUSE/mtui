@@ -1270,6 +1270,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `selinux-policy-targeted` are now protected for every guarded command.
   **MCP schema note:** the description of `downgrade`'s `allow_removal`
   changes; no property is added or removed.
+- MCP: refusals quoting a caller's argument, job id, host, `wait_seconds`,
+  `summary` or `source`, `get`/`put` per-host failures, and the `published_*`
+  tools' invalid-`rrid` error, are cleaned and cut like the report document
+  tools' (#1061). A command's usage or error message,
+  clap's multi-line usage text included, now comes back as one clean line, cut
+  at `max_output_bytes` (0 disables the cut).
 - TeReGen's report schema now carries an optional `statistics` section, and
   mtui accepts it as its own: loading a report no longer logs schema drift
   for it, and `cargo xtask schema-check` passes. A server whose schema lacks
