@@ -2029,8 +2029,9 @@ each cut host resumes at with `-t`/`--offset`. Narrow a large log with
   `restorable` (whether `restore_uncommitted` would take it), and carries no
   `revision`, which names the loaded document. It refuses when
   no copy is waiting, when the copy cannot be read (with the reason), and
-  when another running mtui owns it. Its over-budget reply is cut, never
-  elided, since `report_field_read` reads the loaded document.
+  when another running mtui owns it. Its over-budget reply is elided as
+  below, and each stub also carries `"source": "uncommitted"`: pass it to
+  `report_field_read` with the stub's `pointer` to read the saved text.
 - A reply over `[mcp] max_output_bytes` keeps this shape. Its largest text
   fields, largest first, are replaced by stubs
   `{"elided": true, "pointer", "bytes", "lines"}` until it fits, and it gains
@@ -2038,8 +2039,9 @@ each cut host resumes at with `-t`/`--offset`. Narrow a large log with
   pointers) and a `note`. Read each elided field with `report_field_read`, and
   change part of one with `report_field_patch`. A stub sent back to `report_section_write` or `report_issue_write` is refused,
   naming its pointer. Only when no stub can make the reply fit is it cut into
-  `{ "truncated": true, "size", "content" }`, which keeps the reply's `id`
-  and `revision`.
+  `{ "truncated": true, "size", "content" }`, which keeps the reply's `id`,
+  `revision`, `source` and `differs`; the notice of a cut `uncommitted` reply
+  names `report_field_read with source "uncommitted"`.
 
 ### `report_section_write`
 
@@ -2161,7 +2163,13 @@ report_field_read pointer=/testing/regression/comment offset=1201 limit=400
 
 - Parameters (required): `pointer`. Optional: `offset` (1-based first line,
   default 1), `byte` (the byte inside line `offset` to start at, default 0),
-  `limit` (most lines to return), `template`.
+  `limit` (most lines to return), `source`, `template`.
+- `source` is `local` (the default, the loaded document) or `uncommitted`,
+  the saved copy `report_section_read` reads, with the same refusals. Every
+  page and value of it adds `"source": "uncommitted"` and `differs` (whether
+  the loaded document holds something else at `pointer`), counted in the
+  budget, and carries no `revision`; a pointer missing from it refuses with
+  `no value at <pointer> in the saved copy`. Its stubs carry `source` too.
 - A text field returns `{ "id", "pointer", "size", "total_lines", "offset",
   "returned_lines", "content" }`. `size` is the field's byte length, lines
   end after each `\n`, and `content` is the stored text exactly, with no
@@ -2453,7 +2461,7 @@ return the loaded copy's.
 
 Like the report document tools, a `published_report` or `published_files`
 result larger than `[mcp] max_output_bytes` comes back as `{ "truncated": true,
-"size", "content" }`.
+"size", "content" }`, keeping its `"source": "published"`.
 
 ## Background jobs
 

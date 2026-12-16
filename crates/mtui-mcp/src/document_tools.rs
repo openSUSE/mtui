@@ -31,7 +31,7 @@ use crate::session::{
     CallScope, DEFAULT_PROGRESS_INTERVAL, McpCommandError, McpSession, ProgressSink, ScopeSlot,
     record_scope, run_with_heartbeat, suspects,
 };
-use crate::slim::cap_output;
+use crate::slim::{cap_output, cap_saved_output};
 use crate::tool_args::{TEMPLATE_NOTE, opt_str, refuse, reject_unknown_for, schema, template_prop};
 use crate::tools::ToolDescriptor;
 use crate::transfer_tools::resolve_rrid;
@@ -275,8 +275,9 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
              budget is cut and flagged with `cut_line` and `truncated`; its reply's \
              `next_offset` names the same line and `next_byte` the byte to resume it at, passed \
              back as `byte`. Any other field returns `value`; over the budget its largest text \
-             fields come back as `elided` stubs, each read here by its pointer. Every page \
-             carries `revision`; pass it as a write's `if_revision`. {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
+             fields come back as `elided` stubs, each read here by its pointer and `source`, \
+             if any. Every page carries `revision`; pass it as a write's `if_revision`. \
+             {UNCOMMITTED_NOTE} {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
         ),
         input_schema: schema(
             vec![
@@ -299,6 +300,7 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
                     "limit",
                     json!({ "type": "integer", "minimum": 1, "description": "Max lines to return (default: to the end, within the output budget)." }),
                 ),
+                ("source", source_prop()),
                 ("template", template_prop()),
             ],
             &["pointer"],
@@ -613,16 +615,13 @@ async fn dispatch_document_tool_inner(
             let section = section_arg(kwargs)?;
             let source = source_arg(kwargs)?;
             let out = report_section_read(session, section, source, template, ran_under).await?;
-            // Stubs name pointers report_field_read resolves in the loaded document.
-            match source {
-                Source::Local => elide_to_fit(
-                    out,
-                    "data",
-                    &format!("/{section}"),
-                    session.max_output_bytes(),
-                ),
-                Source::Uncommitted => out,
-            }
+            elide_to_fit(
+                out,
+                "data",
+                &format!("/{section}"),
+                source,
+                session.max_output_bytes(),
+            )
         }
         "report_section_write" => {
             let section = section_arg(kwargs)?;
@@ -670,7 +669,9 @@ async fn dispatch_document_tool_inner(
             if limit == Some(0) {
                 return Err(refuse("limit must be >= 1 (got 0)"));
             }
-            report_field_read(session, pointer, offset, byte, limit, template, ran_under).await?
+            let source = source_arg(kwargs)?;
+            let window = (offset, byte, limit);
+            report_field_read(session, pointer, source, window, template, ran_under).await?
         }
         "report_field_patch" => {
             let pointer =
@@ -704,11 +705,15 @@ async fn dispatch_document_tool_inner(
             let issue_id = opt_str(kwargs, "issue_id")?;
             let source = source_arg(kwargs)?;
             let out = report_issue_read(session, issue_id, source, template, ran_under).await?;
-            match (issue_id, source) {
-                (Some(id), Source::Local) => {
-                    elide_to_fit(out, "issue", &issue_pointer(id), session.max_output_bytes())
-                }
-                _ => out,
+            match issue_id {
+                Some(id) => elide_to_fit(
+                    out,
+                    "issue",
+                    &issue_pointer(id),
+                    source,
+                    session.max_output_bytes(),
+                ),
+                None => out,
             }
         }
         "report_issue_write" => {
@@ -861,10 +866,17 @@ fn capped(session: &McpSession, value: Value) -> Value {
     if cap == 0 || text.len() <= cap {
         return value;
     }
-    let mut out =
-        json!({ "truncated": true, "size": text.len(), "content": cap_output(text, cap) });
-    // A cut reply still names its document and revision, so the next write can carry `if_revision`.
-    for key in ["id", "revision"] {
+    let saved = value.get("source").and_then(Value::as_str) == Some("uncommitted");
+    let size = text.len();
+    let content = if saved {
+        cap_saved_output(text, cap)
+    } else {
+        cap_output(text, cap)
+    };
+    let mut out = json!({ "truncated": true, "size": size, "content": content });
+    // A cut reply still names its document and revision, so the next write can carry
+    // `if_revision`, and which copy it read.
+    for key in ["id", "revision", "source", "differs"] {
         if let Some(v) = value.get(key) {
             out[key] = v.clone();
         }
@@ -1435,9 +1447,8 @@ fn escaped_len(text: &str) -> usize {
 async fn report_field_read(
     session: &McpSession,
     pointer: &str,
-    offset: usize,
-    byte: usize,
-    limit: Option<usize>,
+    source: Source,
+    (offset, byte, limit): (usize, usize, Option<usize>),
     template: Option<&str>,
     ran_under: Option<&ScopeSlot>,
 ) -> Result<Value, McpCommandError> {
@@ -1451,26 +1462,48 @@ async fn report_field_read(
     let cap = session.max_output_bytes();
     read_base(session, template, ran_under, |base| {
         let doc = base.document.as_ref().ok_or_else(no_document)?;
-        let whole = serde_json::to_value(doc).map_err(|e| refuse(e.to_string()))?;
+        let loaded = serde_json::to_value(doc).map_err(|e| refuse(e.to_string()))?;
+        let saved = match source {
+            Source::Local => None,
+            Source::Uncommitted => {
+                let (_, saved) = saved_for_read(base, &doc.id)?;
+                Some(serde_json::to_value(&saved.document).map_err(|e| refuse(e.to_string()))?)
+            }
+        };
+        let (whole, place) = match &saved {
+            Some(saved) => (saved, "the saved copy"),
+            None => (&loaded, "this report"),
+        };
         let value = whole.pointer(pointer).ok_or_else(|| {
             refuse(format!(
-                "no value at {} in this report",
+                "no value at {} in {place}",
                 one_line(pointer, Some(POINTER_LIMIT))
             ))
         })?;
-        let Value::String(text) = value else {
-            let out = json!({ "id": doc.id, "pointer": pointer, "value": value });
-            return Ok(elide_to_fit(
-                with_revision(out, base),
-                "value",
-                pointer,
-                cap,
-            ));
+        let mut extra = Map::new();
+        let revision = match source {
+            Source::Local => revision_of(base),
+            Source::Uncommitted => {
+                extra.insert("source".to_owned(), json!("uncommitted"));
+                extra.insert(
+                    "differs".to_owned(),
+                    json!(loaded.pointer(pointer) != Some(value)),
+                );
+                None
+            }
         };
-        let revision = revision_of(base);
+        let Value::String(text) = value else {
+            let mut out = json!({ "id": doc.id, "pointer": pointer, "value": value });
+            if let Some(revision) = revision {
+                out["revision"] = json!(revision);
+            }
+            out.as_object_mut().unwrap().extend(extra);
+            return Ok(elide_to_fit(out, "value", pointer, source, cap));
+        };
         field_page(
             &doc.id,
             revision.as_deref(),
+            &extra,
             pointer,
             text,
             offset,
@@ -1484,11 +1517,12 @@ async fn report_field_read(
 
 /// The window of `text`'s lines from 1-based `offset`, starting `byte` bytes
 /// into that line, at most `limit` lines whose reply fits `cap`; a first line
-/// over it is cut and resumes at `next_byte`.
+/// over it is cut and resumes at `next_byte`. `extra` keys join every page.
 #[allow(clippy::too_many_arguments)]
 fn field_page(
     id: &str,
     revision: Option<&str>,
+    extra: &Map<String, Value>,
     pointer: &str,
     text: &str,
     offset: usize,
@@ -1499,7 +1533,7 @@ fn field_page(
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let start = (offset - 1).min(lines.len());
     // The reply without content, every paging key at its widest.
-    let skeleton = json!({
+    let mut skeleton = json!({
         "id": id,
         "revision": revision,
         "pointer": pointer,
@@ -1512,9 +1546,12 @@ fn field_page(
         "truncated": true,
         "next_offset": offset.max(lines.len()),
         "next_byte": text.len(),
-    })
-    .to_string()
-    .len();
+    });
+    skeleton
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
+    let skeleton = skeleton.to_string().len();
     let budget = match cap {
         0 => usize::MAX,
         cap => cap
@@ -1585,6 +1622,9 @@ fn field_page(
     if let Some(revision) = revision {
         out["revision"] = json!(revision);
     }
+    out.as_object_mut()
+        .unwrap()
+        .extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
     if let Some(next) = next_byte {
         out["cut_line"] = json!(offset);
         out["truncated"] = json!(true);
@@ -1598,8 +1638,8 @@ fn field_page(
 
 /// Fits an over-cap read under `cap` by replacing the string leaves of
 /// `reply[key]`, largest first, with stubs naming their document pointer under
-/// `base`; returns `reply` as it is when that cannot fit it.
-fn elide_to_fit(reply: Value, key: &str, base: &str, cap: usize) -> Value {
+/// `base` in the `source` copy; returns `reply` as it is when that cannot fit it.
+fn elide_to_fit(reply: Value, key: &str, base: &str, source: Source, cap: usize) -> Value {
     let size = reply.to_string().len();
     if cap == 0 || size <= cap {
         return reply;
@@ -1613,7 +1653,11 @@ fn elide_to_fit(reply: Value, key: &str, base: &str, cap: usize) -> Value {
     let mut elided = Vec::new();
     let mut estimate = size;
     for (pointer, escaped, bytes, lines) in leaves {
-        let stub = json!({ "elided": true, "pointer": pointer, "bytes": bytes, "lines": lines });
+        let mut stub =
+            json!({ "elided": true, "pointer": pointer, "bytes": bytes, "lines": lines });
+        if source == Source::Uncommitted {
+            stub["source"] = json!("uncommitted");
+        }
         let stub_len = stub.to_string().len();
         if stub_len >= escaped + 2 {
             continue;
@@ -1624,8 +1668,8 @@ fn elide_to_fit(reply: Value, key: &str, base: &str, cap: usize) -> Value {
         }
         estimate = estimate - (escaped + 2) + stub_len + escaped_len(&pointer) + 3;
         elided.push(pointer);
-        if estimate + elision_overhead(elided.len(), size, cap) <= cap {
-            let fitted = with_elision(out.clone(), &elided, size, cap);
+        if estimate + elision_overhead(elided.len(), size, source, cap) <= cap {
+            let fitted = with_elision(out.clone(), &elided, size, source, cap);
             if fitted.to_string().len() <= cap {
                 return fitted;
             }
@@ -1634,26 +1678,40 @@ fn elide_to_fit(reply: Value, key: &str, base: &str, cap: usize) -> Value {
     reply
 }
 
-fn elision_note(count: usize, cap: usize) -> String {
-    format!(
-        "{count} field(s) over the [mcp] max_output_bytes={cap} budget are replaced by stubs; \
-         read each with report_field_read (offset/limit page by line). A stub written back is \
-         refused. Change part of one with report_field_patch."
-    )
+fn elision_note(count: usize, source: Source, cap: usize) -> String {
+    let head = format!(
+        "{count} field(s) over the [mcp] max_output_bytes={cap} budget are replaced by stubs"
+    );
+    match source {
+        Source::Local => format!(
+            "{head}; read each with report_field_read (offset/limit page by line). A stub \
+             written back is refused. Change part of one with report_field_patch."
+        ),
+        Source::Uncommitted => format!(
+            "{head}; read each with report_field_read and source \"uncommitted\" (offset/limit \
+             page by line). A stub written back is refused."
+        ),
+    }
 }
 
 /// Bytes the elision keys add to a reply, `elided`'s entries aside.
-fn elision_overhead(count: usize, size: usize, cap: usize) -> usize {
+fn elision_overhead(count: usize, size: usize, source: Source, cap: usize) -> usize {
     r#","truncated":true,"size":,"elided":[],"note":"#.len()
         + size.to_string().len()
-        + escaped_len(&elision_note(count, cap))
+        + escaped_len(&elision_note(count, source, cap))
         + 2
 }
 
-fn with_elision(mut out: Value, elided: &[String], size: usize, cap: usize) -> Value {
+fn with_elision(
+    mut out: Value,
+    elided: &[String],
+    size: usize,
+    source: Source,
+    cap: usize,
+) -> Value {
     out["truncated"] = json!(true);
     out["size"] = json!(size);
-    out["note"] = json!(elision_note(elided.len(), cap));
+    out["note"] = json!(elision_note(elided.len(), source, cap));
     out["elided"] = json!(elided);
     out
 }
@@ -2005,7 +2063,7 @@ mod tests {
         let reply = json!({ "id": "x", "data": data });
         let cap = reply.to_string().len() - 200;
 
-        let out = elide_to_fit(reply, "data", "/s", cap);
+        let out = elide_to_fit(reply, "data", "/s", Source::Local, cap);
         assert!(out.to_string().len() <= cap, "{out}");
         let elided = out["elided"]
             .as_array()

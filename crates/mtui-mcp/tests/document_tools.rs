@@ -3396,6 +3396,12 @@ async fn reading_the_saved_copy_changes_nothing() {
         json!({"source": "uncommitted"}),
     )
     .await;
+    call(
+        &session,
+        "report_field_read",
+        json!({"pointer": "/verdict", "source": "uncommitted"}),
+    )
+    .await;
 
     assert_eq!(state(&session, RRID).await, before);
     let guard = session.session().lock().await;
@@ -3441,6 +3447,10 @@ async fn no_saved_copy_refuses_the_uncommitted_source() {
             json!({"section": "verdict", "source": "uncommitted"}),
         ),
         ("report_issue_read", json!({"source": "uncommitted"})),
+        (
+            "report_field_read",
+            json!({"pointer": "/verdict", "source": "uncommitted"}),
+        ),
     ] {
         let msg = refusal(&session, tool, args).await;
         assert_eq!(
@@ -3682,19 +3692,132 @@ async fn pages(session: &McpSession, pointer: &str) -> Vec<Value> {
     }
 }
 
-/// Elision stubs name pointers `report_field_read` resolves in the loaded
-/// document, so an over-budget saved section is cut instead.
+/// Reads `pointer` of the saved copy page by page, resuming cut lines by byte.
+async fn saved_pages(session: &McpSession, pointer: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let (mut offset, mut byte) = (1, 0);
+    loop {
+        let page = call(
+            session,
+            "report_field_read",
+            json!({"pointer": pointer, "offset": offset, "byte": byte, "source": "uncommitted"}),
+        )
+        .await;
+        let next = page.get("next_offset").and_then(Value::as_u64);
+        byte = page.get("next_byte").and_then(Value::as_u64).unwrap_or(0);
+        out.push(page);
+        match next {
+            Some(n) => offset = n,
+            None => return out,
+        }
+        assert!(out.len() < 200, "paging does not end");
+    }
+}
+
+/// Follows a stub of the saved copy to the text it names.
+async fn follow_saved_stub(session: &McpSession, stub: &Value) -> String {
+    assert_eq!(stub["elided"], true, "{stub}");
+    assert_eq!(stub["source"], "uncommitted", "{stub}");
+    let pointer = stub["pointer"].as_str().unwrap();
+    saved_pages(session, pointer)
+        .await
+        .iter()
+        .map(|p| p["content"].as_str().unwrap().to_owned())
+        .collect()
+}
+
 #[tokio::test]
-async fn an_over_budget_saved_section_is_cut_not_elided() {
+async fn a_saved_field_pages_from_the_saved_copy() {
+    let cap = 400;
     let tmp = tempfile::tempdir().unwrap();
-    let session = loaded_capped(2_000).await;
+    let session = loaded_capped(cap).await;
+    let text: String = (0..100)
+        .map(|i| format!("line {i:03} of the saved comment\n"))
+        .collect();
     let mut saved = saved_passed(&session, "\"older\"").await;
     saved.document = saved
         .document
-        .with_section(
-            mtui_types::report_document::Section::Comment,
-            json!("x".repeat(10_000)),
-        )
+        .with_section(mtui_types::report_document::Section::Comment, json!(text))
+        .unwrap();
+    waiting(&session, &tmp.path().join("saved"), Ok(saved), false).await;
+
+    let pages = saved_pages(&session, "/comment").await;
+    assert!(pages.len() > 1, "{} page(s)", pages.len());
+    let mut joined = String::new();
+    for page in &pages {
+        assert!(page.to_string().len() <= cap, "{page}");
+        assert_eq!(page["source"], "uncommitted", "{page}");
+        assert_eq!(page["differs"], true, "{page}");
+        assert!(page.get("revision").is_none(), "{page}");
+        joined.push_str(page["content"].as_str().unwrap());
+    }
+    assert_eq!(joined, text);
+
+    let local = call(
+        &session,
+        "report_field_read",
+        json!({"pointer": "/comment"}),
+    )
+    .await;
+    assert!(local.get("source").is_none(), "{local}");
+    assert_ne!(local.get("content"), Some(&json!(text)), "{local}");
+
+    let same = call(
+        &session,
+        "report_field_read",
+        json!({"pointer": "/review", "source": "uncommitted"}),
+    )
+    .await;
+    assert_eq!(same["differs"], false, "{same}");
+    assert!(same["value"].is_object(), "{same}");
+
+    let msg = refusal(
+        &session,
+        "report_field_read",
+        json!({"pointer": "/nowhere", "source": "uncommitted"}),
+    )
+    .await;
+    assert_eq!(msg, "no value at /nowhere in the saved copy");
+}
+
+/// A cut page fills its budget, so it is the one that needs room for `source` and `differs`.
+#[tokio::test]
+async fn a_cut_saved_line_keeps_every_page_in_budget() {
+    let cap = 400;
+    let tmp = tempfile::tempdir().unwrap();
+    let session = loaded_capped(cap).await;
+    let line = "ř".repeat(3000);
+    let mut saved = saved_passed(&session, "\"older\"").await;
+    saved.document = saved
+        .document
+        .with_section(mtui_types::report_document::Section::Comment, json!(line))
+        .unwrap();
+    waiting(&session, &tmp.path().join("saved"), Ok(saved), false).await;
+
+    let pages = saved_pages(&session, "/comment").await;
+    assert!(pages.len() > 1, "{} page(s)", pages.len());
+    let mut joined = String::new();
+    for page in &pages {
+        assert!(
+            page.to_string().len() <= cap,
+            "{} bytes: {page}",
+            page.to_string().len()
+        );
+        joined.push_str(page["content"].as_str().unwrap());
+    }
+    assert_eq!(joined, line);
+}
+
+#[tokio::test]
+async fn an_over_budget_saved_section_elides_to_stubs_of_the_saved_copy() {
+    let cap = 2_000;
+    let tmp = tempfile::tempdir().unwrap();
+    let session = loaded_capped(cap).await;
+    let big = "x".repeat(10_000);
+    let mut saved = saved_passed(&session, "\"older\"").await;
+    saved.document = saved
+        .document
+        .with_section(mtui_types::report_document::Section::Comment, json!(big))
         .unwrap();
     waiting(&session, &tmp.path().join("saved"), Ok(saved), false).await;
 
@@ -3705,23 +3828,31 @@ async fn an_over_budget_saved_section_is_cut_not_elided() {
     )
     .await;
 
-    assert_eq!(read["truncated"], true, "{read}");
-    assert!(read["content"].is_string(), "{read}");
-    assert!(read.get("elided").is_none(), "{read}");
-    assert!(!read.to_string().contains("\\\"elided\\\""), "{read}");
+    assert!(read.to_string().len() <= cap, "{read}");
+    assert_eq!(read["source"], "uncommitted", "{read}");
+    assert_eq!(read["elided"], json!(["/comment"]), "{read}");
+    assert_eq!(
+        read["data"],
+        json!({"elided": true, "pointer": "/comment", "bytes": 10_000, "lines": 1, "source": "uncommitted"})
+    );
+    let note = read["note"].as_str().unwrap();
+    assert!(note.contains("source \"uncommitted\""), "{note}");
+    assert_eq!(follow_saved_stub(&session, &read["data"]).await, big);
 }
 
 #[tokio::test]
-async fn an_over_budget_saved_issue_is_cut_not_elided() {
+async fn an_over_budget_saved_issue_elides_to_stubs_of_the_saved_copy() {
+    let cap = 2_000;
     let tmp = tempfile::tempdir().unwrap();
-    let session = loaded_capped(2_000).await;
+    let session = loaded_capped(cap).await;
+    let big = "x".repeat(10_000);
     let mut saved = saved_passed(&session, "\"older\"").await;
     let mut issue = saved
         .document
         .section(mtui_types::report_document::Section::Issues)
         .unwrap()["bnc#1276308"]
         .clone();
-    issue["comment"] = json!("x".repeat(10_000));
+    issue["comment"] = json!(big);
     saved.document = saved.document.with_issue("bnc#1276308", issue).unwrap();
     waiting(&session, &tmp.path().join("saved"), Ok(saved), false).await;
 
@@ -3732,11 +3863,94 @@ async fn an_over_budget_saved_issue_is_cut_not_elided() {
     )
     .await;
 
-    assert_eq!(read["truncated"], true, "{read}");
-    assert!(read["content"].is_string(), "{read}");
-    assert!(read.get("elided").is_none(), "{read}");
+    assert!(read.to_string().len() <= cap, "{read}");
+    assert_eq!(
+        read["elided"],
+        json!(["/issues/bnc#1276308/comment"]),
+        "{read}"
+    );
+    assert_eq!(
+        follow_saved_stub(&session, &read["issue"]["comment"]).await,
+        big
+    );
 }
 
+#[tokio::test]
+async fn an_over_budget_saved_container_field_elides_to_stubs_of_the_saved_copy() {
+    let cap = 2_000;
+    let tmp = tempfile::tempdir().unwrap();
+    let session = loaded_capped(cap).await;
+    let big = "x".repeat(10_000);
+    let mut saved = saved_passed(&session, "\"older\"").await;
+    let mut issue = saved
+        .document
+        .section(mtui_types::report_document::Section::Issues)
+        .unwrap()["bnc#1276308"]
+        .clone();
+    issue["comment"] = json!(big);
+    saved.document = saved.document.with_issue("bnc#1276308", issue).unwrap();
+    waiting(&session, &tmp.path().join("saved"), Ok(saved), false).await;
+
+    let read = call(
+        &session,
+        "report_field_read",
+        json!({"pointer": "/issues/bnc#1276308", "source": "uncommitted"}),
+    )
+    .await;
+
+    assert!(read.to_string().len() <= cap, "{read}");
+    assert_eq!(read["source"], "uncommitted", "{read}");
+    assert_eq!(read["differs"], true, "{read}");
+    assert!(read.get("revision").is_none(), "{read}");
+    assert_eq!(
+        read["elided"],
+        json!(["/issues/bnc#1276308/comment"]),
+        "{read}"
+    );
+    assert_eq!(
+        follow_saved_stub(&session, &read["value"]["comment"]).await,
+        big
+    );
+}
+
+/// A cut reply of the saved copy still says it is the saved copy, and its
+/// notice points the next read at it.
+#[tokio::test]
+async fn a_cut_saved_container_value_keeps_source_and_differs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = loaded_capped(300).await;
+    let saved = saved_passed(&session, "\"older\"").await;
+    waiting(&session, &tmp.path().join("saved"), Ok(saved), false).await;
+
+    let read = call(
+        &session,
+        "report_field_read",
+        json!({"pointer": "/review", "source": "uncommitted"}),
+    )
+    .await;
+
+    assert_eq!(read["truncated"], true, "{read}");
+    assert_eq!(read["source"], "uncommitted", "{read}");
+    assert_eq!(read["differs"], false, "{read}");
+    let content = read["content"].as_str().unwrap();
+    assert!(
+        content.ends_with(
+            "report_field_read with source \"uncommitted\"), or raise [mcp] max_output_bytes]"
+        ),
+        "{content}"
+    );
+
+    let local = call(&session, "report_field_read", json!({"pointer": "/review"})).await;
+    assert_eq!(local["truncated"], true, "{local}");
+    assert!(local.get("source").is_none(), "{local}");
+    assert!(
+        local["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("report_field_read), or raise [mcp] max_output_bytes]"),
+        "{local}"
+    );
+}
 /// A client's `source` or `issue_id` comes back cleaned and bounded.
 #[tokio::test]
 async fn refusals_echo_client_text_cleaned_and_bounded() {
@@ -5222,10 +5436,14 @@ async fn an_uncommitted_read_carries_no_revision() {
         .collect();
     assert_eq!(
         with_source,
-        ["report_issue_read", "report_section_read"]
-            .map(str::to_owned)
-            .into(),
-        "report_field_read reads only the loaded document; a new `source` tool belongs below"
+        [
+            "report_field_read",
+            "report_issue_read",
+            "report_section_read"
+        ]
+        .map(str::to_owned)
+        .into(),
+        "a new `source` tool belongs below"
     );
 
     let tmp = tempfile::tempdir().unwrap();
@@ -5239,6 +5457,11 @@ async fn an_uncommitted_read_carries_no_revision() {
         ("report_section_read", json!({"section": "verdict"})),
         ("report_issue_read", json!({})),
         ("report_issue_read", json!({"issue_id": "bnc#1276308"})),
+        ("report_field_read", json!({"pointer": "/verdict"})),
+        (
+            "report_field_read",
+            json!({"pointer": "/issues/bnc#1276308"}),
+        ),
     ];
     for (tool, kwargs) in reads {
         let local = call(&session, tool, kwargs.clone()).await;

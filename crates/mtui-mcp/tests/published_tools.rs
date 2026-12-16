@@ -841,6 +841,24 @@ async fn a_file_read_is_bounded_by_the_output_cap() {
 }
 
 #[tokio::test]
+async fn a_cut_listing_keeps_its_source_and_names_no_saved_copy() {
+    let server = MockServer::start().await;
+    let files = (0..40)
+        .map(|i| artifact(&format!("host-{i}.log"), "uploaded", Some("uploads")))
+        .collect();
+    serve_listing(&server, CLASSIC, files).await;
+    let session = session_with(&server, |c| c.mcp_max_output_bytes = 300);
+
+    let out = call(&session, "published_files", json!({"rrid": CLASSIC})).await;
+
+    assert_eq!(out["truncated"], true, "{out}");
+    assert_eq!(out["source"], "published", "{out}");
+    let content = out["content"].as_str().unwrap();
+    assert!(content.contains("…[truncated"), "{content}");
+    assert!(!content.contains("uncommitted"), "{content}");
+}
+
+#[tokio::test]
 async fn an_empty_file_says_it_is_empty() {
     for response in [
         ResponseTemplate::new(200).set_body_string(""),
