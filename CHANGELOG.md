@@ -1239,6 +1239,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   same whitespace-separated word is now read as userinfo, so text after a
   bare-host URL can be masked (`https://host;echo@x` becomes
   `https://***@x`); a `"` closing a JSON string still ends the URL.
+- `downgrade` refuses a host whose dry run would remove any package outside
+  the update's package list, before anything is sent there; `--allow-removal`
+  overrides it as before. Until now only a protected package was refused and
+  any other removal merely reported, so a rollback could remove `docker`,
+  `container-selinux` and the SELinux policy to satisfy the solver. On a
+  non-transactional host the guard judges one dry run of all the packages
+  together and the per-package transactions are not re-judged, so a removal
+  only one of them makes can still pass.
+  `uninstall` still only reports such removals. `selinux-policy` and
+  `selinux-policy-targeted` are now protected for every guarded command.
+  **MCP schema note:** the description of `downgrade`'s `allow_removal`
+  changes; no property is added or removed.
 - TeReGen's report schema now carries an optional `statistics` section, and
   mtui accepts it as its own: loading a report no longer logs schema drift
   for it, and `cargo xtask schema-check` passes. A server whose schema lacks

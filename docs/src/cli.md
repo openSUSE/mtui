@@ -139,7 +139,7 @@ Options:
           Host to act on. Can be used multiple times. If omitted all hosts are used
 
       --allow-removal
-          commit the transaction even when its dry run would remove a protected package (kernel, systemd, glibc, rpm, zypper, openssh, grub2, ...) or cannot be read
+          commit the rollback even when its dry run would remove a package outside the update's package list or a protected one, or cannot be read
 
       --allow-unassigned
           run although you do not hold the update's review (nobody assigned, held by another user, or unreadable); every use is logged

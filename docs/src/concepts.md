@@ -233,8 +233,11 @@ row, and it fails the command by name while the other hosts carry on — when
 that set holds a protected package the command did not name, or when the dry
 run fails, times out, or its output cannot be read (a transactional `install`'s
 dry run that fails without a solver problem, or cannot be read, leaves the
-host unchecked instead; see below). Every other removal is
-allowed and reported as `<host>: the transaction also removes …`.
+host unchecked instead; see below). `downgrade` also refuses a host whose
+dry run removes any package outside the update's package list: a rollback
+only puts back older versions of what the update shipped, so any other
+removal is the solver working around a conflict, not a dependant. Every other
+removal is allowed and reported as `<host>: the transaction also removes …`.
 
 A dry run that exits `104` (zypper's "not found": a requested package is in no
 enabled repository, as an update's new package is during its first prepare)
@@ -270,7 +273,8 @@ failure rather than reported as cancelled.
 
 Protected, by exact name: the base system (`aaa_base`, `bash`, `bash-sh`,
 `coreutils`, `filesystem`, `glibc`, `pam`, `systemd`, `udev`, `util-linux`),
-the boot chain (`dracut`, `kmod`, `shim`, and the kernels `kernel-default`,
+the SELinux policy store (`selinux-policy`, `selinux-policy-targeted`), the
+boot chain (`dracut`, `kmod`, `shim`, and the kernels `kernel-default`,
 `kernel-default-base`, `kernel-64kb`, `kernel-azure`, `kernel-kvmsmall`,
 `kernel-preempt`, `kernel-rt`, `kernel-zfcpdump`), the package and snapshot
 stack (`libzypp`, `rpm`, `rpm-ndb`, `snapper`, `transactional-update`, `tukit`,
@@ -344,8 +348,8 @@ On a non-transactional host `downgrade` downgrades one package per
 transaction, but the guard judges one dry run of all the host's packages
 together. The single transactions can resolve differently from the combined
 one, so the guard can refuse a downgrade none of them would make harmful, and
-can miss a protected package that one of them removes while the combined
-solve keeps it.
+can miss a protected or out-of-update package that one of them removes
+while the combined solve keeps it.
 
 ## Review hold check
 
