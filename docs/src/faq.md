@@ -420,10 +420,8 @@ checkpoints are:
   of no return: once the patch command has been dispatched the update runs to its
   end (rolling back on failure) rather than leaving a half-applied update behind.
 - `prepare --installed` checks before and after its installed-package probe,
-  and stops without installing anything; `downgrade` on non-transactional hosts
-  checks between packages. A transactional `downgrade` (SL Micro, or SLES 16
-  with a read-only root) applies in one transaction, so it finishes first like
-  the commands below.
+  and stops without installing anything.
+- `downgrade` checks once, before its transaction, on every host.
 - `reload_products` checks before each host; a host already reloading finishes
   or times out first, and the reply names the hosts it reloaded and those it
   did not reach.

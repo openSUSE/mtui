@@ -173,7 +173,7 @@ async fn every_concrete_report_refuses_a_protected_removal_through_the_shared_fl
             (Guarded::Uninstall, "zypper -x -n rm --dry-run pkg-a"),
             (
                 Guarded::Downgrade,
-                "zypper -x -n in --dry-run -C --force-resolution --oldpackage -y 'pkg-a=1.0-1'",
+                "zypper -x -n in --dry-run -C --oldpackage -y 'pkg-a=1.0-1'",
             ),
             (
                 Guarded::PrepareForce,
@@ -237,7 +237,7 @@ async fn every_concrete_report_refuses_a_package_its_config_protects() {
             ("uninstall", "zypper -x -n rm --dry-run pkg-a"),
             (
                 "downgrade",
-                "zypper -x -n in --dry-run -C --force-resolution --oldpackage -y 'pkg-a=1.0-1'",
+                "zypper -x -n in --dry-run -C --oldpackage -y 'pkg-a=1.0-1'",
             ),
             (
                 "prepare --force",

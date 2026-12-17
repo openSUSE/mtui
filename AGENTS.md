@@ -218,13 +218,13 @@ next actionable task before working on a subsystem.
   success on a host it never touched (and every teardown is a fan-out too, so
   gating strands remote locks exactly when a cancel needs them released).
   Long serial flows poll `targets.cancel_requested()` at their own boundaries
-  (`downgrade`'s non-transactional per-package loop, `prepare --installed`'s
+  (`downgrade`'s checkpoint before its one transaction, `prepare --installed`'s
   pre- and post-probe checkpoints, the `update` step sequence; a template
   load's TeReGen waits watch the session token itself) — but **never
   past a point of no return**: `update`
   makes its last check before dispatching the patch command, and the
   post-failure rollback runs under `HostsGroup::suspend_cancellation` (its own
-  per-package checkpoint would otherwise abort the recovery at package 0 and
+  checkpoint would otherwise abort the recovery before anything is sent and
   strand the half-applied update it exists to undo). `UpdateFailure::Cancelled`
   skips the rollback because the update never ran. A checkpoint must `break`
   into its function's normal fall-through, never early-`return` past cleanup —

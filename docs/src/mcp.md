@@ -1039,7 +1039,12 @@ and nothing is written there.
   fails (a `104` "not found" dry run is not a failure; see [Removal
   guard](concepts.md#removal-guard)); `downgrade` also fails a host where it
   would remove any package outside the update's package list, while
-  `install`, `uninstall` and `prepare` only report those. Other removals come
+  `install`, `uninstall` and `prepare` only report those. `downgrade` sends
+  each host one transaction over exactly the `name=version` set its dry run
+  judged, without `--force-resolution`, so a dry run stopped at a solver
+  problem fails the host as `<host>: the rollback's dry run stops at a
+  dependency problem that only --force-resolution resolves …`; a cancel
+  before that transaction stops it on every host. Other removals come
   back as `<host>: the transaction also removes …`. `update` does the same in
   both its prepares: a host its first prepare refuses is left out of the patch,
   its reason comes back once as `<host>: its prepare was refused: …` however
@@ -1053,8 +1058,9 @@ and nothing is written there.
   <reason>, so what the transaction removes was not checked`. So does a
   transactional `install` whose dry run fails without a solver problem or
   cannot be read, as it resolves against cached repository metadata.
-  `allow_removal: true` skips the check. `run` and the rollback of a failed
-  `update` are not checked.
+  `allow_removal: true` skips the check (on `downgrade` it also puts
+  `--force-resolution` back). `run` and the rollback of a failed `update` are
+  not checked.
 - `update`, `prepare`, `install`, `downgrade` and `add_host` on a loaded
   update first read who holds its review and refuse, before any host is
   touched, when you do not hold it: nobody holds it (`assign it first`),

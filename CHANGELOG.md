@@ -1275,6 +1275,21 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   it again. A job group created on openQA inside that window shows as a
   `missing` row ("no openQA job group found for version …") until the list
   expires; restart mtui or open a new MCP session to see it at once.
+- `downgrade` rolls each host back in one transaction over exactly the
+  packages its dry run judged, instead of one zypper transaction per package,
+  and without `--force-resolution`: a rollback the solver cannot resolve
+  without removing a package now fails before anything changes, as `<host>:
+  the rollback's dry run stops at a dependency problem that only
+  --force-resolution resolves …`. `--allow-removal` skips the dry run and puts
+  `--force-resolution` back. A non-transactional host whose downgrade exits
+  with an error status now fails the command (`downgrade command failed`)
+  instead of passing. A cancel now stops `downgrade` before its transaction on
+  every host, transactional ones included, and is reported as a cancel rather
+  than as `downgrade not completed` on a loaded update. The automatic rollback
+  of a failed `update` runs the same single transaction, still forced and
+  unchecked.
+  **MCP schema note:** the description of `downgrade`'s `allow_removal`
+  changes; no property is added or removed.
 
 ### Removed
 
@@ -1306,10 +1321,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   the update's package list, before anything is sent there; `--allow-removal`
   overrides it as before. Until now only a protected package was refused and
   any other removal merely reported, so a rollback could remove `docker`,
-  `container-selinux` and the SELinux policy to satisfy the solver. On a
-  non-transactional host the guard judges one dry run of all the packages
-  together and the per-package transactions are not re-judged, so a removal
-  only one of them makes can still pass.
+  `container-selinux` and the SELinux policy to satisfy the solver.
   `uninstall` still only reports such removals. `selinux-policy` and
   `selinux-policy-targeted` are now protected for every guarded command.
   **MCP schema note:** the description of `downgrade`'s `allow_removal`

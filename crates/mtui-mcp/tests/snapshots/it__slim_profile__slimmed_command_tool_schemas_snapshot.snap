@@ -332,7 +332,7 @@ expression: pretty
         },
         "allow_removal": {
           "default": false,
-          "description": "commit the rollback even when its dry run would remove a package outside the update's package list or a protected one, or cannot be read",
+          "description": "skip the rollback's dry run and let the solver remove packages to resolve it (--force-resolution), even ones outside the update's package list or protected ones",
           "type": "boolean"
         },
         "allow_unassigned": {

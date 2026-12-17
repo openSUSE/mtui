@@ -36,7 +36,7 @@ const GUARDED: [(&str, &str, &str); 4] = [
     ),
     (
         "downgrade",
-        "zypper -x -n in --dry-run -C --force-resolution --oldpackage -y 'pkg-a=1.0-1'",
+        "zypper -x -n in --dry-run -C --oldpackage -y 'pkg-a=1.0-1'",
         "--oldpackage",
     ),
     (

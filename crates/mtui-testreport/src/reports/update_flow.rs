@@ -265,9 +265,9 @@ pub async fn perform_update_with_rollback(
         error!("Update failed");
         warn!("Error while updating. Rolling back changes");
         let hosts = scope.hosts();
-        // The downgrade's own per-package checkpoint must not see a cancel
-        // that landed during the run phase: it would abort the rollback at
-        // package 0 and leave exactly the half-applied state it undoes.
+        // The downgrade's own checkpoint must not see a cancel that landed
+        // during the run phase: its checkpoint before the transaction would
+        // otherwise abort the recovery before anything is sent.
         let token = targets.suspend_cancellation();
         // A failed check stops every reboot, so no host booted its patch.
         let after_patch = match failure {
@@ -1979,10 +1979,11 @@ async fn narrow_to_installed(
 /// `id` is the RRID string recorded in the remote history line once the
 /// downgrade has dispatched a command (`None` when no RRID is available).
 ///
-/// Unless `allow_removal`, each host first resolves its downgrade with one dry
-/// run of all its packages, as for [`perform_install`], which also refuses any
-/// removal outside `packages`; the per-package downgrades on a
-/// non-transactional host are judged by that combined dry run.
+/// Each host gets one transaction over the packages its probe found an earlier
+/// version of. Unless `allow_removal`, that exact set is first resolved with
+/// one dry run, as for [`perform_install`], which also refuses any removal
+/// outside `packages`; under `allow_removal` the transaction carries
+/// `--force-resolution` instead.
 pub async fn perform_downgrade(
     targets: &mut HostsGroup,
     report: &dyn SetRepo,
@@ -2098,8 +2099,9 @@ async fn reset_default_snapshot<'a>(
 }
 
 /// [`perform_downgrade`] restricted to `hosts`: the reboot map, the operation
-/// lock, the repository removal, the version probe, the downgrade, its sent
-/// row, its reboot, its verdict and the verified row.
+/// lock, the repository removal, the version probe, the dry run, the one
+/// downgrade transaction per host, its sent row, its reboot, its verdict and
+/// the verified row.
 ///
 /// For the `update` rollback, which reaches only the hosts the patch was
 /// dispatched to: any other host has nothing to undo, and its contended lock or
@@ -2129,7 +2131,7 @@ async fn perform_downgrade_for(
         return Ok(());
     }
 
-    let registry = WorkflowRegistry::default();
+    let registry = WorkflowRegistry::new(allow_removal, false);
 
     // Resolve reboot before locking so a missing downgrader early-returns
     // without leaving the group locked.
@@ -2304,25 +2306,22 @@ async fn downgrade_body(
         }
     }
 
+    let mut sets = rollback_sets(packages, &versions);
     if !allow_removal {
         let probes = targets
             .targets()
             .filter_map(|t| {
-                let host_versions = versions.get(t.hostname())?;
+                let set = sets.get(t.hostname())?;
                 let (release, transactional) = t.workflow_key()?;
-                let specs: Vec<String> = packages
-                    .iter()
-                    .filter_map(|p| host_versions.get(p).map(|v| format!("{p}={v}")))
-                    .collect();
                 let probe = registry
                     .dry_run(Role::Downgrade, &release, transactional)
-                    .map(|p| p.with_packages(&quote_args(&specs)));
+                    .map(|p| p.with_packages(&quote_args(&set.specs)));
                 Some((t.hostname().to_owned(), probe))
             })
             .collect();
         for e in guard_removals(targets, probes, packages, diagnostics).await {
             if let Some(host) = &e.host {
-                versions.remove(host);
+                sets.remove(host);
             }
             failures.push(e);
         }
@@ -2337,129 +2336,54 @@ async fn downgrade_body(
     // Hosts a downgrade command was dispatched to, each with the packages it
     // was sent for: only these get a sent row, naming only those packages.
     let mut dispatched: BTreeMap<String, Vec<String>> = BTreeMap::new();
-
-    // Non-transactional hosts: per-package `zypper downgrade`, gated on the
-    // package being installed (present in `versions`).
     let mut failed_downgrade: BTreeSet<String> = BTreeSet::new();
-    let mut cancelled_at: Option<usize> = None;
-    for (i, package) in packages.iter().enumerate() {
-        // Package boundary = cancellation checkpoint (see the prepare loop).
-        // `break`, not an early return: the combined transactional block and
-        // the failure aggregation after this loop must still run.
-        if targets.cancel_requested() {
-            cancelled_at = Some(i);
-            break;
-        }
-        let mut cmd = BTreeMap::new();
-        for target in targets.targets().filter(|t| hosts.contains(t.hostname())) {
-            let hn = target.hostname();
-            if transactional_hosts.contains(hn) {
-                continue;
-            }
-            let Some(ver) = versions.get(hn).and_then(|m| m.get(package)) else {
-                continue;
-            };
-            let Some(doer) = doer_for(registry, Role::Downgrade, target) else {
-                continue;
-            };
-            // Both values reach the root downgrade command line; quote each.
-            let quoted_package = quote_args(std::slice::from_ref(package));
-            let quoted_version = quote_args(std::slice::from_ref(ver));
-            let vars: HashMap<&str, &str> = [
-                ("package", quoted_package.as_str()),
-                ("version", quoted_version.as_str()),
-            ]
-            .into_iter()
-            .collect();
-            if let Ok(rendered) = doer.render_command(&vars) {
-                cmd.insert(hn.to_owned(), rendered);
-            }
-        }
-        if !cmd.is_empty() {
-            targets.run(Command::PerHost(cmd.clone())).await;
-            for hn in cmd.keys() {
-                dispatched
-                    .entry(hn.clone())
-                    .or_default()
-                    .push(package.clone());
-            }
-            // Only the hosts that ran this command: a host outside `cmd` (e.g.
-            // a dead-probe one) still carries a stale `-1` that would trip the
-            // timeout gate and cancel the healthy hosts' rollback. Scoped
-            // through `run_checks_where` so it is not judged at all — a
-            // post-filter would still emit its breadcrumb, once per package.
-            let judged = run_checks_where(
-                targets,
-                registry,
-                Role::Downgrade,
-                &mut Vec::new(),
-                |host| cmd.contains_key(host) && !transactional_hosts.contains(host),
-            );
-            for e in judged {
-                error!(error = %e, "downgrade check failed");
-                failed_downgrade.extend(e.host.clone());
-                failures.push(e);
-            }
-        }
-    }
 
-    // Transactional hosts: downgrade ALL packages in a single transaction.
+    // The last checkpoint: past it every host's one transaction is sent.
+    // Falls through, so the failures above still outrank the cancel.
+    let cancelled = targets.cancel_requested();
+
+    // Every host: one transaction over exactly the set its dry run judged.
     let mut combined = BTreeMap::new();
-    let mut combined_packages: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for hn in &transactional_hosts {
-        let Some(host_versions) = versions.get(hn) else {
-            continue;
-        };
-        let sent: Vec<String> = packages
-            .iter()
-            .filter(|p| host_versions.contains_key(*p))
-            .cloned()
-            .collect();
-        let specs: Vec<String> = sent
-            .iter()
-            .map(|p| format!("{p}={}", host_versions[p]))
-            .collect();
-        if specs.is_empty() {
-            continue;
-        }
+    for (hn, set) in sets.iter().filter(|_| !cancelled) {
         let Some(target) = targets.get(hn) else {
             continue;
         };
         let Some(doer) = doer_for(registry, Role::Downgrade, target) else {
             continue;
         };
-        // Each `name=version` spec is quoted as a single argument.
-        let joined_specs = quote_args(&specs);
-        let vars: HashMap<&str, &str> = [("package", joined_specs.as_str())].into_iter().collect();
+        let names = quote_args(&set.names);
+        let specs = quote_args(&set.specs);
+        let vars: HashMap<&str, &str> = [("packages", names.as_str()), ("specs", specs.as_str())]
+            .into_iter()
+            .collect();
         if let Ok(rendered) = doer.render_command(&vars) {
             combined.insert(hn.clone(), rendered);
-            combined_packages.insert(hn.clone(), sent);
         }
     }
     if !combined.is_empty() {
         targets.run(Command::PerHost(combined.clone())).await;
-        dispatched.extend(combined_packages);
-        // Same scoping as the per-package loop, and for the same reason.
+        dispatched.extend(combined.keys().map(|h| (h.clone(), sets[h].names.clone())));
+        // Only the hosts that ran the command: a host outside `combined` (e.g.
+        // a dead-probe one) still carries a stale `-1` that would trip the
+        // timeout gate.
         let judged = run_checks_where(
             targets,
             registry,
             Role::Downgrade,
             &mut Vec::new(),
-            |host| combined.contains_key(host) && transactional_hosts.contains(host),
+            |host| combined.contains_key(host),
         );
         for e in judged {
-            let Some(host) = e.host.clone() else { continue };
             error!(error = %e, "downgrade check failed");
-            failed_downgrade.insert(host);
+            failed_downgrade.extend(e.host.clone());
             failures.push(e);
         }
         // The transactional check only gates "timed out or failed to run", but
         // the template is a single command, so a non-zero exit is the
         // downgrade's own and the host must not reboot into the failed
         // transaction. Pushed as a failure too (a skipped reboot behind `Ok`
-        // would be silent) unless the check already named the host. Scoped to
-        // `combined`, as other hosts carry a stale record.
-        for hostname in combined.keys() {
+        // would be silent) unless the check already named the host.
+        for hostname in combined.keys().filter(|h| transactional_hosts.contains(*h)) {
             let exit = targets.get(hostname).and_then(mtui_hosts::Target::lastexit);
             if exit.is_some_and(|c| c != 0) && failed_downgrade.insert(hostname.clone()) {
                 failures.push(UpdateError::new(
@@ -2525,12 +2449,9 @@ async fn downgrade_body(
     let not_downgraded = downgrade_verdict(targets, hosts, &dead_probes, &left_out).await;
     let unmeasured = unmeasured_hosts(targets, hosts, &dead_probes, &left_out);
 
-    // A cancel cuts only the non-transactional per-package loop short.
-    let verified = ran.iter().filter(|h| {
-        !not_downgraded.contains_key(*h)
-            && !unmeasured.contains(*h)
-            && (cancelled_at.is_none() || transactional_hosts.contains(*h))
-    });
+    let verified = ran
+        .iter()
+        .filter(|h| !not_downgraded.contains_key(*h) && !unmeasured.contains(*h));
     let completed = completed_hosts(targets, verified, &failures);
     for host in &completed {
         if let Some(t) = targets.get_mut(host) {
@@ -2566,34 +2487,49 @@ async fn downgrade_body(
     }
 
     // `downgrade_verdict` has already logged the per-host detail; fail so a
-    // caller cannot mistake a half-rollback for success.
-    if !not_downgraded.is_empty() {
+    // caller cannot mistake a half-rollback for success. Under a cancel nothing was sent.
+    if !not_downgraded.is_empty() && !cancelled {
         return Err(UpdateError::reason_only("downgrade not completed").with_completed(completed));
     }
 
-    // Cancellation last: a real verdict above outranks it. The message covers
-    // only non-transactional per-package progress; the repo removal ran before
-    // the loop and applies to every host in scope.
-    if let Some(i) = cancelled_at {
-        let done: Vec<&str> = packages[..i].iter().map(String::as_str).collect();
-        let left: Vec<&str> = packages[i..].iter().map(String::as_str).collect();
+    // Cancellation last: a real verdict above outranks it.
+    if cancelled {
         warn!(
-            downgraded = %done.join(", "),
-            not_attempted = %left.join(", "),
-            "downgrade cancelled at a package boundary"
+            not_attempted = %packages.join(", "),
+            "downgrade cancelled before its transaction was sent"
         );
         return Err(UpdateError::cancelled(format!(
-            "downgrade cancelled after {}/{} packages (non-transactional hosts); \
-             downgraded: [{}]; not attempted: [{}]; the issue repository was \
-             already removed from every host in scope",
-            i,
-            packages.len(),
-            done.join(", "),
-            left.join(", "),
+            "downgrade cancelled before its transaction was sent; not attempted: [{}]; the \
+             issue repository was already removed from every host in scope",
+            packages.join(", "),
         )));
     }
 
     Ok(())
+}
+
+/// One host's rollback: the packages its version probe found an earlier
+/// version of, in the requested order, and their `name=version` specs.
+struct RollbackSet {
+    names: Vec<String>,
+    specs: Vec<String>,
+}
+
+/// Each probed host's [`RollbackSet`]; a host with nothing to roll back has none.
+fn rollback_sets(
+    packages: &[String],
+    versions: &HashMap<String, HashMap<String, String>>,
+) -> BTreeMap<String, RollbackSet> {
+    versions
+        .iter()
+        .filter_map(|(host, available)| {
+            let (names, specs): (Vec<String>, Vec<String>) = packages
+                .iter()
+                .filter_map(|p| available.get(p).map(|v| (p.clone(), format!("{p}={v}"))))
+                .unzip();
+            (!names.is_empty()).then(|| (host.clone(), RollbackSet { names, specs }))
+        })
+        .collect()
 }
 
 /// Emits the post-downgrade "done" / "downgrade not completed" verdict.
@@ -6401,11 +6337,12 @@ mod tests {
         assert_eq!(downgrade_events(&h2_handle), ["downgrade-sent:pkg-a"]);
     }
 
+    /// Mutation caught: a checkpoint that spares the transactional hosts, or
+    /// one placed before the version probe it must follow.
     #[tokio::test(start_paused = true)]
-    async fn a_cancelled_downgrade_names_only_the_transactional_host_it_completed_on() {
-        // The cancel lands while non-transactional h2 downgrades package 1 of
-        // 2, cutting its loop short; transactional h1 still downgrades both in
-        // its combined block and reboots. h3's dead probe is the verdict.
+    async fn a_cancel_before_the_transaction_stops_every_host() {
+        // The cancel lands during h2's 10ms version probe. h3's dead probe is
+        // the verdict.
         let both = "pkg-a = 1.0-1\npkg-b = 1.0-1\n";
         let (t1, h1) = slmicro_target("h1", both, 0);
         let conn = MockConnection::new("h2")
@@ -6423,51 +6360,74 @@ mod tests {
         );
         let (t3, h3) = sles_target_with_exit("h3", "", -1);
         let mut group = HostsGroup::new(vec![t1, t2, t3], false);
-        // h2's version probe ends at 10ms and its pkg-a downgrade at 20ms.
         let token = group.cancel_token();
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             token.cancel();
         });
+        let packages = ["pkg-a".to_owned(), "pkg-b".to_owned()];
 
-        let err = perform_downgrade(
-            &mut group,
-            &NoopRepo,
-            &["pkg-a".to_owned(), "pkg-b".to_owned()],
-            None,
-            &mut Vec::new(),
-        )
-        .await
-        .expect_err("h3's probe died");
+        let err = perform_downgrade(&mut group, &NoopRepo, &packages, None, &mut Vec::new())
+            .await
+            .expect_err("h3's probe died");
 
         assert_eq!(err.reason, "package version probe failed");
-        let h2_downgrades: Vec<String> = h2
-            .commands()
-            .into_iter()
-            .filter(|c| c.contains("--oldpackage"))
-            .collect();
         assert!(
-            h2_downgrades.len() == 1
-                && h2_downgrades[0].contains("pkg-a")
-                && !h2_downgrades[0].contains("pkg-b"),
-            "h2 downgraded pkg-a and never reached pkg-b: {:?}",
+            h2.commands().contains(&downgrade_list_command(&packages)),
+            "h2 was probed: {:?}",
             h2.commands()
         );
+        for h in [&h1, &h2] {
+            assert!(
+                !h.commands().iter().any(|c| c.contains("--oldpackage")),
+                "{:?}",
+                h.commands()
+            );
+        }
+        assert!(!rebooted(&h1), "{:?}", h1.fired_commands());
+        assert!(err.completed().is_empty(), "{err:?}");
+        for h in [&h1, &h2, &h3] {
+            assert!(downgrade_events(h).is_empty(), "{:?}", downgrade_events(h));
+        }
+    }
+
+    /// Mutation caught: the not-downgraded verdict outranking a cancel that
+    /// stopped every host before its transaction.
+    #[tokio::test]
+    async fn a_cancelled_downgrade_of_a_loaded_update_is_a_cancel() {
+        let packages = vec!["pkg-a".to_owned()];
+        let query = format!(
+            "rpm -q --queryformat \"%{{Name}} %{{Version}}-%{{Release}}\n\" {}",
+            quote_args(&packages)
+        );
+        let conn = MockConnection::new("h1")
+            .with_default(CommandLog::new("", "pkg-a = 1.0-1\n", "", 0, 0))
+            .with_response(
+                query.clone(),
+                CommandLog::new(&query, "pkg-a 2.0-1\n", "", 0, 0),
+            );
+        let (mut t, h) = sles15_on("h1", conn);
+        let mut pkg = mtui_types::package::Package::new("pkg-a");
+        pkg.set_required(Some("2.0-1")).unwrap();
+        t.set_packages(vec![pkg]);
+        let mut group = HostsGroup::new(vec![t], false);
+        group.cancel_token().cancel();
+
+        let err = perform_downgrade(&mut group, &NoopRepo, &packages, None, &mut Vec::new())
+            .await
+            .expect_err("cancelled");
+
+        assert!(err.is_cancelled(), "{err:?}");
         assert!(
-            h1.commands()
-                .iter()
-                .any(|c| c.contains("--oldpackage") && c.contains("pkg-a") && c.contains("pkg-b")),
-            "h1 ran its combined downgrade despite the cancel: {:?}",
-            h1.commands()
+            !h.commands().iter().any(|c| c.contains("--oldpackage")),
+            "{:?}",
+            h.commands()
         );
-        assert!(rebooted(&h1), "{:?}", h1.fired_commands());
-        assert_eq!(err.completed(), ["h1"], "{err:?}");
-        assert_eq!(
-            downgrade_events(&h1),
-            ["downgrade-sent:pkg-a pkg-b", "downgrade:pkg-a pkg-b"]
+        assert!(
+            downgrade_events(&h).is_empty(),
+            "{:?}",
+            downgrade_events(&h)
         );
-        assert_eq!(downgrade_events(&h2), ["downgrade-sent:pkg-a"]);
-        assert!(downgrade_events(&h3).is_empty(), "h3 ran no downgrade");
     }
 
     #[tokio::test]
@@ -9425,7 +9385,8 @@ mod tests {
         // The best-effort rollback dispatches a real downgrade, so it must
         // record its own history row like a directly-invoked one would.
         let probe = {
-            let cmds = crate::update_workflow::actions::downgrade::downgrader("15", false).unwrap();
+            let cmds =
+                crate::update_workflow::actions::downgrade::downgrader("15", false, true).unwrap();
             let vars: std::collections::HashMap<&str, &str> =
                 [("packages", "pkg-a")].into_iter().collect();
             cmds.render_list_command(&vars).unwrap().unwrap()
@@ -10544,14 +10505,14 @@ mod tests {
     // --- perform_downgrade -------------------------------------------------
 
     #[tokio::test]
-    async fn perform_downgrade_resolves_version_and_issues_per_package_command() {
-        let (t, handle) = sles_target("h1", "pkg-a = 1.0-1\n");
+    async fn perform_downgrade_resolves_versions_and_issues_one_command() {
+        let (t, handle) = sles_target("h1", "pkg-a = 1.0-1\npkg-b = 2.0-1\n");
         let mut group = HostsGroup::new(vec![t], false);
 
         let res = perform_downgrade(
             &mut group,
             &NoopRepo,
-            &["pkg-a".to_owned()],
+            &["pkg-a".to_owned(), "pkg-b".to_owned()],
             None,
             &mut Vec::new(),
         )
@@ -10559,10 +10520,11 @@ mod tests {
         assert!(res.is_ok(), "a clean downgrade returns Ok: {res:?}");
 
         let cmds = handle.commands();
+        let sent: Vec<&String> = cmds.iter().filter(|c| c.contains("--oldpackage")).collect();
+        assert_eq!(sent.len(), 1, "{cmds:?}");
         assert!(
-            cmds.iter()
-                .any(|c| c.contains("pkg-a") && c.contains("1.0-1")),
-            "expected downgrade to the resolved version: {cmds:?}"
+            sent[0].contains("pkg-a=1.0-1") && sent[0].contains("pkg-b=2.0-1"),
+            "expected one downgrade to both resolved versions: {cmds:?}"
         );
     }
 
@@ -10615,8 +10577,10 @@ mod tests {
     #[tokio::test]
     async fn a_failed_package_downgrade_stays_on_the_update() {
         let downgrade = {
-            let doer = crate::update_workflow::actions::downgrade::downgrader("15", false).unwrap();
-            let vars: HashMap<&str, &str> = [("package", "pkg-a"), ("version", "1.0-1")]
+            let doer =
+                crate::update_workflow::actions::downgrade::downgrader("15", false, true).unwrap();
+            let specs = quote_args(&["pkg-a=1.0-1"]);
+            let vars: HashMap<&str, &str> = [("packages", "pkg-a"), ("specs", specs.as_str())]
                 .into_iter()
                 .collect();
             doer.render_command(&vars).unwrap()
@@ -13432,7 +13396,8 @@ mod tests {
         // abort) and `sles_target_with_exit` would apply 104 to it too, so
         // script the probe explicitly.
         let probe = {
-            let cmds = crate::update_workflow::actions::downgrade::downgrader("15", false).unwrap();
+            let cmds =
+                crate::update_workflow::actions::downgrade::downgrader("15", false, true).unwrap();
             let vars: std::collections::HashMap<&str, &str> =
                 [("packages", "pkg-a")].into_iter().collect();
             cmds.render_list_command(&vars).unwrap().unwrap()
@@ -13482,15 +13447,17 @@ mod tests {
     async fn a_failed_updates_rollback_counts_as_update_host_time() {
         use mtui_types::hostlog::{PhaseSeconds, host_time};
 
-        let cmds = crate::update_workflow::actions::downgrade::downgrader("15", false).unwrap();
+        let cmds =
+            crate::update_workflow::actions::downgrade::downgrader("15", false, true).unwrap();
         let probe = {
             let vars: std::collections::HashMap<&str, &str> =
                 [("packages", "pkg-a")].into_iter().collect();
             cmds.render_list_command(&vars).unwrap().unwrap()
         };
         let downgrade = {
+            let specs = quote_args(&["pkg-a=1.0-1"]);
             let vars: std::collections::HashMap<&str, &str> =
-                [("package", "pkg-a"), ("version", "1.0-1")]
+                [("packages", "pkg-a"), ("specs", specs.as_str())]
                     .into_iter()
                     .collect();
             cmds.render_command(&vars).unwrap()
@@ -15172,11 +15139,10 @@ mod tests {
         );
     }
 
-    /// The per-package downgrade loop stops at a package boundary and names
-    /// exactly what it did and did not do — a bare "cancelled" would leave the
-    /// operator unable to tell which packages moved.
+    /// A cancelled downgrade names what it did not do — a bare "cancelled"
+    /// would leave the operator unable to tell which packages moved.
     #[tokio::test]
-    async fn downgrade_cancel_at_package_boundary_names_progress() {
+    async fn a_cancelled_downgrade_names_every_package_not_attempted() {
         let (t, _handle) = sles_target("h1", "");
         let mut group = HostsGroup::new(vec![t], false);
         group.cancel_token().cancel();
@@ -15188,9 +15154,11 @@ mod tests {
             .expect_err("a cancelled downgrade reports an error");
 
         assert!(err.is_cancelled(), "must be flagged as a cancel: {err:?}");
-        let msg = err.to_string();
-        assert!(msg.contains("0/2"), "names how far it got: {msg}");
-        assert!(msg.contains("pkg-a"), "names what was not attempted: {msg}");
+        assert_eq!(
+            err.reason,
+            "downgrade cancelled before its transaction was sent; not attempted: \
+             [pkg-a, pkg-b]; the issue repository was already removed from every host in scope"
+        );
     }
 
     /// A genuine host failure outranks a cancellation: reporting only
@@ -17706,14 +17674,15 @@ mod tests {
 
     fn transactional_downgrade_probe() -> String {
         format!(
-            "zypper -x -n --no-refresh in --dry-run --force-resolution --oldpackage -y {}",
+            "zypper -x -n --no-refresh in --dry-run --oldpackage -y {}",
             quote_args(&["pkg-a=1.0-1"])
         )
     }
 
-    fn transactional_downgrade() -> String {
+    fn transactional_downgrade(force: bool) -> String {
+        let force = if force { " --force-resolution" } else { "" };
         format!(
-            "transactional-update --continue -n pkg in --force-resolution --oldpackage -y {}",
+            "transactional-update --continue -n pkg in{force} --oldpackage -y {}",
             quote_args(&["pkg-a=1.0-1"])
         )
     }
@@ -17743,7 +17712,7 @@ mod tests {
     async fn a_transactional_downgrade_is_judged_by_its_dry_run() {
         let base = chain_base_output(true);
         let probe = transactional_downgrade_probe();
-        let downgrade = transactional_downgrade();
+        let downgrade = transactional_downgrade(false);
         for product in TRANSACTIONAL_PRODUCTS {
             let removes = dry_run_removing(&["openssh-server"]);
             let (res, h, _) = downgrade_pkg_a(
@@ -17807,7 +17776,7 @@ mod tests {
                 h.commands()
             );
             assert_eq!(
-                position(&h, &transactional_downgrade()),
+                position(&h, &transactional_downgrade(false)),
                 None,
                 "{product:?}"
             );
@@ -17830,7 +17799,7 @@ mod tests {
             assert!(res.is_ok(), "{product:?}: {res:?}");
             assert_eq!(position(&h, &probe), None, "{product:?}");
             assert!(
-                position(&h, &transactional_downgrade()).is_some(),
+                position(&h, &transactional_downgrade(false)).is_some(),
                 "{product:?}: {:?}",
                 h.commands()
             );
@@ -17934,7 +17903,7 @@ mod tests {
 
         let cmds = h.commands();
         assert!(
-            cmds.contains(&transactional_downgrade()),
+            cmds.contains(&transactional_downgrade(true)),
             "the rollback ran: {cmds:?}"
         );
         assert!(!cmds.contains(&transactional_downgrade_probe()), "{cmds:?}");
@@ -18081,6 +18050,90 @@ mod tests {
             h.sftp_ops()
         );
         assert!(h.file_contents(TARGET_LOCK_PATH).is_none());
+    }
+
+    /// A SLES 15 host whose version probe lists `pkg-a = 1.0-1` and whose
+    /// downgrade dry run removes `removes`, cancelling `cancel` while it runs.
+    fn downgrade_dry_run_host(
+        hostname: &str,
+        removes: &[&str],
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> (Target, MockConnection) {
+        let probe = format!(
+            "zypper -x -n in --dry-run -C --oldpackage -y {}",
+            quote_args(&["pkg-a=1.0-1"])
+        );
+        let conn = MockConnection::new(hostname)
+            .with_default(CommandLog::new("", "pkg-a = 1.0-1\n", "", 0, 0))
+            .with_response(
+                probe.clone(),
+                CommandLog::new(&probe, dry_run_removing(removes), "", 0, 0),
+            );
+        let conn = match cancel {
+            Some(token) => conn.with_cancel_on_command(probe, token.clone()),
+            None => conn,
+        };
+        sles15_on(hostname, conn)
+    }
+
+    fn sent_a_downgrade(h: &MockConnection) -> bool {
+        h.commands()
+            .iter()
+            .any(|c| c.contains("--oldpackage") && !c.contains("--dry-run"))
+    }
+
+    #[tokio::test]
+    async fn a_cancel_during_the_downgrade_dry_run_sends_nothing() {
+        let token = HostsGroup::new(Vec::new(), false).cancel_token();
+        let (t, h) = downgrade_dry_run_host("h1", &[], Some(&token));
+        let mut group = HostsGroup::new(vec![t], false);
+        group.set_cancel_token(token);
+
+        let err = super::perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            None,
+            false,
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("cancelled");
+
+        assert!(err.is_cancelled(), "{err:?}");
+        assert!(!sent_a_downgrade(&h), "{:?}", h.commands());
+        assert!(
+            downgrade_events(&h).is_empty(),
+            "{:?}",
+            downgrade_events(&h)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_downgrade_refusal_collected_before_the_cancel_outranks_it() {
+        let token = HostsGroup::new(Vec::new(), false).cancel_token();
+        let (t1, h1) = downgrade_dry_run_host("h1", &["glibc"], None);
+        let (t2, h2) = downgrade_dry_run_host("h2", &[], Some(&token));
+        let mut group = HostsGroup::new(vec![t1, t2], false);
+        group.set_cancel_token(token);
+
+        let err = super::perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            None,
+            false,
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("h1 was refused");
+
+        assert!(!err.is_cancelled(), "{err:?}");
+        assert_eq!(err.host.as_deref(), Some("h1"), "{err:?}");
+        assert!(err.reason.contains("glibc"), "{err:?}");
+        for h in [&h1, &h2] {
+            assert!(!sent_a_downgrade(h), "{:?}", h.commands());
+        }
     }
 
     #[tokio::test]
@@ -18265,7 +18318,7 @@ mod tests {
     #[tokio::test]
     async fn downgrade_refuses_only_the_host_whose_dry_run_removes_a_protected_package() {
         let probe = format!(
-            "zypper -x -n in --dry-run -C --force-resolution --oldpackage -y {}",
+            "zypper -x -n in --dry-run -C --oldpackage -y {}",
             quote_args(&["pkg-a=1.0-1"])
         );
         let versions = "pkg-a = 1.0-1\n";
@@ -18295,7 +18348,7 @@ mod tests {
         let downgraded = |h: &MockConnection| {
             h.commands()
                 .iter()
-                .any(|c| c.contains("&& zypper -n in -C --force-resolution --oldpackage"))
+                .any(|c| c.contains("&& zypper -n in -C --oldpackage"))
         };
         assert!(!downgraded(&h1), "{:?}", h1.commands());
         assert!(downgraded(&h2), "{:?}", h2.commands());
@@ -18307,7 +18360,7 @@ mod tests {
     #[tokio::test]
     async fn downgrade_refuses_a_host_whose_dry_run_removes_a_package_outside_the_update() {
         let probe = format!(
-            "zypper -x -n in --dry-run -C --force-resolution --oldpackage -y {}",
+            "zypper -x -n in --dry-run -C --oldpackage -y {}",
             quote_args(&["pkg-a=1.0-1"])
         );
         let versions = "pkg-a = 1.0-1\n";
@@ -18343,11 +18396,177 @@ mod tests {
         let downgraded = |h: &MockConnection| {
             h.commands()
                 .iter()
-                .any(|c| c.contains("&& zypper -n in -C --force-resolution --oldpackage"))
+                .any(|c| c.contains("&& zypper -n in -C --oldpackage"))
         };
         assert!(!downgraded(&h1), "{:?}", h1.commands());
         assert!(downgraded(&h2), "{:?}", h2.commands());
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
+    #[tokio::test]
+    async fn a_probe_listing_only_unrequested_packages_sends_no_downgrade() {
+        let (t, h) = sles_target("h1", "pkg-b = 1.0-1\n");
+        let mut group = HostsGroup::new(vec![t], false);
+
+        perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .expect("nothing to roll back");
+
+        assert!(
+            !h.commands().iter().any(|c| c.contains("--oldpackage")),
+            "{:?}",
+            h.commands()
+        );
+    }
+
+    /// The SLES 15 downgrade transaction over `specs`, rendered through the
+    /// registry the flow uses.
+    fn zypper_downgrade(force: bool, specs: &[&str]) -> String {
+        let names: Vec<&str> = specs.iter().map(|s| s.split('=').next().unwrap()).collect();
+        let (names, specs) = (quote_args(&names), quote_args(specs));
+        let rendered = WorkflowRegistry::new(force, false)
+            .action_commands(Role::Downgrade, "15", false)
+            .unwrap()
+            .render_command(
+                &[("packages", names.as_str()), ("specs", specs.as_str())]
+                    .into_iter()
+                    .collect(),
+            )
+            .unwrap();
+        // The same registry renders the flow's command, so pin the flag here.
+        assert_eq!(
+            rendered.contains(" --force-resolution "),
+            force,
+            "{rendered}"
+        );
+        rendered
+    }
+
+    /// Mutations caught: one transaction per package, a set other than the one
+    /// the dry run judged, and `--force-resolution` without `--allow-removal`.
+    #[tokio::test]
+    async fn a_zypper_downgrade_sends_one_transaction_over_the_set_its_dry_run_judged() {
+        let specs = ["pkg-a=1.0-1", "pkg-c=3.0-1"];
+        let probe = WorkflowRegistry::default()
+            .dry_run(Role::Downgrade, "15", false)
+            .unwrap()
+            .with_packages(&quote_args(&specs))
+            .command()
+            .to_owned();
+        let (t, h) = target_answering(
+            "h1",
+            &probe,
+            &dry_run_removing(&[]),
+            0,
+            "pkg-a = 1.0-1\npkg-c = 3.0-1\n",
+        );
+        let mut group = HostsGroup::new(vec![t], false);
+        let packages = ["pkg-a", "pkg-b", "pkg-c"].map(str::to_owned);
+
+        super::perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &packages,
+            None,
+            false,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+
+        let cmds = h.commands();
+        let sent: Vec<&String> = cmds
+            .iter()
+            .filter(|c| c.contains("--oldpackage") && !c.contains("--dry-run"))
+            .collect();
+        assert_eq!(sent, [&zypper_downgrade(false, &specs)], "{cmds:?}");
+        assert!(
+            matches!((position(&h, &probe), position(&h, sent[0])), (Some(a), Some(b)) if a < b),
+            "{cmds:?}"
+        );
+        assert!(
+            !cmds.iter().any(|c| c.contains("--force-resolution")),
+            "{cmds:?}"
+        );
+        assert_eq!(
+            downgrade_events(&h),
+            ["downgrade-sent:pkg-a pkg-c", "downgrade:pkg-a pkg-c"]
+        );
+    }
+
+    /// Mutations caught: `--allow-removal` still running the dry run, or not
+    /// forcing the transaction it sends instead.
+    #[tokio::test]
+    async fn downgrade_with_allow_removal_forces_one_transaction_and_runs_no_dry_run() {
+        let (t, h) = sles_target("h1", "pkg-a = 1.0-1\npkg-c = 3.0-1\n");
+        let mut group = HostsGroup::new(vec![t], false);
+        let packages = ["pkg-a", "pkg-b", "pkg-c"].map(str::to_owned);
+
+        super::perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &packages,
+            None,
+            true,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+
+        let cmds = h.commands();
+        assert!(!cmds.iter().any(|c| c.contains("--dry-run")), "{cmds:?}");
+        let sent: Vec<&String> = cmds.iter().filter(|c| c.contains("--oldpackage")).collect();
+        assert_eq!(
+            sent,
+            [&zypper_downgrade(true, &["pkg-a=1.0-1", "pkg-c=3.0-1"])],
+            "{cmds:?}"
+        );
+    }
+
+    /// The downgrade transaction on `h1` answering `exit`, with no `required`
+    /// version loaded, so only the check can fail it.
+    async fn zypper_downgrade_exiting(exit: i16) -> (Result<(), UpdateError>, MockConnection) {
+        let downgrade = zypper_downgrade(true, &["pkg-a=1.0-1"]);
+        let (t, h) = target_answering("h1", &downgrade, "", exit, "pkg-a = 1.0-1\n");
+        let mut group = HostsGroup::new(vec![t], false);
+        let res = perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            None,
+            &mut Vec::new(),
+        )
+        .await;
+        assert!(h.commands().contains(&downgrade), "{:?}", h.commands());
+        (res, h)
+    }
+
+    /// Mutation caught: the zypper check failing an informational status.
+    #[tokio::test]
+    async fn a_zypper_rollback_exiting_107_is_verified() {
+        let (res, h) = zypper_downgrade_exiting(107).await;
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(
+            downgrade_events(&h),
+            ["downgrade-sent:pkg-a", "downgrade:pkg-a"]
+        );
+    }
+
+    /// Mutation caught: the zypper check passing a status it cannot vouch for.
+    #[tokio::test]
+    async fn a_zypper_rollback_exiting_8_is_not_verified() {
+        let (res, h) = zypper_downgrade_exiting(8).await;
+        let err = res.expect_err("exit 8 is a failed transaction");
+        assert_eq!(err.reason, "downgrade command failed");
+        assert_eq!(err.host.as_deref(), Some("h1"));
+        assert!(err.completed().is_empty(), "{err:?}");
+        assert_eq!(downgrade_events(&h), ["downgrade-sent:pkg-a"]);
     }
 
     const PREPARE_PROBE: &str = "zypper -x -n in --dry-run -y -l pkg-a";
