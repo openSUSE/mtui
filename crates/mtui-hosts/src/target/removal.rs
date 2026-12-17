@@ -156,11 +156,24 @@ const EXIT_PROBLEM: i32 = 4;
 /// Why a [`DryRun::against_cached_metadata`] dry run leaves its host unchecked:
 /// it came back, but yields no removal set and reports no solver problem.
 fn unresolved(exitcode: i32, stdout: &str) -> Option<Unchecked> {
-    let complete = parse_removals(stdout).is_ok();
-    let judged = (exit_accepted(exitcode) || exitcode == EXIT_NOT_FOUND) && complete;
-    let problem = exitcode == EXIT_PROBLEM && complete && stdout.contains("<description>Problem:");
-    (exitcode != -1 && !judged && !problem).then_some(Unchecked::Unresolved { exitcode })
+    let judged =
+        (exit_accepted(exitcode) || exitcode == EXIT_NOT_FOUND) && parse_removals(stdout).is_ok();
+    (exitcode != -1 && !judged && !solver_problem(exitcode, stdout))
+        .then_some(Unchecked::Unresolved { exitcode })
 }
+
+/// Whether a dry run stopped at a solver problem: exit `4` with a complete
+/// stream that carries zypper's problem description.
+fn solver_problem(exitcode: i32, stdout: &str) -> bool {
+    exitcode == EXIT_PROBLEM
+        && parse_removals(stdout).is_ok()
+        && stdout.contains("<description>Problem:")
+}
+
+/// Why a [`DryRun::refusing_unrequested`] dry run that stopped at a solver
+/// problem is refused: without `--force-resolution` the transaction cannot run.
+const FORCE_RESOLUTION_NEEDED: &str = "the rollback's dry run stops at a dependency problem that \
+     only --force-resolution resolves (show_log keeps zypper's problem)";
 
 /// Whether a dry run exited as a successful one does and left a complete
 /// stream; a failed one's stream carries zypper's reason.
@@ -348,7 +361,8 @@ impl DryRun {
     /// This dry run refusing every removal of a package the command was not
     /// asked to change, for a rollback: it only puts back older versions of
     /// what an update shipped, so any other removal is the solver working
-    /// around a conflict, not a dependant.
+    /// around a conflict, not a dependant. One stopped at a solver problem is
+    /// refused as needing `--force-resolution`.
     #[must_use]
     pub fn refusing_unrequested(self) -> Self {
         Self {
@@ -636,7 +650,12 @@ pub async fn probe_removals(
             let verdict = output
                 .map_or_else(
                     || Err("no dry-run output was recorded".to_owned()),
-                    |o| judge_dry_run(o.exitcode, &o.stdout, requested, extra),
+                    |o| {
+                        if probe.refuse_unrequested && solver_problem(o.exitcode, &o.stdout) {
+                            return Err(FORCE_RESOLUTION_NEEDED.to_owned());
+                        }
+                        judge_dry_run(o.exitcode, &o.stdout, requested, extra)
+                    },
                 )
                 .and_then(|removed| {
                     if probe.refuse_unrequested {
@@ -1120,6 +1139,16 @@ mod tests {
                 "exit {exitcode}: {stdout}"
             );
         }
+    }
+
+    #[test]
+    fn a_solver_problem_needs_exit_4_a_complete_stream_and_its_description() {
+        let problem = fixture("leap156_rm_glibc_problem");
+        assert!(solver_problem(4, problem));
+        let cut = &problem[..problem.find("</stream>").unwrap()];
+        assert!(!solver_problem(4, cut));
+        assert!(!solver_problem(1, problem));
+        assert!(!solver_problem(4, fixture("leap156_rm_curl")));
     }
 
     /// `/proc/self/mounts`' root line and `btrfs subvolume get-default /`, as
