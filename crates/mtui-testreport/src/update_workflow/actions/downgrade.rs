@@ -2,8 +2,9 @@
 //!
 //! Downgrade carries a `list_command` (enumerate installed/available versions)
 //! and a `command`. The list probes every package in a **single** zypper
-//! invocation (the real `$packages`) and pipes it through awk; the command
-//! interpolates `$package` / `$version`. Both use [`SubstMode::Safe`] so the
+//! invocation (the real `$packages`) and pipes it through awk; the command is
+//! one transaction per host, interpolating the names (`$packages`) and their
+//! `name=version` specs (`$specs`). Both use [`SubstMode::Safe`] so the
 //! shell/awk `$`-tokens (`$2`, `$4`) survive, the `slmicro` entry is
 //! transactional with a reboot, and `LIST_COMMAND`'s leading newline keeps the
 //! first command off the prompt line in the transcript `show_log` prints.
@@ -99,12 +100,28 @@ mtui_probe_ok "awk" $$?
 printf '%s\n' "$$mtui_versions"
 "#;
 
-/// zypper downgrade command, verbatim.
-const ZYPPER_CMD: &str = "rpm -q $package &>/dev/null  && zypper -n in -C --force-resolution --oldpackage -y $package=$version";
+/// The `--force-resolution` flag, only under `force`.
+fn force_flag(force: bool) -> &'static str {
+    if force { " --force-resolution" } else { "" }
+}
 
-/// slmicro downgrade command, verbatim.
-const SLM_CMD: &str =
-    "transactional-update --continue -n pkg in --force-resolution --oldpackage -y $package";
+/// zypper downgrade command: one transaction, sent only when `rpm -q` finds
+/// every package installed. POSIX redirection, since `&>` backgrounds `rpm`
+/// under dash.
+fn zypper_cmd(force: bool) -> String {
+    format!(
+        "rpm -q $packages >/dev/null 2>&1 && zypper -n in -C{} --oldpackage -y $specs",
+        force_flag(force)
+    )
+}
+
+/// slmicro downgrade command: one transaction.
+fn slm_cmd(force: bool) -> String {
+    format!(
+        "transactional-update --continue -n pkg in{} --oldpackage -y $specs",
+        force_flag(force)
+    )
+}
 
 /// Makes the booted snapshot the default again, dropping a staged one; needs
 /// no repository. Exits `1` when the booted snapshot already is the default.
@@ -112,18 +129,18 @@ const SLM_CMD: &str =
 pub(crate) const TRANSACTIONAL_ROLLBACK: &str = "transactional-update -n rollback";
 
 /// yum downgrade command, verbatim.
-const YUM_CMD: &str = "yum -y downgrade $package";
+const YUM_CMD: &str = "yum -y downgrade $packages";
 
 /// zypper downgrade.
-fn zypper() -> ActionCommands {
-    ActionCommands::command_only(ZYPPER_CMD)
+fn zypper(force: bool) -> ActionCommands {
+    ActionCommands::command_only(zypper_cmd(force))
         .with_list_command(LIST_COMMAND)
         .with_mode(SubstMode::Safe)
 }
 
 /// slmicro (transactional) downgrade.
-fn slmicro() -> ActionCommands {
-    ActionCommands::with_reboot(SLM_CMD)
+fn slmicro(force: bool) -> ActionCommands {
+    ActionCommands::with_reboot(slm_cmd(force))
         .with_list_command(LIST_COMMAND)
         .with_mode(SubstMode::Safe)
 }
@@ -134,13 +151,18 @@ fn yum() -> ActionCommands {
 }
 
 /// The downgrade command for `(release, transactional)`, or `None` for an
-/// unknown key (provider maps `None` to `MissingDowngraderError`).
+/// unknown key (provider maps `None` to `MissingDowngraderError`). `force`
+/// adds `--force-resolution` to the zypper-family transaction.
 #[must_use]
-pub(crate) fn downgrader(release: &str, transactional: bool) -> Option<ActionCommands> {
+pub(crate) fn downgrader(
+    release: &str,
+    transactional: bool,
+    force: bool,
+) -> Option<ActionCommands> {
     family(release, transactional).map(|f| match f {
-        Family::Zypper => zypper(),
+        Family::Zypper => zypper(force),
         Family::Yum => yum(),
-        Family::Transactional => slmicro(),
+        Family::Transactional => slmicro(force),
     })
 }
 
@@ -151,22 +173,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zypper_command_expands_package_and_version() {
-        let cmds = downgrader("15", false).unwrap();
-        let vars: HashMap<&str, &str> = [("package", "kernel"), ("version", "1.0")]
-            .into_iter()
-            .collect();
-        assert_eq!(
-            cmds.render_command(&vars).unwrap(),
-            "rpm -q kernel &>/dev/null  && zypper -n in -C --force-resolution --oldpackage -y kernel=1.0"
-        );
+    fn every_family_renders_one_command_over_the_whole_set() {
+        let vars: HashMap<&str, &str> = [
+            ("packages", "pkg-a pkg-c"),
+            ("specs", "'pkg-a=1.0-1' 'pkg-c=3.0-1'"),
+        ]
+        .into_iter()
+        .collect();
+        for force in [false, true] {
+            let f = if force { " --force-resolution" } else { "" };
+            let render = |release: &str, transactional: bool| {
+                downgrader(release, transactional, force)
+                    .unwrap()
+                    .render_command(&vars)
+                    .unwrap()
+            };
+            assert_eq!(
+                render("15", false),
+                format!(
+                    "rpm -q pkg-a pkg-c >/dev/null 2>&1 && zypper -n in -C{f} --oldpackage -y \
+                     'pkg-a=1.0-1' 'pkg-c=3.0-1'"
+                )
+            );
+            assert_eq!(
+                render("slmicro", true),
+                format!(
+                    "transactional-update --continue -n pkg in{f} --oldpackage -y \
+                     'pkg-a=1.0-1' 'pkg-c=3.0-1'"
+                )
+            );
+            assert_eq!(render("YUM", false), "yum -y downgrade pkg-a pkg-c");
+        }
     }
 
     #[test]
     fn list_command_probes_all_packages_in_one_call() {
         // A per-package `for` loop piped through a block-buffered awk produces
         // no output until the last iteration, blowing the SSH no-output timeout.
-        let cmds = downgrader("15", false).unwrap();
+        let cmds = downgrader("15", false, false).unwrap();
         let vars: HashMap<&str, &str> = [("packages", "a b c")].into_iter().collect();
         let listed = cmds.render_list_command(&vars).unwrap().unwrap();
         assert!(!listed.contains("for p in"), "{listed}");
@@ -192,7 +236,7 @@ mod tests {
     #[test]
     fn slmicro_list_command_probes_all_packages_in_one_call() {
         // The slmicro probe is the same single-invocation shape as zypper's.
-        let cmds = downgrader("slmicro", true).unwrap();
+        let cmds = downgrader("slmicro", true, false).unwrap();
         let vars: HashMap<&str, &str> = [("packages", "a b")].into_iter().collect();
         let listed = cmds.render_list_command(&vars).unwrap().unwrap();
         assert!(!listed.contains("for p in"), "{listed}");
@@ -307,33 +351,26 @@ mod tests {
 
     #[test]
     fn yum_has_no_list_command() {
-        let cmds = downgrader("YUM", false).unwrap();
+        let cmds = downgrader("YUM", false, false).unwrap();
         assert!(cmds.list_command.is_none());
-        let vars: HashMap<&str, &str> = [("package", "p")].into_iter().collect();
-        assert_eq!(cmds.render_command(&vars).unwrap(), "yum -y downgrade p");
     }
 
     #[test]
     fn slmicro_is_transactional_with_reboot() {
-        let cmds = downgrader("slmicro", true).unwrap();
+        let cmds = downgrader("slmicro", true, false).unwrap();
         assert_eq!(
             cmds.render_reboot().unwrap(),
             Some("systemctl reboot".into())
-        );
-        let vars: HashMap<&str, &str> = [("package", "a=1 b=2")].into_iter().collect();
-        assert_eq!(
-            cmds.render_command(&vars).unwrap(),
-            "transactional-update --continue -n pkg in --force-resolution --oldpackage -y a=1 b=2"
         );
     }
 
     #[test]
     fn unknown_key_is_none() {
-        assert!(downgrader("99", false).is_none());
+        assert!(downgrader("99", false, false).is_none());
     }
 
-    /// Executes the *rendered* `LIST_COMMAND` under a real `/bin/sh`, with a
-    /// stub `zypper` first on `PATH`.
+    /// Executes the *rendered* `LIST_COMMAND` (and the zypper downgrade
+    /// command) under a real `/bin/sh`, with stubs first on `PATH`.
     ///
     /// A shell, because the subject is shell semantics — *which command's
     /// status the script reports* — and `MockConnection` scripts one exit code
@@ -429,11 +466,11 @@ exit 0
             vec![
                 (
                     "zypper",
-                    downgrader("15", false).expect("zypper downgrader"),
+                    downgrader("15", false, false).expect("zypper downgrader"),
                 ),
                 (
                     "slmicro",
-                    downgrader("slmicro", true).expect("slmicro downgrader"),
+                    downgrader("slmicro", true, false).expect("slmicro downgrader"),
                 ),
             ]
         }
@@ -835,6 +872,61 @@ exit 0
                 );
                 assert_eq!(ran.code, 0, "{name}: and it must not fail");
             }
+        }
+
+        /// Runs the rendered zypper downgrade command for `pkg-a`/`pkg-c` with
+        /// stub `rpm` (exiting `rpm_exit`) and `zypper`, each recording its argv.
+        fn run_downgrade(rpm_exit: i32) -> (i32, Vec<String>, Vec<String>) {
+            const RECORD: &str = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$MTUI_STUB_DIR/$(basename \"$0\").ran\" || exit 97\n";
+            let stubs = Stubs::new();
+            write_exe(
+                stubs.dir.path(),
+                "rpm",
+                &format!("{RECORD}exit \"$MTUI_STUB_RPM_EXIT\"\n"),
+            );
+            write_exe(stubs.dir.path(), "zypper", &format!("{RECORD}exit 0\n"));
+            let vars: HashMap<&str, &str> = [
+                ("packages", "pkg-a pkg-c"),
+                ("specs", "'pkg-a=1.0-1' 'pkg-c=3.0-1'"),
+            ]
+            .into_iter()
+            .collect();
+            let rendered = downgrader("15", false, false)
+                .expect("zypper downgrader")
+                .render_command(&vars)
+                .expect("safe substitute never fails");
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c")
+                .arg(&rendered)
+                .env("PATH", &stubs.path)
+                .env("MTUI_STUB_DIR", stubs.dir.path())
+                .env("MTUI_STUB_RPM_EXIT", rpm_exit.to_string());
+            let out = sh_output(&mut cmd);
+            let ran = |name: &str| -> Vec<String> {
+                fs::read_to_string(stubs.dir.path().join(format!("{name}.ran")))
+                    .unwrap_or_default()
+                    .lines()
+                    .map(ToOwned::to_owned)
+                    .collect()
+            };
+            (
+                out.status.code().expect("exit status"),
+                ran("rpm"),
+                ran("zypper"),
+            )
+        }
+
+        #[test]
+        fn the_downgrade_runs_only_when_rpm_finds_the_whole_set() {
+            let (code, rpm, zypper) = run_downgrade(1);
+            assert_eq!(rpm, ["-q pkg-a pkg-c"], "one rpm call over both names");
+            assert!(zypper.is_empty(), "{zypper:?}");
+            assert_eq!(code, 1);
+
+            let (code, rpm, zypper) = run_downgrade(0);
+            assert_eq!(rpm, ["-q pkg-a pkg-c"]);
+            assert_eq!(zypper, ["-n in -C --oldpackage -y pkg-a=1.0-1 pkg-c=3.0-1"]);
+            assert_eq!(code, 0);
         }
 
         #[test]

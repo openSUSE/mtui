@@ -15,8 +15,10 @@ use crate::session::Session;
 /// Drives
 /// [`TestReport::perform_downgrade`](mtui_testreport::TestReport::perform_downgrade):
 /// remove the issue repos, probe each package's available downgrade version in
-/// one `zypper se -s`, downgrade (per-package for non-transactional hosts,
-/// combined for transactional), check, and reboot transactional hosts.
+/// one `zypper se -s`, downgrade in one transaction per host over the set its
+/// dry run judged (forced with `--force-resolution` only under
+/// `--allow-removal`, which skips the dry run), check, and reboot transactional
+/// hosts.
 ///
 /// It reaches its own verdict and **aborts loudly** rather than half-rolling
 /// back silently: a dead version probe (an SSH no-output timeout records exit
@@ -48,8 +50,9 @@ impl Command for Downgrade {
             "allow_removal",
             |arg| {
                 arg.help(
-                    "commit the rollback even when its dry run would remove a package outside \
-                     the update's package list or a protected one, or cannot be read",
+                    "skip the rollback's dry run and let the solver remove packages to resolve \
+                     it (--force-resolution), even ones outside the update's package list or \
+                     protected ones",
                 )
             },
         )

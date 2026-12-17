@@ -236,8 +236,13 @@ dry run that fails without a solver problem, or cannot be read, leaves the
 host unchecked instead; see below). `downgrade` also refuses a host whose
 dry run removes any package outside the update's package list: a rollback
 only puts back older versions of what the update shipped, so any other
-removal is the solver working around a conflict, not a dependant. Every other
-removal is allowed and reported as `<host>: the transaction also removes …`.
+removal is the solver working around a conflict, not a dependant. Its dry run
+and its one transaction per host carry exactly the same `name=version` set and
+no `--force-resolution`, so a dry run that stops at a solver problem (exit `4`
+with zypper's problem prompt) refuses the host as `<host>: the rollback's dry
+run stops at a dependency problem that only --force-resolution resolves
+(show_log keeps zypper's problem)`. Every other removal is allowed and
+reported as `<host>: the transaction also removes …`.
 
 A dry run that exits `104` (zypper's "not found": a requested package is in no
 enabled repository, as an update's new package is during its first prepare)
@@ -265,9 +270,9 @@ A refused host has still been through the steps before the dry run:
 - `update --newpackage`, the prepare after the patch: the host keeps its patch
   and the update stands; the refusal is named in a warning.
 
-In `install`, `uninstall`, `prepare` and `update`, a cancel (Ctrl-C, MCP
-`job_cancel`) that lands while the dry run is running stops the command before
-the transaction is dispatched on any host; `update` then adds no repository
+In `install`, `uninstall`, `prepare`, `downgrade` and `update`, a cancel
+(Ctrl-C, MCP `job_cancel`) that lands while the dry run is running stops the
+command before the transaction is dispatched on any host; `update` then adds no repository
 and takes no lock. A host refused before the cancel is still named as a
 failure rather than reported as cancelled.
 
@@ -305,7 +310,7 @@ builds on holds the booted root's packages:
   (`transactional-update --continue … pkg in`) build on the default snapshot,
   which their repository refresh has just made in its own snapshot. They run
   `zypper -x -n --no-refresh in --dry-run -y -l [--force-resolution] …` and
-  `zypper -x -n --no-refresh in --dry-run --force-resolution --oldpackage -y …`
+  `zypper -x -n --no-refresh in --dry-run --oldpackage -y …`
   only when the default snapshot holds the same packages as the booted one:
   mtui compares a digest of `rpm -qa` on the booted root with one of
   `rpm --root <default snapshot> -qa`, leaving out `gpg-pubkey` entries.
@@ -344,12 +349,10 @@ guard, or a `run` command with the same `zypper -x -n in|rm --dry-run` or
 `zypper -x -n --no-refresh in|rm --dry-run` prefix);
 a failed or unreadable dry run's XML is shown, as it holds zypper's reason.
 
-On a non-transactional host `downgrade` downgrades one package per
-transaction, but the guard judges one dry run of all the host's packages
-together. The single transactions can resolve differently from the combined
-one, so the guard can refuse a downgrade none of them would make harmful, and
-can miss a protected or out-of-update package that one of them removes
-while the combined solve keeps it.
+`downgrade` sends each host one transaction carrying exactly the
+`name=version` set its dry run judged; on zypper hosts it runs only when
+`rpm -q` finds every one of them installed. It carries `--force-resolution`
+only under `--allow-removal`, when no dry run runs.
 
 ## Review hold check
 

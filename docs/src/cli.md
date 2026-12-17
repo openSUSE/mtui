@@ -139,7 +139,7 @@ Options:
           Host to act on. Can be used multiple times. If omitted all hosts are used
 
       --allow-removal
-          commit the rollback even when its dry run would remove a package outside the update's package list or a protected one, or cannot be read
+          skip the rollback's dry run and let the solver remove packages to resolve it (--force-resolution), even ones outside the update's package list or protected ones
 
       --allow-unassigned
           run although you do not hold the update's review (nobody assigned, held by another user, or unreadable); every use is logged

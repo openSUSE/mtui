@@ -252,18 +252,18 @@ impl Role {
 /// `(role, release, transactional)`.
 ///
 /// Injected into the `HostsGroup` as a `mtui_hosts::PlanProvider` for
-/// install/uninstall. Carries the prepare-only `force` / `testing` flags, which
-/// the other actions ignore.
+/// install/uninstall. Carries the `force` flag, which `prepare` and `downgrade`
+/// read, and the prepare-only `testing` flag; the other actions ignore both.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WorkflowRegistry {
-    /// The `--force-resolution` flag threaded into `prepare` doers.
+    /// The `--force-resolution` flag threaded into `prepare` and `downgrade` doers.
     force: bool,
     /// The `testing`-repos flag threaded into `prepare` doers.
     testing: bool,
 }
 
 impl WorkflowRegistry {
-    /// Builds a registry with the given prepare flags.
+    /// Builds a registry with the given `force` and `testing` flags.
     #[must_use]
     pub(crate) fn new(force: bool, testing: bool) -> Self {
         Self { force, testing }
@@ -299,7 +299,7 @@ impl WorkflowRegistry {
             Role::Prepare => {
                 actions::prepare::preparer(release, transactional, self.force, self.testing)
             }
-            Role::Downgrade => actions::downgrade::downgrader(release, transactional),
+            Role::Downgrade => actions::downgrade::downgrader(release, transactional, self.force),
         };
         resolved.ok_or_else(|| role.missing_error(release))
     }

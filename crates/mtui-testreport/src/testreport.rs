@@ -809,10 +809,10 @@ pub trait TestReport {
     /// Downgrades `packages` on every host.
     ///
     /// Under the operation lock: remove the issue repos, resolve each package's
-    /// available downgrade version, downgrade (per-package for non-transactional
-    /// hosts, one transaction for transactional ones), run the check, reboot
-    /// transactional hosts. `allow_removal` skips the removal guard, as for
-    /// [`perform_install`](Self::perform_install).
+    /// available downgrade version, downgrade (one transaction per host), run
+    /// the check, reboot transactional hosts. `allow_removal` skips the removal
+    /// guard, as for [`perform_install`](Self::perform_install), and puts
+    /// `--force-resolution` back on the transaction.
     ///
     /// Returns `Err` on a missing downgrader, lock contention, or a per-host
     /// downgrade check failure.

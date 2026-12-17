@@ -57,7 +57,8 @@ pub fn is_dry_run(command: &str) -> bool {
 /// The dry run of `role`'s command for `(release, transactional)`, or `None`
 /// where the guard does not apply (`update`, `YUM`, SLE 11, an unknown key).
 ///
-/// `force` mirrors `prepare --force`'s `--force-resolution`.
+/// `force` mirrors `prepare --force`'s `--force-resolution`. `downgrade`'s dry
+/// run never carries it: its only forced form, under `--allow-removal`, runs none.
 #[must_use]
 pub(crate) fn dry_run(
     role: Role,
@@ -80,10 +81,8 @@ pub(crate) fn dry_run(
                 "{DRY_RUN_IN_NO_REFRESH} -y -l{force} $packages"
             ))),
             Role::Downgrade => Some(
-                DryRun::on_chain_base(format!(
-                    "{DRY_RUN_IN_NO_REFRESH} --force-resolution --oldpackage -y $packages"
-                ))
-                .refusing_unrequested(),
+                DryRun::on_chain_base(format!("{DRY_RUN_IN_NO_REFRESH} --oldpackage -y $packages"))
+                    .refusing_unrequested(),
             ),
             Role::Update => None,
         },
@@ -94,10 +93,8 @@ pub(crate) fn dry_run(
                 Role::Prepare => format!("{DRY_RUN_IN} -y -l{force} $packages"),
                 Role::Downgrade => {
                     return Some(
-                        DryRun::new(format!(
-                            "{DRY_RUN_IN} -C --force-resolution --oldpackage -y $packages"
-                        ))
-                        .refusing_unrequested(),
+                        DryRun::new(format!("{DRY_RUN_IN} -C --oldpackage -y $packages"))
+                            .refusing_unrequested(),
                     );
                 }
                 Role::Update => return None,
@@ -140,10 +137,8 @@ mod tests {
             assert_eq!(
                 dry_run(Role::Downgrade, "15", false, force),
                 Some(
-                    DryRun::new(
-                        "zypper -x -n in --dry-run -C --force-resolution --oldpackage -y $packages"
-                    )
-                    .refusing_unrequested()
+                    DryRun::new("zypper -x -n in --dry-run -C --oldpackage -y $packages")
+                        .refusing_unrequested()
                 )
             );
         }
@@ -190,8 +185,7 @@ mod tests {
                     dry_run(Role::Downgrade, release, true, force),
                     Some(
                         DryRun::on_chain_base(
-                            "zypper -x -n --no-refresh in --dry-run --force-resolution \
-                             --oldpackage -y $packages"
+                            "zypper -x -n --no-refresh in --dry-run --oldpackage -y $packages"
                         )
                         .refusing_unrequested()
                     )

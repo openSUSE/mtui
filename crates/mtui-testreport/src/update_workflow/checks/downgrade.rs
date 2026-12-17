@@ -1,8 +1,8 @@
 //! Post-downgrade check.
 
 use crate::update_workflow::checks::{
-    CheckArgs, CheckFn, Diagnostic, ZYPPER_EXIT_INF_CAP_NOT_FOUND, ZYPPER_EXIT_INF_REPO_SKIPPED,
-    lock_or_dependency, not_run,
+    CheckArgs, CheckFn, Diagnostic, ExitClass, ZYPPER_EXIT_INF_CAP_NOT_FOUND,
+    ZYPPER_EXIT_INF_REPO_SKIPPED, classify_exit, lock_or_dependency, not_run,
 };
 use crate::update_workflow::{Family, UpdateError, family};
 
@@ -11,11 +11,11 @@ use crate::update_workflow::{Family, UpdateError, family};
 /// # Errors
 ///
 /// Returns [`UpdateError`] with a reason of "downgrade command timed out or
-/// failed to run" (exit `-1`), "update stack locked", "Dependency Error", or
-/// "Unspecified Error" depending on the exit code and stderr/stdout markers.
-/// Exit code `106` is a warning (not an error); any other unrecognised
-/// result passes. This check surfaces no [`Diagnostic`]s (only `update`
-/// does).
+/// failed to run" (exit `-1`), "update stack locked", "Dependency Error",
+/// "Unspecified Error" (`104`), or "downgrade command failed" for any other
+/// status [`classify_exit`] does not count as success. Exit code `106` is a
+/// warning (not an error). This check surfaces no [`Diagnostic`]s (only
+/// `update` does).
 fn zypper(args: CheckArgs<'_>) -> Result<Vec<Diagnostic>, UpdateError> {
     // Continuing past `-1` would turn an interrupted rollback into a silent
     // half-rollback.
@@ -35,6 +35,9 @@ fn zypper(args: CheckArgs<'_>) -> Result<Vec<Diagnostic>, UpdateError> {
             stderr = args.stderr,
             "zypper returned with errorcode 106"
         );
+    }
+    if classify_exit(args.exitcode) != ExitClass::Success {
+        return Err(UpdateError::new("downgrade command failed", args.hostname));
     }
     Ok(Vec::new())
 }
@@ -146,6 +149,19 @@ mod tests {
                 .reason,
             "Unspecified Error"
         );
+    }
+
+    #[test]
+    fn a_downgrade_that_exits_with_an_error_fails_the_host() {
+        // One transaction carries every package, so its failure is the whole rollback's.
+        for code in [1, 8, 105] {
+            let err = zypper(args("", "", code)).unwrap_err();
+            assert_eq!(err.reason, "downgrade command failed", "exit {code}");
+            assert_eq!(err.host.as_deref(), Some("h1"));
+        }
+        for code in [0, 102, 103, 106, 107] {
+            assert!(zypper(args("", "", code)).is_ok(), "exit {code}");
+        }
     }
 
     #[test]

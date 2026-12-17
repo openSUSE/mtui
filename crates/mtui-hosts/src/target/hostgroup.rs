@@ -337,8 +337,8 @@ impl HostsGroup {
     /// Swaps in a fresh (never-cancelled) token and returns the previous one.
     ///
     /// For recovery work that must run *because* the flow is stopping (the rollback
-    /// downgrade), whose own per-package checkpoint would otherwise abort it at package
-    /// 0. Callers restore the token afterwards.
+    /// downgrade), whose checkpoint before the transaction would otherwise abort the
+    /// recovery before anything is sent. Callers restore the token afterwards.
     #[must_use = "restore the returned token once the recovery is done"]
     pub fn suspend_cancellation(&mut self) -> CancellationToken {
         std::mem::replace(&mut self.cancel, CancellationToken::new())
