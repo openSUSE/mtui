@@ -702,3 +702,39 @@ async fn probe_removals_gates_only_the_snapshot_hosts_and_judges_each_on_its_own
         }
     );
 }
+
+#[tokio::test]
+async fn a_refusing_dry_run_stopped_at_a_solver_problem_names_force_resolution() {
+    const RM: &str = "zypper -x -n rm --dry-run glibc";
+    let problem = include_str!("fixtures/zypper_dry_run/leap156_rm_glibc_problem.xml");
+    let at_problem = |hostname: &str| {
+        let conn = mtui_hosts::MockConnection::new(hostname)
+            .with_response(RM, CommandLog::new(RM, problem, "", 4, 0));
+        Target::with_connection(hostname, TargetState::Enabled, Box::new(conn))
+    };
+    let mut group = HostsGroup::new(vec![at_problem("h1"), at_problem("h2")], false);
+
+    let found = probe_removals(
+        &mut group,
+        vec![
+            (
+                "h1".to_owned(),
+                Some(DryRun::new(RM).refusing_unrequested()),
+            ),
+            ("h2".to_owned(), Some(DryRun::new(RM))),
+        ],
+        &["glibc".to_owned()],
+    )
+    .await;
+
+    assert_eq!(
+        found.verdicts["h1"],
+        Err(
+            "the rollback's dry run stops at a dependency problem that only \
+             --force-resolution resolves (show_log keeps zypper's problem)"
+                .to_owned()
+        )
+    );
+    let plain = found.verdicts["h2"].clone().unwrap_err();
+    assert!(plain.starts_with("the dry run failed (exit 4)"), "{plain}");
+}
