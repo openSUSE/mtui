@@ -107,38 +107,31 @@ pub(super) fn rollback_rules(
         }) else {
             continue;
         };
-        let block = &mine[boundary_index].0;
-        let boundary = match started(block) {
-            Some(at) => format!(
-                "entry {}, started {}",
-                block.entry,
-                at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-            ),
-            None => format!("entry {}", block.entry),
-        };
+        let boundary = block_id(&mine[boundary_index].0);
         let updates: BTreeMap<&str, Vec<&str>> =
             owed.iter().map(|(n, o)| (*n, o.updates.clone())).collect();
-        let mut shown: BTreeMap<&str, (usize, Vec<Answer>)> = BTreeMap::new();
+        let mut shown: BTreeMap<&str, (&QuotedBlock, Vec<Answer>)> = BTreeMap::new();
         for (block, _) in mine.iter().skip(boundary_index + 1) {
             for (name, answers) in answers(block, &updates) {
-                shown.insert(name, (block.entry, answers));
+                shown.insert(name, (block, answers));
             }
         }
         let mut incomplete = Vec::new();
         let mut unshown = Vec::new();
         for (name, o) in &owed {
-            let Some((entry, answers)) = shown.get(name) else {
+            let Some((block, answers)) = shown.get(name) else {
                 unshown.push(*name);
                 continue;
             };
+            let entry = block_id(block);
             let lowest = o.updates.iter().copied().min_by_key(|u| version(u));
             let still = answers.iter().find_map(|a| match a {
                 Answer::At(v) if o.new => {
-                    Some(format!("{name} {v} (entry {entry}; the update added it)"))
+                    Some(format!("{name} {v} ({entry}; the update added it)"))
                 }
                 Answer::At(v) => lowest
                     .filter(|u| version(v) >= version(u))
-                    .map(|u| format!("{name} {v} (entry {entry}; the update's is {u})")),
+                    .map(|u| format!("{name} {v} ({entry}; the update's is {u})")),
                 Answer::NotInstalled => None,
             });
             incomplete.extend(still);
@@ -167,6 +160,18 @@ pub(super) fn rollback_rules(
                 ),
             ));
         }
+    }
+}
+
+/// A block's entry and, when recorded, its start time.
+fn block_id(block: &QuotedBlock) -> String {
+    match started(block) {
+        Some(at) => format!(
+            "entry {}, started {}",
+            block.entry,
+            at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        ),
+        None => format!("entry {}", block.entry),
     }
 }
 
