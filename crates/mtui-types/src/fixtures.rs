@@ -30,6 +30,9 @@ pub const MAINTENANCE_NEW_ISSUES: &str =
 pub const MAXIMAL: &str = include_str!("../tests/fixtures/document/maximal.json");
 /// Product-increment document.
 pub const PI: &str = include_str!("../tests/fixtures/document/pi.json");
+/// TeReGen's report schema as served on 2026-12-14, which added `statistics`.
+pub const LIVE_SCHEMA_2026_12_14: &str =
+    include_str!("../tests/fixtures/schema/live-2026-12-14.json");
 /// OpenSSH Ed25519 private key for SSH-signature/auth unit tests that sign
 /// with a real file-backed key (byte-identical to the `obs` fixture tree's).
 pub const SSH_ID_ED25519: &str = include_str!("../tests/fixtures/ssh/id_ed25519");

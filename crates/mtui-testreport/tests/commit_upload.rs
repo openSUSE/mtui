@@ -214,6 +214,64 @@ async fn an_unmodelled_key_survives_load_edit_and_put() {
     }
 }
 
+/// TeReGen serves a root `statistics` object this build does not model; a
+/// `commit` must send it back exactly as stored and keep the server's copy
+/// from the `202`. Mutations caught: `upload_document` in place of
+/// `upload_document_with` (the PUT drops `statistics`), and no
+/// `adopt_unmodelled` after the upload (the pre-upload keys linger).
+#[tokio::test]
+async fn statistics_survives_a_commit_put_byte_for_byte() {
+    const STATISTICS: &str =
+        r#""statistics":{"rounds":[{"kind":"test","seconds":12}],"tokens":{"in":3,"out":4}}"#;
+    let server = MockServer::start().await;
+    let (_dir, store_file) = store_path();
+    mount_auth_success(&server).await;
+
+    let compact = serde_json::to_string(&minimal_document(RRID)).unwrap();
+    let loaded = format!(
+        "{},{STATISTICS},\"zz_old\":1}}",
+        compact.strip_suffix('}').unwrap()
+    );
+    let doc = ReportDocument::from_str(&loaded).expect("the server copy parses");
+    let mut base = TestReportBase::new(Config::default());
+    base.document = Some(doc);
+    base.document_etag = Some("\"x\"".to_owned());
+    base.adopt_unmodelled(&loaded);
+    base.document.as_mut().unwrap().verdict =
+        mtui_types::report_document::Req(Some(mtui_types::report_document::Verdict::Passed));
+
+    let stored = format!(
+        "{},{STATISTICS}}}",
+        serde_json::to_string(base.document.as_ref().unwrap())
+            .unwrap()
+            .strip_suffix('}')
+            .unwrap()
+    );
+    Mock::given(method("PUT"))
+        .and(path(format!("/reports/{RRID}")))
+        .respond_with(
+            ResponseTemplate::new(202)
+                .set_body_string(stored)
+                .insert_header("etag", "\"fresh\""),
+        )
+        .mount(&server)
+        .await;
+
+    upload_current(&mut base, &client(&server, store_file), vec![])
+        .await
+        .expect("upload succeeds");
+
+    let requests = server.received_requests().await.unwrap();
+    let put = requests
+        .iter()
+        .find(|r| r.url.path() == format!("/reports/{RRID}"))
+        .expect("the document PUT reached teregen");
+    let sent = std::str::from_utf8(&put.body).unwrap();
+    assert!(sent.contains(STATISTICS), "{sent}");
+    assert!(sent.contains(r#""verdict":"PASSED""#), "{sent}");
+    assert_eq!(base.document_unmodelled.pointers(), ["/statistics"]);
+}
+
 /// The document PUT must precede any artifact PUT.
 #[tokio::test]
 async fn document_is_sent_before_artifacts() {

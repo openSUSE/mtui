@@ -1030,6 +1030,25 @@ mod ingest_tests {
         assert!(!unchecked);
     }
 
+    /// TeReGen's schema of 2026-12-14 adds `statistics`: the load records its
+    /// seven additions and no drift. Mutation caught: the load reporting the
+    /// first difference of any kind, which refused every write.
+    #[tokio::test]
+    async fn the_live_schema_of_2026_12_14_loads_as_additions_not_drift() {
+        let live = mtui_types::fixtures::LIVE_SCHEMA_2026_12_14;
+
+        let (drift, additions, unchecked) =
+            drift_after_loading(ResponseTemplate::new(200).set_body_string(live)).await;
+
+        assert_eq!(drift, None);
+        assert_eq!(additions.len(), 7, "{additions:?}");
+        assert!(
+            additions.contains(&"/properties/statistics: added to live as optional".to_owned()),
+            "{additions:?}"
+        );
+        assert!(!unchecked);
+    }
+
     #[tokio::test]
     async fn an_additive_schema_records_additions_not_drift() {
         let mut live: serde_json::Value =
