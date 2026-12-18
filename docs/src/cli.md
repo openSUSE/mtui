@@ -35,7 +35,7 @@ Options:
           Host to act on. Can be used multiple times. If omitted all hosts are used
 
       --allow-removal
-          commit the transaction even when its dry run would remove a protected package (kernel, systemd, glibc, rpm, zypper, openssh, grub2, ...) or cannot be read
+          commit both prepares even when their dry run would remove a protected package or cannot be read, and roll a failed update back without its dry run, forcing the solver's removals
 
       --allow-unassigned
           run although you do not hold the update's review (nobody assigned, held by another user, or unreadable); every use is logged

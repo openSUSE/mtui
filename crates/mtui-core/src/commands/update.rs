@@ -39,8 +39,8 @@ static FLAGS: LazyLock<CompletionFlags> = LazyLock::new(|| {
 /// * `--noprepare` skips the initial prepare procedure.
 /// * `--newpackage` installs new packages (a testing prepare) after the update.
 /// * `--allow-removal` skips the removal guard on both prepares, the initial
-///   one and the `--newpackage` one; the rollback of a failed update is never
-///   guarded.
+///   one and the `--newpackage` one, and on the rollback of a failed update,
+///   which then forces its downgrade (`--force-resolution`).
 pub struct Update;
 
 #[async_trait]
@@ -59,6 +59,13 @@ impl Command for Update {
 
     fn configure(&self, cmd: clap::Command) -> clap::Command {
         add_allow_unassigned_arg(add_allow_removal_arg(add_hosts_arg(cmd)))
+            .mut_arg("allow_removal", |arg| {
+                arg.help(
+                    "commit both prepares even when their dry run would remove a protected \
+                     package or cannot be read, and roll a failed update back without its dry \
+                     run, forcing the solver's removals",
+                )
+            })
             .arg(
                 Arg::new("newpackage")
                     .long("newpackage")

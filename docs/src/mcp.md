@@ -1058,9 +1058,9 @@ and nothing is written there.
   <reason>, so what the transaction removes was not checked`. So does a
   transactional `install` whose dry run fails without a solver problem or
   cannot be read, as it resolves against cached repository metadata.
-  `allow_removal: true` skips the check (on `downgrade` it also puts
-  `--force-resolution` back). `run` and the rollback of a failed `update` are
-  not checked.
+  `allow_removal: true` skips the check (on `downgrade`, and on the rollback of
+  a failed `update`, it also puts `--force-resolution` back). `run` is not
+  checked.
 - `update`, `prepare`, `install`, `downgrade` and `add_host` on a loaded
   update first read who holds its review and refuse, before any host is
   touched, when you do not hold it: nobody holds it (`assign it first`),
@@ -1239,7 +1239,8 @@ and nothing is written there.
   never observed to end. Otherwise nothing is rolled back and the hosts whose
   reboot failed are named among the failures. A cancelled run names none as
   completed either. A rollback that fails itself names the hosts it did not
-  restore.
+  restore, among them a host whose rollback the removal guard refused, with its
+  removals; that host stays on the update.
 - `add_host` without `-t` follows `added <hosts>` (or `no reference hosts
   resolved/connected`) with one line per test-target slot or testplatform it
   left without a host and why: no matching refhost, an arch of the testplatform
