@@ -2563,10 +2563,12 @@ async fn downgrade_body(
         .cloned()
         .collect();
     let not_downgraded = downgrade_verdict(targets, hosts, &dead_probes, &left_out).await;
+    let unmeasured = unmeasured_hosts(targets, hosts, &dead_probes, &left_out);
 
     // A cancel cuts only the non-transactional per-package loop short.
     let verified = ran.iter().filter(|h| {
         !not_downgraded.contains_key(*h)
+            && !unmeasured.contains(*h)
             && (cancelled_at.is_none() || transactional_hosts.contains(*h))
     });
     let completed = completed_hosts(targets, verified, &failures);
@@ -2579,6 +2581,13 @@ async fn downgrade_body(
         return Err(UpdateError::new(
             "package version probe failed",
             dead_probes.iter().cloned().collect::<Vec<_>>().join(", "),
+        )
+        .with_completed(completed));
+    }
+    if !unmeasured.is_empty() {
+        return Err(UpdateError::new(
+            "package version query after the downgrade failed",
+            unmeasured.iter().cloned().collect::<Vec<_>>().join(", "),
         )
         .with_completed(completed));
     }
@@ -2681,11 +2690,19 @@ async fn downgrade_verdict(
              downgraded and their package state is unverified"
         );
     }
+    let unmeasured = unmeasured_hosts(targets, hosts, probe_dead, left_out);
+    if !unmeasured.is_empty() {
+        warn!(
+            hosts = %unmeasured.iter().cloned().collect::<Vec<_>>().join(", "),
+            "no package version query answered on these hosts after the downgrade, \
+             so their package state is unverified"
+        );
+    }
 
     if not_downgraded.is_empty() {
         // Only when every host was measured: a dead probe leaves this map empty
         // for the same reason a completed rollback does.
-        if probe_dead.is_empty() && left_out.is_empty() {
+        if probe_dead.is_empty() && left_out.is_empty() && unmeasured.is_empty() {
             tracing::info!("done");
         }
     } else {
@@ -2704,6 +2721,32 @@ async fn downgrade_verdict(
         );
     }
     not_downgraded
+}
+
+/// The enabled hosts of `hosts`, other than `probe_dead` and `left_out`, whose
+/// last version query left a package with a shipped version unchecked. An
+/// unanswered query proves nothing; `NotInstalled` is a removed new package
+/// and counts as measured.
+fn unmeasured_hosts(
+    targets: &HostsGroup,
+    hosts: &BTreeSet<String>,
+    probe_dead: &BTreeSet<String>,
+    left_out: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    targets
+        .targets()
+        .filter(|t| t.state() == mtui_types::TargetState::Enabled)
+        .filter(|t| {
+            let h = t.hostname();
+            hosts.contains(h) && !probe_dead.contains(h) && !left_out.contains(h)
+        })
+        .filter(|t| {
+            t.packages().iter().any(|p| {
+                p.required().is_some() && matches!(p.current_check(), VersionCheck::NotChecked)
+            })
+        })
+        .map(|t| t.hostname().to_owned())
+        .collect()
 }
 
 /// Parses the downgrader `list_command` output into a `name -> highest version`
@@ -6033,6 +6076,147 @@ mod tests {
             h1.fired_commands()
         );
         assert_eq!(err.completed(), ["h1"], "{err:?}");
+    }
+
+    /// A SLES host tracking `pkg-a` (the update ships 2.0-1) that answers
+    /// [`pkg_a_query`] with `answer` and every other command with `default`.
+    fn queried_host(
+        name: &str,
+        state: TargetState,
+        default: CommandLog,
+        answer: CommandLog,
+    ) -> (Target, MockConnection) {
+        let conn = MockConnection::new(name)
+            .with_default(default)
+            .with_response(pkg_a_query(), answer);
+        let handle = conn.clone();
+        let mut t = Target::with_connection(name, state, Box::new(conn));
+        t.set_system(
+            System::new(
+                SystemProduct::new("SLES", "15.5", "x86_64"),
+                BTreeSet::new(),
+                false,
+            ),
+            false,
+        );
+        let mut pkg = mtui_types::package::Package::new("pkg-a");
+        pkg.set_required(Some("2.0-1")).unwrap();
+        t.set_packages(vec![pkg]);
+        (t, handle)
+    }
+
+    /// A host that rolls `pkg-a` back to 1.0-1 and says so afterwards.
+    fn rolled_back_host(name: &str) -> (Target, MockConnection) {
+        queried_host(
+            name,
+            TargetState::Enabled,
+            CommandLog::new("", "pkg-a = 1.0-1\n", "", 0, 0),
+            CommandLog::new(pkg_a_query(), "pkg-a 1.0-1\n", "", 0, 0),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_downgrade_whose_final_query_went_unanswered_is_not_verified() {
+        // Both hosts answer the version probe and run the downgrade, but h2's
+        // `rpm -q` afterwards exits non-zero with nothing on stdout.
+        let (h1, h1_handle) = rolled_back_host("h1");
+        let (h2, h2_handle) = queried_host(
+            "h2",
+            TargetState::Enabled,
+            CommandLog::new("", "pkg-a = 1.0-1\n", "", 0, 0),
+            CommandLog::new(pkg_a_query(), "", "", 1, 0),
+        );
+        let mut group = HostsGroup::new(vec![h1, h2], false);
+
+        let (res, logs) = capture_logs(perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            None,
+            &mut Vec::new(),
+        ))
+        .await;
+
+        let err = res.expect_err("h2's state is unverified");
+        assert_eq!(err.host.as_deref(), Some("h2"), "{err:?}");
+        assert!(!logs.lines().any(|l| l == "done"), "{logs}");
+        let unverified = logs
+            .lines()
+            .find(|l| l.contains("no package version query answered"))
+            .unwrap_or_else(|| panic!("no warning about the unmeasured host: {logs}"));
+        assert!(
+            unverified.contains("h2") && !unverified.contains("h1"),
+            "{unverified}"
+        );
+        assert_eq!(err.completed(), ["h1"], "{err:?}");
+        assert!(
+            h2_handle
+                .commands()
+                .iter()
+                .any(|c| c.contains("--oldpackage")),
+            "{:?}",
+            h2_handle.commands()
+        );
+        assert_eq!(downgrade_events(&h1_handle), ["downgrade:pkg-a"]);
+        assert_eq!(downgrade_events(&h2_handle), ["downgrade:pkg-a"]);
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_final_query_fails_a_host_no_downgrade_was_sent_to() {
+        // h2's probe resolves no versions, so nothing is sent; its query after
+        // the downgrade answers nothing either.
+        let (h1, h1_handle) = rolled_back_host("h1");
+        let (h2, h2_handle) = queried_host(
+            "h2",
+            TargetState::Enabled,
+            CommandLog::new("", "", "", 0, 0),
+            CommandLog::new(pkg_a_query(), "", "", 1, 0),
+        );
+        let mut group = HostsGroup::new(vec![h1, h2], false);
+
+        let err = perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("h2's state is unverified");
+
+        assert_eq!(err.host.as_deref(), Some("h2"), "{err:?}");
+        assert_eq!(err.completed(), ["h1"], "{err:?}");
+        assert!(downgrade_events(&h2_handle).is_empty());
+        assert_eq!(downgrade_events(&h1_handle), ["downgrade:pkg-a"]);
+    }
+
+    #[tokio::test]
+    async fn a_disabled_host_is_never_unmeasured() {
+        // A disabled host runs nothing, so its query leaves `pkg-a` unchecked.
+        let (h1, _) = rolled_back_host("h1");
+        let (h2, _) = queried_host(
+            "h2",
+            TargetState::Disabled,
+            CommandLog::new("", "", "", 0, 0),
+            CommandLog::new(pkg_a_query(), "", "", 1, 0),
+        );
+        let mut group = HostsGroup::new(vec![h1, h2], false);
+
+        let (res, logs) = capture_logs(perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            None,
+            &mut Vec::new(),
+        ))
+        .await;
+
+        res.expect("only the disabled host is unchecked");
+        assert!(logs.lines().any(|l| l == "done"), "{logs}");
+        assert!(
+            group.get("h2").unwrap().packages()[0].current_check() == &VersionCheck::NotChecked,
+            "the fixture leaves h2 unchecked"
+        );
     }
 
     #[tokio::test]
