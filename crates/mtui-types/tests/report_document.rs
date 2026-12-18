@@ -247,6 +247,21 @@ fn a_stray_key_is_still_reported_as_dropped() {
 }
 
 #[test]
+fn a_body_that_cannot_be_read_whole_is_a_warning() {
+    let body = MAINTENANCE_NEW_ISSUES.trim_end().strip_suffix('}').unwrap();
+    let raw = format!("{body}, \"zz\": 1e400}}");
+
+    let logs = capture_logs(|| {
+        parse_and_warn_on_dropped_keys(&raw).unwrap();
+    });
+
+    assert!(
+        logs.contains("WARN") && logs.contains("could not be read whole"),
+        "{logs}"
+    );
+}
+
+#[test]
 fn new_issues_with_an_unknown_key_or_bad_id_is_a_parse_error() {
     for bad in [
         json!({"id": "bsc#999", "title": "t", "extra": 1}),
