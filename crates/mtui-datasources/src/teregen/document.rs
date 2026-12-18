@@ -17,9 +17,9 @@
 
 use mtui_config::Config;
 use mtui_types::report_document::{
-    DocumentError, ReportDocument, Unmodelled, parse_and_warn_on_dropped_keys,
+    DocumentError, ReportDocument, Unmodelled, UploadBody, parse_and_warn_on_dropped_keys,
 };
-use mtui_types::sanitize::sanitize_external;
+use mtui_types::sanitize::{sanitize_external, sanitize_log};
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, RANGE};
 use serde::Deserialize;
@@ -575,7 +575,7 @@ impl TeregenV2 {
         if document.id != rrid {
             return Err(TeregenV2WriteError::IdMismatch);
         }
-        let body = unmodelled.body(document).map_err(|e| {
+        let UploadBody { json: body, lost } = unmodelled.body(document).map_err(|e| {
             TeregenV2WriteError::Transport(format!("failed to serialize the document: {e}"))
         })?;
         if body.len() > MAX_API_BODY {
@@ -601,6 +601,13 @@ impl TeregenV2 {
 
         match response.status().as_u16() {
             202 => {
+                for pointer in &lost {
+                    tracing::warn!(
+                        pointer = %sanitize_log(pointer, None),
+                        "report document: key not modelled by this mtui was not sent back, \
+                         its list entry was changed or removed"
+                    );
+                }
                 let etag_header = response
                     .headers()
                     .get(ETAG)

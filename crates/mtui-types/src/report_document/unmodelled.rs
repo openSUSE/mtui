@@ -77,17 +77,40 @@ impl Unmodelled {
     /// # Errors
     ///
     /// When the edited document itself does not serialize.
-    pub fn body(&self, edited: &ReportDocument) -> Result<String, serde_json::Error> {
+    pub fn body(&self, edited: &ReportDocument) -> Result<UploadBody, serde_json::Error> {
         match self {
             Self::Kept(keys) => {
                 let mut body = serde_json::to_value(edited)?;
-                let mut path = String::new();
-                graft(&mut body, &keys.raw, &keys.base, &keys.pointers, &mut path);
-                serde_json::to_string(&body)
+                let mut lost = Vec::new();
+                graft(
+                    &mut body,
+                    &keys.raw,
+                    &keys.base,
+                    &keys.pointers,
+                    &mut String::new(),
+                    &mut lost,
+                );
+                Ok(UploadBody {
+                    json: serde_json::to_string(&body)?,
+                    lost,
+                })
             }
-            Self::None | Self::Unreadable => serde_json::to_string(edited),
+            Self::None | Self::Unreadable => Ok(UploadBody {
+                json: serde_json::to_string(edited)?,
+                lost: Vec::new(),
+            }),
         }
     }
+}
+
+/// An upload body, with the kept pointers it could not carry.
+#[derive(Debug)]
+pub struct UploadBody {
+    /// The serialised document to send.
+    pub json: String,
+    /// Kept pointers under an array element the edit changed or removed, or
+    /// whose server twin could not be found: their keys are not sent back.
+    pub lost: Vec<String>,
 }
 
 /// Like [`dropped_pointers`](super::dropped_pointers), except a raw `null`
@@ -170,14 +193,17 @@ fn pair_by_content<T>(
     out
 }
 
+/// Whether `pointer` is `path` or lies under it.
+fn is_under(pointer: &str, path: &str) -> bool {
+    pointer == path
+        || pointer
+            .strip_prefix(path)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// Whether any kept pointer lies at or under `path`.
 fn kept_under(kept: &[String], path: &str) -> bool {
-    kept.iter().any(|pointer| {
-        pointer == path
-            || pointer
-                .strip_prefix(path)
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
+    kept.iter().any(|pointer| is_under(pointer, path))
 }
 
 /// Copies every key `raw` has and `base` lacks into `edited`, at any depth.
@@ -188,12 +214,20 @@ fn kept_under(kept: &[String], path: &str) -> bool {
 /// pair by content, never by index: each `base` element first finds its `raw`
 /// twin with unknown keys ignored ([`stripped_eq`]), so a re-derived order
 /// such as `new_issues` still pairs each element with its own keys. An
-/// `edited` element pairs with the first unused typed-equal `base` element,
-/// then a one-for-one replacement inherits the removed element's unknown
-/// keys; any other unpaired element's unknown keys go. Elements identical but
-/// for unknown keys are interchangeable. An explicit `null`
-/// the model omits is never grafted: it reserializes to nothing.
-fn graft(edited: &mut Value, raw: &Value, base: &Value, kept: &[String], path: &mut String) {
+/// `edited` element pairs with the first unused typed-equal `base` element.
+/// An element edited in place reads the same as one removed and another
+/// added, so an unpaired element's unknown keys go and their pointers are
+/// pushed to `lost`. Elements identical but for unknown keys are
+/// interchangeable. An explicit `null` the model omits is never grafted: it
+/// reserializes to nothing.
+fn graft(
+    edited: &mut Value,
+    raw: &Value,
+    base: &Value,
+    kept: &[String],
+    path: &mut String,
+    lost: &mut Vec<String>,
+) {
     match (edited, raw, base) {
         (Value::Object(edited_map), Value::Object(raw_map), Value::Object(base_map)) => {
             for (key, raw_val) in raw_map {
@@ -212,7 +246,7 @@ fn graft(edited: &mut Value, raw: &Value, base: &Value, kept: &[String], path: &
                             }
                         }
                         (Some(base_val), Some(edited_val)) => {
-                            graft(edited_val, raw_val, base_val, kept, path);
+                            graft(edited_val, raw_val, base_val, kept, path, lost);
                         }
                         _ => {}
                     }
@@ -227,47 +261,29 @@ fn graft(edited: &mut Value, raw: &Value, base: &Value, kept: &[String], path: &
             let base_to_raw = pair_by_content(base_arr, raw_arr, |base_val, raw_val| {
                 stripped_eq(raw_val, base_val)
             });
-            let mut edited_to_base =
-                pair_by_content(edited_arr, base_arr, |edited_val, base_val| {
-                    edited_val == base_val
-                });
-            // Then the single remaining leftover on each side pairs up; any
-            // other unpaired element's unknown keys go, never by blind index.
-            let mut unpaired_edited = edited_to_base
-                .iter()
-                .enumerate()
-                .filter(|(_, slot)| slot.is_none())
-                .map(|(i, _)| i);
-            let mut unpaired_base = {
-                let mut used = vec![false; base_arr.len()];
-                for slot in edited_to_base.iter().flatten() {
-                    used[*slot] = true;
-                }
-                used
-            }
-            .into_iter()
-            .enumerate()
-            .filter(|(_, used)| !*used)
-            .map(|(j, _)| j);
-            if let (Some(i), Some(j), None, None) = (
-                unpaired_edited.next(),
-                unpaired_base.next(),
-                unpaired_edited.next(),
-                unpaired_base.next(),
-            ) {
-                edited_to_base[i] = Some(j);
-            }
+            let edited_to_base = pair_by_content(edited_arr, base_arr, |edited_val, base_val| {
+                edited_val == base_val
+            });
+            let mut reached = vec![false; raw_arr.len()];
             for (i, edited_val) in edited_arr.iter_mut().enumerate() {
                 if let Some(j) = edited_to_base[i]
                     && let Some(k) = base_to_raw[j]
                 {
+                    reached[k] = true;
                     // Pointers are raw-based, so the path follows the raw twin.
                     let mark = path.len();
                     path.push('/');
                     path.push_str(&k.to_string());
-                    graft(edited_val, &raw_arr[k], &base_arr[j], kept, path);
+                    graft(edited_val, &raw_arr[k], &base_arr[j], kept, path, lost);
                     path.truncate(mark);
                 }
+            }
+            for (k, _) in reached.iter().enumerate().filter(|(_, hit)| !**hit) {
+                let mark = path.len();
+                path.push('/');
+                path.push_str(&k.to_string());
+                lost.extend(kept.iter().filter(|p| is_under(p, path)).cloned());
+                path.truncate(mark);
             }
         }
         _ => {}
@@ -354,7 +370,7 @@ mod tests {
                 "{name} carries unmodelled keys"
             );
             assert_eq!(
-                unmodelled.body(&doc).unwrap(),
+                unmodelled.body(&doc).unwrap().json,
                 serde_json::to_string(&doc).unwrap(),
                 "{name} serialises as today"
             );
@@ -377,7 +393,7 @@ mod tests {
         };
         let edited = doc.with_issue("bnc#1276308", issue).unwrap();
 
-        let body: Value = serde_json::from_str(&unmodelled.body(&edited).unwrap()).unwrap();
+        let body: Value = serde_json::from_str(&unmodelled.body(&edited).unwrap().json).unwrap();
         assert_eq!(body["issues"]["bnc#1276308"]["zz_new"], json!({"a": [1]}));
         assert_eq!(body["issues"]["bnc#1276308"]["comment"], json!("x"));
     }
@@ -390,7 +406,7 @@ mod tests {
 
         let doc = parse(&raw);
         let body: Value =
-            serde_json::from_str(&Unmodelled::of(&raw, &doc).body(&doc).unwrap()).unwrap();
+            serde_json::from_str(&Unmodelled::of(&raw, &doc).body(&doc).unwrap().json).unwrap();
         assert_eq!(body["zz_top"], json!(1));
     }
 
@@ -405,7 +421,7 @@ mod tests {
         let mut edited = doc;
         edited.testing.regression = None;
 
-        let body: Value = serde_json::from_str(&unmodelled.body(&edited).unwrap()).unwrap();
+        let body: Value = serde_json::from_str(&unmodelled.body(&edited).unwrap().json).unwrap();
         assert!(body["testing"].get("regression").is_none(), "{body}");
     }
 
@@ -419,7 +435,7 @@ mod tests {
         let unmodelled = Unmodelled::of(&raw, &doc);
         let edited = doc.without_new_issue("bsc#999").unwrap();
 
-        let body: Value = serde_json::from_str(&unmodelled.body(&edited).unwrap()).unwrap();
+        let body: Value = serde_json::from_str(&unmodelled.body(&edited).unwrap().json).unwrap();
         assert!(body["issues"].get("bsc#999").is_none(), "{body}");
         assert!(!body.to_string().contains("\"zz\""), "{body}");
     }
@@ -444,22 +460,33 @@ mod tests {
             at: None,
         });
 
-        let body: Value = serde_json::from_str(&unmodelled.body(&edited).unwrap()).unwrap();
+        let out = unmodelled.body(&edited).unwrap();
+        let body: Value = serde_json::from_str(&out.json).unwrap();
         assert_eq!(body["people"]["testers"][0]["zz"], json!(1));
         assert!(body["people"]["testers"][1].get("zz").is_none(), "{body}");
+        assert!(out.lost.is_empty(), "{:?}", out.lost);
     }
 
     #[test]
-    fn an_element_edited_in_place_keeps_its_unknown_keys() {
+    fn a_replacement_does_not_inherit_the_removed_elements_unknown_keys() {
         let raw = raw_with_tester_unknown();
         let doc = parse(&raw);
         let unmodelled = Unmodelled::of(&raw, &doc);
         let mut edited = doc;
-        edited.people.testers[0].name = "t1x".to_owned();
+        edited.people.testers.remove(0);
+        edited.people.testers.push(TesterEntry {
+            name: "t2".to_owned(),
+            mtui: None,
+            os: None,
+            kernel: None,
+            at: None,
+        });
 
-        let body: Value = serde_json::from_str(&unmodelled.body(&edited).unwrap()).unwrap();
-        assert_eq!(body["people"]["testers"][0]["name"], json!("t1x"));
-        assert_eq!(body["people"]["testers"][0]["zz"], json!(1));
+        let out = unmodelled.body(&edited).unwrap();
+        let body: Value = serde_json::from_str(&out.json).unwrap();
+        assert_eq!(body["people"]["testers"][0]["name"], json!("t2"));
+        assert!(body["people"]["testers"][0].get("zz").is_none(), "{body}");
+        assert_eq!(out.lost, ["/people/testers/0/zz"]);
     }
 
     #[test]
@@ -503,7 +530,7 @@ mod tests {
         let mut edited = doc;
         edited.people.testers.reverse();
 
-        let body: Value = serde_json::from_str(&unmodelled.body(&edited).unwrap()).unwrap();
+        let body: Value = serde_json::from_str(&unmodelled.body(&edited).unwrap().json).unwrap();
         assert_eq!(body["zz_top"], json!(1));
         let testers = body["people"]["testers"].as_array().unwrap();
         assert_eq!(testers.len(), 20000);
@@ -530,7 +557,7 @@ mod tests {
             unmodelled.pointers()
         );
         assert_eq!(
-            unmodelled.body(&doc).unwrap(),
+            unmodelled.body(&doc).unwrap().json,
             serde_json::to_string(&doc).unwrap()
         );
     }
@@ -544,7 +571,7 @@ mod tests {
 
         let doc = parse(&raw);
         let unmodelled = Unmodelled::of(&raw, &doc);
-        let body: Value = serde_json::from_str(&unmodelled.body(&doc).unwrap()).unwrap();
+        let body: Value = serde_json::from_str(&unmodelled.body(&doc).unwrap().json).unwrap();
         assert_eq!(body["zz_top"], json!(1));
         assert!(body["issues"]["bnc#1276308"].get("l3").is_none(), "{body}");
     }
@@ -571,7 +598,7 @@ mod tests {
 
         let doc = parse(&raw);
         let unmodelled = Unmodelled::of(&raw, &doc);
-        let body: Value = serde_json::from_str(&unmodelled.body(&doc).unwrap()).unwrap();
+        let body: Value = serde_json::from_str(&unmodelled.body(&doc).unwrap().json).unwrap();
         let entries = body["new_issues"].as_array().unwrap();
         assert_eq!(entries.len(), 2);
         let filed = entries
@@ -607,11 +634,33 @@ mod tests {
             at: None,
         });
 
-        let body: Value = serde_json::from_str(&unmodelled.body(&edited).unwrap()).unwrap();
+        let out = unmodelled.body(&edited).unwrap();
+        let body: Value = serde_json::from_str(&out.json).unwrap();
         let testers = body["people"]["testers"].as_array().unwrap();
         assert_eq!(testers.len(), 2);
         assert!(testers[0].get("zz").is_none(), "{}", testers[0]);
         assert!(testers[1].get("zz").is_none(), "{}", testers[1]);
+        assert_eq!(
+            out.lost,
+            ["/people/testers/0/zz", "/people/testers/1/zz"],
+            "the keys that went are reported"
+        );
+    }
+
+    #[test]
+    fn two_elements_edited_in_place_report_their_unknown_keys() {
+        let mut raw: Value = serde_json::from_str(MAINTENANCE_OBS).unwrap();
+        raw["people"]["testers"] = json!([{"name": "A", "zz": 1}, {"name": "B", "zz": 2}]);
+        let raw = raw.to_string();
+
+        let doc = parse(&raw);
+        let unmodelled = Unmodelled::of(&raw, &doc);
+        let mut edited = doc;
+        edited.people.testers[0].name = "Ax".to_owned();
+        edited.people.testers[1].name = "Bx".to_owned();
+
+        let out = unmodelled.body(&edited).unwrap();
+        assert_eq!(out.lost, ["/people/testers/0/zz", "/people/testers/1/zz"]);
     }
 
     #[test]
@@ -626,7 +675,7 @@ mod tests {
         let unmodelled = Unmodelled::of(&raw, &doc);
         assert!(matches!(unmodelled, Unmodelled::Unreadable));
         assert_eq!(
-            unmodelled.body(&doc).unwrap(),
+            unmodelled.body(&doc).unwrap().json,
             serde_json::to_string(&doc).unwrap()
         );
     }

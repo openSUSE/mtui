@@ -225,6 +225,94 @@ async fn upload_document_with_sends_kept_keys_and_returns_raw() {
 }
 
 #[tokio::test]
+async fn upload_document_with_warns_of_kept_keys_it_could_not_send() {
+    let server = MockServer::start().await;
+    let (_dir, store_file) = store_path();
+    mount_auth_success(&server).await;
+
+    let mut raw_value = serde_json::to_value(minimal_document(RRID)).unwrap();
+    raw_value["people"]["testers"] =
+        serde_json::json!([{"name": "t1", "zz": 1}, {"name": "t2", "zz": 2}]);
+    let raw = raw_value.to_string();
+    let doc = ReportDocument::from_str(&raw).expect("fixture document parses");
+    let unmodelled = Unmodelled::of(&raw, &doc);
+    let mut edited = doc;
+    edited.people.testers[0].name = "t1x".to_owned();
+    edited.people.testers[1].name = "t2x".to_owned();
+
+    Mock::given(method("PUT"))
+        .and(path(format!("/reports/{RRID}")))
+        .respond_with(
+            ResponseTemplate::new(202)
+                .set_body_string(serde_json::to_string(&edited).unwrap())
+                .insert_header("etag", "\"fresh\""),
+        )
+        .mount(&server)
+        .await;
+
+    let c = client(&server, store_file);
+    let logs = capture_logs(|| async {
+        c.upload_document_with(
+            RRID,
+            &edited,
+            &unmodelled,
+            &Precondition::Match("\"x\"".to_owned()),
+        )
+        .await
+        .expect("succeeds");
+    })
+    .await;
+
+    assert!(
+        logs.contains("not sent back")
+            && logs.contains("/people/testers/0/zz")
+            && logs.contains("/people/testers/1/zz"),
+        "{logs}"
+    );
+}
+
+#[tokio::test]
+async fn kept_keys_not_sent_are_warned_of_even_when_the_202_body_is_bad() {
+    let server = MockServer::start().await;
+    let (_dir, store_file) = store_path();
+    mount_auth_success(&server).await;
+
+    let mut raw_value = serde_json::to_value(minimal_document(RRID)).unwrap();
+    raw_value["people"]["testers"] = serde_json::json!([{"name": "t1", "zz": 1}]);
+    let raw = raw_value.to_string();
+    let doc = ReportDocument::from_str(&raw).expect("fixture document parses");
+    let unmodelled = Unmodelled::of(&raw, &doc);
+    let mut edited = doc;
+    edited.people.testers[0].name = "t1x".to_owned();
+
+    Mock::given(method("PUT"))
+        .and(path(format!("/reports/{RRID}")))
+        .respond_with(ResponseTemplate::new(202).set_body_string("not a document"))
+        .mount(&server)
+        .await;
+
+    let c = client(&server, store_file);
+    let logs = capture_logs(|| async {
+        let err = c
+            .upload_document_with(
+                RRID,
+                &edited,
+                &unmodelled,
+                &Precondition::Match("\"x\"".to_owned()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TeregenV2WriteError::ResponseInvalid(_)),
+            "{err:?}"
+        );
+    })
+    .await;
+
+    assert!(logs.contains("/people/testers/0/zz"), "{logs}");
+}
+
+#[tokio::test]
 async fn create_precondition_omits_if_match() {
     let server = MockServer::start().await;
     let (_dir, store_file) = store_path();
