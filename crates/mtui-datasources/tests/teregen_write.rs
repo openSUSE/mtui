@@ -20,7 +20,7 @@ use std::str::FromStr;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use crate::log_capture::capture_logs;
+use crate::log_capture::{capture_leveled_logs, capture_logs};
 
 const RRID: &str = "SUSE:Maintenance:1:2";
 const NONCE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -251,7 +251,7 @@ async fn upload_document_with_warns_of_kept_keys_it_could_not_send() {
         .await;
 
     let c = client(&server, store_file);
-    let logs = capture_logs(|| async {
+    let logs = capture_leveled_logs(|| async {
         c.upload_document_with(
             RRID,
             &edited,
@@ -263,12 +263,16 @@ async fn upload_document_with_warns_of_kept_keys_it_could_not_send() {
     })
     .await;
 
-    assert!(
-        logs.contains("not sent back")
-            && logs.contains("/people/testers/0/zz")
-            && logs.contains("/people/testers/1/zz"),
-        "{logs}"
-    );
+    for pointer in ["/people/testers/0/zz", "/people/testers/1/zz"] {
+        let line = logs
+            .lines()
+            .find(|l| l.contains(pointer))
+            .unwrap_or_else(|| panic!("no line for {pointer}: {logs}"));
+        assert!(
+            line.starts_with("WARN ") && line.contains("not sent back"),
+            "{line}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -292,7 +296,7 @@ async fn kept_keys_not_sent_are_warned_of_even_when_the_202_body_is_bad() {
         .await;
 
     let c = client(&server, store_file);
-    let logs = capture_logs(|| async {
+    let logs = capture_leveled_logs(|| async {
         let err = c
             .upload_document_with(
                 RRID,
@@ -309,7 +313,11 @@ async fn kept_keys_not_sent_are_warned_of_even_when_the_202_body_is_bad() {
     })
     .await;
 
-    assert!(logs.contains("/people/testers/0/zz"), "{logs}");
+    let line = logs
+        .lines()
+        .find(|l| l.contains("/people/testers/0/zz"))
+        .unwrap_or_else(|| panic!("no line for the lost key: {logs}"));
+    assert!(line.starts_with("WARN "), "{line}");
 }
 
 #[tokio::test]

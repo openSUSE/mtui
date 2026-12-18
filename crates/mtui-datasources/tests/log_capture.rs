@@ -27,7 +27,7 @@ use tracing_subscriber::registry::Registry;
 
 thread_local! {
     /// The active capture buffer for this thread, if any.
-    static SINK: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    static SINK: RefCell<Option<Vec<(tracing::Level, String)>>> = const { RefCell::new(None) };
 }
 
 struct CaptureLayer;
@@ -50,7 +50,7 @@ impl<S: tracing::Subscriber> Layer<S> for CaptureLayer {
             if let Some(buf) = s.borrow_mut().as_mut() {
                 let mut v = FieldVisitor(String::new());
                 event.record(&mut v);
-                buf.push(v.0);
+                buf.push((*event.metadata().level(), v.0));
             }
         });
     }
@@ -67,6 +67,26 @@ fn install() {
     });
 }
 
+fn start() {
+    install();
+    SINK.with(|s| *s.borrow_mut() = Some(Vec::new()));
+}
+
+fn finish(with_level: bool) -> String {
+    SINK.with(|s| s.borrow_mut().take())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(level, line)| {
+            if with_level {
+                format!("{level} {line}")
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Capture the message and every other field (as ` name=value`) of each
 /// tracing event emitted by `f` on this thread, newline-joined.
 pub async fn capture_logs<F, Fut>(f: F) -> String
@@ -74,10 +94,23 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    install();
-    SINK.with(|s| *s.borrow_mut() = Some(Vec::new()));
+    start();
     f().await;
-    SINK.with(|s| s.borrow_mut().take())
-        .unwrap_or_default()
-        .join("\n")
+    finish(false)
+}
+
+/// [`capture_logs`] with each line prefixed by its level (`WARN ...`), kept
+/// separate so line-start assertions elsewhere stay meaningful.
+#[allow(
+    dead_code,
+    reason = "used by the integration suite, not the unit tests"
+)]
+pub async fn capture_leveled_logs<F, Fut>(f: F) -> String
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    start();
+    f().await;
+    finish(true)
 }
