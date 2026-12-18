@@ -28,6 +28,7 @@ use base64ct::{Base64, Encoding};
 use mtui_core::{
     Activation, ColorMode, CommandPromptDisplay, SingleTemplate, ambiguous_template_message,
 };
+use mtui_types::sanitize::{QUOTE_LIMIT, one_line};
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedMutexGuard;
 use tokio_util::sync::CancellationToken;
@@ -322,7 +323,10 @@ fn opt_str<'a>(
     match kwargs.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.as_str())),
-        Some(other) => Err(refuse(format!("{key} must be a string, got {other}"))),
+        Some(other) => Err(refuse(format!(
+            "{key} must be a string, got {}",
+            one_line(&other.to_string(), Some(QUOTE_LIMIT))
+        ))),
     }
 }
 
@@ -345,7 +349,8 @@ pub(crate) fn resolve_rrid(
         SingleTemplate::NotLoaded(t) => {
             let rrids = session.templates.rrids();
             Err(refuse(format!(
-                "template {t} is not loaded (loaded: {})",
+                "template {} is not loaded (loaded: {})",
+                one_line(&t, Some(QUOTE_LIMIT)),
                 if rrids.is_empty() {
                     "none".to_owned()
                 } else {
@@ -837,6 +842,19 @@ mod tests {
     use mtui_types::TargetState;
 
     const RRID: &str = "SUSE:Maintenance:1:1";
+
+    #[test]
+    fn a_wrong_typed_string_argument_is_echoed_clean_and_cut() {
+        let mut kwargs = Map::new();
+        kwargs.insert("source".to_owned(), json!([crate::testkit::hostile_text()]));
+        let err = opt_str(&kwargs, "source").expect_err("an array is refused");
+        assert!(
+            err.stderr.starts_with("source must be a string, got [\"a"),
+            "{}",
+            err.stderr
+        );
+        crate::testkit::assert_cleaned_and_bounded(&err.stderr);
+    }
 
     /// An `McpSession` over a fresh temp `template_dir`; the handle keeps the
     /// dir alive.

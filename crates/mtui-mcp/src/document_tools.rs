@@ -16,6 +16,7 @@ use mtui_core::ReportAccess;
 use mtui_datasources::teregen::{ArtifactEntry, TeregenV2, TeregenV2Error};
 use mtui_testreport::TestReportBase;
 use mtui_types::report_document::{Section, SectionWriteError};
+use mtui_types::sanitize::{MESSAGE_LIMIT, QUOTE_LIMIT, one_line};
 use serde_json::{Map, Value, json};
 
 use crate::report_files::{
@@ -521,7 +522,10 @@ fn opt_str<'a>(
     match kwargs.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.as_str())),
-        Some(other) => Err(refuse(format!("{key} must be a string, got {other}"))),
+        Some(other) => Err(refuse(format!(
+            "{key} must be a string, got {}",
+            one_line(&other.to_string(), Some(QUOTE_LIMIT))
+        ))),
     }
 }
 
@@ -534,7 +538,10 @@ fn uint_arg(kwargs: &Map<String, Value>, key: &str) -> Result<Option<usize>, Mcp
             Some(v) => Err(refuse(format!("{key} must be >= 0 (got {v})"))),
             None => Err(refuse(format!("{key} must be an integer"))),
         },
-        Some(other) => Err(refuse(format!("{key} must be an integer, got {other}"))),
+        Some(other) => Err(refuse(format!(
+            "{key} must be an integer, got {}",
+            one_line(&other.to_string(), Some(QUOTE_LIMIT))
+        ))),
     }
 }
 
@@ -672,7 +679,12 @@ async fn read_from_server(
     install_logs: &Path,
     max_bytes: usize,
 ) -> Result<Vec<u8>, McpCommandError> {
-    let missing = || refuse(format!("no such file in the report directory: {rel}"));
+    let missing = || {
+        refuse(format!(
+            "no such file in the report directory: {}",
+            one_line(rel, Some(QUOTE_LIMIT))
+        ))
+    };
     let name = rel.rsplit('/').next().unwrap_or(rel);
     let entries = server_listing(config, id)
         .await
@@ -683,7 +695,8 @@ async fn read_from_server(
     }
     if named.iter().all(|e| e.dir.is_none()) {
         return Err(refuse(format!(
-            "{name} exists only on the server; TeReGen has no endpoint for a single server-only file"
+            "{} exists only on the server; TeReGen has no endpoint for a single server-only file",
+            one_line(name, Some(QUOTE_LIMIT))
         )));
     }
     let Some(dir) = server_dirs(rel, install_logs)
@@ -704,7 +717,11 @@ async fn read_from_server(
             TeregenV2Error::Busy => {
                 refuse("the server is committing an earlier upload; retry shortly")
             }
-            other => refuse(format!("failed to read {rel} from the server: {other}")),
+            other => refuse(format!(
+                "failed to read {} from the server: {}",
+                one_line(rel, Some(QUOTE_LIMIT)),
+                one_line(&other.to_string(), Some(MESSAGE_LIMIT))
+            )),
         })
 }
 
@@ -913,9 +930,12 @@ async fn report_issue_read(
                 .collect();
             return Ok(json!({ "id": doc.id, "issues": index }));
         };
-        let issue = issues
-            .get(issue_id)
-            .ok_or_else(|| refuse(format!("no issue {issue_id:?} in this report")))?;
+        let issue = issues.get(issue_id).ok_or_else(|| {
+            refuse(format!(
+                "no issue {:?} in this report",
+                one_line(issue_id, Some(QUOTE_LIMIT))
+            ))
+        })?;
         Ok(json!({ "id": doc.id, "issue_id": issue_id, "issue": issue }))
     })
     .await

@@ -13,6 +13,8 @@ use serde::Serialize;
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::sanitize::{MESSAGE_LIMIT, POINTER_LIMIT, QUOTE_LIMIT, one_line, one_line_list};
+
 use super::{
     DocumentError, Issue, IssueKey, IssueKeyParseError, NewIssue, ReportDocument, Req,
     dropped_pointers, policy, project_new_issues,
@@ -88,7 +90,11 @@ impl fmt::Display for Section {
 
 /// Error returned when a string names no [`Section`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("unknown section {raw:?}; valid sections: {}", Section::ALL.map(Section::as_str).join(", "))]
+#[error(
+    "unknown section {:?}; valid sections: {}",
+    one_line(.raw, Some(QUOTE_LIMIT)),
+    Section::ALL.map(Section::as_str).join(", ")
+)]
 pub struct UnknownSectionError {
     raw: String,
 }
@@ -131,32 +137,41 @@ pub enum SectionWriteError {
     ReadOnly(Section),
     #[error("section {0} is not present in this report")]
     Absent(Section),
-    #[error("value does not fit the report schema: {0}")]
+    #[error(
+        "value does not fit the report schema: {}",
+        one_line(&.0.to_string(), Some(MESSAGE_LIMIT))
+    )]
     Invalid(#[source] DocumentError),
-    #[error("value carries keys the schema does not allow: {}", .0.join(", "))]
+    #[error(
+        "value carries keys the schema does not allow: {}",
+        one_line_list(.0, POINTER_LIMIT)
+    )]
     Dropped(Vec<String>),
     #[error(
         "issues write must keep the same keys (added: [{}], removed: [{}]); \
          use report_issue_write to change one entry",
-        .added.join(", "),
-        .removed.join(", ")
+        one_line_list(.added, QUOTE_LIMIT),
+        one_line_list(.removed, QUOTE_LIMIT)
     )]
     IssueKeysChanged {
         added: Vec<String>,
         removed: Vec<String>,
     },
-    #[error("no issue {0:?} in this report")]
+    #[error("no issue {:?} in this report", one_line(.0, Some(QUOTE_LIMIT)))]
     UnknownIssue(String),
-    #[error("issue {0:?} is not tester-filed (`new: true`); use report_issue_write to edit it")]
+    #[error(
+        "issue {:?} is not tester-filed (`new: true`); use report_issue_write to edit it",
+        one_line(.0, Some(QUOTE_LIMIT))
+    )]
     NotNewIssue(String),
     #[error(
         "new_issues entries clash with a pipeline issue or repeat an id at: {}",
-        .pointers.join(", ")
+        one_line_list(.pointers, POINTER_LIMIT)
     )]
     NewIssueConflict { pointers: Vec<String> },
     #[error(transparent)]
     BadIssueKey(#[from] IssueKeyParseError),
-    #[error("{pointer}: {reason}")]
+    #[error("{}: {reason}", one_line(.pointer, Some(POINTER_LIMIT)))]
     Field {
         pointer: String,
         reason: FieldRefusal,
@@ -975,6 +990,98 @@ mod tests {
             .with_section(Section::Issues, json!([1]))
             .unwrap_err();
         assert!(matches!(err, SectionWriteError::Invalid(_)), "{err}");
+    }
+
+    // --- refusal text ---
+
+    const MARK: &str = crate::sanitize::TRUNCATION_MARK;
+
+    fn assert_one_clean_line(text: &str) {
+        assert!(!text.contains(['\u{1b}', '\n']), "{text:?}");
+    }
+
+    #[test]
+    fn a_field_refusal_keeps_the_pointer_on_one_bounded_line() {
+        let obs = doc(MAINTENANCE_OBS);
+        let forged = obs
+            .with_field("/bogus/\u{1b}[2J\nx", json!(1))
+            .unwrap_err()
+            .to_string();
+        assert_one_clean_line(&forged);
+        assert_eq!(forged, "/bogus/ x: names no section of the report");
+
+        let long = obs
+            .with_field(&format!("/{}", "x".repeat(5000)), json!(1))
+            .unwrap_err()
+            .to_string();
+        assert!(long.contains(MARK), "{long}");
+        assert!(long.ends_with("names no section of the report"), "{long}");
+        assert!(long.len() < 600, "{}", long.len());
+    }
+
+    #[test]
+    fn an_unknown_section_is_bounded() {
+        let err = "x".repeat(5000).parse::<Section>().unwrap_err().to_string();
+        assert!(err.contains(MARK), "{err}");
+        assert!(err.contains("valid sections: verdict"), "{err}");
+        assert!(err.len() < 600, "{}", err.len());
+    }
+
+    #[test]
+    fn dropped_keys_are_cleaned_and_counted() {
+        let mut people = section_of(&doc(MAINTENANCE_OBS), Section::People);
+        people["reviewer"]["\u{1b}[2Jbad\nkey"] = json!(1);
+        for i in 0..11 {
+            people["reviewer"][format!("k{i:02}")] = json!(1);
+        }
+        let err = doc(MAINTENANCE_OBS)
+            .with_section(Section::People, people)
+            .unwrap_err();
+        assert!(matches!(err, SectionWriteError::Dropped(_)), "{err}");
+        let text = err.to_string();
+        assert_one_clean_line(&text);
+        assert!(text.contains("/people/reviewer/bad key"), "{text}");
+        assert!(text.ends_with(", and 2 more"), "{text}");
+    }
+
+    #[test]
+    fn added_issue_keys_are_cleaned() {
+        let obs = doc(MAINTENANCE_OBS);
+        let mut added = section_of(&obs, Section::Issues);
+        added["x\ny"] = added["bnc#1276308"].clone();
+        let err = obs.with_section(Section::Issues, added).unwrap_err();
+        assert!(
+            matches!(err, SectionWriteError::IssueKeysChanged { .. }),
+            "{err}"
+        );
+        let text = err.to_string();
+        assert_one_clean_line(&text);
+        assert!(text.contains("added: [x y]"), "{text}");
+    }
+
+    #[test]
+    fn an_unknown_issue_id_is_bounded() {
+        let id = format!("bsc#{}", "9".repeat(5000));
+        let err = doc(MAINTENANCE_OBS).with_issue(&id, json!({})).unwrap_err();
+        assert!(matches!(err, SectionWriteError::UnknownIssue(_)), "{err}");
+        let text = err.to_string();
+        assert!(text.contains(MARK), "{text}");
+        assert!(text.len() < 200, "{}", text.len());
+    }
+
+    #[test]
+    fn an_invalid_value_is_bounded() {
+        let err = doc(MAINTENANCE_OBS)
+            .with_section(Section::Verdict, json!("x".repeat(5000)))
+            .unwrap_err();
+        assert!(matches!(err, SectionWriteError::Invalid(_)), "{err}");
+        let text = err.to_string();
+        assert!(
+            text.starts_with("value does not fit the report schema: /verdict"),
+            "{text}"
+        );
+        assert!(text.contains(MARK), "{text}");
+        assert!(text.len() < 600, "{}", text.len());
     }
 
     // --- with_issue ---
