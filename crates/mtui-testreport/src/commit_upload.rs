@@ -235,11 +235,17 @@ pub async fn upload_current(
     };
     let id = document.id.clone();
 
-    let outcome = client
-        .upload_document(&id, &document, &Precondition::Match(etag))
+    let (outcome, raw) = client
+        .upload_document_with(
+            &id,
+            &document,
+            &base.document_unmodelled,
+            &Precondition::Match(etag),
+        )
         .await?;
     let new_etag = outcome.etag;
     base.document = Some(*outcome.document);
+    base.adopt_unmodelled(&raw);
     base.document_etag = new_etag.clone();
     base.document_dirty = false;
 

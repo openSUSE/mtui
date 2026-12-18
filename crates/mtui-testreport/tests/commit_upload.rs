@@ -140,6 +140,80 @@ async fn happy_path_sends_if_match_and_adopts_the_new_document_and_etag() {
     assert!(!base.document_dirty, "a stored document is no longer dirty");
 }
 
+#[tokio::test]
+async fn an_unmodelled_key_survives_load_edit_and_put() {
+    let server = MockServer::start().await;
+    let (_dir, store_file) = store_path();
+    mount_auth_success(&server).await;
+
+    let mut raw_value = serde_json::to_value(minimal_document(RRID)).unwrap();
+    raw_value["issues"]["bsc#1"] = serde_json::json!({
+        "title": "t", "severity": "major", "status": null,
+        "reproducer": null, "comment": null, "zz": {"a": [1]},
+    });
+    let raw = raw_value.to_string();
+    let doc = ReportDocument::from_str(&raw).expect("fixture document parses");
+
+    let mut base = TestReportBase::new(Config::default());
+    base.document = Some(doc);
+    base.document_etag = Some("\"x\"".to_owned());
+    base.adopt_unmodelled(&raw);
+    assert!(
+        matches!(
+            base.document_unmodelled,
+            mtui_types::report_document::Unmodelled::Kept(_)
+        ),
+        "the loaded copy carries an unknown key"
+    );
+
+    let mut issue_value = serde_json::to_value(base.document.as_ref().unwrap()).unwrap();
+    let mut issue = issue_value["issues"]["bsc#1"].take();
+    issue["comment"] = serde_json::json!("x");
+    let edited = base
+        .document
+        .as_ref()
+        .unwrap()
+        .with_issue("bsc#1", issue)
+        .unwrap();
+    base.document = Some(edited);
+
+    let mut response_value = serde_json::to_value(minimal_document(RRID)).unwrap();
+    response_value["zz_resp"] = serde_json::json!(2);
+    let response_body = response_value.to_string();
+    Mock::given(method("PUT"))
+        .and(path(format!("/reports/{RRID}")))
+        .respond_with(
+            ResponseTemplate::new(202)
+                .set_body_string(response_body.clone())
+                .insert_header("etag", "\"fresh\""),
+        )
+        .mount(&server)
+        .await;
+
+    upload_current(&mut base, &client(&server, store_file), vec![])
+        .await
+        .expect("upload succeeds");
+
+    let requests = server.received_requests().await.unwrap();
+    let put = requests
+        .iter()
+        .find(|r| r.url.path() == format!("/reports/{RRID}"))
+        .expect("the document PUT reached teregen");
+    let sent: serde_json::Value = serde_json::from_slice(&put.body).unwrap();
+    assert_eq!(sent["issues"]["bsc#1"]["zz"], serde_json::json!({"a": [1]}));
+    assert_eq!(sent["issues"]["bsc#1"]["comment"], serde_json::json!("x"));
+
+    match &base.document_unmodelled {
+        mtui_types::report_document::Unmodelled::Kept(_) => {
+            assert_eq!(
+                base.document_unmodelled.pointers(),
+                &["/zz_resp".to_owned()]
+            );
+        }
+        other => panic!("expected Kept, got {other:?}"),
+    }
+}
+
 /// The document PUT must precede any artifact PUT.
 #[tokio::test]
 async fn document_is_sent_before_artifacts() {

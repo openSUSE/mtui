@@ -16,7 +16,9 @@
 //! exactly the lost update the precondition exists to prevent.
 
 use mtui_config::Config;
-use mtui_types::report_document::{DocumentError, ReportDocument, parse_and_warn_on_dropped_keys};
+use mtui_types::report_document::{
+    DocumentError, ReportDocument, Unmodelled, parse_and_warn_on_dropped_keys,
+};
 use mtui_types::sanitize::sanitize_external;
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, RANGE};
@@ -547,13 +549,33 @@ impl TeregenV2 {
         document: &ReportDocument,
         precondition: &Precondition,
     ) -> Result<UploadOutcome, TeregenV2WriteError> {
+        self.upload_document_with(rrid, document, &Unmodelled::None, precondition)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// [`upload_document`](Self::upload_document) with `unmodelled`'s keys
+    /// sent back as the server last sent them. Returns the outcome with the
+    /// `202` body its document was parsed from, for
+    /// [`Unmodelled::of`] to keep the server's unmodelled keys.
+    ///
+    /// # Errors
+    ///
+    /// See [`upload_document`](Self::upload_document).
+    pub async fn upload_document_with(
+        &self,
+        rrid: &str,
+        document: &ReportDocument,
+        unmodelled: &Unmodelled,
+        precondition: &Precondition,
+    ) -> Result<(UploadOutcome, String), TeregenV2WriteError> {
         let Some(auth) = &self.auth else {
             return Err(TeregenV2WriteError::NotConfigured);
         };
         if document.id != rrid {
             return Err(TeregenV2WriteError::IdMismatch);
         }
-        let body = serde_json::to_string(document).map_err(|e| {
+        let body = unmodelled.body(document).map_err(|e| {
             TeregenV2WriteError::Transport(format!("failed to serialize the document: {e}"))
         })?;
         if body.len() > MAX_API_BODY {
@@ -596,10 +618,11 @@ impl TeregenV2 {
                 })?;
                 let document = parse_and_warn_on_dropped_keys(&raw)
                     .map_err(TeregenV2WriteError::ResponseInvalid)?;
-                Ok(UploadOutcome {
+                let outcome = UploadOutcome {
                     document: Box::new(document),
                     etag: etag_header,
-                })
+                };
+                Ok((outcome, raw))
             }
             400 => {
                 let detail = read_body_capped(response, MAX_API_BODY)

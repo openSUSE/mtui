@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 use mtui_datasources::teregen::{ArtifactStored, TeregenV2};
 use mtui_testreport::{collect_artifacts, upload_current};
-use mtui_types::report_document::{ReportDocument, Req};
+use mtui_types::report_document::{ReportDocument, Req, Unmodelled};
 
 use super::apicall::teregen_v2_writer;
 use super::support::{complete_with_templates, one_line, require_document, stale_hash_gate};
@@ -96,7 +96,8 @@ pub(crate) struct UploadSummary {
 
 /// Uploads the loaded document and every local artifact, printing the
 /// "document stored", per-artifact and "skipped" lines. A document failure is
-/// an `Err`, and so is a report schema that drifted from this build's, refused
+/// an `Err`, and so are a report schema that drifted from this build's, and an
+/// unreadable document with a schema addition or an unchecked schema, refused
 /// before anything is sent; an artifact failure is only counted, so every
 /// artifact is still attempted.
 pub(crate) async fn upload_and_report(
@@ -108,6 +109,15 @@ pub(crate) async fn upload_and_report(
             "teregen's report schema differs from this mtui's ({}); upgrade mtui before writing",
             one_line(drift, Some(500))
         )));
+    }
+    let base = session.metadata().base();
+    if matches!(base.document_unmodelled, Unmodelled::Unreadable)
+        && (!base.schema_additions.is_empty() || base.schema_unchecked)
+    {
+        return Err(CommandError::Other(
+            "teregen's report schema adds properties this mtui does not model, and the loaded document could not be read whole to keep them; upgrade mtui before writing"
+                .to_owned(),
+        ));
     }
     let report_wd = session
         .metadata()
@@ -480,6 +490,112 @@ mod tests {
                 if m == "teregen's report schema differs from this mtui's (/key FORGED: added to live); upgrade mtui before writing"),
             "{err:?}"
         );
+    }
+
+    /// Additive drift commits: the PUT carries the kept keys. Mutation
+    /// caught: the Unreadable gate refusing every additive commit, or an
+    /// inverted gate refusing `Kept`.
+    #[tokio::test]
+    async fn additive_drift_commits_and_keeps_the_keys() {
+        use crate::commands::testkit::teregen::document_put_body;
+
+        let server = MockServer::start().await;
+        let (_dir, store_file) = store_path();
+        mount_auth_success(&server).await;
+        let doc_id = "SUSE:Maintenance:1:1";
+        let mut raw_value = serde_json::to_value(minimal_document(doc_id)).unwrap();
+        raw_value["zz_top"] = serde_json::json!(1);
+        let raw = raw_value.to_string();
+        let doc: ReportDocument = raw.parse().unwrap();
+        Mock::given(method("PUT"))
+            .and(wpath(format!("/reports/{doc_id}")))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .set_body_string(serde_json::to_string(&doc).unwrap())
+                    .insert_header("etag", "\"fresh\""),
+            )
+            .mount(&server)
+            .await;
+
+        let (mut session, _buf) = session_with_hosts(doc_id, &["h1"], "ok");
+        let _tmp = set_bare_report_wd(&mut session);
+        let base = session.metadata_mut().base_mut();
+        base.document = Some(doc);
+        base.document_etag = Some("\"x\"".to_owned());
+        base.adopt_unmodelled(&raw);
+        base.schema_additions = vec!["/properties/zz_top: added to live as optional".to_owned()];
+
+        let client = teregen_v2_client(&server, store_file);
+        commit_document(&mut session, &client).await.unwrap();
+
+        let body = document_put_body(&server, doc_id).await;
+        assert_eq!(body.pointer("/zz_top"), Some(&serde_json::json!(1)));
+    }
+
+    /// An unreadable document with an unchecked schema refuses: additive
+    /// drift cannot be ruled out when the live schema could not be read.
+    /// Mutation caught: the gate keying off `schema_additions` only.
+    #[tokio::test]
+    async fn unreadable_document_with_an_unchecked_schema_sends_nothing() {
+        let server = MockServer::start().await;
+        let (_dir, store_file) = store_path();
+        let doc_id = "SUSE:Maintenance:1:1";
+        let (mut session, _buf) = session_with_hosts(doc_id, &["h1"], "ok");
+        let _tmp = set_bare_report_wd(&mut session);
+        let base = session.metadata_mut().base_mut();
+        base.document = Some(minimal_document(doc_id));
+        base.document_etag = Some("\"x\"".to_owned());
+        base.document_unmodelled = Unmodelled::Unreadable;
+        base.schema_unchecked = true;
+        Mock::given(method("PUT"))
+            .and(wpath(format!("/reports/{doc_id}")))
+            .respond_with(ResponseTemplate::new(202))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = teregen_v2_client(&server, store_file);
+        let err = commit_document(&mut session, &client).await.unwrap_err();
+
+        assert!(
+            matches!(&err, CommandError::Other(m)
+                if m == "teregen's report schema adds properties this mtui does not model, and the loaded document could not be read whole to keep them; upgrade mtui before writing"),
+            "{err:?}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Additive drift with a document that could not be read whole refuses:
+    /// the added keys cannot be carried. Mutation caught: the gate removed
+    /// (the PUT goes out without the keys).
+    #[tokio::test]
+    async fn additive_drift_with_an_unreadable_document_sends_nothing() {
+        let server = MockServer::start().await;
+        let (_dir, store_file) = store_path();
+        let doc_id = "SUSE:Maintenance:1:1";
+        let (mut session, _buf) = session_with_hosts(doc_id, &["h1"], "ok");
+        let _tmp = set_bare_report_wd(&mut session);
+        let base = session.metadata_mut().base_mut();
+        base.document = Some(minimal_document(doc_id));
+        base.document_etag = Some("\"x\"".to_owned());
+        base.document_unmodelled = Unmodelled::Unreadable;
+        base.schema_additions = vec!["/properties/zz_top: added to live as optional".to_owned()];
+        Mock::given(method("PUT"))
+            .and(wpath(format!("/reports/{doc_id}")))
+            .respond_with(ResponseTemplate::new(202))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = teregen_v2_client(&server, store_file);
+        let err = commit_document(&mut session, &client).await.unwrap_err();
+
+        assert!(
+            matches!(&err, CommandError::Other(m)
+                if m == "teregen's report schema adds properties this mtui does not model, and the loaded document could not be read whole to keep them; upgrade mtui before writing"),
+            "{err:?}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
