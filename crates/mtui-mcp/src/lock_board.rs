@@ -127,7 +127,10 @@ impl Phase {
 
 struct Claim {
     caller: Caller,
-    rrid: Option<String>,
+    /// The templates whose locks it waits for or holds.
+    rrids: Vec<String>,
+    /// The templates whose locks it holds while it waits for `rrids`.
+    taken: Vec<String>,
     /// `None` until the request is resolved.
     gate: Option<GateMode>,
     phase: Phase,
@@ -166,7 +169,18 @@ impl Claim {
 
     /// Holds the registry gate (shared or exclusive).
     fn holds_gate(&self) -> bool {
-        matches!(self.phase, Phase::WaitingSession | Phase::Holding)
+        self.gate.is_some() && matches!(self.phase, Phase::WaitingSession | Phase::Holding)
+    }
+
+    /// Waits for or holds `rrid`'s template lock.
+    fn names(&self, rrid: Option<&str>) -> bool {
+        self.rrids.iter().any(|r| Some(r.as_str()) == rrid)
+    }
+
+    /// Holds `rrid`'s template lock.
+    fn holds_template_of(&self, rrid: Option<&str>) -> bool {
+        (self.holds_template() && self.names(rrid))
+            || self.taken.iter().any(|r| Some(r.as_str()) == rrid)
     }
 
     fn describe(&self, now: Instant) -> String {
@@ -176,8 +190,9 @@ impl Claim {
             one_line(&self.caller.tool, Some(NAME_LIMIT))
         };
         let mut extra = Vec::new();
-        if let Some(rrid) = &self.rrid {
-            extra.push(one_line(rrid, Some(NAME_LIMIT)));
+        if !self.taken.is_empty() || !self.rrids.is_empty() {
+            let names = [self.taken.as_slice(), &self.rrids].concat().join(", ");
+            extra.push(one_line(&names, Some(NAME_LIMIT)));
         }
         if let Some(job) = &self.caller.job {
             extra.push(format!("job {}", one_line(job, Some(NAME_LIMIT))));
@@ -217,7 +232,8 @@ impl LockBoard {
             id,
             Claim {
                 caller,
-                rrid: None,
+                rrids: Vec::new(),
+                taken: Vec::new(),
                 gate: None,
                 phase: Phase::WaitingResolve,
                 started: Instant::now(),
@@ -240,15 +256,26 @@ impl LockBoard {
         Value::Array(
             claims
                 .values()
-                .map(|c| {
-                    json!({
-                        "tool": one_line(&c.caller.tool, Some(NAME_LIMIT)),
-                        "rrid": c.rrid.as_deref().map(|r| one_line(r, Some(NAME_LIMIT))),
-                        "job": c.caller.job,
-                        "gate": c.gate.map(GateMode::as_str),
-                        "state": c.phase.as_str(),
-                        "started_ms": c.started_ms,
-                        "elapsed_s": now.saturating_duration_since(c.started).as_secs(),
+                .flat_map(|c| {
+                    let taken = c.taken.iter().map(|r| (Some(r.as_str()), Phase::Holding));
+                    let rrids: Vec<(Option<&str>, Phase)> = if c.rrids.is_empty() {
+                        vec![(None, c.phase)]
+                    } else {
+                        c.rrids
+                            .iter()
+                            .map(|r| (Some(r.as_str()), c.phase))
+                            .collect()
+                    };
+                    taken.chain(rrids).map(move |(rrid, phase)| {
+                        json!({
+                            "tool": one_line(&c.caller.tool, Some(NAME_LIMIT)),
+                            "rrid": rrid.map(|r| one_line(r, Some(NAME_LIMIT))),
+                            "job": c.caller.job,
+                            "gate": c.gate.map(GateMode::as_str),
+                            "state": phase.as_str(),
+                            "started_ms": c.started_ms,
+                            "elapsed_s": now.saturating_duration_since(c.started).as_secs(),
+                        })
                     })
                 })
                 .collect(),
@@ -266,7 +293,7 @@ impl LockBoard {
                 .map(|c| {
                     json!({
                         "tool": one_line(&c.caller.tool, Some(NAME_LIMIT)),
-                        "rrid": c.rrid.as_deref().map(|r| one_line(r, Some(NAME_LIMIT))),
+                        "rrid": c.rrids.first().map(|r| one_line(r, Some(NAME_LIMIT))),
                         "job": c.caller.job.as_deref().map(|j| one_line(j, Some(NAME_LIMIT))),
                         "waited_s": now.saturating_duration_since(c.started).as_secs(),
                     })
@@ -303,7 +330,7 @@ impl LockBoard {
         }
         self.describe_holding(own, |c| {
             if phase == Phase::WaitingTemplate {
-                c.holds_template() && c.rrid.as_deref() == rrid
+                c.holds_template_of(rrid)
             } else {
                 c.holds_gate()
             }
@@ -329,9 +356,7 @@ impl LockBoard {
     /// The calls other than claim `own` holding `rrid`'s template lock, or
     /// `None` when the board knows of none.
     pub(crate) fn template_holders(&self, rrid: &str, own: Option<u64>) -> Option<String> {
-        self.describe_holding(own.unwrap_or(u64::MAX), |c| {
-            c.holds_template() && c.rrid.as_deref() == Some(rrid)
-        })
+        self.describe_holding(own.unwrap_or(u64::MAX), |c| c.holds_template_of(Some(rrid)))
     }
 
     /// The claims other than `own` that `keep` selects, described and
@@ -412,22 +437,39 @@ impl Ticket {
             }
             if phase == Phase::WaitingResolve {
                 c.gate = None;
-                c.rrid = None;
+                c.rrids.clear();
+                c.taken.clear();
             }
         });
     }
 
     /// Records the request as resolved to `gate`, plus `rrid`'s lock when
-    /// given, waiting for the first of them.
+    /// given, waiting for the first of them and holding no template lock.
     pub(crate) fn retarget(&self, rrid: Option<&str>, gate: GateMode) {
         self.board.with(self.id, |c| {
-            c.rrid = rrid.map(str::to_owned);
+            c.rrids = rrid.map(str::to_owned).into_iter().collect();
+            c.taken.clear();
             c.gate = Some(gate);
             c.phase = if rrid.is_some() {
                 Phase::WaitingTemplate
             } else {
                 Phase::WaitingGate
             };
+        });
+    }
+
+    /// Records the request as waiting for `rrid`'s template lock while it
+    /// holds `taken`'s.
+    pub(crate) fn wait_holding(&self, taken: &[String], rrid: &str) {
+        self.retarget(Some(rrid), GateMode::Shared);
+        self.board.with(self.id, |c| taken.clone_into(&mut c.taken));
+    }
+
+    /// Records the request as holding every one of `rrids`' template locks.
+    pub(crate) fn hold_templates(&self, rrids: &[String]) {
+        self.board.with(self.id, |c| {
+            rrids.clone_into(&mut c.rrids);
+            c.taken.clear();
         });
     }
 
@@ -442,7 +484,9 @@ impl Ticket {
         }
         let (waiter, rrid) = self
             .board
-            .with(self.id, |c| (c.describe(Instant::now()), c.rrid.clone()))
+            .with(self.id, |c| {
+                (c.describe(Instant::now()), c.rrids.first().cloned())
+            })
             .unwrap_or_default();
         let what = match phase {
             Phase::WaitingTemplate => "its template's lock",
@@ -459,7 +503,10 @@ impl Ticket {
 
     /// The holders this request waits behind, for a refusal.
     pub(crate) fn holders(&self, phase: Phase) -> String {
-        let rrid = self.board.with(self.id, |c| c.rrid.clone()).flatten();
+        let rrid = self
+            .board
+            .with(self.id, |c| c.rrids.first().cloned())
+            .flatten();
         self.board.holders(self.id, phase, rrid.as_deref())
     }
 }
@@ -784,6 +831,55 @@ mod tests {
             }
             drop(held);
         }
+    }
+
+    /// A call holding several templates' locks is listed once per template
+    /// and named as a holder of each; back to waiting on one, it holds none.
+    /// Kills: the view or `template_holders` reading only the first RRID,
+    /// and the held set kept while it waits again.
+    #[test]
+    fn a_hold_on_several_templates_is_listed_and_found_under_each() {
+        let board = LockBoard::default();
+        let t = board.open(Caller::tool("list_hosts"), Some("A"), GateMode::Shared);
+        t.hold_templates(&["A".to_owned(), "B".to_owned()]);
+        t.advance(Phase::Holding);
+        let view = board.view();
+        let rows: Vec<_> = view
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|r| (r["tool"].clone(), r["rrid"].clone()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (json!("list_hosts"), json!("A")),
+                (json!("list_hosts"), json!("B"))
+            ],
+            "{view}"
+        );
+        let b = board.template_holders("B", None).expect("it holds B");
+        assert!(b.starts_with("list_hosts (A, B, holding"), "{b}");
+
+        t.retarget(Some("B"), GateMode::Shared);
+        t.advance(Phase::WaitingTemplate);
+        assert_eq!(board.template_holders("A", None), None);
+        assert_eq!(board.template_holders("B", None), None);
+    }
+
+    /// A call that took no gate holds none, even once it is running. Kills:
+    /// `holds_gate` reading the phase alone.
+    #[test]
+    fn an_ungated_holder_holds_no_gate() {
+        let board = LockBoard::default();
+        let t = board.open_resolving(Caller {
+            tool: "run".to_owned(),
+            job: Some("3".to_owned()),
+            ..Default::default()
+        });
+        t.advance(Phase::Holding);
+        assert_eq!(board.job_holders(u64::MAX), None);
+        assert_eq!(board.gate_holders(), None);
     }
 
     #[test]
