@@ -1323,6 +1323,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- Rollback checks use recorded start times to order quoted blocks across log
+  restarts. Blocks without timestamps use entry ordering when all are
+  unstamped, and mixed timestamps produce a warning.
+
 - Document-backed report links in `list_metadata`, `commit`, and OBS
   approve/decline comments use the document viewer; legacy report links and PI
   review comments retain their respective text-log views. Testreport and Build

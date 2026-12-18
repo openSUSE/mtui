@@ -92,29 +92,41 @@ pub(super) fn rollback_rules(
             .iter()
             .filter(|(b, _)| same_host(&b.host, host))
             .collect();
-        mine.sort_by_key(|(b, _)| b.entry);
+        let stamped = mine.iter().filter(|(b, _)| started(b).is_some()).count();
+        if stamped > 0 && stamped < mine.len() {
+            out.push(Finding::new(
+                FindingCode::LogUnverified,
+                format!("/testing/install/checks/{index}"),
+                format!(
+                    "{host}: rollback cannot be checked because only some quoted blocks have \
+                     start times; quote the blocks with their timestamps"
+                ),
+            ));
+            continue;
+        }
+        if stamped > 0 {
+            mine.sort_by_key(|(b, _)| (started(b), b.entry));
+        } else {
+            mine.sort_by_key(|(b, _)| b.entry);
+        }
         let torn_down = |class| mine.iter().any(|(_, c)| *c == Some(class));
         if !torn_down(Class::Rollback) || !torn_down(Class::Cleanup) {
             continue;
         }
         // A repository removal changes no installed package.
-        let Some(boundary) = mine
-            .iter()
-            .filter(|(b, c)| {
-                *c == Some(Class::Rollback)
-                    || simple_commands(b.command())
-                        .iter()
-                        .any(|w| removes_packages(w))
-            })
-            .map(|(b, _)| b.entry)
-            .max()
-        else {
+        let Some(boundary_index) = mine.iter().rposition(|(b, c)| {
+            *c == Some(Class::Rollback)
+                || simple_commands(b.command())
+                    .iter()
+                    .any(|w| removes_packages(w))
+        }) else {
             continue;
         };
+        let boundary = mine[boundary_index].0.entry;
         let updates: BTreeMap<&str, Vec<&str>> =
             owed.iter().map(|(n, o)| (*n, o.updates.clone())).collect();
         let mut shown: BTreeMap<&str, (usize, Vec<Answer>)> = BTreeMap::new();
-        for (block, _) in mine.iter().filter(|(b, _)| b.entry > boundary) {
+        for (block, _) in mine.iter().skip(boundary_index + 1) {
             for (name, answers) in answers(block, &updates) {
                 shown.insert(name, (block.entry, answers));
             }
@@ -163,6 +175,22 @@ pub(super) fn rollback_rules(
             ));
         }
     }
+}
+
+/// The UTC start time in a block's footer, when recorded.
+fn started(block: &QuotedBlock) -> Option<chrono::DateTime<chrono::Utc>> {
+    let footer = block.body.lines().next_back()?;
+    if !(footer.starts_with("[exit code ") || footer.starts_with("[no exit code recorded")) {
+        return None;
+    }
+    let stamp = footer
+        .split_once(", started ")?
+        .1
+        .split([',', ']'])
+        .next()?;
+    chrono::DateTime::parse_from_rfc3339(stamp)
+        .ok()
+        .map(|t| t.to_utc())
 }
 
 /// `v`, a `version-release` perhaps ending in an architecture, for rpm's
@@ -320,6 +348,67 @@ mod tests {
 
     fn incomplete() -> Vec<(FindingCode, String)> {
         vec![(FindingCode::RollbackIncomplete, ROW.to_owned())]
+    }
+
+    #[test]
+    fn a_query_after_a_restart_follows_the_previous_sessions_cleanup() {
+        fn stamped(block: String, at: &str) -> String {
+            block.replace("runtime 1 s]", &format!("runtime 1 s, started {at}]"))
+        }
+        let v = quoting(&[
+            stamped(rollback(40), "2026-12-12T10:00:00.000Z"),
+            stamped(cleanup(41), "2026-12-12T10:01:00.000Z"),
+            stamped(
+                rpm_q(1, "examplepkg-1.2.2-1.1.x86_64\n"),
+                "2026-12-12T10:02:00.000Z",
+            ),
+            stamped(health(2), "2026-12-12T10:03:00.000Z"),
+        ]);
+        let findings = codes(&v);
+        assert!(!findings.iter().any(|(code, _)| matches!(
+            code,
+            FindingCode::RollbackIncomplete | FindingCode::RollbackUnshown
+        )));
+    }
+
+    #[test]
+    fn a_query_before_a_restart_does_not_show_the_later_rollback() {
+        fn stamped(block: String, at: &str) -> String {
+            block.replace("runtime 1 s]", &format!("runtime 1 s, started {at}]"))
+        }
+        let v = quoting(&[
+            stamped(
+                rpm_q(40, "examplepkg-1.2.2-1.1.x86_64\n"),
+                "2026-12-12T10:00:00.000Z",
+            ),
+            stamped(rollback(1), "2026-12-12T10:01:00.000Z"),
+            stamped(cleanup(2), "2026-12-12T10:02:00.000Z"),
+            stamped(health(3), "2026-12-12T10:03:00.000Z"),
+        ]);
+        let findings: Vec<_> = codes(&v)
+            .into_iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    FindingCode::RollbackIncomplete | FindingCode::RollbackUnshown
+                )
+            })
+            .collect();
+        assert_eq!(findings, unshown());
+    }
+
+    #[test]
+    fn mixed_timestamps_leave_rollback_unverified() {
+        let v = quoting(&[
+            rollback(3).replace(
+                "runtime 1 s]",
+                "runtime 1 s, started 2026-12-12T10:00:00.000Z]",
+            ),
+            cleanup(4),
+            rpm_q(5, "examplepkg-1.2.3-1.1.x86_64\n"),
+            health(6),
+        ]);
+        assert_eq!(codes(&v), [(FindingCode::LogUnverified, ROW.to_owned())]);
     }
 
     fn unshown() -> Vec<(FindingCode, String)> {
