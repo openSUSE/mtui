@@ -4,6 +4,8 @@
 use std::io::{BufRead, BufReader, Cursor};
 use std::path::{Path, PathBuf};
 
+use mtui_types::sanitize::{POINTER_LIMIT, QUOTE_LIMIT, one_line};
+
 use crate::session::McpCommandError;
 
 fn refuse(msg: impl Into<String>) -> McpCommandError {
@@ -27,7 +29,12 @@ pub(crate) fn safe_template_file(base: &Path, relpath: &str) -> Result<PathBuf, 
     let joined = base_resolved.join(relpath);
     // Normalise `.`/`..` lexically so a not-yet-existing file still resolves.
     let target = normalize(&joined);
-    let escape = || refuse(format!("path {relpath:?} escapes the testreport directory"));
+    let escape = || {
+        refuse(format!(
+            "path {:?} escapes the testreport directory",
+            one_line(relpath, Some(QUOTE_LIMIT))
+        ))
+    };
     if target != base_resolved && !target.starts_with(&base_resolved) {
         return Err(escape());
     }
@@ -121,10 +128,18 @@ pub(crate) fn stream_read(
     max_bytes: usize,
     window: Option<(usize, Option<usize>)>,
 ) -> Result<(StreamRead, PathBuf), McpCommandError> {
-    let file = std::fs::File::open(path)
-        .map_err(|e| refuse(format!("failed to read {}: {e}", path.display())))?;
-    let read = stream_read_from(BufReader::new(file), max_bytes, window)
-        .map_err(|e| refuse(format!("failed to read {}: {e}", path.display())))?;
+    let file = std::fs::File::open(path).map_err(|e| {
+        refuse(format!(
+            "failed to read {}: {e}",
+            one_line(&path.display().to_string(), Some(POINTER_LIMIT))
+        ))
+    })?;
+    let read = stream_read_from(BufReader::new(file), max_bytes, window).map_err(|e| {
+        refuse(format!(
+            "failed to read {}: {e}",
+            one_line(&path.display().to_string(), Some(POINTER_LIMIT))
+        ))
+    })?;
     Ok((
         read,
         path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
@@ -365,9 +380,12 @@ pub(crate) fn resolve_local(
 ) -> Result<(LocalLookup, String), McpCommandError> {
     let target = safe_template_file(base, rel)?;
     let base_canon = base.canonicalize().unwrap_or_else(|_| base.to_path_buf());
-    let relative = target
-        .strip_prefix(&base_canon)
-        .map_err(|_| refuse(format!("path {rel:?} escapes the testreport directory")))?;
+    let relative = target.strip_prefix(&base_canon).map_err(|_| {
+        refuse(format!(
+            "path {:?} escapes the testreport directory",
+            one_line(rel, Some(QUOTE_LIMIT))
+        ))
+    })?;
     let parts: Vec<&str> = relative
         .components()
         .map(|c| c.as_os_str().to_str().unwrap_or_default())
@@ -379,7 +397,8 @@ pub(crate) fn resolve_local(
     };
     if !allowed {
         return Err(refuse(format!(
-            "{rel:?} is not a report file; readable: {}, {CHECKERS_LOG}",
+            "{:?} is not a report file; readable: {}, {CHECKERS_LOG}",
+            one_line(rel, Some(QUOTE_LIMIT)),
             dir_roots(install_logs).map(|r| format!("{r}/")).join(", ")
         )));
     }
@@ -396,6 +415,16 @@ pub(crate) fn resolve_local(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_read_quotes_the_path_clean_and_cut() {
+        let path = PathBuf::from(crate::testkit::hostile_text());
+        let Err(err) = stream_read(&path, 10, None) else {
+            panic!("no such file");
+        };
+        assert!(err.stderr.starts_with("failed to read a"), "{}", err.stderr);
+        crate::testkit::assert_cleaned_and_bounded(&err.stderr);
+    }
 
     #[test]
     fn safe_template_file_allows_nested_and_blocks_escape() {
