@@ -249,7 +249,7 @@ fn reassigned_to(group: &str, user: &str) -> String {
 fn approving(user: &str) -> String {
     format!(
         "[oscqam] Approving SUSE:Maintenance:1:56789 for {user}. Testreport: \
-         https://qam.suse.de/reports/SUSE:Maintenance:1:56789/log"
+         https://qam.suse.de/reports/SUSE:Maintenance:1:56789/report"
     )
 }
 
@@ -1174,6 +1174,45 @@ async fn approve_user_path_prefixed() {
     assert_eq!(query_val(&q, "by_user"), Some(USER));
     let body = last_post_body(&api, "/request/56789").await;
     assert!(body.starts_with("[oscqam] "), "{body}");
+    assert!(
+        body.contains("https://qam.suse.de/reports/SUSE:Maintenance:1:56789/report"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn approve_pi_comment_keeps_the_legacy_log_url() {
+    let api = MockServer::start().await;
+    let teregen = MockServer::start().await;
+    let reviews = group_review(
+        "qam-sle",
+        "accepted",
+        &[(USER, "2020-01-01T00:00:00", ACCEPT)],
+    );
+    Mock::given(method("GET"))
+        .and(path("/request/70000"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(request_xml("review", &reviews)))
+        .mount(&api)
+        .await;
+    mount_post_request(&api, "70000").await;
+
+    qam::approve(
+        &client_for(&api),
+        &v2_for(&teregen),
+        "https://qam.suse.de/reports",
+        &pi_rrid(),
+        USER,
+        &[],
+    )
+    .await
+    .unwrap();
+
+    let body = last_post_body(&api, "/request/70000").await;
+    assert!(
+        body.contains("https://qam.suse.de/reports/SUSE:PI:1.1:70000/log"),
+        "{body}"
+    );
+    assert!(teregen.received_requests().await.unwrap().is_empty());
 }
 
 /// The verdict is read fresh from the server on every call: one unconditional
@@ -1397,6 +1436,10 @@ async fn reject_writes_reason_and_declines() {
     assert_eq!(query_val(&q, "newstate"), Some("declined"));
     let decline_body = last_post_body(&api, "/request/56789").await;
     assert!(decline_body.starts_with("[oscqam] "), "{decline_body}");
+    assert!(
+        decline_body.contains("http://unused/SUSE:Maintenance:1:56789/report"),
+        "{decline_body}"
+    );
     // The reviewer's -M message is not part of the decline comment.
     assert!(!decline_body.contains("some message"), "{decline_body}");
 }
@@ -1604,6 +1647,11 @@ async fn reject_pi_skips_attribute_and_document() {
     // Only request GET + decline POST; no document, no attribute calls.
     assert_eq!(api.received_requests().await.unwrap().len(), 2);
     assert!(teregen.received_requests().await.unwrap().is_empty());
+    let body = last_post_body(&api, "/request/70000").await;
+    assert!(
+        body.contains("http://unused/SUSE:PI:1.1:70000/log"),
+        "{body}"
+    );
 }
 
 #[tokio::test]
