@@ -230,9 +230,12 @@ mod rollback_scope {
 /// nothing, or only on hosts that completed, which it names (see
 /// [`UpdateError::completed`]). The rollback is best-effort and *can* fail
 /// ([`perform_downgrade_for`] raises when a host's version probe never
-/// answered); the call site logs that at WARN and re-surfaces the original
-/// update error, so a failed rollback can never bury the failure it was
-/// repairing.
+/// answered, or when the removal guard refuses a host); the call site logs that
+/// at WARN and re-surfaces the original update error, so a failed rollback can
+/// never bury the failure it was repairing. Unless `options.allow_removal`, the
+/// rollback runs the removal guard like `downgrade`: a refused host is not
+/// rolled back and is named, with its reason, in the failed-rollback
+/// degradation.
 pub async fn perform_update_with_rollback(
     report: &dyn SetRepo,
     rrid: Option<&RequestReviewID>,
@@ -283,8 +286,8 @@ pub async fn perform_update_with_rollback(
             packages,
             Some(&id),
             Some(after_patch),
-            // Never guarded: it undoes a half-applied update.
-            true,
+            // Guarded like `downgrade`; a refused host stays on the update.
+            options.allow_removal,
             diagnostics,
         )
         .await
@@ -2112,7 +2115,8 @@ async fn reset_default_snapshot<'a>(
 /// snapshot. `rollback` is `Some` only for that rollback. Under
 /// [`AfterPatch::NotRebooted`], a host whose removal succeeded and only the
 /// refresh failed, and whose reset worked, goes to the verdict like a
-/// downgraded host; every other such host is named as not downgraded.
+/// downgraded host; every other such host is named as not downgraded. Under it,
+/// a transactional host whose downgrade command fails gets the reset too.
 #[allow(clippy::too_many_arguments)]
 async fn perform_downgrade_for(
     targets: &mut HostsGroup,
@@ -2383,14 +2387,25 @@ async fn downgrade_body(
         // downgrade's own and the host must not reboot into the failed
         // transaction. Pushed as a failure too (a skipped reboot behind `Ok`
         // would be silent) unless the check already named the host.
+        let mut command_failed = BTreeSet::new();
         for hostname in combined.keys().filter(|h| transactional_hosts.contains(*h)) {
             let exit = targets.get(hostname).and_then(mtui_hosts::Target::lastexit);
             if exit.is_some_and(|c| c != 0) && failed_downgrade.insert(hostname.clone()) {
-                failures.push(UpdateError::new(
-                    "downgrade command failed",
-                    hostname.clone(),
-                ));
+                command_failed.insert(hostname.clone());
             }
+        }
+        // Unrebooted, the failed update's snapshot is still the default.
+        let reset = if matches!(rollback, Some(AfterPatch::NotRebooted)) {
+            reset_default_snapshot(targets, &command_failed).await
+        } else {
+            BTreeMap::new()
+        };
+        for hostname in command_failed {
+            let clause = reset.get(&hostname).map(|o| o.clause()).unwrap_or_default();
+            failures.push(UpdateError::new(
+                format!("downgrade command failed{clause}"),
+                hostname,
+            ));
         }
     }
 
@@ -2699,10 +2714,9 @@ pub(crate) fn parse_downgrade_versions(output: &str) -> HashMap<String, String> 
 /// testing prepare after the update. Unless `options.allow_removal`, both
 /// prepares run the removal guard: a host the initial one refuses is excluded
 /// from the patch (see [`UpdateFailure::Excluded`]), one the newpackage one
-/// refuses is a warning. The rollback is never guarded. A cancel collected
-/// after a host failure is reported as that failure. `diagnostics` collects the
-/// update check's recognised-but-non-fatal output sections for the command
-/// layer.
+/// refuses is a warning. A cancel collected after a host failure is reported as
+/// that failure. `diagnostics` collects the update check's
+/// recognised-but-non-fatal output sections for the command layer.
 ///
 /// A run that excluded hosts but patched the rest fails with
 /// [`UpdateFailure::Excluded`] or [`UpdateFailure::RepoAdd`], whose error lists
@@ -7223,7 +7237,7 @@ mod tests {
         report
             .perform_update(
                 &mut group,
-                UpdateOptions::default().noprepare(),
+                UpdateOptions::default().noprepare().allow_removal(),
                 &mut Vec::new(),
             )
             .await
@@ -7253,7 +7267,7 @@ mod tests {
         report
             .perform_update(
                 &mut group,
-                UpdateOptions::default().noprepare(),
+                UpdateOptions::default().noprepare().allow_removal(),
                 &mut Vec::new(),
             )
             .await
@@ -17876,41 +17890,129 @@ mod tests {
         assert!(was_patched(&h2), "{:?}", h2.commands());
     }
 
-    /// The rollback of a failed transactional update downgrades without a dry
-    /// run: it repairs the update, which no guard may strand half-applied.
-    #[tokio::test]
-    async fn a_transactional_rollback_runs_no_dry_run() {
+    /// A failed `update --noprepare` on one transactional host whose rollback
+    /// chain-base check answers `base`, whose rollback dry run answers
+    /// `dry_run`, and which answers each of `answers`.
+    async fn transactional_rollback(
+        base: &str,
+        dry_run: &str,
+        answers: &[(&str, &str, i16)],
+    ) -> (UpdateError, Vec<Diagnostic>, MockConnection) {
         let report = transactional_report();
-        let base = chain_base_output(true);
-        let clean = dry_run_removing(&[]);
         let patch = slmicro_patch_command();
-        let (t, h) = transactional_host(
-            "h1",
-            TRANSACTIONAL_PRODUCTS[0],
-            "pkg-a = 1.0-1\n",
-            &[
-                (CHAIN_BASE_PROBE, &base, 0),
-                (TRANSACTIONAL_PREPARE_PROBE, &clean, 0),
-                (&patch, "", 1),
-            ],
-        );
+        let probe = transactional_downgrade_probe();
+        let mut all = vec![
+            (CHAIN_BASE_PROBE, base, 0),
+            (probe.as_str(), dry_run, 0),
+            (patch.as_str(), "", 1),
+        ];
+        all.extend_from_slice(answers);
+        let (t, h) = transactional_host("h1", TRANSACTIONAL_PRODUCTS[0], "pkg-a = 1.0-1\n", &all);
         let mut group = HostsGroup::new(vec![t], false);
-
-        report
-            .perform_update(&mut group, UpdateOptions::default(), &mut Vec::new())
+        let mut diagnostics = Vec::new();
+        let err = report
+            .perform_update(
+                &mut group,
+                UpdateOptions::default().noprepare(),
+                &mut diagnostics,
+            )
             .await
             .expect_err("the patch failed its check");
+        (err, diagnostics, h)
+    }
+
+    /// Mutations caught: the rollback skipping the guard (no chain-base check,
+    /// a forced downgrade), or an unchecked host not rolled back or not rebooted.
+    #[tokio::test]
+    async fn a_transactional_rollback_off_its_chain_base_runs_unchecked_and_unforced() {
+        let removes = dry_run_removing(&["docker"]);
+        let (_, diagnostics, h) =
+            transactional_rollback(&chain_base_output(false), &removes, &[]).await;
 
         let cmds = h.commands();
+        assert!(ran(&h, CHAIN_BASE_PROBE), "{cmds:?}");
+        assert!(!ran(&h, &transactional_downgrade_probe()), "{cmds:?}");
+        assert!(ran(&h, &transactional_downgrade(false)), "{cmds:?}");
+        assert!(!ran(&h, TRANSACTIONAL_ROLLBACK), "{cmds:?}");
+        assert!(rebooted(&h), "{:?}", h.fired_commands());
+        let named = degradations(&diagnostics);
+        assert!(named.contains(&DEFAULT_DIFFERS), "{named:?}");
         assert!(
-            cmds.contains(&transactional_downgrade(true)),
-            "the rollback ran: {cmds:?}"
+            !named.iter().any(|d| d.contains("automatic rollback")),
+            "{named:?}"
         );
-        assert!(!cmds.contains(&transactional_downgrade_probe()), "{cmds:?}");
-        assert_eq!(
-            cmds.iter().filter(|c| *c == CHAIN_BASE_PROBE).count(),
-            1,
-            "only the prepare's: {cmds:?}"
+    }
+
+    /// Mutations caught: a transactional rollback sent although its dry run
+    /// removes a package outside the update, or the refused host rebooted.
+    #[tokio::test]
+    async fn a_transactional_rollback_refused_by_its_dry_run_is_not_sent_or_rebooted() {
+        let removes = dry_run_removing(&["docker"]);
+        let (_, diagnostics, h) =
+            transactional_rollback(&chain_base_output(true), &removes, &[]).await;
+
+        let cmds = h.commands();
+        assert!(ran(&h, &transactional_downgrade_probe()), "{cmds:?}");
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| c.starts_with("transactional-update") && c.contains("--oldpackage")),
+            "{cmds:?}"
+        );
+        assert!(!rebooted(&h), "{:?}", h.fired_commands());
+        assert!(
+            degradations(&diagnostics)
+                .iter()
+                .any(|d| d.contains("automatic rollback also failed") && d.contains("docker")),
+            "{diagnostics:?}"
+        );
+    }
+
+    /// Mutations caught: a failed unforced rollback transaction leaving the
+    /// failed update as the default snapshot (no reset), the host rebooted
+    /// into it, or the host left out of the degradation.
+    #[tokio::test]
+    async fn a_failed_transactional_rollback_resets_the_default_snapshot() {
+        let removes = dry_run_removing(&["docker"]);
+        let downgrade = transactional_downgrade(false);
+        let (_, diagnostics, h) = transactional_rollback(
+            &chain_base_output(false),
+            &removes,
+            &[(downgrade.as_str(), "", 1)],
+        )
+        .await;
+
+        let cmds = h.commands();
+        let sent = cmds.iter().position(|c| *c == downgrade);
+        let reset = cmds.iter().position(|c| c == TRANSACTIONAL_ROLLBACK);
+        assert!(sent.is_some() && reset > sent, "{cmds:?}");
+        assert!(!rebooted(&h), "{:?}", h.fired_commands());
+        assert!(
+            degradations(&diagnostics).iter().any(|d| d
+                .contains("automatic rollback also failed (h1: downgrade command failed: staged snapshot dropped)")),
+            "{diagnostics:?}"
+        );
+    }
+
+    /// Mutations caught: a failed reset after a failed rollback transaction
+    /// not saying that the failed update could still be activated.
+    #[tokio::test]
+    async fn a_failed_reset_after_a_failed_transactional_rollback_is_named() {
+        let removes = dry_run_removing(&["docker"]);
+        let downgrade = transactional_downgrade(false);
+        let (_, diagnostics, h) = transactional_rollback(
+            &chain_base_output(false),
+            &removes,
+            &[(downgrade.as_str(), "", 1), (TRANSACTIONAL_ROLLBACK, "", 1)],
+        )
+        .await;
+
+        assert!(ran(&h, TRANSACTIONAL_ROLLBACK), "{:?}", h.commands());
+        assert!(!rebooted(&h), "{:?}", h.fired_commands());
+        assert!(
+            degradations(&diagnostics).iter().any(|d| d.contains("h1")
+                && d.contains("a staged snapshot could remain, and a reboot could activate it")),
+            "{diagnostics:?}"
         );
     }
 
@@ -18874,42 +18976,129 @@ mod tests {
         assert!(was_patched(&h), "{:?}", h.commands());
     }
 
-    /// The rollback undoes a half-applied update, so the guard never stands in
-    /// its way, even when the update itself was guarded.
-    #[tokio::test]
-    async fn the_rollback_of_a_guarded_update_is_never_refused() {
+    /// Two SLES hosts whose `update --noprepare` fails h1's patch check (exit
+    /// `104`) and passes h2's, and whose rollback dry run removes `h1_removes`
+    /// on h1 and nothing on h2. Returns the update's error and diagnostics.
+    async fn rollback_after_h1s_failed_patch(
+        h1_removes: &[&str],
+        options: UpdateOptions,
+    ) -> (UpdateError, Vec<Diagnostic>, MockConnection, MockConnection) {
         let report = report_with_rrid();
         let packages = report.get_package_list();
         let patch = zypper_patch_command(&packages);
-        // Any other dry run answers the version line, which the guard cannot read.
-        let conn = MockConnection::new("h1")
-            .with_default(CommandLog::new("", "pkg-a = 1.0-1\n", "", 0, 0))
-            .with_response(
-                PREPARE_PROBE,
-                CommandLog::new(PREPARE_PROBE, dry_run_removing(&[]), "", 0, 0),
+        let probe = rollback_dry_run();
+        let host = |name: &str, patch_exit: i16, removes: &[&str]| {
+            sles15_on(
+                name,
+                MockConnection::new(name)
+                    .with_default(CommandLog::new("", "pkg-a = 1.0-1\n", "", 0, 0))
+                    .with_response(
+                        patch.clone(),
+                        CommandLog::new(patch.clone(), "", "", patch_exit, 0),
+                    )
+                    .with_response(
+                        probe.clone(),
+                        CommandLog::new(probe.clone(), dry_run_removing(removes), "", 0, 0),
+                    ),
             )
-            .with_response(patch.clone(), CommandLog::new(patch, "", "", 104, 0));
-        let (t, h) = sles15_on("h1", conn);
-        let mut group = HostsGroup::new(vec![t], false);
-
-        report
-            .perform_update(&mut group, UpdateOptions::default(), &mut Vec::new())
+        };
+        let (t1, h1) = host("h1", 104, h1_removes);
+        let (t2, h2) = host("h2", 0, &[]);
+        let mut group = HostsGroup::new(vec![t1, t2], false);
+        let mut diagnostics = Vec::new();
+        let err = report
+            .perform_update(&mut group, options.noprepare(), &mut diagnostics)
             .await
             .expect_err("h1's patch failed its check");
+        (err, diagnostics, h1, h2)
+    }
 
-        assert!(ran(&h, PREPARE_PROBE), "{:?}", h.commands());
-        let commands = h.commands();
+    /// The SLES 15 rollback dry run over `pkg-a=1.0-1`, rendered through the
+    /// registry the flow uses.
+    fn rollback_dry_run() -> String {
+        WorkflowRegistry::default()
+            .dry_run(Role::Downgrade, "15", false)
+            .unwrap()
+            .with_packages(&quote_args(&["pkg-a=1.0-1"]))
+            .command()
+            .to_owned()
+    }
+
+    /// Mutations caught: the rollback run unguarded (h1 downgraded and forced),
+    /// a refusal that also stops h2's rollback, and a refused host left out of
+    /// the failed-rollback degradation or the update error replaced by it.
+    #[tokio::test]
+    async fn a_failed_updates_rollback_is_refused_where_its_dry_run_removes_outside_the_update() {
+        let (err, diagnostics, h1, h2) =
+            rollback_after_h1s_failed_patch(&["docker"], UpdateOptions::default()).await;
+
+        assert_eq!(err.host.as_deref(), Some("h1"), "{err:?}");
         assert!(
-            commands
+            !err.reason.contains("docker"),
+            "the update's error: {err:?}"
+        );
+        let probe = rollback_dry_run();
+        assert!(ran(&h1, &probe), "{:?}", h1.commands());
+        assert!(
+            !h1.commands()
                 .iter()
-                .any(|c| c.contains("&& zypper -n in -C --force-resolution --oldpackage")),
-            "the rollback downgraded h1: {commands:?}"
+                .any(|c| c.contains("--oldpackage") && !c.contains("--dry-run")),
+            "{:?}",
+            h1.commands()
         );
         assert!(
-            !commands
+            downgrade_events(&h1).is_empty(),
+            "{:?}",
+            downgrade_events(&h1)
+        );
+        let sent: Vec<String> = h2
+            .commands()
+            .into_iter()
+            .filter(|c| c.contains("--oldpackage") && !c.contains("--dry-run"))
+            .collect();
+        assert_eq!(sent, [zypper_downgrade(false, &["pkg-a=1.0-1"])]);
+        assert_eq!(
+            downgrade_events(&h2),
+            [
+                "downgrade-sent:SUSE:Maintenance:42:7:pkg-a",
+                "downgrade:SUSE:Maintenance:42:7:pkg-a"
+            ]
+        );
+        let failed: Vec<&str> = degradations(&diagnostics)
+            .into_iter()
+            .filter(|d| d.contains("automatic rollback also failed"))
+            .collect();
+        assert_eq!(failed.len(), 1, "{diagnostics:?}");
+        assert!(
+            failed[0].contains("h1: ")
+                && failed[0].contains("docker")
+                && failed[0].ends_with("; h1 may be left partly updated"),
+            "{failed:?}"
+        );
+    }
+
+    /// Mutations caught: `update --allow-removal` still dry-running its
+    /// rollback, or no longer forcing it.
+    #[tokio::test]
+    async fn update_with_allow_removal_rolls_back_unguarded_and_forced() {
+        let (_, diagnostics, h1, h2) =
+            rollback_after_h1s_failed_patch(&["docker"], UpdateOptions::default().allow_removal())
+                .await;
+
+        for h in [&h1, &h2] {
+            let cmds = h.commands();
+            assert!(!cmds.iter().any(|c| c.contains("--dry-run")), "{cmds:?}");
+            assert!(
+                cmds.contains(&zypper_downgrade(true, &["pkg-a=1.0-1"])),
+                "{cmds:?}"
+            );
+            assert_eq!(downgrade_events(h).len(), 2, "{:?}", downgrade_events(h));
+        }
+        assert!(
+            !degradations(&diagnostics)
                 .iter()
-                .any(|c| c.contains("--dry-run") && c.contains("--oldpackage")),
-            "{commands:?}"
+                .any(|d| d.contains("automatic rollback")),
+            "{diagnostics:?}"
         );
     }
 

@@ -341,8 +341,16 @@ checked`, counted as a degradation:
 - `YUM` hosts: yum/dnf print the transaction only as a human-readable table,
   and no output of theirs has been captured to verify a parser against.
 
-`run` is not checked either, nor is the rollback of a failed `update`: it
-undoes a half-applied update, so it is never refused.
+`run` is not checked either. The rollback of a failed `update` is checked like
+`downgrade` unless `update --allow-removal`: a host it refuses is not rolled
+back and stays on the update, named with its removals in the `the update failed
+and the automatic rollback also failed (…)` warning, while the other hosts roll
+back. On a transactional host the default snapshot usually holds the failed
+update and the booted one does not, so that host is named as unchecked and its
+rollback runs without `--force-resolution`. That transaction can then fail: the
+host is not rebooted, and `transactional-update -n rollback` makes the booted
+snapshot the default again, so a reboot does not activate the failed update; if
+that reset fails too, the warning says so.
 
 `show_log` omits the XML of a zypper dry run that succeeded, whoever ran it (the
 guard, or a `run` command with the same `zypper -x -n in|rm --dry-run` or

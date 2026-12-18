@@ -728,8 +728,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   prepare now stops the update before any repository is added or lock taken,
   and any host failure collected before a cancel (a refused, uncomposed or
   unreached host) is reported as that failure rather than as a cancellation.
-  The rollback of a failed update is never refused (#877). **MCP schema
-  note:** the `update` tool gains an optional boolean `allow_removal`.
+  **MCP schema note:** the `update` tool gains an optional boolean
+  `allow_removal`.
 - New `[target] protected_packages` config key: a list of package names the
   removal guard protects on top of its built-in list (another kernel flavour, a
   site's network service). Names match exactly, and the built-in list always
@@ -753,8 +753,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   Transactional (SL Micro, transactional SLES 16) hosts are checked as the
   #877 entry under Changed describes; SLE 11 and YUM hosts are not checked,
   and the command
-  output names each unchecked host; `run` and the
-  rollback of a failed `update` are not checked either. The guard's dry runs
+  output names each unchecked host; `run` is not checked either. The guard's dry runs
   stay out of the exported install logs, and `show_log` omits the XML of
   a successful dry run. See "Removal guard" in the docs (#873). **MCP schema
   note:** the four tools gain an optional boolean `allow_removal`.
@@ -1286,8 +1285,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   instead of passing. A cancel now stops `downgrade` before its transaction on
   every host, transactional ones included, and is reported as a cancel rather
   than as `downgrade not completed` on a loaded update. The automatic rollback
-  of a failed `update` runs the same single transaction, still forced and
-  unchecked.
+  of a failed `update` runs the same single transaction.
   **MCP schema note:** the description of `downgrade`'s `allow_removal`
   changes; no property is added or removed.
 
@@ -1764,6 +1762,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   same row as before (#864).
 - `mtui-mcp` no longer delays startup by up to ~50 s when the OTLP collector is
   unreachable: the export probe runs in the background while the server answers.
+- The automatic rollback of a failed `update` now goes through the removal
+  guard like `downgrade`: a host whose rollback dry run would remove a
+  protected package or any package outside the update's package list, or stops
+  at a dependency problem, is not rolled back and is left on the update, named
+  with the removals in the `the update failed and the automatic rollback also
+  failed (…)` degradation, while the other hosts roll back. Until now the
+  rollback forced its downgrade through unchecked. `update --allow-removal`
+  skips the check for the rollback too and forces it as before. On a
+  transactional host the rollback's dry run usually cannot run, because the
+  default snapshot holds the failed update and the booted one does not; the
+  host is named as unchecked and its rollback runs without
+  `--force-resolution`, so that transaction can now fail; the host is then not
+  rebooted and `transactional-update -n rollback` resets its default snapshot,
+  or the warning says the failed update could still be activated by a reboot.
+  **MCP schema note:** the description of `update`'s
+  `allow_removal` changes; no property is added or removed.
 
 ### Security
 

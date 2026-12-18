@@ -1942,7 +1942,7 @@ expression: pretty
         },
         "allow_removal": {
           "default": false,
-          "description": "commit the transaction even when its dry run would remove a protected package (kernel, systemd, glibc, rpm, zypper, openssh, grub2, ...) or cannot be read",
+          "description": "commit both prepares even when their dry run would remove a protected package or cannot be read, and roll a failed update back without its dry run, forcing the solver's removals",
           "type": "boolean"
         },
         "allow_unassigned": {

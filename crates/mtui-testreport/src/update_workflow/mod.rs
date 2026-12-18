@@ -56,7 +56,8 @@ pub struct UpdateOptions {
     pub noprepare: bool,
     /// Run a testing prepare after the patch.
     pub newpackage: bool,
-    /// Skip the removal guard on the prepares; the rollback is never guarded.
+    /// Skip the removal guard on both prepares and on the rollback, which then
+    /// forces its downgrade.
     pub allow_removal: bool,
 }
 
