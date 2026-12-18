@@ -32,9 +32,10 @@
 //! - Two objects — `testing` and `testing.openqa` — are schema-**open**
 //!   (`additionalProperties: true`): their `extra: BTreeMap<String, Value>`
 //!   catch-all preserves an unknown key across a round trip rather than
-//!   silently dropping schema-legal server data (P1-D2). Every other object is
-//!   schema-**closed**: plain serde already drops an unknown key there, and it
-//!   is never re-emitted (re-emitting it would guarantee a `422`).
+//!   silently dropping schema-legal server data. Every other object is
+//!   schema-**closed** in the typed model: an unknown key is dropped from
+//!   `ReportDocument` but kept beside it by [`Unmodelled`] and grafted back
+//!   on upload, never edited.
 
 /// The report document's JSON Schema (draft 2019-09), as served by
 /// `GET /api/v2/schema`.
@@ -47,6 +48,7 @@ pub mod review;
 pub mod schema_diff;
 pub mod sections;
 pub mod testing;
+pub mod unmodelled;
 pub mod update;
 
 use std::fmt;
@@ -67,7 +69,7 @@ pub use review::{
     BuildLog, BuildLogResult, BuildResult, People, Review, ReviewSource, Reviewer, SlackRef,
     TesterEntry, Tristate,
 };
-pub use schema_diff::{schema_diffs, schema_drift};
+pub use schema_diff::{SchemaDrift, classify_drift, schema_diffs, schema_drift};
 pub use sections::{
     Completeness, FieldRefusal, Section, SectionSummary, SectionWriteError, UnknownSectionError,
     null_pointers,
@@ -76,6 +78,7 @@ pub use testing::{
     InstallCheck, Openqa, OpenqaFailure, OpenqaIncident, OpenqaInstall, OpenqaJob,
     OpenqaSummaryRow, OpenqaVerdict, Regression, TargetRef, Testing, TestingInstall,
 };
+pub use unmodelled::{KeptKeys, Unmodelled};
 pub use update::{Origin, Patch, Product, Update};
 
 use crate::enums::RequestKind;
@@ -386,6 +389,11 @@ impl From<serde_path_to_error::Error<serde_json::Error>> for DocumentError {
     }
 }
 
+/// `token` escaped as one RFC 6901 pointer segment (`~` → `~0`, `/` → `~1`).
+pub(crate) fn escape_token(token: &str) -> String {
+    token.replace('~', "~0").replace('/', "~1")
+}
+
 /// Render a `serde_path_to_error::Path` as an RFC 6901 JSON pointer
 /// (`~`→`~0`, `/`→`~1` in map keys; a sequence segment renders as its plain
 /// index).
@@ -458,13 +466,15 @@ fn collect_dropped(
     }
 }
 
-/// Parses `raw` into a [`ReportDocument`], then logs (`tracing::warn!`, once
-/// per pointer) every key [`dropped_pointers`] finds between the raw document
-/// and the model's re-serialised form (P1-D2). The two schema-open objects
-/// (`testing`, `testing.openqa`) never trigger this: their typed
-/// `extra: BTreeMap<String, Value>` catch-all round-trips every key they see.
-/// This is a diagnostic side effect, not a validation gate — the parsed
-/// document is returned unchanged.
+/// Parses `raw` into a [`ReportDocument`], then logs (`tracing::debug!`, once
+/// per pointer) every key `dropped_for_keep` finds between the raw document and the model's re-serialised form: an
+/// explicit `null` on a key the model omits reserializes to nothing, so it is
+/// not reported. The two schema-open objects (`testing`, `testing.openqa`)
+/// never trigger this: their typed `extra: BTreeMap<String, Value>` catch-all
+/// round-trips every key they see. This is a diagnostic side effect, not a
+/// validation gate — the parsed document is returned unchanged. The dropped
+/// keys are kept beside the typed document by [`Unmodelled`], not dropped
+/// from an upload.
 ///
 /// # Errors
 ///
@@ -481,8 +491,11 @@ pub fn parse_and_warn_on_dropped_keys(raw: &str) -> Result<ReportDocument, Docum
         }
     };
     let round_tripped = serde_json::to_value(&doc).expect("ReportDocument always serializes");
-    for pointer in dropped_pointers(&original, &round_tripped) {
-        tracing::warn!(pointer, "report document: unknown key dropped during parse");
+    for pointer in unmodelled::dropped_for_keep(&original, &round_tripped) {
+        tracing::debug!(
+            pointer = %crate::sanitize::sanitize_log(&pointer, None),
+            "report document: key not modelled by this mtui"
+        );
     }
     Ok(doc)
 }

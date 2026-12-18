@@ -153,10 +153,22 @@ pub struct TestReportBase {
     /// sent one — the conditional-GET/`If-Match` key a later write path would
     /// need. `None` alongside `document`.
     pub document_etag: Option<String>,
+    /// What the server copy behind [`document`](Self::document) carries beyond
+    /// the typed model, sent back unchanged on upload.
+    pub document_unmodelled: mtui_types::report_document::Unmodelled,
     /// How teregen's live report schema differs from the one this build ships
     /// (the first differing pointer), or `None` when it matches or could not be
-    /// checked. While set, every write to teregen is refused.
+    /// checked. Only the first difference that is not an added optional
+    /// property lands here. While set, every write to teregen is refused.
     pub schema_drift: Option<String>,
+    /// Pointers of the optional properties teregen's live schema adds beyond
+    /// this build's; writes are allowed while the document's unmodelled keys
+    /// are kept.
+    pub schema_additions: Vec<String>,
+    /// The live report schema could not be fetched at load, so additive drift
+    /// cannot be ruled out. While set with an unreadable document, every write
+    /// to teregen is refused.
+    pub schema_unchecked: bool,
     /// `true` while [`document`](Self::document) holds authored edits that no
     /// `commit` has uploaded yet.
     pub document_dirty: bool,
@@ -212,9 +224,22 @@ impl TestReportBase {
             openqa: ReportOpenQA::new(),
             document: None,
             document_etag: None,
+            document_unmodelled: mtui_types::report_document::Unmodelled::None,
             document_dirty: false,
             schema_drift: None,
+            schema_additions: Vec::new(),
+            schema_unchecked: false,
         }
+    }
+
+    /// Keeps the server copy `document` was parsed from beside it, so its
+    /// unmodelled keys are sent back unchanged on upload. A report without a
+    /// document keeps nothing.
+    pub fn adopt_unmodelled(&mut self, raw: &str) {
+        self.document_unmodelled = self.document.as_ref().map_or_else(
+            mtui_types::report_document::Unmodelled::default,
+            |document| mtui_types::report_document::Unmodelled::of(raw, document),
+        );
     }
 
     /// Records that `export` authored the pointers in `touched` onto the
