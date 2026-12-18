@@ -31,7 +31,7 @@ impl<S: tracing::Subscriber> Layer<S> for CaptureLayer {
     fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
         SINK.with(|s| {
             if let Some(buf) = s.borrow_mut().as_mut() {
-                let mut v = FieldVisitor(String::new());
+                let mut v = FieldVisitor(format!("{} ", event.metadata().level()));
                 event.record(&mut v);
                 buf.push(v.0);
             }
@@ -46,8 +46,8 @@ fn install() {
     });
 }
 
-/// Capture every field of every tracing event `f` emits on this thread,
-/// newline-joined.
+/// Capture the level and every field of every tracing event `f` emits on
+/// this thread, newline-joined.
 pub fn capture_logs(f: impl FnOnce()) -> String {
     install();
     SINK.with(|s| *s.borrow_mut() = Some(Vec::new()));

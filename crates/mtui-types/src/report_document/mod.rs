@@ -466,15 +466,17 @@ fn collect_dropped(
     }
 }
 
-/// Parses `raw` into a [`ReportDocument`], then logs (`tracing::debug!`, once
-/// per pointer) every key `dropped_for_keep` finds between the raw document and the model's re-serialised form: an
-/// explicit `null` on a key the model omits reserializes to nothing, so it is
-/// not reported. The two schema-open objects (`testing`, `testing.openqa`)
-/// never trigger this: their typed `extra: BTreeMap<String, Value>` catch-all
-/// round-trips every key they see. This is a diagnostic side effect, not a
-/// validation gate — the parsed document is returned unchanged. The dropped
-/// keys are kept beside the typed document by [`Unmodelled`], not dropped
-/// from an upload.
+/// Parses `raw` into a [`ReportDocument`], then logs (`tracing::debug!`,
+/// once per pointer) every key `dropped_for_keep` finds between the raw
+/// document and the model's re-serialised form: an explicit `null` on a key
+/// the model omits reserializes to nothing, so it is not reported. The two
+/// schema-open objects (`testing`, `testing.openqa`) never trigger this:
+/// their typed `extra: BTreeMap<String, Value>` catch-all round-trips every
+/// key they see. Those keys are kept beside the typed document by
+/// [`Unmodelled`] and sent back on upload, so they are only a diagnostic. A
+/// body that cannot be read whole is a `tracing::warn!`: its unmodelled keys
+/// are unknown and cannot be kept. Neither is a validation gate — the parsed
+/// document is returned unchanged.
 ///
 /// # Errors
 ///
@@ -482,11 +484,15 @@ fn collect_dropped(
 pub fn parse_and_warn_on_dropped_keys(raw: &str) -> Result<ReportDocument, DocumentError> {
     let doc: ReportDocument = raw.parse()?;
     // The typed parse skips an unknown key's value unchecked; this one rejects
-    // some (`1e400`, a lone surrogate), and the warning is not worth failing for.
+    // some (`1e400`, a lone surrogate), and that is not worth failing for.
     let original: Value = match serde_json::from_str(raw) {
         Ok(original) => original,
         Err(e) => {
-            tracing::debug!(error = %e, "report document: dropped-key check skipped");
+            tracing::warn!(
+                error = %e,
+                "report document: could not be read whole, so keys this mtui \
+                 does not model cannot be kept"
+            );
             return Ok(doc);
         }
     };
