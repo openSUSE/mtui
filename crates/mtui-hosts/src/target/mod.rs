@@ -1981,7 +1981,7 @@ mod tests {
         assert_eq!(t.lastexit(), Some(-1));
     }
 
-    mod credential_masking {
+    pub(crate) mod credential_masking {
         use std::cell::RefCell;
         use std::fmt::Write as _;
         use std::sync::OnceLock;
@@ -2024,7 +2024,7 @@ mod tests {
         /// subscriber is global and only the sink is thread-local, so a
         /// callsite first reached from another thread cannot be cached as
         /// disabled.
-        async fn capture_events(f: impl std::future::Future<Output = ()>) -> String {
+        pub(crate) async fn capture_events(f: impl std::future::Future<Output = ()>) -> String {
             static ONCE: OnceLock<()> = OnceLock::new();
             ONCE.get_or_init(|| {
                 let _ =
