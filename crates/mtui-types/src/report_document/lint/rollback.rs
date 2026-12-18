@@ -96,29 +96,8 @@ pub(super) fn rollback_rules(
         if !torn_down(Class::Rollback) || !torn_down(Class::Cleanup) {
             continue;
         }
-        let mut times: Vec<_> = mine
-            .iter()
-            .filter_map(|(b, _)| started(b).map(|at| (b.entry, at)))
-            .collect();
-        if !times.is_empty() && times.len() < mine.len() {
-            times.sort_unstable();
-            if times.windows(2).any(|w| w[0].0 < w[1].0 && w[0].1 > w[1].1) {
-                out.push(Finding::new(
-                    FindingCode::RollbackOrderUnverified,
-                    format!("/testing/install/checks/{index}"),
-                    format!(
-                        "{host}: start times decrease as entry numbers increase and some blocks \
-                     lack timestamps; rollback order cannot be verified"
-                    ),
-                ));
-                continue;
-            }
-        }
-        if times.len() == mine.len() {
-            mine.sort_by_key(|(b, _)| (started(b), b.entry));
-        } else {
-            mine.sort_by_key(|(b, _)| b.entry);
-        }
+        // Unstamped blocks come from older logs and precede stamped blocks.
+        mine.sort_by_key(|(b, _)| (started(b), b.entry));
         // A repository removal changes no installed package.
         let Some(boundary_index) = mine.iter().rposition(|(b, c)| {
             *c == Some(Class::Rollback)
@@ -404,9 +383,7 @@ mod tests {
         let findings = codes(&v);
         assert!(!findings.iter().any(|(code, _)| matches!(
             code,
-            FindingCode::RollbackIncomplete
-                | FindingCode::RollbackUnshown
-                | FindingCode::RollbackOrderUnverified
+            FindingCode::RollbackIncomplete | FindingCode::RollbackUnshown
         )));
     }
 
@@ -434,58 +411,41 @@ mod tests {
     }
 
     #[test]
-    fn mixed_timestamps_with_monotonic_entries_still_check_rollback() {
+    fn an_unstamped_update_baseline_precedes_the_stamped_rollback() {
         let v = quoting(&[
-            rollback(3),
-            stamped(cleanup(4), "2026-12-12T10:00:00.000Z"),
-            rpm_q(5, "examplepkg-1.2.3-1.1.x86_64\n"),
-            health(6),
+            rpm_q(61, "examplepkg-1.2.3-1.1.x86_64\n"),
+            stamped(rollback(1), "2026-12-12T10:01:00.000Z"),
+            stamped(cleanup(2), "2026-12-12T10:02:00.000Z"),
+            stamped(
+                rpm_q(3, "examplepkg-1.2.2-1.1.x86_64\n"),
+                "2026-12-12T10:03:00.000Z",
+            ),
+            stamped(health(4), "2026-12-12T10:04:00.000Z"),
         ]);
-        assert_eq!(codes(&v), incomplete());
-        assert!(messages(&v)[0].contains("(entry 4, started 2026-12-12T10:00:00.000Z)"));
+        assert!(!codes(&v).iter().any(|(code, _)| matches!(
+            code,
+            FindingCode::RollbackIncomplete | FindingCode::RollbackUnshown
+        )));
     }
 
     #[test]
-    fn mixed_timestamps_with_a_restart_leave_rollback_order_unverified() {
+    fn an_unstamped_released_baseline_does_not_show_the_stamped_rollback() {
         let v = quoting(&[
-            stamped(
-                rpm_q(40, "examplepkg-1.2.3-1.1.x86_64\n"),
-                "2026-12-12T10:00:00.000Z",
-            ),
+            rpm_q(61, "examplepkg-1.2.2-1.1.x86_64\n"),
             stamped(rollback(1), "2026-12-12T10:01:00.000Z"),
-            cleanup(2),
-            health(3),
+            stamped(cleanup(2), "2026-12-12T10:02:00.000Z"),
+            stamped(health(3), "2026-12-12T10:03:00.000Z"),
         ]);
         let findings: Vec<_> = codes(&v)
             .into_iter()
             .filter(|(code, _)| {
                 matches!(
                     code,
-                    FindingCode::RollbackOrderUnverified
-                        | FindingCode::RollbackIncomplete
-                        | FindingCode::RollbackUnshown
+                    FindingCode::RollbackIncomplete | FindingCode::RollbackUnshown
                 )
             })
             .collect();
-        assert_eq!(
-            findings,
-            [(FindingCode::RollbackOrderUnverified, ROW.to_owned())]
-        );
-    }
-
-    #[test]
-    fn mixed_timestamps_without_both_teardown_blocks_do_not_warn() {
-        for teardown in [vec![], vec![rollback(1)], vec![cleanup(1)]] {
-            let mut blocks = vec![stamped(health(40), "2026-12-12T10:00:00.000Z")];
-            blocks.extend(teardown);
-            blocks.push(stamped(health(1), "2026-12-12T10:01:00.000Z"));
-            blocks.push(health(2));
-            assert!(
-                !codes(&quoting(&blocks))
-                    .iter()
-                    .any(|(code, _)| *code == FindingCode::RollbackOrderUnverified)
-            );
-        }
+        assert_eq!(findings, unshown());
     }
 
     #[test]

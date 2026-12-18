@@ -1323,12 +1323,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
-- Rollback checks order fully timestamped blocks by start time and entry,
-  and blocks without timestamps by entry. For mixed timestamps, checks use
-  entry order unless timestamps decrease while entry numbers increase,
-  indicating a restart; in that case `rollback-order-unverified`
-  warns and rollback validation is skipped.
-  Findings include the boundary timestamp when available.
+- Rollback checks order blocks by start time and entry. Unstamped blocks
+  precede stamped blocks and are ordered by entry number. Findings include
+  the boundary timestamp when available.
 - Document-backed report links in `list_metadata`, `commit`, and OBS
   approve/decline comments use the document viewer; legacy report links and PI
   review comments retain their respective text-log views. Testreport and Build
