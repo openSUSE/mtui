@@ -1546,9 +1546,9 @@ and nothing is written there.
   rollback and a cleanup, by the same host rule, on the packages its rows
   changed: one in a row's `after` that is not in that row's `before`, or
   whose `after` is above its `before` by rpm's version comparison. Only that
-  host's blocks numbered above its last rollback or package removal (a
+  host's blocks after its last rollback or package removal (a
   cleanup other than `zypper rr`, which changes no installed package) count,
-  and of those, for each package, the highest-numbered block that answers
+  and of those, for each package, the latest block that answers
   for it: an `rpm -q` (or `--query`) not redirecting its stdout, with no
   option but `--queryformat`/`--qf` set to `%{Name} %{Version}-%{Release}\n`
   (the version query mtui runs after `downgrade`'s rollback, whose `$` line
@@ -1558,8 +1558,13 @@ and nothing is written there.
   or, with that query format, `<name> <version>-<release>`; or any block
   `leftover-unchecked` reads as showing the package gone, such as `package
   <name> is not installed`. `rollback-unshown` names each package no such
-  block answers for. `rollback-incomplete` names each package such a block
-  shows installed at or above the lowest version the host's rows installed,
+  block answers for. When all blocks have start times, they are ordered by
+  start time and then entry number. When none have start times, entry numbers
+  determine the order. With mixed timestamps, a decrease in start times
+  across increasing entry numbers triggers a `rollback-order-unverified`
+  warning and skips rollback validation for that host. Otherwise entry
+  numbers determine the order. `rollback-incomplete` names each package such a
+  block shows installed at or above the lowest version the host's rows installed,
   or installed at all when no row of the host records it before; a package
   that was installed before and is shown not installed is not judged, and a
   version below the update's need not be the `before` one, since `downgrade`

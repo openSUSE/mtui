@@ -92,26 +92,32 @@ pub(super) fn rollback_rules(
             .iter()
             .filter(|(b, _)| same_host(&b.host, host))
             .collect();
-        let stamped = mine.iter().filter(|(b, _)| started(b).is_some()).count();
-        if stamped > 0 && stamped < mine.len() {
-            out.push(Finding::new(
-                FindingCode::LogUnverified,
-                format!("/testing/install/checks/{index}"),
-                format!(
-                    "{host}: rollback cannot be checked because only some quoted blocks have \
-                     start times; quote the blocks with their timestamps"
-                ),
-            ));
-            continue;
-        }
-        if stamped > 0 {
-            mine.sort_by_key(|(b, _)| (started(b), b.entry));
-        } else {
-            mine.sort_by_key(|(b, _)| b.entry);
-        }
         let torn_down = |class| mine.iter().any(|(_, c)| *c == Some(class));
         if !torn_down(Class::Rollback) || !torn_down(Class::Cleanup) {
             continue;
+        }
+        let mut times: Vec<_> = mine
+            .iter()
+            .filter_map(|(b, _)| started(b).map(|at| (b.entry, at)))
+            .collect();
+        if !times.is_empty() && times.len() < mine.len() {
+            times.sort_unstable();
+            if times.windows(2).any(|w| w[0].0 < w[1].0 && w[0].1 > w[1].1) {
+                out.push(Finding::new(
+                    FindingCode::RollbackOrderUnverified,
+                    format!("/testing/install/checks/{index}"),
+                    format!(
+                        "{host}: start times decrease as entry numbers increase and some blocks \
+                     lack timestamps; rollback order cannot be verified"
+                    ),
+                ));
+                continue;
+            }
+        }
+        if times.len() == mine.len() {
+            mine.sort_by_key(|(b, _)| (started(b), b.entry));
+        } else {
+            mine.sort_by_key(|(b, _)| b.entry);
         }
         // A repository removal changes no installed package.
         let Some(boundary_index) = mine.iter().rposition(|(b, c)| {
@@ -122,7 +128,15 @@ pub(super) fn rollback_rules(
         }) else {
             continue;
         };
-        let boundary = mine[boundary_index].0.entry;
+        let block = &mine[boundary_index].0;
+        let boundary = match started(block) {
+            Some(at) => format!(
+                "entry {}, started {}",
+                block.entry,
+                at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            ),
+            None => format!("entry {}", block.entry),
+        };
         let updates: BTreeMap<&str, Vec<&str>> =
             owed.iter().map(|(n, o)| (*n, o.updates.clone())).collect();
         let mut shown: BTreeMap<&str, (usize, Vec<Answer>)> = BTreeMap::new();
@@ -157,7 +171,7 @@ pub(super) fn rollback_rules(
                 pointer.clone(),
                 format!(
                     "{host}: the update's packages remain after its last rollback or cleanup \
-                     (entry {boundary}): {}",
+                     ({boundary}): {}",
                     quote(&incomplete.join(", "))
                 ),
             ));
@@ -167,7 +181,7 @@ pub(super) fn rollback_rules(
                 FindingCode::RollbackUnshown,
                 pointer,
                 format!(
-                    "{host}: no block after its last rollback or cleanup (entry {boundary}) \
+                    "{host}: no block after its last rollback or cleanup ({boundary}) \
                      shows the version it left; quote `rpm -q` of these, or the version query \
                      `downgrade` runs, after it: {}",
                     quote(&unshown.join(", "))
@@ -310,6 +324,8 @@ fn answers<'a>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::blocks::{Seal, sealed, split_seal};
+    use super::{QuotedBlock, started};
     use crate::report_document::lint::testkit::*;
 
     const ROW: &str = "/testing/install/checks/0";
@@ -337,6 +353,24 @@ mod tests {
         query(n, "rpm -q examplepkg", out)
     }
 
+    fn stamped(block: String, at: &str) -> String {
+        let fence = &block[..3];
+        let body = block
+            .split_once('\n')
+            .unwrap()
+            .1
+            .strip_suffix(fence)
+            .unwrap();
+        let (body, seal) = split_seal(body);
+        let body = body.replace("runtime 1 s]", &format!("runtime 1 s, started {at}]"));
+        let body = if seal == Seal::Valid {
+            sealed(&body)
+        } else {
+            body
+        };
+        format!("{fence}text\n{body}{fence}")
+    }
+
     /// `blocks` quoted after the clean report's rollback and cleanup, then
     /// its health check.
     fn after_teardown(blocks: &[String]) -> Vec<String> {
@@ -352,14 +386,17 @@ mod tests {
 
     #[test]
     fn a_query_after_a_restart_follows_the_previous_sessions_cleanup() {
-        fn stamped(block: String, at: &str) -> String {
-            block.replace("runtime 1 s]", &format!("runtime 1 s, started {at}]"))
-        }
         let v = quoting(&[
             stamped(rollback(40), "2026-12-12T10:00:00.000Z"),
             stamped(cleanup(41), "2026-12-12T10:01:00.000Z"),
             stamped(
-                rpm_q(1, "examplepkg-1.2.2-1.1.x86_64\n"),
+                sealed_block(
+                    HOST,
+                    1,
+                    "rpm -q examplepkg",
+                    "examplepkg-1.2.2-1.1.x86_64\n",
+                    0,
+                ),
                 "2026-12-12T10:02:00.000Z",
             ),
             stamped(health(2), "2026-12-12T10:03:00.000Z"),
@@ -373,9 +410,6 @@ mod tests {
 
     #[test]
     fn a_query_before_a_restart_does_not_show_the_later_rollback() {
-        fn stamped(block: String, at: &str) -> String {
-            block.replace("runtime 1 s]", &format!("runtime 1 s, started {at}]"))
-        }
         let v = quoting(&[
             stamped(
                 rpm_q(40, "examplepkg-1.2.2-1.1.x86_64\n"),
@@ -398,17 +432,83 @@ mod tests {
     }
 
     #[test]
-    fn mixed_timestamps_leave_rollback_unverified() {
+    fn mixed_timestamps_with_monotonic_entries_still_check_rollback() {
         let v = quoting(&[
-            rollback(3).replace(
-                "runtime 1 s]",
-                "runtime 1 s, started 2026-12-12T10:00:00.000Z]",
-            ),
-            cleanup(4),
+            rollback(3),
+            stamped(cleanup(4), "2026-12-12T10:00:00.000Z"),
             rpm_q(5, "examplepkg-1.2.3-1.1.x86_64\n"),
             health(6),
         ]);
-        assert_eq!(codes(&v), [(FindingCode::LogUnverified, ROW.to_owned())]);
+        assert_eq!(codes(&v), incomplete());
+        assert!(messages(&v)[0].contains("(entry 4, started 2026-12-12T10:00:00.000Z)"));
+    }
+
+    #[test]
+    fn mixed_timestamps_with_a_restart_leave_rollback_order_unverified() {
+        let v = quoting(&[
+            stamped(
+                rpm_q(40, "examplepkg-1.2.3-1.1.x86_64\n"),
+                "2026-12-12T10:00:00.000Z",
+            ),
+            stamped(rollback(1), "2026-12-12T10:01:00.000Z"),
+            cleanup(2),
+            health(3),
+        ]);
+        let findings: Vec<_> = codes(&v)
+            .into_iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    FindingCode::RollbackOrderUnverified
+                        | FindingCode::RollbackIncomplete
+                        | FindingCode::RollbackUnshown
+                )
+            })
+            .collect();
+        assert_eq!(
+            findings,
+            [(FindingCode::RollbackOrderUnverified, ROW.to_owned())]
+        );
+    }
+
+    #[test]
+    fn mixed_timestamps_without_both_teardown_blocks_do_not_warn() {
+        for teardown in [vec![], vec![rollback(1)], vec![cleanup(1)]] {
+            let mut blocks = vec![stamped(health(40), "2026-12-12T10:00:00.000Z")];
+            blocks.extend(teardown);
+            blocks.push(stamped(health(1), "2026-12-12T10:01:00.000Z"));
+            blocks.push(health(2));
+            assert!(
+                !codes(&quoting(&blocks))
+                    .iter()
+                    .any(|(code, _)| *code == FindingCode::RollbackOrderUnverified)
+            );
+        }
+    }
+
+    #[test]
+    fn started_reads_sealed_and_no_exit_code_footers() {
+        let body = "host (log:host:1)\n$ cmd\n[exit code 0, runtime 1 s, started 2026-12-12T10:00:00.123Z]\n";
+        let block = QuotedBlock {
+            pointer: String::new(),
+            host: "host".to_owned(),
+            entry: 1,
+            body: sealed(body),
+            seal: Seal::Valid,
+        };
+        assert_eq!(
+            started(&block).unwrap().to_rfc3339(),
+            "2026-12-12T10:00:00.123+00:00"
+        );
+        let block = QuotedBlock {
+            body: body.replace("exit code 0", "no exit code recorded"),
+            seal: Seal::Absent,
+            ..block
+        };
+        assert_eq!(
+            started(&block).unwrap().to_rfc3339(),
+            "2026-12-12T10:00:00.123+00:00"
+        );
     }
 
     fn unshown() -> Vec<(FindingCode, String)> {
