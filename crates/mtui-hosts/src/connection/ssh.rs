@@ -1591,8 +1591,9 @@ impl Connection for SshConnection {
             reason: "sftp subsystem handshake timed out".to_owned(),
         })??;
         let outcome = async {
-            safe_upload::negotiate(&mut raw, &hostname, remote, &version).await?;
-            safe_upload::publish(&raw, &hostname, uid, data, remote).await
+            let chunk = safe_upload::negotiate(&mut raw, &hostname, remote, &version).await?;
+            let session = safe_upload::UploadSession { raw: &raw, chunk };
+            safe_upload::publish(&session, &hostname, uid, data, remote).await
         }
         .await;
         let _ = raw.close_session();

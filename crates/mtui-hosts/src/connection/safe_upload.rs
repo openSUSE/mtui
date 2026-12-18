@@ -37,6 +37,9 @@ const PAYLOAD: &str = "payload";
 const STAGE_ATTEMPTS: usize = 3;
 const DEFAULT_CHUNK: usize = 32 * 1024;
 const WRITE_WINDOW: usize = 8;
+/// What a write request adds to its payload: length, type, id, handle length,
+/// offset and data length (25 bytes) plus the longest handle SFTP allows.
+const WRITE_OVERHEAD: u64 = 25 + 256;
 const PUBLISHED_MODE: u32 = 0o770;
 const NEW_DIR_MODE: u32 = 0o755;
 const S_IFMT: u32 = 0o170_000;
@@ -188,25 +191,111 @@ pub(super) fn require_posix_rename(
     }
 }
 
+/// A raw session paired with the largest write the server accepts.
+pub(super) struct UploadSession<'a> {
+    pub(super) raw: &'a RawSftpSession,
+    pub(super) chunk: usize,
+}
+
+impl SftpOps for UploadSession<'_> {
+    async fn realpath(&self, path: &str) -> std::result::Result<String, SftpError> {
+        SftpOps::realpath(self.raw, path).await
+    }
+
+    async fn lstat(&self, path: &str) -> std::result::Result<FileAttributes, SftpError> {
+        SftpOps::lstat(self.raw, path).await
+    }
+
+    async fn mkdir(&self, path: &str, mode: u32) -> std::result::Result<(), SftpError> {
+        SftpOps::mkdir(self.raw, path, mode).await
+    }
+
+    async fn create_exclusive(
+        &self,
+        path: &str,
+        mode: u32,
+    ) -> std::result::Result<String, SftpError> {
+        SftpOps::create_exclusive(self.raw, path, mode).await
+    }
+
+    async fn write(
+        &self,
+        handle: &str,
+        offset: u64,
+        data: &[u8],
+    ) -> std::result::Result<(), SftpError> {
+        SftpOps::write(self.raw, handle, offset, data).await
+    }
+
+    async fn fchmod(&self, handle: &str, mode: u32) -> std::result::Result<(), SftpError> {
+        SftpOps::fchmod(self.raw, handle, mode).await
+    }
+
+    async fn fstat(&self, handle: &str) -> std::result::Result<FileAttributes, SftpError> {
+        SftpOps::fstat(self.raw, handle).await
+    }
+
+    async fn close(&self, handle: &str) -> std::result::Result<(), SftpError> {
+        SftpOps::close(self.raw, handle).await
+    }
+
+    async fn remove(&self, path: &str) -> std::result::Result<(), SftpError> {
+        SftpOps::remove(self.raw, path).await
+    }
+
+    async fn rmdir(&self, path: &str) -> std::result::Result<(), SftpError> {
+        SftpOps::rmdir(self.raw, path).await
+    }
+
+    async fn posix_rename(&self, from: &str, to: &str) -> std::result::Result<(), SftpError> {
+        SftpOps::posix_rename(self.raw, from, to).await
+    }
+
+    fn write_chunk(&self) -> usize {
+        self.chunk
+    }
+}
+
+/// The write size that fits the server's advertised limits: the client refuses
+/// both a payload above `write_len` and a whole request above `packet_len`.
+fn chunk_for(limits: &Limits) -> usize {
+    let by_write = limits.write_len.unwrap_or(u64::MAX);
+    let by_packet = limits
+        .packet_len
+        .map_or(u64::MAX, |max| max.saturating_sub(WRITE_OVERHEAD));
+    let chunk = by_write.min(by_packet).min(DEFAULT_CHUNK as u64);
+    usize::try_from(chunk).unwrap_or(DEFAULT_CHUNK)
+}
+
 /// Completes a freshly initialised raw session: requires atomic rename and
-/// adopts the server's write limit when it advertises one.
+/// adopts the server's limits when it advertises them. Returns the write size
+/// to use.
 pub(super) async fn negotiate(
     raw: &mut RawSftpSession,
     host: &str,
     path: &Path,
     version: &Version,
-) -> Result<()> {
+) -> Result<usize> {
     require_posix_rename(&version.extensions).map_err(|reason| HostError::UploadRefused {
         host: host.to_owned(),
         path: path.display().to_string(),
         reason,
     })?;
-    if version.extensions.get(LIMITS).map(String::as_str) == Some("1")
-        && let Ok(limits) = raw.limits().await
-    {
-        raw.set_limits(Limits::from(limits));
+    let mut chunk = DEFAULT_CHUNK;
+    if version.extensions.get(LIMITS).map(String::as_str) == Some("1") {
+        match raw.limits().await {
+            Ok(limits) => {
+                let limits = Limits::from(limits);
+                chunk = chunk_for(&limits);
+                raw.set_limits(limits);
+            }
+            Err(e) => tracing::warn!(
+                host = %host,
+                "could not read the advertised SFTP limits ({e}); writing {DEFAULT_CHUNK}-byte chunks"
+            ),
+        }
     }
-    Ok(())
+    Ok(chunk)
 }
 
 /// Parses `id -u` output: exit 0 and exactly one unsigned decimal.
@@ -1561,6 +1650,35 @@ mod tests {
                 Err(UploadRefusal::PosixRenameUnavailable)
             );
         }
+    }
+
+    #[test]
+    fn the_write_chunk_never_exceeds_the_advertised_limit() {
+        let limited = |write_len| Limits {
+            write_len,
+            ..Limits::default()
+        };
+        assert_eq!(chunk_for(&limited(None)), DEFAULT_CHUNK);
+        assert_eq!(chunk_for(&limited(Some(1024))), 1024);
+        assert_eq!(chunk_for(&limited(Some(1 << 20))), DEFAULT_CHUNK);
+        assert_eq!(chunk_for(&limited(Some(u64::MAX))), DEFAULT_CHUNK);
+    }
+
+    #[test]
+    fn the_write_chunk_leaves_room_for_the_request_framing() {
+        let packet = |packet_len| Limits {
+            packet_len,
+            ..Limits::default()
+        };
+        assert_eq!(chunk_for(&packet(Some(32_768))), 32_768 - 281);
+        assert_eq!(chunk_for(&packet(Some(1 << 20))), DEFAULT_CHUNK);
+        assert_eq!(chunk_for(&packet(Some(100))), 0);
+        let both = Limits {
+            packet_len: Some(32_768),
+            write_len: Some(1024),
+            ..Limits::default()
+        };
+        assert_eq!(chunk_for(&both), 1024);
     }
 
     #[test]
