@@ -545,6 +545,27 @@ mod tests {
         assert_eq!(codes(&v), incomplete());
     }
 
+    #[test]
+    fn a_timestamped_query_identifies_the_block_in_the_finding() {
+        let v = quoting(&[
+            stamped(rollback(1), "2026-12-12T10:01:00.000Z"),
+            stamped(cleanup(2), "2026-12-12T10:02:00.000Z"),
+            stamped(
+                rpm_q(3, "examplepkg-1.2.3-1.1.x86_64\n"),
+                "2026-12-12T10:03:00.000Z",
+            ),
+            stamped(health(4), "2026-12-12T10:04:00.000Z"),
+        ]);
+        assert_eq!(
+            messages(&v),
+            [format!(
+                "{HOST}: the update's packages remain after its last rollback or cleanup \
+                 (entry 2, started 2026-12-12T10:02:00.000Z): examplepkg 1.2.3-1.1 \
+                 (entry 3, started 2026-12-12T10:03:00.000Z; the update's is 1.2.3-1.1.x86_64)"
+            )]
+        );
+    }
+
     /// Mutation caught: owing the version the package was at before.
     #[test]
     fn a_query_showing_a_version_below_the_update_is_silent() {
