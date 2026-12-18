@@ -138,9 +138,6 @@ pub enum FindingCode {
     /// package still at the update's version, or one the update added still
     /// installed.
     RollbackIncomplete,
-    /// Mixed timestamp availability and a decrease in start times by entry
-    /// number prevent ordering the host's rollback evidence.
-    RollbackOrderUnverified,
     /// A script run from a scratch directory whose source is not shown.
     UnshownScript,
     /// [`UnshownScript`](Self::UnshownScript) in a bug's reproducer: an issue
@@ -166,7 +163,7 @@ pub enum FindingCode {
 impl FindingCode {
     /// Every code, errors first.
     #[cfg(test)]
-    const ALL: [Self; 46] = [
+    const ALL: [Self; 45] = [
         Self::Unanswered,
         Self::MissingSection,
         Self::Contradiction,
@@ -206,7 +203,6 @@ impl FindingCode {
         Self::SoftfailUnexplained,
         Self::LeftoverUnchecked,
         Self::RollbackUnshown,
-        Self::RollbackOrderUnverified,
         Self::UnshownScript,
         Self::SecretInText,
         Self::PlaceholderBugId,
@@ -257,7 +253,6 @@ impl FindingCode {
             | Self::SoftfailUnexplained
             | Self::LeftoverUnchecked
             | Self::RollbackUnshown
-            | Self::RollbackOrderUnverified
             | Self::UnshownScript
             | Self::SecretInText
             | Self::PlaceholderBugId
@@ -309,7 +304,6 @@ impl FindingCode {
             Self::LeftoverUnchecked => "leftover-unchecked",
             Self::RollbackUnshown => "rollback-unshown",
             Self::RollbackIncomplete => "rollback-incomplete",
-            Self::RollbackOrderUnverified => "rollback-order-unverified",
             Self::UnshownScript => "unshown-script",
             Self::ReproducerUnshown => "reproducer-unshown",
             Self::SecretInText => "secret-in-text",
@@ -1578,15 +1572,6 @@ mod tests {
             .map(FindingCode::as_str)
             .collect();
         assert_eq!(notes, ["slot-gap-accepted"]);
-        assert!(FindingCode::ALL.contains(&FindingCode::RollbackOrderUnverified));
-        assert_eq!(
-            FindingCode::RollbackOrderUnverified.severity(),
-            FindingSeverity::Warning
-        );
-        assert_eq!(
-            FindingCode::RollbackOrderUnverified.as_str(),
-            "rollback-order-unverified"
-        );
         assert!(FindingCode::ALL.contains(&FindingCode::ReproducerName));
         assert_eq!(
             FindingCode::ReproducerName.severity(),

@@ -229,9 +229,9 @@ pub fn same_host(a: &str, b: &str) -> bool {
     short_of(a, b) || short_of(b, a)
 }
 
-/// `teardown-evidence`, `no-final-health-check`, `leftover-unchecked`,
-/// `rollback-unshown` and `rollback-incomplete`, a host's short and full
-/// names taken as one host.
+/// Host-scoped `teardown-evidence`, `no-final-health-check`,
+/// `leftover-unchecked`, `rollback-unshown` and `rollback-incomplete`
+/// findings. Short and full names are taken as one host.
 pub(super) fn host_rules(doc: &ReportDocument, out: &mut Vec<Finding>) {
     let quoted: Vec<(QuotedBlock, Option<Class>)> = quoted_blocks(doc)
         .into_iter()
