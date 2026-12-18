@@ -785,6 +785,27 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   background job is still refused at once. `session_info`
   gains `waiting_exclusive`: each exclusive call waiting for the session, with
   its `tool`, `rrid`, `job` and `waited_s`.
+- MCP: a read-only tool (`list_*`, `show_*`, `openqa_*`, `report_check`,
+  `coverage`, `checkers`, …) that fans out over several loaded templates no
+  longer takes the session exclusively, so a background job no longer has it
+  refused with `session busy`. It takes each of those templates' locks, then
+  the session shared, and runs alongside calls on other templates. While a
+  call runs on one of its templates, a background job included, it waits
+  holding none of their locks, however long that call runs. Only when, 60 s or
+  more after it started, it takes one and finds another busy does it take them
+  one by one in sorted order, holding those it has taken, so templates kept
+  busy in turn cannot starve it; `session_info`'s `locks` lists it `holding`
+  on each of those. Pass `template=` to read one template without waiting for
+  the others. A call whose template does not resolve now takes no template
+  lock and no gate and fails with its own error: `template=` naming a template
+  that is not loaded (`Template not loaded: …`), or a tool that acts on one
+  template (`run`, `update`, `downgrade`, …) called with no `template=` while
+  several are loaded (`more than one template is loaded (…)`).
+  `session_info`'s `locks` lists a call holding several templates' locks once
+  per template, and a call whose template did not resolve with `gate` `null`.
+  A write that fans out over several templates (`all_templates=true`,
+  `check_hosts`, `reload_openqa`, `set_host_state`, …) and any call with
+  nothing loaded still take the session exclusively.
 - MCP: a background job whose template does not resolve is refused with
   `not started: …`, naming the fix, and no job id. Before, it started a job
   that failed at once, or that reported `session busy` when another

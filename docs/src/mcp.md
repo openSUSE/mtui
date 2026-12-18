@@ -287,6 +287,11 @@ The three lifecycle tools are always part of the `core` profile.
   `waiting_gate`, `waiting_session` or `holding`; a `waiting_resolve` call
   waits for the session to work out which locks it needs, so its `gate` and
   `rrid` are still `null`), `started_ms` (Unix milliseconds) and `elapsed_s`.
+  A call holding several templates' locks is listed once per template, and
+  a read waiting for one of them in sorted order (see
+  [Locking](#locking-and-busy-sessions)) is also listed `holding` on each it
+  has taken; one whose template did not resolve holds no lock and is
+  listed `holding` with `gate` `null`.
   `waiting_exclusive` lists each exclusive call waiting for the session's
   registry gate, oldest first: its `tool`, `rrid` (`null` when it acts on no
   one template), `job` (as in `locks`) and `waited_s`, how long it has
@@ -427,10 +432,20 @@ Each session serialises its calls with two kinds of lock. A call on one
 template takes that template's lock, then the session's registry gate shared:
 calls on different templates run in parallel, calls on the same template run
 one after another. A call that addresses no template takes the gate shared
-only. A forced or changed reload of a loaded template, `unload`,
-`regenerate`, the setters and a fan-out over several templates take the
-gate exclusively, so they wait for every running call on the session to
-end.
+only. A read-only tool that fans out over several templates takes each of
+their locks, then the gate shared, and runs alongside calls on other
+templates. While a call runs on one of them, however long, it waits holding
+none of their locks. Only when, 60 s or more after it started, it takes one
+and finds another busy (as when they are kept busy in turn) does it take them
+one by one in sorted order, holding those it has taken and listing them in
+`session_info`'s `locks`; two such reads cannot deadlock because both take the
+locks in that order. A call whose template does not resolve (`template=`
+naming one that is not loaded, or no `template=` for a tool that acts on one
+template while several are loaded) takes no template lock and no gate, and
+fails with its own error. A forced or changed reload of a loaded template,
+`unload`, `regenerate`, the setters, a write that fans out over several
+templates and a call with nothing loaded take the gate exclusively, so they
+wait for every running call on the session to end.
 
 - `load_template` of a template the session does not hold yet takes that
   template's lock, then the gate shared, so it runs alongside every other

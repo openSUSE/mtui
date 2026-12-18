@@ -13,10 +13,16 @@
 //! **Per-template lock discipline.** A shared/exclusive registry gate
 //! (a `tokio::sync::RwLock`) plus a lazily-created per-RRID lock map:
 //! `command_lock` takes the gate *shared* + one per-RRID lock for a
-//! single-template call, the gate *shared* with no per-RRID lock for a command
-//! addressing no template ([`mtui_core::addresses_template`]), and the gate
-//! *exclusive* for fan-out and for commands that must land on the canonical
-//! session ([`Command::requires_canonical_session`]).
+//! single-template call, each template's per-RRID lock then the gate *shared*
+//! for a read-only fan-out, the gate *shared* with no per-RRID lock for a
+//! command addressing no template ([`mtui_core::addresses_template`]), no lock
+//! at all for a call whose template does not resolve, and the gate *exclusive*
+//! for a write fan-out and for commands that must land on the canonical
+//! session ([`Command::requires_canonical_session`]). A read-only fan-out
+//! waits for one template lock holding none, unless a round of try-locks
+//! fails after `GATE_EXCLUSIVE_WAIT`; then it takes them all in sorted order,
+//! holding those it has, which cannot deadlock since every multi-lock holder
+//! uses that order.
 //! The exception is a load of a template not loaded yet
 //! ([`Command::loaded_target`]): it takes
 //! that RRID's lock and the gate shared, runs on a fork, and publishes the new
@@ -967,6 +973,9 @@ pub struct McpSession {
     /// Test hook run as soon as a call takes the hold its fork is built in.
     #[cfg(test)]
     fork_hook: StdMutex<Option<ForkHook>>,
+    /// Test hook run as soon as a call has planned its locks.
+    #[cfg(test)]
+    plan_hook: StdMutex<Option<ForkHook>>,
 }
 
 /// Builds an authenticated TeReGen client for a session.
@@ -981,14 +990,14 @@ pub type TeregenWriter =
 /// hence the leading underscores.
 #[must_use = "dropping the CommandLock immediately releases the gate"]
 pub enum CommandLock {
-    /// A single-template hold: the registry gate shared **plus** one per-RRID
-    /// lock. Declaration order drops `_shared` first, then `_rrid`, the reverse
-    /// of the acquire order.
+    /// A template-scoped hold: the registry gate shared **plus** the per-RRID
+    /// lock of each template the call acts on. Declaration order drops
+    /// `_shared` first, then `_rrids`, the reverse of the acquire order.
     Scoped {
         /// The registry gate held in shared mode (dropped first).
         _shared: OwnedRwLockReadGuard<()>,
-        /// The per-RRID lock (dropped second).
-        _rrid: OwnedMutexGuard<()>,
+        /// The per-RRID locks (dropped second).
+        _rrids: Vec<OwnedMutexGuard<()>>,
         /// This hold's entry in the lock view.
         _claim: Ticket,
         /// The template the call loads, when it loads one the session did
@@ -1014,6 +1023,9 @@ pub enum CommandLock {
         #[allow(dead_code)] OwnedRwLockWriteGuard<()>,
         #[allow(dead_code)] Ticket,
     ),
+    /// No template lock and no gate, for a call whose template does not
+    /// resolve: its dispatch on a fork fails before it claims any template.
+    Ungated(#[allow(dead_code)] Ticket),
 }
 
 /// The holds a command invocation needs, as `command_lock` plans them.
@@ -1023,6 +1035,9 @@ enum LockPlan {
     Shared,
     /// One template's per-RRID lock, then the gate shared.
     Scoped(TemplateKey),
+    /// Several templates' per-RRID locks, sorted by key, then the gate
+    /// shared, for a read-only fan-out.
+    Templates(Vec<TemplateKey>),
     /// As [`Scoped`](Self::Scoped), for a load of a template not loaded yet.
     Load(TemplateKey),
     /// As [`Scoped`](Self::Scoped), for a reload of a loaded template that
@@ -1030,6 +1045,9 @@ enum LockPlan {
     Reactivate(TemplateKey),
     /// The gate exclusive.
     Exclusive,
+    /// No template lock and no gate: the call's template does not resolve,
+    /// so its dispatch fails.
+    Unresolved,
 }
 
 /// Which scoped [`LockPlan`] a hold was taken for.
@@ -1127,7 +1145,7 @@ impl CommandLock {
     fn claim_id(&self) -> u64 {
         match self {
             Self::Scoped { _claim, .. } => _claim.id(),
-            Self::Shared(_, claim) | Self::Exclusive(_, claim) => claim.id(),
+            Self::Shared(_, claim) | Self::Exclusive(_, claim) | Self::Ungated(claim) => claim.id(),
         }
     }
 }
@@ -1220,6 +1238,8 @@ impl McpSession {
             teregen_writer: StdMutex::new(None),
             #[cfg(test)]
             fork_hook: StdMutex::new(None),
+            #[cfg(test)]
+            plan_hook: StdMutex::new(None),
         })
     }
 
@@ -1719,9 +1739,16 @@ impl McpSession {
     /// * **exactly one** loaded template → that template's per-RRID lock, then
     ///   the gate *shared*, so different-RRID commands run concurrently while
     ///   same-RRID ones serialise and none overlaps a registry mutation;
-    /// * fan-out / unscoped-multi, other canonical-session commands, or anything
-    ///   resolving to no real template → the gate *exclusive*, once in-flight
-    ///   calls drain; see [`gate_exclusive`](Self::gate_exclusive);
+    /// * a read-only fan-out over several loaded templates → each of their
+    ///   per-RRID locks, then the gate *shared*, waiting for a busy one while
+    ///   holding none until a bound; see
+    ///   [`take_template_locks`](Self::take_template_locks);
+    /// * a template that does not resolve (not loaded, ambiguous, or an argv
+    ///   that does not parse) → no template lock and no gate: the dispatch
+    ///   fails with its own error before it claims anything;
+    /// * a write over several templates, other canonical-session commands, or
+    ///   nothing loaded → the gate *exclusive*, once in-flight calls drain;
+    ///   see [`gate_exclusive`](Self::gate_exclusive);
     /// * a load of a template not loaded yet → that template's per-RRID lock,
     ///   then the gate *shared*: no running call can touch it, and the load
     ///   publishes it into the canonical session itself.
@@ -1765,7 +1792,9 @@ impl McpSession {
                     )
                     .await?
             };
-            let (target, kind) = match plan {
+            #[cfg(test)]
+            self.run_plan_hook().await;
+            let (targets, kind) = match plan {
                 LockPlan::Shared => {
                     ticket.retarget(None, GateMode::Shared);
                     let shared = self.gate_shared(&ticket).await;
@@ -1784,9 +1813,26 @@ impl McpSession {
                     ticket.retarget(target.as_deref(), GateMode::Exclusive);
                     return Ok((self.exclusive_with(ticket).await?, None));
                 }
-                LockPlan::Scoped(target) => (target, ScopedKind::Call),
-                LockPlan::Load(target) => (target, ScopedKind::Load),
-                LockPlan::Reactivate(target) => (target, ScopedKind::Reactivate),
+                LockPlan::Unresolved => {
+                    let command = registry
+                        .get(name)
+                        .expect("an unresolved plan implies a resolvable command");
+                    let session = ticket.wait(Phase::WaitingResolve, self.fork_hold()).await;
+                    // A load or unload since the plan may have made it resolve.
+                    if self.plan_in(&session, command.as_ref(), argv) != LockPlan::Unresolved {
+                        continue;
+                    }
+                    let forked = fork.map(|(buf, cancel)| {
+                        self.call_fork(&session, display_into(buf), cancel.clone())
+                    });
+                    drop(session);
+                    ticket.advance(Phase::Holding);
+                    return Ok((CommandLock::Ungated(ticket), forked));
+                }
+                LockPlan::Scoped(target) => (vec![target], ScopedKind::Call),
+                LockPlan::Templates(targets) => (targets, ScopedKind::Call),
+                LockPlan::Load(target) => (vec![target], ScopedKind::Load),
+                LockPlan::Reactivate(target) => (vec![target], ScopedKind::Reactivate),
             };
             let command = registry
                 .get(name)
@@ -1794,10 +1840,17 @@ impl McpSession {
             let still = async || {
                 let session = self.fork_hold().await;
                 let stands = match self.plan_in(&session, command.as_ref(), argv) {
-                    LockPlan::Scoped(now) => kind == ScopedKind::Call && now == target,
-                    LockPlan::Load(now) => kind == ScopedKind::Load && now == target,
-                    LockPlan::Reactivate(now) => kind == ScopedKind::Reactivate && now == target,
-                    LockPlan::Shared | LockPlan::Exclusive => false,
+                    LockPlan::Scoped(now) => {
+                        kind == ScopedKind::Call && std::slice::from_ref(&now) == targets
+                    }
+                    LockPlan::Templates(now) => kind == ScopedKind::Call && now == targets,
+                    LockPlan::Load(now) => {
+                        kind == ScopedKind::Load && std::slice::from_ref(&now) == targets
+                    }
+                    LockPlan::Reactivate(now) => {
+                        kind == ScopedKind::Reactivate && std::slice::from_ref(&now) == targets
+                    }
+                    LockPlan::Shared | LockPlan::Exclusive | LockPlan::Unresolved => false,
                 };
                 stands.then(|| {
                     fork.map(|(buf, cancel)| {
@@ -1805,11 +1858,11 @@ impl McpSession {
                     })
                 })
             };
-            let key = (kind == ScopedKind::Load).then(|| target.key.clone());
+            let key = (kind == ScopedKind::Load).then(|| targets[0].key.clone());
             interned.loads.clone_from(&key);
             let reactivates = kind == ScopedKind::Reactivate;
             match self
-                .scoped_attempt(ticket, &target, key, reactivates, still)
+                .scoped_attempt(ticket, &targets, key, reactivates, still)
                 .await
             {
                 Ok(held) => return Ok(held),
@@ -1902,34 +1955,43 @@ impl McpSession {
                     known: true,
                 })
             }
-            ResolvedTemplates::Loaded(_)
-            | ResolvedTemplates::NullReport
-            | ResolvedTemplates::Unresolved => LockPlan::Exclusive,
+            // Sorted, so two fan-outs agree on the order they try the locks in.
+            ResolvedTemplates::Loaded(mut rrids) if crate::tools::is_read_only(command.name()) => {
+                rrids.sort();
+                rrids.dedup();
+                LockPlan::Templates(
+                    rrids
+                        .into_iter()
+                        .map(|key| TemplateKey {
+                            lock: self.lock_for(&key),
+                            key,
+                            known: true,
+                        })
+                        .collect(),
+                )
+            }
+            // Fails at dispatch with its own error: no template lock, no gate.
+            ResolvedTemplates::Unresolved => LockPlan::Unresolved,
+            // A write over several templates, or over the empty null report.
+            ResolvedTemplates::Loaded(_) | ResolvedTemplates::NullReport => LockPlan::Exclusive,
         }
     }
 
-    /// Takes `target`'s per-RRID lock, then the gate shared — the order every
+    /// Takes `targets`' per-RRID locks, then the gate shared — the order every
     /// caller holding both follows — and keeps them with what `still` returns
-    /// if it confirms the target, else releases both and hands `ticket` back
-    /// for the caller to retry with. `loads` names the template a load of one
-    /// not yet loaded is for; `reactivates` marks a reload that may only make
-    /// its loaded template active again.
+    /// if it confirms the targets, else releases them all and hands `ticket`
+    /// back for the caller to retry with. `loads` names the template a load of
+    /// one not yet loaded is for; `reactivates` marks a reload that may only
+    /// make its loaded template active again.
     async fn scoped_attempt<T>(
         &self,
         ticket: Ticket,
-        target: &TemplateKey,
+        targets: &[TemplateKey],
         loads: Option<String>,
         reactivates: bool,
         still: impl AsyncFnOnce() -> Option<T>,
     ) -> Result<(CommandLock, T), Ticket> {
-        let named = (!target.key.is_empty()).then_some(target.key.as_str());
-        ticket.retarget(named, GateMode::Shared);
-        let rrid = ticket
-            .wait(
-                Phase::WaitingTemplate,
-                Arc::clone(&target.lock).lock_owned(),
-            )
-            .await;
+        let rrids = Self::take_template_locks(&ticket, targets).await;
         let shared = self.gate_shared(&ticket).await;
         // Unbounded but filed: the session mutex is held across a shared gate
         // hold only by brief resolves and forks and by a close bounded by
@@ -1941,13 +2003,87 @@ impl McpSession {
         Ok((
             CommandLock::Scoped {
                 _shared: shared,
-                _rrid: rrid,
+                _rrids: rrids,
                 _claim: ticket,
                 loads,
                 reactivates,
             },
             kept,
         ))
+    }
+
+    /// Every one of `targets`' per-RRID locks. Each round waits for a
+    /// contended lock holding nothing, then tries the others, and on a busy
+    /// one releases them all and waits for that one instead: waiting on each
+    /// in turn would hold the first for as long as a job runs on a later one.
+    /// Once a round fails after [`GATE_EXCLUSIVE_WAIT`] it takes them all in
+    /// sorted order instead, holding those it has, so templates busy in turn
+    /// cannot starve it.
+    async fn take_template_locks(
+        ticket: &Ticket,
+        targets: &[TemplateKey],
+    ) -> Vec<OwnedMutexGuard<()>> {
+        if let [target] = targets {
+            let named = (!target.key.is_empty()).then_some(target.key.as_str());
+            ticket.retarget(named, GateMode::Shared);
+            let rrid = ticket
+                .wait(
+                    Phase::WaitingTemplate,
+                    Arc::clone(&target.lock).lock_owned(),
+                )
+                .await;
+            return vec![rrid];
+        }
+        let keys: Vec<String> = targets.iter().map(|t| t.key.clone()).collect();
+        let deadline = tokio::time::Instant::now() + GATE_EXCLUSIVE_WAIT;
+        let mut next = 0;
+        let rounds = 'retry: loop {
+            ticket.retarget(Some(keys[next].as_str()), GateMode::Shared);
+            let waited = ticket
+                .wait(
+                    Phase::WaitingTemplate,
+                    Arc::clone(&targets[next].lock).lock_owned(),
+                )
+                .await;
+            let mut waited = Some(waited);
+            let mut held = Vec::with_capacity(targets.len());
+            for (i, target) in targets.iter().enumerate() {
+                let guard = if i == next {
+                    waited.take()
+                } else {
+                    Arc::clone(&target.lock).try_lock_owned().ok()
+                };
+                let Some(guard) = guard else {
+                    if tokio::time::Instant::now() >= deadline {
+                        break 'retry None;
+                    }
+                    next = i;
+                    continue 'retry;
+                };
+                held.push(guard);
+            }
+            break Some(held);
+        };
+        // No deadlock: a round waits holding nothing; this holds only keys sorted before its wait.
+        let held = match rounds {
+            Some(held) => held,
+            None => {
+                let mut held = Vec::with_capacity(targets.len());
+                for (i, target) in targets.iter().enumerate() {
+                    ticket.wait_holding(&keys[..i], &keys[i]);
+                    let guard = ticket
+                        .wait(
+                            Phase::WaitingTemplate,
+                            Arc::clone(&target.lock).lock_owned(),
+                        )
+                        .await;
+                    held.push(guard);
+                }
+                held
+            }
+        };
+        ticket.hold_templates(&keys);
+        held
     }
 
     /// The registry gate in shared mode, once no exclusive request filed
@@ -2039,7 +2175,7 @@ impl McpSession {
                 .await;
             let still = async || (self.scope_key(rrid).await == target).then_some(());
             match self
-                .scoped_attempt(ticket, &target, None, false, still)
+                .scoped_attempt(ticket, std::slice::from_ref(&target), None, false, still)
                 .await
             {
                 Ok((held, ())) => return held,
@@ -2616,14 +2752,14 @@ impl McpSession {
             // the canonical session; the fork's config/registry structure is
             // discarded, which is sound because anything mutating those declares
             // `requires_canonical_session` and takes the exclusive path.
-            CommandLock::Scoped { .. } | CommandLock::Shared(..) => {
+            CommandLock::Scoped { .. } | CommandLock::Shared(..) | CommandLock::Ungated(..) => {
                 // *Spawned*: the caller drives us via `join!` on one task, and
                 // only a separate task yields real parallelism (hence the owned
                 // `Arc<dyn Command>` and cloned argv). The lock already proved
                 // the command resolves.
                 let command = registry
                     .get(name)
-                    .expect("shared/scoped lock implies a resolvable command")
+                    .expect("shared/scoped/ungated lock implies a resolvable command")
                     .clone();
                 let mut call_session = fork.expect("a shared hold comes with its fork");
                 if loading.is_some() || reactivating {
@@ -3939,6 +4075,14 @@ impl McpSession {
     /// Awaits the installed fork hook, if any.
     async fn run_fork_hook(&self) {
         let hook = self.fork_hook.lock().expect("fork hook poisoned").clone();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Awaits the installed plan hook, if any.
+    async fn run_plan_hook(&self) {
+        let hook = self.plan_hook.lock().expect("plan hook poisoned").clone();
         if let Some(hook) = hook {
             hook().await;
         }
@@ -6319,6 +6463,556 @@ mod tests {
         report.base_mut().rrid = Some(RequestReviewID::parse(rrid).unwrap());
         guard.templates.add(Box::new(report));
         guard.templates.set_active(rrid);
+    }
+
+    /// With two templates loaded no read-only tool plans the gate exclusive,
+    /// and a read fanning out over both plans both templates' locks, sorted.
+    /// Kills: the read-only arm removed, and its keys left in load order.
+    #[tokio::test]
+    async fn no_read_only_command_plans_exclusive_with_two_templates_loaded() {
+        let sess = session(test_config());
+        // Loaded out of order, so only a sort yields [A, B].
+        seed_one_template(&sess, RRID_B).await;
+        seed_one_template(&sess, RRID_A).await;
+        let registry = register_all();
+        let mut checked = Vec::new();
+        for name in registry.names() {
+            let command = registry.get(name).expect("listed");
+            if crate::deny::is_denied(name)
+                || !crate::tools::is_read_only(name)
+                || !addresses_template(command.as_ref())
+            {
+                continue;
+            }
+            let ticket = sess.locks.open_resolving(Caller::tool(name));
+            let plan = sess
+                .lock_plan(&ticket, &registry, name, &[])
+                .await
+                .expect(name);
+            assert_ne!(plan, LockPlan::Exclusive, "{name}");
+            if command.scope() == mtui_core::Scope::Fanout {
+                let LockPlan::Templates(keys) = &plan else {
+                    panic!("{name}: {plan:?}");
+                };
+                let keys: Vec<&str> = keys.iter().map(|k| k.key.as_str()).collect();
+                assert_eq!(keys, [RRID_A, RRID_B], "{name}");
+            }
+            checked.push(name);
+        }
+        for name in [
+            "list_locks",
+            "report_check",
+            "show_log",
+            "list_hosts",
+            "openqa_jobs",
+            "list_metadata",
+            "show_diff",
+            "show_update_repos",
+            "coverage",
+        ] {
+            assert!(checked.contains(&name), "{name} not checked: {checked:?}");
+        }
+    }
+
+    /// Kills: the read-only condition dropped from the several-templates arm.
+    #[tokio::test]
+    async fn a_write_fanning_out_over_two_templates_still_plans_exclusive() {
+        let sess = session(test_config());
+        seed_one_template(&sess, RRID_A).await;
+        seed_one_template(&sess, RRID_B).await;
+        let registry = register_all();
+        for name in ["check_hosts", "reload_openqa"] {
+            let ticket = sess.locks.open_resolving(Caller::tool(name));
+            let plan = sess.lock_plan(&ticket, &registry, name, &[]).await;
+            assert_eq!(plan.expect(name), LockPlan::Exclusive, "{name}");
+        }
+    }
+
+    /// A read-only fan-out that records the template each pass ran on.
+    struct RecordingRead(Arc<StdMutex<Vec<String>>>);
+
+    #[async_trait::async_trait]
+    impl Command for RecordingRead {
+        // The `list_` prefix makes it read-only.
+        fn name(&self) -> &'static str {
+            "list_record_probe"
+        }
+
+        fn scope(&self) -> mtui_core::Scope {
+            mtui_core::Scope::Fanout
+        }
+
+        fn skip_hostless_templates(&self) -> bool {
+            false
+        }
+
+        async fn call(
+            &self,
+            session: &mut Session,
+            _args: &clap::ArgMatches,
+        ) -> mtui_core::CommandResult {
+            let rrid = session.templates.active_rrid().unwrap_or("").to_owned();
+            self.0.lock().unwrap().push(rrid);
+            Ok(())
+        }
+    }
+
+    /// Waits until the lock view has a row that `row` selects.
+    async fn await_row(sess: &McpSession, row: impl Fn(&serde_json::Value) -> bool) {
+        for _ in 0..400 {
+            if sess
+                .lock_view()
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(&row))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("no such row: {}", sess.lock_view());
+    }
+
+    /// A read over two templates while a job runs on one waits for the job,
+    /// holding the other template's lock meanwhile neither. Kills: the read
+    /// planned exclusive (refused busy), the locks waited for in turn (A held
+    /// all along), and the busy template skipped or claimed without its lock.
+    #[tokio::test(start_paused = true)]
+    async fn a_fan_out_read_waits_for_a_job_on_one_template_without_holding_the_other() {
+        let sess = session(test_config());
+        seed_one_template(&sess, RRID_A).await;
+        seed_one_template(&sess, RRID_B).await;
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let mut registry = register_all();
+        registry.register(Arc::new(Probe::timed(
+            "park_probe",
+            Duration::from_secs(600),
+        )));
+        registry.register(Arc::new(RecordingRead(Arc::clone(&seen))));
+        let registry = Arc::new(registry);
+        // B sorts after A, so a read waiting in turn would hold A meanwhile.
+        let ids = sess
+            .start_jobs(
+                Arc::clone(&registry),
+                "park_probe",
+                vec!["-T".to_owned(), RRID_B.to_owned()],
+            )
+            .await
+            .expect("start_jobs succeeds");
+        await_row(&sess, |r| {
+            r["job"] == ids[0].as_str() && r["state"] == "holding"
+        })
+        .await;
+        let started = tokio::time::Instant::now();
+
+        let read = tokio::spawn({
+            let (sess, registry) = (Arc::clone(&sess), Arc::clone(&registry));
+            async move { sess.run_command(&registry, "list_record_probe", &[]).await }
+        });
+        await_row(&sess, |r| {
+            r["tool"] == "list_record_probe"
+                && r["state"] == "waiting_template"
+                && r["rrid"] == RRID_B
+        })
+        .await;
+        assert!(!read.is_finished(), "the read did not wait for the job");
+        let before = tokio::time::Instant::now();
+        assert!(completes(sess.scoped_lock(Some(RRID_A))).await, "A is held");
+        assert_eq!(before.elapsed(), Duration::ZERO);
+
+        read.await.expect("read ran").expect("the read succeeds");
+        assert_eq!(*seen.lock().unwrap(), [RRID_A, RRID_B]);
+        assert!(
+            started.elapsed() >= Duration::from_secs(590),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Kills: an unresolved call planned exclusive, which a running job refuses.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_naming_an_unloaded_template_fails_at_once_while_a_background_job_runs() {
+        let sess = session(test_config());
+        seed_one_template(&sess, RRID_A).await;
+        let registry = registry_with(Probe::forever("park_probe"));
+        let ids = sess
+            .start_jobs(Arc::clone(&registry), "park_probe", Vec::new())
+            .await
+            .expect("start_jobs succeeds");
+        await_row(&sess, |r| {
+            r["job"] == ids[0].as_str() && r["state"] == "holding"
+        })
+        .await;
+
+        let before = tokio::time::Instant::now();
+        let refused = sess
+            .run_command(
+                &registry,
+                "openqa_jobs",
+                &["-T".to_owned(), "SUSE:Maintenance:9:9".to_owned()],
+            )
+            .await
+            .expect_err("not loaded");
+        assert_eq!(before.elapsed(), Duration::ZERO);
+        assert_eq!(refused.exit_code, 1);
+        assert!(
+            refused
+                .stderr
+                .contains("Template not loaded: SUSE:Maintenance:9:9")
+                && !refused.stderr.contains("session busy"),
+            "{}",
+            refused.stderr
+        );
+        sess.job_cancel(&ids[0]).await.expect("cancel answers");
+    }
+
+    /// A call whose template does not resolve fails at once rather than
+    /// yielding to a waiting exclusive call. Kills: such a call taking the
+    /// gate shared (it would wait the whole yield budget) or exclusive.
+    #[tokio::test(start_paused = true)]
+    async fn an_unresolved_call_does_not_yield_to_a_waiting_exclusive_call() {
+        let sess = session(test_config());
+        seed_one_template(&sess, RRID_A).await;
+        seed_one_template(&sess, RRID_B).await;
+        let registry = Arc::new(register_all());
+        let held = sess.scoped_lock(Some(RRID_A)).await;
+        let unload = tokio::spawn({
+            let (sess, registry) = (Arc::clone(&sess), Arc::clone(&registry));
+            async move {
+                sess.run_command(&registry, "unload", &[RRID_B.to_owned()])
+                    .await
+            }
+        });
+        sess.await_exclusive_waiter().await;
+
+        let before = tokio::time::Instant::now();
+        let refused = sess
+            .run_command(&registry, "run", &["true".to_owned()])
+            .await
+            .expect_err("ambiguous");
+        assert_eq!(before.elapsed(), Duration::ZERO);
+        assert_eq!(refused.exit_code, 1);
+        assert!(
+            refused
+                .stderr
+                .starts_with("more than one template is loaded ("),
+            "{}",
+            refused.stderr
+        );
+        assert!(!unload.is_finished(), "the unload stopped waiting");
+        drop(held);
+        unload.await.expect("unload ran").expect("unload succeeds");
+    }
+
+    /// A read waiting on its templates' locks retries when the loaded set
+    /// changes under it, and holds the new set's locks once it runs. Kills:
+    /// the re-check under the session mutex removed, or comparing only the
+    /// count or the first key of the templates.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_over_several_templates_retries_when_a_template_loads_while_it_waits() {
+        const RRID_C: &str = "SUSE:Maintenance:3:3";
+        let sess = session(test_config());
+        seed_one_template(&sess, RRID_A).await;
+        seed_one_template(&sess, RRID_B).await;
+        let registry = Arc::new(register_all());
+        let b = sess.lock_for(RRID_B).lock_owned().await;
+        let read = tokio::spawn({
+            let (sess, registry) = (Arc::clone(&sess), Arc::clone(&registry));
+            async move { sess.command_lock(&registry, "list_hosts", &[]).await }
+        });
+        await_row(&sess, |r| {
+            r["state"] == "waiting_template" && r["rrid"] == RRID_B
+        })
+        .await;
+        // Same count and first key as the planned [A, B].
+        {
+            let mut guard = sess.session().lock().await;
+            guard.templates.remove(RRID_B).await.expect("B unloads");
+        }
+        seed_one_template(&sess, RRID_C).await;
+        let c = sess.lock_for(RRID_C).lock_owned().await;
+        drop(b);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!read.is_finished(), "it ran without C's lock");
+
+        drop(c);
+        let lock = read.await.expect("read ran").expect("a hold");
+        assert!(matches!(lock, CommandLock::Scoped { .. }));
+        let view = sess.lock_view();
+        let rows: Vec<_> = view
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|r| (r["rrid"].clone(), r["state"].clone()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (serde_json::json!(RRID_A), serde_json::json!("holding")),
+                (serde_json::json!(RRID_C), serde_json::json!("holding"))
+            ],
+            "{view}"
+        );
+    }
+
+    /// An unresolved plan is checked again under the session mutex before
+    /// the call forks with no lock. Kills: the ungated arm forking without
+    /// re-planning, so a template loaded meanwhile runs without its lock.
+    #[tokio::test(start_paused = true)]
+    async fn the_unresolved_plan_is_rechecked_before_its_ungated_fork() {
+        const RRID_C: &str = "SUSE:Maintenance:3:3";
+        let sess = session(test_config());
+        seed_one_template(&sess, RRID_A).await;
+        let registry = Arc::new(register_all());
+        let held: Arc<StdMutex<Option<OwnedMutexGuard<()>>>> = Arc::new(StdMutex::new(None));
+        let fired = Arc::new(AtomicBool::new(false));
+        *sess.plan_hook.lock().unwrap() = Some(Arc::new({
+            let (weak, held, fired) =
+                (Arc::downgrade(&sess), Arc::clone(&held), Arc::clone(&fired));
+            move || {
+                let (weak, held, fired) = (weak.clone(), Arc::clone(&held), Arc::clone(&fired));
+                Box::pin(async move {
+                    if fired.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
+                    let sess = weak.upgrade().expect("the session outlives its call");
+                    seed_one_template(&sess, RRID_C).await;
+                    let c = sess.lock_for(RRID_C).lock_owned().await;
+                    *held.lock().unwrap() = Some(c);
+                })
+            }
+        }));
+        let argv = vec!["-T".to_owned(), RRID_C.to_owned()];
+        let call = tokio::spawn({
+            let (sess, registry) = (Arc::clone(&sess), Arc::clone(&registry));
+            async move { sess.command_lock(&registry, "list_hosts", &argv).await }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(fired.load(Ordering::SeqCst), "fixture: the hook ran");
+        assert!(!call.is_finished(), "it ran without C's lock");
+
+        drop(held.lock().unwrap().take());
+        let lock = call.await.expect("call ran").expect("a hold");
+        assert!(matches!(lock, CommandLock::Scoped { .. }));
+    }
+
+    /// An unresolved call is listed holding, with no gate. Kills: the
+    /// ungated arm not advancing its ticket to holding.
+    #[tokio::test(start_paused = true)]
+    async fn an_unresolved_call_is_listed_holding_no_gate() {
+        let sess = session(test_config());
+        seed_one_template(&sess, RRID_A).await;
+        let registry = register_all();
+        let argv = ["-T".to_owned(), "SUSE:Maintenance:9:9".to_owned()];
+        let lock = sess
+            .command_lock(&registry, "openqa_jobs", &argv)
+            .await
+            .expect("a hold");
+        assert!(matches!(lock, CommandLock::Ungated(..)));
+        let view = sess.lock_view();
+        let row = &view.as_array().expect("rows")[0];
+        assert_eq!(
+            (&row["tool"], &row["state"], &row["gate"]),
+            (
+                &serde_json::json!("openqa_jobs"),
+                &serde_json::json!("holding"),
+                &serde_json::Value::Null
+            ),
+            "{view}"
+        );
+    }
+
+    /// Holds `rrid`'s lock for 10 s at a time, `gap` apart, from `offset` on.
+    fn churn(
+        sess: &Arc<McpSession>,
+        rrid: &'static str,
+        offset: Duration,
+        gap: Duration,
+    ) -> JoinHandle<()> {
+        let sess = Arc::clone(sess);
+        tokio::spawn(async move {
+            tokio::time::sleep(offset).await;
+            loop {
+                let held = sess.lock_for(rrid).lock_owned().await;
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                drop(held);
+                tokio::time::sleep(gap).await;
+            }
+        })
+    }
+
+    /// How long a read over [A, B] takes while each is held in turn, `gap`
+    /// apart and offset by 5 s, or `None` past `bound`.
+    async fn read_over_churned_templates(gap: Duration, bound: Duration) -> Option<Duration> {
+        let sess = session(test_config());
+        seed_one_template(&sess, RRID_A).await;
+        seed_one_template(&sess, RRID_B).await;
+        let registry = register_all();
+        let a = churn(&sess, RRID_A, Duration::ZERO, gap);
+        let b = churn(&sess, RRID_B, Duration::from_secs(5), gap);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let started = tokio::time::Instant::now();
+        let took = tokio::time::timeout(bound, sess.command_lock(&registry, "list_hosts", &[]))
+            .await
+            .ok()
+            .map(|lock| {
+                assert!(matches!(lock, Ok(CommandLock::Scoped { .. })));
+                started.elapsed()
+            });
+        a.abort();
+        b.abort();
+        took
+    }
+
+    /// A read over two templates never both free at once still runs, within
+    /// its window and one hold. Kills: the rounds retried with no bound.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_over_templates_busy_in_turn_runs_once_its_window_is_spent() {
+        let bound = GATE_EXCLUSIVE_WAIT + Duration::from_secs(10);
+        let took = read_over_churned_templates(Duration::from_millis(1), bound).await;
+        assert!(took.is_some(), "still waiting after {bound:?}");
+    }
+
+    /// Control: with a gap in which both are free the read runs inside its
+    /// window, so the probe above can complete only through the fallback.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_over_templates_free_together_runs_within_its_window() {
+        let took = read_over_churned_templates(Duration::from_secs(20), GATE_EXCLUSIVE_WAIT)
+            .await
+            .expect("it runs");
+        assert!(took < GATE_EXCLUSIVE_WAIT, "{took:?}");
+    }
+
+    /// A read over two templates waiting for a long job on one leaves the
+    /// other free past its window too. Kills: the lone wait bounded by the
+    /// window, and the fallback taken without a failed round.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_waiting_for_a_long_job_holds_no_template_past_its_window() {
+        let sess = session(test_config());
+        seed_one_template(&sess, RRID_A).await;
+        seed_one_template(&sess, RRID_B).await;
+        let registry = registry_with(Probe::timed("park_probe", Duration::from_secs(600)));
+        let ids = sess
+            .start_jobs(
+                Arc::clone(&registry),
+                "park_probe",
+                vec!["-T".to_owned(), RRID_B.to_owned()],
+            )
+            .await
+            .expect("start_jobs succeeds");
+        await_row(&sess, |r| {
+            r["job"] == ids[0].as_str() && r["state"] == "holding"
+        })
+        .await;
+        let started = tokio::time::Instant::now();
+        let read = tokio::spawn({
+            let (sess, registry) = (Arc::clone(&sess), Arc::clone(&registry));
+            async move { sess.command_lock(&registry, "list_hosts", &[]).await }
+        });
+        for at in [70, 370] {
+            tokio::time::sleep_until(started + Duration::from_secs(at)).await;
+            assert!(!read.is_finished(), "it ran during the job");
+            let before = tokio::time::Instant::now();
+            assert!(
+                completes(sess.scoped_lock(Some(RRID_A))).await,
+                "A held at {at}s"
+            );
+            assert_eq!(before.elapsed(), Duration::ZERO);
+        }
+        let lock = read.await.expect("read ran").expect("a hold");
+        assert!(matches!(lock, CommandLock::Scoped { .. }));
+        assert!(started.elapsed() >= Duration::from_secs(590));
+    }
+
+    /// A read whose round fails past its window waits in sorted order and
+    /// is listed holding what it took. Kills: no fallback, and the held
+    /// template left off the view and `template_holders`.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_in_its_fallback_is_listed_holding_the_templates_it_took() {
+        let sess = session(test_config());
+        seed_one_template(&sess, RRID_A).await;
+        seed_one_template(&sess, RRID_B).await;
+        let registry = Arc::new(register_all());
+        let a = sess.lock_for(RRID_A).lock_owned().await;
+        let read = tokio::spawn({
+            let (sess, registry) = (Arc::clone(&sess), Arc::clone(&registry));
+            async move { sess.command_lock(&registry, "list_hosts", &[]).await }
+        });
+        tokio::time::sleep(GATE_EXCLUSIVE_WAIT + Duration::from_secs(5)).await;
+        let b = sess.lock_for(RRID_B).lock_owned().await;
+        drop(a);
+        await_row(&sess, |r| {
+            r["tool"] == "list_hosts" && r["rrid"] == RRID_A && r["state"] == "holding"
+        })
+        .await;
+        let view = sess.lock_view();
+        assert!(
+            view.as_array()
+                .expect("rows")
+                .iter()
+                .any(|r| r["tool"] == "list_hosts"
+                    && r["rrid"] == RRID_B
+                    && r["state"] == "waiting_template"),
+            "{view}"
+        );
+        let holders = sess
+            .locks
+            .template_holders(RRID_A, None)
+            .expect("A's holder is named");
+        assert!(holders.starts_with("list_hosts ("), "{holders}");
+        assert!(!completes(sess.scoped_lock(Some(RRID_A))).await, "A free");
+
+        drop(b);
+        let lock = read.await.expect("read ran").expect("a hold");
+        assert!(matches!(lock, CommandLock::Scoped { .. }));
+    }
+
+    /// A read over two templates takes the gate shared: it waits out an
+    /// exclusive hold. Kills: the gate skipped for several templates.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_over_several_templates_waits_out_an_exclusive_hold() {
+        let sess = session(test_config());
+        seed_one_template(&sess, RRID_A).await;
+        seed_one_template(&sess, RRID_B).await;
+        let registry = Arc::new(register_all());
+        let exclusive = sess.raw_gate_exclusive().await;
+        let read = tokio::spawn({
+            let (sess, registry) = (Arc::clone(&sess), Arc::clone(&registry));
+            async move { sess.command_lock(&registry, "list_hosts", &[]).await }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!read.is_finished(), "it ran beside an exclusive hold");
+        drop(exclusive);
+        let lock = read.await.expect("read ran").expect("a hold");
+        assert!(matches!(lock, CommandLock::Scoped { .. }));
+    }
+
+    /// A read over two templates yields to an exclusive call filed before
+    /// it. Kills: the gate taken without the yield, or skipped.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_over_several_templates_yields_to_an_earlier_exclusive_call() {
+        let sess = session(test_config());
+        seed_one_template(&sess, RRID_A).await;
+        seed_one_template(&sess, RRID_B).await;
+        let registry = Arc::new(register_all());
+        let shared = sess.raw_gate_shared().await;
+        let exclusive = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            async move { sess.exclusive_lock().await }
+        });
+        sess.await_exclusive_waiter().await;
+        let read = tokio::spawn({
+            let (sess, registry) = (Arc::clone(&sess), Arc::clone(&registry));
+            async move { sess.command_lock(&registry, "list_hosts", &[]).await }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!read.is_finished(), "it overtook the exclusive call");
+
+        drop(shared);
+        let exclusive = exclusive.await.expect("exclusive ran").expect("a hold");
+        assert!(!read.is_finished(), "it ran beside the exclusive hold");
+        drop(exclusive);
+        let lock = read.await.expect("read ran").expect("a hold");
+        assert!(matches!(lock, CommandLock::Scoped { .. }));
     }
 
     const UNLOADED: &str = "SUSE:SLFO:1.2:5";

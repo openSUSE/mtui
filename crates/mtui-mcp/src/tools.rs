@@ -74,8 +74,10 @@ const SUBPARSER_COMMANDS: &[&str] = &["config"];
 ///
 /// These two lists do double duty: `McpServer` builds its audit classification
 /// from the same `read_only` hint, so a name added here for the client's
-/// benefit also stops writing a pre-dispatch `intent` record. Widen them only
-/// for something that really is side-effect-free.
+/// benefit also stops writing a pre-dispatch `intent` record, and the session
+/// lets it fan out over several templates under their locks rather than the
+/// exclusive gate. Widen them only for something that really is
+/// side-effect-free.
 const READ_ONLY_PREFIXES: &[&str] = &["list_", "show_"];
 
 /// Exact names that escape the prefix rule but are still side-effect-free.
