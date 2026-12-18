@@ -404,7 +404,9 @@ mod tests {
         let findings = codes(&v);
         assert!(!findings.iter().any(|(code, _)| matches!(
             code,
-            FindingCode::RollbackIncomplete | FindingCode::RollbackUnshown
+            FindingCode::RollbackIncomplete
+                | FindingCode::RollbackUnshown
+                | FindingCode::RollbackOrderUnverified
         )));
     }
 
