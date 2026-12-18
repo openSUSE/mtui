@@ -532,6 +532,54 @@ mod tests {
         assert_eq!(body.pointer("/zz_top"), Some(&serde_json::json!(1)));
     }
 
+    /// The additions TeReGen's schema of 2026-12-14 makes (`statistics`) do not
+    /// stop a `commit`, and the PUT carries `statistics`. Mutation caught: a
+    /// gate that refuses on schema additions alone.
+    #[tokio::test]
+    async fn the_live_schema_additions_of_2026_12_14_do_not_stop_a_commit() {
+        use crate::commands::testkit::teregen::document_put_body;
+
+        let live: serde_json::Value =
+            serde_json::from_str(mtui_types::fixtures::LIVE_SCHEMA_2026_12_14).unwrap();
+        let drift = mtui_types::report_document::classify_drift(&live);
+        assert_eq!(drift.additive.len(), 7, "{:?}", drift.additive);
+
+        let server = MockServer::start().await;
+        let (_dir, store_file) = store_path();
+        mount_auth_success(&server).await;
+        let doc_id = "SUSE:Maintenance:1:1";
+        let mut raw_value = serde_json::to_value(minimal_document(doc_id)).unwrap();
+        raw_value["statistics"] = serde_json::json!({"tokens": {"in": 3}});
+        let raw = raw_value.to_string();
+        let doc: ReportDocument = raw.parse().unwrap();
+        Mock::given(method("PUT"))
+            .and(wpath(format!("/reports/{doc_id}")))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .set_body_string(raw.clone())
+                    .insert_header("etag", "\"fresh\""),
+            )
+            .mount(&server)
+            .await;
+
+        let (mut session, _buf) = session_with_hosts(doc_id, &["h1"], "ok");
+        let _tmp = set_bare_report_wd(&mut session);
+        let base = session.metadata_mut().base_mut();
+        base.document = Some(doc);
+        base.document_etag = Some("\"x\"".to_owned());
+        base.adopt_unmodelled(&raw);
+        base.schema_additions = drift.additive;
+
+        let client = teregen_v2_client(&server, store_file);
+        commit_document(&mut session, &client).await.unwrap();
+
+        let body = document_put_body(&server, doc_id).await;
+        assert_eq!(
+            body.pointer("/statistics"),
+            Some(&serde_json::json!({"tokens": {"in": 3}}))
+        );
+    }
+
     /// An unreadable document with an unchecked schema refuses: additive
     /// drift cannot be ruled out when the live schema could not be read.
     /// Mutation caught: the gate keying off `schema_additions` only.

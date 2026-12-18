@@ -747,6 +747,39 @@ mod tests {
         );
     }
 
+    /// `GET /api/v2/schema` as served on 2026-12-14, the first with `statistics`.
+    const LIVE_2026_12_14: &str = include_str!("../../tests/fixtures/schema/live-2026-12-14.json");
+
+    /// The `statistics` rollout added one optional property and six `$defs`
+    /// without addressing keywords; none of it may refuse a write. Mutation
+    /// caught: an added `$defs` entry classified as breaking.
+    #[test]
+    fn live_2026_12_14_is_additive_only() {
+        let live: Value = serde_json::from_str(LIVE_2026_12_14).unwrap();
+
+        let drift = classify_drift(&live);
+
+        assert!(drift.breaking.is_empty(), "{}", drift.breaking.join(", "));
+        let mut want: Vec<String> = [
+            "round_kind",
+            "seconds",
+            "seconds_by_name",
+            "statistics",
+            "token_counts",
+            "token_counts_by_name",
+        ]
+        .iter()
+        .map(|def| format!("/$defs/{def}: added to live"))
+        .collect();
+        want.push("/properties/statistics: added to live as optional".to_owned());
+        assert_eq!(drift.additive, want);
+        assert_eq!(
+            schema_drift(&live).as_deref(),
+            Some("/$defs/round_kind: added to live"),
+            "schema_drift keeps reporting every difference, additive ones included"
+        );
+    }
+
     /// JSON pointer and text of some `description` in `v`.
     fn first_description(v: &Value) -> Option<(String, String)> {
         fn walk(v: &Value, path: &mut String) -> Option<(String, String)> {
