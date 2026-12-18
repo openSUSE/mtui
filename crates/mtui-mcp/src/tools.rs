@@ -31,6 +31,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mtui_core::{Registry, command_parser};
+use mtui_types::sanitize::{QUOTE_LIMIT, one_line, one_line_list};
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -175,16 +176,16 @@ pub(crate) fn reject_unknown_kwargs<'a>(
     allowed: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), McpCommandError> {
     let allowed: std::collections::BTreeSet<&str> = allowed.into_iter().collect();
-    let mut unknown: Vec<&str> = kwargs
+    let mut unknown: Vec<String> = kwargs
         .keys()
-        .map(String::as_str)
-        .filter(|k| !allowed.contains(k))
+        .filter(|k| !allowed.contains(k.as_str()))
+        .cloned()
         .collect();
     if unknown.is_empty() {
         return Ok(());
     }
     unknown.sort_unstable();
-    let names = unknown.join(", ");
+    let names = one_line_list(&unknown, QUOTE_LIMIT);
     Err(McpCommandError {
         stdout: String::new(),
         stderr: format!("unknown argument(s): {names}"),
@@ -812,7 +813,8 @@ fn wait_seconds_arg(kwargs: &Map<String, Value>) -> Result<Duration, McpCommandE
             Ok(Duration::from_secs(secs))
         }
         Some(other) => Err(refuse(format!(
-            "wait_seconds must be an integer, got {other}"
+            "wait_seconds must be an integer, got {}",
+            one_line(&other.to_string(), Some(QUOTE_LIMIT))
         ))),
     }
 }
@@ -857,6 +859,19 @@ mod tests {
         assert_eq!(err.exit_code, 1);
         assert!(err.stdout.is_empty());
         assert_eq!(err.stderr, "unknown argument(s): aaa, zzz");
+    }
+
+    #[test]
+    fn reject_unknown_kwargs_cleans_and_bounds_the_names() {
+        let mut kwargs = Map::new();
+        kwargs.insert(crate::testkit::hostile_text(), json!(1));
+        let err = reject_unknown_kwargs(&kwargs, ["template"]).expect_err("refused");
+        assert!(
+            err.stderr.starts_with("unknown argument(s): ab FORGED y"),
+            "{}",
+            err.stderr
+        );
+        crate::testkit::assert_cleaned_and_bounded(&err.stderr);
     }
 
     struct AliasedCommand;
@@ -2130,6 +2145,22 @@ mod tests {
                 "got: {err:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn dispatch_job_status_cleans_and_bounds_a_wrong_typed_wait_seconds() {
+        let session = McpSession::new(Config::default());
+        let kwargs = json!({ "job_id": "x-1", "wait_seconds": crate::testkit::hostile_text() });
+        let err = dispatch_job_tool(&session, "job_status", kwargs.as_object().unwrap(), None)
+            .await
+            .expect_err("a string is refused");
+        assert!(
+            err.stderr
+                .starts_with("wait_seconds must be an integer, got \"a"),
+            "{}",
+            err.stderr
+        );
+        crate::testkit::assert_cleaned_and_bounded(&err.stderr);
     }
 
     /// `job_cancel` advertises no `wait_seconds`, so passing one is a clean
