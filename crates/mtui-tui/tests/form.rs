@@ -577,3 +577,23 @@ fn an_empty_new_issues_list_still_shows_its_header_row() {
         }
     );
 }
+
+/// A C0 control the form cannot leave in place is refused at its own field.
+/// Mutation caught: the default arm reports the whole section instead.
+#[test]
+fn a_save_holding_a_control_character_is_refused_at_its_field() {
+    let mut form = form(OPENQA_L3);
+    let nul = char::from_u32(0).unwrap();
+
+    form.set_text("/issues/bnc#1253357/comment", &format!("a{nul}b"))
+        .unwrap();
+    let refused = form.save().unwrap_err();
+
+    assert_eq!(refused.pointer, "/issues/bnc#1253357/comment");
+    assert!(
+        refused
+            .message
+            .contains("/issues/bnc#1253357/comment: line 1: U+0000"),
+        "{refused:?}"
+    );
+}

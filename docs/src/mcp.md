@@ -615,7 +615,10 @@ Replaces one tester section with `value`.
 - The whole candidate document is re-parsed against the typed schema, and a
   value carrying a key the schema would drop (an unknown key in a closed
   object, or `null` on an optional field) is refused. A refusal lists the
-  offending pointers and leaves the report untouched. String patterns and
+  offending pointers and leaves the report untouched. Text that newly holds
+  a C0 control other than tab, newline and carriage return is refused,
+  naming its pointer, line and code point (`/comment: line 1: U+0000`); text
+  sent back as stored is not judged. String patterns and
   array minimums are **not** checked locally, so the server can still refuse
   at `commit`.
 - A write changes local state only and marks the report dirty; `commit`
