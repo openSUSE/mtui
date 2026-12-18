@@ -143,6 +143,68 @@ async fn a_rejected_write_leaves_the_document_untouched_and_clean() {
 }
 
 #[tokio::test]
+async fn a_control_character_write_is_refused_and_leaves_the_report_clean() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    let before = state(&session, RRID).await;
+    let nul = char::from_u32(0).unwrap();
+
+    let msg = refusal(
+        &session,
+        "report_field_write",
+        json!({"pointer": "/issues/bnc#1276308/comment", "value": format!("a{nul}b")}),
+    )
+    .await;
+    assert!(
+        msg.contains("/issues/bnc#1276308/comment: line 1: U+0000"),
+        "{msg}"
+    );
+    assert!(!msg.contains(nul), "{msg}");
+
+    let msg = refusal(
+        &session,
+        "report_section_write",
+        json!({"section": "comment", "value": format!("a{nul}b")}),
+    )
+    .await;
+    assert!(msg.contains("/comment: line 1: U+0000"), "{msg}");
+    assert!(!msg.contains(nul), "{msg}");
+
+    let mut issue = call(
+        &session,
+        "report_issue_read",
+        json!({"issue_id": "bnc#1276308"}),
+    )
+    .await["issue"]
+        .clone();
+    issue["comment"] = json!(format!("a{nul}b"));
+    let msg = refusal(
+        &session,
+        "report_issue_write",
+        json!({"issue_id": "bnc#1276308", "value": issue}),
+    )
+    .await;
+    assert!(
+        msg.contains("/issues/bnc#1276308/comment: line 1: U+0000"),
+        "{msg}"
+    );
+    assert!(!msg.contains(nul), "{msg}");
+
+    let msg = refusal(
+        &session,
+        "report_new_issue_write",
+        json!({"issue_id": "bsc#1234567", "title": "t", "comment": format!("a{nul}b")}),
+    )
+    .await;
+    assert!(
+        msg.contains("/issues/bsc#1234567/comment: line 1: U+0000"),
+        "{msg}"
+    );
+    assert!(!msg.contains(nul), "{msg}");
+
+    assert_eq!(state(&session, RRID).await, before);
+}
+
+#[tokio::test]
 async fn a_pipeline_owned_section_write_is_refused() {
     let session = loaded(Some(MAINTENANCE_OBS)).await;
     let (document, _) = state(&session, RRID).await;

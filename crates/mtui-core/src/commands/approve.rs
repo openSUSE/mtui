@@ -1517,6 +1517,13 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains("non-empty string"), "{err}");
+            let bad = format!("ali{}ce", char::from_u32(0).unwrap());
+            let err = Approve
+                .call(&mut session, &matches(&Approve, &["-r", bad.as_str()]))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("--reviewer"), "{err}");
+            assert!(err.to_string().contains("U+0000"), "{err}");
             let err = Approve
                 .call(&mut session, &matches(&Approve, &["-r", "alice"]))
                 .await
