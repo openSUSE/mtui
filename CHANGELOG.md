@@ -8,6 +8,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [26.4.4] - 2026-12-18
+
 ### Fixed
 
 - `commit`, `approve --reviewer`, `reject --reviewer` and `request_review` work
