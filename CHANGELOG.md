@@ -8,6 +8,82 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- `commit`, `approve --reviewer`, `reject --reviewer` and `request_review` work
+  again against TeReGen's current report schema. Since TeReGen began serving
+  `statistics` on 2026-12-14 they all stopped with `teregen's report schema
+  differs from this mtui's (/$defs/round_kind: added to live); upgrade mtui
+  before writing`, and so did `approve`, which needs a committed report. A
+  schema that only adds optional properties, a new `$defs` entry without an
+  `$anchor`/`$id`/`$recursiveAnchor`, or an annotation (`description`,
+  `title`, `$comment`, `examples`, `default`, `deprecated`) no longer stops a
+  write: properties mtui does not model are kept where they can be paired
+  with the typed model and sent back, and one that cannot (its list entry was
+  changed or removed) is logged as a warning naming it; the `report_*` tools
+  neither show nor write them. Anything else (a removed or changed property,
+  a new required one or a new enum value, a property added under `new_issues`
+  items, under a conditional, or to a node that had no `properties`) still
+  refuses writes until mtui is upgraded. Writes are also refused when the
+  loaded document could not be read whole and the live schema adds
+  properties or could not be fetched at load (previously they went through,
+  silently dropping keys), and loading such a document logs a warning.
+  **MCP note:** no tool schema changed.
+- NUL and other C0 controls (all but tab, newline, carriage return) in the
+  report text mtui models no longer reach TeReGen, which fails every read of
+  a report holding one. The `report_*_write` tools and the REPL editor refuse
+  a write that adds one, naming the field, line and code point; `commit`,
+  and the uploads of `approve --reviewer`, `reject --reviewer` and
+  `request_review`, refuse a document whose tester-writable text holds one and
+  send nothing, keeping the edits in the loaded report. Pipeline-owned text no
+  mtui write can change does not block them, and pipeline pre-filled text in
+  a tester-writable section still counts as tester text, fixed with a
+  section write that drops it. A bug you filed is named once, by its
+  `new_issues` pointer. `approve`/`reject --reviewer` refuses a name holding
+  one before sending anything.
+- A password containing shell metacharacters such as `$`, `(`, `)`, `;` or
+  `'` in a URL's userinfo is now masked in command text and output (command
+  logs, the display, MCP replies and exported logs); it was shown in clear.
+  An `@` later in the same whitespace-separated word is now read as
+  userinfo, so text after a bare-host URL can be masked
+  (`https://host;echo@x` becomes `https://***@x`); a `"` closing a JSON
+  string still ends the URL.
+- A host whose `rpm -q` after a `downgrade`, or `update`'s automatic
+  rollback, did not answer no longer counts as verified: `downgrade` warns,
+  does not report `done`, leaves the host out of the completed set and fails
+  naming it with `package version query after the downgrade failed`.
+- Adding an update's repositories fails on a host where its alias already
+  holds a different repository URL, such as a stale repository or the other
+  update of an SLFO/SLFO_Kernel pair with the same number, or where the
+  alias's listing shows no readable URL, instead of testing against that
+  repository.
+- Closing a host no longer removes a pool claim another session holds for the
+  same update. A stale claim this session never took is now left to the next
+  pool claim, `pool_stale_age` or `unlock --pool`.
+- Uploads (`put` in the REPL and the MCP `put` tool) no longer fail on SFTP
+  servers that advertise a maximum write or packet length below what a
+  32 KiB write needs: writes now fit the advertised limits.
+- MCP: the report document tools' refusals no longer echo a caller's text raw
+  or whole. A `pointer`, `issue_id`, `section`, `path` or `template` that is
+  refused, the keys a section write is refused for, and a value of the wrong
+  type are now printed on one line, without terminal control sequences,
+  invisible characters or the Unicode line and paragraph separators, and cut
+  with `…[truncated]` (80 characters for an id or path, 200 for a pointer,
+  300 for a schema message; a list names its first 10 entries and counts the
+  rest). Refusals quoting a caller's unknown argument names, job id, host,
+  `wait_seconds`, `source` or `hosts` value, and `get`/`put` per-host
+  failures, are cleaned and cut the same way. A command's usage or error
+  message, clap's multi-line usage text included, now comes back as one clean
+  line, cut at `max_output_bytes` (0 disables the cut). The report editor's
+  "invalid issue key" message is bounded the same way. Ordinary refusals read
+  as before.
+- `commit`, `list_metadata` and the OBS approve/decline comments link a
+  document-backed report to the document viewer (`<fancy_reports_url>/<RRID>/report`),
+  and `commit` prints it as `document viewer: <url>`; the OBS comment of a
+  Product Increment keeps the plain-text log link. The build checks URL no
+  longer gets a double slash from a trailing `/` in the configured reports
+  base URL.
+
 ## [26.4.3] - 2026-12-10
 
 ### Security
