@@ -234,3 +234,10 @@
 # Architectures whose uncovered test-platform slots report_check lists as a
 # note, not a warning.
 # accepted_gap_arches = ["ppc64le", "s390x"]
+
+# Products each SLFO codestream feeds, read by `review_state --route`.
+# These are the defaults; a table set here replaces all of them.
+# [composer.products]
+# "1.1" = ["products/SL-Micro#6.1"]
+# "1.2" = ["products/SLES#16.0", "products/SL-Micro#6.2"]
+# "1.3" = ["products/SLES#16.1"]
