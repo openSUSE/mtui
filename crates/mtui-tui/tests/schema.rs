@@ -100,7 +100,7 @@ fn a_rule_on_kind_still_refuses_an_else() {
 #[test]
 fn a_no_targets_rule_of_another_shape_fails_the_load() {
     type Change = fn(&mut Value);
-    let cases: [(&str, Change); 11] = [
+    let cases: [(&str, Change); 12] = [
         ("another property required", |rule| {
             rule["if"]["required"] = json!(["update"]);
         }),
@@ -121,6 +121,9 @@ fn a_no_targets_rule_of_another_shape_fails_the_load() {
         }),
         ("a bound that is no count", |rule| {
             rule["else"]["properties"]["install"]["properties"]["targets"]["minItems"] = json!("1");
+        }),
+        ("an upper bound that is no count", |rule| {
+            rule["then"]["properties"]["install"]["properties"]["targets"]["maxItems"] = json!("0");
         }),
         ("a branch without properties", |rule| {
             rule["then"] = json!({});

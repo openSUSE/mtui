@@ -118,10 +118,10 @@ fn lacks_no_targets(live: &Value) -> bool {
         && at_least_one(PRODUCTS)
 }
 
-/// Puts the committed `install.no_targets` change into `restored`, which
-/// [`lacks_no_targets`]. The rule is appended whatever `allOf` holds, so one
-/// already there stays a difference; the two live descriptions are
-/// overwritten, so never reported.
+/// Puts the committed `install.no_targets` change into `restored`, a clone of
+/// a schema for which [`lacks_no_targets`] holds. The rule is appended
+/// whatever `allOf` holds, so one already there stays a difference; the two
+/// live descriptions are overwritten, so they are never reported.
 fn restore_no_targets(committed: &Value, restored: &mut Value) {
     restored["$defs"]["install"]["properties"]["no_targets"] =
         committed["$defs"]["install"]["properties"]["no_targets"].clone();
