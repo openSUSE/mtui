@@ -1,0 +1,37 @@
+name: PackageHub
+flavors:
+  packagehub_aarch64:
+    architectures: [aarch64]
+    name: PackageHub
+    product_directory_name: PackageHub-16.0
+  packagehub_ppc64le:
+    architectures: [ppc64le]
+    name: PackageHub
+    product_directory_name: PackageHub-16.0
+  packagehub_s390x:
+    architectures: [s390x]
+    name: PackageHub
+    product_directory_name: PackageHub-16.0
+  packagehub_x86_64:
+    architectures: [x86_64]
+    name: PackageHub
+    product_directory_name: PackageHub-16.0
+packagesets:
+- name: packagehub_aarch64
+  packages:
+  - PackageHub-release 
+- name: packagehub_ppc64le
+  packages:
+  - PackageHub-release 
+- name: packagehub_s390x
+  packages:
+  - PackageHub-release 
+- name: packagehub_x86_64
+  packages:
+  - PackageHub-release 
+- name: main
+  add:
+  - packagehub_aarch64
+  - packagehub_ppc64le
+  - packagehub_s390x
+  - packagehub_x86_64

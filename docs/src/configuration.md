@@ -197,6 +197,20 @@ openQA permits for GET requests.
 | `pulls_repo` | `owner/repo` | *(empty)* | The repository on `url` whose open pull requests `updates --live` lists to find the ones TeReGen's testing list does not contain. Empty: that list is not read, and `--live` says so. A value that is not `owner/repo` is logged at ERROR and ignored. Read with the `token`, only from `url`. |
 | `kernel_pulls_repo` | `owner/repo` | *(empty)* | A second repository on `url`, the kernel queue (`products/SLFO_Kernel`), whose open pull requests `updates --live` lists the same way, as a second untracked list with its own line. Empty: it is not read, and the text listing does not mention it. Validated and read like `pulls_repo`. |
 
+### `[composer]`
+
+Where `review_state --route` reads which products an SLFO codestream feeds.
+
+| Key | Type | Default | Meaning |
+|-----|------|---------|---------|
+| `products` | table: codestream → list of `owner/repo#branch` | `"1.1" = ["products/SL-Micro#6.1"]`, `"1.2" = ["products/SLES#16.0", "products/SL-Micro#6.2"]`, `"1.3" = ["products/SLES#16.1"]` | For each SLFO codestream, the product repository branches on `[gitea] url` whose product-composer files (`000package-groups/groups.yml`, `000productcompose/default.productcompose`, `PackageHub/PackageHub.productcompose`, `000productcompose/unsorted.yml`) say where its binaries ship. A codestream absent from the table, or mapped to `[]` (`1.0`), has no data: its route is `n/a`. The mapping changes with product releases. Quote the codestream: an unquoted `1.2` is the dotted key `1`.`2` in TOML, which is not this table. A table set here replaces the default whole, so list every codestream you need. A table holding an entry that is not `owner/repo#branch`, a codestream key outside `[A-Za-z0-9._-]`, or a value that is not a table of string lists is logged at ERROR and this key alone falls back; the rest of the file is kept. Read with `[gitea] token`, only from `[gitea] url`. `config show` does not list it. |
+
+```toml
+[composer.products]
+"1.2" = ["products/SLES#16.0", "products/SL-Micro#6.2"]
+"1.3" = ["products/SLES#16.1"]
+```
+
 ### `[slack]`
 
 The Slack review-request integration behind the `request_review` command.

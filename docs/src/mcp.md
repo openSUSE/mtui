@@ -935,9 +935,11 @@ and nothing is written there.
     request URL names no RRID, so its base branch is shown, not judged.
   - A value that cannot be read is `?`, `-` means nothing (nobody, no
     review), `n/a` does not apply. A source that fails is named under the
-    table (`gitea`, `obs`, `teregen`, `document`) and the call is then a tool
+    table (`gitea`, `obs`, `teregen`, `document`, `composer`) and the call is then a tool
     error carrying the partial table; a cancel prints the rows already read
-    and fails `read N of M updates` — unless a lookup had already failed,
+    and fails `read N of M updates` (`before the routes were read` when every
+    update was read and only the `route` read was cut short, so the rows
+    carry no route) — unless a lookup had already failed,
     which the error then names first. An owner the open reviews and the
     review history disagree on is `?` with a `note:`, and `--mine` is then
     `?` too.
@@ -968,6 +970,68 @@ and nothing is written there.
     unfailed, as the `template` column already says `stale`. A pull request
     URL names no RRID, so no document is read and its composition is unknown
     too. A maintenance or PI update is `not_applicable` and prints no line.
+  - `route` (or any `binary`) adds where each binary of an SLFO update ships,
+    read from the product-composer files of the products its codestream
+    feeds (`[composer] products`; for a pull request URL the codestream of
+    its `slfo-<codestream>` base): per binary and product the top-level
+    `groups.yml` groups listing it, the media composing it on at least one
+    architecture (a flavor's `product_directory_name`, such as
+    `SLES-HA-16.0`, else its `name`, else its key in `flavors`), and one
+    class:
+    `composed`, `listed_not_composed` (in `groups.yml`, on no medium of
+    `default.productcompose`), `package_hub`, `unsorted` (in
+    `unsorted.yml`) or `not_found`. The binary's own class is the strongest
+    over its products. `not_found` never means "not shipped": binary names
+    differ from source names. The names are `binary`'s, which are not
+    checked against the update, else the published
+    document's `install.targets` while the template is `current`; otherwise
+    the route is `unknown` with the reason, as for a bare pull request URL
+    without `binary`. Maintenance, PI, SLFO_Kernel and a codestream without
+    data (`1.0`) are `n/a`. The files are read once per product branch per
+    session; a failed read (auth, timeout, 5xx, a 404 for `groups.yml` or
+    `default.productcompose`) makes the route `unknown`, is named under the
+    table as `composer`, and fails the call. A 404 for
+    `PackageHub.productcompose` or `unsorted.yml` means the product lacks
+    the file. A composer file product-composer itself would refuse (a cyclic
+    or undefined package set, a set defined twice for one flavor and
+    architecture, a list holding something other than a name) fails the same
+    way, as does one using `__all__` (every built binary, which the files
+    alone cannot list) or nesting package sets more than 100 deep. Package
+    sets are compared by package name only: a versioned `sub` or `intersect`
+    removes or keeps the package whatever its version. An empty `binary`,
+    or one holding whitespace or a control character, is
+    refused. `--json` carries it as the row's `route`
+    (`{"status": "known", "codestream", "products_read": ["owner/repo#branch"],
+    "from": "given"|"document",
+    "binaries": [{"binary", "class", "products": [{"product", "class",
+    "groups", "media"}]}]}`); the text form adds `route:` lines after the
+    rows. `products_read` names every product of the codestream, and a
+    `known` route has read them all, so a product absent from a binary's
+    `products` was read and does not hold it. The output is bounded per
+    update and per call. A route shows at most 20 binaries, the weakest
+    class first (`not_found`, `unsorted`, `listed_not_composed`,
+    `package_hub`, `composed`) and by name within a class, so a binary no
+    product composes is shown before a composed one; the rest are counted
+    by class in `binaries_omitted` (`{"listed_not_composed": 2,
+    "composed": 38}`; `and 40 more (2 listed, not composed, 38
+    composed)` in text). The names of the counted ones are not printed:
+    they are the document's, and passing some as `binary` (at most 20 a
+    call) routes exactly those. The routes of one call show at most 40
+    binaries between them, taken in the order the updates are named: a
+    route past that has fewer `binaries` than it could show (none, once the
+    40 are spent) and counts the others in `binaries_omitted`, and a `note`
+    says how many routes were cut, so route such an update in a call of its
+    own. That keeps the routes shown under about 40,000 bytes of `--json`;
+    the number of updates in a call is not bounded, and each costs about
+    1,300 bytes more (its row and its counts), so about 45 updates fit one
+    `--route --json` call under the default output cap. An answer lists at
+    most 10 groups and 10 media and counts the rest (`groups_omitted`,
+    `media_omitted`). `products` holds only the products whose files hold
+    the binary, so it is empty for a `not_found` one, and a key that would
+    be empty or zero is left out. A name from the composer files or the
+    document is printed as one line of at most 300 characters, without
+    control characters; two names that differ only in characters removed
+    that way print alike, as two entries.
 
 - `coverage` (read-only) answers, per declared test-platform slot of each
   loaded report (a platform in `install.test_platforms` and one of its archs),

@@ -50,6 +50,10 @@ url = "https://gitea.b.example.com"
 pulls_repo = "org-b/repo-b"
 kernel_pulls_repo = "org-b/kernel-b"
 
+[composer.products]
+"1.3" = ["org-b/prod-b#16.1"]
+"1.0" = []
+
 [slack]
 enabled = false
 token = "xoxb-b"

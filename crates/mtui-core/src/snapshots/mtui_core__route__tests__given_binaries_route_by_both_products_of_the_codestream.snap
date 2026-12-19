@@ -1,0 +1,15 @@
+---
+source: crates/mtui-core/src/route.rs
+expression: "text.replace(&server.uri(), \"<gitea>\")"
+---
+UPDATE                                        OWNER  GATE  SINCE  CREATED                    HEAD          BASE      TEMPLATE
+<gitea>/products/SLFO/pulls/7  -      -     -      2026-01-01T00:00:00+00:00  0123456789ab  slfo-1.2  n/a
+route: <gitea>/products/SLFO/pulls/7 (codestream 1.2: SLES 16.0, SL-Micro 6.2; binaries given, not checked against the update):
+  python-falcon: not found (in no composer file read; binary names differ from source names: check the name)
+  tree-sitter-ruby: unsorted: SLES 16.0 unsorted; SL-Micro 6.2 unsorted
+  python-falcon-doc: listed, not composed: SLES 16.0 listed, not composed (group sles_common)
+  PackageHub-release: PackageHub: SLES 16.0 PackageHub on PackageHub-16.0
+  SAPHanaSR-angi: composed: SLES 16.0 composed on SLES-16.0-Full, SLES-SAP-16.0 (group sap); SL-Micro 6.2 unsorted
+  crmsh: composed: SLES 16.0 composed on SLES-16.0-Full, SLES-HA-16.0, SLES-SAP-16.0 (group ha); SL-Micro 6.2 unsorted
+  openssl-3: composed: SLES 16.0 composed on SLE-BCI-16.0, SLES-16.0, SLES-16.0-Full, SLES-SAP-16.0 (group sles_common); SL-Micro 6.2 composed on SL-Micro-6.2, SL-Micro-Packages-6.2
+  rsyslog-devel: composed: SLES 16.0 composed on SLE-BCI-16.0, SLES-16.0, SLES-16.0-Full, SLES-SAP-16.0 (group sles_common)

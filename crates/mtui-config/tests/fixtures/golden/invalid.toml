@@ -39,6 +39,9 @@ url = "gitea.example.com"
 pulls_repo = "../not-a-repo"
 kernel_pulls_repo = "../not-a-kernel-repo"
 
+[composer]
+products = { "1.2" = "products/SLES#16.0" }
+
 [slack]
 api_url = "slack"
 poll_interval = 0

@@ -2,13 +2,15 @@
 //!
 //! The on-disk format is **sectioned TOML** (`[mtui]`, `[connection]`,
 //! `[refhosts]`, `[url]`, `[qem_dashboard]`, `[teregen]`, `[openqa]`,
-//! `[target]`, `[gitea]`, `[slack]`, `[report]`, `[lock]`, `[mcp]`, `[obs]`); `RawConfig`
+//! `[target]`, `[gitea]`, `[composer]`, `[slack]`, `[report]`, `[lock]`, `[mcp]`, `[obs]`); `RawConfig`
 //! mirrors it for serde, [`Config`] is the flattened, fully-typed view the rest
 //! of the workspace consumes. Every serde field defaults, so an empty or
 //! partial document deserialises into all-defaults. Scalar defaults are values
 //! operators rely on, pinned by the tests below; the rationale for the ones
 //! that need one is on the [`Config`] field.
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -111,6 +113,86 @@ pub fn is_repo_path(v: &str) -> bool {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     };
     matches!(v.split_once('/'), Some((owner, repo)) if segment(owner) && segment(repo))
+}
+
+/// A product repository branch on the Gitea server whose product-composer
+/// files route an SLFO codestream's binaries, written `owner/repo#branch`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposerProduct {
+    /// `owner/repo`.
+    pub repo: String,
+    /// The branch.
+    pub branch: String,
+}
+
+impl ComposerProduct {
+    /// Parse `owner/repo#branch`; `None` unless the repository is an
+    /// `owner/repo` and the branch a non-empty run of `[A-Za-z0-9._-]`.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let (repo, branch) = raw.split_once('#')?;
+        (is_repo_path(repo) && is_ref_word(branch)).then(|| Self {
+            repo: repo.to_owned(),
+            branch: branch.to_owned(),
+        })
+    }
+}
+
+impl fmt::Display for ComposerProduct {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}#{}", self.repo, self.branch)
+    }
+}
+
+fn is_ref_word(v: &str) -> bool {
+    !v.is_empty()
+        && !v.starts_with('.')
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// The codestream -> product repositories table mtui ships with.
+fn default_composer_products() -> BTreeMap<String, Vec<ComposerProduct>> {
+    [
+        ("1.1", &["products/SL-Micro#6.1"][..]),
+        ("1.2", &["products/SLES#16.0", "products/SL-Micro#6.2"][..]),
+        ("1.3", &["products/SLES#16.1"][..]),
+    ]
+    .into_iter()
+    .map(|(codestream, products)| {
+        let products = products
+            .iter()
+            .map(|p| ComposerProduct::parse(p).expect("default composer product is valid"))
+            .collect();
+        (codestream.to_owned(), products)
+    })
+    .collect()
+}
+
+/// `value` parsed when every codestream and product in it is valid, else
+/// `default`, logged.
+fn validated_composer_products(
+    value: Option<BTreeMap<String, Vec<String>>>,
+    default: BTreeMap<String, Vec<ComposerProduct>>,
+) -> BTreeMap<String, Vec<ComposerProduct>> {
+    let Some(raw) = value else {
+        return default;
+    };
+    let parsed: Option<BTreeMap<_, _>> = raw
+        .iter()
+        .map(|(codestream, products)| {
+            let products: Option<Vec<_>> =
+                products.iter().map(|p| ComposerProduct::parse(p)).collect();
+            is_ref_word(codestream).then_some((codestream.clone(), products?))
+        })
+        .collect();
+    parsed.unwrap_or_else(|| {
+        tracing::error!(
+            option = "composer_products",
+            "expected codestream = [\"owner/repo#branch\", ...]; using default"
+        );
+        default
+    })
 }
 
 /// `value` when it is empty or an `owner/repo`, else `default`, logged.
@@ -407,6 +489,47 @@ pub(crate) struct GiteaSection {
     pub kernel_pulls_repo: Option<String>,
 }
 
+/// `[composer]` table — where SLFO binaries ship, by product-composer files.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct ComposerSection {
+    #[serde(deserialize_with = "lenient_composer_products")]
+    pub products: Option<BTreeMap<String, Vec<String>>>,
+}
+
+/// Reads `[composer] products` leniently, so a wrongly typed table drops this
+/// key alone: `None` unless it is a table of string lists.
+fn lenient_composer_products<'de, D>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, Vec<String>>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let products = match toml::Value::deserialize(deserializer)? {
+        toml::Value::Table(table) => table
+            .into_iter()
+            .map(|(codestream, products)| {
+                let toml::Value::Array(products) = products else {
+                    return None;
+                };
+                let products = products
+                    .into_iter()
+                    .map(|p| p.as_str().map(str::to_owned))
+                    .collect::<Option<_>>()?;
+                Some((codestream, products))
+            })
+            .collect::<Option<BTreeMap<_, _>>>(),
+        _ => None,
+    };
+    if products.is_none() {
+        tracing::error!(
+            option = "composer_products",
+            "expected a table of codestream = [\"owner/repo#branch\", ...]; ignoring the option"
+        );
+    }
+    Ok(products)
+}
+
 /// `[slack]` table — the Slack review-request integration.
 ///
 /// Gated twice over: `enabled` must be `true` *and* `token`/`channel` both set.
@@ -512,6 +635,7 @@ pub(crate) struct RawConfig {
     pub openqa: OpenqaSection,
     pub target: TargetSection,
     pub gitea: GiteaSection,
+    pub composer: ComposerSection,
     pub slack: SlackSection,
     pub report: ReportSection,
     pub lint: LintSection,
@@ -564,6 +688,7 @@ impl RawConfig {
         take!(gitea, url);
         take!(gitea, pulls_repo);
         take!(gitea, kernel_pulls_repo);
+        take!(composer, products);
         take!(slack, enabled);
         take!(slack, token);
         take!(slack, channel);
@@ -706,6 +831,14 @@ pub struct Config {
     /// requests `updates --live` lists as its second untracked list, the
     /// kernel queue (`products/SLFO_Kernel`). Empty by default: not read.
     pub gitea_kernel_pulls_repo: String,
+
+    // [composer]
+    /// SLFO codestream (`1.2`) -> the product repository branches on
+    /// [`gitea_url`](Self::gitea_url) whose product-composer files say where
+    /// its binaries ship (`review_state --route`). A codestream absent or
+    /// mapped to none has no data. Changes with product releases, hence
+    /// configuration.
+    pub composer_products: BTreeMap<String, Vec<ComposerProduct>>,
 
     // [slack]
     /// Whether the Slack review-request integration is available at all. Opt-in,
@@ -921,6 +1054,7 @@ impl Default for Config {
             gitea_url: "https://src.suse.de".to_owned(),
             gitea_pulls_repo: String::new(),
             gitea_kernel_pulls_repo: String::new(),
+            composer_products: default_composer_products(),
             slack_enabled: false,
             slack_token: String::new(),
             slack_channel: String::new(),
@@ -1118,6 +1252,10 @@ impl Config {
                 raw.gitea.kernel_pulls_repo,
                 "gitea_kernel_pulls_repo",
                 d.gitea_kernel_pulls_repo,
+            ),
+            composer_products: validated_composer_products(
+                raw.composer.products,
+                d.composer_products,
             ),
 
             slack_enabled: raw.slack.enabled.unwrap_or(d.slack_enabled),
@@ -1483,6 +1621,50 @@ pub(crate) mod tests {
             let raw: RawConfig =
                 toml::from_str(&format!("[gitea]\npulls_repo = \"{bad}\"\n")).unwrap();
             assert_eq!(Config::from_raw(raw).gitea_pulls_repo, "", "{bad}");
+        }
+    }
+
+    #[test]
+    fn composer_products_parse_and_refuse_a_bad_table_whole() {
+        let products = |toml: &str| {
+            let raw: RawConfig = toml::from_str(&format!("[composer.products]\n{toml}\n")).unwrap();
+            Config::from_raw(raw).composer_products
+        };
+        let ok = products(r#""1.2" = ["products/SLES#16.0"]"#);
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok["1.2"][0].to_string(), "products/SLES#16.0");
+        for bad in [
+            r#""1.2" = ["products/SLES"]"#,
+            r#""1.2" = ["products/SLES#"]"#,
+            r#""1.2" = ["products/SLES#../x"]"#,
+            r#""1.2" = ["SLES#16.0"]"#,
+            r#""../1.2" = ["products/SLES#16.0"]"#,
+            "\"1.2\" = [\"products/SLES#16.0\"]\n\"1.3\" = [\"x\"]",
+        ] {
+            assert_eq!(products(bad), default_composer_products(), "{bad}");
+        }
+    }
+
+    /// A wrongly typed table drops that key alone, never the file.
+    #[test]
+    fn a_wrongly_typed_composer_table_keeps_the_rest_of_the_file() {
+        for bad in [
+            "products = []",
+            "products = \"products/SLES#16.0\"",
+            "products = { \"1.2\" = \"products/SLES#16.0\" }",
+            "products = { \"1.2\" = [1] }",
+        ] {
+            let raw: RawConfig = toml::from_str(&format!(
+                "[gitea]\npulls_repo = \"products/SLFO\"\n[composer]\n{bad}\n"
+            ))
+            .unwrap_or_else(|e| panic!("{bad}: {e}"));
+            let config = Config::from_raw(raw);
+            assert_eq!(config.gitea_pulls_repo, "products/SLFO", "{bad}");
+            assert_eq!(
+                config.composer_products,
+                default_composer_products(),
+                "{bad}"
+            );
         }
     }
 

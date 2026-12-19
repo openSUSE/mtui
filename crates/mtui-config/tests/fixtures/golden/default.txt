@@ -29,6 +29,30 @@ Config {
     gitea_url: "https://src.suse.de",
     gitea_pulls_repo: "",
     gitea_kernel_pulls_repo: "",
+    composer_products: {
+        "1.1": [
+            ComposerProduct {
+                repo: "products/SL-Micro",
+                branch: "6.1",
+            },
+        ],
+        "1.2": [
+            ComposerProduct {
+                repo: "products/SLES",
+                branch: "16.0",
+            },
+            ComposerProduct {
+                repo: "products/SL-Micro",
+                branch: "6.2",
+            },
+        ],
+        "1.3": [
+            ComposerProduct {
+                repo: "products/SLES",
+                branch: "16.1",
+            },
+        ],
+    },
     slack_enabled: false,
     slack_token: "",
     slack_channel: "",

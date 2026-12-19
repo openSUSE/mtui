@@ -1435,6 +1435,41 @@ pub async fn token_login(
     account.fetch_token_login().await
 }
 
+/// The bytes of `path` at `reference` in `repo` (`owner/repo`) on
+/// `gitea_url`, `None` when Gitea answers 404: one raw-file `GET`, sent only
+/// to the trusted `gitea_url` origin.
+///
+/// # Errors
+///
+/// [`GiteaError::MissingToken`] for an empty token (nothing is sent),
+/// [`GiteaError::UntrustedOrigin`] for an unusable `gitea_url`, and
+/// [`GiteaError::FailedCall`] or [`GiteaError::TooLarge`] when the read fails.
+pub async fn repo_file(
+    http: HttpClient,
+    token: &str,
+    gitea_url: &str,
+    repo: &str,
+    reference: &str,
+    path: &str,
+) -> Result<Option<Vec<u8>>, GiteaError> {
+    if token.is_empty() {
+        return Err(GiteaError::MissingToken);
+    }
+    let repo_api = format!("{}/api/v1/repos/{repo}", gitea_url.trim_end_matches('/'));
+    let client = Gitea::with_client(
+        http,
+        token.to_owned(),
+        String::new(),
+        &repo_api,
+        gitea_url,
+        None,
+    )?;
+    let mut url = reqwest::Url::parse(&format!("{repo_api}/raw/{path}"))
+        .map_err(|e| GiteaError::FailedCall(format!("{}: {e}", sanitize_url(&repo_api))))?;
+    url.query_pairs_mut().append_pair("ref", reference);
+    client.get_found(url.as_str(), "*/*", MAX_API_BODY).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

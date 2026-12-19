@@ -1,0 +1,371 @@
+name: SLES
+flavors:
+  bci_aarch64:
+    architectures: [ aarch64 ]
+    product_directory_name: SLE-BCI-16.0
+    name: SLE-BCI
+    content:
+      - sles_aarch64_unsupported
+  bci_ppc64le:
+    architectures: [ ppc64le ]
+    product_directory_name: SLE-BCI-16.0
+    name: SLE-BCI
+    content:
+      - sles_ppc64le_unsupported
+  bci_s390x:
+    architectures: [ s390x ]
+    product_directory_name: SLE-BCI-16.0
+    name: SLE-BCI
+    content:
+      - sles_s390x_unsupported
+  bci_x86_64:
+    architectures: [ x86_64 ]
+    product_directory_name: SLE-BCI-16.0
+    name: SLE-BCI
+    content:
+      - sles_x86_64_unsupported
+
+  sles_installer_aarch64:
+    architectures: [ aarch64 ]
+    name: SLES-INSTALLER
+    product_directory_name: SLE-INSTALLER-16.0
+    content:
+      - sles_aarch64_installer
+  sles_installer_ppc64le:
+    architectures: [ ppc64le ]
+    name: SLES-INSTALLER
+    product_directory_name: SLE-INSTALLER-16.0
+    content:
+      - sles_ppc64le_installer
+  sles_installer_s390x:
+    architectures: [ s390x ]
+    name: SLES-INSTALLER
+    product_directory_name: SLE-INSTALLER-16.0
+    content:
+      - sles_s390x_installer
+  sles_installer_x86_64:
+    architectures: [ x86_64 ]
+    name: SLES-INSTALLER
+    product_directory_name: SLE-INSTALLER-16.0
+    content:
+      - sles_x86_64_installer
+  sles_aarch64:
+    architectures: [ aarch64 ]
+    product_directory_name: SLES-16.0
+    name: SLES
+  sles_ppc64le:
+    architectures: [ ppc64le ]
+    product_directory_name: SLES-16.0
+    name: SLES
+  sles_s390x:
+    architectures: [ s390x ]
+    product_directory_name: SLES-16.0
+    name: SLES
+  sles_x86_64:
+    architectures: [ x86_64 ]
+    product_directory_name: SLES-16.0
+    name: SLES
+  sles_offline_aarch64:
+    architectures: [ aarch64 ]
+    product_directory_name: SLES-16.0-Full
+    name: SLES
+  sles_offline_ppc64le:
+    architectures: [ ppc64le ]
+    product_directory_name: SLES-16.0-Full
+    name: SLES
+  sles_offline_s390x:
+    architectures: [ s390x ]
+    product_directory_name: SLES-16.0-Full
+    name: SLES
+  sles_offline_x86_64:
+    architectures: [ x86_64 ]
+    product_directory_name: SLES-16.0-Full
+    name: SLES
+  sles_ha_ppc64le:
+    architectures: [ ppc64le ]
+    product_directory_name: SLES-HA-16.0
+    name: SLE-HA
+  sles_ha_s390x:
+    architectures: [ s390x ]
+    product_directory_name: SLES-HA-16.0
+    name: SLE-HA
+  sles_ha_x86_64:
+    architectures: [ x86_64 ]
+    product_directory_name: SLES-HA-16.0
+    name: SLE-HA
+  sles_ha_iso_aarch64:
+    architectures: [ aarch64 ]
+    name: SLE-HA
+  sles_ha_iso_ppc64le:
+    architectures: [ ppc64le ]
+    name: SLE-HA
+  sles_ha_iso_s390x:
+    architectures: [ s390x ]
+    name: SLE-HA
+  sles_ha_iso_x86_64:
+    architectures: [ x86_64 ]
+    name: SLE-HA
+  sles_iso_aarch64:
+    architectures: [ aarch64 ]
+    product_directory_name: SLES-16.0-Online
+    name: SLES
+  sles_iso_ppc64le:
+    architectures: [ ppc64le ]
+    product_directory_name: SLES-16.0-Online
+    name: SLES
+  sles_iso_s390x:
+    architectures: [ s390x ]
+    product_directory_name: SLES-16.0-Online
+    name: SLES
+  sles_iso_x86_64:
+    architectures: [ x86_64 ]
+    product_directory_name: SLES-16.0-Online
+    name: SLES
+  sles_sap_x86_64:
+    architectures: [ x86_64 ]
+    product_directory_name: SLES-SAP-16.0
+    name: SLES
+  sles_sap_ppc64le:
+    architectures: [ ppc64le ]
+    product_directory_name: SLES-SAP-16.0
+    name: SLES
+packagesets:
+- name: sles_x86_64_installer
+  flavors:
+    - sles_installer_x86_64
+  add:
+    - installer_additions
+
+- name: sles_aarch64_installer
+  flavors:
+    - sles_installer_aarch64
+  add:
+    - installer_additions
+
+- name: sles_ppc64le_installer
+  flavors:
+    - sles_installer_ppc64le
+  add:
+    - installer_additions
+
+- name: sles_s390x_installer
+  flavors:
+    - sles_installer_s390x
+  add:
+    - installer_additions
+
+- name: sles_x86_64_unsupported
+  flavors:
+    - bci_x86_64
+  add:
+    - sles flavor=sles_x86_64
+    - sles_x86_64 flavor=sles_x86_64
+  sub:
+    - bci_exclusions
+
+- name: sles_aarch64_unsupported
+  flavors:
+    - bci_aarch64
+  add:
+    - sles flavor=sles_aarch64
+    - sles_aarch64 flavor=sles_aarch64
+  sub:
+    - bci_exclusions
+
+- name: sles_ppc64le_unsupported
+  flavors:
+    - bci_ppc64le
+  add:
+    - sles flavor=sles_ppc64le
+    - sles_ppc64le flavor=sles_ppc64le
+  sub:
+    - bci_exclusions
+
+- name: sles_s390x_unsupported
+  flavors:
+    - bci_s390x
+  add:
+    - sles flavor=sles_s390x
+    - sles_s390x flavor=sles_s390x
+  sub:
+    - bci_exclusions
+
+- name: installer_additions
+  packages:
+- name: bci_exclusions
+  packages:
+- name: unpackset_SLES
+  packages:
+- name: unpackset_SAP
+  packages:
+- name: sles
+  flavors:
+  - sles
+  - sles_ppc64le
+  - sles_s390x
+  - sles_aarch64
+  - sles_x86_64
+  packages:
+   - openssl-3 # reason: sles_common:389-ds
+   #-  python-falcon-doc not found on aarch64,ppc64le,s390x,x86_64
+   - rsyslog-devel # reason: sles_common:rsyslog-devel
+- name: sles_ppc64le
+  flavors:
+  - sles
+  - sles_ppc64le
+  architectures:
+  - ppc64le
+  packages:
+- name: sles_s390x
+  flavors:
+  - sles
+  - sles_s390x
+  architectures:
+  - s390x
+  packages:
+- name: sles_aarch64
+  flavors:
+  - sles
+  - sles_aarch64
+  architectures:
+  - aarch64
+  packages:
+- name: sles_x86_64
+  flavors:
+  - sles
+  - sles_x86_64
+  architectures:
+  - x86_64
+  packages:
+- name: sles_ha
+  flavors:
+  - sles_ha
+  - sles_ha_ppc64le
+  - sles_ha_s390x
+  - sles_ha_x86_64
+  packages:
+   - crmsh # reason: ha:crmsh
+- name: sles_ha_ppc64le
+  flavors:
+  - sles_ha
+  - sles_ha_ppc64le
+  architectures:
+  - ppc64le
+  packages:
+- name: sles_ha_s390x
+  flavors:
+  - sles_ha
+  - sles_ha_s390x
+  architectures:
+  - s390x
+  packages:
+- name: sles_ha_x86_64
+  flavors:
+  - sles_ha
+  - sles_ha_x86_64
+  architectures:
+  - x86_64
+  packages:
+- name: sles_sap
+  flavors:
+  - sles_sap
+  - sles_sap_ppc64le
+  - sles_sap_s390x
+  - sles_sap_aarch64
+  - sles_sap_x86_64
+  packages:
+   - SAPHanaSR-angi # reason: sap:SAPHanaSR-angi
+   - crmsh # reason: sap:SAPHanaSR-angi
+   - openssl-3 # reason: sles_common:389-ds
+   #-  python-falcon-doc not found on aarch64,ppc64le,s390x,x86_64
+   - rsyslog-devel # reason: sles_common:rsyslog-devel
+- name: sles_sap_ppc64le
+  flavors:
+  - sles_sap
+  - sles_sap_ppc64le
+  architectures:
+  - ppc64le
+  packages:
+- name: sles_sap_s390x
+  flavors:
+  - sles_sap
+  - sles_sap_s390x
+  architectures:
+  - s390x
+  packages:
+- name: sles_sap_aarch64
+  flavors:
+  - sles_sap
+  - sles_sap_aarch64
+  architectures:
+  - aarch64
+  packages:
+- name: sles_sap_x86_64
+  flavors:
+  - sles_sap
+  - sles_sap_x86_64
+  architectures:
+  - x86_64
+  packages:
+- name: sles_offline
+  flavors:
+  - sles_offline
+  - sles_offline_ppc64le
+  - sles_offline_s390x
+  - sles_offline_aarch64
+  - sles_offline_x86_64
+  packages:
+   - SAPHanaSR-angi # reason: sap:SAPHanaSR-angi
+   - crmsh # reason: sap:SAPHanaSR-angi
+   - openssl-3 # reason: sles_common:389-ds
+   #-  python-falcon-doc not found on aarch64,ppc64le,s390x,x86_64
+   - rsyslog-devel # reason: sles_common:rsyslog-devel
+- name: sles_offline_ppc64le
+  flavors:
+  - sles_offline
+  - sles_offline_ppc64le
+  architectures:
+  - ppc64le
+  packages:
+- name: sles_offline_s390x
+  flavors:
+  - sles_offline
+  - sles_offline_s390x
+  architectures:
+  - s390x
+  packages:
+- name: sles_offline_aarch64
+  flavors:
+  - sles_offline
+  - sles_offline_aarch64
+  architectures:
+  - aarch64
+  packages:
+- name: sles_offline_x86_64
+  flavors:
+  - sles_offline
+  - sles_offline_x86_64
+  architectures:
+  - x86_64
+  packages:
+- name: main
+  add:
+  - sles
+  - sles_ppc64le
+  - sles_s390x
+  - sles_aarch64
+  - sles_x86_64
+  - sles_ha
+  - sles_ha_ppc64le
+  - sles_ha_s390x
+  - sles_ha_x86_64
+  - sles_sap
+  - sles_sap_ppc64le
+  - sles_sap_s390x
+  - sles_sap_aarch64
+  - sles_sap_x86_64
+  - sles_offline
+  - sles_offline_ppc64le
+  - sles_offline_s390x
+  - sles_offline_aarch64
+  - sles_offline_x86_64

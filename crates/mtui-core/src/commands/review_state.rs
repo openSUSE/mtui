@@ -17,6 +17,9 @@ use crate::review::{
     COMPOSED_NOTE, Composition, Failure, Field, GroupReview, Owner, ReadContext, TEXT_LIMIT,
     UpdateReview, parse_target, read_update,
 };
+use crate::route::{
+    CALL_BINARIES, Route, RouteContext, render as render_route, route_of, within_call_budget,
+};
 use crate::session::Session;
 
 use super::updates::{MineWording, resolve_mine};
@@ -51,7 +54,7 @@ impl Command for ReviewState {
         Some(
             "Shows who holds an update's QA review, whether its verdict is owed and whether \
              its template is current, without loading it. For an SLFO update it also names the \
-             products composing its binaries.",
+             products composing its binaries and, with --route, where each binary ships.",
         )
     }
 
@@ -77,7 +80,16 @@ impl Command for ReviewState {
              \"composed: <update>: <products>\" naming the products whose install targets in \
              the published document list its binaries, or \"unknown: <reason>\" when no \
              document at the pull request head could be read; a binary no product composes is \
-             not shown, because the built set is not served.",
+             not shown, because the built set is not served. \
+             --route reads the product-composer files as they are now: a \
+             medium is named when it composes the binary on at least one architecture, and \
+             not found is not \"not shipped\", since a binary can be named differently from \
+             its source. A pull request URL, or an update whose template is stale or missing, \
+             names no binaries, so pass --binary; those names are not checked against the \
+             update. A composer file that cannot be read fails the call. A route shows at \
+             most 20 binaries, those no product composes first, and counts the rest by \
+             class; the routes of one call show at most 40 between them, in the order the \
+             updates are named, so route a large update in a call of its own.",
         )
         .arg(
             Arg::new("update")
@@ -101,6 +113,31 @@ impl Command for ReviewState {
                 ),
         )
         .arg(
+            Arg::new("route")
+                .long("route")
+                .action(ArgAction::SetTrue)
+                .help(
+                    "add where each binary of an SLFO update ships, by the product-composer \
+                     files of its codestream's products ([composer] products): composed (on \
+                     which media, on at least one architecture), listed in groups.yml but not \
+                     composed, unsorted, PackageHub, \
+                     or not found (binary names differ from source names: never read it as not \
+                     shipped); n/a for other updates. The binaries are --binary's, else the \
+                     published document's while the template is current",
+                ),
+        )
+        .arg(
+            Arg::new("binary")
+                .long("binary")
+                .value_name("NAME")
+                .num_args(1)
+                .action(ArgAction::Append)
+                .help(
+                    "a binary (RPM) name to route instead of the document's, for every SLFO \
+                     update named, not checked against the update; repeatable; implies --route",
+                ),
+        )
+        .arg(
             Arg::new("json")
                 .long("json")
                 .action(ArgAction::SetTrue)
@@ -114,7 +151,12 @@ impl Command for ReviewState {
     }
 
     fn complete(&self, _session: &Session, text: &str, line: &str) -> Vec<String> {
-        super::support::complete_choices(&[&["--mine"], &["--json"]], Vec::new(), line, text)
+        super::support::complete_choices(
+            &[&["--mine"], &["--route"], &["--binary"], &["--json"]],
+            Vec::new(),
+            line,
+            text,
+        )
     }
 
     async fn call(&self, session: &mut Session, args: &ArgMatches) -> CommandResult {
@@ -174,6 +216,8 @@ struct JsonRow<'a> {
     review: &'a UpdateReview,
     #[serde(skip_serializing_if = "Option::is_none")]
     mine: Option<Mine>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    route: Option<&'a Route>,
 }
 
 impl ReviewState {
@@ -196,6 +240,26 @@ impl ReviewState {
             .collect::<Result<Vec<_>, _>>()
             .map_err(CommandError::Other)?;
         let as_json = args.get_flag("json");
+        let given: Vec<String> = args
+            .get_many::<String>("binary")
+            .map(|v| v.cloned().collect())
+            .unwrap_or_default();
+        if given.iter().any(|b| one_line(b, None).trim().is_empty()) {
+            return Err(CommandError::Other(
+                "--binary takes a binary name, not an empty one".to_owned(),
+            ));
+        }
+        // No RPM name holds any of these, so such a value could only read as "not found".
+        if given
+            .iter()
+            .any(|b| b.contains(char::is_whitespace) || one_line(b, None) != **b)
+        {
+            return Err(CommandError::Other(
+                "--binary takes one binary name, without whitespace, control or invisible characters"
+                    .to_owned(),
+            ));
+        }
+        let routed = (args.get_flag("route") || !given.is_empty()).then(|| targets.clone());
         let mut notes = Vec::new();
         let logins = if args.get_flag("mine") {
             let mine = resolve_mine(session, &REVIEW_STATE_MINE).await?;
@@ -207,6 +271,13 @@ impl ReviewState {
         let http = session
             .http_client()
             .map_err(|e| CommandError::Other(format!("could not build an HTTP client: {e}")))?;
+        let route_ctx = RouteContext {
+            config: session.config.clone(),
+            http: http.clone(),
+            cache: session.composer_cache(),
+            reads: crate::route::CallReads::default(),
+            budget,
+        };
         let ctx = ReadContext {
             config: session.config.clone(),
             http,
@@ -224,11 +295,49 @@ impl ReviewState {
                 async move { read_update(&ctx, shown, target, &[]).await }
             })
             .collect();
-        let (done, cancelled) = until_cancelled(reads, &session.cancel_token()).await;
+        let (done, mut cancelled) = until_cancelled(reads, &session.cancel_token()).await;
         let mut failed: Vec<Failure> = Vec::new();
         for review in &done {
             failed.extend(review.failures.iter().cloned());
             notes.extend(review.notes.iter().cloned());
+        }
+        let mut unrouted = false;
+        // A cancelled read drops rows, so the targets no longer line up.
+        let mut routes: Option<Vec<Route>> = match routed {
+            Some(targets) if !cancelled => {
+                let reads: Vec<_> = done
+                    .iter()
+                    .zip(&targets)
+                    .map(|(review, target)| route_of(&route_ctx, review, target, &given))
+                    .collect();
+                let reads = stream::iter(reads)
+                    .buffered(CONCURRENCY)
+                    .collect::<Vec<_>>();
+                let cancel = session.cancel_token();
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        (cancelled, unrouted) = (true, true);
+                        None
+                    }
+                    read = reads => Some(
+                        read.into_iter()
+                            .map(|(route, failures)| {
+                                failed.extend(failures);
+                                route
+                            })
+                            .collect(),
+                    ),
+                }
+            }
+            _ => None,
+        };
+        let cut = routes.as_deref_mut().map_or(0, within_call_budget);
+        if cut > 0 {
+            notes.push(format!(
+                "a call routes at most {CALL_BINARIES} binaries, so {cut} route(s) count \
+                 binaries they do not show: route such an update in a call of its own"
+            ));
         }
         let mines: Vec<Option<Mine>> = done
             .iter()
@@ -238,9 +347,11 @@ impl ReviewState {
             let rows: Vec<JsonRow<'_>> = done
                 .iter()
                 .zip(&mines)
-                .map(|(review, mine)| JsonRow {
+                .enumerate()
+                .map(|(i, (review, mine))| JsonRow {
                     review,
                     mine: *mine,
+                    route: routes.as_ref().map(|r| &r[i]),
                 })
                 .collect();
             let doc = serde_json::json!({"rows": rows, "failed": failed, "notes": notes});
@@ -248,19 +359,35 @@ impl ReviewState {
                 &serde_json::to_string_pretty(&doc).expect("serialising review rows is infallible"),
             );
         } else {
-            for line in render_table(&done, &mines, &failed, &notes) {
+            let mut lines = render_table(&done, &mines, &failed, &notes);
+            if let Some(routes) = &routes {
+                // After the header and the rows.
+                let at = 1 + done.len();
+                let routed = done
+                    .iter()
+                    .zip(routes)
+                    .flat_map(|(review, route)| render_route(&review.update, route));
+                lines.splice(at..at, routed);
+            }
+            for line in lines {
                 session.display.println(&line);
             }
         }
         if cancelled {
-            let read = format!("{} of {total} updates", done.len());
+            // Every update was read when the cancel came during the routes.
+            let (alone, after) = if unrouted {
+                let stopped = "before the routes were read";
+                (stopped.to_owned(), stopped.to_owned())
+            } else {
+                let read = format!("{} of {total} updates", done.len());
+                (format!("read {read}"), format!("after reading {read}"))
+            };
             if failed.is_empty() {
-                return Err(CommandError::Cancelled(format!("read {read}")));
+                return Err(CommandError::Cancelled(alone));
             }
             // A failure collected before the cancel outranks it.
             return Err(CommandError::Other(format!(
-                "{} lookup(s) failed, so the rows above are incomplete; cancelled after \
-                 reading {read}",
+                "{} lookup(s) failed, so the rows above are incomplete; cancelled {after}",
                 failed.len()
             )));
         }
@@ -447,6 +574,7 @@ mod tests {
     use super::*;
     use crate::commands::testkit::teregen::document_json;
     use crate::commands::testkit::{Buffer, empty_session, matches, session_with_hosts};
+    use crate::route::MAX_BINARIES;
     use serde_json::{Value, json};
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1395,6 +1523,36 @@ mod tests {
     async fn a_document_at_head_is_composed_when_teregen_reports_no_template() {
         let missing = ok(json!({"template": false, "minion_state": "finished"}));
         assert_eq!(composition_at_head(missing).await, "known");
+    }
+
+    /// The bounds the help states are the ones the route applies.
+    #[test]
+    fn the_help_states_the_route_bounds() {
+        let help = ReviewState
+            .configure(clap::Command::new("review_state"))
+            .render_long_help()
+            .to_string()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let bounds = format!(
+            "A route shows at most {MAX_BINARIES} binaries, those no product composes first, \
+             and counts the rest by class; the routes of one call show at most \
+             {CALL_BINARIES} between them"
+        );
+        assert!(help.contains(&bounds), "{help}");
+    }
+
+    #[test]
+    fn the_route_flags_are_completed() {
+        let (session, _buf) = empty_session();
+        for flag in ["--route", "--binary"] {
+            let typed = &flag[..4];
+            assert_eq!(
+                ReviewState.complete(&session, typed, &format!("review_state {typed}")),
+                [flag]
+            );
+        }
     }
 
     fn group_at(group: &str, since: &str) -> GroupReview {

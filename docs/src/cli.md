@@ -909,7 +909,7 @@ Options:
 
 ## `review_state`
 
-Shows who holds an update's QA review, whether its verdict is owed and whether its template is current, without loading it. For an SLFO update it also names the products composing its binaries.
+Shows who holds an update's QA review, whether its verdict is owed and whether its template is current, without loading it. For an SLFO update it also names the products composing its binaries and, with --route, where each binary ships.
 
 ```text
 Usage: review_state [OPTIONS] <RRID|PR-URL>...
@@ -922,13 +922,19 @@ Options:
       --mine
           add a mine column: whether the owner is your oscrc login for [obs] api_url or, with a [gitea] token, its Gitea login
 
+      --route
+          add where each binary of an SLFO update ships, by the product-composer files of its codestream's products ([composer] products): composed (on which media, on at least one architecture), listed in groups.yml but not composed, unsorted, PackageHub, or not found (binary names differ from source names: never read it as not shipped); n/a for other updates. The binaries are --binary's, else the published document's while the template is current
+
+      --binary <NAME>
+          a binary (RPM) name to route instead of the document's, for every SLFO update named, not checked against the update; repeatable; implies --route
+
       --json
           print {"rows": [...], "failed": [...], "notes": [...]} instead of the table; still fails when a lookup failed. Each row's composition groups an SLFO update's binaries by the products (product, version, archs) composing them
 
   -h, --help
           Print help
 
-The SLFO gate is read from the pull request's reviews. approve, reject and assign count a decision comment as "already decided" only while those reviews do not show the group's review owed again, yet the two can still disagree: a pull request approved with no decision comment is approved here but still open to approve, and assign's review-requested guard reads the requested reviewers. BASE is the pull request's base branch as Gitea names it; for an SLFO RRID it must be slfo-<codestream> (slfo-1.2 for SUSE:SLFO:1.2:<n>), for an SLFO_Kernel RRID slfo-kernel-<codestream> (slfo-kernel-1.0 for SUSE:SLFO_Kernel:1.0:<n>), or the row fails. Under the table, each SLFO row has a line "composed: <update>: <products>" naming the products whose install targets in the published document list its binaries, or "unknown: <reason>" when no document at the pull request head could be read; a binary no product composes is not shown, because the built set is not served.
+The SLFO gate is read from the pull request's reviews. approve, reject and assign count a decision comment as "already decided" only while those reviews do not show the group's review owed again, yet the two can still disagree: a pull request approved with no decision comment is approved here but still open to approve, and assign's review-requested guard reads the requested reviewers. BASE is the pull request's base branch as Gitea names it; for an SLFO RRID it must be slfo-<codestream> (slfo-1.2 for SUSE:SLFO:1.2:<n>), for an SLFO_Kernel RRID slfo-kernel-<codestream> (slfo-kernel-1.0 for SUSE:SLFO_Kernel:1.0:<n>), or the row fails. Under the table, each SLFO row has a line "composed: <update>: <products>" naming the products whose install targets in the published document list its binaries, or "unknown: <reason>" when no document at the pull request head could be read; a binary no product composes is not shown, because the built set is not served. --route reads the product-composer files as they are now: a medium is named when it composes the binary on at least one architecture, and not found is not "not shipped", since a binary can be named differently from its source. A pull request URL, or an update whose template is stale or missing, names no binaries, so pass --binary; those names are not checked against the update. A composer file that cannot be read fails the call. A route shows at most 20 binaries, those no product composes first, and counts the rest by class; the routes of one call show at most 40 between them, in the order the updates are named, so route a large update in a call of its own.
 ```
 
 ## `openqa_overview`
