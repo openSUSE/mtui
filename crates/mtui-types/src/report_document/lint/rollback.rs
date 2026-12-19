@@ -632,6 +632,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_timestamped_query_identifies_the_added_package() {
+        let v = added(&[
+            stamped(rollback(1), "2026-12-12T10:01:00.000Z"),
+            stamped(cleanup(2), "2026-12-12T10:02:00.000Z"),
+            stamped(
+                query(
+                    3,
+                    "rpm -q examplepkg examplepkg-extra",
+                    "examplepkg-1.2.2-1.1.x86_64\nexamplepkg-extra-1.2.3-1.1.x86_64\n",
+                ),
+                "2026-12-12T10:03:00.000Z",
+            ),
+            stamped(health(4), "2026-12-12T10:04:00.000Z"),
+        ]);
+        assert_eq!(
+            messages(&v)[1..],
+            [format!(
+                "{HOST}: the update's packages remain after its last rollback or \
+                 cleanup (entry 2, started 2026-12-12T10:02:00.000Z): examplepkg-extra 1.2.3-1.1 \
+                 (entry 3, started 2026-12-12T10:03:00.000Z; the update added it)"
+            )]
+        );
+    }
+
     /// Mutations caught: taking the first rollback or cleanup as the
     /// boundary, and taking a repository removal as one.
     #[test]
