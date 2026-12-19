@@ -631,6 +631,18 @@ pub(crate) mod testkit {
             server
         }
 
+        /// Answers a document PUT with the document it was sent, as TeReGen
+        /// stores it, under a new etag.
+        pub(crate) struct EchoDocument;
+
+        impl wiremock::Respond for EchoDocument {
+            fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+                ResponseTemplate::new(202)
+                    .set_body_bytes(request.body.clone())
+                    .insert_header("etag", "\"fresh\"")
+            }
+        }
+
         /// Answers with its template after cancelling the token, as a cancel
         /// arriving while the request is in flight would.
         pub(crate) struct CancelWhileReading(

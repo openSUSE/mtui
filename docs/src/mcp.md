@@ -2060,7 +2060,9 @@ stale without reading the report again.
   retry with its revision`. Nothing is written or saved. Of two writes made
   from one read, only the first lands.
 - The token names the whole document's content, not a count of writes: a
-  change made by any command (`export`, `regenerate`, a reload) moves it, and
+  change made by any command (`export`, `regenerate`, a reload, the reviewer
+  `approve -r` or `reject --reviewer` records, the reason `approve --override`
+  records, the marker `request_review` records) moves it, and
   a document edited back to what it was gets its old token back. It
   survives a restart and a restored uncommitted copy unchanged. Keys the
   server sends that mtui does not model are not part of it, as no
@@ -2069,8 +2071,34 @@ stale without reading the report again.
   before. Leave it out when two clients write disjoint fields on purpose:
   with it, each write moves the token and refuses the other client's next
   write until it reads again.
-- `commit` takes `if_revision` too and uploads nothing on a mismatch:
-  `…; nothing was uploaded. Read it again and retry with its revision`.
+- `commit`, `approve`, `reject`, `request_review` and `export` take
+  `if_revision` too, and refuse on a mismatch, or with no document loaded,
+  before anything is uploaded, posted or written. Each refusal says what was
+  left undone: `…; nothing was uploaded. Read it again and retry with its
+  revision` from `commit`, `nothing was uploaded or posted` from `approve`
+  and `reject`, `nothing was posted to Slack or uploaded` from
+  `request_review`, `nothing was written` from `export`. A revision names
+  one template's document, so with `if_revision` only `template` applies:
+  `all_templates` is refused by all five, and with several templates loaded
+  the call needs `template`, whatever the ambiguity error offers besides.
+  A `request_review` started with `background: true` answers with a job id
+  first; the refusal is then that job's failure, seen as `failed` in
+  `job_status`, its text returned by `job_result`.
+- `export` is a write of the loaded document, not a publish: it uploads
+  nothing, and its `if_revision` keeps it from overwriting `testing.install`,
+  `testing.openqa` and `people.testers` under another client's edits.
+  Without `if_revision` it writes every loaded template.
+- The check compares the copy this session has loaded. A change another
+  session made on TeReGen is not seen by it; the upload's `ETag` and the
+  verdict gate still catch that one.
+- Given `if_revision`, `approve`, `reject`, `request_review` and `export`
+  also answer with the revision the document then has, on a line
+  `document revision: <revision>`, as each of them can change it, and
+  `export` also when it skipped a template and wrote nothing. `approve` and
+  `reject` print it once their records are done and before the backend
+  post, and also when a record, a cancel or the post then fails: a reviewer
+  or an override reason stored before the failure has moved the revision,
+  so retry with the printed one.
 - `report_files`, `report_file_read` and the `published_*` tools carry no
   `revision`, nor does a `source: "uncommitted"` read: the token names the
   loaded document, not the saved copy that read returns.

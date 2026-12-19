@@ -11,6 +11,7 @@ use mtui_datasources::qem_dashboard::dashboard_openqa::DashboardAutoOpenQA;
 use mtui_datasources::qem_dashboard::incident::QemIncident;
 use mtui_datasources::{HttpClient, IncidentKey, OpenQAError, QemDashboardClient};
 use mtui_hosts::HostsGroup;
+use mtui_testreport::RevisionError;
 use mtui_types::{RequestReviewID, UpdateSource};
 
 use crate::command::Command;
@@ -398,6 +399,30 @@ pub(crate) fn single_json_scope(
     Ok(crate::command::Scope::Explicit)
 }
 
+/// The scope of a command given `--if-revision`: a revision names one
+/// template's document, so it never fans out, `--all-templates` is refused
+/// and, with several templates loaded, `-T` picks one.
+///
+/// # Errors
+///
+/// [`CommandError::Other`] for `--if-revision` with `--all-templates`.
+pub(crate) fn single_revision_scope(
+    args: &ArgMatches,
+    scope: crate::command::Scope,
+) -> Result<crate::command::Scope, CommandError> {
+    if args.get_one::<String>("if_revision").is_none() {
+        return Ok(scope);
+    }
+    if args.try_get_one::<bool>("all_templates").ok().flatten() == Some(&true) {
+        return Err(CommandError::Other(
+            "--if-revision names one template's document; drop --all-templates and pick \
+             one with -T"
+                .to_owned(),
+        ));
+    }
+    Ok(crate::command::Scope::Explicit)
+}
+
 /// Guards a command body that reads or writes the report document.
 ///
 /// # Errors
@@ -407,6 +432,53 @@ pub(crate) fn require_document(session: &Session) -> Result<(), CommandError> {
     match session.metadata().base().document {
         Some(_) => Ok(()),
         None => Err(CommandError::NoDocument),
+    }
+}
+
+/// `--if-revision`, for a command that publishes or writes the report document.
+pub(crate) fn if_revision_arg(help: &'static str) -> Arg {
+    Arg::new("if_revision")
+        .long("if-revision")
+        .value_name("REVISION")
+        .help(help)
+}
+
+/// Whether `--if-revision` was given, once the loaded document is the one it
+/// names. `nothing` is the refusal's clause for what was left undone.
+///
+/// # Errors
+///
+/// [`CommandError::NoDocument`] with no document to compare, so a guard that
+/// was asked for never passes unchecked; [`CommandError::Other`] on another
+/// revision, or one that cannot be computed.
+pub(crate) fn revision_gate(
+    session: &Session,
+    args: &ArgMatches,
+    nothing: &str,
+) -> Result<bool, CommandError> {
+    let Some(given) = args.get_one::<String>("if_revision") else {
+        return Ok(false);
+    };
+    require_document(session)?;
+    session
+        .metadata()
+        .base()
+        .check_revision(given)
+        .map_err(|e| match e {
+            RevisionError::Mismatch(m) => CommandError::Other(format!(
+                "{m}; {nothing}. Read it again and retry with its revision"
+            )),
+            RevisionError::Unhashable(_) => CommandError::Other(format!("{e}; {nothing}")),
+        })?;
+    Ok(true)
+}
+
+/// Prints the loaded document's revision, for the client's next `--if-revision`.
+pub(crate) fn print_revision(session: &mut Session) {
+    if let Some(Ok(revision)) = session.metadata().base().document_revision() {
+        session
+            .display
+            .println(&format!("document revision: {revision}"));
     }
 }
 
@@ -1481,6 +1553,61 @@ mod tests {
     use super::*;
     use mtui_hosts::{HostsGroup, MockConnection, Target};
     use mtui_types::enums::TargetState;
+
+    /// A revision names one template's document, so `--if-revision` never
+    /// fans out in any command that takes it. Mutation caught: a command's
+    /// scope override dropped.
+    #[test]
+    fn if_revision_acts_on_one_template() {
+        use crate::command::Scope;
+        use crate::commands::apicall::Reject;
+        use crate::commands::approve::Approve;
+        use crate::commands::commit::Commit;
+        use crate::commands::export::Export;
+        use crate::commands::request_review::RequestReview;
+
+        let commands: [(&dyn Command, &[&str]); 5] = [
+            (&Approve, &[]),
+            (&Reject, &["-r", "regression"]),
+            (&RequestReview, &[]),
+            (&Export, &[]),
+            (&Commit, &[]),
+        ];
+        for (command, base) in commands {
+            let name = command.name();
+            let scope = |extra: &[&str]| {
+                let args = crate::engine::command_parser(command)
+                    .try_get_matches_from([base, extra].concat())
+                    .unwrap();
+                command.invocation_scope(&args)
+            };
+            assert_eq!(
+                scope(&["--if-revision", "r000000000000", "--all-templates"])
+                    .unwrap_err()
+                    .to_string(),
+                "--if-revision names one template's document; drop --all-templates and pick \
+                 one with -T",
+                "{name}"
+            );
+            assert_eq!(
+                scope(&["--if-revision", "r000000000000"]).unwrap(),
+                Scope::Explicit,
+                "{name}"
+            );
+            assert_eq!(
+                scope(&["--if-revision", "r000000000000", "--all-templates=false"]).unwrap(),
+                Scope::Explicit,
+                "{name}"
+            );
+            assert_eq!(scope(&[]).unwrap(), command.scope(), "{name}");
+            assert_eq!(
+                scope(&["--all-templates"]).unwrap(),
+                command.scope(),
+                "{name}"
+            );
+        }
+        assert_eq!(Export.scope(), Scope::Fanout);
+    }
 
     fn cmd() -> clap::Command {
         add_hosts_arg(clap::Command::new("t").no_binary_name(true))

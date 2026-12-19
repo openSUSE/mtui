@@ -82,6 +82,10 @@ expression: pretty
           },
           "type": "array"
         },
+        "if_revision": {
+          "description": "Approve only while the loaded document is the one this revision names (the `revision` the MCP report_* tools return); nothing is uploaded or posted otherwise. The revision the document has after -r or --override recorded onto it is printed.",
+          "type": "string"
+        },
         "override": {
           "description": "With [report] approve_check on, approve although TeReGen's copy owes report_check errors: REASON and the errors are first appended to the report's top comment and committed, and a failed record approves nothing; refused with approve_check off, and from MCP unless the operator set [report] approve_override_mcp = true",
           "type": "string"
@@ -393,6 +397,10 @@ expression: pretty
             "type": "string"
           },
           "type": "array"
+        },
+        "if_revision": {
+          "description": "Export only while the loaded document is the one this revision names (the `revision` the MCP report_* tools return); nothing is written otherwise. Acts on one template: refused with --all-templates. The revision the document has after the export is printed.",
+          "type": "string"
         },
         "template": {
           "description": "RRID of a single loaded template to act on",
@@ -1240,6 +1248,10 @@ expression: pretty
           },
           "type": "array"
         },
+        "if_revision": {
+          "description": "Reject only while the loaded document is the one this revision names (the `revision` the MCP report_* tools return); nothing is uploaded or posted otherwise. The revision the document has after --reviewer recorded onto it is printed.",
+          "type": "string"
+        },
         "message": {
           "description": "Rejection message (takes the remainder of the command)",
           "items": {
@@ -1443,6 +1455,10 @@ expression: pretty
         },
         "channel": {
           "description": "Channel to post to, overriding the configured one",
+          "type": "string"
+        },
+        "if_revision": {
+          "description": "Request review only while the loaded document is the one this revision names (the `revision` the MCP report_* tools return); nothing is posted to Slack or uploaded otherwise. The revision the document has after the request was recorded onto it is printed.",
           "type": "string"
         },
         "message": {

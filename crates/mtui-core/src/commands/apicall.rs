@@ -19,7 +19,8 @@ use crate::command::{Command, Scope};
 use crate::commands::commit::{ReviewAction, prepare_reviewer};
 use crate::commands::open_groups;
 use crate::commands::support::{
-    one_line, require_update, template_completion, uncommitted_report_guard,
+    if_revision_arg, one_line, print_revision, require_update, revision_gate,
+    single_revision_scope, template_completion, uncommitted_report_guard,
 };
 use crate::display::sanitize_external;
 use crate::error::{CommandError, CommandResult};
@@ -526,7 +527,9 @@ enum Backend {
 /// that loaded with a stale Gitea hash is refused unless `--allow-stale`. Without it
 /// nothing is uploaded: on OBS and Gitea alike (not on a PI) a report with
 /// uncommitted edits is refused with a `commit` hint, because the verdict gate
-/// reads the server's copy.
+/// reads the server's copy. With `--if-revision`, refuses before anything is
+/// uploaded or posted unless the loaded document still has that revision, and
+/// prints the revision the record left before the rejection is posted.
 pub struct Reject;
 
 #[async_trait]
@@ -540,6 +543,9 @@ impl Command for Reject {
     }
     fn scope(&self) -> Scope {
         Scope::Explicit
+    }
+    fn invocation_scope(&self, args: &ArgMatches) -> Result<Scope, CommandError> {
+        single_revision_scope(args, self.scope())
     }
     fn configure(&self, cmd: clap::Command) -> clap::Command {
         add_common_args(cmd)
@@ -577,6 +583,12 @@ impl Command for Reject {
                          (load_template --force-continue); refused otherwise.",
                     ),
             )
+            .arg(if_revision_arg(
+                "Reject only while the loaded document is the one this revision names (the \
+                 `revision` the MCP report_* tools return); nothing is uploaded or posted \
+                 otherwise. The revision the document has after --reviewer recorded onto it is \
+                 printed.",
+            ))
     }
     fn complete(&self, session: &Session, text: &str, _line: &str) -> Vec<String> {
         common_complete(
@@ -589,11 +601,13 @@ impl Command for Reject {
                 "--message",
                 "--reviewer",
                 "--allow-stale",
+                "--if-revision",
             ],
         )
     }
     async fn call(&self, session: &mut Session, args: &ArgMatches) -> CommandResult {
         let rrid = require_update(session)?;
+        let revision_given = revision_gate(session, args, "nothing was uploaded or posted")?;
         let reason = args
             .get_one::<String>("reason")
             .cloned()
@@ -628,12 +642,21 @@ impl Command for Reject {
             Backend::Obs(Box::new(osc_client(session, &rrid)?))
         };
 
-        if let Some(reviewer) = reviewer {
-            reviewer
-                .record(session, args.get_flag("allow_stale"))
-                .await?;
-            require_committed_report(session, &rrid, "reject")?;
+        let recorded: CommandResult = async {
+            if let Some(reviewer) = reviewer {
+                reviewer
+                    .record(session, args.get_flag("allow_stale"))
+                    .await?;
+                require_committed_report(session, &rrid, "reject")?;
+            }
+            Ok(())
         }
+        .await;
+        // Before a failed record or post returns: either may have moved it.
+        if revision_given {
+            print_revision(session);
+        }
+        recorded?;
 
         match backend {
             Backend::Gitea(gitea) => {
@@ -1677,9 +1700,9 @@ mod tests {
         use super::*;
         use crate::commands::testkit::NoOscrc;
         use crate::commands::testkit::teregen::{
-            CancelWhileReading, decided_document_json, document_json, document_reads, mount_report,
-            set_bare_report_wd, stored, teregen_answering, unknown_verdict_document_json,
-            write_oscrc, writes,
+            CancelWhileReading, EchoDocument, decided_document_json, document_json, document_reads,
+            mount_auth_success, mount_report, set_bare_report_wd, stored, teregen_answering,
+            unknown_verdict_document_json, write_oscrc, writes,
         };
 
         const ID: &str = "SUSE:SLFO:1.2:5";
@@ -1690,6 +1713,17 @@ mod tests {
             gitea: &MockServer,
             teregen: &MockServer,
         ) -> (Session, tempfile::TempDir) {
+            let (mut session, _buf, tmp) = session_with_display(gitea, teregen).await;
+            session.metadata_mut().base_mut().stale_hash_warning =
+                Some("template hash mismatch (stale checkout)".to_owned());
+            (session, tmp)
+        }
+
+        /// [`stale_session`] without the stale hash, keeping its display buffer.
+        async fn session_with_display(
+            gitea: &MockServer,
+            teregen: &MockServer,
+        ) -> (Session, crate::commands::testkit::Buffer, tempfile::TempDir) {
             Mock::given(method("GET"))
                 .and(path_regex(r"/comments$"))
                 .respond_with(
@@ -1712,7 +1746,7 @@ mod tests {
                 .mount(gitea)
                 .await;
 
-            let (mut session, _buf) = session_with_hosts(ID, &["h1"], "ok");
+            let (mut session, buf) = session_with_hosts(ID, &["h1"], "ok");
             session.config.gitea_url = gitea.uri();
             session.config.gitea_token = "tok".to_owned();
             session.config.session_user = "tester".to_owned();
@@ -1724,8 +1758,7 @@ mod tests {
             base.update_source = UpdateSource::Git;
             base.document = Some(ReportDocument::from_str(&document_json(ID, "slfo")).unwrap());
             base.document_etag = Some("\"stale\"".to_owned());
-            base.stale_hash_warning = Some("template hash mismatch (stale checkout)".to_owned());
-            (session, tmp)
+            (session, buf, tmp)
         }
 
         /// Accepts `puts` document PUTs; the stored copy is `FAILED` with a
@@ -1733,6 +1766,27 @@ mod tests {
         async fn teregen_expecting(puts: u64) -> MockServer {
             let failed = with(Some(Verdict::Failed), Some("broken"));
             teregen_answering(ID, "slfo", puts, failed).await
+        }
+
+        /// [`teregen_expecting`] storing what it is sent, so a record moves
+        /// the loaded document's revision.
+        async fn teregen_storing(puts: u64) -> MockServer {
+            use wiremock::matchers::path as wpath;
+
+            let teregen = MockServer::start().await;
+            mount_auth_success(&teregen).await;
+            Mock::given(method("PUT"))
+                .and(wpath(format!("/reports/{ID}")))
+                .respond_with(EchoDocument)
+                .expect(puts)
+                .mount(&teregen)
+                .await;
+            Mock::given(method("GET"))
+                .and(wpath(format!("/reports/{ID}")))
+                .respond_with(with(Some(Verdict::Failed), Some("broken")))
+                .mount(&teregen)
+                .await;
+            teregen
         }
 
         /// TeReGen's copy of the document, with top `verdict` and `comment`.
@@ -1765,6 +1819,170 @@ mod tests {
             assert_eq!(session.metadata().base().reviewer, "");
             teregen.verify().await;
             assert_eq!(posts(&gitea.received_requests().await.unwrap()), 0);
+        }
+
+        /// `--if-revision` naming another document records and rejects
+        /// nothing; the current revision, and no flag at all, are the controls
+        /// that prove the same fixture can do both. Mutations caught: the gate
+        /// removed, placed after the reviewer is recorded, or refusing every
+        /// revision; the new revision printed without the flag, or before the
+        /// reviewer is recorded.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_stale_revision_uploads_and_rejects_nothing() {
+            let stale = "r000000000000";
+            for case in ["stale", "current", "none"] {
+                let rejects = case != "stale";
+                let gitea = MockServer::start().await;
+                let teregen = teregen_storing(u64::from(rejects)).await;
+                let dir = tempfile::tempdir().unwrap();
+                let (mut session, buf, _tmp) = session_with_display(&gitea, &teregen).await;
+                session.metadata_mut().base_mut().document_dirty = true;
+                let read = session.metadata().base().document_revision().unwrap();
+                let read = read.unwrap();
+                let mut argv = vec!["-r", "regression", "--reviewer", "alice"];
+                match case {
+                    "stale" => argv.extend(["--if-revision", stale]),
+                    "current" => argv.extend(["--if-revision", &read]),
+                    _ => {}
+                }
+
+                let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+                let res = Reject.call(&mut session, &matches(&Reject, &argv)).await;
+
+                let out = buf.contents();
+                let lines: Vec<&str> = out
+                    .lines()
+                    .filter(|l| l.starts_with("document revision: "))
+                    .collect();
+                let base = session.metadata().base();
+                let requests = gitea.received_requests().await.unwrap();
+                if rejects {
+                    res.unwrap();
+                    assert_eq!(base.reviewer, "alice", "{case}");
+                    assert_eq!(posts(&requests), 1, "{case}");
+                    let now = base.document_revision().unwrap().unwrap();
+                    assert_ne!(now, read, "{case}: premise, the record moved the revision");
+                    let wants = if case == "current" {
+                        vec![format!("document revision: {now}")]
+                    } else {
+                        Vec::new()
+                    };
+                    assert_eq!(lines, wants, "{case}: {out}");
+                } else {
+                    assert_eq!(
+                        res.unwrap_err().to_string(),
+                        format!(
+                            "the report changed since you read it (revision {stale}, now \
+                             {read}); nothing was uploaded or posted. Read it again and retry \
+                             with its revision"
+                        )
+                    );
+                    assert_eq!(base.reviewer, "");
+                    assert!(base.document_dirty);
+                    assert!(requests.is_empty());
+                    assert_eq!(lines, Vec::<&str>::new(), "{out}");
+                }
+                teregen.verify().await;
+            }
+        }
+
+        /// The record moved the revision, so a run that then fails still names
+        /// the new one: the post refused, or artifacts failing once the
+        /// document is stored. Mutations caught: the line printed after the
+        /// post, or only after the record succeeded.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_failure_after_the_record_still_prints_the_revision() {
+            for (case, wants) in [
+                ("post", "gitea reject failed: "),
+                (
+                    "artifacts",
+                    "1 artifact upload(s) failed, not rejecting; the reviewer is already stored",
+                ),
+            ] {
+                let gitea = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .respond_with(ResponseTemplate::new(500))
+                    .with_priority(1)
+                    .mount(&gitea)
+                    .await;
+                let teregen = teregen_storing(1).await;
+                let dir = tempfile::tempdir().unwrap();
+                let (mut session, buf, tmp) = session_with_display(&gitea, &teregen).await;
+                if case == "artifacts" {
+                    std::fs::create_dir_all(tmp.path().join("install_logs")).unwrap();
+                    std::fs::write(tmp.path().join("install_logs/h1.log"), b"log").unwrap();
+                }
+                let read = session.metadata().base().document_revision().unwrap();
+                let read = read.unwrap();
+                let argv = ["-r", "regression", "--reviewer", "alice"];
+                let args = matches(&Reject, &[&argv[..], &["--if-revision", &read]].concat());
+
+                let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+                let err = Reject.call(&mut session, &args).await.unwrap_err();
+
+                assert!(err.to_string().starts_with(wants), "{case}: {err:?}");
+                let posted = posts(&gitea.received_requests().await.unwrap());
+                assert_eq!(posted, usize::from(case == "post"), "{case}");
+                let now = session.metadata().base().document_revision().unwrap();
+                let now = now.unwrap();
+                assert_ne!(now, read, "{case}: premise, the record moved the revision");
+                let out = buf.contents();
+                let lines: Vec<&str> = out
+                    .lines()
+                    .filter(|l| l.starts_with("document revision: "))
+                    .collect();
+                assert_eq!(
+                    lines,
+                    [format!("document revision: {now}")],
+                    "{case}: {out}"
+                );
+                teregen.verify().await;
+            }
+        }
+
+        /// With nothing to record the revision is still answered. Mutation
+        /// caught: the line printed only when a reviewer is given.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn the_revision_is_printed_with_nothing_to_record() {
+            let gitea = MockServer::start().await;
+            let teregen = teregen_storing(0).await;
+            let dir = tempfile::tempdir().unwrap();
+            let (mut session, buf, _tmp) = session_with_display(&gitea, &teregen).await;
+            let read = session.metadata().base().document_revision().unwrap();
+            let read = read.unwrap();
+            let args = matches(&Reject, &["-r", "regression", "--if-revision", &read]);
+
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+            Reject.call(&mut session, &args).await.unwrap();
+
+            assert_eq!(posts(&gitea.received_requests().await.unwrap()), 1);
+            let out = buf.contents();
+            let lines: Vec<&str> = out
+                .lines()
+                .filter(|l| l.starts_with("document revision: "))
+                .collect();
+            assert_eq!(lines, [format!("document revision: {read}")], "{out}");
+            teregen.verify().await;
+        }
+
+        /// Mutation caught: relying on `check_revision`, which passes when no
+        /// document is loaded.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn if_revision_without_a_document_is_refused() {
+            let _oscrc = NoOscrc::set();
+            let (mut session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+            let args = matches(
+                &Reject,
+                &["-r", "regression", "--if-revision", "r000000000000"],
+            );
+
+            let err = Reject.call(&mut session, &args).await.unwrap_err();
+
+            assert!(matches!(err, CommandError::NoDocument), "{err:?}");
         }
 
         #[tokio::test]
