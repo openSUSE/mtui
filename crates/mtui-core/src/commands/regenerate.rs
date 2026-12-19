@@ -29,7 +29,8 @@ use crate::template_scope::canonical_template_name;
 ///
 /// The optional `RRID` positional is regenerated *without* being loaded first
 /// (a missing SLFO template cannot be loaded, and TeReGen is what creates it);
-/// omitted, the active template is used.
+/// omitted, the one loaded template is used, or with several loaded the
+/// active one in the REPL, while a headless call must name it with `-T`.
 ///
 /// After a successful wait the new template is loaded in place via
 /// [`Session::load_update`] without autoconnect. The kind is inferred from the
