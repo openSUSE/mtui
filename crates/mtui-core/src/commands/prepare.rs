@@ -305,4 +305,17 @@ mod tests {
         );
         assert!(matches!(err, CommandError::Other(_)));
     }
+
+    #[tokio::test]
+    async fn a_minimal_report_is_refused_and_its_host_gets_no_command() {
+        let (mut session, buf, conns) = crate::commands::testkit::no_targets_session(&["h1"]);
+        let args = matches(&Prepare, &[]);
+        let err = Prepare.call(&mut session, &args).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "SUSE:SLFO:1.2:7819 is a minimal report: no product composes this update, so there is nothing to install; prepare ran nothing on any host"
+        );
+        assert!(conns[0].events().is_empty(), "{:?}", conns[0].events());
+        assert_eq!(buf.contents(), "");
+    }
 }

@@ -806,6 +806,24 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- Commands say when the loaded report is a minimal one, which TeReGen serves
+  for an update no product composes (`install.no_targets`). `load_template`
+  adds a `note:` line naming the repositories TeReGen searched, also when it
+  only activates an unchanged copy, and so does `regenerate`'s reload. `prepare`,
+  `update` and `downgrade` refuse with `<RRID> is a minimal report: no
+  product composes this update, so there is nothing to install; <command>
+  ran nothing on any host` in place of the advice to check `list_packages
+  -w`. `add_host` without `-t` on a report that also names no test platform
+  refuses before it switches the workflow to manual, where it used to switch
+  and print `no reference hosts resolved/connected`; `add_host -t` is
+  unchanged. `export` on a manual
+  template with no host and no openQA results gives this reason for its skip
+  and no longer advises adding hosts and running `update`. `list_packages`
+  without `-p` gives the reason in place of `TestReport not loaded`;
+  `list_packages -w`, `list_versions`, `show_update_repos` (with `--check`
+  too) and `coverage` append it in brackets to their line or error. Over MCP
+  too. A fan-out over several templates skips a minimal template that has no
+  host like any other host-less one, without giving the reason.
 - mtui ships TeReGen's report schema that allows a report with nothing to
   install: `install.no_targets` (a reason and the product repositories
   searched) beside empty `install.targets` and `update.products`. Such a
@@ -1388,6 +1406,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `report_*` tools, `get` and `put` called with no `template=` are refused
   the same way before taking any template lock, instead of first waiting for
   any call running on the active template (#1139).
+- `downgrade` on a report that names no package versions now fails, as
+  `prepare` and `update` do. It used to log a warning, send no host a command
+  and print `downgrade completed on <hosts>`, over MCP too.
 - Rollback checks order blocks by start time and entry. Unstamped blocks
   precede stamped blocks and are ordered by entry number. Findings give each block's start time
   when it is recorded.

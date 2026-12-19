@@ -6,7 +6,9 @@ use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 use mtui_hosts::PackageQuerier;
 
-use super::support::{add_hosts_arg, host_completion, select_hosts};
+use super::support::{
+    add_hosts_arg, host_completion, minimal_report, select_hosts, with_minimal_report,
+};
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
@@ -100,7 +102,13 @@ impl Command for ListPackages {
             }
         }
         if pkgs.is_empty() {
-            return Err(CommandError::MissingPackages);
+            return Err(match minimal_report(session) {
+                Some(minimal) => CommandError::Other(format!(
+                    "{}; name a package with -p to query it anyway",
+                    minimal.why
+                )),
+                None => CommandError::MissingPackages,
+            });
         }
 
         let targets = session.targets_mut();
@@ -173,9 +181,9 @@ impl ListPackages {
     fn run_wanted(&self, session: &mut Session) -> CommandResult {
         let packages = session.metadata().base().packages.clone();
         if packages.is_empty() {
-            session
-                .display
-                .println("No wanted package versions in the loaded report.");
+            let line =
+                with_minimal_report(session, "No wanted package versions in the loaded report.");
+            session.display.println(&line);
             return Ok(());
         }
         let mut products: Vec<&String> = packages.keys().collect();
@@ -456,6 +464,28 @@ mod tests {
         assert!(
             z_pos < a_pos,
             "requested order z8 before a1 must be kept:\n{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_minimal_report_says_why_no_package_is_named() {
+        let (mut session, buf, _conns) = crate::commands::testkit::no_targets_session(&["h1"]);
+        let err = ListPackages
+            .call(&mut session, &matches(&ListPackages, &[]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "SUSE:SLFO:1.2:7819 is a minimal report: no product composes this update, so there is nothing to install; name a package with -p to query it anyway"
+        );
+
+        ListPackages
+            .call(&mut session, &matches(&ListPackages, &["-w"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            buf.contents(),
+            "No wanted package versions in the loaded report. (SUSE:SLFO:1.2:7819 is a minimal report: no product composes this update, so there is nothing to install)\n"
         );
     }
 }

@@ -1662,6 +1662,45 @@ pub(crate) mod testkit {
         )
     }
 
+    /// A Gitea report over [`slfo_minimal`](mtui_types::fixtures::slfo_minimal),
+    /// which has nothing to install, and the recording mock of each host.
+    #[must_use]
+    pub(crate) fn no_targets_session(hosts: &[&str]) -> (Session, Buffer, Vec<MockConnection>) {
+        no_targets_session_with(hosts, |_| {})
+    }
+
+    /// [`no_targets_session`] over a document changed by `edit` first.
+    #[must_use]
+    pub(crate) fn no_targets_session_with(
+        hosts: &[&str],
+        edit: impl FnOnce(&mut mtui_types::report_document::NoTargets),
+    ) -> (Session, Buffer, Vec<MockConnection>) {
+        let (mut session, buf) = empty_session();
+        let mut doc: mtui_types::report_document::ReportDocument =
+            mtui_types::fixtures::slfo_minimal()
+                .parse()
+                .expect("the fixture parses");
+        edit(doc.install.no_targets.as_mut().expect("a minimal document"));
+        let conns: Vec<MockConnection> = hosts
+            .iter()
+            .map(|h| MockConnection::new(*h).with_default(CommandLog::new("", "ok", "", 0, 0)))
+            .collect();
+        let targets = hosts
+            .iter()
+            .zip(&conns)
+            .map(|(h, c)| Target::with_connection(*h, TargetState::Enabled, Box::new(c.clone())))
+            .collect();
+        let mut report = mtui_testreport::SlReport::new(Config::default());
+        mtui_testreport::apply_document(report.base_mut(), &doc);
+        report.base_mut().document = Some(doc);
+        report.base_mut().targets = HostsGroup::new(targets, false);
+        let rrid = report.id();
+        session.templates.add(Box::new(report));
+        session.hold_assumed = true;
+        assert!(session.activate(&rrid).is_active());
+        (session, buf, conns)
+    }
+
     /// A session with hosts on the active report but **no template loaded** (it
     /// stays the `NullReport`, so `metadata().is_loaded()` is `false`) — the
     /// state a real REPL reaches before any checkout.
@@ -1796,7 +1835,8 @@ mod mcp_nonempty_success_guard {
                 (s, b, argv(&["-u"]))
             }
             "downgrade" => {
-                let (s, b) = hosts();
+                let (mut s, b) = hosts();
+                super::testkit::seed_package(&mut s);
                 (s, b, argv(&[]))
             }
             "reboot" => {

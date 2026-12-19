@@ -10,7 +10,7 @@ use mtui_datasources::{HttpClient, RefhostError, Refhosts};
 use mtui_types::enums::Workflow;
 use mtui_types::report_document::{InstallCheck, PlatformRef, ReportDocument, TestPlatform};
 
-use super::support::{one_line, read_platform, refhosts_factory};
+use super::support::{one_line, read_platform, refhosts_factory, with_minimal_report};
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
 use crate::session::{Session, match_slots};
@@ -358,11 +358,11 @@ impl Command for Coverage {
             return Err(CommandError::NoDocument);
         };
         if doc.install.test_platforms.is_empty() {
-            return Err(CommandError::Other(
+            return Err(CommandError::Other(with_minimal_report(
+                session,
                 "the report declares no test platforms (install.test_platforms is empty), \
-                 so there is no install coverage to report"
-                    .to_owned(),
-            ));
+                 so there is no install coverage to report",
+            )));
         }
         let workflow = session.metadata().workflow();
         let config = session.config.clone();
@@ -974,6 +974,20 @@ mod tests {
             out.lines().last(),
             Some("kernel workflow: export records no install check"),
             "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_minimal_report_says_why_it_declares_no_test_platforms() {
+        let (mut session, _buf, _conns) = crate::commands::testkit::no_targets_session(&[]);
+        let err = Coverage
+            .call(&mut session, &matches(&Coverage, &[]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the report declares no test platforms (install.test_platforms is empty), so there \
+             is no install coverage to report (SUSE:SLFO:1.2:7819 is a minimal report: no product composes this update, so there is nothing to install)"
         );
     }
 }

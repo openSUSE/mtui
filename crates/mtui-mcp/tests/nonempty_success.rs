@@ -155,6 +155,43 @@ async fn foreground_success_returns_the_hosts_it_ran_over() {
     }
 }
 
+/// A report with nothing to install fails each workflow tool that needs the
+/// update's packages, and its host receives nothing.
+#[tokio::test]
+async fn a_minimal_report_fails_the_tool_and_sends_the_host_nothing() {
+    const MINIMAL: &str = "SUSE:SLFO:1.2:7819";
+    let registry: Registry = register_all();
+    for name in ["prepare", "update", "downgrade"] {
+        let conn = MockConnection::new("h1").with_default(CommandLog::new("", "", "", 0, 0));
+        let target = Target::with_connection("h1", TargetState::Enabled, Box::new(conn.clone()));
+        let session = McpSession::new(Config::default());
+        {
+            let mut guard = session.session().lock().await;
+            let doc = mtui_types::fixtures::slfo_minimal().parse().unwrap();
+            let mut report = mtui_testreport::SlReport::new(guard.config.clone());
+            mtui_testreport::apply_document(report.base_mut(), &doc);
+            report.base_mut().document = Some(doc);
+            report.base_mut().targets = HostsGroup::new(vec![target], false);
+            guard.templates.add(Box::new(report));
+            guard.templates.set_active(MINIMAL);
+        }
+
+        let err = session
+            .run_command(&registry, name, &["--allow-unassigned".to_owned()])
+            .await
+            .expect_err("nothing to install");
+
+        assert_eq!(
+            err.stderr.trim(),
+            format!(
+                "{MINIMAL} is a minimal report: no product composes this update, so there is \
+                 nothing to install; {name} ran nothing on any host"
+            )
+        );
+        assert!(conn.events().is_empty(), "{name}: {:?}", conn.events());
+    }
+}
+
 /// The same for `background: true` — the worker goes through `run_command`, but
 /// the text reaches the client via `job_result`.
 #[tokio::test]

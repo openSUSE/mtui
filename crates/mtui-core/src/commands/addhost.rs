@@ -6,7 +6,7 @@ use mtui_types::Workflow;
 use tracing::info;
 
 use super::review_hold::{add_allow_unassigned_arg, allow_unassigned, require_hold};
-use super::support::complete_with_templates;
+use super::support::{complete_with_templates, minimal_report};
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
@@ -69,6 +69,15 @@ impl Command for AddHost {
     }
 
     async fn call(&self, session: &mut Session, args: &ArgMatches) -> CommandResult {
+        if args.get_many::<String>("target").is_none()
+            && session.metadata().base().testplatforms.is_empty()
+            && let Some(minimal) = minimal_report(session)
+        {
+            return Err(CommandError::Other(format!(
+                "{} and no reference host to pick; name one with -t to attach it anyway",
+                minimal.why
+            )));
+        }
         require_hold(session, "add_host", allow_unassigned(args)).await?;
         // An automatic workflow here almost certainly means the switch to manual
         // was forgotten. `set_workflow` is a no-op without an active guard, so it
@@ -596,6 +605,53 @@ mod tests {
         assert!(
             session.targets().names().contains(&"remote-h2".to_owned()),
             "the retry attaches once the holder clears the claim"
+        );
+    }
+
+    /// The refusal precedes the hold read and the workflow switch; `-t` is not
+    /// refused.
+    #[tokio::test]
+    async fn a_minimal_report_picks_no_host_and_keeps_the_workflow() {
+        let (mut session, buf, _conns) = crate::commands::testkit::no_targets_session(&[]);
+        let _refhosts_dir = use_path_refhosts(&mut session);
+        session.set_workflow(Workflow::Auto);
+        session.hold_assumed = false;
+        let err = AddHost
+            .call(&mut session, &matches(&AddHost, &[]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "SUSE:SLFO:1.2:7819 is a minimal report: no product composes this update, so there is nothing to install and no reference host to pick; name one with -t to attach it anyway"
+        );
+        assert_eq!(session.metadata().workflow(), Workflow::Auto);
+        assert_eq!(buf.contents(), "");
+
+        session.hold_assumed = true;
+        let args = matches(&AddHost, &["-t", "unreachable-minimal.invalid"]);
+        let err = AddHost.call(&mut session, &args).await.unwrap_err();
+        assert!(!err.to_string().contains("minimal report"), "{err}");
+        assert_eq!(session.metadata().workflow(), Workflow::Manual);
+    }
+
+    /// A minimal document that still names a test platform is resolved as usual.
+    #[tokio::test]
+    async fn a_minimal_report_with_a_test_platform_is_not_refused() {
+        let (mut session, buf, _conns) = crate::commands::testkit::no_targets_session(&[]);
+        let _refhosts_dir = use_unreachable_refhosts(&mut session, "minimal-tp");
+        let tp = "base=sles(major=15,minor=5);arch=[s390x]";
+        set_testplatforms(&mut session, &[tp]);
+        session.set_workflow(Workflow::Auto);
+        AddHost
+            .call(&mut session, &matches(&AddHost, &[]))
+            .await
+            .unwrap();
+        assert_eq!(session.metadata().workflow(), Workflow::Manual);
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "no reference hosts resolved/connected\ntestplatform \"{tp}\": no matching refhost\n"
+            )
         );
     }
 }

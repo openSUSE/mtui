@@ -17,7 +17,8 @@ use crate::command::{Command, Scope};
 use crate::commands::apicall::{is_gitea_workflow, osc_client};
 use crate::commands::open_groups::{self, LOAD_REVIEW_BUDGET};
 use crate::commands::support::{
-    arch_notes, discard_saved_copy, document_edits_guard, one_line, reload_update_left_guard,
+    arch_notes, discard_saved_copy, document_edits_guard, note_minimal_report, one_line,
+    reload_update_left_guard,
 };
 use crate::error::{CommandError, CommandResult};
 use crate::session::{LoadStopped, Session};
@@ -245,6 +246,7 @@ impl LoadTemplate {
                 if !session.reactivate(&key).await {
                     return Err(CommandError::Other(LoadStopped::Closed(key).to_string()));
                 }
+                note_minimal_report(session);
                 session.display.println(&format!(
                     "activated {key}, already loaded and unchanged on the server \
                      ({connected} hosts connected); openQA and QEM results and the review \
@@ -340,6 +342,7 @@ impl LoadTemplate {
         for line in notes {
             session.display.println(&format!("note: {line}"));
         }
+        note_minimal_report(session);
         session
             .display
             .println(&format!("loaded {loaded} ({connected} hosts connected)"));
@@ -1885,6 +1888,72 @@ mod tests {
             Some(format!("{}{PULL}", teregen.uri()).as_str())
         );
         assert!(obs.received_requests().await.unwrap().is_empty());
+    }
+
+    /// A minimal report says what it is and what was searched, on a load and on
+    /// the activation of an unchanged copy.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_minimal_report_loads_with_a_note_naming_what_was_searched() {
+        const MINIMAL: &str = "SUSE:SLFO:1.2:7819";
+        let (mut session, buf) = empty_session();
+        let tmp = tempfile::tempdir().unwrap();
+        session.config.template_dir = tmp.path().to_path_buf();
+        let teregen = MockServer::start().await;
+        let doc =
+            mtui_types::fixtures::slfo_minimal().replace("https://src.suse.de", &teregen.uri());
+        let commit =
+            serde_json::from_str::<serde_json::Value>(&doc).unwrap()["update"]["origin"]["commit"]
+                .clone();
+        mount_document(&teregen, MINIMAL, &doc).await;
+        mount_schema(&teregen).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/api/v1/repos/products/SLFO/pulls/7819",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"head": {"sha": commit}})),
+            )
+            .mount(&teregen)
+            .await;
+        session.config.teregen_api_v2 = teregen.uri();
+        session.config.gitea_url = teregen.uri();
+        session.config.gitea_token = "tok".to_owned();
+        let _oscrc = NoOscrc::set();
+
+        let args = matches(&LoadTemplate, &["-k", MINIMAL]);
+        LoadTemplate.call(&mut session, &args).await.unwrap();
+
+        let note = format!(
+            "note: {MINIMAL} is a minimal report: no product composes this update, so \
+                 there is nothing to install; TeReGen searched \
+                 https://download.suse.de/ibs/SUSE:/SLFO:/1.2:/PullRequest:/7819:/SLES/product/repo \
+                 and replaces this report with the full one if a product composes the update, \
+                 unless something was uploaded to it\n"
+        );
+        assert_eq!(
+            buf.contents(),
+            format!("{note}loaded {MINIMAL} (0 hosts connected)\n")
+        );
+
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!("/reports/{MINIMAL}")))
+            .and(wiremock::matchers::header("if-none-match", "\"fixture\""))
+            .respond_with(wiremock::ResponseTemplate::new(304))
+            .with_priority(1)
+            .mount(&teregen)
+            .await;
+        let skip = buf.contents().len();
+        LoadTemplate.call(&mut session, &args).await.unwrap();
+        assert_eq!(
+            buf.contents()[skip..],
+            format!(
+                "{note}activated {MINIMAL}, already loaded and unchanged on the server \
+                 (0 hosts connected); openQA and QEM results and the review state were not \
+                 re-read, --reload re-reads them\n"
+            )
+        );
     }
 
     /// Until TeReGen serves the kernel id, its refusal is relayed and nothing
