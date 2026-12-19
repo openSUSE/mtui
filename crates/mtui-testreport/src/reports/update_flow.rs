@@ -230,7 +230,8 @@ mod rollback_scope {
 /// nothing, or only on hosts that completed, which it names (see
 /// [`UpdateError::completed`]). The rollback is best-effort and *can* fail
 /// ([`perform_downgrade_for`] raises when a host's version probe never
-/// answered, or when the removal guard refuses a host); the call site logs that
+/// answered, or a host has no version probe, or when the removal guard refuses
+/// a host); the call site logs that
 /// at WARN and re-surfaces the original update error, so a failed rollback can
 /// never bury the failure it was repairing. Unless `options.allow_removal`, the
 /// rollback runs the removal guard like `downgrade`: a refused host is not
@@ -2229,6 +2230,9 @@ async fn downgrade_body(
     // Discover each host's available downgrade versions, keeping the highest
     // per package.
     let joined = quote_args(packages);
+    // An enabled host without a working version probe (`YUM` has none) would
+    // be sent nothing and still read as rolled back.
+    let mut unprobed_errors: Vec<UpdateError> = Vec::new();
     let list_map = {
         let mut m = BTreeMap::new();
         for target in targets
@@ -2238,13 +2242,31 @@ async fn downgrade_body(
             let Some(doer) = doer_for(registry, Role::Downgrade, target) else {
                 continue;
             };
+            let hostname = target.hostname().to_owned();
             let vars: HashMap<&str, &str> = [("packages", joined.as_str())].into_iter().collect();
-            if let Ok(Some(cmd)) = doer.render_list_command(&vars) {
-                m.insert(target.hostname().to_owned(), cmd);
+            let what = match doer.render_list_command(&vars) {
+                Ok(Some(cmd)) => {
+                    m.insert(hostname, cmd);
+                    continue;
+                }
+                Ok(None) => {
+                    "no package version probe for this host's package manager; not downgraded"
+                        .to_owned()
+                }
+                Err(e) => format!("package version probe failed to render ({e}); not downgraded"),
+            };
+            if target.state() == TargetState::Enabled {
+                error!(host = %hostname, "{what}");
+                unprobed_errors.push(UpdateError::new(what, hostname));
             }
         }
         m
     };
+    let unprobed: BTreeSet<String> = unprobed_errors
+        .iter()
+        .filter_map(|e| e.host.clone())
+        .collect();
+    failures.extend(unprobed_errors.iter().cloned());
     if !list_map.is_empty() {
         targets.run(Command::PerHost(list_map.clone())).await;
     }
@@ -2282,7 +2304,7 @@ async fn downgrade_body(
         );
     }
     if !dead_probes.is_empty() && dead_probes.len() == list_map.len() {
-        if repo_errors.is_empty() {
+        if repo_errors.is_empty() && unprobed_errors.is_empty() {
             return Err(UpdateError::new(
                 "package version probe failed",
                 join_hosts(&dead_probes),
@@ -2291,7 +2313,14 @@ async fn downgrade_body(
         let probes = dead_probes
             .iter()
             .map(|h| UpdateError::new("package version probe failed", h.clone()));
-        return aggregate_failures("downgrade", repo_errors.into_iter().chain(probes).collect());
+        return aggregate_failures(
+            "downgrade",
+            repo_errors
+                .into_iter()
+                .chain(unprobed_errors)
+                .chain(probes)
+                .collect(),
+        );
     }
 
     // hostname -> { package -> highest available version }. A dead probe's
@@ -2461,8 +2490,9 @@ async fn downgrade_body(
         .filter(|h| !ran.contains(*h))
         .cloned()
         .collect();
-    let not_downgraded = downgrade_verdict(targets, hosts, &dead_probes, &left_out).await;
-    let unmeasured = unmeasured_hosts(targets, hosts, &dead_probes, &left_out);
+    let unanswered: BTreeSet<String> = dead_probes.union(&unprobed).cloned().collect();
+    let not_downgraded = downgrade_verdict(targets, hosts, &unanswered, &left_out).await;
+    let unmeasured = unmeasured_hosts(targets, hosts, &unanswered, &left_out);
 
     let verified = ran
         .iter()
@@ -10542,6 +10572,96 @@ mod tests {
         );
     }
 
+    /// A YUM host has no version probe, so nothing can be sent to it; the
+    /// SLES peer still rolls back. Mutations caught: an `Ok` over the YUM host,
+    /// and refusing the whole group instead of naming that one host.
+    #[tokio::test]
+    async fn perform_downgrade_names_a_yum_host_it_cannot_downgrade() {
+        let (sles, sles_handle) = sles_target("h1", "pkg-a = 1.0-1\n");
+        let (rhel, rhel_handle) = rhel_target("h2");
+        let mut group = HostsGroup::new(vec![sles, rhel], false);
+
+        let err = perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("a host sent no downgrade must not read as rolled back");
+
+        assert_eq!(err.host.as_deref(), Some("h2"), "{err:?}");
+        assert!(err.reason.contains("not downgraded"), "{err:?}");
+        assert_eq!(err.completed, vec!["h1".to_owned()], "{err:?}");
+        assert!(
+            sles_handle
+                .commands()
+                .iter()
+                .any(|c| c.contains("--oldpackage") && c.contains("pkg-a=1.0-1")),
+            "{:?}",
+            sles_handle.commands()
+        );
+        assert!(
+            !rhel_handle
+                .commands()
+                .iter()
+                .any(|c| c.contains("downgrade")),
+            "{:?}",
+            rhel_handle.commands()
+        );
+        assert_eq!(
+            downgrade_events(&sles_handle),
+            ["downgrade-sent:pkg-a", "downgrade:pkg-a"]
+        );
+        assert!(downgrade_events(&rhel_handle).is_empty());
+    }
+
+    /// A disabled host runs nothing and is never failed, YUM or not.
+    /// Mutation caught: naming a disabled YUM host as not downgraded.
+    #[tokio::test]
+    async fn perform_downgrade_leaves_a_disabled_yum_host_alone() {
+        let (sles, _) = sles_target("h1", "pkg-a = 1.0-1\n");
+        let (mut rhel, _) = rhel_target("h2");
+        rhel.set_state(TargetState::Disabled);
+        let mut group = HostsGroup::new(vec![sles, rhel], false);
+
+        let res = perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            None,
+            &mut Vec::new(),
+        )
+        .await;
+
+        assert!(res.is_ok(), "{res:?}");
+    }
+
+    /// Mutation caught: the all-probes-dead abort dropping the YUM host.
+    #[tokio::test]
+    async fn perform_downgrade_all_dead_probes_still_name_the_yum_host() {
+        let (sles, _) = sles_target_with_exit("h1", "", -1);
+        let (rhel, _) = rhel_target("h2");
+        let mut group = HostsGroup::new(vec![sles, rhel], false);
+
+        let err = perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("no host was downgraded");
+
+        assert!(
+            err.reason.contains("h1: package version probe failed")
+                && err.reason.contains("h2: no package version probe"),
+            "{err:?}"
+        );
+    }
+
     /// Mutations caught: no mark, or one placed before the downgrade command.
     #[tokio::test]
     async fn perform_downgrade_starts_the_rolled_back_build_after_its_command() {
@@ -13687,6 +13807,50 @@ mod tests {
             excluded_handle.commands()
         );
         assert!(excluded_handle.file_contents(HISTORY_LOG).is_none());
+    }
+
+    /// A YUM host in the rollback's scope is sent no downgrade, so the rollback
+    /// names it while the SLES peer it restored stays out of the degradation.
+    #[tokio::test]
+    async fn a_rollback_names_the_yum_host_it_could_not_downgrade() {
+        let mut report = crate::reports::SlReport::new(Config::default());
+        seed_rrid_and_package(&mut report);
+        report.base_mut().update_repos.insert(
+            SystemProduct::new("rhel", "8", "x86_64"),
+            "https://example/rhel".to_owned(),
+        );
+        let (sles, sles_handle, _) =
+            sles_target_with_patch_exit("h1", &report.get_package_list(), 104);
+        let (rhel, rhel_handle) = rhel_target("h2");
+        let mut group = HostsGroup::new(vec![sles, rhel], false);
+        let mut diagnostics = Vec::new();
+
+        report
+            .perform_update(
+                &mut group,
+                UpdateOptions::default().noprepare().allow_removal(),
+                &mut diagnostics,
+            )
+            .await
+            .expect_err("h1's patch failed its check");
+
+        assert!(
+            degradations(&diagnostics).contains(
+                &"the update failed and the automatic rollback also failed (h2: no package \
+                  version probe for this host's package manager; not downgraded); h2 may be \
+                  left partly updated"
+            ),
+            "{diagnostics:?}"
+        );
+        assert!(
+            sles_handle
+                .commands()
+                .iter()
+                .any(|c| c.contains("--oldpackage")),
+            "{:?}",
+            sles_handle.commands()
+        );
+        assert!(downgrade_events(&rhel_handle).is_empty());
     }
 
     /// A SLES 15.5 host whose every command exits `104` except the update's

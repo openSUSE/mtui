@@ -1323,6 +1323,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- `downgrade` now fails on an enabled YUM host, naming it as not downgraded:
+  with no version probe for `yum` no command was sent there, yet the run could
+  still report success. Other hosts in the group still roll back, and
+  `update`'s automatic rollback likewise names such a host as not rolled back
+  (#1138).
 - Rollback checks order blocks by start time and entry. Unstamped blocks
   precede stamped blocks and are ordered by entry number. Findings give each block's start time
   when it is recorded.
