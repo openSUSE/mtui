@@ -12,7 +12,9 @@ use mtui_types::SystemProduct;
 use mtui_types::report_document::ReportDocument;
 use tokio_util::sync::CancellationToken;
 
-use super::support::{one_line, session_http, single_json_scope, unless_cancelled};
+use super::support::{
+    one_line, session_http, single_json_scope, unless_cancelled, with_minimal_report,
+};
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
@@ -130,7 +132,8 @@ impl Command for ShowUpdateRepos {
             .collect();
         repos.sort_by(|a, b| a.0.name.cmp(&b.0.name).then(a.0.version.cmp(&b.0.version)));
         if repos.is_empty() {
-            session.display.println("No update repos for this update.");
+            let line = with_minimal_report(session, "No update repos for this update.");
+            session.display.println(&line);
             return Ok(());
         }
         session.display.list_update_repos(&repos);
@@ -147,11 +150,11 @@ impl ShowUpdateRepos {
             if as_json {
                 session.display.println(&summary_json(source, 0, &[]));
             }
-            return Err(CommandError::Other(
+            return Err(CommandError::Other(with_minimal_report(
+                session,
                 "--check found no repository to check: the report lists no install targets \
-                 and no update repositories"
-                    .to_owned(),
-            ));
+                 and no update repositories",
+            )));
         }
         let http = match session_http(session) {
             Ok(http) => http,
@@ -922,5 +925,37 @@ mod tests {
         let b = out.find("SLES").expect("SLES listed");
         assert!(a < b, "expected sorted order:\n{out}");
         assert!(out.contains("http://repo/a") && out.contains("http://repo/b"));
+    }
+
+    #[tokio::test]
+    async fn a_minimal_report_says_why_it_has_no_update_repos() {
+        let (mut session, buf, _conns) = crate::commands::testkit::no_targets_session(&[]);
+        ShowUpdateRepos
+            .call(&mut session, &matches(&ShowUpdateRepos, &[]))
+            .await
+            .unwrap();
+        assert_eq!(
+            buf.contents(),
+            "No update repos for this update. (SUSE:SLFO:1.2:7819 is a minimal report: no product composes this update, so there is nothing to install)\n"
+        );
+
+        for (argv, printed) in [
+            (&["--check"][..], ""),
+            (
+                &["--check", "--json"][..],
+                "{\"checked\":0,\"not_ok\":0,\"ok\":false,\"repositories\":[],\"source\":\"update_repos\",\"total\":0}\n",
+            ),
+        ] {
+            let skip = buf.contents().len();
+            let err = ShowUpdateRepos
+                .call(&mut session, &matches(&ShowUpdateRepos, argv))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "--check found no repository to check: the report lists no install targets and no update repositories (SUSE:SLFO:1.2:7819 is a minimal report: no product composes this update, so there is nothing to install)"
+            );
+            assert_eq!(&buf.contents()[skip..], printed);
+        }
     }
 }

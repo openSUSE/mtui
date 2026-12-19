@@ -7,7 +7,7 @@ use clap::{Arg, ArgAction, ArgMatches};
 use mtui_types::rpmver::RPMVersion;
 use mtui_types::system::System;
 
-use super::support::{add_hosts_arg, host_completion, per_host, select_hosts};
+use super::support::{add_hosts_arg, host_completion, per_host, select_hosts, with_minimal_report};
 use crate::command::{Command, Scope};
 use crate::display::VersionGroup;
 use crate::error::{CommandError, CommandResult};
@@ -80,7 +80,10 @@ impl Command for ListVersions {
             packages = session.metadata().get_package_list();
         }
         if packages.is_empty() {
-            return Err(CommandError::Other("no packages to query".to_owned()));
+            return Err(CommandError::Other(with_minimal_report(
+                session,
+                "no packages to query",
+            )));
         }
 
         let targets = session.targets_mut();
@@ -213,5 +216,18 @@ mod tests {
         let args = matches(&ListVersions, &[]);
         let err = ListVersions.call(&mut session, &args).await.unwrap_err();
         assert!(matches!(err, CommandError::Other(_)));
+    }
+
+    #[tokio::test]
+    async fn a_minimal_report_says_why_there_is_no_package_to_query() {
+        let (mut session, _buf, _conns) = crate::commands::testkit::no_targets_session(&["h1"]);
+        let err = ListVersions
+            .call(&mut session, &matches(&ListVersions, &[]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "no packages to query (SUSE:SLFO:1.2:7819 is a minimal report: no product composes this update, so there is nothing to install)"
+        );
     }
 }

@@ -13,8 +13,9 @@ use mtui_types::package::VersionCheck;
 use super::commit::document_check_line;
 use super::openqa_overview::{OverviewOpts, OverviewParams, fetch_overview};
 use super::support::{
-    OpenqaCtx, add_hosts_arg, named_hosts, pending_edits_guard, require_document, require_update,
-    select_hosts, selects_hosts, session_http, stale_hash_gate, template_completion,
+    OpenqaCtx, add_hosts_arg, minimal_report, named_hosts, pending_edits_guard, require_document,
+    require_update, select_hosts, selects_hosts, session_http, stale_hash_gate,
+    template_completion,
 };
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
@@ -147,10 +148,16 @@ impl Command for Export {
         require_document(session)?;
         ensure_overview(session, &rrid).await;
         if hostless && !has_openqa_data(session) {
-            session.display.println(
-                "skipped: no connected host and no openQA results to export; \
-                 add hosts and run `update` first",
-            );
+            let line = match minimal_report(session) {
+                Some(minimal) => format!(
+                    "skipped: {}, and there are no openQA results to export",
+                    minimal.why
+                ),
+                None => "skipped: no connected host and no openQA results to export; \
+                         add hosts and run `update` first"
+                    .to_owned(),
+            };
+            session.display.println(&line);
             return Ok(());
         }
         self.export_document(session, workflow, force, rrid, manual_results)
@@ -1839,5 +1846,26 @@ mod tests {
             assert_eq!(puts.len(), 1);
             assert_eq!(puts[0], serde_json::to_value(&fixture).unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn a_minimal_report_without_openqa_results_is_skipped_for_its_real_reason() {
+        let (mut session, buf, _dir, _server) = manual_export_fixture(&[]).await;
+        let minimal: mtui_types::report_document::ReportDocument =
+            mtui_types::fixtures::slfo_minimal().parse().unwrap();
+        session.metadata_mut().base_mut().document = Some(minimal.clone());
+
+        Export
+            .call(&mut session, &matches(&Export, &[]))
+            .await
+            .unwrap();
+
+        assert_eq!(session.metadata().base().document, Some(minimal));
+        assert!(!session.metadata().base().document_dirty);
+        assert_eq!(
+            buf.contents(),
+            "skipped: SUSE:Maintenance:1:1 is a minimal report: no product composes this \
+             update, so there is nothing to install, and there are no openQA results to export\n"
+        );
     }
 }

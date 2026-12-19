@@ -13,8 +13,8 @@ use tracing::info;
 use crate::command::{Command, Scope};
 use crate::commands::apicall::teregen_client;
 use crate::commands::support::{
-    discard_saved_copy, document_edits_guard, one_line, reload_update_left_guard, require_update,
-    template_completion,
+    discard_saved_copy, document_edits_guard, note_minimal_report, one_line,
+    reload_update_left_guard, require_update, template_completion,
 };
 use crate::error::{CommandError, CommandResult};
 use crate::session::{LoadStopped, Session};
@@ -487,7 +487,10 @@ async fn reload(session: &mut Session, rrid: &str, kernel_hint: bool) -> Command
 
     // `false`: reloading a template TeReGen just regenerated, not one it refused.
     match session.load_update(&update, false, kind, false).await {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            note_minimal_report(session);
+            Ok(())
+        }
         Err(LoadStopped::Cancelled(e)) => Err(CommandError::Cancelled(format!(
             "regenerated {rrid}, but reloading it: {e}"
         ))),
@@ -1068,6 +1071,54 @@ mod tests {
 
         assert!(!session.targets().contains("h1"));
         assert!(buf.contents().contains("regenerated — reloading"));
+    }
+
+    /// A regeneration that yields a minimal report again says so.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_reload_of_a_minimal_report_notes_what_it_is() {
+        use crate::commands::testkit::teregen::{mount_document, mount_schema};
+        let rrid = "SUSE:SLFO:1.2:7819";
+        let server = MockServer::start().await;
+        mount_success(&server, rrid).await;
+        let doc =
+            mtui_types::fixtures::slfo_minimal().replace("https://src.suse.de", &server.uri());
+        let commit =
+            serde_json::from_str::<Value>(&doc).unwrap()["update"]["origin"]["commit"].clone();
+        mount_document(&server, rrid, &doc).await;
+        mount_schema(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/products/SLFO/pulls/7819"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"head": {"sha": commit}})),
+            )
+            .mount(&server)
+            .await;
+        let (mut session, buf) = session_with_hosts(rrid, &[], "ok");
+        let tmp = tempfile::tempdir().unwrap();
+        session.config = config_for(&server);
+        session.config.template_dir = tmp.path().to_path_buf();
+        session.config.gitea_url = server.uri();
+        session.config.gitea_token = "tok".to_owned();
+        let _oscrc = crate::commands::testkit::NoOscrc::set();
+
+        Regenerate
+            .call(&mut session, &matches(&Regenerate, &[]))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "Template for {rrid} regenerated — reloading\nnote: {rrid} is a minimal report: \
+                 no product composes this update, so there is nothing to install; TeReGen \
+                 searched \
+                 https://download.suse.de/ibs/SUSE:/SLFO:/1.2:/PullRequest:/7819:/SLES/product/repo \
+                 and replaces this report with the full one if a product composes the update, \
+                 unless something was uploaded to it\n"
+            )
+        );
     }
 
     /// `--no-wait` never reloads, so it drops no host and is not refused.

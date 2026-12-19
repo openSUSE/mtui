@@ -266,13 +266,80 @@ pub(crate) fn require_packages(session: &Session, verb: &str) -> Result<Vec<Stri
     require_update(session)?;
     let packages = session.metadata().get_package_list();
     if packages.is_empty() {
+        if let Some(minimal) = minimal_report(session) {
+            return Err(CommandError::Other(format!(
+                "{}; {verb} ran nothing on any host",
+                minimal.why
+            )));
+        }
+        let action = if verb == "downgrade" {
+            "roll back"
+        } else {
+            "install"
+        };
         return Err(CommandError::Other(format!(
             "the loaded report names no package versions, so {verb} has nothing to \
-             install; refusing to report success — check `list_packages -w` and the \
+             {action}; refusing to report success — check `list_packages -w` and the \
              report metadata"
         )));
     }
     Ok(packages)
+}
+
+/// Why the loaded report has nothing to install, in text safe to print.
+pub(crate) struct MinimalReport {
+    /// One clause naming the report and the reason.
+    pub(crate) why: String,
+    /// The repositories TeReGen searched, when it named any.
+    pub(crate) searched: Option<String>,
+}
+
+/// The explanation of a loaded report that carries `install.no_targets`.
+pub(crate) fn minimal_report(session: &Session) -> Option<MinimalReport> {
+    use mtui_types::sanitize::{POINTER_LIMIT, QUOTE_LIMIT, one_line_list};
+    let meta = session.metadata();
+    let no_targets = meta.base().document.as_ref()?.install.no_targets.as_ref()?;
+    let id = meta.id();
+    let reason = match no_targets.reason.as_str() {
+        "not_composed" => "no product composes this update".to_owned(),
+        other => format!(
+            "TeReGen gave the reason \"{}\"",
+            one_line(other, Some(QUOTE_LIMIT))
+        ),
+    };
+    let urls: Vec<String> = no_targets
+        .searched
+        .iter()
+        .map(|url| mtui_datasources::sanitize_url(url))
+        .collect();
+    Some(MinimalReport {
+        why: format!("{id} is a minimal report: {reason}, so there is nothing to install"),
+        searched: (!urls.is_empty()).then(|| one_line_list(&urls, POINTER_LIMIT)),
+    })
+}
+
+/// Prints the note a load gives on a minimal report.
+pub(crate) fn note_minimal_report(session: &mut Session) {
+    let Some(minimal) = minimal_report(session) else {
+        return;
+    };
+    let searched = minimal
+        .searched
+        .map(|urls| format!(" searched {urls} and"))
+        .unwrap_or_default();
+    session.display.println(&format!(
+        "note: {}; TeReGen{searched} replaces this report with the full one if a product \
+         composes the update, unless something was uploaded to it",
+        minimal.why
+    ));
+}
+
+/// `text`, followed in brackets by the explanation of a minimal report.
+pub(crate) fn with_minimal_report(session: &Session, text: &str) -> String {
+    match minimal_report(session) {
+        Some(minimal) => format!("{text} ({})", minimal.why),
+        None => text.to_owned(),
+    }
 }
 
 /// Prints the OBS principal and signing-key lines `whoami` and `teregen_login`
@@ -2199,6 +2266,79 @@ mod tests {
         );
         crate::commands::testkit::seed_package(&mut session);
         assert!(!require_packages(&session, "prepare").unwrap().is_empty());
+    }
+
+    const MINIMAL_WHY: &str = "SUSE:SLFO:1.2:7819 is a minimal report: no product composes this \
+                               update, so there is nothing to install";
+
+    #[test]
+    fn minimal_report_explains_only_a_report_with_no_targets() {
+        use crate::commands::testkit::{no_targets_session, session_with_hosts};
+        let (mut session, _buf) = session_with_hosts("SUSE:SLFO:1.2:7819", &[], "ok");
+        session.metadata_mut().base_mut().document =
+            Some(mtui_types::fixtures::SLFO_GITEA.parse().unwrap());
+        assert!(minimal_report(&session).is_none());
+        assert_eq!(with_minimal_report(&session, "as before"), "as before");
+
+        let (session, _buf, _conns) = no_targets_session(&[]);
+        let minimal = minimal_report(&session).unwrap();
+        assert_eq!(minimal.why, MINIMAL_WHY);
+        assert_eq!(
+            minimal.searched.as_deref(),
+            Some(
+                "https://download.suse.de/ibs/SUSE:/SLFO:/1.2:/PullRequest:/7819:/SLES/product/repo"
+            )
+        );
+        assert_eq!(
+            with_minimal_report(&session, "as before"),
+            format!("as before ({MINIMAL_WHY})")
+        );
+    }
+
+    #[test]
+    fn require_packages_names_the_minimal_report_and_the_verb() {
+        use crate::commands::testkit::no_targets_session;
+        let (session, _buf, _conns) = no_targets_session(&["h1"]);
+        assert_eq!(
+            require_packages(&session, "prepare")
+                .unwrap_err()
+                .to_string(),
+            format!("{MINIMAL_WHY}; prepare ran nothing on any host")
+        );
+    }
+
+    #[test]
+    fn a_hostile_minimal_report_stays_one_bounded_line() {
+        use crate::commands::testkit::no_targets_session_with;
+        let (session, _buf, _conns) = no_targets_session_with(&[], |no_targets| {
+            no_targets.reason = format!("zz\n\u{1b}[2Jforged\r\u{9b}1m{}", "r".repeat(200));
+            no_targets.searched = (0..12)
+                .map(|i| format!("https://user:secret@host{i}.invalid/a\nb\u{1b}]52;c;x\u{7}"))
+                .collect();
+            no_targets.searched[1] = format!("https://long.invalid/{}", "p".repeat(500));
+        });
+        let minimal = minimal_report(&session).unwrap();
+        let reason = format!("zz forged{}", "r".repeat(71));
+        assert_eq!(
+            minimal.why,
+            format!(
+                "SUSE:SLFO:1.2:7819 is a minimal report: TeReGen gave the reason \
+                 \"{reason}…[truncated]\", so there is nothing to install"
+            )
+        );
+        let host = |i: usize| format!("https://***@host{i}.invalid/ab");
+        let long = format!("https://long.invalid/{}…[truncated]", "p".repeat(179));
+        assert_eq!(
+            minimal.searched.unwrap(),
+            format!(
+                "{}, {long}, {}, and 2 more",
+                host(0),
+                (2..10).map(host).collect::<Vec<_>>().join(", ")
+            )
+        );
+
+        let (session, _buf, _conns) = no_targets_session_with(&[], |n| n.searched.clear());
+        assert!(minimal_report(&session).unwrap().searched.is_none());
     }
 
     #[test]

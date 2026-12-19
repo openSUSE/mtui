@@ -213,16 +213,27 @@ Feature updates often add packages that only exist in the test-update repository
 so `prepare` can't install them yet. Run `update --newpackage` to install the new
 packages right after the update applies.
 
-## Why does `prepare` (or `update`) refuse to run?
+## Why does `prepare` (or `update`, or `downgrade`) refuse to run?
 
-When the loaded report's metadata names no package versions, `prepare` and
-`update` refuse with an error rather than reporting `prepare completed on
-<hosts>` over a no-op that installs nothing (#396). Check
+When the loaded report's metadata names no package versions, `prepare`,
+`update` and `downgrade` refuse with an error rather than reporting `prepare
+completed on <hosts>` over a no-op that installs nothing (#396). Check
 `list_packages -w` and the report metadata; a host the fan-out cannot build a
 command for (unresolvable release, no matching template) likewise fails the
 run by name. That includes a SLES 16 host whose root mode could not be
 determined, reported as `missing preparer: <host> (<product version>,
 transactional-update.conf but root mode unknown)`.
+
+A report with nothing to install is the other cause. TeReGen serves such a
+minimal report for an update no product composes: it has no install targets,
+products or test platforms, and `load_template` says so in a `note:` line
+that names the repositories TeReGen searched. On it `prepare`, `update` and
+`downgrade` refuse with `<RRID> is a minimal report: no product composes this
+update, so there is nothing to install; <command> ran nothing on any host`.
+`add_host` without `-t` refuses too, as there is no test platform to pick a
+host for, and leaves the workflow as it was; `add_host -t <host>` still
+attaches a host. `export`, `list_packages`, `list_versions`,
+`show_update_repos` and `coverage` add the same reason to what they print.
 
 A refusal reading `<verb> refused: … review of <RRID> …` means you do not hold
 the update's review: nobody holds it, another user does, or who holds it
