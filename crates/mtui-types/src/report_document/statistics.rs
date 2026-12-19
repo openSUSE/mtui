@@ -4,11 +4,13 @@
 //! Not a field of [`ReportDocument`](super::ReportDocument): a malformed server
 //! copy must never fail a load.
 //!
-//! [`Statistics::read`] reads each part of `time` and `tokens` on its own, so
-//! one that fails to deserialise is dropped alone. Deserialising refuses a part when a round's `n` is not a
+//! [`Statistics::read`] first sets aside every key the model lacks, at any
+//! depth, naming each as unmodelled, then reads each part of `time` and
+//! `tokens` on its own, so one that fails to deserialise is dropped alone.
+//! Deserialising refuses a part when a round's `n` is not a
 //! non-negative integer, a token count is not one, `attribution` is not
-//! `exact` or `inferred`, a number is not finite, `model` is neither a string
-//! nor a list of strings, or any object carries a key the model lacks. Any
+//! `exact` or `inferred`, a number is not finite, or `model` is neither a
+//! string nor a list of strings. Any
 //! string parses as a name, timestamp, host key or text, and any finite number
 //! as seconds. A `null` is dropped and named. [`Statistics::fit`] only sees a
 //! section that parsed, and removes from it whatever the schema would refuse,
@@ -307,6 +309,7 @@ fn drop_nulls(value: &mut Value, at: &mut String, dropped: &mut Vec<Dropped>) {
         let keep = if member.is_null() {
             dropped.push(Dropped {
                 pointer: at.clone(),
+                kind: DroppedKind::Refused,
                 reason: "null is not a value".to_owned(),
             });
             false
@@ -320,10 +323,157 @@ fn drop_nulls(value: &mut Value, at: &mut String, dropped: &mut Vec<Dropped>) {
     });
 }
 
-/// A part [`Statistics::fit`] removed, by its document pointer.
+/// The keys the typed model gives each object of the section.
+enum Shape {
+    /// A value the model gives no keys to.
+    Leaf,
+    Fields(&'static [(&'static str, Shape)]),
+    /// A map whose every value has this shape.
+    Map(&'static Shape),
+    /// A list whose every item has this shape.
+    List(&'static Shape),
+}
+
+const LEAF: Shape = Shape::Leaf;
+const SECONDS_BY_NAME: Shape = Shape::Map(&LEAF);
+const COUNTS: Shape = Shape::Fields(&[
+    ("input", LEAF),
+    ("output", LEAF),
+    ("reasoning", LEAF),
+    ("cache_read", LEAF),
+    ("cache_write", LEAF),
+]);
+const COUNTS_BY_NAME: Shape = Shape::Map(&COUNTS);
+const SECTION: Shape = Shape::Fields(&[
+    (
+        "time",
+        Shape::Fields(&[
+            (
+                "timeline",
+                Shape::Fields(&[
+                    ("picked_at", LEAF),
+                    ("validation_started_at", LEAF),
+                    ("validation_finished_at", LEAF),
+                    ("ready_at", LEAF),
+                    ("decided_at", LEAF),
+                ]),
+            ),
+            (
+                "wall",
+                Shape::Fields(&[("total", LEAF), ("active", LEAF), ("waiting", LEAF)]),
+            ),
+            ("by_phase", SECONDS_BY_NAME),
+            ("by_activity", SECONDS_BY_NAME),
+            (
+                "rounds",
+                Shape::List(&Shape::Fields(&[
+                    ("kind", LEAF),
+                    ("n", LEAF),
+                    ("started_at", LEAF),
+                    ("seconds", LEAF),
+                ])),
+            ),
+            ("waits", SECONDS_BY_NAME),
+            ("host_time", Shape::Map(&SECONDS_BY_NAME)),
+        ]),
+    ),
+    (
+        "tokens",
+        Shape::Fields(&[
+            ("model", LEAF),
+            ("harness", LEAF),
+            ("attribution", LEAF),
+            ("by_phase", COUNTS_BY_NAME),
+            ("by_activity", COUNTS_BY_NAME),
+            (
+                "rounds",
+                Shape::List(&Shape::Fields(&[
+                    ("kind", LEAF),
+                    ("n", LEAF),
+                    ("counts", COUNTS),
+                ])),
+            ),
+            (
+                "by_tool",
+                Shape::List(&Shape::Fields(&[
+                    ("tool", LEAF),
+                    ("calls", LEAF),
+                    ("result_bytes", LEAF),
+                    ("est_tokens", LEAF),
+                ])),
+            ),
+        ]),
+    ),
+]);
+
+/// Removes every member under `value` whose key `shape` lacks, naming each,
+/// and, with `prune`, every object left empty by that, which would read as a
+/// part holding nothing. A value of another type than `shape` expects is left
+/// as it is.
+fn strip_unmodelled(
+    value: &mut Value,
+    shape: &Shape,
+    prune: bool,
+    at: &mut String,
+    dropped: &mut Vec<Dropped>,
+) {
+    match (shape, value) {
+        (Shape::Fields(_) | Shape::Map(_), Value::Object(members)) => {
+            members.retain(|key, member| {
+                let inner = match shape {
+                    Shape::Fields(fields) => {
+                        fields.iter().find(|(name, _)| name == key).map(|f| &f.1)
+                    }
+                    Shape::Map(each) => Some(*each),
+                    _ => None,
+                };
+                let mark = at.len();
+                at.push('/');
+                at.push_str(&escape_token(key));
+                let keep = if let Some(inner) = inner {
+                    let held = !matches!(member, Value::Object(m) if m.is_empty());
+                    strip_unmodelled(member, inner, prune, at, dropped);
+                    !prune || !held || !matches!(member, Value::Object(m) if m.is_empty())
+                } else {
+                    dropped.push(Dropped {
+                        pointer: at.clone(),
+                        kind: DroppedKind::Unmodelled,
+                        reason: "not a part this model reads".to_owned(),
+                    });
+                    false
+                };
+                at.truncate(mark);
+                keep
+            });
+        }
+        (Shape::List(each), Value::Array(items)) => {
+            for (i, item) in items.iter_mut().enumerate() {
+                let mark = at.len();
+                at.push_str(&format!("/{i}"));
+                // A list item may require an object, which pruning would take.
+                strip_unmodelled(item, each, false, at, dropped);
+                at.truncate(mark);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Why a part was left out of a reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DroppedKind {
+    /// Its key is one the model lacks; the value was not judged.
+    Unmodelled,
+    /// Its value is one the model or the schema refuses.
+    Refused,
+}
+
+/// A part [`Statistics::read`] or [`Statistics::fit`] left out, by its
+/// document pointer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dropped {
     pub pointer: String,
+    pub kind: DroppedKind,
     pub reason: String,
 }
 
@@ -422,18 +572,22 @@ impl Statistics {
     }
 
     /// The parts of `section` this model reads, less what the schema would
-    /// refuse ([`fit`](Self::fit)). Each part of `time` and `tokens` is read
-    /// on its own, so one that cannot be read is dropped and named without
-    /// losing the rest.
+    /// refuse ([`fit`](Self::fit)). A key the model lacks is set aside at
+    /// its own pointer, whatever its depth, without losing the keys beside
+    /// it. Each part of `time` and `tokens` is then read on its own, so one
+    /// that cannot be read is dropped and named without losing the rest.
     #[must_use]
     pub fn read(mut section: Value) -> (Self, Vec<Dropped>) {
         let mut out = Self::default();
         let mut dropped = Vec::new();
-        drop_nulls(&mut section, &mut String::from("/statistics"), &mut dropped);
+        let mut at = String::from("/statistics");
+        strip_unmodelled(&mut section, &SECTION, true, &mut at, &mut dropped);
+        drop_nulls(&mut section, &mut at, &mut dropped);
         let mut unreadable = |pointer: String| {
             dropped.push(Dropped {
                 pointer,
-                reason: "not a part this model reads".to_owned(),
+                kind: DroppedKind::Refused,
+                reason: "not a value this model reads".to_owned(),
             });
         };
         let Value::Object(section) = section else {
@@ -442,7 +596,7 @@ impl Statistics {
         };
         for (key, parts) in section {
             let at = format!("/statistics/{}", escape_token(&key));
-            let (Value::Object(parts), "time" | "tokens") = (parts, key.as_str()) else {
+            let Value::Object(parts) = parts else {
                 unreadable(at);
                 continue;
             };
@@ -469,6 +623,7 @@ impl Fitter {
     fn drop(&mut self, pointer: String, reason: &str) {
         self.dropped.push(Dropped {
             pointer,
+            kind: DroppedKind::Refused,
             reason: reason.to_owned(),
         });
     }
@@ -696,5 +851,115 @@ impl Fitter {
 impl AsRef<str> for Name {
     fn as_ref(&self) -> &str {
         &self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// The key paths `shape` models, a map's or a list's members as `*`.
+    fn shape_paths(shape: &Shape, at: &str, paths: &mut BTreeSet<String>) {
+        match shape {
+            Shape::Leaf => {}
+            Shape::Fields(fields) => {
+                for (name, inner) in *fields {
+                    let path = format!("{at}/{name}");
+                    shape_paths(inner, &path, paths);
+                    paths.insert(path);
+                }
+            }
+            Shape::Map(each) => {
+                let path = format!("{at}/*");
+                shape_paths(each, &path, paths);
+                paths.insert(path);
+            }
+            Shape::List(each) => shape_paths(each, &format!("{at}/*"), paths),
+        }
+    }
+
+    /// The key paths `value` holds; `any`, the fixture's one map key, as `*`.
+    fn value_paths(value: &Value, at: &str, paths: &mut BTreeSet<String>) {
+        match value {
+            Value::Object(members) => {
+                for (key, member) in members {
+                    let key = if key == "any" { "*" } else { key };
+                    let path = format!("{at}/{key}");
+                    value_paths(member, &path, paths);
+                    paths.insert(path);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    value_paths(item, &format!("{at}/*"), paths);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Mutations caught: a key `SECTION` holds and the model lacks, a field
+    /// `SECTION` lacks, a leaf or a map where the model has fields.
+    #[test]
+    fn section_names_the_keys_of_the_typed_model() {
+        let any = || Name("any".to_owned());
+        let at = || Some(Timestamp("2026-12-14T08:00:00Z".to_owned()));
+        let seconds = || Some(BTreeMap::from([(any(), Seconds(1.0))]));
+        let counts = || TokenCounts {
+            input: Some(1),
+            output: Some(1),
+            reasoning: Some(1),
+            cache_read: Some(1),
+            cache_write: Some(1),
+        };
+        let full = Statistics {
+            time: Some(Time {
+                timeline: Some(Timeline {
+                    picked_at: at(),
+                    validation_started_at: at(),
+                    validation_finished_at: at(),
+                    ready_at: at(),
+                    decided_at: at(),
+                }),
+                wall: Some(Wall {
+                    total: Some(Seconds(1.0)),
+                    active: Some(Seconds(1.0)),
+                    waiting: Some(Seconds(1.0)),
+                }),
+                by_phase: seconds(),
+                by_activity: seconds(),
+                rounds: Some(vec![TimeRound {
+                    kind: any(),
+                    n: 1,
+                    started_at: at(),
+                    seconds: Some(Seconds(1.0)),
+                }]),
+                waits: seconds(),
+                host_time: Some(BTreeMap::from([("any".to_owned(), seconds().unwrap())])),
+            }),
+            tokens: Some(Tokens {
+                model: Some(Model::Many(vec!["m".to_owned()])),
+                harness: Some("h".to_owned()),
+                attribution: Some(Attribution::Exact),
+                by_phase: Some(BTreeMap::from([(any(), counts())])),
+                by_activity: Some(BTreeMap::from([(any(), counts())])),
+                rounds: Some(vec![TokenRound {
+                    kind: any(),
+                    n: 1,
+                    counts: counts(),
+                }]),
+                by_tool: Some(vec![ToolUse {
+                    tool: "t".to_owned(),
+                    calls: Some(1),
+                    result_bytes: Some(1),
+                    est_tokens: Some(1),
+                }]),
+            }),
+        };
+        let (mut section, mut model) = (BTreeSet::new(), BTreeSet::new());
+        shape_paths(&SECTION, "", &mut section);
+        value_paths(&serde_json::to_value(&full).unwrap(), "", &mut model);
+        assert_eq!(section, model);
     }
 }

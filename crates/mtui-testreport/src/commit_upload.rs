@@ -464,7 +464,9 @@ pub async fn sync_statistics(
     if matches!(unmodelled, Unmodelled::Unreadable) {
         return Err(SyncError::Unreadable);
     }
-    let server = crate::testreport::document_statistics(&raw).unwrap_or_default();
+    let server = crate::testreport::document_statistics(&raw)
+        .0
+        .unwrap_or_default();
     let (merged, dropped) = local.over(server.clone()).fit();
     crate::testreport::log_dropped("the merged section", &dropped);
     if merged == server {

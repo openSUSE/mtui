@@ -158,12 +158,15 @@ pub enum FindingCode {
     /// [`ControlCharacter`](Self::ControlCharacter) in pipeline-owned text,
     /// which no mtui write can change.
     PipelineControlCharacter,
+    /// A value of the `statistics` section the schema refuses, or the whole
+    /// section when it cannot be read; never a key the model lacks.
+    StatisticsMalformed,
 }
 
 impl FindingCode {
     /// Every code, errors first.
     #[cfg(test)]
-    const ALL: [Self; 45] = [
+    const ALL: [Self; 46] = [
         Self::Unanswered,
         Self::MissingSection,
         Self::Contradiction,
@@ -209,6 +212,7 @@ impl FindingCode {
         Self::HostUnaccounted,
         Self::ReproducerName,
         Self::PipelineControlCharacter,
+        Self::StatisticsMalformed,
     ];
 
     /// The code's severity.
@@ -258,7 +262,8 @@ impl FindingCode {
             | Self::PlaceholderBugId
             | Self::HostUnaccounted
             | Self::ReproducerName
-            | Self::PipelineControlCharacter => FindingSeverity::Warning,
+            | Self::PipelineControlCharacter
+            | Self::StatisticsMalformed => FindingSeverity::Warning,
             Self::SlotGapAccepted => FindingSeverity::Note,
         }
     }
@@ -312,6 +317,7 @@ impl FindingCode {
             Self::ReproducerName => "reproducer-name",
             Self::ControlCharacter => "control-character",
             Self::PipelineControlCharacter => "pipeline-control-character",
+            Self::StatisticsMalformed => "statistics-malformed",
         }
     }
 }
@@ -1593,6 +1599,14 @@ mod tests {
         assert_eq!(
             FindingCode::PipelineControlCharacter.as_str(),
             "pipeline-control-character"
+        );
+        assert_eq!(
+            FindingCode::StatisticsMalformed.severity(),
+            FindingSeverity::Warning
+        );
+        assert_eq!(
+            FindingCode::StatisticsMalformed.as_str(),
+            "statistics-malformed"
         );
     }
     #[test]

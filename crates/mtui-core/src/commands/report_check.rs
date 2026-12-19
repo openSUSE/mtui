@@ -21,6 +21,7 @@ use mtui_types::report_document::lint::{
     FileBlock, LintPolicy, QuotedBlock, Seal, file_blocks, leftover_file, leftover_quote_findings,
     lint, marked_file, quoted_blocks, same_host,
 };
+use mtui_types::report_document::statistics::{Dropped, DroppedKind};
 use mtui_types::report_document::{IssueStatus, ReportDocument, Verdict, control};
 use serde::Serialize;
 use thiserror::Error;
@@ -363,12 +364,16 @@ async fn server_findings(
             "report_check stopped before the document was read".to_owned(),
         ));
     }
-    let (doc, etag) = match v2
+    let (doc, raw, etag) = match v2
         .fetch_document(rrid, None)
         .await
         .map_err(ReportCheckError::Document)?
     {
-        DocumentFetch::Fresh { document, etag, .. } => (*document, etag),
+        DocumentFetch::Fresh {
+            document,
+            raw,
+            etag,
+        } => (*document, raw, etag),
         DocumentFetch::NotModified => return Err(ReportCheckError::NotModified.into()),
     };
     if cancel.is_cancelled() {
@@ -390,7 +395,28 @@ async fn server_findings(
     findings.extend(lint(&doc, &policy));
     findings.extend(reproducer_name_findings(&doc, loaded, &stored));
     findings.extend(leftover_quote_findings(&doc).into_iter().map(|q| q.finding));
+    findings.extend(statistics_findings(
+        &mtui_testreport::read_document_statistics(&raw).1,
+    ));
     Ok((doc, etag, findings))
+}
+
+/// One `statistics-malformed` warning per value of TeReGen's `statistics`
+/// that was refused on reading it; a key mtui does not model is not one.
+fn statistics_findings(dropped: &[Dropped]) -> impl Iterator<Item = Finding> + '_ {
+    dropped
+        .iter()
+        .filter(|part| part.kind == DroppedKind::Refused)
+        .map(|part| {
+            Finding::new(
+                FindingCode::StatisticsMalformed,
+                part.pointer.clone(),
+                format!(
+                    "{}; left out of what mtui read of TeReGen's copy",
+                    part.reason
+                ),
+            )
+        })
 }
 
 /// The server copy's quoted blocks judged by their seal alone, the lint
@@ -561,6 +587,9 @@ fn local_check(
     let (protocol, blocks, compared) = protocol_findings(session, doc)?;
     findings.extend(protocol);
     findings.extend(upload_findings(session, doc)?);
+    findings.extend(statistics_findings(
+        &session.metadata().base().statistics_dropped,
+    ));
     findings.extend(
         leftover_quote_findings(doc)
             .into_iter()
@@ -981,7 +1010,8 @@ fn outcome(
     log_blocks: LogBlocks,
     mut findings: Vec<Finding>,
 ) -> Outcome {
-    findings.sort_by_key(Finding::severity);
+    // A section can hold many malformed values, and only the first rows are listed.
+    findings.sort_by_key(|f| (f.severity(), f.code == FindingCode::StatisticsMalformed));
     let tally = Tally::of(&findings);
     let findings: Vec<Finding> = findings
         .into_iter()
@@ -4855,5 +4885,293 @@ mod tests {
         let out = last_json(&buf);
         assert_eq!(out["log_blocks"]["from_kept"], 3, "{out}");
         assert_eq!(leftover_only(&out), leftover_finding(&by_order(3, 2, 1)));
+    }
+
+    /// `doc` as TeReGen would send it with `statistics` as its section.
+    fn with_statistics(doc: &Value, statistics: Value) -> String {
+        let mut v = doc.clone();
+        v["statistics"] = statistics;
+        v.to_string()
+    }
+
+    const BAD_TOTAL: &str = "warning statistics-malformed /statistics/time/wall/total: not a \
+                             finite, non-negative number of seconds; left out of what mtui read \
+                             of TeReGen's copy";
+
+    /// Mutations caught: no finding for a dropped part, the finding an error
+    /// (the exit status and the error count change), or its pointer or reason
+    /// not passed through.
+    #[tokio::test]
+    async fn a_malformed_statistics_value_is_one_warning_and_never_an_error() {
+        let malformed = json!({"time": {"wall": {"total": -1, "active": 5}}});
+        let doc = finished_manual();
+        let raw = with_statistics(&doc, malformed.clone());
+
+        let (mut s, plain, _wd) = session_with_protocol(&doc).await;
+        run(&mut s, &[]).await.unwrap();
+        let plain = plain.contents();
+        let mut want: Vec<&str> = plain.lines().collect();
+        assert_eq!(
+            want[0],
+            "report_check (local copy, manual workflow): 0 errors, 0 warnings — ok"
+        );
+        want[0] = "report_check (local copy, manual workflow): 0 errors, 1 warning — ok";
+        want.push(BAD_TOTAL);
+        let (mut s, buf, _wd) = session_with_protocol(&doc).await;
+        s.metadata_mut().base_mut().adopt_unmodelled(&raw);
+        run(&mut s, &[]).await.unwrap();
+        assert_eq!(buf.contents().lines().collect::<Vec<_>>(), want);
+
+        let (mut s, buf, _wd) = session_with_protocol(&doc).await;
+        s.metadata_mut().base_mut().adopt_unmodelled(&raw);
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = json_out(&buf);
+        assert_eq!(
+            (&out["ok"], &out["errors"], &out["warnings"]),
+            (&json!(true), &json!(0), &json!(1))
+        );
+        assert_eq!(
+            out["findings"],
+            json!([{
+                "code": "statistics-malformed",
+                "severity": "warning",
+                "pointer": "/statistics/time/wall/total",
+                "message": "not a finite, non-negative number of seconds; left out of what \
+                            mtui read of TeReGen's copy",
+            }])
+        );
+
+        // A copy owing errors owes as many with the malformed value.
+        let owing: Value = serde_json::from_str(MAINTENANCE_OBS).unwrap();
+        let (mut s, buf) = session(Some(parse(MAINTENANCE_OBS)), Workflow::Auto);
+        s.metadata_mut()
+            .base_mut()
+            .adopt_unmodelled(&with_statistics(&owing, malformed));
+        run_owing(&mut s, &[], "8 errors").await;
+        let out = buf.contents();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines[0],
+            "report_check (local copy, auto workflow): 8 errors, 1 warning — not ok"
+        );
+        assert_eq!(lines[9..], [BAD_TOTAL], "{out}");
+    }
+
+    /// Mutations caught: a line whenever the section is present, or whenever
+    /// it is absent.
+    #[tokio::test]
+    async fn absent_or_readable_statistics_add_no_line() {
+        let doc = finished_manual();
+        let readable = json!({"time": {"wall": {"total": 5}}, "tokens": {"harness": "opencode"}});
+        for argv in [&[][..], &["--json"]] {
+            let (mut s, plain, _wd) = session_with_protocol(&doc).await;
+            run(&mut s, argv).await.unwrap();
+            for (statistics, read) in [(None, false), (Some(readable.clone()), true)] {
+                let raw = match statistics {
+                    Some(section) => with_statistics(&doc, section),
+                    None => doc.to_string(),
+                };
+                let (mut s, buf, _wd) = session_with_protocol(&doc).await;
+                s.metadata_mut().base_mut().adopt_unmodelled(&raw);
+                assert_eq!(s.metadata().base().statistics.is_some(), read);
+                run(&mut s, argv).await.unwrap();
+                assert_eq!(buf.contents(), plain.contents(), "read: {read}");
+                assert!(!buf.contents().contains("statistics"), "read: {read}");
+            }
+        }
+    }
+
+    /// The server check judges the body it reads, one warning per part, not
+    /// what the load kept. Mutations caught: the loaded copy's list used for
+    /// `--source server`, the body's statistics not read, or only its first
+    /// part reported.
+    #[tokio::test]
+    async fn the_server_copy_s_own_statistics_are_judged() {
+        fn statistics_findings(out: &Value) -> Vec<(&str, &str)> {
+            out["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|f| f["code"] == "statistics-malformed")
+                .map(|f| {
+                    (
+                        f["pointer"].as_str().unwrap(),
+                        f["severity"].as_str().unwrap(),
+                    )
+                })
+                .collect()
+        }
+        let doc = finished_auto();
+        let malformed = json!({"time": {"wall": {"total": -1}}, "tokens": 7});
+        let argv = ["--source", "server", "--json"];
+
+        let server = MockServer::start().await;
+        let stored = with_statistics(&doc, malformed.clone());
+        serve(&server, ResponseTemplate::new(200).set_body_string(stored)).await;
+        let (mut s, buf) = server_session(&server.uri()).await;
+        s.metadata_mut().base_mut().workflow = Workflow::Auto;
+        run(&mut s, &argv).await.unwrap();
+        let out = json_out(&buf);
+        assert_eq!(
+            statistics_findings(&out),
+            [
+                ("/statistics/tokens", "warning"),
+                ("/statistics/time/wall/total", "warning")
+            ],
+            "{out}"
+        );
+        assert_eq!(out["errors"], 0);
+
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            ResponseTemplate::new(200).set_body_string(doc.to_string()),
+        )
+        .await;
+        let (mut s, buf) = server_session(&server.uri()).await;
+        let base = s.metadata_mut().base_mut();
+        base.workflow = Workflow::Auto;
+        base.adopt_unmodelled(&with_statistics(&doc, malformed));
+        run(&mut s, &argv).await.unwrap();
+        let out = json_out(&buf);
+        assert_eq!(statistics_findings(&out), [], "{out}");
+    }
+
+    /// A section that is not JSON `serde_json` can hold is one warning for
+    /// the whole of it, from either copy. Mutations caught: the server check
+    /// passing over a section it could not read, or wording it differently.
+    #[tokio::test]
+    async fn an_unreadable_statistics_section_is_one_warning_from_either_copy() {
+        let doc = finished_auto();
+        let raw = with_statistics(&doc, json!("SECTION"))
+            .replace("\"SECTION\"", r#"{"time":{"wall":{"total":1e400}}}"#);
+        assert!(serde_json::from_str::<Value>(&raw).is_err());
+        let whole = json!({
+            "code": "statistics-malformed",
+            "severity": "warning",
+            "pointer": "/statistics",
+            "message": "not JSON mtui can read; left out of what mtui read of TeReGen's copy",
+        });
+        let found = |out: &Value| -> Vec<Value> {
+            let all = out["findings"].as_array().unwrap().iter();
+            all.filter(|f| f["code"] == "statistics-malformed")
+                .cloned()
+                .collect()
+        };
+
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            ResponseTemplate::new(200).set_body_string(raw.clone()),
+        )
+        .await;
+        let (mut s, buf) = server_session(&server.uri()).await;
+        s.metadata_mut().base_mut().workflow = Workflow::Auto;
+        run(&mut s, &["--source", "server", "--json"])
+            .await
+            .unwrap();
+        assert_eq!(found(&json_out(&buf)), std::slice::from_ref(&whole));
+
+        let (mut s, buf) = session(Some(parse(&doc.to_string())), Workflow::Auto);
+        s.metadata_mut().base_mut().adopt_unmodelled(&raw);
+        assert!(s.metadata().base().statistics.is_none());
+        run(&mut s, &["--json"]).await.unwrap();
+        assert_eq!(found(&json_out(&buf)), std::slice::from_ref(&whole));
+    }
+
+    /// A key mtui does not model is not malformed: no line at any depth, and
+    /// the values beside it are read. Mutations caught: a warning for an
+    /// unmodelled key, and such a key costing the part that holds it.
+    #[tokio::test]
+    async fn a_statistics_key_mtui_does_not_model_adds_no_line() {
+        let doc = finished_manual();
+        let (mut s, plain, _wd) = session_with_protocol(&doc).await;
+        run(&mut s, &[]).await.unwrap();
+        for section in [
+            json!({"future": {"a": 1}, "time": {"wall": {"active": 5}}}),
+            json!({"time": {"paused": 2, "wall": {"active": 5}}}),
+            json!({"time": {"wall": {"active": 5, "paused": 2}}}),
+        ] {
+            let (mut s, buf, _wd) = session_with_protocol(&doc).await;
+            let base = s.metadata_mut().base_mut();
+            base.adopt_unmodelled(&with_statistics(&doc, section.clone()));
+            assert_eq!(
+                serde_json::to_value(&base.statistics).unwrap(),
+                json!({"time": {"wall": {"active": 5.0}}}),
+                "{section}"
+            );
+            assert_eq!(base.statistics_dropped.len(), 1, "{section}");
+            run(&mut s, &[]).await.unwrap();
+            assert_eq!(buf.contents(), plain.contents(), "{section}");
+        }
+    }
+
+    /// Mutations caught: an unmodelled key hiding the malformed value beside
+    /// it, or warned about with it; and the list kept only with a section
+    /// that read as something.
+    #[tokio::test]
+    async fn a_malformed_statistics_value_is_the_one_warning_whatever_is_beside_it() {
+        const BAD_WALL: &str = "warning statistics-malformed /statistics/time/wall: not a value \
+                                this model reads; left out of what mtui read of TeReGen's copy";
+        let doc = finished_manual();
+        let (mut s, plain, _wd) = session_with_protocol(&doc).await;
+        run(&mut s, &[]).await.unwrap();
+        let plain = plain.contents();
+        for (section, read, line) in [
+            (json!({"time": {"wall": 7}}), false, BAD_WALL),
+            (
+                json!({"zz": 1, "time": {"zz": 1, "wall": 7}}),
+                false,
+                BAD_WALL,
+            ),
+            (
+                json!({"zz": 1, "time": {"zz": 1, "wall": {"total": -1, "active": 5, "zz": 1}}}),
+                true,
+                BAD_TOTAL,
+            ),
+        ] {
+            let (mut s, buf, _wd) = session_with_protocol(&doc).await;
+            let base = s.metadata_mut().base_mut();
+            base.adopt_unmodelled(&with_statistics(&doc, section.clone()));
+            assert_eq!(base.statistics.is_some(), read, "{section}");
+            run(&mut s, &[]).await.unwrap();
+            let mut want: Vec<&str> = plain.lines().collect();
+            want[0] = "report_check (local copy, manual workflow): 0 errors, 1 warning — ok";
+            want.push(line);
+            assert_eq!(
+                buf.contents().lines().collect::<Vec<_>>(),
+                want,
+                "{section}"
+            );
+        }
+    }
+
+    /// The statistics warnings are listed after every other warning, so many
+    /// of them cannot push one the tester can act on past the listing.
+    /// Mutation caught: the findings sorted by severity alone.
+    #[tokio::test]
+    async fn statistics_warnings_are_listed_after_the_other_warnings() {
+        let doc = finished_manual();
+        let (mut s, buf) = session(Some(parse(&doc.to_string())), Workflow::Manual);
+        let wd = tempfile::tempdir().unwrap();
+        std::fs::write(wd.path().join("install_logs"), "not a directory").unwrap();
+        s.config.install_logs = "install_logs".into();
+        let base = s.metadata_mut().base_mut();
+        base.path = Some(wd.path().join("log"));
+        base.adopt_unmodelled(&with_statistics(
+            &doc,
+            json!({"time": {"wall": {"total": -1}}}),
+        ));
+        run(&mut s, &["--json"]).await.unwrap();
+        let out = json_out(&buf);
+        let codes: Vec<&str> = out["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["severity"] == "warning")
+            .map(|f| f["code"].as_str().unwrap())
+            .collect();
+        assert!(codes.contains(&"no-install-log"), "{out}");
+        assert_eq!(codes.last(), Some(&"statistics-malformed"), "{out}");
     }
 }

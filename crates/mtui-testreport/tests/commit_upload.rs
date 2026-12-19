@@ -8,7 +8,7 @@ use mtui_config::options::Config;
 use mtui_datasources::teregen::{ArtifactUploadError, TeregenAuth, TeregenV2, TokenStore};
 use mtui_datasources::{HttpClient, VerifyPolicy};
 use mtui_testreport::{
-    CommitUploadError, StatisticsOutcome, SyncError, TestReportBase, sync_statistics,
+    CommitUploadError, StatisticsOutcome, SyncError, Synced, TestReportBase, sync_statistics,
     upload_current,
 };
 use mtui_types::report_document::ReportDocument;
@@ -557,6 +557,47 @@ async fn served_statistics_go_back_with_local_values_written_into_the_server_sec
     );
 }
 
+/// A key mtui does not model goes back as it came at every depth, the value
+/// beside it read and written. Mutations caught: an object holding a written
+/// value replaced whole (`wall.paused`), the section rebuilt from mtui's
+/// reading, and an unmodelled key costing the values beside it (`active`).
+#[tokio::test]
+async fn unmodelled_statistics_keys_go_back_at_every_depth() {
+    let server = MockServer::start().await;
+    let (_dir, store_file) = store_path();
+    mount_auth_success(&server).await;
+    mount_document_put(&server).await;
+    let section = serde_json::json!({
+        "future": {"a": 1},
+        "time": {
+            "paused": 2,
+            "wall": {"total": 9, "active": 3, "paused": 2},
+            "rounds": [{"kind": "refute", "n": 1, "note": "x"}],
+        },
+    });
+    let mut base = base_with_statistics(Some(section.clone()));
+    assert_eq!(
+        base.statistics,
+        Some(statistics(serde_json::json!({"time": {
+            "wall": {"total": 9, "active": 3},
+            "rounds": [{"kind": "refute", "n": 1}],
+        }})))
+    );
+    base.statistics_served = true;
+    base.statistics_local = Some(statistics(
+        serde_json::json!({"time": {"wall": {"total": 5}}}),
+    ));
+
+    let report = upload_current(&mut base, &client(&server, store_file), vec![])
+        .await
+        .unwrap();
+
+    assert_eq!(report.statistics, StatisticsOutcome::Sent);
+    let mut expected = section;
+    expected["time"]["wall"]["total"] = serde_json::json!(5.0);
+    assert_eq!(sent_documents(&server).await[0]["statistics"], expected);
+}
+
 /// Unserved, mtui writes nothing of its own but the server's section goes
 /// back as it came. Mutation caught: the section left out of the PUT.
 #[tokio::test]
@@ -922,4 +963,82 @@ async fn sync_writes_the_section_onto_the_current_copy_only() {
     assert!(loaded.adopt_synced(&synced));
     assert_eq!(loaded.document_etag.as_deref(), Some("\"new\""));
     assert!(loaded.statistics.is_some());
+}
+
+/// The dropped statistics parts are those of the copy last adopted, at a
+/// load, a refresh, a commit or a sync. Mutations caught: the list not kept,
+/// carried over to a later copy (appended to, or not reset by the commit or
+/// the sync), adopted from a stale sync, or kept without a document.
+#[tokio::test]
+async fn the_dropped_statistics_parts_follow_the_adopted_copy() {
+    let with = |section: Option<serde_json::Value>| {
+        let mut body = serde_json::to_value(minimal_document(RRID)).unwrap();
+        if let Some(section) = section {
+            body["statistics"] = section;
+        }
+        body.to_string()
+    };
+    let malformed = with(Some(
+        serde_json::json!({"time": {"wall": {"total": -1, "active": 3}}}),
+    ));
+    let readable = with(Some(serde_json::json!({"time": {"wall": {"active": 3}}})));
+    let dropped = |base: &TestReportBase| -> Vec<(String, String)> {
+        base.statistics_dropped
+            .iter()
+            .map(|d| (d.pointer.clone(), d.reason.clone()))
+            .collect()
+    };
+    let total = [(
+        "/statistics/time/wall/total".to_owned(),
+        "not a finite, non-negative number of seconds".to_owned(),
+    )];
+
+    let mut base = base_with_document("\"srv\"");
+    base.adopt_unmodelled(&malformed);
+    assert_eq!(dropped(&base), total);
+    base.adopt_unmodelled(&malformed);
+    assert_eq!(dropped(&base), total, "a second read replaces the first");
+    base.adopt_unmodelled(&readable);
+    assert_eq!(dropped(&base), []);
+    base.adopt_unmodelled(&malformed);
+    base.adopt_unmodelled(&with(None));
+    assert_eq!(dropped(&base), []);
+
+    let synced = |based_on: &str| Synced {
+        based_on: based_on.to_owned(),
+        etag: Some("\"srv\"".to_owned()),
+        raw: readable.clone(),
+    };
+    base.adopt_unmodelled(&malformed);
+    assert!(!base.adopt_synced(&synced("\"other\"")));
+    assert_eq!(dropped(&base), total);
+    assert!(base.adopt_synced(&synced("\"srv\"")));
+    assert_eq!(dropped(&base), []);
+
+    let server = MockServer::start().await;
+    let (_dir, store_file) = store_path();
+    mount_auth_success(&server).await;
+    Mock::given(method("PUT"))
+        .and(path(format!("/reports/{RRID}")))
+        .respond_with(ResponseTemplate::new(202).set_body_string(readable.clone()))
+        .mount(&server)
+        .await;
+    base.adopt_unmodelled(&malformed);
+    upload_current(&mut base, &client(&server, store_file), Vec::new())
+        .await
+        .expect("the commit stores the document");
+    assert_eq!(dropped(&base), []);
+
+    let mut bare = TestReportBase::new(Config::default());
+    bare.adopt_unmodelled(&malformed);
+    assert_eq!(dropped(&bare), []);
+
+    base.adopt_unmodelled("not json");
+    assert_eq!(
+        dropped(&base),
+        [(
+            "/statistics".to_owned(),
+            "not JSON mtui can read".to_owned()
+        )]
+    );
 }

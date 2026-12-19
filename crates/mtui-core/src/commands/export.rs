@@ -1550,6 +1550,29 @@ mod tests {
         assert_eq!(counts, ["report_check: 5 errors, 1 warnings"], "{out}");
     }
 
+    /// Mutation caught: a malformed `statistics` value of TeReGen's copy left
+    /// out of the export's count.
+    #[tokio::test]
+    async fn export_counts_a_malformed_statistics_value() {
+        let (mut session, buf, _dir, _server) = document_manual_fixture().await;
+        let base = session.metadata_mut().base_mut();
+        let mut raw = serde_json::to_value(base.document.as_ref().unwrap()).unwrap();
+        raw["statistics"] = serde_json::json!({"time": {"wall": {"total": -1}}});
+        base.adopt_unmodelled(&raw.to_string());
+
+        Export
+            .call(&mut session, &matches(&Export, &[]))
+            .await
+            .unwrap();
+
+        let out = buf.contents();
+        assert!(
+            out.lines()
+                .any(|l| l == "report_check: 5 errors, 2 warnings"),
+            "{out}"
+        );
+    }
+
     /// A check that cannot run is reported as `commit` reports it, and the
     /// export still succeeds.
     #[tokio::test]

@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use mtui_types::report_document::statistics::{
-    Attribution, CAP, Model, Name, Seconds, Statistics, Time, TimeRound, Timeline, Timestamp,
-    TokenCounts, TokenRound, Tokens, ToolUse, Wall, is_valid_host,
+    Attribution, CAP, Dropped, DroppedKind, Model, Name, Seconds, Section, Statistics, Time,
+    TimeRound, Timeline, Timestamp, TokenCounts, TokenRound, Tokens, ToolUse, Wall, is_valid_host,
 };
 use serde_json::{Value, json};
 
@@ -101,7 +101,10 @@ fn full_statistics_validates_against_schema() {
     assert_eq!(validate(&full), Ok(()));
     let back: Statistics = serde_json::from_value(serde_json::to_value(&full).unwrap()).unwrap();
     assert_eq!(back, full);
-    assert_eq!(full.clone().fit(), (full, Vec::new()));
+    assert_eq!(full.clone().fit(), (full.clone(), Vec::new()));
+    // Every field above is set, so a key `read` set aside is one its list lacks.
+    let wire = serde_json::to_value(&full).unwrap();
+    assert_eq!(Statistics::read(wire), (full, Vec::new()));
 }
 
 /// Inputs that break every cap and rule, each beside a part that must survive.
@@ -598,15 +601,146 @@ fn of_document_keeps_the_parts_it_can_read() {
             }),
         }
     );
-    let pointers: Vec<&str> = dropped.iter().map(|d| d.pointer.as_str()).collect();
     assert_eq!(
-        pointers,
+        kinds(&dropped),
         [
-            "/statistics/time/waits",
-            "/statistics/tokens/zz",
-            "/statistics/zz"
+            ("/statistics/tokens/zz", DroppedKind::Unmodelled),
+            ("/statistics/zz", DroppedKind::Unmodelled),
+            ("/statistics/time/waits", DroppedKind::Refused),
         ]
     );
+}
+
+fn kinds(dropped: &[Dropped]) -> Vec<(&str, DroppedKind)> {
+    dropped
+        .iter()
+        .map(|d| (d.pointer.as_str(), d.kind))
+        .collect()
+}
+
+/// A key the model lacks is set aside alone, at its own pointer, whatever
+/// its depth and whatever it holds. Mutations caught: the keys not set aside
+/// before the typed read (the parts beside each are lost), one named as
+/// refused, a list's or a map's members not walked, an object left with no
+/// key read as a part (`timeline`), and a round losing the `counts` it
+/// requires to one.
+#[test]
+fn read_sets_an_unmodelled_key_aside_and_reads_the_keys_beside_it() {
+    let (read, dropped) = Statistics::read(json!({
+        "future": null,
+        "time": {
+            "paused": {"a": null},
+            "wall": {"total": 2, "paused": 3},
+            "timeline": {"reopened_at": "x"},
+            "rounds": [{"kind": "refute", "n": 1, "note": "x"}],
+            "host_time": {"h1": {"install": 4}},
+        },
+        "tokens": {
+            "harness": "h",
+            "by_phase": {"validate": {"input": 1, "billed": 2}},
+            "rounds": [
+                {"kind": "refute", "n": 1, "counts": {"output": 5, "billed": 2}},
+                {"kind": "refute", "n": 2, "counts": {"billed": 2}},
+            ],
+        },
+    }));
+
+    let expected: Statistics = serde_json::from_value(json!({
+        "time": {
+            "wall": {"total": 2},
+            "rounds": [{"kind": "refute", "n": 1}],
+            "host_time": {"h1": {"install": 4}},
+        },
+        "tokens": {
+            "harness": "h",
+            "by_phase": {"validate": {"input": 1}},
+            "rounds": [
+                {"kind": "refute", "n": 1, "counts": {"output": 5}},
+                {"kind": "refute", "n": 2, "counts": {}},
+            ],
+        },
+    }))
+    .unwrap();
+    assert_eq!(read, expected);
+    assert_eq!(
+        kinds(&dropped),
+        [
+            ("/statistics/future", DroppedKind::Unmodelled),
+            ("/statistics/time/paused", DroppedKind::Unmodelled),
+            ("/statistics/time/rounds/0/note", DroppedKind::Unmodelled),
+            (
+                "/statistics/time/timeline/reopened_at",
+                DroppedKind::Unmodelled
+            ),
+            ("/statistics/time/wall/paused", DroppedKind::Unmodelled),
+            (
+                "/statistics/tokens/by_phase/validate/billed",
+                DroppedKind::Unmodelled
+            ),
+            (
+                "/statistics/tokens/rounds/0/counts/billed",
+                DroppedKind::Unmodelled
+            ),
+            (
+                "/statistics/tokens/rounds/1/counts/billed",
+                DroppedKind::Unmodelled
+            ),
+        ]
+    );
+}
+
+/// Mutation caught: a refused value beside a key the model lacks named as
+/// unmodelled, or not named.
+#[test]
+fn read_refuses_a_malformed_value_beside_an_unmodelled_key() {
+    let (read, dropped) = Statistics::read(json!({
+        "time": {"wall": {"total": -1, "active": 4, "paused": 3}},
+    }));
+
+    assert_eq!(
+        read.time.and_then(|t| t.wall),
+        Some(Wall {
+            active: secs(4.0),
+            ..Wall::default()
+        })
+    );
+    assert_eq!(
+        kinds(&dropped),
+        [
+            ("/statistics/time/wall/paused", DroppedKind::Unmodelled),
+            ("/statistics/time/wall/total", DroppedKind::Refused),
+        ]
+    );
+}
+
+/// An upload writes into the section as it came, so a key the model lacks
+/// goes back at every depth, beside a value written next to it and inside a
+/// list left alone. Mutations caught: an object holding a changed value
+/// replaced whole (`wall.paused`), and the section rebuilt from the reading.
+#[test]
+fn onto_sends_back_each_unmodelled_key_as_it_came() {
+    let section = json!({
+        "future": {"a": null},
+        "time": {
+            "paused": 1,
+            "wall": {"total": 2, "active": 4, "paused": 3},
+            "rounds": [{"kind": "refute", "n": 1, "note": "x"}],
+        },
+    });
+    let raw = serde_json::value::to_raw_value(&section).unwrap();
+    let (server, _) = Statistics::read(section.clone());
+    let local: Statistics =
+        serde_json::from_value(json!({"time": {"wall": {"total": 5}}})).unwrap();
+
+    let (sent, written) = local.over(server.clone()).onto(&server, Some(&raw));
+
+    let Section::Json(sent) = sent else {
+        panic!("the section is sent");
+    };
+    let mut expected = section;
+    expected["time"]["wall"]["total"] = json!(5.0);
+    assert!(written);
+    assert_eq!(serde_json::from_str::<Value>(sent.get()).unwrap(), expected);
 }
 
 /// A null is no value: it is named, and a part holding only nulls is not
