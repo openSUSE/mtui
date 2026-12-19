@@ -62,15 +62,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `not found`, which never means "not shipped". The names are the given ones,
   else the published document's while the template is current, so a pull
   request without a template is routed with `--binary`. The files are read
-  through the Gitea client once per product branch per session, and a failed
-  read fails the call. A route names the products it read and shows at most
-  20 binaries, those no product composes first, counting the rest by class; the
-  routes of one call show at most 40 binaries between them, in the order the
+  through the Gitea client and kept for the session, so a later change to
+  them is seen only by a new session; a failed read fails the call and is
+  tried again by the next one. A route names the products it read and shows
+  at most 20 binaries, those no composer file composes first, counting the
+  rest by class; the routes of one call show at most 40 binaries between them, in the order the
   updates are named, and a note says when that cut one, so a large update
   is routed in a call of its own. An answer lists at most 10 groups and 10
-  media. The number of updates in a call is not bounded: about 45 fit one
-  `--route --json` reply under the default MCP output cap.
-  The codestream-to-products table is the new `[composer] products` option.
+  media. The number of updates in a call is not bounded, and these bounds do
+  not cut a row's `composition`. The codestream-to-products table is the new `[composer] products` option.
   **MCP schema note:** `review_state` gains the `route` and `binary`
   properties.
 - MCP: `report_statistics_write` merges a client's parts of the report's

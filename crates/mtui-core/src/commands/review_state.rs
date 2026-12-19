@@ -81,13 +81,15 @@ impl Command for ReviewState {
              the published document list its binaries, or \"unknown: <reason>\" when no \
              document at the pull request head could be read; a binary no product composes is \
              not shown, because the built set is not served. \
-             --route reads the product-composer files as they are now: a \
+             --route keeps the product-composer files of a product branch for the \
+             session once it has read them: a later change to them is seen only by a \
+             new session. A failed read is not kept: the next call reads again. A \
              medium is named when it composes the binary on at least one architecture, and \
              not found is not \"not shipped\", since a binary can be named differently from \
              its source. A pull request URL, or an update whose template is stale or missing, \
              names no binaries, so pass --binary; those names are not checked against the \
              update. A composer file that cannot be read fails the call. A route shows at \
-             most 20 binaries, those no product composes first, and counts the rest by \
+             most 20 binaries, those no composer file composes first, and counts the rest by \
              class; the routes of one call show at most 40 between them, in the order the \
              updates are named, so route a large update in a call of its own.",
         )
@@ -123,7 +125,9 @@ impl Command for ReviewState {
                      composed, unsorted, PackageHub, \
                      or not found (binary names differ from source names: never read it as not \
                      shipped); n/a for other updates. The binaries are --binary's, else the \
-                     published document's while the template is current",
+                     published document's while the template is current. Files once \
+                     read are kept for the session; a failed read is tried again by the \
+                     next call",
                 ),
         )
         .arg(
@@ -359,17 +363,12 @@ impl ReviewState {
                 &serde_json::to_string_pretty(&doc).expect("serialising review rows is infallible"),
             );
         } else {
-            let mut lines = render_table(&done, &mines, &failed, &notes);
-            if let Some(routes) = &routes {
-                // After the header and the rows.
-                let at = 1 + done.len();
-                let routed = done
-                    .iter()
-                    .zip(routes)
-                    .flat_map(|(review, route)| render_route(&review.update, route));
-                lines.splice(at..at, routed);
-            }
-            for line in lines {
+            let routed: Vec<String> = routes
+                .iter()
+                .flat_map(|routes| done.iter().zip(routes))
+                .flat_map(|(review, route)| render_route(&review.update, route))
+                .collect();
+            for line in render_table(&done, &mines, &routed, &failed, &notes) {
                 session.display.println(&line);
             }
         }
@@ -500,9 +499,12 @@ pub(crate) fn row_cells(review: &UpdateReview, mine: Option<Mine>) -> Vec<String
     cols
 }
 
+/// The rows, the `composed:` lines and their note, `routed`, the failures,
+/// then the other notes.
 fn render_table(
     reviews: &[UpdateReview],
     mines: &[Option<Mine>],
+    routed: &[String],
     failed: &[Failure],
     notes: &[String],
 ) -> Vec<String> {
@@ -557,6 +559,7 @@ fn render_table(
     {
         out.push(format!("note: {COMPOSED_NOTE}"));
     }
+    out.extend(routed.iter().cloned());
     if !failed.is_empty() {
         out.push("could not read:".to_owned());
         out.extend(
@@ -1536,7 +1539,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
         let bounds = format!(
-            "A route shows at most {MAX_BINARIES} binaries, those no product composes first, \
+            "A route shows at most {MAX_BINARIES} binaries, those no composer file composes first, \
              and counts the rest by class; the routes of one call show at most \
              {CALL_BINARIES} between them"
         );
@@ -1598,7 +1601,7 @@ mod tests {
         };
         let mut other = UpdateReview::new("SUSE:Maintenance:9:9".to_owned());
         other.composition = Composition::NotApplicable;
-        let lines = render_table(&[known, other], &[None, None], &[], &[]);
+        let lines = render_table(&[known, other], &[None, None], &[], &[], &[]);
         assert!(
             lines.contains(&format!("note: {COMPOSED_NOTE}")),
             "{lines:?}"

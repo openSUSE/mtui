@@ -190,10 +190,13 @@ fn parse_yaml(file: &'static str, text: &str) -> Result<Value, ComposerError> {
     })
 }
 
-/// The top-level keys whose values are lists.
+/// The top-level keys whose values are lists. An empty `unsorted.yml` has
+/// none; an empty `groups.yml` is refused, as it would list no binary at all.
 fn top_lists(file: &'static str, text: &str) -> Result<Vec<(String, Vec<Value>)>, ComposerError> {
-    let Value::Object(map) = parse_yaml(file, text)? else {
-        return Err(shape(file, "not a mapping".into()));
+    let map = match parse_yaml(file, text)? {
+        Value::Object(map) => map,
+        Value::Null if file == UNSORTED_PATH => return Ok(Vec::new()),
+        _ => return Err(shape(file, "not a mapping".into())),
     };
     Ok(map
         .into_iter()
@@ -612,6 +615,93 @@ packagesets:
         assert_eq!((b.class, b.media), (RouteClass::PackageHub, v(&["H"])));
     }
 
+    /// A binary both files compose is composed, on the media of both, and
+    /// `unsorted.yml` holding a composed binary changes nothing.
+    #[test]
+    fn a_composed_binary_is_composed_whatever_else_holds_it() {
+        let files = ProductFiles {
+            groups: "{}",
+            compose: "architectures: [x86_64]\nproduct_directory_name: M\n\
+                      packagesets:\n- {name: main, packages: [both, kept]}",
+            packagehub: Some(
+                "architectures: [x86_64]\nproduct_directory_name: H\n\
+                 packagesets:\n- {name: main, packages: [both, hub]}",
+            ),
+            unsorted: Some("unsorted: [kept, hub]"),
+        };
+        use RouteClass::*;
+        let cases: [(&str, RouteClass, &[&str]); 3] = [
+            ("both", Composed, &["H", "M"]),
+            ("kept", Composed, &["M"]),
+            ("hub", PackageHub, &["H"]),
+        ];
+        for (binary, class, media) in cases {
+            assert_eq!(
+                route(&files, binary),
+                (class, Vec::new(), v(media)),
+                "{binary}"
+            );
+        }
+    }
+
+    /// A binary a group lists is listed, though `unsorted.yml` holds it too.
+    #[test]
+    fn a_listed_binary_held_as_unsorted_is_listed() {
+        let files = ProductFiles {
+            groups: "g: [held]",
+            unsorted: Some("unsorted: [held, loose]"),
+            ..compose_only("architectures: [x86_64]\npackagesets:\n- {name: main}")
+        };
+        assert_eq!(
+            route(&files, "held"),
+            (RouteClass::ListedNotComposed, v(&["g"]), Vec::new())
+        );
+        assert_eq!(route(&files, "loose").0, RouteClass::Unsorted);
+    }
+
+    /// An empty or comment-only `unsorted.yml` has no entry; one of another
+    /// shape, or an empty `groups.yml`, fails.
+    #[test]
+    fn only_an_empty_unsorted_file_has_no_entries() {
+        let compose = "architectures: [x86_64]\nname: x\n\
+                       packagesets:\n- {name: main, packages: [a]}";
+        for empty in ["", "\n", "# nothing yet\n", "---\n"] {
+            let files = ProductFiles {
+                unsorted: Some(empty),
+                ..compose_only(compose)
+            };
+            assert_eq!(
+                route(&files, "a"),
+                (RouteClass::Composed, Vec::new(), v(&["x"])),
+                "{empty:?}"
+            );
+            let err = ProductIndex::parse(&ProductFiles {
+                groups: empty,
+                ..compose_only(compose)
+            })
+            .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "000package-groups/groups.yml: not a mapping",
+                "{empty:?}"
+            );
+        }
+        let err = ProductIndex::parse(&ProductFiles {
+            unsorted: Some("- a"),
+            ..compose_only(compose)
+        })
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "000productcompose/unsorted.yml: not a mapping"
+        );
+        let err = ProductIndex::parse(&compose_only("")).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "000productcompose/default.productcompose: no packagesets list"
+        );
+    }
+
     /// A flavor takes the file's value for every key it leaves unset or
     /// empty, except `content`, which a flavor always has (`main`) unless it
     /// sets it empty.
@@ -637,6 +727,14 @@ packagesets:
         assert_eq!(idx.route("x").media, v(&["TOP"]));
         let bare = "name: P\narchitectures: [x86_64]\npackagesets:\n- {name: main, packages: [a]}";
         assert_eq!(index(&compose_only(bare)).route("a").media, v(&["P"]));
+        let unnamed = "architectures: [x86_64]\npackagesets:\n- {name: main, packages: [a]}";
+        assert_eq!(
+            index(&compose_only(unnamed)).route("a").media,
+            v(&[COMPOSE_PATH])
+        );
+        let keyed = "flavors:\n  k: {architectures: [x86_64]}\n\
+                     packagesets:\n- {name: main, packages: [a]}";
+        assert_eq!(index(&compose_only(keyed)).route("a").media, v(&["k"]));
     }
 
     /// The reference and package grammar: an unnamed set is `main`, a

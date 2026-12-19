@@ -1505,7 +1505,7 @@ expression: pretty
         },
         "route": {
           "default": false,
-          "description": "add where each binary of an SLFO update ships, by the product-composer files of its codestream's products ([composer] products): composed (on which media, on at least one architecture), listed in groups.yml but not composed, unsorted, PackageHub, or not found (binary names differ from source names: never read it as not shipped); n/a for other updates. The binaries are --binary's, else the published document's while the template is current",
+          "description": "add where each binary of an SLFO update ships, by the product-composer files of its codestream's products ([composer] products): composed (on which media, on at least one architecture), listed in groups.yml but not composed, unsorted, PackageHub, or not found (binary names differ from source names: never read it as not shipped); n/a for other updates. The binaries are --binary's, else the published document's while the template is current. Files once read are kept for the session; a failed read is tried again by the next call",
           "type": "boolean"
         },
         "update": {

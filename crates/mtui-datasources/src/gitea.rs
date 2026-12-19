@@ -1437,7 +1437,8 @@ pub async fn token_login(
 
 /// The bytes of `path` at `reference` in `repo` (`owner/repo`) on
 /// `gitea_url`, `None` when Gitea answers 404: one raw-file `GET`, sent only
-/// to the trusted `gitea_url` origin.
+/// to the trusted `gitea_url` origin. `repo` and `path` go into the URL as
+/// they come: pass a validated `owner/repo` and a constant path.
 ///
 /// # Errors
 ///
