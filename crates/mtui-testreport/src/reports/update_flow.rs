@@ -228,15 +228,18 @@ mod rollback_scope {
 ///
 /// Every other failure re-surfaces without a rollback attempt: it installed
 /// nothing, or only on hosts that completed, which it names (see
-/// [`UpdateError::completed`]). The rollback is best-effort and *can* fail
-/// ([`perform_downgrade_for`] raises when a host's version probe never
-/// answered, or a host has no version probe, or when the removal guard refuses
-/// a host); the call site logs that
-/// at WARN and re-surfaces the original update error, so a failed rollback can
-/// never bury the failure it was repairing. Unless `options.allow_removal`, the
-/// rollback runs the removal guard like `downgrade`: a refused host is not
-/// rolled back and is named, with its reason, in the failed-rollback
-/// degradation.
+/// [`UpdateError::completed`]). The rollback is best-effort and *can* fail:
+/// [`perform_downgrade_for`] raises when a host
+///
+/// - has a version probe that never answered,
+/// - has no version probe (a YUM host), or
+/// - is refused by the removal guard.
+///
+/// The call site logs that at WARN and re-surfaces the original update error,
+/// so a failed rollback can never bury the failure it was repairing. Unless
+/// `options.allow_removal`, the rollback runs the removal guard like
+/// `downgrade`: a refused host is not rolled back and is named, with its
+/// reason, in the failed-rollback degradation.
 pub async fn perform_update_with_rollback(
     report: &dyn SetRepo,
     rrid: Option<&RequestReviewID>,
@@ -2230,8 +2233,8 @@ async fn downgrade_body(
     // Discover each host's available downgrade versions, keeping the highest
     // per package.
     let joined = quote_args(packages);
-    // An enabled host without a working version probe (`YUM` has none) would
-    // be sent nothing and still read as rolled back.
+    // An enabled host with no downgrader or no version probe (`YUM` has none)
+    // would be sent nothing and still read as rolled back.
     let mut unprobed_errors: Vec<UpdateError> = Vec::new();
     let list_map = {
         let mut m = BTreeMap::new();
@@ -2239,21 +2242,21 @@ async fn downgrade_body(
             .targets()
             .filter(|t| hosts.contains(t.hostname()) && !repo_failed.contains_key(t.hostname()))
         {
-            let Some(doer) = doer_for(registry, Role::Downgrade, target) else {
-                continue;
-            };
             let hostname = target.hostname().to_owned();
             let vars: HashMap<&str, &str> = [("packages", joined.as_str())].into_iter().collect();
-            let what = match doer.render_list_command(&vars) {
-                Ok(Some(cmd)) => {
-                    m.insert(hostname, cmd);
-                    continue;
-                }
-                Ok(None) => {
-                    "no package version probe for this host's package manager; not downgraded"
-                        .to_owned()
-                }
-                Err(e) => format!("package version probe failed to render ({e}); not downgraded"),
+            let what = match doer_for(registry, Role::Downgrade, target) {
+                None => format!(
+                    "no downgrader for this host ({}); not downgraded",
+                    HostProductKey::of(target)
+                ),
+                Some(doer) => match doer.render_list_command(&vars) {
+                    Ok(Some(cmd)) => {
+                        m.insert(hostname, cmd);
+                        continue;
+                    }
+                    _ => "no package version probe for this host's package manager; not downgraded"
+                        .to_owned(),
+                },
             };
             if target.state() == TargetState::Enabled {
                 error!(host = %hostname, "{what}");
@@ -2324,10 +2327,12 @@ async fn downgrade_body(
     }
 
     // hostname -> { package -> highest available version }. A dead probe's
-    // (empty / partial) output must not feed the version map.
+    // (empty / partial) output must not feed the version map, nor the stale
+    // stdout of a host no probe ran on.
     let mut versions: HashMap<String, HashMap<String, String>> = HashMap::new();
     for target in targets.targets() {
         if dead_probes.contains(target.hostname())
+            || !list_map.contains_key(target.hostname())
             || !hosts.contains(target.hostname())
             || repo_failed.contains_key(target.hostname())
         {
@@ -2492,7 +2497,7 @@ async fn downgrade_body(
         .collect();
     let unanswered: BTreeSet<String> = dead_probes.union(&unprobed).cloned().collect();
     let not_downgraded = downgrade_verdict(targets, hosts, &unanswered, &left_out).await;
-    let unmeasured = unmeasured_hosts(targets, hosts, &unanswered, &left_out);
+    let unmeasured = unmeasured_hosts(targets, hosts, &dead_probes, &left_out);
 
     let verified = ran
         .iter()
@@ -2513,10 +2518,18 @@ async fn downgrade_body(
         add_op_history_for(targets, &hosts, history::DOWNGRADE, id, list).await;
     }
 
-    // A per-host check failure aborts first.
+    // A per-host failure aborts first, naming the dead probes it would hide.
+    if !failures.is_empty() {
+        let hidden: Vec<UpdateError> = dead_probes
+            .iter()
+            .filter(|h| !failures.iter().any(|e| e.host.as_ref() == Some(*h)))
+            .map(|h| UpdateError::new("package version probe failed", h.clone()))
+            .collect();
+        failures.extend(hidden);
+    }
     aggregate_failures("downgrade", failures).map_err(|e| e.with_completed(completed.clone()))?;
 
-    // Then the dead probes, now that the healthy hosts have rolled back.
+    // Then the dead probes alone, now that the healthy hosts have rolled back.
     if !dead_probes.is_empty() {
         return Err(
             UpdateError::new("package version probe failed", join_hosts(&dead_probes))
@@ -10628,7 +10641,7 @@ mod tests {
     #[tokio::test]
     async fn perform_downgrade_names_a_yum_host_it_cannot_downgrade() {
         let (sles, sles_handle) = sles_target("h1", "pkg-a = 1.0-1\n");
-        let (rhel, rhel_handle) = rhel_target("h2");
+        let (rhel, rhel_handle) = rhel_target_with_stale_versions("h2").await;
         let mut group = HostsGroup::new(vec![sles, rhel], false);
 
         let err = perform_downgrade(
@@ -10667,14 +10680,69 @@ mod tests {
         assert!(downgrade_events(&rhel_handle).is_empty());
     }
 
-    /// A disabled host runs nothing and is never failed, YUM or not.
-    /// Mutation caught: naming a disabled YUM host as not downgraded.
+    /// A RHEL host whose last stdout is a version line for `pkg-a`, as a
+    /// command before `downgrade` can leave it: no probe runs there to replace it.
+    async fn rhel_target_with_stale_versions(hostname: &str) -> (Target, MockConnection) {
+        let conn = MockConnection::new(hostname).with_default(CommandLog::new(
+            "",
+            "pkg-a = 1.0-1\n",
+            "",
+            0,
+            0,
+        ));
+        let handle = conn.clone();
+        let mut t = Target::with_connection(hostname, TargetState::Enabled, Box::new(conn));
+        t.set_system(
+            System::new(
+                SystemProduct::new("rhel", "8", "x86_64"),
+                BTreeSet::new(),
+                false,
+            ),
+            false,
+        );
+        let mut group = HostsGroup::new(vec![t], false);
+        group.run("rpm -q --provides pkg-a").await;
+        let t = group.remove(hostname).unwrap();
+        assert_eq!(t.lastout(), "pkg-a = 1.0-1\n");
+        (t, handle)
+    }
+
+    /// Mutation caught: reading versions from a host no probe ran on, which
+    /// sent the YUM host a downgrade built from its stale stdout.
     #[tokio::test]
-    async fn perform_downgrade_leaves_a_disabled_yum_host_alone() {
+    async fn perform_downgrade_ignores_the_stale_stdout_of_a_yum_host() {
+        let (sles, _) = sles_target("h1", "pkg-a = 1.0-1\n");
+        let (rhel, rhel_handle) = rhel_target_with_stale_versions("h2").await;
+        let mut group = HostsGroup::new(vec![sles, rhel], false);
+
+        let err = perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("the YUM host was not downgraded");
+
+        assert_eq!(
+            err.to_string(),
+            "h2: no package version probe for this host's package manager; not downgraded"
+        );
+        assert_eq!(rhel_handle.commands(), ["rpm -q --provides pkg-a"]);
+        assert!(downgrade_events(&rhel_handle).is_empty());
+    }
+
+    /// A disabled host runs nothing and is never failed, whatever it lacks.
+    /// Mutation caught: naming a disabled host as not downgraded.
+    #[tokio::test]
+    async fn perform_downgrade_leaves_disabled_hosts_it_cannot_downgrade_alone() {
         let (sles, _) = sles_target("h1", "pkg-a = 1.0-1\n");
         let (mut rhel, _) = rhel_target("h2");
         rhel.set_state(TargetState::Disabled);
-        let mut group = HostsGroup::new(vec![sles, rhel], false);
+        let (mut unknown, _) = unclassified_target("h3");
+        unknown.set_state(TargetState::Disabled);
+        let mut group = HostsGroup::new(vec![sles, rhel, unknown], false);
 
         let res = perform_downgrade(
             &mut group,
@@ -10710,6 +10778,146 @@ mod tests {
                 && err.reason.contains("h2: no package version probe"),
             "{err:?}"
         );
+    }
+
+    /// An enabled host with no parsed system, so no workflow key and no doer.
+    fn unclassified_target(hostname: &str) -> (Target, MockConnection) {
+        let conn = MockConnection::new(hostname).with_default(CommandLog::new("", "", "", 0, 0));
+        let handle = conn.clone();
+        let t = Target::with_connection(hostname, TargetState::Enabled, Box::new(conn));
+        (t, handle)
+    }
+
+    /// Mutation caught: skipping a host with no downgrader, which returned
+    /// `Ok` having sent it nothing.
+    #[tokio::test]
+    async fn perform_downgrade_names_a_host_it_cannot_classify() {
+        let (sles, sles_handle) = sles_target("h1", "pkg-a = 1.0-1\n");
+        let (unknown, _) = unclassified_target("h2");
+        let mut group = HostsGroup::new(vec![sles, unknown], false);
+
+        let err = perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("a host sent no downgrade must not read as rolled back");
+
+        assert_eq!(
+            err.to_string(),
+            "h2: no downgrader for this host (unrecognised product, non-transactional); not \
+             downgraded"
+        );
+        assert_eq!(err.completed, vec!["h1".to_owned()], "{err:?}");
+        assert!(
+            sles_handle
+                .commands()
+                .iter()
+                .any(|c| c.contains("--oldpackage") && c.contains("pkg-a=1.0-1")),
+            "{:?}",
+            sles_handle.commands()
+        );
+        assert_eq!(
+            downgrade_events(&sles_handle),
+            ["downgrade-sent:pkg-a", "downgrade:pkg-a"]
+        );
+    }
+
+    /// Mutation caught: raising the YUM host alone, which hid the host whose
+    /// probe died from the returned error.
+    #[tokio::test]
+    async fn perform_downgrade_names_a_dead_probe_beside_a_yum_host() {
+        let (dead, dead_handle) = sles_target_with_exit("h1", "", -1);
+        let (rhel, rhel_handle) = rhel_target_with_stale_versions("h2").await;
+        let (sles, sles_handle) = sles_target("h3", "pkg-a = 1.0-1\n");
+        let mut group = HostsGroup::new(vec![dead, rhel, sles], false);
+
+        let err = perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("two hosts were not downgraded");
+
+        assert_eq!(
+            err.to_string(),
+            "downgrade failed on h1, h2 (h2: no package version probe for this host's package \
+             manager; not downgraded; h1: package version probe failed)"
+        );
+        assert_eq!(err.completed, vec!["h3".to_owned()], "{err:?}");
+        assert!(downgrade_events(&dead_handle).is_empty());
+        assert!(downgrade_events(&rhel_handle).is_empty());
+        assert_eq!(
+            downgrade_events(&sles_handle),
+            ["downgrade-sent:pkg-a", "downgrade:pkg-a"]
+        );
+    }
+
+    /// Mutation caught: the verdict not told about the YUM host, which logged
+    /// the all-clear over a host nothing was sent to.
+    #[tokio::test]
+    async fn perform_downgrade_withholds_done_beside_a_yum_host() {
+        let (sles, _) = sles_target("h1", "pkg-a = 1.0-1\n");
+        let (rhel, _) = rhel_target("h2");
+        let mut group = HostsGroup::new(vec![sles, rhel], false);
+
+        let (res, logs) = capture_logs(perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            None,
+            &mut Vec::new(),
+        ))
+        .await;
+
+        res.expect_err("the YUM host was not downgraded");
+        assert!(!logs.lines().any(|l| l == "done"), "{logs}");
+        let unverified = logs
+            .lines()
+            .find(|l| l.contains("unverified"))
+            .unwrap_or_else(|| panic!("no warning about the unverified host: {logs}"));
+        assert!(unverified.contains("h2"), "{unverified}");
+    }
+
+    /// No host has a probe, so no probe runs at all. Mutation caught: an empty
+    /// probe map reading as nothing to do.
+    #[tokio::test]
+    async fn perform_downgrade_names_every_host_of_an_all_yum_group() {
+        let (t2, h2) = rhel_target_with_stale_versions("h2").await;
+        let (t3, h3) = rhel_target_with_stale_versions("h3").await;
+        let mut group = HostsGroup::new(vec![t2, t3], false);
+
+        let err = perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("no host was downgraded");
+
+        assert_eq!(
+            err.to_string(),
+            "downgrade failed on h2, h3 (h2: no package version probe for this host's package \
+             manager; not downgraded; h3: no package version probe for this host's package \
+             manager; not downgraded)"
+        );
+        assert!(err.completed.is_empty(), "{err:?}");
+        for handle in [&h2, &h3] {
+            assert!(
+                !handle.commands().iter().any(|c| c.contains("downgrade")),
+                "{:?}",
+                handle.commands()
+            );
+            assert!(downgrade_events(handle).is_empty());
+        }
     }
 
     /// Mutations caught: no mark, or one placed before the downgrade command.
@@ -13871,7 +14079,7 @@ mod tests {
         );
         let (sles, sles_handle, _) =
             sles_target_with_patch_exit("h1", &report.get_package_list(), 104);
-        let (rhel, rhel_handle) = rhel_target("h2");
+        let (rhel, rhel_handle) = rhel_target_with_stale_versions("h2").await;
         let mut group = HostsGroup::new(vec![sles, rhel], false);
         let mut diagnostics = Vec::new();
 

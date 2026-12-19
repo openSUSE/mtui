@@ -1325,9 +1325,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - `downgrade` now fails on an enabled YUM host, naming it as not downgraded:
   with no version probe for `yum` no command was sent there, yet the run could
-  still report success. Other hosts in the group still roll back, and
-  `update`'s automatic rollback likewise names such a host as not rolled back
-  (#1138).
+  still report success. The same holds for an enabled host mtui cannot
+  classify, which has no downgrader. Other hosts in the group still roll back,
+  and `update`'s automatic rollback likewise names a YUM host as not rolled
+  back (#1138, #1143).
+- `downgrade`'s error names a host whose version probe failed even when
+  another host failed for a different reason; it used to name only the other
+  host (#1143).
 - Rollback checks order blocks by start time and entry. Unstamped blocks
   precede stamped blocks and are ordered by entry number. Findings give each block's start time
   when it is recorded.
