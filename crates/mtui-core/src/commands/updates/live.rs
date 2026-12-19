@@ -487,9 +487,9 @@ struct Doc {
 }
 
 /// The live cells as the row shows them, in `LIVE_KEYS` order.
-const LIVE_KEYS: [&str; 5] = ["owner", "gate", "since", "created", "template"];
+const LIVE_KEYS: [&str; 6] = ["owner", "gate", "since", "created", "template", "composed"];
 
-fn live_cells(review: &UpdateReview) -> [String; 5] {
+fn live_cells(review: &UpdateReview) -> [String; 6] {
     // `row_cells` without `mine`: update, owner, gate, since, created, head, base, template.
     let mut cells = row_cells(review, None);
     [
@@ -498,6 +498,7 @@ fn live_cells(review: &UpdateReview) -> [String; 5] {
         std::mem::take(&mut cells[3]),
         std::mem::take(&mut cells[4]),
         std::mem::take(&mut cells[7]),
+        review.composition.to_string(),
     ]
 }
 

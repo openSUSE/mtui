@@ -528,8 +528,9 @@ TeReGen's record lags the review gate: an update whose verdict was already
 given can still be listed in testing, and an assignment can be missing or name
 someone else. `--live` reads each shown row (after `--limit`/`--offset`) the
 way `review_state` does — the Gitea or OBS gate plus the template status per
-row, four rows at a time — and adds its `owner`, `gate`, `since`, `created` and
-`template`:
+row, four rows at a time — and adds its `owner`, `gate`, `since`, `created`,
+`template` and `composed` (the products composing an SLFO update's binaries,
+`n/a` for a maintenance or PI one):
 
 - `-G` lists a row in any of its groups, so with `-G` a row is judged on the
   `-G` groups its own review groups also name (all `-G` groups when the row
@@ -618,7 +619,7 @@ row, four rows at a time — and adds its `owner`, `gate`, `since`, `created` an
 `partial`, `failed`, `cancelled`), the `reason`, the counts (`open_read`,
 `open_total`, `candidates`, `drafts`, `read`, `not_read`), its `rows` and its
 `dropped`. Each row carries a `live` object: its `standing` (`owed`,
-`held`, `given` or `unsettled` with a reason, `failed`), the five cells as
+`held`, `given` or `unsettled` with a reason, `failed`), the six cells as
 the row shows them (unknown is `null`, nothing is `"none"`), the typed read
 under `review`, and its `failures`.
 

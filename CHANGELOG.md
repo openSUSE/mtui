@@ -10,6 +10,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `review_state`, `updates --live` and `list_metadata` show which products
+  compose an SLFO update's binaries, read from the report document's
+  `install.targets`: `review_state --json` adds each row's `composition`
+  (binary to product, version and architectures) and the text a
+  `composed: <update>: SLES-SAP 16.0 only` line per SLFO row,
+  `updates --live` a `composed` cell after `template`, and `list_metadata` a
+  `Composed` row, which `list_metadata --json` lists as the first `metadata`
+  row, ahead of the existing ones.
+  Without a document, or with one not at the pull request head, it is
+  unknown with the reason; maintenance and PI updates are `n/a` and print no
+  `composed:` line. The binaries no product composes are not served yet, so
+  the composed ones are never presented as all of them.
 - MCP: `report_statistics_write` merges a client's parts of the report's
   `statistics` section into this session's copy for a loaded template, part
   by part over TeReGen's, dropping and naming each part the schema refuses
