@@ -3881,7 +3881,7 @@ fn build_update_maps(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeSet;
 
     use mtui_config::options::Config;
@@ -14671,16 +14671,34 @@ mod tests {
         install_capture_subscriber();
         CAPTURE_SINK.with(|s| *s.borrow_mut() = Some(Vec::new()));
         let out = fut.await;
-        let records = CAPTURE_SINK
+        (
+            out,
+            captured()
+                .into_iter()
+                .map(|e| e.1)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+
+    /// [`capture_logs`] for a synchronous `f`, each record with its level.
+    pub(crate) fn capture_events<T>(f: impl FnOnce() -> T) -> (T, Vec<(tracing::Level, String)>) {
+        install_capture_subscriber();
+        CAPTURE_SINK.with(|s| *s.borrow_mut() = Some(Vec::new()));
+        let out = f();
+        (out, captured())
+    }
+
+    fn captured() -> Vec<(tracing::Level, String)> {
+        CAPTURE_SINK
             .with(|s| s.borrow_mut().take())
-            .unwrap_or_default();
-        (out, records.join("\n"))
+            .unwrap_or_default()
     }
 
     thread_local! {
         /// Buffer for the capture in progress on this thread, or `None` when no
         /// capture is active — events from a thread without one are dropped.
-        static CAPTURE_SINK: std::cell::RefCell<Option<Vec<String>>> =
+        static CAPTURE_SINK: std::cell::RefCell<Option<Vec<(tracing::Level, String)>>> =
             const { std::cell::RefCell::new(None) };
     }
 
@@ -14712,7 +14730,7 @@ mod tests {
                     if let Some(buf) = s.borrow_mut().as_mut() {
                         let mut visitor = MessageVisitor(String::new());
                         event.record(&mut visitor);
-                        buf.push(visitor.0);
+                        buf.push((*event.metadata().level(), visitor.0));
                     }
                 });
             }

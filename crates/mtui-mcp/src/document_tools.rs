@@ -567,7 +567,7 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
              `tokens`: `model`, `harness`, `attribution`, `by_phase`, `by_activity`, `rounds`, \
              `by_tool`), into this session's copy for the template: a value written here wins \
              over an earlier one and over TeReGen's, part by part, and a part only TeReGen holds \
-             is kept. A part the report schema would refuse, one that cannot be read, or a text \
+             is kept. A part the report schema would refuse, one that cannot be read, a key mtui does not model, or a text \
              holding a C0 control character (U+0000–U+001F) other than tab, newline and \
              carriage return is dropped and named in `dropped`; the call is refused only when nothing fits. mtui \
              adds the `waits.session_busy` and per-host `host_time` it measured; `tokens.by_tool` \

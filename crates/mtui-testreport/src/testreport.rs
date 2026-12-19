@@ -21,7 +21,9 @@ use mtui_datasources::oqa_search::results::OpenQAOverviewResult;
 use mtui_datasources::qem_dashboard::dashboard_openqa::DashboardAutoOpenQA;
 use mtui_hosts::{HostArbiter, HostsGroup, Owner, SetRepo};
 use mtui_types::package::Package;
-use mtui_types::report_document::statistics::{Dropped, Name, Seconds, Statistics, Time};
+use mtui_types::report_document::statistics::{
+    Dropped, DroppedKind, Name, Seconds, Statistics, Time,
+};
 use mtui_types::sanitize::sanitize_log;
 use mtui_types::{OpenQAResults, RequestReviewID, System, SystemProduct, UpdateSource, Workflow};
 
@@ -174,6 +176,9 @@ pub struct TestReportBase {
     /// The server copy's `statistics`, less every part the schema would
     /// refuse; `None` when it had none or none could be read.
     pub statistics: Option<mtui_types::report_document::statistics::Statistics>,
+    /// Each part of the server copy's `statistics` left out of
+    /// [`statistics`](Self::statistics), as of the copy last adopted.
+    pub statistics_dropped: Vec<Dropped>,
     /// The server copy's `statistics` as it came, which an upload writes
     /// mtui's parts into; `None` when it had none.
     pub statistics_raw: Option<Box<serde_json::value::RawValue>>,
@@ -260,6 +265,7 @@ impl TestReportBase {
             schema_unchecked: false,
             statistics_served: false,
             statistics: None,
+            statistics_dropped: Vec::new(),
             statistics_raw: None,
             statistics_local: None,
             statistics_waits: BTreeMap::new(),
@@ -276,7 +282,11 @@ impl TestReportBase {
             |document| mtui_types::report_document::Unmodelled::of(raw, document),
         );
         let read = self.document.is_some();
-        self.statistics = read.then(|| document_statistics(raw)).flatten();
+        (self.statistics, self.statistics_dropped) = if read {
+            document_statistics(raw)
+        } else {
+            (None, Vec::new())
+        };
         self.statistics_raw = read.then(|| Statistics::raw_of_document(raw)).flatten();
     }
 
@@ -300,7 +310,7 @@ impl TestReportBase {
             return false;
         }
         self.document_etag.clone_from(&synced.etag);
-        self.statistics = document_statistics(&synced.raw);
+        (self.statistics, self.statistics_dropped) = document_statistics(&synced.raw);
         self.statistics_raw = Statistics::raw_of_document(&synced.raw);
         true
     }
@@ -996,31 +1006,57 @@ pub enum HashCheck {
     BadHead(String),
 }
 
-/// Logs each part of `whose` statistics that was dropped.
+/// Logs each part of `whose` statistics the schema refuses, and in one line
+/// the keys set aside because this mtui does not model them.
 pub(crate) fn log_dropped(whose: &str, dropped: &[Dropped]) {
+    let mut unmodelled = Vec::new();
     for part in dropped {
-        tracing::warn!(
-            pointer = %sanitize_log(&part.pointer, Some(200)),
-            reason = %part.reason,
-            "statistics: dropped a part of {whose} the report schema refuses"
+        match part.kind {
+            DroppedKind::Refused => tracing::warn!(
+                pointer = %sanitize_log(&part.pointer, Some(200)),
+                reason = %part.reason,
+                "statistics: dropped a part of {whose} the report schema refuses"
+            ),
+            DroppedKind::Unmodelled => unmodelled.push(part.pointer.as_str()),
+        }
+    }
+    if !unmodelled.is_empty() {
+        tracing::info!(
+            count = unmodelled.len(),
+            keys = %sanitize_log(&unmodelled.join(", "), Some(200)),
+            "statistics: set aside keys of {whose} this mtui does not model"
         );
     }
 }
 
-/// The `statistics` of the document body `raw`, each dropped part logged;
-/// `None` when it has none or none could be read.
-pub(crate) fn document_statistics(raw: &str) -> Option<Statistics> {
+/// The `statistics` of the document body `raw`, `None` when it has none or
+/// none could be read, and each part dropped from it; a section that is not
+/// JSON is one refused part.
+#[must_use]
+pub fn read_document_statistics(raw: &str) -> (Option<Statistics>, Vec<Dropped>) {
     match Statistics::of_document(raw) {
-        Ok(read) => {
-            let (statistics, dropped) = read?;
-            log_dropped("teregen's copy", &dropped);
-            (statistics != Statistics::default()).then_some(statistics)
-        }
+        Ok(None) => (None, Vec::new()),
+        Ok(Some((statistics, dropped))) => (
+            (statistics != Statistics::default()).then_some(statistics),
+            dropped,
+        ),
         Err(e) => {
-            tracing::warn!(error = %sanitize_log(&e.to_string(), Some(200)), "statistics: dropped teregen's copy, which could not be read");
-            None
+            tracing::debug!(cause = %sanitize_log(&e.to_string(), Some(200)), "statistics: the document body is not JSON mtui can read");
+            let whole = Dropped {
+                pointer: "/statistics".to_owned(),
+                kind: DroppedKind::Refused,
+                reason: "not JSON mtui can read".to_owned(),
+            };
+            (None, vec![whole])
         }
     }
+}
+
+/// [`read_document_statistics`], each dropped part logged.
+pub(crate) fn document_statistics(raw: &str) -> (Option<Statistics>, Vec<Dropped>) {
+    let read = read_document_statistics(raw);
+    log_dropped("teregen's copy", &read.1);
+    read
 }
 
 #[cfg(test)]
@@ -1638,5 +1674,92 @@ mod tests {
         r.release_pool_claim("ghost");
         assert!(r.base().pool_claims.is_empty());
         assert!(r.base().arbiter.is_none());
+    }
+
+    fn part(pointer: &str, kind: DroppedKind) -> Dropped {
+        Dropped {
+            pointer: pointer.to_owned(),
+            kind,
+            reason: "why".to_owned(),
+        }
+    }
+
+    /// Mutations caught: an unmodelled key logged at WARN, called dropped, or
+    /// given a line of its own; a refused value logged below WARN.
+    #[test]
+    fn log_dropped_warns_of_refused_values_and_names_unmodelled_keys_in_one_info_line() {
+        use crate::reports::update_flow::tests::capture_events;
+        use tracing::Level;
+
+        let dropped = [
+            part("/statistics/time/note", DroppedKind::Unmodelled),
+            part("/statistics/time/wall/total", DroppedKind::Refused),
+            part("/statistics/tokens/rounds/0/note", DroppedKind::Unmodelled),
+        ];
+        let ((), events) = capture_events(|| log_dropped("teregen's copy", &dropped));
+        assert_eq!(
+            events,
+            [
+                (
+                    Level::WARN,
+                    "statistics: dropped a part of teregen's copy the report schema refuses \
+                     pointer=/statistics/time/wall/total reason=why"
+                        .to_owned()
+                ),
+                (
+                    Level::INFO,
+                    "statistics: set aside keys of teregen's copy this mtui does not model \
+                     count=2 keys=/statistics/time/note, /statistics/tokens/rounds/0/note"
+                        .to_owned()
+                ),
+            ]
+        );
+
+        let many: Vec<Dropped> = (0..500)
+            .map(|i| {
+                part(
+                    &format!("/statistics/time/rounds/{i}/note"),
+                    DroppedKind::Unmodelled,
+                )
+            })
+            .collect();
+        let ((), events) = capture_events(|| log_dropped("teregen's copy", &many));
+        let logged: usize = events.iter().map(|e| e.1.len()).sum();
+        assert!(logged < 400, "{events:?}");
+    }
+
+    /// Mutations caught: the serde cause dropped from the log, or put in the
+    /// finding.
+    #[test]
+    fn an_unreadable_body_logs_its_cause_and_keeps_it_out_of_the_finding() {
+        use crate::reports::update_flow::tests::capture_events;
+
+        let (read, events) = capture_events(|| read_document_statistics("not json"));
+        assert_eq!(
+            read,
+            (
+                None,
+                vec![Dropped {
+                    pointer: "/statistics".to_owned(),
+                    kind: DroppedKind::Refused,
+                    reason: "not JSON mtui can read".to_owned(),
+                }]
+            )
+        );
+        assert_eq!(
+            events,
+            [(
+                tracing::Level::DEBUG,
+                "statistics: the document body is not JSON mtui can read \
+                 cause=expected ident at line 1 column 2"
+                    .to_owned()
+            )]
+        );
+
+        // A body that is one JSON string is quoted by serde, so the cause is capped.
+        let body = format!("\"{}\"", "x".repeat(1000));
+        let (_, events) = capture_events(|| read_document_statistics(&body));
+        let line = &events[0].1;
+        assert!(line.contains("string \"xxx") && line.len() < 400, "{line}");
     }
 }

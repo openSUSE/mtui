@@ -827,6 +827,54 @@ mod tests {
         );
     }
 
+    /// A malformed value in the `statistics` TeReGen last sent is one more
+    /// warning in the count. Mutation caught: the warning raised by
+    /// `report_check` alone, outside what `commit` counts.
+    #[tokio::test]
+    async fn commit_counts_a_malformed_statistics_value() {
+        let server = MockServer::start().await;
+        let (_dir, store_file) = store_path();
+        mount_auth_success(&server).await;
+        let doc_id = "SUSE:Maintenance:99999:999999";
+        let doc: ReportDocument = mtui_types::fixtures::MAXIMAL.parse().unwrap();
+        Mock::given(method("PUT"))
+            .and(wpath(format!("/reports/{doc_id}")))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .set_body_string(serde_json::to_string(&doc).unwrap())
+                    .insert_header("etag", "\"fresh\""),
+            )
+            .mount(&server)
+            .await;
+        let mut raw = serde_json::to_value(&doc).unwrap();
+        raw["statistics"] = serde_json::json!({"time": {"wall": {"total": -1}}});
+
+        let mut counts = Vec::new();
+        for malformed in [false, true] {
+            let (mut session, buf) = session_with_hosts(doc_id, &["h1"], "ok");
+            let _tmp = set_bare_report_wd(&mut session);
+            let base = session.metadata_mut().base_mut();
+            base.document = Some(doc.clone());
+            base.document_etag = Some("\"stale\"".to_owned());
+            if malformed {
+                base.adopt_unmodelled(&raw.to_string());
+            }
+            let client = teregen_v2_client(&server, store_file.clone());
+            commit_document(&mut session, &client, None).await.unwrap();
+            let out = buf.contents();
+            let line = out.lines().find(|l| l.starts_with("report_check: "));
+            counts.push(line.map(str::to_owned));
+        }
+
+        assert_eq!(
+            counts,
+            [
+                Some("report_check: 1 errors, 4 warnings".to_owned()),
+                Some("report_check: 1 errors, 5 warnings".to_owned()),
+            ]
+        );
+    }
+
     /// `commit` counts the document offline: a stale `no host` over an
     /// inventory that serves the slot adds no warning. Mutation caught:
     /// running `report_check`'s live step in the count.

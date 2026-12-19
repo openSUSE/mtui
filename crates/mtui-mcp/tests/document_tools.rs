@@ -5676,7 +5676,8 @@ async fn statistics_write_is_refused_while_teregen_does_not_serve_the_section() 
 }
 
 /// Mutations caught: a later write replacing the whole copy (`active`), an
-/// earlier value winning (`total`), and a dropped part not named.
+/// earlier value winning (`total`), a dropped part not named, and a key the
+/// model lacks costing the value beside it (`total`).
 #[tokio::test]
 async fn statistics_write_merges_part_by_part_and_names_what_it_dropped() {
     let session = loaded(Some(MAINTENANCE_OBS)).await;
@@ -5692,21 +5693,19 @@ async fn statistics_write_merges_part_by_part_and_names_what_it_dropped() {
         &session,
         "report_statistics_write",
         json!({"statistics": {
-            "time": {"wall": {"total": 6}, "waits": {"Bad": 1}},
+            "time": {"wall": {"total": 6, "zz": 1}, "waits": {"Bad": 1}},
             "tokens": {"zz": 1},
         }}),
     )
     .await;
 
-    let pointers: Vec<&str> = out["dropped"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|d| d["pointer"].as_str().unwrap())
-        .collect();
     assert_eq!(
-        pointers,
-        ["/statistics/tokens/zz", "/statistics/time/waits/Bad"]
+        out["dropped"],
+        json!([
+            {"pointer": "/statistics/time/wall/zz", "reason": "not a part this model reads"},
+            {"pointer": "/statistics/tokens/zz", "reason": "not a part this model reads"},
+            {"pointer": "/statistics/time/waits/Bad", "reason": "not a name"},
+        ])
     );
     assert_eq!(
         local_statistics(&session, RRID).await,

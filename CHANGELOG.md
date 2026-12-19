@@ -58,7 +58,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - MCP: `report_statistics_write` merges a client's parts of the report's
   `statistics` section into this session's copy for a loaded template, part
   by part over TeReGen's, dropping and naming each part the schema refuses
-  (a `null` included) and each text holding a C0 control other than tab,
+  (a `null` included), each key mtui does not model, alone and at its own
+  pointer, and each text holding a C0 control other than tab,
   newline and carriage return, and is refused while TeReGen's schema is not
   confirmed to serve the section; mtui adds `waits.session_busy` and
   per-host `host_time` (prepare counted as install, downgrade as cleanup);
@@ -107,6 +108,20 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   the section on the server, `commit` writes none of mtui's. A document that
   could not be read whole is no longer refused only because TeReGen serves
   the section.
+- `report_check` warns `statistics-malformed` for each value of the report's
+  `statistics` section the report schema refuses, naming its pointer and the
+  reason, and once for a section that is not JSON mtui can read. A key mtui
+  does not model is not malformed: it gets no line at any depth, the values
+  beside it are still read, and `commit` sends it back as it came, unless
+  the client writes the list (`rounds`, `by_tool`) holding it, which is
+  replaced whole. On the
+  `local` copy these are the values of the section as TeReGen last sent it
+  (at the load, a refresh, a `commit` or a `report_statistics_sync` that
+  stored something); with `--source server`, those of the copy read. It is
+  never an error, it is listed after the other warnings, and a report
+  without the section, or with one read whole, gets no line. `commit` and
+  `export` count it in their `report_check: <n> errors, <m> warnings` line;
+  `commit`'s count is of the copy held before its upload.
 - After each report-document upload, mtui reads TeReGen's SVN mirror state
   once and prints it in place of the fixed "SVN mirror pending — teregen
   commits it itself within ~10 min" line. Every command that uploads the
