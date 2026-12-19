@@ -23,6 +23,7 @@ use mtui_hosts::{
 };
 use mtui_types::hostlog::Build;
 use mtui_types::package::VersionCheck;
+use mtui_types::sanitize::{QUOTE_LIMIT, one_line};
 use mtui_types::shellquote::quote_args;
 use mtui_types::system::SystemProduct;
 use mtui_types::{RPMVersion, RequestReviewID, TargetState};
@@ -444,6 +445,11 @@ fn is_unknown_product(name: &str) -> bool {
     name.is_empty() || name == "unknown"
 }
 
+/// Product text from a host's product file, as one bounded line.
+fn product_text(text: &str) -> String {
+    one_line(text, Some(QUOTE_LIMIT))
+}
+
 /// A host's base product and root mode as the operator reads them:
 /// `Product version, transactional|non-transactional`, or the undecided root
 /// mode. It keeps the full base
@@ -480,12 +486,13 @@ impl HostProductKey {
 
 impl std::fmt::Display for HostProductKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if is_unknown_product(&self.product) {
+        let (product, version) = (product_text(&self.product), product_text(&self.version));
+        if is_unknown_product(&product) {
             f.write_str("unrecognised product")?;
-        } else if self.version.is_empty() {
-            f.write_str(&self.product)?;
+        } else if version.is_empty() {
+            f.write_str(&product)?;
         } else {
-            write!(f, "{} {}", self.product, self.version)?;
+            write!(f, "{product} {version}")?;
         }
         let mode = match self.transactional {
             mtui_hosts::Transactional::Yes => "transactional",
@@ -526,8 +533,9 @@ impl std::fmt::Display for CommandSetGap {
                 "base product unreadable (/etc/products.d/baseproduct is missing or dangling)",
             ),
             Self::UnrecognisedProduct { name, version } => {
+                let (name, version) = (product_text(name), product_text(version));
                 f.write_str("unrecognised product")?;
-                if !is_unknown_product(name) {
+                if !is_unknown_product(&name) {
                     write!(f, " {name}")?;
                 }
                 if !version.is_empty() {
@@ -535,7 +543,9 @@ impl std::fmt::Display for CommandSetGap {
                 }
                 Ok(())
             }
-            Self::NoProductVersion { name } => write!(f, "base product {name} has no version"),
+            Self::NoProductVersion { name } => {
+                write!(f, "base product {} has no version", product_text(name))
+            }
             Self::NoCommandSet(key) => write!(f, "no command set for {key}"),
         }
     }
@@ -1837,7 +1847,7 @@ fn build_prepare_map(
 fn fmt_products(products: &BTreeSet<mtui_types::SystemProduct>) -> String {
     products
         .iter()
-        .map(ToString::to_string)
+        .map(SystemProduct::to_one_line)
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -4035,6 +4045,331 @@ mod tests {
         assert_eq!(
             unresolved_host_label(&t),
             "h1 (unrecognised product, transactional)"
+        );
+    }
+
+    /// A base product name and version as a hostile product file would give
+    /// them, and how they must be shown: `gentoo h9: ok` and `1 2`.
+    const HOSTILE_NAME: &str = "gentoo\nh9: ok\u{1b}[2J";
+    const HOSTILE_VERSION: &str = "1\u{1b}]52;c;eA==\u{7}\r\n2";
+
+    fn hostile_target(
+        hostname: &str,
+        transactional: bool,
+        stdout: &str,
+    ) -> (Target, MockConnection) {
+        let conn =
+            MockConnection::new(hostname).with_default(CommandLog::new("", stdout, "", 0, 0));
+        let handle = conn.clone();
+        let mut t = Target::with_connection(hostname, TargetState::Enabled, Box::new(conn));
+        t.set_system(
+            System::new(
+                SystemProduct::new(HOSTILE_NAME, HOSTILE_VERSION, "x86_64"),
+                BTreeSet::new(),
+                false,
+            ),
+            transactional,
+        );
+        (t, handle)
+    }
+
+    #[test]
+    fn a_hostile_product_name_and_version_are_shown_as_one_line() {
+        let key =
+            || HostProductKey::new(HOSTILE_NAME, HOSTILE_VERSION, mtui_hosts::Transactional::No);
+        assert_eq!(key().to_string(), "gentoo h9: ok 1 2, non-transactional");
+        assert_eq!(
+            HostProductKey::new(HOSTILE_NAME, "", mtui_hosts::Transactional::Yes).to_string(),
+            "gentoo h9: ok, transactional"
+        );
+        assert_eq!(
+            CommandSetGap::NoCommandSet(key()).to_string(),
+            "no command set for gentoo h9: ok 1 2, non-transactional"
+        );
+        assert_eq!(
+            CommandSetGap::UnrecognisedProduct {
+                name: HOSTILE_NAME.to_owned(),
+                version: HOSTILE_VERSION.to_owned(),
+            }
+            .to_string(),
+            "unrecognised product gentoo h9: ok 1 2"
+        );
+        assert_eq!(
+            CommandSetGap::NoProductVersion {
+                name: HOSTILE_NAME.to_owned(),
+            }
+            .to_string(),
+            "base product gentoo h9: ok has no version"
+        );
+    }
+
+    /// Mutation caught: a lookup on the cleaned name, which would find `SLES`.
+    #[test]
+    fn the_workflow_lookup_uses_the_product_name_as_parsed() {
+        let t = target_with_base(
+            SystemProduct::new("SLES\u{1b}[2J", "15.5", "x86_64"),
+            false,
+            false,
+        );
+        let gap = missing_command_set(&t);
+        assert_eq!(
+            gap,
+            Some(CommandSetGap::UnrecognisedProduct {
+                name: "SLES\u{1b}[2J".to_owned(),
+                version: "15.5".to_owned(),
+            })
+        );
+        assert_eq!(gap.unwrap().to_string(), "unrecognised product SLES 15.5");
+    }
+
+    #[test]
+    fn a_product_name_of_escapes_alone_is_no_product() {
+        assert_eq!(
+            HostProductKey::new("\u{1b}[2J", "15.5", mtui_hosts::Transactional::No).to_string(),
+            "unrecognised product, non-transactional"
+        );
+        assert_eq!(
+            CommandSetGap::UnrecognisedProduct {
+                name: "\u{1b}[2J".to_owned(),
+                version: "\u{1b}[2J".to_owned(),
+            }
+            .to_string(),
+            "unrecognised product"
+        );
+    }
+
+    #[test]
+    fn an_overlong_product_name_and_version_are_cut() {
+        let long = "SLES".repeat(30);
+        let cut = format!("{}…[truncated]", "SLES".repeat(20));
+        assert_eq!(
+            HostProductKey::new(&long, &long, mtui_hosts::Transactional::No).to_string(),
+            format!("{cut} {cut}, non-transactional")
+        );
+        assert_eq!(
+            CommandSetGap::UnrecognisedProduct {
+                name: long.clone(),
+                version: long.clone(),
+            }
+            .to_string(),
+            format!("unrecognised product {cut} {cut}")
+        );
+        assert_eq!(
+            CommandSetGap::NoProductVersion { name: long.clone() }.to_string(),
+            format!("base product {cut} has no version")
+        );
+        // Each field is cut on its own: the version and arch stay readable.
+        let products: BTreeSet<SystemProduct> = [
+            SystemProduct::new(&long, "15.5", "x86_64"),
+            SystemProduct::new(&long, "15.5", "aarch64"),
+        ]
+        .into();
+        assert_eq!(
+            fmt_products(&products),
+            format!("{cut}-15.5.aarch64, {cut}-15.5.x86_64")
+        );
+    }
+
+    /// Mutation caught: a limit short enough to cut a real product name, or a
+    /// filter that eats ordinary punctuation.
+    #[test]
+    fn an_ordinary_product_name_and_version_are_shown_unchanged() {
+        let key = HostProductKey::new(
+            "SLE-Module-Packagehub-Subpackages",
+            "15-SP7",
+            mtui_hosts::Transactional::Yes,
+        );
+        assert_eq!(
+            key.to_string(),
+            "SLE-Module-Packagehub-Subpackages 15-SP7, transactional"
+        );
+        assert_eq!(
+            CommandSetGap::NoCommandSet(key).to_string(),
+            "no command set for SLE-Module-Packagehub-Subpackages 15-SP7, transactional"
+        );
+        assert_eq!(
+            CommandSetGap::UnrecognisedProduct {
+                name: "SLE-Module-Packagehub-Subpackages".to_owned(),
+                version: "15-SP7".to_owned(),
+            }
+            .to_string(),
+            "unrecognised product SLE-Module-Packagehub-Subpackages 15-SP7"
+        );
+        assert_eq!(
+            CommandSetGap::NoProductVersion {
+                name: "SLE-Module-Packagehub-Subpackages".to_owned(),
+            }
+            .to_string(),
+            "base product SLE-Module-Packagehub-Subpackages has no version"
+        );
+        let products: BTreeSet<SystemProduct> = [
+            SystemProduct::new("SL-Micro", "6.1", "x86_64"),
+            SystemProduct::new("sle-module-packagehub-subpackages", "15-SP7", "aarch64"),
+        ]
+        .into();
+        assert_eq!(
+            fmt_products(&products),
+            "SL-Micro-6.1.x86_64, sle-module-packagehub-subpackages-15-SP7.aarch64"
+        );
+    }
+
+    #[tokio::test]
+    async fn perform_update_shows_a_hostile_product_as_one_line() {
+        let (t, _) = hostile_target("h1", false, "");
+        let mut group = HostsGroup::new(vec![t], false);
+        let res = perform_update(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            "42",
+            "7",
+            None,
+            UpdateOptions::default().noprepare().allow_removal(),
+            &mut Vec::new(),
+        )
+        .await;
+        let err = match res {
+            Err(UpdateFailure::MissingUpdater(e)) => e,
+            other => panic!("expected MissingUpdater: {other:?}"),
+        };
+        assert_eq!(
+            err.to_string(),
+            "h1: missing updater: h1 (gentoo h9: ok 1 2, non-transactional)"
+        );
+    }
+
+    /// A real report exposes its repositories, so the host is refused on them
+    /// before any updater is looked up.
+    #[tokio::test]
+    async fn perform_update_shows_a_hostile_product_no_repository_matches_as_one_line() {
+        let (t, _) = hostile_target("h1", false, "");
+        let mut group = HostsGroup::new(vec![t], false);
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        let mut diagnostics = Vec::new();
+        let res = perform_update(
+            &mut group,
+            &report,
+            &packages,
+            "42",
+            "7",
+            None,
+            UpdateOptions::default().allow_removal(),
+            &mut diagnostics,
+        )
+        .await;
+        let Err(UpdateFailure::Excluded(e)) = res else {
+            panic!("expected Excluded: {res:?}");
+        };
+        assert_eq!(
+            e.to_string(),
+            "h1: no repository of this update matches the host's products \
+             (gentoo h9: ok-1 2.x86_64); it was excluded from the update"
+        );
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|d| d.text.clone())
+                .collect::<Vec<_>>(),
+            vec![e.to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn perform_prepare_shows_a_hostile_product_as_one_line() {
+        let (t, _) = hostile_target("h1", true, "");
+        let mut group = HostsGroup::new(vec![t], false);
+        let err = perform_prepare(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            false,
+            false,
+            false,
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("no preparer");
+        assert_eq!(
+            err.to_string(),
+            "missing preparer: h1 (gentoo h9: ok 1 2, transactional)"
+        );
+    }
+
+    #[tokio::test]
+    async fn perform_prepare_shows_hostile_products_it_refuses_as_one_line() {
+        let addon = SystemProduct::new(
+            "sle-module-packagehub-subpackages\nh9: ok\u{1b}[2J",
+            "15-SP7\u{1b}]52;c;eA==\u{7}\r\nx",
+            "x86_64",
+        );
+        let (t, _) = composed_host(
+            "h1",
+            SystemProduct::new("SL-Micro", "6.1", "x86_64"),
+            [addon].into(),
+        );
+        let mut group = HostsGroup::new(vec![t], false);
+        let repo = ComposingRepo::new(vec![(
+            SystemProduct::new("SL-Micro", "6.1", "x86_64"),
+            names(&["pkg-y", "pkg-z"]),
+        )]);
+        let err = perform_prepare(
+            &mut group,
+            &repo,
+            &seven_packages(),
+            false,
+            false,
+            false,
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("composes nothing");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "h1: this host's products (SL-Micro-6.1.x86_64, \
+                 sle-module-packagehub-subpackages h9: ok-15-SP7 x.x86_64) compose none of the \
+                 requested packages ({}); nothing was installed",
+                seven_packages().join(", ")
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn perform_downgrade_shows_a_hostile_product_as_one_line() {
+        let (t, _) = hostile_target("h1", true, "");
+        let mut group = HostsGroup::new(vec![t], false);
+        let err = perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("no downgrader");
+        assert_eq!(
+            err.to_string(),
+            "missing downgrader: h1 (gentoo h9: ok 1 2, transactional)"
+        );
+
+        // A read-write host with no downgrader is named beside the one that ran.
+        let (sles, _) = sles_target("h1", "pkg-a = 1.0-1\n");
+        let (hostile, _) = hostile_target("h2", false, "");
+        let mut group = HostsGroup::new(vec![sles, hostile], false);
+        let err = perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("h2 was sent nothing");
+        assert_eq!(
+            err.to_string(),
+            "h2: no downgrader for this host (gentoo h9: ok 1 2, non-transactional); not \
+             downgraded"
         );
     }
 

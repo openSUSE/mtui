@@ -1331,6 +1331,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- A host's product name and version are shown as one clean line in `update`,
+  `prepare` and `downgrade` errors, in `set_repo`'s per-host result and in the
+  reason a connected host is unusable: a line break or terminal escape in the
+  host's product file could add a line to the text or drive the terminal. A
+  name, version or arch is cut at 80 characters (#1149).
 - `downgrade` now fails on an enabled YUM host, naming it as not downgraded:
   with no version probe for `yum` no command was sent there, yet the run could
   still report success. The same holds for an enabled host mtui cannot
