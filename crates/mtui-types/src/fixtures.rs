@@ -74,6 +74,22 @@ pub const SSH_ID_ED25519_PUB: &str = include_str!("../tests/fixtures/ssh/id_ed25
 /// through the file-backed `path` resolver (byte-identical to the
 /// datasources fixture tree's `refhosts.yml`).
 pub const REFHOSTS_YML: &str = include_str!("../tests/fixtures/refhosts.yml");
+/// A hostile product field: ESC, a line break, U+202E, U+009B, U+2028 and over 80 characters.
+#[must_use]
+pub fn hostile_field(prefix: &str) -> String {
+    format!(
+        "{prefix}\u{1b}[2J\nh9: ok\u{202e}\u{9b}31m\u{2028}{}",
+        "x".repeat(90)
+    )
+}
+/// [`hostile_field`] as one clean line cut at 80 characters, for an ASCII `prefix` under 72.
+#[must_use]
+pub fn hostile_field_shown(prefix: &str) -> String {
+    format!(
+        "{prefix} h9: ok {}…[truncated]",
+        "x".repeat(72 - prefix.len())
+    )
+}
 /// Gitea pull requests of an SLFO update and the package each one bumps, as
 /// captured and reduced in `tests/fixtures/gitea/` (see its `PROVENANCE.md`).
 pub mod gitea {

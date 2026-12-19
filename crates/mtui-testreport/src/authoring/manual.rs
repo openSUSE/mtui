@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use mtui_types::package::VersionCheck;
 use mtui_types::report_document::{Install, InstallCheck, Req, TargetRef, TestingInstall, Verdict};
+use mtui_types::sanitize::{QUOTE_LIMIT, one_line};
 
 use crate::export::ManualHost;
 
@@ -40,9 +41,9 @@ fn install_check(host: &ManualHost, targets: &Install) -> InstallCheck {
     if matched.is_none() {
         tracing::warn!(
             hostname = %host.hostname,
-            product = %host.product.name,
-            version = %host.product.version,
-            arch = %host.product.arch,
+            product = %one_line(&host.product.name, Some(QUOTE_LIMIT)),
+            version = %one_line(&host.product.version, Some(QUOTE_LIMIT)),
+            arch = %one_line(&host.product.arch, Some(QUOTE_LIMIT)),
             "no install.targets[] row matches this host's product/version/arch; \
              authoring its check from the observed triple anyway"
         );

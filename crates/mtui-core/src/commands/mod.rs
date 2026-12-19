@@ -1040,6 +1040,27 @@ pub(crate) mod testkit {
         Target::with_connection(host, TargetState::Enabled, Box::new(conn))
     }
 
+    /// How a listing must show [`hostile_host`]'s system.
+    pub(crate) fn hostile_system_shown() -> String {
+        format!(
+            "sles h9: ok {}…[truncated]-modules-15 5-x86_64",
+            "x".repeat(68)
+        )
+    }
+
+    /// A host echoing `stdout` whose base product and one addon carry hostile fields.
+    pub(crate) fn hostile_host(host: &str, stdout: &str) -> Target {
+        use mtui_types::fixtures::hostile_field;
+        let mut target = scripted_target(host, stdout);
+        let product =
+            |arch: &str| SystemProduct::new(hostile_field("SLES"), "15\u{1b}[2J\n5", arch);
+        target.set_system(
+            mtui_types::System::new(product("x86_64\u{202e}"), [product("x86_64")].into(), false),
+            false,
+        );
+        target
+    }
+
     /// A [`LoadPublisher`](crate::LoadPublisher) answering `accept`, reporting
     /// `closed`, and recording each publish with how many events `watch` had
     /// seen at that moment, and each activation.

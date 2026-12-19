@@ -4520,6 +4520,70 @@ mod tests {
         );
     }
 
+    #[test]
+    fn product_drift_shows_hostile_products_as_one_bounded_line() {
+        use crate::commands::testkit::log_capture;
+        use mtui_types::fixtures::{hostile_field, hostile_field_shown};
+        let store = store_with_sles("host.example", 15, 5, "x86_64");
+        let product =
+            |arch: &str| SystemProduct::new(hostile_field("SLES"), hostile_field("SLES"), arch);
+        let t = mock_target_with_system(
+            "host.example",
+            product(&hostile_field("SLES")),
+            &[product("x86_64")],
+        );
+        let (mut s, buf) = history_session(Config::default());
+
+        log_capture::start();
+        let lines = Session::verify_target_products(Some(&store), &t).expect("drift");
+        let logged: Vec<String> = log_capture::take()
+            .into_iter()
+            .filter_map(|e| e.message)
+            .collect();
+        s.apply_product_warnings(vec![("host.example".to_owned(), Some(lines))]);
+
+        let shown = hostile_field_shown("SLES");
+        let expected = [
+            format!(
+                "base product mismatch: name \"{shown}\" != \"sles\" (metadata); \
+                 version \"{shown}\" != \"15.5\" (metadata); \
+                 arch \"{shown}\" != \"x86_64\" (metadata)"
+            ),
+            format!("addons installed but not in metadata: {shown} {shown}"),
+        ];
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "host.example: products differ from refhosts.yml metadata:\n  - {}\n  - {}\n",
+                expected[0], expected[1]
+            )
+        );
+        assert_eq!(
+            logged,
+            expected.map(|line| format!("products differ from refhosts.yml metadata: {line}"))
+        );
+    }
+
+    #[test]
+    fn an_unseeded_hosts_system_is_logged_as_one_bounded_line() {
+        use crate::commands::testkit::{hostile_host, hostile_system_shown, log_capture};
+        let mut t = hostile_host("h1", "");
+        let meta = PackageMeta::of(&mtui_testreport::TestReportBase::new(Config::default()));
+
+        log_capture::start();
+        meta.reseed(&mut t);
+        let events: Vec<String> = log_capture::take().into_iter().map(|e| e.fields).collect();
+
+        assert_eq!(
+            events,
+            [format!(
+                " message=report metadata names no packages for this host's products; \
+                 package list not seeded — version checks cannot run host=h1 system={}",
+                hostile_system_shown()
+            )]
+        );
+    }
+
     /// `apply_product_warnings` records drift under the hostname and clears a
     /// stale entry for a host that now matches.
     #[test]

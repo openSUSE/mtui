@@ -5,6 +5,7 @@
 //! `#[non_exhaustive]` and deliberately standalone, like `mtui-datasources`'s enums,
 //! rather than folded into `mtui-types::Error` via `#[from]`.
 
+use mtui_types::sanitize::{QUOTE_LIMIT, one_line};
 use thiserror::Error;
 
 /// Convenience alias for `Result<T, `[`HostError`]`>`.
@@ -181,7 +182,7 @@ pub enum HostError {
     ///
     /// Raised by an install [`Operation`](crate::Operation), which logs and
     /// returns before touching any locks.
-    #[error("Missing Installer for {release}")]
+    #[error("Missing Installer for {}", one_line(.release, Some(QUOTE_LIMIT)))]
     MissingInstaller {
         /// The product release with no configured installer.
         release: String,
@@ -191,28 +192,28 @@ pub enum HostError {
     ///
     /// Raised by an uninstall [`Operation`](crate::Operation) under the
     /// same early-return contract as [`MissingInstaller`](Self::MissingInstaller).
-    #[error("Missing Uninstaller for {release}")]
+    #[error("Missing Uninstaller for {}", one_line(.release, Some(QUOTE_LIMIT)))]
     MissingUninstaller {
         /// The product release with no configured uninstaller.
         release: String,
     },
 
     /// No preparer "doer" is defined for the given product release.
-    #[error("Missing Preparer for {release}")]
+    #[error("Missing Preparer for {}", one_line(.release, Some(QUOTE_LIMIT)))]
     MissingPreparer {
         /// The product release with no configured preparer.
         release: String,
     },
 
     /// No updater "doer" is defined for the given product release.
-    #[error("Missing Updater for {release}")]
+    #[error("Missing Updater for {}", one_line(.release, Some(QUOTE_LIMIT)))]
     MissingUpdater {
         /// The product release with no configured updater.
         release: String,
     },
 
     /// No downgrader "doer" is defined for the given product release.
-    #[error("Missing Downgrader for {release}")]
+    #[error("Missing Downgrader for {}", one_line(.release, Some(QUOTE_LIMIT)))]
     MissingDowngrader {
         /// The product release with no configured downgrader.
         release: String,
@@ -400,6 +401,24 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_missing_doer_shows_a_hostile_release_as_one_bounded_line() {
+        let release = mtui_types::fixtures::hostile_field("1");
+        let shown = mtui_types::fixtures::hostile_field_shown("1");
+        for (role, name) in [
+            ("installer", "Installer"),
+            ("uninstaller", "Uninstaller"),
+            ("updater", "Updater"),
+            ("preparer", "Preparer"),
+            ("downgrader", "Downgrader"),
+        ] {
+            assert_eq!(
+                HostError::missing_for(role, &release).to_string(),
+                format!("Missing {name} for {shown}")
+            );
+        }
+    }
 
     #[test]
     fn timeout_display_shows_quoted_command() {

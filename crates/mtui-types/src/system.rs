@@ -17,6 +17,11 @@ use thiserror::Error;
 
 use crate::sanitize::{QUOTE_LIMIT, one_line};
 
+/// One product field as read from a host, as one printable, bounded line.
+fn field(text: &str) -> String {
+    one_line(text, Some(QUOTE_LIMIT))
+}
+
 /// A flat product tuple: `(name, version, arch)`.
 ///
 /// Named `SystemProduct` to avoid clashing with the refhost
@@ -50,7 +55,6 @@ impl SystemProduct {
     /// printable line, cut on its own so a long name cannot hide the rest.
     #[must_use]
     pub fn to_one_line(&self) -> String {
-        let field = |text: &str| one_line(text, Some(QUOTE_LIMIT));
         format!(
             "{}-{}.{}",
             field(&self.name),
@@ -61,16 +65,16 @@ impl SystemProduct {
 }
 
 /// The operator-facing `name-version.arch` rendering, shared by every
-/// diagnostic that names a product.
+/// diagnostic that names a product: [`to_one_line`](SystemProduct::to_one_line).
 impl std::fmt::Display for SystemProduct {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}-{}.{}", self.name, self.version, self.arch)
+        f.write_str(&self.to_one_line())
     }
 }
 
 /// Error raised when a system's base product name maps to no known release.
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
-#[error("unknown system: {name}")]
+#[error("unknown system: {}", field(.name))]
 pub struct UnknownSystemError {
     /// The unrecognised base product name.
     name: String,
@@ -147,19 +151,23 @@ impl System {
 
     /// Returns a pretty-printed, human-readable description of the system.
     ///
-    /// The addon name field is left-padded to 53 columns.
+    /// The addon name field is left-padded to 53 columns. Every field is
+    /// shown as one printable, bounded line.
     #[must_use]
     pub fn pretty(&self) -> Vec<String> {
         let mut msg = vec![format!(
             "  Base product: {}-{}-{}",
-            self.base.name, self.base.version, self.base.arch
+            field(&self.base.name),
+            field(&self.base.version),
+            field(&self.base.arch)
         )];
         if !self.addons.is_empty() {
             msg.push("  Installed Extensions and Modules:".to_owned());
             for x in &self.addons {
                 msg.push(format!(
                     "      Addon: {:<53} - version: {}",
-                    x.name, x.version
+                    field(&x.name),
+                    field(&x.version)
                 ));
             }
         }
@@ -168,7 +176,8 @@ impl System {
 }
 
 impl std::fmt::Display for System {
-    /// Renders `{name-lowercase}{-modules?}-{version}-{arch}`.
+    /// Renders `{name-lowercase}{-modules?}-{version}-{arch}`, each field as
+    /// one printable, bounded line.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let modules = if self.addons.is_empty() {
             ""
@@ -178,10 +187,10 @@ impl std::fmt::Display for System {
         write!(
             f,
             "{}{}-{}-{}",
-            self.base.name.to_lowercase(),
+            field(&self.base.name).to_lowercase(),
             modules,
-            self.base.version,
-            self.base.arch
+            field(&self.base.version),
+            field(&self.base.arch)
         )
     }
 }
@@ -289,6 +298,77 @@ mod tests {
                 "      Addon: {:<53} - version: 15.5",
                 "sle-module-basesystem"
             )
+        );
+    }
+
+    fn hostile() -> String {
+        crate::fixtures::hostile_field("SLES")
+    }
+
+    fn hostile_shown() -> String {
+        crate::fixtures::hostile_field_shown("SLES")
+    }
+
+    fn hostile_system() -> System {
+        let product = SystemProduct::new(hostile(), hostile(), hostile());
+        System::new(product.clone(), BTreeSet::from([product]), false)
+    }
+
+    #[test]
+    fn display_shows_hostile_fields_as_one_bounded_line() {
+        let shown = hostile_shown();
+        assert_eq!(
+            hostile_system().to_string(),
+            format!(
+                "sles h9: ok {}…[truncated]-modules-{shown}-{shown}",
+                "x".repeat(68)
+            )
+        );
+        assert_eq!(
+            SystemProduct::new(hostile(), hostile(), hostile()).to_string(),
+            format!("{shown}-{shown}.{shown}")
+        );
+    }
+
+    #[test]
+    fn pretty_shows_hostile_fields_as_one_bounded_line() {
+        let shown = hostile_shown();
+        assert_eq!(
+            hostile_system().pretty(),
+            vec![
+                format!("  Base product: {shown}-{shown}-{shown}"),
+                "  Installed Extensions and Modules:".to_owned(),
+                format!("      Addon: {shown} - version: {shown}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unknown_system_error_shows_a_hostile_name_as_one_bounded_line() {
+        let err = hostile_system().get_release().unwrap_err();
+        assert_eq!(err.name, hostile());
+        assert_eq!(
+            err.to_string(),
+            format!("unknown system: {}", hostile_shown())
+        );
+    }
+
+    /// Mutation caught: cleaning the stored fields instead of the rendering.
+    #[test]
+    fn the_parsed_fields_stay_as_read() {
+        let system = hostile_system();
+        assert_eq!(system.get_base().name, hostile());
+        assert_eq!(system.get_base().version, hostile());
+        assert_eq!(system.get_base().arch, hostile());
+        assert_eq!(
+            System::new(
+                SystemProduct::new("SLES", hostile(), "x86_64"),
+                BTreeSet::new(),
+                false
+            )
+            .get_release()
+            .unwrap(),
+            "SL"
         );
     }
 

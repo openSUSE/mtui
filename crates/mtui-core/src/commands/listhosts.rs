@@ -143,4 +143,22 @@ mod tests {
         assert!(out.contains("root mode unknown"), "{out}");
         assert!(!out.contains("transactional"), "{out}");
     }
+
+    #[tokio::test]
+    async fn a_hostile_system_is_listed_as_one_bounded_line() {
+        use crate::commands::testkit::{hostile_host, hostile_system_shown};
+        let (mut session, buf) =
+            session_with_targets("SUSE:Maintenance:1:1", vec![hostile_host("h1", "")]);
+        ListHosts
+            .call(&mut session, &matches(&ListHosts, &[]))
+            .await
+            .unwrap();
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "h1                   ({}): Enabled  - standard       \n",
+                hostile_system_shown()
+            )
+        );
+    }
 }

@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use futures::{StreamExt, stream};
+use mtui_types::sanitize::{QUOTE_LIMIT, one_line};
 use mtui_types::system::{System, SystemProduct};
 use tracing::warn;
 
@@ -177,8 +178,9 @@ async fn read_products(
                 // and fall back to a best-effort base from the link name.
                 warn!(
                     host = %hostname,
-                    "{BASEPRODUCT_LINK} -> {basefile} is a dangling symlink \
-                     (target product file missing)"
+                    "{BASEPRODUCT_LINK} -> {} is a dangling symlink \
+                     (target product file missing)",
+                    one_line(basefile, Some(QUOTE_LIMIT))
                 );
                 dangling_base = true;
                 let stem = basefile.strip_suffix(".prod").unwrap_or(basefile);
@@ -341,6 +343,34 @@ mod tests {
             .with_file("/etc/products.d/SLES.prod", base.to_vec())
             .with_file("/etc/products.d/sle-ha.prod", ha.to_vec())
             .with_file("/etc/products.d/sle-we.prod", we.to_vec())
+    }
+
+    #[tokio::test]
+    async fn a_dangling_baseproduct_logs_a_hostile_link_target_as_one_bounded_line() {
+        use mtui_types::fixtures::{hostile_field, hostile_field_shown};
+        let mut conn = MockConnection::new("h1")
+            .with_listing("/etc/products.d", [] as [&str; 0])
+            .with_link(
+                "/etc/products.d/baseproduct",
+                format!("/etc/products.d/{}.prod", hostile_field("SLES")),
+            );
+
+        let mut base = String::new();
+        let events = crate::target::test_support::capture_events(async {
+            let (system, _) = super::parse_system(&mut conn).await.expect("parse ok");
+            base.clone_from(&system.get_base().name);
+        })
+        .await;
+
+        assert_eq!(base, hostile_field("SLES"));
+        assert_eq!(
+            events,
+            format!(
+                " message=/etc/products.d/baseproduct -> {} is a dangling symlink \
+                 (target product file missing) host=h1",
+                hostile_field_shown("SLES")
+            )
+        );
     }
 
     #[tokio::test]

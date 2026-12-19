@@ -1471,6 +1471,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   or prints that URL. A URL that such a sequence split in the reason of a
   failed untracked list in `updates --live` is masked too, unless the
   sequence takes the `@` with it (#1161).
+- A host's product name, version and arch are shown as one clean line in
+  the host lines of `list_hosts`, `list_timeout`, `list_history`,
+  `list_sessions`, `list_locks`, `list_versions` and `list_packages`, in
+  `list_products` and `reload_products`, in the product-drift warning when a
+  host is attached, in `install`'s `Missing Installer for ...` and
+  `uninstall`'s `Missing Uninstaller for ...` error, and in the log lines
+  naming a host's system or product, the warning about a dangling
+  `baseproduct` link included. A line break or terminal escape in the host's
+  product file or link could add a line to that output or drive the terminal;
+  each field is cut at 80 characters, which `check_hosts` now applies to an
+  unknown product's name too. Ordinary names print as before (#1156).
 - A host's product name and version are shown as one clean line in `update`,
   `prepare` and `downgrade` errors, in `set_repo`'s per-host result and in the
   reason a connected host is unusable: a line break or terminal escape in the

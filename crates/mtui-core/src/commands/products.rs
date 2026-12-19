@@ -106,4 +106,24 @@ mod tests {
         let err = ListProducts.call(&mut session, &args).await.unwrap_err();
         assert!(matches!(err, CommandError::Other(_)));
     }
+
+    #[tokio::test]
+    async fn hostile_products_are_listed_as_one_bounded_line_each() {
+        use crate::commands::testkit::{hostile_host, session_with_targets};
+        use mtui_types::fixtures::hostile_field_shown;
+        let (mut session, buf) =
+            session_with_targets("SUSE:Maintenance:1:1", vec![hostile_host("h1", "")]);
+        ListProducts
+            .call(&mut session, &matches(&ListProducts, &["-t", "h1"]))
+            .await
+            .unwrap();
+        let name = hostile_field_shown("SLES");
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "Reference host: h1\n  Base product: {name}-15 5-x86_64\n  \
+                 Installed Extensions and Modules:\n      Addon: {name} - version: 15 5\n\n"
+            )
+        );
+    }
 }

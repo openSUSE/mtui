@@ -83,4 +83,19 @@ mod tests {
         assert!(out.contains("h1"), "{out}");
         assert!(out.contains('s'), "{out}");
     }
+
+    #[tokio::test]
+    async fn a_hostile_system_is_listed_as_one_bounded_line() {
+        use crate::commands::testkit::{hostile_host, hostile_system_shown, session_with_targets};
+        let (mut session, buf) =
+            session_with_targets("SUSE:Maintenance:1:1", vec![hostile_host("h1", "")]);
+        ListTimeout
+            .call(&mut session, &matches(&ListTimeout, &[]))
+            .await
+            .unwrap();
+        assert_eq!(
+            buf.contents(),
+            format!("h1                   ({}): 300s\n", hostile_system_shown())
+        );
+    }
 }

@@ -239,4 +239,22 @@ mod tests {
         let got = ListLocks.complete(&session, "host-a", "list_locks host-a");
         assert_eq!(got, vec!["host-a".to_owned()]);
     }
+
+    #[tokio::test]
+    async fn a_hostile_system_is_listed_as_one_bounded_line() {
+        use crate::commands::testkit::{hostile_host, hostile_system_shown, session_with_targets};
+        let (mut session, buf) =
+            session_with_targets("SUSE:Maintenance:1:1", vec![hostile_host("h1", "")]);
+        ListLocks
+            .call(&mut session, &matches(&ListLocks, &["-t", "h1"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "h1                   {}: not locked\n",
+                hostile_system_shown()
+            )
+        );
+    }
 }
