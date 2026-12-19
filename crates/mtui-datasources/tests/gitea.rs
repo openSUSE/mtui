@@ -10,10 +10,10 @@
 //! plus a mounted POST.
 
 use super::log_capture::capture_logs;
-use mtui_datasources::gitea::{Gitea, assign_marker, token_login};
+use mtui_datasources::gitea::{Gitea, assign_marker, repo_file, token_login};
 use mtui_datasources::{GiteaError, HttpClient, VerifyPolicy};
 use serde_json::json;
-use wiremock::matchers::{body_string_contains, header, method, path};
+use wiremock::matchers::{body_string_contains, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const USER: &str = "testuser";
@@ -862,6 +862,65 @@ async fn token_login_refuses_a_reply_without_a_login() {
         .await
         .unwrap_err();
     assert!(matches!(err, GiteaError::FailedCall(_)), "{err}");
+}
+
+const RAW_PATH: &str = "/api/v1/repos/products/SLES/raw/000package-groups/groups.yml";
+
+/// A file is read at the branch asked for, with the token; a 404 is `None`.
+#[tokio::test]
+async fn repo_file_reads_a_file_at_a_branch_and_a_404_is_none() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(RAW_PATH))
+        .and(query_param("ref", "16.0"))
+        .and(header("Authorization", "token tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("sles: []\n"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let read = |reference: &'static str| {
+        let base = server.uri();
+        async move {
+            repo_file(
+                plain_http(),
+                "tok",
+                &base,
+                "products/SLES",
+                reference,
+                "000package-groups/groups.yml",
+            )
+            .await
+        }
+    };
+    assert_eq!(
+        read("16.0").await.unwrap().as_deref(),
+        Some(&b"sles: []\n"[..])
+    );
+    assert_eq!(read("16.1").await.unwrap(), None);
+}
+
+/// Any other failure is an error naming the call, never `None`; without a
+/// token nothing is sent.
+#[tokio::test]
+async fn repo_file_fails_on_a_server_error_and_without_a_token() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(RAW_PATH))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let base = server.uri();
+    let file = "000package-groups/groups.yml";
+    let err = repo_file(plain_http(), "tok", &base, "products/SLES", "16.0", file)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, GiteaError::FailedCall(_)), "{err}");
+    assert!(err.to_string().contains("500"), "{err}");
+    let err = repo_file(plain_http(), "", &base, "products/SLES", "16.0", file)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, GiteaError::MissingToken), "{err}");
 }
 
 /// Without a token nothing is sent; an untrusted base is refused before send.

@@ -1,0 +1,138 @@
+name: SL-Micro
+flavors:
+  sle_micro_aarch64:
+    product_directory_name: SL-Micro-6.2
+    architectures: [ aarch64 ]
+  sle_micro_aarch64_iso:
+    product_directory_name: SL-Micro-Packages-6.2
+    architectures: [ aarch64 ]
+  sle_micro_ppc64le:
+    product_directory_name: SL-Micro-6.2
+    architectures: [ ppc64le ]
+  sle_micro_ppc64le_iso:
+    product_directory_name: SL-Micro-Packages-6.2
+    architectures: [ ppc64le ]
+  sle_micro_s390x:
+    product_directory_name: SL-Micro-6.2
+    architectures: [ s390x ]
+  sle_micro_s390x_iso:
+    product_directory_name: SL-Micro-Packages-6.2
+    architectures: [ s390x ]
+  sle_micro_x86_64:
+    product_directory_name: SL-Micro-6.2
+    architectures: [ x86_64 ]
+  sle_micro_x86_64_iso:
+    product_directory_name: SL-Micro-Packages-6.2
+    architectures: [ x86_64 ]
+  sle_micro_extras_aarch64:
+    product_directory_name: SL-Micro-Extras-6.2
+    architectures: [ aarch64 ]
+    name: SL-Micro-Extras
+  sle_micro_extras_ppc64le:
+    product_directory_name: SL-Micro-Extras-6.2
+    architectures: [ ppc64le ]
+    name: SL-Micro-Extras
+  sle_micro_extras_s390x:
+    product_directory_name: SL-Micro-Extras-6.2
+    architectures: [ s390x ]
+    name: SL-Micro-Extras
+  sle_micro_extras_x86_64:
+    product_directory_name: SL-Micro-Extras-6.2
+    architectures: [ x86_64 ]
+    name: SL-Micro-Extras
+packagesets:
+- name: unpackset
+  packages:
+- name: sle_micro
+  flavors:
+  - sle_micro
+  - sle_micro_ppc64le
+  - sle_micro_s390x
+  - sle_micro_aarch64
+  - sle_micro_x86_64
+  - sle_micro_ppc64le_iso
+  - sle_micro_s390x_iso
+  - sle_micro_aarch64_iso
+  - sle_micro_x86_64_iso
+  packages:
+   - openssl-3 # reason: sle_micro:fde-tools
+- name: sle_micro_ppc64le
+  flavors:
+  - sle_micro
+  - sle_micro_ppc64le
+  - sle_micro_ppc64le_iso
+  architectures:
+  - ppc64le
+  packages:
+- name: sle_micro_s390x
+  flavors:
+  - sle_micro
+  - sle_micro_s390x
+  - sle_micro_s390x_iso
+  architectures:
+  - s390x
+  packages:
+- name: sle_micro_aarch64
+  flavors:
+  - sle_micro
+  - sle_micro_aarch64
+  - sle_micro_aarch64_iso
+  architectures:
+  - aarch64
+  packages:
+- name: sle_micro_x86_64
+  flavors:
+  - sle_micro
+  - sle_micro_x86_64
+  - sle_micro_x86_64_iso
+  architectures:
+  - x86_64
+  packages:
+- name: sle_micro_extras
+  flavors:
+  - sle_micro_extras
+  - sle_micro_extras_ppc64le
+  - sle_micro_extras_s390x
+  - sle_micro_extras_aarch64
+  - sle_micro_extras_x86_64
+  packages:
+- name: sle_micro_extras_ppc64le
+  flavors:
+  - sle_micro_extras
+  - sle_micro_extras_ppc64le
+  architectures:
+  - ppc64le
+  packages:
+- name: sle_micro_extras_s390x
+  flavors:
+  - sle_micro_extras
+  - sle_micro_extras_s390x
+  architectures:
+  - s390x
+  packages:
+- name: sle_micro_extras_aarch64
+  flavors:
+  - sle_micro_extras
+  - sle_micro_extras_aarch64
+  architectures:
+  - aarch64
+  packages:
+- name: sle_micro_extras_x86_64
+  flavors:
+  - sle_micro_extras
+  - sle_micro_extras_x86_64
+  architectures:
+  - x86_64
+  packages:
+- name: main
+  add:
+  - sle_micro
+  - sle_micro_ppc64le
+  - sle_micro_s390x
+  - sle_micro_aarch64
+  - sle_micro_x86_64
+  - sle_micro_extras
+  - sle_micro_extras_ppc64le
+  - sle_micro_extras_s390x
+  - sle_micro_extras_aarch64
+  - sle_micro_extras_x86_64

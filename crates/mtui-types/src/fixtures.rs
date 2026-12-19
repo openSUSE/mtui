@@ -106,3 +106,29 @@ pub mod gitea {
     pub const POOL_NVIDIA_15: &str =
         include_str!("../tests/fixtures/gitea/pool_nvidia-open-driver-G06-signed_15.json");
 }
+/// Product-composer files of two products, as captured and reduced in
+/// `tests/fixtures/composer/` (see its `PROVENANCE.md`).
+pub mod composer {
+    use crate::composer::ProductFiles;
+
+    /// `products/SLES` branch `16.0`.
+    pub const SLES_16_0: ProductFiles<'static> = ProductFiles {
+        groups: include_str!("../tests/fixtures/composer/sles-16.0/groups.yml"),
+        compose: include_str!("../tests/fixtures/composer/sles-16.0/default.productcompose"),
+        packagehub: Some(include_str!(
+            "../tests/fixtures/composer/sles-16.0/PackageHub.productcompose"
+        )),
+        unsorted: Some(include_str!(
+            "../tests/fixtures/composer/sles-16.0/unsorted.yml"
+        )),
+    };
+    /// `products/SL-Micro` branch `6.2`, which has no PackageHub file.
+    pub const SL_MICRO_6_2: ProductFiles<'static> = ProductFiles {
+        groups: include_str!("../tests/fixtures/composer/sl-micro-6.2/groups.yml"),
+        compose: include_str!("../tests/fixtures/composer/sl-micro-6.2/default.productcompose"),
+        packagehub: None,
+        unsorted: Some(include_str!(
+            "../tests/fixtures/composer/sl-micro-6.2/unsorted.yml"
+        )),
+    };
+}

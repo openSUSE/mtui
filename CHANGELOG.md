@@ -55,6 +55,24 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   flag is unchanged. **MCP schema note:**
   `approve`, `reject`, `request_review` and `export` gain an optional
   `if_revision`.
+- `review_state --route` (and `--binary NAME`, repeatable) says where each
+  binary of an SLFO update ships, by the product-composer files of the
+  products its codestream feeds: `composed` (with the media, such as
+  `SLES-HA-16.0`), `listed, not composed`, `unsorted`, `PackageHub` or
+  `not found`, which never means "not shipped". The names are the given ones,
+  else the published document's while the template is current, so a pull
+  request without a template is routed with `--binary`. The files are read
+  through the Gitea client once per product branch per session, and a failed
+  read fails the call. A route names the products it read and shows at most
+  20 binaries, those no product composes first, counting the rest by class; the
+  routes of one call show at most 40 binaries between them, in the order the
+  updates are named, and a note says when that cut one, so a large update
+  is routed in a call of its own. An answer lists at most 10 groups and 10
+  media. The number of updates in a call is not bounded: about 45 fit one
+  `--route --json` reply under the default MCP output cap.
+  The codestream-to-products table is the new `[composer] products` option.
+  **MCP schema note:** `review_state` gains the `route` and `binary`
+  properties.
 - MCP: `report_statistics_write` merges a client's parts of the report's
   `statistics` section into this session's copy for a loaded template, part
   by part over TeReGen's, dropping and naming each part the schema refuses

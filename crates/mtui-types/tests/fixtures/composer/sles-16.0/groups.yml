@@ -1,0 +1,21 @@
+# 'OUTPUT' is not a group, this defines the entry point for the solver.
+# there is an entry for every group file that needs to be written out.
+# the name of it needs to exist as package group as well and the solver
+# will take the instructions in this group and the included ones
+# (that's why sle_minimal is included to get minimal instructions)
+# and solve the packages in it (one by one next to 'silents' and 'locks')
+# and then at the end remove packages in the 'excludes'.
+# excludes are not package groups but solved module groups
+
+OUTPUT: []
+
+ha:
+  - crmsh
+
+sap:
+  - SAPHanaSR-angi
+
+sles_common:
+  - openssl-3
+  - python-falcon-doc
+  - rsyslog-devel

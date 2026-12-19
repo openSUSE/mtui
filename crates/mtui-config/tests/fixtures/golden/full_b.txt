@@ -29,6 +29,15 @@ Config {
     gitea_url: "https://gitea.b.example.com",
     gitea_pulls_repo: "org-b/repo-b",
     gitea_kernel_pulls_repo: "org-b/kernel-b",
+    composer_products: {
+        "1.0": [],
+        "1.3": [
+            ComposerProduct {
+                repo: "org-b/prod-b",
+                branch: "16.1",
+            },
+        ],
+    },
     slack_enabled: false,
     slack_token: "xoxb-b",
     slack_channel: "#b",

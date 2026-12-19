@@ -230,6 +230,9 @@ pub struct Session {
     /// The last fetched openQA job-group list, shared across forks like
     /// [`http_client`](Self::http_client).
     job_groups: JobGroupsCache,
+    /// Indexed product-composer files, shared across forks like
+    /// [`http_client`](Self::http_client).
+    composer: crate::route::ComposerCache,
     /// Command logs kept past their host, and how far the live ones are
     /// written to disk ([`crate::protocol_store`]).
     ///
@@ -727,6 +730,7 @@ impl Session {
             http_client: Arc::new(Mutex::new(None)),
             openqa_transport: Arc::new(Mutex::new(None)),
             job_groups: JobGroupsCache::default(),
+            composer: crate::route::ComposerCache::default(),
             log_archive: Arc::new(Mutex::new(LogArchive::default())),
             op_lock_holders: OpLockHolders::default(),
             load_publisher: None,
@@ -791,6 +795,7 @@ impl Session {
             http_client: Arc::clone(&self.http_client),
             openqa_transport: Arc::clone(&self.openqa_transport),
             job_groups: self.job_groups.clone(),
+            composer: self.composer.clone(),
             log_archive: Arc::clone(&self.log_archive),
             op_lock_holders: self.op_lock_holders.clone(),
             load_publisher: None,
@@ -1009,6 +1014,11 @@ impl Session {
     /// The session's openQA job-group cache handle (see [`JobGroupsCache`]).
     pub(crate) fn job_groups_cache(&self) -> JobGroupsCache {
         self.job_groups.clone()
+    }
+
+    /// The session's indexed product-composer files.
+    pub(crate) fn composer_cache(&self) -> crate::route::ComposerCache {
+        self.composer.clone()
     }
 
     /// The session-scoped openQA transport, built lazily and reused.

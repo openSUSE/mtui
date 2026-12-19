@@ -2,6 +2,7 @@
 //!
 //! Foundation crate: no I/O, no async.
 
+pub mod composer;
 pub mod digest;
 pub mod enums;
 pub mod error;

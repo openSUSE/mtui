@@ -1,0 +1,149 @@
+---
+source: crates/mtui-core/src/route.rs
+expression: "serde_json::to_string_pretty(&out[\"rows\"][0][\"route\"]).unwrap()"
+---
+{
+  "binaries": [
+    {
+      "binary": "python-falcon",
+      "class": "not_found",
+      "products": []
+    },
+    {
+      "binary": "tree-sitter-ruby",
+      "class": "unsorted",
+      "products": [
+        {
+          "class": "unsorted",
+          "product": "products/SLES#16.0"
+        },
+        {
+          "class": "unsorted",
+          "product": "products/SL-Micro#6.2"
+        }
+      ]
+    },
+    {
+      "binary": "python-falcon-doc",
+      "class": "listed_not_composed",
+      "products": [
+        {
+          "class": "listed_not_composed",
+          "groups": [
+            "sles_common"
+          ],
+          "product": "products/SLES#16.0"
+        }
+      ]
+    },
+    {
+      "binary": "PackageHub-release",
+      "class": "package_hub",
+      "products": [
+        {
+          "class": "package_hub",
+          "media": [
+            "PackageHub-16.0"
+          ],
+          "product": "products/SLES#16.0"
+        }
+      ]
+    },
+    {
+      "binary": "SAPHanaSR-angi",
+      "class": "composed",
+      "products": [
+        {
+          "class": "composed",
+          "groups": [
+            "sap"
+          ],
+          "media": [
+            "SLES-16.0-Full",
+            "SLES-SAP-16.0"
+          ],
+          "product": "products/SLES#16.0"
+        },
+        {
+          "class": "unsorted",
+          "product": "products/SL-Micro#6.2"
+        }
+      ]
+    },
+    {
+      "binary": "crmsh",
+      "class": "composed",
+      "products": [
+        {
+          "class": "composed",
+          "groups": [
+            "ha"
+          ],
+          "media": [
+            "SLES-16.0-Full",
+            "SLES-HA-16.0",
+            "SLES-SAP-16.0"
+          ],
+          "product": "products/SLES#16.0"
+        },
+        {
+          "class": "unsorted",
+          "product": "products/SL-Micro#6.2"
+        }
+      ]
+    },
+    {
+      "binary": "openssl-3",
+      "class": "composed",
+      "products": [
+        {
+          "class": "composed",
+          "groups": [
+            "sles_common"
+          ],
+          "media": [
+            "SLE-BCI-16.0",
+            "SLES-16.0",
+            "SLES-16.0-Full",
+            "SLES-SAP-16.0"
+          ],
+          "product": "products/SLES#16.0"
+        },
+        {
+          "class": "composed",
+          "media": [
+            "SL-Micro-6.2",
+            "SL-Micro-Packages-6.2"
+          ],
+          "product": "products/SL-Micro#6.2"
+        }
+      ]
+    },
+    {
+      "binary": "rsyslog-devel",
+      "class": "composed",
+      "products": [
+        {
+          "class": "composed",
+          "groups": [
+            "sles_common"
+          ],
+          "media": [
+            "SLE-BCI-16.0",
+            "SLES-16.0",
+            "SLES-16.0-Full",
+            "SLES-SAP-16.0"
+          ],
+          "product": "products/SLES#16.0"
+        }
+      ]
+    }
+  ],
+  "codestream": "1.2",
+  "from": "given",
+  "products_read": [
+    "products/SLES#16.0",
+    "products/SL-Micro#6.2"
+  ],
+  "status": "known"
+}

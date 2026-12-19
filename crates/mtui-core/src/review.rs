@@ -328,6 +328,8 @@ pub enum Source {
     Teregen,
     /// The published report document.
     Document,
+    /// A product's composer files.
+    Composer,
 }
 
 impl fmt::Display for Source {
@@ -337,6 +339,7 @@ impl fmt::Display for Source {
             Self::Obs => "obs",
             Self::Teregen => "teregen",
             Self::Document => "document",
+            Self::Composer => "composer",
         })
     }
 }

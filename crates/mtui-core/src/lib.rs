@@ -29,6 +29,7 @@ pub mod log_ref;
 pub(crate) mod protocol_store;
 pub mod registry;
 pub mod review;
+pub(crate) mod route;
 pub mod session;
 pub mod template_registry;
 pub mod template_scope;
