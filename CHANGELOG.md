@@ -58,11 +58,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - MCP: `report_statistics_write` merges a client's parts of the report's
   `statistics` section into this session's copy for a loaded template, part
   by part over TeReGen's, dropping and naming each part the schema refuses
-  (a `null` included), each key mtui does not model, alone and at its own
-  pointer, and each text holding a C0 control other than tab,
-  newline and carriage return, and is refused while TeReGen's schema is not
-  confirmed to serve the section; mtui adds `waits.session_busy` and
-  per-host `host_time` (prepare counted as install, downgrade as cleanup);
+  or mtui cannot read (a `null` included), each key mtui does not model,
+  alone and at its own pointer, and each text holding a C0 control other
+  than tab, newline and carriage return, and is refused while TeReGen's
+  schema is not confirmed to serve the section; mtui adds
+  `waits.session_busy` and per-host `host_time` (prepare counted as install,
+  downgrade as cleanup);
   `commit` and `report_statistics_sync` measure the waits again as they
   start.
   `report_statistics_sync` writes the statistics of every loaded template
@@ -108,14 +109,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   the section on the server, `commit` writes none of mtui's. A document that
   could not be read whole is no longer refused only because TeReGen serves
   the section.
-- `report_check` warns `statistics-malformed` for each value of the report's
-  `statistics` section the report schema refuses, naming its pointer and the
-  reason, and once for a section that is not JSON mtui can read. A key mtui
-  does not model is not malformed: it gets no line at any depth, the values
-  beside it are still read, and `commit` sends it back as it came, unless
-  the client writes the list (`rounds`, `by_tool`) holding it, which is
-  replaced whole. On the
-  `local` copy these are the values of the section as TeReGen last sent it
+- `report_check` warns `statistics-malformed` for each part of the report's
+  `statistics` section mtui leaves out of what it reads, other than a key it
+  does not model, naming its pointer and the reason: a negative duration,
+  say, or a round numbered 0. A part the report schema accepts can be among
+  them: a list holding a count written as a float (`2.0`) or too large
+  (`1e30`), or a `harness` holding an escape character. A section that is
+  not JSON mtui can read is one warning. `commit` sends such a part back as
+  it came, unless a part the client wrote or mtui measured replaces it. A
+  key mtui does not model is not malformed: it gets no line at any depth,
+  the values beside it are still read, and `commit` sends it back as it
+  came, unless it is inside a list (`rounds`, `by_tool`) the client wrote
+  differently from what mtui read of TeReGen's, which replaces that list.
+  When mtui takes over a copy, each such part is a WARN line in the log and
+  the keys mtui does not model share a DEBUG line; a section that is not
+  JSON is a WARN line too, its parse error at DEBUG. On the
+  `local` copy these are the parts of the section as TeReGen last sent it
   (at the load, a refresh, a `commit` or a `report_statistics_sync` that
   stored something); with `--source server`, those of the copy read. It is
   never an error, it is listed after the other warnings, and a report

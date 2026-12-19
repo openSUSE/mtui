@@ -567,7 +567,9 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
              `tokens`: `model`, `harness`, `attribution`, `by_phase`, `by_activity`, `rounds`, \
              `by_tool`), into this session's copy for the template: a value written here wins \
              over an earlier one and over TeReGen's, part by part, and a part only TeReGen holds \
-             is kept. A part the report schema would refuse, one that cannot be read, a key mtui does not model, or a text \
+             is kept. A list (`rounds`, `by_tool`) is one part: one written here that differs \
+             from what mtui read of TeReGen's replaces that list on upload, so a key mtui does \
+             not model inside TeReGen's items is not sent back. A part the report schema would refuse, one that cannot be read, a key mtui does not model, or a text \
              holding a C0 control character (U+0000–U+001F) other than tab, newline and \
              carriage return is dropped and named in `dropped`; the call is refused only when nothing fits. mtui \
              adds the `waits.session_busy` and per-host `host_time` it measured; `tokens.by_tool` \
@@ -599,7 +601,10 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
              shown, and `waits.session_busy` is as last measured by report_statistics_write, \
              report_statistics_sync or `commit`. The reply is not input for \
              report_statistics_write: write only the parts the client owns, because a \
-             written-back `waits` or `host_time` replaces what mtui measures later. `served` \
+             written-back `waits` or `host_time` replaces what mtui measures later. A list \
+             (`rounds`, `by_tool`) written back with a change replaces TeReGen's list on \
+             upload, so the keys mtui does not model inside TeReGen's items, which this reply \
+             does not show, are not sent back. `served` \
              is whether TeReGen's schema was confirmed to serve the section; when false, \
              `statistics` is what mtui read of TeReGen's copy alone and `not_served` says so. \
              {DOCUMENT_NOTE} {TEMPLATE_NOTE}"

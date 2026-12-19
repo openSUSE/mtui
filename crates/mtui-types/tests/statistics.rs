@@ -713,6 +713,49 @@ fn read_refuses_a_malformed_value_beside_an_unmodelled_key() {
     );
 }
 
+/// The schema's `integer` accepts a whole number written as a float, which
+/// no `u64` reads, and its `string` a C0 control, so `read` names more than
+/// the schema refuses. Mutations caught: such a list read, not named, or
+/// named as an unmodelled key, and a `harness` holding ESC kept or not named.
+#[test]
+fn read_names_values_the_schema_accepts() {
+    let section = json!({
+        "time": {"rounds": [{"kind": "refute", "n": 2.0}]},
+        "tokens": {
+            "harness": "a\u{1b}b",
+            "rounds": [{"kind": "refute", "n": 1e3, "counts": {}}],
+            "by_tool": [{"tool": "x", "calls": 1e30}],
+        },
+    });
+    let mut document: Value = serde_json::from_str(MAXIMAL).unwrap();
+    document["statistics"] = section.clone();
+    assert_eq!(validate_against_schema(&document), Ok(()));
+
+    let (read, dropped) = Statistics::read(section);
+
+    assert_eq!(serde_json::to_value(&read).unwrap(), json!({"tokens": {}}));
+    let unreadable = |pointer: &str| Dropped {
+        pointer: pointer.to_owned(),
+        kind: DroppedKind::Refused,
+        reason: "not a value this model reads".to_owned(),
+    };
+    assert_eq!(
+        dropped,
+        [
+            unreadable("/statistics/time/rounds"),
+            unreadable("/statistics/tokens/by_tool"),
+            unreadable("/statistics/tokens/rounds"),
+            Dropped {
+                pointer: "/statistics/tokens/harness".to_owned(),
+                kind: DroppedKind::Refused,
+                reason: "holds a C0 control character (U+0000–U+001F) other than tab, newline \
+                         and carriage return"
+                    .to_owned(),
+            },
+        ]
+    );
+}
+
 /// An upload writes into the section as it came, so a key the model lacks
 /// goes back at every depth, beside a value written next to it and inside a
 /// list left alone. Mutations caught: an object holding a changed value

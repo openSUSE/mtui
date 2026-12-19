@@ -7,14 +7,15 @@
 //! [`Statistics::read`] first sets aside every key the model lacks, at any
 //! depth, naming each as unmodelled, then reads each part of `time` and
 //! `tokens` on its own, so one that fails to deserialise is dropped alone.
-//! Deserialising refuses a part when a round's `n` is not a
-//! non-negative integer, a token count is not one, `attribution` is not
-//! `exact` or `inferred`, a number is not finite, or `model` is neither a
-//! string nor a list of strings. Any
-//! string parses as a name, timestamp, host key or text, and any finite number
-//! as seconds. A `null` is dropped and named. [`Statistics::fit`] only sees a
-//! section that parsed, and removes from it whatever the schema would refuse,
-//! a round with `n` of 0 included.
+//! Deserialising refuses a part when a round's `n` is not a non-negative
+//! integer, a token count is not one, `attribution` is not `exact` or
+//! `inferred`, a number is not finite, or `model` is neither a string nor a
+//! list of strings. A count that is no `u64` (`2.0`, `1e30`) is refused
+//! though the schema's `integer` accepts it. Any string parses as a name,
+//! timestamp, host key or text, and any finite number as seconds. A `null` is
+//! dropped and named. [`Statistics::fit`] only sees a section that parsed,
+//! and removes from it whatever the schema would refuse, a round with `n` of
+//! 0 included.
 //!
 //! What the typed model refuses is only left out of mtui's own reading: an
 //! upload writes mtui's parts into the server's section with
@@ -464,7 +465,7 @@ fn strip_unmodelled(
 pub enum DroppedKind {
     /// Its key is one the model lacks; the value was not judged.
     Unmodelled,
-    /// Its value is one the model or the schema refuses.
+    /// Its value was judged and left out.
     Refused,
 }
 

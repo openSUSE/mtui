@@ -158,8 +158,8 @@ pub enum FindingCode {
     /// [`ControlCharacter`](Self::ControlCharacter) in pipeline-owned text,
     /// which no mtui write can change.
     PipelineControlCharacter,
-    /// A value of the `statistics` section the schema refuses, or the whole
-    /// section when it cannot be read; never a key the model lacks.
+    /// A part of the `statistics` section mtui left out of its reading, or
+    /// the whole section when it is not JSON; never a key the model lacks.
     StatisticsMalformed,
 }
 

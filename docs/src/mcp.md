@@ -1471,10 +1471,15 @@ and nothing is written there.
   `testing` or `testing.openqa` is kept in the document and checked like
   its section, while any other unknown key, which `commit` grafts back as
   TeReGen served it, is not checked) and `statistics-malformed` (one per
-  value of the `statistics` section the report schema refuses, with its
-  pointer and the reason, or one for a section that is not JSON mtui can
-  read; a key mtui does not model is not malformed and gets no line,
-  whatever its depth, and the values beside it are still read; the `local`
+  part of the `statistics` section mtui leaves out of what it reads, other
+  than a key it does not model, with its pointer and the reason, or one for
+  a section that is not JSON mtui can read; a part the report schema accepts
+  can be among them, such as a list holding a count written as a float
+  (`2.0`) or too large (`1e30`), or a `harness` holding an escape character;
+  `commit` sends such a part back as it came, unless a part the client wrote
+  or mtui measured replaces it; a key mtui does not model is not malformed
+  and gets no line, whatever its depth, and the values beside it are still
+  read; the `local`
   copy's are those of the section as TeReGen last sent it, at the load, a
   refresh, a `commit` or a `report_statistics_sync` that stored something,
   so `commit`'s count is of the copy held before its upload; never an
@@ -2729,8 +2734,9 @@ edit and is not saved to disk.
   mtui's.
 - **On upload:** `commit` writes mtui's parts into TeReGen's section; every
   other part of it, keys mtui does not model included, goes back as it came.
-  A list the client writes is replaced whole, so a key mtui does not model
-  inside one of its items is not sent back.
+  A list the client wrote differently from what mtui read of TeReGen's
+  replaces that list, so a key mtui does not model inside one of TeReGen's
+  items is not sent back.
   A section mtui cannot read goes back unchanged without mtui's parts, and
   `commit` says so. A statistics part TeReGen refuses with a 422 is not
   stored: the document is stored with TeReGen's own section and `commit`
@@ -2752,8 +2758,9 @@ request; a `commit` refused for schema drift sends none of it.
   does not measure it again.
 - **Not input for a write:** pass `report_statistics_write` only the parts
   the client owns, because a written-back `waits` or `host_time` replaces
-  what mtui measures later, and a written-back list replaces TeReGen's,
-  keys mtui does not model in its items included.
+  what mtui measures later, and a list written back with a change replaces
+  TeReGen's list, so the keys mtui does not model inside TeReGen's items,
+  which the reply does not show, are not sent back.
 - **Not served:** `served` is false, `statistics` is what mtui read of
   TeReGen's copy alone, and `not_served` says so.
 

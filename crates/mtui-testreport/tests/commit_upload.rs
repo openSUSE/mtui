@@ -12,7 +12,7 @@ use mtui_testreport::{
     upload_current,
 };
 use mtui_types::report_document::ReportDocument;
-use mtui_types::report_document::statistics::Statistics;
+use mtui_types::report_document::statistics::{Dropped, DroppedKind, Statistics};
 use std::str::FromStr;
 use wiremock::matchers::{body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -619,6 +619,90 @@ async fn an_unserved_commit_sends_the_server_section_back_as_it_came() {
     assert_eq!(sent_documents(&server).await[0]["statistics"], section);
 }
 
+/// A list the client writes differently replaces the server's list, one of as
+/// many items included. Mutation caught: a written list merged item by item into
+/// the server's, which keeps a key mtui does not model (`note`).
+#[tokio::test]
+async fn a_written_statistics_list_replaces_the_server_s_whole() {
+    let server = MockServer::start().await;
+    let (_dir, store_file) = store_path();
+    mount_auth_success(&server).await;
+    mount_document_put(&server).await;
+    let mut base = base_with_statistics(Some(serde_json::json!({
+        "time": {"rounds": [{"kind": "refute", "n": 1, "note": "x"}]},
+        "tokens": {
+            "rounds": [{"kind": "refute", "n": 1, "counts": {"input": 1}, "note": "x"}],
+            "by_tool": [{"tool": "run", "calls": 1, "note": "x"}],
+        },
+    })));
+    base.statistics_served = true;
+    let written = serde_json::json!({
+        "time": {"rounds": [{"kind": "refute", "n": 2}]},
+        "tokens": {
+            "rounds": [{"kind": "refute", "n": 1, "counts": {"input": 2}}],
+            "by_tool": [{"tool": "run", "calls": 2}],
+        },
+    });
+    base.statistics_local = Some(statistics(written.clone()));
+
+    let report = upload_current(&mut base, &client(&server, store_file), vec![])
+        .await
+        .unwrap();
+
+    assert_eq!(report.statistics, StatisticsOutcome::Sent);
+    assert_eq!(sent_documents(&server).await[0]["statistics"], written);
+}
+
+/// A whole number written as a float fits the schema's `integer` and no
+/// `u64`: its list is named as one mtui cannot read and goes back as it came
+/// on an upload that writes another part. Mutations caught: the list not
+/// named, named as an unmodelled key, or rebuilt from mtui's reading.
+#[tokio::test]
+async fn an_integral_float_is_named_as_unreadable_and_goes_back_unchanged() {
+    let server = MockServer::start().await;
+    let (_dir, store_file) = store_path();
+    mount_auth_success(&server).await;
+    mount_document_put(&server).await;
+    let section = serde_json::json!({
+        "time": {"wall": {"total": 9}, "rounds": [{"kind": "refute", "n": 2.0}]},
+        "tokens": {"by_tool": [{"tool": "x", "calls": 1e30}]},
+    });
+    let mut base = base_with_statistics(Some(section.clone()));
+    assert_eq!(
+        base.statistics,
+        Some(statistics(
+            serde_json::json!({"time": {"wall": {"total": 9}}})
+        ))
+    );
+    let unreadable = |pointer: &str| Dropped {
+        pointer: pointer.to_owned(),
+        kind: DroppedKind::Refused,
+        reason: "not a value this model reads".to_owned(),
+    };
+    assert_eq!(
+        base.statistics_dropped,
+        [
+            unreadable("/statistics/time/rounds"),
+            unreadable("/statistics/tokens/by_tool"),
+        ]
+    );
+    base.statistics_served = true;
+    base.statistics_local = Some(statistics(
+        serde_json::json!({"time": {"wall": {"total": 5}}}),
+    ));
+
+    let report = upload_current(&mut base, &client(&server, store_file), vec![])
+        .await
+        .unwrap();
+
+    assert_eq!(report.statistics, StatisticsOutcome::Sent);
+    let mut expected = section;
+    expected["time"]["wall"]["total"] = serde_json::json!(5.0);
+    let sent = &sent_documents(&server).await[0]["statistics"];
+    assert_eq!(*sent, expected);
+    assert!(sent["time"]["rounds"][0]["n"].is_f64(), "{sent}");
+}
+
 /// Mutation caught: statistics sent to a server whose schema would refuse
 /// the whole document for them.
 #[tokio::test]
@@ -914,8 +998,9 @@ async fn sync_refuses_a_section_it_cannot_write_into() {
 /// Sync writes onto TeReGen's current copy, not the loaded one, and adopts the
 /// result only onto the copy it was written over. Mutations caught: the
 /// loaded document sent (`comment`), the server's section not kept
-/// (`active`), the write not conditional on the fetched `ETag`, and adopting
-/// onto a stale loaded copy.
+/// (`active`), the write not conditional on the fetched `ETag`, adopting
+/// onto a stale loaded copy, and the part left out of the merged section
+/// (`waiting`) not logged.
 #[tokio::test]
 async fn sync_writes_the_section_onto_the_current_copy_only() {
     let server = MockServer::start().await;
@@ -943,13 +1028,27 @@ async fn sync_writes_the_section_onto_the_current_copy_only() {
         )
         .mount(&server)
         .await;
-    let local = statistics(serde_json::json!({"time": {"wall": {"total": 5}}}));
+    let local = statistics(serde_json::json!({"time": {"wall": {"total": 5, "waiting": -1}}}));
 
-    let synced = sync_statistics(&client(&server, store_file), RRID, local)
-        .await
-        .unwrap()
-        .expect("a section to write");
+    let mut synced = None;
+    let log = crate::log_capture::capture_events_async(async {
+        synced = sync_statistics(&client(&server, store_file), RRID, local)
+            .await
+            .unwrap();
+    })
+    .await;
+    let synced = synced.expect("a section to write");
 
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.starts_with(" message=statistics:"))
+            .collect::<Vec<_>>(),
+        [
+            " message=statistics: left out a part of the merged section \
+          pointer=/statistics/time/wall/waiting \
+          reason=not a finite, non-negative number of seconds"
+        ]
+    );
     let sent = sent_documents(&server).await;
     assert_eq!(sent[0]["comment"], serde_json::json!("stored"));
     assert_eq!(
