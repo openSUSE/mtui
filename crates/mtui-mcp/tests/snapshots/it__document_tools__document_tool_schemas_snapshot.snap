@@ -82,6 +82,10 @@ expression: pretty
           ],
           "type": "string"
         },
+        "takeover": {
+          "description": "With `writer`: the holder's tag to replace; refused when a third writer holds the template, ignored when nobody does.",
+          "type": "string"
+        },
         "template": {
           "description": "RRID of a loaded template to target (required when >1 loaded).",
           "type": "string"
@@ -99,6 +103,10 @@ expression: pretty
             }
           ],
           "description": "The section's new JSON value, shaped as report_section_read returns it."
+        },
+        "writer": {
+          "description": "Tag naming this client as the template's writer, 1 to 64 ASCII letters, digits or `._:@-`: from then on a write with another tag, or none, is refused.",
+          "type": "string"
         }
       },
       "required": [
@@ -127,8 +135,16 @@ expression: pretty
           ],
           "type": "string"
         },
+        "takeover": {
+          "description": "With `writer`: the holder's tag to replace; refused when a third writer holds the template, ignored when nobody does.",
+          "type": "string"
+        },
         "template": {
           "description": "RRID of a loaded template to target (required when >1 loaded).",
+          "type": "string"
+        },
+        "writer": {
+          "description": "Tag naming this client as the template's writer, 1 to 64 ASCII letters, digits or `._:@-`: from then on a write with another tag, or none, is refused.",
           "type": "string"
         }
       },
@@ -153,6 +169,10 @@ expression: pretty
           "description": "RFC 6901 pointer of the field, such as `/testing/regression/comment`.",
           "type": "string"
         },
+        "takeover": {
+          "description": "With `writer`: the holder's tag to replace; refused when a third writer holds the template, ignored when nobody does.",
+          "type": "string"
+        },
         "template": {
           "description": "RRID of a loaded template to target (required when >1 loaded).",
           "type": "string"
@@ -167,6 +187,10 @@ expression: pretty
             }
           ],
           "description": "The field's new value. `null` clears it but is not in this schema: from the schema, clear a nested field with report_section_write, `/verdict` or `/comment` with report_section_clear."
+        },
+        "writer": {
+          "description": "Tag naming this client as the template's writer, 1 to 64 ASCII letters, digits or `._:@-`: from then on a write with another tag, or none, is refused.",
+          "type": "string"
         }
       },
       "required": [
@@ -257,8 +281,16 @@ expression: pretty
           "description": "RFC 6901 pointer of a text field, such as `/testing/regression/comment`.",
           "type": "string"
         },
+        "takeover": {
+          "description": "With `writer`: the holder's tag to replace; refused when a third writer holds the template, ignored when nobody does.",
+          "type": "string"
+        },
         "template": {
           "description": "RRID of a loaded template to target (required when >1 loaded).",
+          "type": "string"
+        },
+        "writer": {
+          "description": "Tag naming this client as the template's writer, 1 to 64 ASCII letters, digits or `._:@-`: from then on a write with another tag, or none, is refused.",
           "type": "string"
         }
       },
@@ -312,6 +344,10 @@ expression: pretty
           "description": "Key of an existing issue, such as `bsc#1234567`.",
           "type": "string"
         },
+        "takeover": {
+          "description": "With `writer`: the holder's tag to replace; refused when a third writer holds the template, ignored when nobody does.",
+          "type": "string"
+        },
         "template": {
           "description": "RRID of a loaded template to target (required when >1 loaded).",
           "type": "string"
@@ -319,6 +355,10 @@ expression: pretty
         "value": {
           "description": "The issue's new JSON value, shaped as report_issue_read returns it.",
           "type": "object"
+        },
+        "writer": {
+          "description": "Tag naming this client as the template's writer, 1 to 64 ASCII letters, digits or `._:@-`: from then on a write with another tag, or none, is refused.",
+          "type": "string"
         }
       },
       "required": [
@@ -347,12 +387,20 @@ expression: pretty
           "description": "Bug key such as `bsc#1234567` (bsc, bnc, boo, jsc or ijsc).",
           "type": "string"
         },
+        "takeover": {
+          "description": "With `writer`: the holder's tag to replace; refused when a third writer holds the template, ignored when nobody does.",
+          "type": "string"
+        },
         "template": {
           "description": "RRID of a loaded template to target (required when >1 loaded).",
           "type": "string"
         },
         "title": {
           "description": "Bug summary.",
+          "type": "string"
+        },
+        "writer": {
+          "description": "Tag naming this client as the template's writer, 1 to 64 ASCII letters, digits or `._:@-`: from then on a write with another tag, or none, is refused.",
           "type": "string"
         }
       },
@@ -378,8 +426,16 @@ expression: pretty
           "description": "Key of a tester-filed bug, such as `bsc#1234567`.",
           "type": "string"
         },
+        "takeover": {
+          "description": "With `writer`: the holder's tag to replace; refused when a third writer holds the template, ignored when nobody does.",
+          "type": "string"
+        },
         "template": {
           "description": "RRID of a loaded template to target (required when >1 loaded).",
+          "type": "string"
+        },
+        "writer": {
+          "description": "Tag naming this client as the template's writer, 1 to 64 ASCII letters, digits or `._:@-`: from then on a write with another tag, or none, is refused.",
           "type": "string"
         }
       },

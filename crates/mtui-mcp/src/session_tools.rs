@@ -16,6 +16,7 @@ use crate::provider::SessionRegistry;
 use crate::session::{JobState, McpCommandError, McpSession, SessionKind};
 use crate::tool_args::{opt_str, refuse, reject_unknown_for, schema};
 use crate::tools::ToolDescriptor;
+use crate::writers::WriterBoard;
 use mtui_core::{ReportAccess, Session};
 use mtui_types::sanitize::{QUOTE_LIMIT, one_line};
 
@@ -61,9 +62,11 @@ pub fn session_tool_descriptors() -> Vec<ToolDescriptor> {
                           handle), \
                           `transport`, `idle_timeout_s`, `idle_remaining_s` (null when nothing \
                           sweeps it), loaded `templates`, the `active` one, `reports`: every \
-                          loaded template's report document (`rrid`, `revision`, null without \
-                          a document, `dirty`, `busy`, true with `revision` and `dirty` null \
-                          while a running call holds the template), `jobs_running` \
+                          loaded template's report document (`rrid`; `revision`, null without \
+                          a document; `dirty`; `busy`, true with `revision` and `dirty` null \
+                          while a running call has the template locked; `writer`, the writer \
+                          tag that holds its report writes, or null when none does), \
+                          `jobs_running` \
                           and `locks`: every call holding or waiting on the session's registry \
                           gate, a template lock or the session itself (`tool`, `rrid`, `job`, \
                           `gate`, `state`, `started_ms`, `elapsed_s`), `waiting_exclusive`: \
@@ -253,7 +256,7 @@ async fn info(session: &Arc<McpSession>) -> Value {
         Ok(guard) => (
             json!(guard.templates.rrids()),
             json!(guard.templates.active_rrid()),
-            json!(report_rows(&guard)),
+            json!(report_rows(&guard, session.writers())),
         ),
         Err(_) => (Value::Null, Value::Null, Value::Null),
     };
@@ -275,10 +278,12 @@ async fn info(session: &Arc<McpSession>) -> Value {
 }
 
 /// One row per loaded template: its document's revision and dirty flag, or
-/// `busy` when a running call holds its entry. Never waits.
-fn report_rows(session: &Session) -> Vec<Value> {
+/// `busy` when a running call holds its entry, and its writer tag either
+/// way. Never waits.
+fn report_rows(session: &Session, writers: &WriterBoard) -> Vec<Value> {
     let rrids = session.templates.rrids();
     let rows = rrids.into_iter().filter_map(|rrid| {
+        let writer = writers.holder(&Arc::downgrade(&session.templates.handle(&rrid)?));
         // Read through the session: it holds its own guard on the active entry.
         let read = session.with_report(&rrid, |report| {
             let base = report.base();
@@ -288,9 +293,11 @@ fn report_rows(session: &Session) -> Vec<Value> {
         match read {
             Ok((revision, dirty)) => Some(json!({
                 "rrid": rrid, "revision": revision, "dirty": dirty, "busy": false,
+                "writer": writer,
             })),
             Err(ReportAccess::Busy) => Some(json!({
                 "rrid": rrid, "revision": null, "dirty": null, "busy": true,
+                "writer": writer,
             })),
             Err(ReportAccess::NotLoaded) => None,
         }
@@ -567,8 +574,8 @@ mod tests {
         assert_eq!(
             info["reports"],
             json!([
-                { "rrid": RRID_A, "revision": read_a["revision"], "dirty": false, "busy": false },
-                { "rrid": RRID_B, "revision": read_b["revision"], "dirty": false, "busy": false },
+                { "rrid": RRID_A, "revision": read_a["revision"], "dirty": false, "busy": false, "writer": null },
+                { "rrid": RRID_B, "revision": read_b["revision"], "dirty": false, "busy": false, "writer": null },
             ])
         );
         assert_eq!(info["templates"], json!([RRID_A, RRID_B]));
@@ -600,13 +607,14 @@ mod tests {
         );
     }
 
-    /// Kills: a row that waits for its entry, and a held entry reported as a
-    /// template without a document.
+    /// Kills: a row that waits for its entry, a held entry reported as a
+    /// template without a document, and a busy row that drops its writer.
     #[tokio::test]
     async fn info_marks_a_held_template_busy_without_waiting() {
         use mtui_types::fixtures::{MAINTENANCE_OBS, PI};
 
         let session = loaded(&[(RRID_A, Some(MAINTENANCE_OBS)), (RRID_B, Some(PI))]).await;
+        tagged_write(&session, RRID_B, "agent-b").await;
         let entry = {
             let mut guard = session.session().lock().await;
             guard.templates.set_active(RRID_A);
@@ -619,7 +627,7 @@ mod tests {
         assert!(info["reports"][0]["revision"].is_string(), "{info}");
         assert_eq!(
             info["reports"][1],
-            json!({ "rrid": RRID_B, "revision": null, "dirty": null, "busy": true })
+            json!({ "rrid": RRID_B, "revision": null, "dirty": null, "busy": true, "writer": "agent-b" })
         );
     }
 
@@ -630,7 +638,36 @@ mod tests {
         let info = info_at_once(&session).await;
         assert_eq!(
             info["reports"],
-            json!([{ "rrid": RRID_A, "revision": null, "dirty": false, "busy": false }])
+            json!([{ "rrid": RRID_A, "revision": null, "dirty": false, "busy": false, "writer": null }])
+        );
+    }
+
+    /// A report write on `rrid` under the writer tag `writer`.
+    async fn tagged_write(session: &McpSession, rrid: &str, writer: &str) {
+        let kwargs = json!({ "section": "verdict", "value": "PASSED", "writer": writer });
+        report_tool(session, "report_section_write", rrid, kwargs).await;
+    }
+
+    /// Kills: every row given one template's writer.
+    #[tokio::test]
+    async fn info_names_each_templates_writer() {
+        use mtui_types::fixtures::{MAINTENANCE_OBS, PI};
+
+        let session = loaded(&[(RRID_A, Some(MAINTENANCE_OBS)), (RRID_B, Some(PI))]).await;
+        tagged_write(&session, RRID_B, "agent-b").await;
+        let rows = info_at_once(&session).await["reports"].clone();
+        assert_eq!(
+            (&rows[0]["writer"], &rows[1]["writer"]),
+            (&Value::Null, &json!("agent-b")),
+            "{rows}"
+        );
+
+        tagged_write(&session, RRID_A, "agent-a").await;
+        let rows = info_at_once(&session).await["reports"].clone();
+        assert_eq!(
+            (&rows[0]["writer"], &rows[1]["writer"]),
+            (&json!("agent-a"), &json!("agent-b")),
+            "{rows}"
         );
     }
 

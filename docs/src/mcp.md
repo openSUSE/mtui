@@ -285,9 +285,12 @@ The three lifecycle tools are always part of the `core` profile.
   the `report_*` reads return it (`null` when the template has no document;
   see [`revision` and
   `if_revision`](#several-clients-on-one-report-revision-and-if_revision)),
-  `dirty` (whether the document holds uncommitted edits) and `busy`. A
+  `dirty` (whether the document holds uncommitted edits), `busy` and
+  `writer`, the [writer tag](#the-writer-tag-writer-and-takeover) holding
+  the template's report writes, or `null`. A
   template a running call holds is listed with `busy` `true` and `revision`
-  and `dirty` `null`, since reading them would mean waiting for that call.
+  and `dirty` `null`, since reading them would mean waiting for that call;
+  its `writer` is still shown.
   That call is one of the `locks` rows. `locks` lists every call
   holding or waiting on this session's registry gate, a template lock or the
   session itself, oldest first: its `tool`, `rrid` (`null` for a gate-only
@@ -2072,6 +2075,53 @@ stale without reading the report again.
   `revision`, nor does a `source: "uncommitted"` read: the token names the
   loaded document, not the saved copy that read returns.
 
+### The writer tag: `writer` and `takeover`
+
+`if_revision` stops a write made from a stale read; it does not say who is
+editing. The same seven write tools take an optional `writer`, a tag a
+client picks for itself, and `takeover`:
+
+- A write with `writer` to a template nobody holds takes the hold once it
+  has been applied. From then on only that tag writes the template's
+  document: a write with another tag, or with none, is refused with
+  ``template <rrid> is held by writer `<tag>`; nothing was written. To
+  replace that writer, repeat the write with your own `writer` and
+  `takeover="<tag>"` ``.
+- `takeover` names the holder being replaced and needs `writer`. The write
+  goes through when the holder is that tag, and `writer` holds the template
+  afterwards. It is refused, naming the holder, when a third tag holds the
+  template by then, so two clients cannot displace each other blindly. On a
+  template nobody holds, or one `writer` already holds, `takeover` changes
+  nothing and the write is treated as one with `writer` alone, so a repeated
+  takeover is safe.
+- The holder is checked first, under the template's lock, then
+  `if_revision`. Only an applied write takes or moves the hold: one refused
+  for its tag, a stale `if_revision`, its value or any other reason leaves
+  the holder as it was.
+- A tag is 1 to 64 ASCII letters, digits or `._:@-`; a string outside that
+  set is refused without being echoed.
+- Until some client sends `writer`, nothing changes: untagged writes go
+  through as before.
+- The hold lives in the MCP session, per template, and goes with the loaded
+  copy: it is dropped when that copy is unloaded (`unload`) or replaced, by
+  a `load_template` that reloads in full (`reload` or another forcing flag,
+  or a copy that changed on the server) or by `regenerate` once it has
+  reloaded. A `load_template` that only makes an unchanged template active
+  again keeps it, as does `checkout`. There is no release; hand over with
+  `takeover`. `session_info` shows each template's holder as `writer` under
+  `reports`.
+- The tag is self-declared and not a security boundary: any client can send
+  any tag or take over. It gates these seven write tools only.
+  `report_statistics_write` and `report_statistics_sync` write the
+  statistics beside the document and ignore it, as do `commit`, `export`
+  and the review commands; guard `commit` with `if_revision`. These change
+  a held template's document without the tag too: `openqa_overview` with
+  `export` writes its rows into it, `checkout` with `discard_authored`
+  replaces it with the server's copy and leaves the hold in place, and
+  `load_template` or `regenerate` with `discard_authored` drops the edits
+  along with the hold. `report_artifact_put` uploads a file beside the
+  document and ignores the tag.
+
 ### Quoting the command log
 
 `report_section_write`, `report_field_write`, `report_field_patch`
@@ -2298,6 +2348,8 @@ Replaces one tester section with `value`.
 - Optional `if_revision` refuses the write when the document changed since
   that read; the refusal names the current revision. A write that lands
   replies with the new `revision`.
+- Optional `writer` and `takeover`: see [The writer
+  tag](#the-writer-tag-writer-and-takeover).
 - Returns `{ "id", "section", "dirty": true, "size", "revision" }`.
 - To set one field without sending the rest of its section back, such as
   `testing.regression.comment` next to the check rows `export` wrote, use
@@ -2314,8 +2366,8 @@ lists it in `unfilled` again.
   A `null` inside one, such as `testing.regression.verdict`, is written with
   `report_section_write`.
 - Applied to local state like `report_section_write`: it marks the report
-  dirty, and `commit` uploads it. Takes `if_revision` like
-  `report_section_write`.
+  dirty, and `commit` uploads it. Takes `if_revision`, `writer` and
+  `takeover` like `report_section_write`.
 - Returns `{ "id", "section", "dirty": true, "size", "revision" }`.
 
 ### `report_field_write`
@@ -2361,8 +2413,8 @@ report_field_write pointer=/testing/install/checks/1/verdict value="PASSED"
   this way, as its `checks` come from `export`.
 - The changed section goes through the same validation as
   `report_section_write`, and the write likewise changes local state only and
-  marks the report dirty; `commit` uploads it. Takes `if_revision` like
-  `report_section_write`.
+  marks the report dirty; `commit` uploads it. Takes `if_revision`,
+  `writer` and `takeover` like `report_section_write`.
 - Returns `{ "id", "pointer", "section", "dirty": true, "revision" }`.
 
 ### `report_field_read` (read-only)
@@ -2455,8 +2507,8 @@ report_field_patch pointer=/testing/regression/comment old_text="n/a" new_text="
   opening or closing `new_text` gets a line of its own where the
   neighbouring text does not already end the line.
 - The field must be one `report_field_write` accepts, and the patched
-  document is validated the same way. Takes `if_revision` like
-  `report_section_write`, and the reply carries `revision`. The patched field
+  document is validated the same way. Takes `if_revision`, `writer` and
+  `takeover` like `report_section_write`, and the reply carries `revision`. The patched field
   is judged whole: one holding a C0 control other than tab, newline and
   carriage return is refused, even a control stored before, until a patch
   takes it out.
@@ -2491,8 +2543,8 @@ shrink. Validated and applied exactly like `report_section_write`. `value` is
 declared as an object; a string holding a JSON object is decoded. A
 tester-filed bug stays filed (`new: true`) when `value` leaves `new` out.
 
-- Parameters (required): `issue_id`, `value`. Plus optional `if_revision`
-  and `template`.
+- Parameters (required): `issue_id`, `value`. Plus optional `if_revision`,
+  `writer`, `takeover` and `template`.
 - Returns `{ "id", "issue_id", "dirty": true, "revision" }`.
 
 ### `report_new_issue_write`
@@ -2501,7 +2553,8 @@ Files a bug found while testing, or updates one already filed. teregen keeps
 such a bug as an issue with `new: true`, so it also shows in `report_issue_read`.
 
 - Parameters (required): `issue_id` (`bsc#…`, `bnc#…`, `boo#…`, `jsc#…` or
-  `ijsc#…`), `title`. Optional: `comment`, `if_revision`, `template`.
+  `ijsc#…`), `title`. Optional: `comment`, `if_revision`, `writer`, `takeover`,
+  `template`.
 - A new bug's id must be a bug number (no leading zero) after `bsc#`, `bnc#`
   or `boo#`, a Jira key such as `PED-1234` after `jsc#` or `ijsc#`; a
   placeholder such as `bsc#pending` or `bsc#0` is refused, naming it.
@@ -2515,8 +2568,8 @@ such a bug as an issue with `new: true`, so it also shows in `report_issue_read`
 
 Removes a bug filed with `report_new_issue_write`.
 
-- Parameters (required): `issue_id`. Plus optional `if_revision` and
-  `template`.
+- Parameters (required): `issue_id`. Plus optional `if_revision`, `writer`,
+  `takeover` and `template`.
 - A pipeline issue, or an id the report does not have, is refused.
 - Returns `{ "id", "issue_id", "dirty": true, "revision" }`.
 

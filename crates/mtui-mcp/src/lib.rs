@@ -62,6 +62,8 @@ pub mod tools;
 pub mod transfer_tools;
 #[cfg(feature = "mcp")]
 pub(crate) mod util;
+#[cfg(feature = "mcp")]
+pub(crate) mod writers;
 
 pub use args::{McpArgs, Transport};
 #[cfg(feature = "mcp")]
