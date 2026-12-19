@@ -462,6 +462,21 @@ expression: pretty
     "read_only": false
   },
   {
+    "description": "Read the parts mtui reads of the report's `statistics` section as `commit` would send it now: report_statistics_write's parts laid over what mtui measured, laid over TeReGen's copy. `statistics` is null when mtui has nothing to add and read nothing. Parts of TeReGen's section mtui does not model are sent back but not shown, and `waits.session_busy` is as last measured by report_statistics_write, report_statistics_sync or `commit`. The reply is not input for report_statistics_write: write only the parts the client owns, because a written-back `waits` or `host_time` replaces what mtui measures later. `served` is whether TeReGen's schema was confirmed to serve the section; when false, `statistics` is what mtui read of TeReGen's copy alone and `not_served` says so. Needs a loaded report document; without one it refuses (run load_template or regenerate). Pass `template=<rrid>` to target a specific loaded template; required when more than one is loaded.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "template": {
+          "description": "RRID of a loaded template to target (required when >1 loaded).",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "report_statistics_read",
+    "read_only": true
+  },
+  {
     "description": "Write each loaded template's statistics (report_statistics_write's, laid over what mtui measured) to TeReGen: every loaded template whose section TeReGen serves is written on each call, decided reports included. Each is written onto TeReGen's current copy, so uncommitted document edits are not sent, and parts of the section mtui does not model go back as TeReGen holds them. `results` names each template: `stored`, `nothing to send` (also when TeReGen's copy already holds it, which is not written again), or why it was refused; a refused template keeps its copy. `not_served` names the templates whose schema was not confirmed to serve the section; nothing is uploaded for them. A cancel stops the call before the next template; one already being written is finished. Refused when no report is loaded.",
     "input_schema": {
       "additionalProperties": false,
