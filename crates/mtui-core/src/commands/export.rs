@@ -13,9 +13,9 @@ use mtui_types::package::VersionCheck;
 use super::commit::document_check_line;
 use super::openqa_overview::{OverviewOpts, OverviewParams, fetch_overview};
 use super::support::{
-    OpenqaCtx, add_hosts_arg, minimal_report, named_hosts, pending_edits_guard, require_document,
-    require_update, select_hosts, selects_hosts, session_http, stale_hash_gate,
-    template_completion,
+    OpenqaCtx, add_hosts_arg, if_revision_arg, minimal_report, named_hosts, pending_edits_guard,
+    print_revision, require_document, require_update, revision_gate, select_hosts, selects_hosts,
+    session_http, single_revision_scope, stale_hash_gate, template_completion,
 };
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
@@ -59,6 +59,9 @@ use crate::session::Session;
 /// `--allow-stale` is given (`stale_hash_gate`). The guards are independent:
 /// `--force` only overrides [`DenyOverwrite`]; `--allow-unverified` and
 /// `--allow-stale` each waive one refusal.
+///
+/// With `--if-revision`, refuses before anything is written unless the loaded
+/// document still has that revision, and prints the revision the export left.
 pub struct Export;
 
 #[async_trait]
@@ -73,6 +76,10 @@ impl Command for Export {
 
     fn scope(&self) -> Scope {
         Scope::Fanout
+    }
+
+    fn invocation_scope(&self, args: &ArgMatches) -> Result<Scope, CommandError> {
+        single_revision_scope(args, self.scope())
     }
 
     /// Opts out of the driver's host-less skip: every workflow has openQA data to
@@ -109,12 +116,19 @@ impl Command for Export {
                          (load_template --force-continue); refused otherwise.",
                     ),
             )
+            .arg(if_revision_arg(
+                "Export only while the loaded document is the one this revision names (the \
+                 `revision` the MCP report_* tools return); nothing is written otherwise. \
+                 Acts on one template: refused with --all-templates. The revision the \
+                 document has after the export is printed.",
+            ))
     }
 
     async fn call(&self, session: &mut Session, args: &ArgMatches) -> CommandResult {
         stale_hash_gate(session, args.get_flag("allow_stale"))?;
 
         let rrid = require_update(session)?;
+        let revision_given = revision_gate(session, args, "nothing was written")?;
         pending_edits_guard(session, &rrid.to_string())?;
         let workflow = session.metadata().workflow();
         let force = args.get_flag("force");
@@ -158,10 +172,17 @@ impl Command for Export {
                     .to_owned(),
             };
             session.display.println(&line);
+            if revision_given {
+                print_revision(session);
+            }
             return Ok(());
         }
         self.export_document(session, workflow, force, rrid, manual_results)
-            .await
+            .await?;
+        if revision_given {
+            print_revision(session);
+        }
+        Ok(())
     }
 
     fn complete(&self, session: &Session, text: &str, _line: &str) -> Vec<String> {
@@ -1183,6 +1204,38 @@ mod tests {
         );
     }
 
+    /// A skipped export wrote nothing, and `--if-revision` still names the
+    /// revision. Mutations caught: the skip returning before the line, or
+    /// printing it without the flag.
+    #[tokio::test]
+    async fn a_skipped_export_still_prints_the_revision() {
+        for flagged in [true, false] {
+            let (mut session, buf, _dir, _server) = manual_export_fixture(&[]).await;
+            let read = session.metadata().base().document_revision().unwrap();
+            let read = read.unwrap();
+            let argv: &[&str] = if flagged {
+                &["--if-revision", &read]
+            } else {
+                &[]
+            };
+
+            Export
+                .call(&mut session, &matches(&Export, argv))
+                .await
+                .unwrap();
+
+            let out = buf.contents();
+            let lines: Vec<&str> = out.lines().collect();
+            assert!(lines[0].starts_with("skipped: "), "{out}");
+            let wants = if flagged {
+                vec![format!("document revision: {read}")]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(lines[1..], wants, "{flagged}: {out}");
+        }
+    }
+
     #[tokio::test]
     async fn manual_with_named_missing_host_still_fails_loudly() {
         // The host-less skip only applies when no `-t` is named.
@@ -1237,6 +1290,77 @@ mod tests {
                 && out.contains("updated"),
             "{out:?}"
         );
+    }
+
+    /// `--if-revision` naming another document writes nothing; the current
+    /// revision, and no flag at all, are the controls that prove the same
+    /// fixture has something to write. Mutations caught: the gate removed,
+    /// placed after the document is authored, or refusing every revision;
+    /// the new revision printed without the flag or before the write.
+    #[tokio::test]
+    async fn a_stale_revision_writes_nothing() {
+        let stale = "r000000000000";
+        for case in ["stale", "current", "none"] {
+            let (mut session, buf, _dir, _server) = manual_export_fixture(&["h1"]).await;
+            record_versions(&mut session, "h1");
+            let before = session.metadata().base().document.clone();
+            let read = session.metadata().base().document_revision().unwrap();
+            let read = read.unwrap();
+            let argv = match case {
+                "stale" => vec!["--if-revision", stale],
+                "current" => vec!["--if-revision", &read],
+                _ => Vec::new(),
+            };
+
+            let res = Export.call(&mut session, &matches(&Export, &argv)).await;
+
+            let out = buf.contents();
+            let base = session.metadata().base();
+            if case == "stale" {
+                assert_eq!(
+                    res.unwrap_err().to_string(),
+                    format!(
+                        "the report changed since you read it (revision {stale}, now {read}); \
+                         nothing was written. Read it again and retry with its revision"
+                    )
+                );
+                assert_eq!(base.document, before);
+                assert!(!base.document_dirty);
+                assert_eq!(out, "");
+            } else {
+                res.unwrap();
+                assert_ne!(base.document, before, "{case}");
+                assert!(base.document_dirty, "{case}");
+                let now = base.document_revision().unwrap().unwrap();
+                let after_document: Vec<&str> = out
+                    .lines()
+                    .skip_while(|l| !l.starts_with("document: "))
+                    .skip(1)
+                    .collect();
+                let wants = if case == "current" {
+                    vec![format!("document revision: {now}")]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(after_document, wants, "{case}: {out}");
+                assert_eq!(out.matches("document revision: ").count(), wants.len());
+            }
+        }
+    }
+
+    /// Mutation caught: relying on `check_revision`, which passes when no
+    /// document is loaded.
+    #[tokio::test]
+    async fn if_revision_without_a_document_is_refused() {
+        let (mut session, _buf, _dir, _server) = manual_export_fixture(&["h1"]).await;
+        record_versions(&mut session, "h1");
+        session.metadata_mut().base_mut().document = None;
+        let args = matches(&Export, &["--if-revision", "r000000000000"]);
+
+        let err = Export.call(&mut session, &args).await.unwrap_err();
+
+        assert!(matches!(err, CommandError::NoDocument), "{err:?}");
+        assert!(session.metadata().openqa().auto.is_none());
     }
 
     /// `testing.install.checks` as `"<refhost> <verdict>"`, in document order.

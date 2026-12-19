@@ -6,9 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 use mtui_datasources::teregen::{ArtifactStored, TeregenV2};
-use mtui_testreport::{
-    RevisionError, StatisticsOutcome, collect_artifacts, pack_oversized, upload_current,
-};
+use mtui_testreport::{StatisticsOutcome, collect_artifacts, pack_oversized, upload_current};
 use mtui_types::report_document::check::{Finding, FindingCode, Tally};
 use mtui_types::report_document::{ReportDocument, Req, Unmodelled, control, policy};
 
@@ -16,7 +14,8 @@ use super::apicall::teregen_v2_writer;
 use super::mirror::{self, MirrorRead, POLL_INTERVAL, PublishWait, WaitOutcome};
 use super::report_check::{ReportCheckError, local_findings};
 use super::support::{
-    complete_with_templates, one_line, pending_edits_guard, require_document, stale_hash_gate,
+    complete_with_templates, if_revision_arg, one_line, pending_edits_guard, require_document,
+    revision_gate, single_revision_scope, stale_hash_gate,
 };
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
@@ -47,6 +46,10 @@ impl Command for Commit {
         Scope::Explicit
     }
 
+    fn invocation_scope(&self, args: &ArgMatches) -> Result<Scope, CommandError> {
+        single_revision_scope(args, self.scope())
+    }
+
     fn configure(&self, cmd: clap::Command) -> clap::Command {
         cmd.arg(
             Arg::new("allow_stale")
@@ -57,15 +60,10 @@ impl Command for Commit {
                      (load_template --force-continue); refused otherwise.",
                 ),
         )
-        .arg(
-            Arg::new("if_revision")
-                .long("if-revision")
-                .value_name("REVISION")
-                .help(
-                    "Commit only while the document is the one this revision names (the \
-                     `revision` the MCP report_* tools return); nothing is uploaded otherwise.",
-                ),
-        )
+        .arg(if_revision_arg(
+            "Commit only while the document is the one this revision names (the `revision` \
+             the MCP report_* tools return); nothing is uploaded otherwise.",
+        ))
         .arg(
             Arg::new("wait_published")
                 .long("wait-published")
@@ -105,20 +103,7 @@ impl Command for Commit {
         stale_hash_gate(session, args.get_flag("allow_stale"))?;
 
         require_document(session)?;
-        if let Some(given) = args.get_one::<String>("if_revision") {
-            session
-                .metadata()
-                .base()
-                .check_revision(given)
-                .map_err(|e| match e {
-                    RevisionError::Mismatch(m) => CommandError::Other(format!(
-                        "{m}; nothing was uploaded. Read it again and retry with its revision"
-                    )),
-                    RevisionError::Unhashable(_) => {
-                        CommandError::Other(format!("{e}; nothing was uploaded"))
-                    }
-                })?;
-        }
+        revision_gate(session, args, "nothing was uploaded")?;
         let client = teregen_v2_writer(session)?;
         let wait = args.get_flag("wait_published").then(|| PublishWait {
             timeout: Duration::from_secs(

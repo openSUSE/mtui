@@ -25,7 +25,8 @@ use crate::command::{Command, Scope};
 use crate::commands::apicall::teregen_v2_writer;
 use crate::commands::commit::{RecordError, record_onto_document};
 use crate::commands::support::{
-    require_document, require_update, stale_hash_gate, template_completion,
+    if_revision_arg, print_revision, require_document, require_update, revision_gate,
+    single_revision_scope, stale_hash_gate, template_completion,
 };
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
@@ -264,6 +265,10 @@ async fn record_marker_document(
 }
 
 /// Requests review of the loaded update in Slack.
+///
+/// With `--if-revision`, refuses before anything is posted or uploaded unless
+/// the loaded document still has that revision, and prints the revision the
+/// recorded marker left.
 pub struct RequestReview;
 
 #[async_trait]
@@ -278,6 +283,10 @@ impl Command for RequestReview {
 
     fn scope(&self) -> Scope {
         Scope::Explicit
+    }
+
+    fn invocation_scope(&self, args: &ArgMatches) -> Result<Scope, CommandError> {
+        single_revision_scope(args, self.scope())
     }
 
     fn configure(&self, cmd: clap::Command) -> clap::Command {
@@ -315,6 +324,12 @@ impl Command for RequestReview {
                      (load_template --force-continue); refused otherwise.",
                 ),
         )
+        .arg(if_revision_arg(
+            "Request review only while the loaded document is the one this revision names \
+             (the `revision` the MCP report_* tools return); nothing is posted to Slack or \
+             uploaded otherwise. The revision the document has after the request was \
+             recorded onto it is printed.",
+        ))
     }
 
     fn complete(&self, session: &Session, text: &str, _line: &str) -> Vec<String> {
@@ -326,6 +341,7 @@ impl Command for RequestReview {
             "-w",
             "--watch",
             "--allow-stale",
+            "--if-revision",
         ]
         .iter()
         .filter(|f| f.starts_with(text))
@@ -340,6 +356,8 @@ impl Command for RequestReview {
         // Before the post, so a stale-loaded report is refused with nothing
         // in Slack.
         stale_hash_gate(session, args.get_flag("allow_stale"))?;
+        let revision_given =
+            revision_gate(session, args, "nothing was posted to Slack or uploaded")?;
         let slack = slack_client(session)?;
         let channel = resolve_channel(session, args)?;
 
@@ -391,6 +409,9 @@ impl Command for RequestReview {
             session
                 .display
                 .println("recorded the request on the report document and uploaded it");
+        }
+        if revision_given {
+            print_revision(session);
         }
 
         if !args.get_flag("watch") {
@@ -927,8 +948,8 @@ mod tests {
         use super::*;
         use crate::commands::testkit::NoOscrc;
         use crate::commands::testkit::teregen::{
-            document_put_body, minimal_document, mount_auth_success, set_bare_report_wd,
-            store_path, teregen_v2_client, write_oscrc,
+            EchoDocument, document_put_body, minimal_document, mount_auth_success,
+            set_bare_report_wd, store_path, teregen_v2_client, write_oscrc,
         };
 
         const ID: &str = "SUSE:Maintenance:1:2";
@@ -1073,6 +1094,23 @@ mod tests {
             posts: u64,
             puts: u64,
         ) -> (Session, MockServer, MockServer, tempfile::TempDir) {
+            let (mut session, _buf, slack, teregen, tmp) = world(posts, puts).await;
+            session.metadata_mut().base_mut().stale_hash_warning =
+                Some("template hash mismatch (stale checkout)".to_owned());
+            (session, slack, teregen, tmp)
+        }
+
+        /// [`stale_world`] without the stale hash, keeping its display buffer.
+        async fn world(
+            posts: u64,
+            puts: u64,
+        ) -> (
+            Session,
+            crate::commands::testkit::Buffer,
+            MockServer,
+            MockServer,
+            tempfile::TempDir,
+        ) {
             let slack = MockServer::start().await;
             mount(
                 &slack,
@@ -1092,23 +1130,19 @@ mod tests {
             mount_auth_success(&teregen).await;
             Mock::given(method("PUT"))
                 .and(wpath(format!("/reports/{ID}")))
-                .respond_with(
-                    ResponseTemplate::new(202)
-                        .set_body_string(serde_json::to_string(&minimal_document(ID)).unwrap()),
-                )
+                .respond_with(EchoDocument)
                 .expect(puts)
                 .mount(&teregen)
                 .await;
 
-            let (mut session, _buf) = slack_session(&slack);
+            let (mut session, buf) = slack_session(&slack);
             session.config.obs_api_url = teregen.uri();
             session.config.teregen_api_v2 = teregen.uri();
             let tmp = set_bare_report_wd(&mut session);
             let base = session.metadata_mut().base_mut();
             base.document = Some(minimal_document(ID));
             base.document_etag = Some("\"stale\"".to_owned());
-            base.stale_hash_warning = Some("template hash mismatch (stale checkout)".to_owned());
-            (session, slack, teregen, tmp)
+            (session, buf, slack, teregen, tmp)
         }
 
         #[tokio::test]
@@ -1129,6 +1163,24 @@ mod tests {
             teregen.verify().await;
         }
 
+        /// A stale-loaded template is refused as such even when the revision
+        /// is stale too. Mutation caught: the revision gate ahead of the
+        /// stale-hash gate.
+        #[tokio::test]
+        async fn a_stale_hash_outranks_a_stale_revision() {
+            let (mut session, slack, teregen, _tmp) = stale_world(0, 0).await;
+            let args = matches(&RequestReview, &["--if-revision", "r000000000000"]);
+
+            let err = RequestReview.call(&mut session, &args).await.unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::Other(m) if m.contains("--allow-stale")),
+                "{err:?}"
+            );
+            slack.verify().await;
+            teregen.verify().await;
+        }
+
         #[tokio::test]
         #[serial_test::serial(osc_config_env)]
         async fn allow_stale_posts_and_records_the_marker() {
@@ -1142,6 +1194,81 @@ mod tests {
             assert_eq!(session.metadata().base().slack_review, Some(marker()));
             slack.verify().await;
             teregen.verify().await;
+        }
+
+        /// `--if-revision` naming another document posts and uploads nothing;
+        /// the current revision, and no flag at all, are the controls that
+        /// prove the same fixture can do both. Mutations caught: the gate
+        /// removed, placed after the post, or refusing every revision; the
+        /// new revision printed without the flag, or before the marker is
+        /// recorded.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_stale_revision_posts_and_uploads_nothing() {
+            let stale = "r000000000000";
+            for case in ["stale", "current", "none"] {
+                let posts = u64::from(case != "stale");
+                let (mut session, buf, slack, teregen, _tmp) = world(posts, posts).await;
+                let dir = tempfile::tempdir().unwrap();
+                let read = session.metadata().base().document_revision().unwrap();
+                let read = read.unwrap();
+                let argv = match case {
+                    "stale" => vec!["--if-revision", stale],
+                    "current" => vec!["--if-revision", &read],
+                    _ => Vec::new(),
+                };
+
+                let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+                let res = RequestReview
+                    .call(&mut session, &matches(&RequestReview, &argv))
+                    .await;
+
+                let out = buf.contents();
+                let lines: Vec<&str> = out
+                    .lines()
+                    .filter(|l| l.starts_with("document revision: "))
+                    .collect();
+                let base = session.metadata().base();
+                if case == "stale" {
+                    assert_eq!(
+                        res.unwrap_err().to_string(),
+                        format!(
+                            "the report changed since you read it (revision {stale}, now \
+                             {read}); nothing was posted to Slack or uploaded. Read it again \
+                             and retry with its revision"
+                        )
+                    );
+                    assert_eq!(base.slack_review, None);
+                    assert_eq!(lines, Vec::<&str>::new(), "{out}");
+                } else {
+                    res.unwrap();
+                    assert_eq!(base.slack_review, Some(marker()), "{case}");
+                    let now = base.document_revision().unwrap().unwrap();
+                    assert_ne!(now, read, "{case}: premise, the record moved the revision");
+                    let wants = if case == "current" {
+                        vec![format!("document revision: {now}")]
+                    } else {
+                        Vec::new()
+                    };
+                    assert_eq!(lines, wants, "{case}: {out}");
+                }
+                slack.verify().await;
+                teregen.verify().await;
+            }
+        }
+
+        /// Mutation caught: relying on `check_revision`, which passes when no
+        /// document is loaded.
+        #[tokio::test]
+        async fn if_revision_without_a_document_posts_nothing() {
+            let slack = MockServer::start().await;
+            let (mut session, _buf) = slack_session(&slack);
+            let args = matches(&RequestReview, &["--if-revision", "r000000000000"]);
+
+            let err = RequestReview.call(&mut session, &args).await.unwrap_err();
+
+            assert!(matches!(err, CommandError::NoDocument), "{err:?}");
+            assert!(slack.received_requests().await.unwrap().is_empty());
         }
 
         #[test]

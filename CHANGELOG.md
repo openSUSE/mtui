@@ -36,6 +36,24 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   binaries some product composes are named: a `note:` line in `review_state`
   and `updates --live` (for `updates --live` also in `notes` with `--json`),
   a suffix on the `Composed` row. The text summary ignores architectures.
+- `approve`, `reject`, `request_review` and `export` take `--if-revision
+  REVISION`, as `commit` does: when the loaded document is no longer the one
+  that revision names, or no document is loaded, the command is refused
+  before anything is uploaded, posted or written (`…; nothing was uploaded or
+  posted`, `…; nothing was posted to Slack or uploaded`, `…; nothing was
+  written`). A revision names one template's document, so `--if-revision`
+  with `--all-templates` is refused, by `commit` too, and `export
+  --if-revision` never fans out: in the REPL it writes the active template
+  only, and over MCP with several templates loaded it needs `template`.
+  Given the flag, each of the four also prints the revision the document
+  then has, as `document revision: <revision>`: `export` after it wrote or
+  skipped, `request_review` after the marker is recorded, `approve` and
+  `reject` after their records and before the backend post, and also when a
+  record, a cancel or the post then fails, so a failed run still shows the
+  revision a stored reviewer or override reason left. Output without the
+  flag is unchanged. **MCP schema note:**
+  `approve`, `reject`, `request_review` and `export` gain an optional
+  `if_revision`.
 - MCP: `report_statistics_write` merges a client's parts of the report's
   `statistics` section into this session's copy for a loaded template, part
   by part over TeReGen's, dropping and naming each part the schema refuses

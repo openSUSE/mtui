@@ -1328,6 +1328,109 @@ mod tests {
         assert_eq!(err.stderr, "unknown argument(s): wait_published");
     }
 
+    /// Mutations caught: the argument dropped from one of the commands, or
+    /// made required.
+    #[test]
+    fn the_publishing_tools_take_an_optional_if_revision() {
+        let tools = build_tools(&register_all());
+        for name in ["approve", "reject", "request_review", "export"] {
+            let props = prop_names(&tools, name);
+            assert!(
+                props.contains(&"if_revision".to_owned()),
+                "{name}: {props:?}"
+            );
+            let required = descriptor(&tools, name).input_schema.get("required");
+            assert!(
+                !required
+                    .and_then(Value::as_array)
+                    .is_some_and(|r| r.contains(&json!("if_revision"))),
+                "{name}: {required:?}"
+            );
+        }
+    }
+
+    /// The serialised document and dirty flag of the report under `rrid`.
+    async fn document_state(session: &McpSession, rrid: &str) -> (String, bool) {
+        let guard = session.session().lock().await;
+        guard
+            .with_report(rrid, |r| {
+                let base = r.base();
+                (
+                    serde_json::to_string(&base.document).unwrap(),
+                    base.document_dirty,
+                )
+            })
+            .expect("report reachable")
+    }
+
+    /// `export` given the revision of a read another write has since
+    /// overtaken is refused through the tool route, and writes nothing.
+    /// Mutation caught: `if_revision` dropped between kwargs and argv.
+    #[tokio::test]
+    async fn export_refuses_the_revision_of_an_overtaken_read() {
+        use mtui_testreport::TestReport as _;
+
+        let rrid = "SUSE:Maintenance:1:1";
+        let mut config = Config::default();
+        // An export that got past the gate must not reach a real service.
+        config.qem_dashboard_api = "http://127.0.0.1:9/api".to_owned();
+        config.openqa_instance = "http://127.0.0.1:9".to_owned();
+        config.reports_url = "http://127.0.0.1:9/testreports".to_owned();
+        let registry = Arc::new(register_all());
+        let routes = tool_routes(&registry);
+        let session = McpSession::new(config);
+        {
+            let mut guard = session.session().lock().await;
+            let mut report = mtui_testreport::ObsReport::new(guard.config.clone());
+            report.base_mut().rrid = mtui_types::RequestReviewID::parse(rrid).ok();
+            report.base_mut().document = mtui_types::fixtures::MAINTENANCE_OBS.parse().ok();
+            guard.templates.add(Box::new(report));
+            guard.templates.set_active(rrid);
+        }
+        let document_tool = async |name: &str, kwargs: Value| {
+            crate::document_tools::dispatch_document_tool(
+                &session,
+                name,
+                kwargs.as_object().unwrap(),
+                None,
+            )
+            .await
+            .unwrap()
+        };
+        let read = document_tool("report_sections", json!({})).await["revision"].clone();
+        let wrote = document_tool(
+            "report_field_write",
+            json!({"pointer": "/review/source/comment", "value": "one"}),
+        )
+        .await;
+        let now = wrote["revision"].as_str().unwrap();
+        let before = document_state(&session, rrid).await;
+
+        let err = completed(
+            dispatch_tool(
+                &registry,
+                &session,
+                routes.get("export").expect("export route"),
+                json!({ "if_revision": read }).as_object().unwrap(),
+                None,
+                None,
+            )
+            .await
+            .outcome,
+        )
+        .expect_err("refused");
+
+        assert_eq!(
+            err.stderr,
+            format!(
+                "the report changed since you read it (revision {}, now {now}); nothing was \
+                 written. Read it again and retry with its revision",
+                read.as_str().unwrap()
+            )
+        );
+        assert_eq!(document_state(&session, rrid).await, before);
+    }
+
     #[tokio::test]
     async fn dispatch_refuses_unknown_property_instead_of_dropping_it() {
         // Silently discarding it would run `config show` with no filter.
