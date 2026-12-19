@@ -78,8 +78,8 @@ impl fmt::Display for Binaries {
 /// Binaries one update's route shows.
 pub(crate) const MAX_BINARIES: usize = 20;
 
-/// Binaries the routes of one call show between them, so that a `--json`
-/// reply over many updates stays under the MCP output cap.
+/// Binaries the routes of one call show between them, however many updates
+/// it names.
 pub(crate) const CALL_BINARIES: usize = 40;
 
 /// Groups, and media, one answer lists.
@@ -769,6 +769,33 @@ mod tests {
         );
     }
 
+    /// --binary names the binaries whatever the template: a current
+    /// document's names are not routed beside or instead of them.
+    #[tokio::test]
+    async fn given_binaries_outrank_the_documents() {
+        for (commit, template) in [(HEAD, "current"), ("feedface", "stale")] {
+            let server = MockServer::start().await;
+            mount_pull(&server, "slfo-1.2").await;
+            mount_document(&server, commit, &["crmsh"]).await;
+            mount_products(&server).await;
+            let (mut session, buf) = session_for(&server);
+            run(&mut session, &[SLFO, "--binary", "openssl-3", "--json"])
+                .await
+                .unwrap();
+            let out = json_out(&buf);
+            assert_eq!(out["rows"][0]["template"]["status"], template, "{out}");
+            let route = &out["rows"][0]["route"];
+            assert_eq!(route["from"], "given", "{template}: {route}");
+            let named: Vec<&str> = route["binaries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| b["binary"].as_str().unwrap())
+                .collect();
+            assert_eq!(named, ["openssl-3"], "{template}");
+        }
+    }
+
     /// A stale document's binaries may not be the head's: unknown, and no
     /// composer file is read.
     #[tokio::test]
@@ -957,10 +984,10 @@ mod tests {
     /// clean line each, and the binary is still looked up as it came.
     #[tokio::test]
     async fn names_from_the_server_and_the_document_are_cleaned() {
-        // An OSC 52 clipboard write, U+202E, U+2028 and a forged route line,
-        // as YAML and as JSON escapes.
-        let yaml = r"\e]52;c;x\a\u202E\u2028\nroute: forged";
-        let json_escaped = r"\u001b]52;c;x\u0007\u202e\u2028\nroute: forged";
+        // An OSC 52 clipboard write, U+009B, U+202E, U+2028 and a forged route
+        // line, as YAML and as JSON escapes.
+        let yaml = r"\e]52;c;x\a\u009B\u202E\u2028\nroute: forged";
+        let json_escaped = r"\u001b]52;c;x\u0007\u009b\u202e\u2028\nroute: forged";
         let groups = format!("OUTPUT: []\n\"g{yaml}\": [plain]\n");
         let compose = format!(
             "flavors:\n  f:\n    architectures: [x86_64]\n    \
@@ -999,7 +1026,7 @@ mod tests {
             ],
             "{text}"
         );
-        let unsafe_chars = ['\u{1b}', '\u{7}', '\u{202e}', '\u{2028}'];
+        let unsafe_chars = ['\u{1b}', '\u{7}', '\u{9b}', '\u{202e}', '\u{2028}'];
         assert!(!text.contains(unsafe_chars), "{text:?}");
 
         run(&mut session, &[SLFO, "--route", "--json"])
@@ -1020,6 +1047,137 @@ mod tests {
                     {"product": "products/SLES#16.0", "class": "composed",
                      "groups": ["g  route: forged"], "media": medium}]},
             ])
+        );
+
+        // A package set's name reaches the failure and the route's reason.
+        let broken =
+            format!("architectures: [x86_64]\npackagesets:\n- name: main\n  add: [\"s{yaml}\"]\n");
+        serve_required(&server, SL_MICRO, &compose_only("{}", &broken)).await;
+        session
+            .config
+            .composer_products
+            .insert("1.2".to_owned(), products(&["products/SL-Micro#6.2"]));
+        let reason = "products/SL-Micro#6.2: 000productcompose/default.productcompose: package \
+                      set s  route: forged does not exist";
+        let done = buf.contents().len();
+        run(&mut session, &[SLFO, "--route"]).await.unwrap_err();
+        let text = buf.contents()[done..].to_owned();
+        let named: Vec<&str> = text.lines().filter(|l| l.contains("forged")).collect();
+        assert_eq!(
+            named,
+            [
+                format!("route: {SLFO}: unknown: {reason}"),
+                format!("  {SLFO}: composer: {reason}"),
+            ],
+            "{text}"
+        );
+        assert!(!text.contains(unsafe_chars), "{text:?}");
+
+        let done = buf.contents().len();
+        run(&mut session, &[SLFO, "--route", "--json"])
+            .await
+            .unwrap_err();
+        let raw = &buf.contents()[done..];
+        assert!(!raw.contains(unsafe_chars), "{raw:?}");
+        for escaped in ["\\u001b", "\\u0007", "\\nroute"] {
+            assert!(!raw.contains(escaped), "{escaped}: {raw}");
+        }
+        let out: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            out["rows"][0]["route"],
+            json!({"status": "unknown", "reason": reason})
+        );
+        assert_eq!(
+            out["failed"],
+            json!([{"update": SLFO, "source": "composer", "reason": reason}])
+        );
+    }
+
+    /// A name past the limit is looked up whole and shown cut and marked, as
+    /// is a failure's and an unknown route's reason.
+    #[tokio::test]
+    async fn a_long_name_is_cut_at_the_limit() {
+        use mtui_types::sanitize::TRUNCATION_MARK;
+        let cut = |text: &str| {
+            let kept: String = text.chars().take(super::TEXT_LIMIT).collect();
+            format!("{kept}{TRUNCATION_MARK}")
+        };
+        let [g, m, b, s] = ["g", "M", "b", "s"].map(|c| c.repeat(400));
+        let groups = format!("OUTPUT: []\n{g}: [{b}]\n");
+        let compose = format!(
+            "flavors:\n  f:\n    architectures: [x86_64]\n    \
+             product_directory_name: {m}\npackagesets:\n- name: main\n  packages: [{b}]\n"
+        );
+        let server = MockServer::start().await;
+        mount_pull(&server, "slfo-1.2").await;
+        mount_document(&server, HEAD, &[&b]).await;
+        mount_product(
+            &server,
+            "products/SLES",
+            "16.0",
+            &compose_only(&groups, &compose),
+        )
+        .await;
+        let (mut session, buf) = session_for(&server);
+        session
+            .config
+            .composer_products
+            .insert("1.2".to_owned(), products(&["products/SLES#16.0"]));
+
+        run(&mut session, &[SLFO, "--route", "--json"])
+            .await
+            .unwrap();
+        assert_eq!(
+            json_out(&buf)["rows"][0]["route"]["binaries"],
+            json!([{"binary": cut(&b), "class": "composed", "products": [
+                {"product": "products/SLES#16.0", "class": "composed",
+                 "groups": [cut(&g)], "media": [cut(&m)]}]}])
+        );
+        let done = buf.contents().len();
+        run(&mut session, &[SLFO, "--route"]).await.unwrap();
+        let text = buf.contents()[done..].to_owned();
+        let routed = format!(
+            "  {}: composed: SLES 16.0 composed on {} (group {})",
+            cut(&b),
+            cut(&m),
+            cut(&g)
+        );
+        assert!(text.lines().any(|l| l == routed), "{text}");
+
+        let broken = format!("architectures: [x86_64]\npackagesets:\n- name: main\n  add: [{s}]\n");
+        serve_required(&server, SL_MICRO, &compose_only("{}", &broken)).await;
+        session
+            .config
+            .composer_products
+            .insert("1.2".to_owned(), products(&["products/SL-Micro#6.2"]));
+        let reason = cut(&format!(
+            "products/SL-Micro#6.2: 000productcompose/default.productcompose: package set {s} \
+             does not exist"
+        ));
+        let done = buf.contents().len();
+        run(&mut session, &[SLFO, "--route", "--json"])
+            .await
+            .unwrap_err();
+        let out: Value = serde_json::from_str(&buf.contents()[done..]).unwrap();
+        assert_eq!(
+            out["rows"][0]["route"],
+            json!({"status": "unknown", "reason": reason})
+        );
+        assert_eq!(
+            out["failed"],
+            json!([{"update": SLFO, "source": "composer", "reason": reason}])
+        );
+        let done = buf.contents().len();
+        run(&mut session, &[SLFO, "--route"]).await.unwrap_err();
+        let text = buf.contents()[done..].to_owned();
+        let named: Vec<&str> = text.lines().filter(|l| l.contains("package set")).collect();
+        assert_eq!(
+            named,
+            [
+                format!("route: {SLFO}: unknown: {reason}"),
+                format!("  {SLFO}: composer: {reason}"),
+            ],
+            "{text}"
         );
     }
 
@@ -1141,7 +1299,7 @@ mod tests {
         );
     }
 
-    /// Of 60 binaries the ones no product composes are shown first, though
+    /// Of 60 binaries the ones no composer file composes are shown first, though
     /// they sort last by name, and the rest are counted by class.
     #[tokio::test]
     async fn the_binaries_nothing_composes_are_shown_first() {
@@ -1570,6 +1728,32 @@ mod tests {
         server.verify().await;
     }
 
+    /// Another session of the same process reads the files again.
+    #[tokio::test]
+    async fn a_new_session_reads_the_files_again() {
+        let server = MockServer::start().await;
+        mount_pull(&server, "slfo-1.2").await;
+        serve_required(&server, "products/SLES", &SLES_16_0).await;
+        serve_required(&server, SL_MICRO, &SL_MICRO_6_2).await;
+        let url = pull_url(&server);
+        for _ in 0..2 {
+            let (mut session, _buf) = session_for(&server);
+            run(&mut session, &[url.as_str(), "--binary", "crmsh"])
+                .await
+                .unwrap();
+        }
+        let requests = server.received_requests().await.unwrap();
+        let reads = requests
+            .iter()
+            .filter(|r| {
+                r.url
+                    .path()
+                    .ends_with(&format!("{SL_MICRO}/raw/{}", super::GROUPS_PATH))
+            })
+            .count();
+        assert_eq!(reads, 2);
+    }
+
     /// Classic maintenance, a kernel or 1.0 pull request and a pull request
     /// without names read no composer file.
     #[tokio::test]
@@ -1703,9 +1887,9 @@ mod tests {
         [7, 8].map(|n| pull_url(server).replace("/7", &format!("/{n}")))
     }
 
-    /// The route lines follow the rows, ahead of the failures.
+    /// The route lines follow the `composed:` lines, ahead of the failures.
     #[tokio::test]
-    async fn the_route_lines_follow_the_rows() {
+    async fn the_route_lines_follow_the_composed_lines() {
         let server = MockServer::start().await;
         mount_pull(&server, "slfo-1.2").await;
         mount_products(&server).await;
@@ -1716,11 +1900,90 @@ mod tests {
             .unwrap_err();
         let text = buf.contents();
         let lines: Vec<&str> = text.lines().collect();
-        let routed: Vec<usize> = (0..lines.len())
-            .filter(|i| lines[*i].starts_with("route: "))
+        let at = |prefix: &str| -> Vec<usize> {
+            (0..lines.len())
+                .filter(|i| lines[*i].starts_with(prefix))
+                .collect()
+        };
+        assert_eq!(at("composed: "), [3, 4], "{text}");
+        assert_eq!(at("route: "), [5, 7], "{text}");
+        assert_eq!(lines[8], "could not read:", "{text}");
+    }
+
+    /// The whole text when a composition and a route are both printed: the
+    /// rows, the `composed:` lines and their note, the routes, the failures,
+    /// then the other notes.
+    #[tokio::test]
+    async fn the_text_is_rows_then_composed_then_routes_then_failures_then_notes() {
+        let names: Vec<String> = (0..super::MAX_BINARIES)
+            .map(|n| format!("given-{n:02}"))
             .collect();
-        assert_eq!(routed, [3, 5], "{text}");
-        assert_eq!(lines[6], "could not read:", "{text}");
+        let server = MockServer::start().await;
+        mount_pull(&server, "slfo-1.2").await;
+        for number in [8, 9] {
+            mount_pull_at(&server, number, "slfo-1.2").await;
+        }
+        mount_document(&server, HEAD, &["crmsh"]).await;
+        mount_products(&server).await;
+        let urls = [8, 9, 10].map(|n| pull_url(&server).replace("/7", &format!("/{n}")));
+        let mut argv = vec![SLFO, &urls[0], &urls[1], &urls[2]];
+        argv.extend(names.iter().flat_map(|n| ["--binary", n.as_str()]));
+        let (mut session, buf) = session_for(&server);
+        run(&mut session, &argv).await.unwrap_err();
+        let text = buf.contents().replace(&server.uri(), "<gitea>");
+        let lines: Vec<&str> = text.lines().collect();
+
+        let pull = |n: u32| format!("<gitea>/products/SLFO/pulls/{n}");
+        let updates = [SLFO.to_owned(), pull(8), pull(9), pull(10)];
+        let (table, under) = lines.split_at(1 + updates.len());
+        assert!(table[0].starts_with("UPDATE "), "{text}");
+        for (row, update) in table[1..].iter().zip(&updates) {
+            assert!(row.starts_with(&format!("{update} ")), "{text}");
+        }
+
+        let read = "(codestream 1.2: SLES 16.0, SL-Micro 6.2; binaries given, not checked \
+                    against the update):";
+        let mut expected = vec![format!("composed: {SLFO}: n v only")];
+        expected.extend(updates[1..].iter().map(|update| {
+            format!(
+                "composed: {update}: unknown: a pull request URL names no RRID, so no \
+                 published document is read"
+            )
+        }));
+        expected.push(format!("note: {}", crate::review::COMPOSED_NOTE));
+        for update in &updates[..2] {
+            expected.push(format!("route: {update} {read}"));
+            expected.extend(names.iter().map(|n| {
+                format!(
+                    "  {n}: not found (in no composer file read; binary names differ from \
+                     source names: check the name)"
+                )
+            }));
+        }
+        expected.push(format!("route: {} {read}", updates[2]));
+        expected.push(
+            "  and 20 more (20 not found): a call shows at most 40 binaries: route this update \
+             in a call of its own"
+                .to_owned(),
+        );
+        expected.push(format!(
+            "route: {}: unknown: the pull request's base branch could not be read, so its \
+             codestream is unknown",
+            updates[3]
+        ));
+        expected.push("could not read:".to_owned());
+        let (ahead, last) = under.split_at(expected.len());
+        assert_eq!(ahead, expected, "{text}");
+        assert_eq!(last.len(), 2, "{text}");
+        assert!(
+            last[0].starts_with(&format!("  {}: gitea: ", updates[3])),
+            "{text}"
+        );
+        assert_eq!(
+            last[1],
+            "note: a call routes at most 40 binaries, so 1 route(s) count binaries they do not \
+             show: route such an update in a call of its own"
+        );
     }
 
     /// A lookup that failed before a cancel during the route read outranks

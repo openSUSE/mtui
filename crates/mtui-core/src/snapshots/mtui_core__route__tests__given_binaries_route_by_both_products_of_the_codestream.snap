@@ -4,6 +4,7 @@ expression: "text.replace(&server.uri(), \"<gitea>\")"
 ---
 UPDATE                                        OWNER  GATE  SINCE  CREATED                    HEAD          BASE      TEMPLATE
 <gitea>/products/SLFO/pulls/7  -      -     -      2026-01-01T00:00:00+00:00  0123456789ab  slfo-1.2  n/a
+composed: <gitea>/products/SLFO/pulls/7: unknown: a pull request URL names no RRID, so no published document is read
 route: <gitea>/products/SLFO/pulls/7 (codestream 1.2: SLES 16.0, SL-Micro 6.2; binaries given, not checked against the update):
   python-falcon: not found (in no composer file read; binary names differ from source names: check the name)
   tree-sitter-ruby: unsorted: SLES 16.0 unsorted; SL-Micro 6.2 unsorted

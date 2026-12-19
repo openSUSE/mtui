@@ -899,6 +899,49 @@ async fn repo_file_reads_a_file_at_a_branch_and_a_404_is_none() {
     assert_eq!(read("16.1").await.unwrap(), None);
 }
 
+/// A trailing slash on the base is not doubled in the request path.
+#[tokio::test]
+async fn repo_file_reads_under_a_base_with_a_trailing_slash() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(RAW_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_string("sles: []\n"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let base = format!("{}/", server.uri());
+    let file = "000package-groups/groups.yml";
+    let read = repo_file(plain_http(), "tok", &base, "products/SLES", "16.0", file).await;
+    assert_eq!(read.unwrap().as_deref(), Some(&b"sles: []\n"[..]));
+    let sent = server.received_requests().await.unwrap();
+    assert_eq!(sent[0].url.path(), RAW_PATH);
+}
+
+/// A file of exactly the cap is read; one byte more is refused, not read.
+#[tokio::test]
+async fn repo_file_refuses_a_file_past_the_body_cap() {
+    use mtui_datasources::MAX_API_BODY;
+    let file = "000package-groups/groups.yml";
+    for (size, fits) in [(MAX_API_BODY, true), (MAX_API_BODY + 1, false)] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(RAW_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; size]))
+            .mount(&server)
+            .await;
+        let base = server.uri();
+        let read = repo_file(plain_http(), "tok", &base, "products/SLES", "16.0", file).await;
+        match read {
+            Ok(Some(bytes)) => assert!(fits && bytes.len() == size, "{size}"),
+            Err(GiteaError::TooLarge(why)) => {
+                assert!(!fits, "{size}: {why}");
+                assert!(why.contains(&MAX_API_BODY.to_string()), "{why}");
+            }
+            other => panic!("{size}: {other:?}"),
+        }
+    }
+}
+
 /// Any other failure is an error naming the call, never `None`; without a
 /// token nothing is sent.
 #[tokio::test]
