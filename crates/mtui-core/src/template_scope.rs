@@ -71,8 +71,8 @@ pub fn canonical_template_name(raw: &str) -> String {
 
 /// The single wording for "several loaded, none named".
 ///
-/// `remedy` is the surface's own escape hatch (`-T`/`--all-templates` for the
-/// core dispatcher, `template=<rrid>` for the MCP tools). `loaded` is capped at
+/// `remedy` is the caller's own escape hatch (`template=<RRID>`, with
+/// `all_templates=true` where the call accepts it). `loaded` is capped at
 /// a fixed number of entries plus a total count.
 #[must_use]
 pub fn ambiguous_template_message(loaded: &[String], remedy: &str) -> String {

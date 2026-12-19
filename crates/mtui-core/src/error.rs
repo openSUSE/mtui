@@ -56,7 +56,7 @@ pub enum CommandError {
         command: &'static str,
         /// The loaded RRIDs, in registry order.
         loaded: Vec<String>,
-        /// Whether the command takes `--all-templates`, so the text offers it.
+        /// Whether the invocation accepts `--all-templates`, so the text offers it.
         all_templates: bool,
     },
 
@@ -136,12 +136,12 @@ pub enum CommandError {
     Other(String),
 }
 
-/// [`CommandError::AmbiguousTemplate`]'s text.
+/// [`CommandError::AmbiguousTemplate`]'s text; only a headless call is refused so.
 fn ambiguous_template_text(loaded: &[String], all_templates: bool) -> String {
-    let named = "pass -T/--template <RRID> (template=<RRID> over MCP)";
+    let named = "pass template=<RRID>";
     let remedy = if all_templates {
         format!(
-            "{named}, or --all-templates to run it on all {}",
+            "{named}, or all_templates=true to run it on all {}",
             loaded.len()
         )
     } else {
@@ -205,26 +205,23 @@ mod tests {
 
     #[test]
     fn ambiguous_template_message_is_stable() {
-        let e = CommandError::AmbiguousTemplate {
-            command: "update",
-            loaded: vec!["SUSE:Maintenance:1:1".into(), "SUSE:Maintenance:2:2".into()],
-            all_templates: true,
+        let text = |all_templates| {
+            CommandError::AmbiguousTemplate {
+                command: "update",
+                loaded: vec!["SUSE:Maintenance:1:1".into(), "SUSE:Maintenance:2:2".into()],
+                all_templates,
+            }
+            .to_string()
         };
         assert_eq!(
-            e.to_string(),
+            text(true),
             "more than one template is loaded (SUSE:Maintenance:1:1, SUSE:Maintenance:2:2); \
-             pass -T/--template <RRID> (template=<RRID> over MCP), or --all-templates to run it \
-             on all 2"
+             pass template=<RRID>, or all_templates=true to run it on all 2"
         );
-        let e = CommandError::AmbiguousTemplate {
-            command: "regenerate",
-            loaded: vec!["SUSE:Maintenance:1:1".into(), "SUSE:Maintenance:2:2".into()],
-            all_templates: false,
-        };
         assert_eq!(
-            e.to_string(),
+            text(false),
             "more than one template is loaded (SUSE:Maintenance:1:1, SUSE:Maintenance:2:2); \
-             pass -T/--template <RRID> (template=<RRID> over MCP)"
+             pass template=<RRID>"
         );
     }
 

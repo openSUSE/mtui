@@ -33,10 +33,10 @@ use super::report_artifact_put::{
     report_bug_ids, reproducer_basename, stored_name_fault,
 };
 use super::support::{
-    Connector, complete_with_templates, one_line, require_update, session_http, single_json_scope,
+    Connector, complete_with_templates, json_pin, one_line, require_update, session_http,
     ssh_target,
 };
-use crate::command::{Command, Scope};
+use crate::command::{Command, OneTemplate, Scope};
 use crate::commands::open_groups;
 use crate::error::{CommandError, CommandResult};
 use crate::log_ref::{Quote, compare_quote};
@@ -216,8 +216,8 @@ impl Command for ReportCheck {
         Scope::Fanout
     }
 
-    fn invocation_scope(&self, args: &ArgMatches) -> Result<Scope, CommandError> {
-        single_json_scope(args, self.scope())
+    fn one_template(&self, args: &ArgMatches) -> Option<OneTemplate> {
+        json_pin(args)
     }
 
     fn configure(&self, cmd: clap::Command) -> clap::Command {
@@ -1711,15 +1711,27 @@ mod tests {
                 .try_get_matches_from(argv)
                 .unwrap()
         };
-        let args = parsed(&["--json", "--all-templates"]);
-        assert!(ReportCheck.invocation_scope(&args).is_err());
-        let args = parsed(&["--json"]);
+        let scope =
+            |argv: &[&str], repl| crate::command::resolved_scope(&ReportCheck, &parsed(argv), repl);
         assert_eq!(
-            ReportCheck.invocation_scope(&args).unwrap(),
-            Scope::Explicit
+            scope(&["--json", "--all-templates"], true)
+                .unwrap_err()
+                .to_string(),
+            "--json reports one template; drop --all-templates and pick one with -T"
         );
-        let args = parsed(&[]);
-        assert_eq!(ReportCheck.invocation_scope(&args).unwrap(), Scope::Fanout);
+        assert_eq!(
+            scope(&["--json", "--all-templates"], false)
+                .unwrap_err()
+                .to_string(),
+            "json reports one template; drop all_templates and pick one with template=<RRID>"
+        );
+        assert_eq!(scope(&["--json"], false).unwrap(), Scope::Explicit);
+        assert_eq!(scope(&[], false).unwrap(), Scope::Fanout);
+        assert_eq!(
+            scope(&["--all-templates"], false).unwrap(),
+            Scope::Fanout,
+            "the text listing still takes all_templates"
+        );
     }
 
     async fn server_session(server_uri: &str) -> (Session, Buffer) {

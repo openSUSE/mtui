@@ -5,7 +5,7 @@ use clap::{Arg, ArgAction, ArgMatches};
 use serde_json::{Value, json};
 
 use super::support::{add_hosts_arg, complete_fanout, hosts_arg, page_output, select_hosts};
-use crate::command::{Command, Scope};
+use crate::command::{Command, OneTemplate, Scope};
 use crate::display::CommandPromptDisplay;
 use crate::error::{CommandError, CommandResult};
 use crate::session::{LogEntry, Session};
@@ -34,19 +34,8 @@ impl Command for ShowLog {
         Scope::Fanout
     }
 
-    fn invocation_scope(&self, args: &ArgMatches) -> Result<Scope, CommandError> {
-        if !timing_flag(args) {
-            return Ok(self.scope());
-        }
-        if args.try_get_one::<bool>("all_templates").ok().flatten() == Some(&true) {
-            return Err(CommandError::Other(
-                "show_log --timing reports one template; name it with -T instead of \
-                 --all-templates"
-                    .to_owned(),
-            ));
-        }
-        // One JSON document per call: never fan out implicitly.
-        Ok(Scope::Explicit)
+    fn one_template(&self, args: &ArgMatches) -> Option<OneTemplate> {
+        timing_flag(args).then_some(OneTemplate::Arg("timing"))
     }
 
     /// Opts out of the driver's host-less skip: it reads the *in-memory*
@@ -1013,8 +1002,30 @@ mod tests {
         let err = ShowLog.run(&mut session, &args).await.unwrap_err();
         assert_eq!(
             err.to_string(),
-            "show_log --timing reports one template; name it with -T instead of \
-             --all-templates"
+            "timing reports one template; drop all_templates and pick one with template=<RRID>"
+        );
+        session.is_repl = true;
+        let err = ShowLog.run(&mut session, &args).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "--timing reports one template; drop --all-templates and pick one with -T"
+        );
+    }
+
+    /// Kills offering `all_templates`, which `--timing` refuses.
+    #[tokio::test]
+    async fn timing_with_two_templates_headless_offers_only_a_template() {
+        const RRID_B: &str = "SUSE:Maintenance:2:2";
+        let (mut session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "linux");
+        session.templates.add(fake_report(RRID_B, &["h2"], "linux"));
+        let args = crate::command_parser(&ShowLog)
+            .try_get_matches_from(["--timing"])
+            .expect("--timing parses");
+        let err = ShowLog.run(&mut session, &args).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "more than one template is loaded (SUSE:Maintenance:1:1, SUSE:Maintenance:2:2); \
+             pass template=<RRID>"
         );
     }
 

@@ -5,8 +5,8 @@ use clap::{Arg, ArgAction, ArgMatches};
 use mtui_hosts::target::health::{CheckName, HealthOptions, HealthReport, HostHealth, Status};
 use serde_json::{Value, json};
 
-use super::support::{add_hosts_arg, one_line, select_hosts};
-use crate::command::{Command, Scope};
+use super::support::{JSON_PIN, add_hosts_arg, one_line, select_hosts};
+use crate::command::{Command, OneTemplate, Scope};
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
 
@@ -46,19 +46,8 @@ impl Command for CheckHosts {
         Scope::Fanout
     }
 
-    fn invocation_scope(&self, args: &ArgMatches) -> Result<Scope, CommandError> {
-        if !json_flag(args) {
-            return Ok(self.scope());
-        }
-        if args.try_get_one::<bool>("all_templates").ok().flatten() == Some(&true) {
-            return Err(CommandError::Other(
-                "check_hosts --json reports one template; name it with -T instead of \
-                 --all-templates"
-                    .to_owned(),
-            ));
-        }
-        // One JSON document per call: never fan out implicitly.
-        Ok(Scope::Explicit)
+    fn one_template(&self, args: &ArgMatches) -> Option<OneTemplate> {
+        json_flag(args).then_some(JSON_PIN)
     }
 
     fn configure(&self, cmd: clap::Command) -> clap::Command {
@@ -1066,9 +1055,29 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(
-            matches!(err, CommandError::AmbiguousTemplate { .. }),
-            "{err:?}"
+        assert_eq!(
+            err.to_string(),
+            format!("more than one template is loaded ({RRID}, {RRID_B}); pass template=<RRID>")
+        );
+        assert_eq!(buf.contents(), "");
+    }
+
+    /// Kills a pin that withdraws `all_templates` from the plain call too.
+    #[tokio::test]
+    async fn text_narrowed_to_one_of_two_templates_is_still_offered_all_templates() {
+        let (mut session, buf) = two_templates();
+
+        let err = CheckHosts
+            .run(&mut session, &parse(&["--all-templates=false"]))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "more than one template is loaded ({RRID}, {RRID_B}); pass template=<RRID>, \
+                 or all_templates=true to run it on all 2"
+            )
         );
         assert_eq!(buf.contents(), "");
     }
@@ -1144,8 +1153,18 @@ mod tests {
 
         assert_eq!(
             err.to_string(),
-            "check_hosts --json reports one template; name it with -T instead of \
-             --all-templates"
+            "json reports one template; drop all_templates and pick one with template=<RRID>"
+        );
+        assert_eq!(buf.contents(), "");
+
+        session.is_repl = true;
+        let err = CheckHosts
+            .run(&mut session, &parse(&["--json", "--all-templates"]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "--json reports one template; drop --all-templates and pick one with -T"
         );
         assert_eq!(buf.contents(), "");
     }

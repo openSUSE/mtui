@@ -64,6 +64,76 @@ pub(crate) fn takes_all_templates<C: Command + ?Sized>(command: &C) -> bool {
     command.scope() != Scope::Single
 }
 
+/// What pins an invocation to one update ([`Command::one_template`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OneTemplate {
+    /// The command, whatever its arguments, and what it does.
+    Command(&'static str),
+    /// The argument with this id, which reports one template.
+    Arg(&'static str),
+    /// The argument with this id, which names its own update: `-T` is refused too.
+    Own(&'static str),
+}
+
+impl OneTemplate {
+    /// The refusal of a selector in `args` that this pin excludes, worded for the REPL or MCP.
+    fn refusal(self, command: &str, args: &ArgMatches, repl: bool) -> Option<String> {
+        let all = arg_all_templates(args);
+        let (subject, does) = match self {
+            Self::Own(id) => {
+                let selects = all.is_some() || arg_str(args, "template").is_some();
+                return selects.then(|| {
+                    if repl {
+                        format!(
+                            "--{id} names its own update; it takes no -T/--template or \
+                             --all-templates"
+                        )
+                    } else {
+                        format!("{id} names its own update; it takes no template or all_templates")
+                    }
+                });
+            }
+            Self::Command(does) => (command.to_owned(), does),
+            Self::Arg(id) if repl => (format!("--{id}"), "reports one template"),
+            Self::Arg(id) => (id.to_owned(), "reports one template"),
+        };
+        (all == Some(true)).then(|| {
+            if repl {
+                format!("{subject} {does}; drop --all-templates and pick one with -T")
+            } else {
+                format!("{subject} {does}; drop all_templates and pick one with template=<RRID>")
+            }
+        })
+    }
+}
+
+/// Whether this invocation may be given `--all-templates`.
+#[must_use]
+pub fn accepts_all_templates<C: Command + ?Sized>(command: &C, args: &ArgMatches) -> bool {
+    takes_all_templates(command) && command.one_template(args).is_none()
+}
+
+/// The scope `args` resolve under: [`Scope::Explicit`] under a [`Command::one_template`] pin.
+///
+/// # Errors
+///
+/// A selector the pin excludes, worded for the REPL or (`repl` false) MCP, and
+/// whatever [`Command::invocation_scope`] refuses.
+pub fn resolved_scope<C: Command + ?Sized>(
+    command: &C,
+    args: &ArgMatches,
+    repl: bool,
+) -> Result<Scope, CommandError> {
+    let scope = command.invocation_scope(args)?;
+    let Some(pin) = command.one_template(args) else {
+        return Ok(scope);
+    };
+    match pin.refusal(command.name(), args, repl) {
+        Some(refusal) => Err(CommandError::Other(refusal)),
+        None => Ok(Scope::Explicit),
+    }
+}
+
 /// An executable mtui command.
 ///
 /// Concrete commands implement [`name`](Command::name) and
@@ -100,6 +170,11 @@ pub trait Command: Send + Sync {
     /// before resolving any template.
     fn invocation_scope(&self, _args: &ArgMatches) -> Result<Scope, CommandError> {
         Ok(self.scope())
+    }
+
+    /// What pins this invocation to one update: [`resolved_scope`] then refuses `--all-templates`.
+    fn one_template(&self, _args: &ArgMatches) -> Option<OneTemplate> {
+        None
     }
 
     /// Whether the body reads the report [`run`](Self::run) resolved for it.
@@ -246,13 +321,14 @@ pub trait Command: Send + Sync {
     /// `show_log --timing`.
     async fn run(&self, session: &mut Session, args: &ArgMatches) -> CommandResult {
         session.check_cancelled()?;
+        let scope = resolved_scope(self, args, session.is_repl)?;
         if self.unloaded_target(args).is_some() {
             session.release_active_guard();
             let out = self.call(session, args).await;
             session.refresh_active_guard();
             return out;
         }
-        let resolved = resolve_templates(self, self.invocation_scope(args)?, session, args)?;
+        let resolved = resolve_templates(self, scope, session, args)?;
 
         if resolved.len() <= 1 {
             let restore = (!self.repoints_active())
@@ -501,7 +577,7 @@ fn resolve_templates<C: Command + ?Sized>(
             SingleTemplate::Ambiguous(loaded) => Err(CommandError::AmbiguousTemplate {
                 command: command.name(),
                 loaded,
-                all_templates: takes_all_templates(command),
+                all_templates: accepts_all_templates(command, args),
             }),
             SingleTemplate::NotLoaded(rrid) => Err(CommandError::TemplateNotLoaded(rrid)),
         };
@@ -554,7 +630,7 @@ pub fn resolve_command_templates(
         let rrid = mtui_types::RequestReviewID::parse(&raw).map_or(raw, |r| r.to_string());
         return ResolvedTemplates::Unloaded(rrid);
     }
-    let Ok(scope) = command.invocation_scope(&matches) else {
+    let Ok(scope) = resolved_scope(command, &matches, session.is_repl) else {
         return ResolvedTemplates::Unresolved;
     };
     match resolve_templates(command, scope, session, &matches) {

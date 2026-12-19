@@ -2368,8 +2368,8 @@ mod session_level_scope_guard {
         }
     }
 
-    /// The refusal text offers `--all-templates` by this rule, never by
-    /// `ArgMatches`, which accepts an undeclared id in a release build.
+    /// The refusal text offers `all_templates` by this rule and the pins, never
+    /// by `ArgMatches`, which accepts an undeclared id in a release build.
     #[test]
     fn takes_all_templates_agrees_with_every_parser() {
         let registry = register_all();
@@ -2381,6 +2381,67 @@ mod session_level_scope_guard {
                 "{name}"
             );
         }
+    }
+
+    /// Each flag that parses alone with a dummy value takes `--all-templates` or is a declared pin.
+    /// Kills a refusal hand-rolled in `invocation_scope`, and pins the list of pins.
+    #[test]
+    fn all_templates_is_refused_only_where_a_pin_declares_it() {
+        use crate::command::{accepts_all_templates, resolved_scope};
+        let registry = register_all();
+        let mut pinned = Vec::new();
+        for name in registry.names() {
+            let command = registry.get(name).expect("registered");
+            if !crate::command::takes_all_templates(command.as_ref()) {
+                continue;
+            }
+            let parser = command_parser(command.as_ref());
+            let required = parser
+                .get_positionals()
+                .filter(|a| a.is_required_set())
+                .count();
+            let own = parser.get_arguments().filter(|a| {
+                !a.is_positional() && !["template", "all_templates"].contains(&a.get_id().as_str())
+            });
+            for arg in own.map(Some).chain([None]) {
+                let mut argv = vec!["--all-templates".to_owned()];
+                if let Some(long) = arg.and_then(clap::Arg::get_long) {
+                    argv.push(format!("--{long}"));
+                    if arg.is_some_and(|a| a.get_action().takes_values()) {
+                        argv.push("x".to_owned());
+                    }
+                }
+                argv.extend(std::iter::repeat_n("x".to_owned(), required));
+                let Ok(all) = parser.clone().try_get_matches_from(&argv) else {
+                    continue;
+                };
+                let alone = parser
+                    .clone()
+                    .try_get_matches_from(&argv[1..])
+                    .expect("parses without --all-templates");
+                let offered = accepts_all_templates(command.as_ref(), &alone);
+                assert_eq!(
+                    resolved_scope(command.as_ref(), &all, false).is_ok(),
+                    offered,
+                    "{name} {argv:?}"
+                );
+                if !offered {
+                    pinned.push((name, arg.map(|a| a.get_id().as_str().to_owned())));
+                }
+            }
+        }
+        pinned.retain(|(name, arg)| *name != "report_artifact_put" || arg.is_none());
+        pinned.sort();
+        let expected = [
+            ("check_hosts", Some("json")),
+            ("checkers", Some("rrid")),
+            ("list_metadata", Some("json")),
+            ("report_artifact_put", None),
+            ("report_check", Some("json")),
+            ("show_log", Some("timing")),
+        ]
+        .map(|(name, arg)| (name, arg.map(str::to_owned)));
+        assert_eq!(pinned, expected);
     }
 
     #[test]

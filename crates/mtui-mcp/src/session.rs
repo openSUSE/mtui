@@ -97,9 +97,9 @@ use mtui_config::Config;
 use mtui_core::commands::support::{leftover_notices, one_line};
 use mtui_core::{
     ColorMode, Command, CommandError, CommandPromptDisplay, EngineError, HOST_CLOSE_TIMEOUT,
-    Instance, LoadPublisher, Registry, ReportEntry, ResolvedTemplates, Session, addresses_template,
-    canonical_template_name, command_parser, dispatch_argv, dispatch_command,
-    resolve_command_templates,
+    Instance, LoadPublisher, Registry, ReportEntry, ResolvedTemplates, Session,
+    accepts_all_templates, addresses_template, canonical_template_name, command_parser,
+    dispatch_argv, dispatch_command, resolve_command_templates, resolved_scope,
 };
 use mtui_hosts::{ContendedSurface, LockOutcome, LockOwner, contended_lock_reason};
 use tokio::sync::Mutex;
@@ -761,10 +761,12 @@ fn call_scope(registry: &Registry, session: &Session, name: &str, argv: &[String
     }
 }
 
-/// Why `argv`, which parses, names no loaded template to run on.
+/// Why `argv`, which parses, is refused before a template resolves, or resolves none.
 fn unresolved_scope(command: &dyn Command, session: &Session, argv: &[String]) -> Option<String> {
     let matches = command_parser(command).try_get_matches_from(argv).ok()?;
-    command.invocation_scope(&matches).ok()?;
+    if let Err(refused) = resolved_scope(command, &matches, false) {
+        return Some(refused.to_string());
+    }
     if resolve_command_templates(command, session, argv) != ResolvedTemplates::Unresolved {
         return None;
     }
@@ -775,9 +777,13 @@ fn unresolved_scope(command: &dyn Command, session: &Session, argv: &[String]) -
                 canonical_template_name(raw)
             ),
             None => format!(
-                "several templates are loaded and `{}` acts on one template; pass template=<RRID>, \
-                 or all_templates=true for every one",
-                command.name()
+                "several templates are loaded and `{}` acts on one template; pass template=<RRID>{}",
+                command.name(),
+                if accepts_all_templates(command, &matches) {
+                    ", or all_templates=true for every one"
+                } else {
+                    ""
+                }
             ),
         },
     )
@@ -3123,9 +3129,7 @@ impl McpSession {
             return Ok(CallScope::None);
         };
         let session = self.session.lock().await;
-        if !command.requires_canonical_session(argv)
-            && let Some(why) = unresolved_scope(command.as_ref(), &session, argv)
-        {
+        if let Some(why) = unresolved_scope(command.as_ref(), &session, argv) {
             return Err(McpCommandError {
                 stdout: String::new(),
                 stderr: format!("not started: {why}"),
@@ -4088,7 +4092,7 @@ fn picks_its_template(command: &dyn Command, argv: &[String]) -> bool {
             .ok()
             .flatten()
             .is_none()
-        && command.invocation_scope(&matches).ok() == Some(mtui_core::Scope::Explicit)
+        && resolved_scope(command, &matches, false).ok() == Some(mtui_core::Scope::Explicit)
 }
 
 /// The template `argv` loads ([`Command::loaded_target`]), if it parses.

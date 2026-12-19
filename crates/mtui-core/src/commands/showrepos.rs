@@ -12,10 +12,8 @@ use mtui_types::SystemProduct;
 use mtui_types::report_document::ReportDocument;
 use tokio_util::sync::CancellationToken;
 
-use super::support::{
-    one_line, session_http, single_json_scope, unless_cancelled, with_minimal_report,
-};
-use crate::command::{Command, Scope};
+use super::support::{json_pin, one_line, session_http, unless_cancelled, with_minimal_report};
+use crate::command::{Command, OneTemplate, Scope};
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
 
@@ -81,8 +79,8 @@ impl Command for ShowUpdateRepos {
         Scope::Fanout
     }
 
-    fn invocation_scope(&self, args: &ArgMatches) -> Result<Scope, CommandError> {
-        single_json_scope(args, self.scope())
+    fn one_template(&self, args: &ArgMatches) -> Option<OneTemplate> {
+        json_pin(args)
     }
 
     fn configure(&self, cmd: clap::Command) -> clap::Command {
@@ -850,9 +848,9 @@ mod tests {
             .run(&mut session, &parsed(&["--check", "--json"]))
             .await
             .unwrap_err();
-        assert!(
-            matches!(err, CommandError::AmbiguousTemplate { .. }),
-            "{err:?}"
+        assert_eq!(
+            err.to_string(),
+            format!("more than one template is loaded ({RRID}, {RRID_B}); pass template=<RRID>")
         );
         assert_eq!(buf.contents(), "");
 
@@ -865,7 +863,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             err.to_string(),
-            "--json reports one template; drop --all-templates and pick one with -T"
+            "json reports one template; drop all_templates and pick one with template=<RRID>"
         );
         assert_eq!(buf.contents(), "");
 

@@ -5,7 +5,7 @@ use clap::{Arg, ArgAction, ArgMatches};
 use mtui_datasources::CheckerRun;
 use mtui_types::RequestKind;
 
-use crate::command::{Command, Scope};
+use crate::command::{Command, OneTemplate, Scope};
 use crate::commands::apicall::{teregen_client, teregen_failure};
 use crate::commands::support::{
     one_line, require_update, template_completion, unless_cancelled, unloaded_rrid,
@@ -153,16 +153,6 @@ fn print_run(display: &mut CommandPromptDisplay, rrid: &str, run: &CheckerRun, f
     }
 }
 
-/// Whether the invocation also selected loaded templates, which `--rrid`'s run
-/// would ignore. Tolerates a parser that never declared the flags.
-fn names_templates(args: &ArgMatches) -> bool {
-    args.try_get_one::<String>("template")
-        .is_ok_and(|v| v.is_some())
-        || args
-            .try_get_one::<bool>("all_templates")
-            .is_ok_and(|v| v.is_some())
-}
-
 /// Lists TeReGen's checker result runs for the loaded update.
 ///
 /// Fetches the live checker results from the TeReGen report API
@@ -204,6 +194,11 @@ impl Command for Checkers {
         args.get_one::<String>("rrid").cloned()
     }
 
+    fn one_template(&self, args: &ArgMatches) -> Option<OneTemplate> {
+        args.get_one::<String>("rrid")
+            .map(|_| OneTemplate::Own("rrid"))
+    }
+
     fn configure(&self, cmd: clap::Command) -> clap::Command {
         cmd.arg(Arg::new("rrid").long("rrid").value_name("RRID").help(
             "read the checker results of this update instead of a loaded one; it need \
@@ -226,21 +221,12 @@ impl Command for Checkers {
 
     async fn call(&self, session: &mut Session, args: &ArgMatches) -> CommandResult {
         let rrid = match args.get_one::<String>("rrid") {
-            Some(raw) => {
-                if names_templates(args) {
-                    return Err(CommandError::Other(
-                        "--rrid names its own update; it takes no -T/--template or \
-                         --all-templates"
-                            .to_owned(),
-                    ));
-                }
-                unloaded_rrid(raw).map_err(|why| {
-                    CommandError::Other(format!(
-                        "invalid --rrid {:?}: {why}",
-                        one_line(raw, Some(80))
-                    ))
-                })?
-            }
+            Some(raw) => unloaded_rrid(raw).map_err(|why| {
+                CommandError::Other(format!(
+                    "invalid --rrid {:?}: {why}",
+                    one_line(raw, Some(80))
+                ))
+            })?,
             None => require_update(session)?,
         };
         // TeReGen's answer for any other id is fixed, whatever the update's
@@ -1116,7 +1102,18 @@ mod tests {
 
             let err = dispatch(&mut session, &argv).await.unwrap_err();
 
-            assert!(err.to_string().contains("takes no -T"), "{extra:?}: {err}");
+            assert_eq!(
+                err.to_string(),
+                "rrid names its own update; it takes no template or all_templates",
+                "{extra:?}"
+            );
+            session.is_repl = true;
+            let err = dispatch(&mut session, &argv).await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "--rrid names its own update; it takes no -T/--template or --all-templates",
+                "{extra:?}"
+            );
             assert_eq!(only_anonymous_gets(&server).await, 0, "{extra:?}");
         }
     }

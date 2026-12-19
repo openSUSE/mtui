@@ -14,7 +14,7 @@ use mtui_hosts::HostsGroup;
 use mtui_testreport::RevisionError;
 use mtui_types::{RequestReviewID, UpdateSource};
 
-use crate::command::Command;
+use crate::command::{Command, OneTemplate};
 use crate::error::CommandError;
 use crate::session::Session;
 
@@ -377,26 +377,12 @@ pub(crate) fn require_update(
         })
 }
 
-/// The scope of a command whose `--json` prints one document: it never fans
-/// out, so `--all-templates` is refused and, with several templates loaded,
-/// `-T` picks one.
-///
-/// # Errors
-///
-/// [`CommandError::Other`] for `--json` with `--all-templates`.
-pub(crate) fn single_json_scope(
-    args: &ArgMatches,
-    scope: crate::command::Scope,
-) -> Result<crate::command::Scope, CommandError> {
-    if !args.get_flag("json") {
-        return Ok(scope);
-    }
-    if args.try_get_one::<bool>("all_templates").ok().flatten() == Some(&true) {
-        return Err(CommandError::Other(
-            "--json reports one template; drop --all-templates and pick one with -T".to_owned(),
-        ));
-    }
-    Ok(crate::command::Scope::Explicit)
+/// The pin of a `--json` that prints one document.
+pub(crate) const JSON_PIN: OneTemplate = OneTemplate::Arg("json");
+
+/// [`JSON_PIN`] when `--json` is given, for [`Command::one_template`].
+pub(crate) fn json_pin(args: &ArgMatches) -> Option<OneTemplate> {
+    args.get_flag("json").then_some(JSON_PIN)
 }
 
 /// The scope of a command given `--if-revision`: a revision names one
