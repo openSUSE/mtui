@@ -15,6 +15,8 @@ use std::collections::BTreeSet;
 
 use thiserror::Error;
 
+use crate::sanitize::{QUOTE_LIMIT, one_line};
+
 /// A flat product tuple: `(name, version, arch)`.
 ///
 /// Named `SystemProduct` to avoid clashing with the refhost
@@ -42,6 +44,19 @@ impl SystemProduct {
             version: version.into(),
             arch: arch.into(),
         }
+    }
+
+    /// `name-version.arch` for a product read from a host: each field as one
+    /// printable line, cut on its own so a long name cannot hide the rest.
+    #[must_use]
+    pub fn to_one_line(&self) -> String {
+        let field = |text: &str| one_line(text, Some(QUOTE_LIMIT));
+        format!(
+            "{}-{}.{}",
+            field(&self.name),
+            field(&self.version),
+            field(&self.arch)
+        )
     }
 }
 

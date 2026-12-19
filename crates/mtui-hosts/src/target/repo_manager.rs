@@ -21,6 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use mtui_types::rrid::RequestReviewID;
+use mtui_types::sanitize::{QUOTE_LIMIT, one_line};
 use mtui_types::shellquote::quote_args;
 use mtui_types::system::SystemProduct;
 use mtui_types::url_redaction::sanitize_url;
@@ -86,9 +87,9 @@ impl std::fmt::Display for RepoOutcome {
                     .iter()
                     .map(|p| {
                         if p.version.is_empty() && p.arch.is_empty() {
-                            p.name.clone()
+                            one_line(&p.name, Some(QUOTE_LIMIT))
                         } else {
-                            p.to_string()
+                            p.to_one_line()
                         }
                     })
                     .collect();
@@ -1087,6 +1088,44 @@ mod tests {
             t.last_repo().unwrap().as_ref().unwrap().to_string(),
             "no repository of this update matches the host's products \
              (SLE-Module-Basesystem-16.1.x86_64, SLES-16.1.x86_64)"
+        );
+    }
+
+    #[test]
+    fn a_no_match_shows_hostile_products_as_one_line() {
+        let outcome = RepoOutcome::NoMatch {
+            products: BTreeSet::from([
+                SystemProduct::new(
+                    "SLE-Module-Basesystem\nh9: ok\u{1b}[2J",
+                    "16.1\u{1b}]52;c;eA==\u{7}\r\nx",
+                    "x86_64\u{9b}2J",
+                ),
+                SystemProduct::new("SLES\nh9: ok\u{1b}[2J", "", ""),
+            ]),
+        };
+        assert_eq!(
+            outcome.to_string(),
+            "no repository of this update matches the host's products \
+             (SLE-Module-Basesystem h9: ok-16.1 x.x86_64, SLES h9: ok)"
+        );
+    }
+
+    #[test]
+    fn a_no_match_cuts_an_overlong_product_field_on_its_own() {
+        let long = "SLES".repeat(30);
+        let cut = format!("{}…[truncated]", "SLES".repeat(20));
+        let outcome = RepoOutcome::NoMatch {
+            products: BTreeSet::from([
+                SystemProduct::new(&long, "16.1", "x86_64"),
+                SystemProduct::new(&long, "", ""),
+            ]),
+        };
+        assert_eq!(
+            outcome.to_string(),
+            format!(
+                "no repository of this update matches the host's products ({cut}, \
+                 {cut}-16.1.x86_64)"
+            )
         );
     }
 
