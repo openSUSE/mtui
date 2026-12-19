@@ -401,8 +401,8 @@ async fn server_findings(
     Ok((doc, etag, findings))
 }
 
-/// One `statistics-malformed` warning per value of TeReGen's `statistics`
-/// that was refused on reading it; a key mtui does not model is not one.
+/// One `statistics-malformed` warning per part of TeReGen's `statistics`
+/// mtui left out of its reading; a key mtui does not model is not one.
 fn statistics_findings(dropped: &[Dropped]) -> impl Iterator<Item = Finding> + '_ {
     dropped
         .iter()

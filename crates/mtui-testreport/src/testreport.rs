@@ -173,8 +173,8 @@ pub struct TestReportBase {
     pub schema_unchecked: bool,
     /// The live report schema serves `statistics`, so `commit` sends them.
     pub statistics_served: bool,
-    /// The server copy's `statistics`, less every part the schema would
-    /// refuse; `None` when it had none or none could be read.
+    /// The server copy's `statistics`, less every part mtui left out;
+    /// `None` when it had none or none could be read.
     pub statistics: Option<mtui_types::report_document::statistics::Statistics>,
     /// Each part of the server copy's `statistics` left out of
     /// [`statistics`](Self::statistics), as of the copy last adopted.
@@ -1006,8 +1006,8 @@ pub enum HashCheck {
     BadHead(String),
 }
 
-/// Logs each part of `whose` statistics the schema refuses, and in one line
-/// the keys set aside because this mtui does not model them.
+/// Logs each part left out of `whose` statistics, and in one DEBUG line the
+/// keys set aside because this mtui does not model them.
 pub(crate) fn log_dropped(whose: &str, dropped: &[Dropped]) {
     let mut unmodelled = Vec::new();
     for part in dropped {
@@ -1015,13 +1015,13 @@ pub(crate) fn log_dropped(whose: &str, dropped: &[Dropped]) {
             DroppedKind::Refused => tracing::warn!(
                 pointer = %sanitize_log(&part.pointer, Some(200)),
                 reason = %part.reason,
-                "statistics: dropped a part of {whose} the report schema refuses"
+                "statistics: left out a part of {whose}"
             ),
             DroppedKind::Unmodelled => unmodelled.push(part.pointer.as_str()),
         }
     }
     if !unmodelled.is_empty() {
-        tracing::info!(
+        tracing::debug!(
             count = unmodelled.len(),
             keys = %sanitize_log(&unmodelled.join(", "), Some(200)),
             "statistics: set aside keys of {whose} this mtui does not model"
@@ -1687,7 +1687,7 @@ mod tests {
     /// Mutations caught: an unmodelled key logged at WARN, called dropped, or
     /// given a line of its own; a refused value logged below WARN.
     #[test]
-    fn log_dropped_warns_of_refused_values_and_names_unmodelled_keys_in_one_info_line() {
+    fn log_dropped_warns_of_refused_values_and_names_unmodelled_keys_in_one_debug_line() {
         use crate::reports::update_flow::tests::capture_events;
         use tracing::Level;
 
@@ -1702,12 +1702,12 @@ mod tests {
             [
                 (
                     Level::WARN,
-                    "statistics: dropped a part of teregen's copy the report schema refuses \
+                    "statistics: left out a part of teregen's copy \
                      pointer=/statistics/time/wall/total reason=why"
                         .to_owned()
                 ),
                 (
-                    Level::INFO,
+                    Level::DEBUG,
                     "statistics: set aside keys of teregen's copy this mtui does not model \
                      count=2 keys=/statistics/time/note, /statistics/tokens/rounds/0/note"
                         .to_owned()
@@ -1761,5 +1761,139 @@ mod tests {
         let (_, events) = capture_events(|| read_document_statistics(&body));
         let line = &events[0].1;
         assert!(line.contains("string \"xxx") && line.len() < 400, "{line}");
+    }
+
+    /// The pointers hold map keys from TeReGen's copy. Mutations caught: the
+    /// WARN line's pointer or the DEBUG line's keys logged as they came,
+    /// uncleaned or uncapped.
+    #[test]
+    fn log_dropped_cleans_and_caps_the_pointers_it_logs() {
+        use crate::reports::update_flow::tests::capture_events;
+        use tracing::Level;
+
+        let hostile = format!(
+            "/statistics/time/waits/\u{1b}[31mred\u{202e}\nline{}",
+            "x".repeat(500)
+        );
+        let dropped = [
+            part(&hostile, DroppedKind::Refused),
+            part(&hostile, DroppedKind::Unmodelled),
+        ];
+        let ((), events) = capture_events(|| log_dropped("teregen's copy", &dropped));
+        let cleaned = format!("/statistics/time/waits/red\\nline{}", "x".repeat(169));
+        assert_eq!(
+            events,
+            [
+                (
+                    Level::WARN,
+                    format!(
+                        "statistics: left out a part of teregen's copy \
+                         pointer={cleaned}…[truncated] reason=why"
+                    )
+                ),
+                (
+                    Level::DEBUG,
+                    format!(
+                        "statistics: set aside keys of teregen's copy this mtui does not model \
+                         count=1 keys={cleaned}…[truncated]"
+                    )
+                ),
+            ]
+        );
+    }
+
+    /// A section that is not JSON is one WARN line too, its parse error at
+    /// DEBUG. Mutations caught: a load, a refresh, a commit or a sync adopting
+    /// a copy without logging what it left out of it.
+    #[test]
+    fn adopting_a_copy_warns_of_each_part_left_out_of_its_statistics() {
+        use crate::reports::update_flow::tests::capture_events;
+        use tracing::Level;
+
+        let mut body: serde_json::Value =
+            serde_json::from_str(mtui_types::fixtures::MAINTENANCE_OPENQA_L3).unwrap();
+        body["statistics"] = serde_json::json!({"time": {"wall": {"total": -1, "active": 3}}});
+        let negative = body.to_string();
+        let not_json = negative.replace(r#""total":-1"#, r#""total":1e400"#);
+        let column = not_json.find("1e400").expect("the number in the body") + "1e400".len();
+        let warned = |pointer: &str, reason: &str| {
+            (
+                Level::WARN,
+                format!(
+                    "statistics: left out a part of teregen's copy pointer={pointer} \
+                     reason={reason}"
+                ),
+            )
+        };
+        let cases = [
+            (
+                negative,
+                vec![warned(
+                    "/statistics/time/wall/total",
+                    "not a finite, non-negative number of seconds",
+                )],
+            ),
+            (
+                not_json,
+                vec![
+                    (
+                        Level::DEBUG,
+                        format!(
+                            "statistics: the document body is not JSON mtui can read \
+                             cause=number out of range at line 1 column {column}"
+                        ),
+                    ),
+                    warned("/statistics", "not JSON mtui can read"),
+                ],
+            ),
+        ];
+
+        for (raw, logged) in cases {
+            let mut base = TestReportBase::new(Config::default());
+            base.document = Some(mtui_types::fixtures::MAINTENANCE_OPENQA_L3.parse().unwrap());
+            let ((), events) = capture_events(|| base.adopt_unmodelled(&raw));
+            assert_eq!(events, logged);
+
+            base.document_etag = Some("\"a\"".to_owned());
+            let synced = crate::commit_upload::Synced {
+                based_on: "\"a\"".to_owned(),
+                etag: Some("\"b\"".to_owned()),
+                raw,
+            };
+            let (adopted, events) = capture_events(|| base.adopt_synced(&synced));
+            assert!(adopted);
+            assert_eq!(events, logged);
+        }
+    }
+
+    /// The merged section holds what mtui measured and the client wrote, so
+    /// the line must not call it TeReGen's or unreadable. Mutation caught:
+    /// `statistics_over` not logging what `fit` removed.
+    #[test]
+    fn the_merged_section_warns_of_each_part_left_out_of_it() {
+        use crate::reports::update_flow::tests::capture_events;
+
+        let mut base = TestReportBase::new(Config::default());
+        base.statistics_local = Some(
+            serde_json::from_value(
+                serde_json::json!({"time": {"wall": {"total": 5, "waiting": -1}}}),
+            )
+            .unwrap(),
+        );
+        let (sent, events) = capture_events(|| base.statistics_to_send());
+        assert_eq!(
+            serde_json::to_value(sent).unwrap(),
+            serde_json::json!({"time": {"wall": {"total": 5.0}}})
+        );
+        assert_eq!(
+            events,
+            [(
+                tracing::Level::WARN,
+                "statistics: left out a part of the merged section \
+                 pointer=/statistics/time/wall/waiting \
+                 reason=not a finite, non-negative number of seconds"
+                    .to_owned()
+            )]
+        );
     }
 }
