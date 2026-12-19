@@ -147,6 +147,47 @@ fn ingest_golden_per_pair() {
     }
 }
 
+/// 389-ds composes every binary on SLE-BCI, SLES and SLES-SAP 16.0.
+#[test]
+fn every_389_ds_binary_is_composed_on_all_three_products() {
+    let pair = PAIRS
+        .iter()
+        .find(|p| p.rrid == "SUSE:SLFO:1.2:7787")
+        .unwrap();
+    let (_report, document) = build_via_document(pair);
+    let composition = document.install.composition();
+    assert_eq!(composition.len(), 5, "{composition:?}");
+    for (binary, products) in &composition {
+        let named: Vec<(&str, &str, Vec<&str>)> = products
+            .iter()
+            .map(|p| {
+                (
+                    p.product.as_str(),
+                    p.version.as_str(),
+                    p.archs.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            named,
+            [
+                (
+                    "SLE-BCI",
+                    "16.0",
+                    vec!["aarch64", "ppc64le", "s390x", "x86_64"]
+                ),
+                (
+                    "SLES",
+                    "16.0",
+                    vec!["aarch64", "ppc64le", "s390x", "x86_64"]
+                ),
+                ("SLES-SAP", "16.0", vec!["ppc64le", "x86_64"]),
+            ],
+            "{binary}"
+        );
+    }
+}
+
 #[test]
 fn unparsable_id_is_sanitized_in_the_log() {
     let mut document: ReportDocument = mtui_types::fixtures::MAXIMAL.parse().unwrap();

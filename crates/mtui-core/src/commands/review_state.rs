@@ -14,8 +14,8 @@ use crate::command::{Command, Scope};
 use crate::commands::support::one_line;
 use crate::error::{CommandError, CommandResult};
 use crate::review::{
-    Failure, Field, GroupReview, Owner, ReadContext, TEXT_LIMIT, UpdateReview, parse_target,
-    read_update,
+    Composition, Failure, Field, GroupReview, Owner, ReadContext, TEXT_LIMIT, UpdateReview,
+    parse_target, read_update,
 };
 use crate::session::Session;
 
@@ -408,6 +408,15 @@ fn render_table(
             .iter()
             .map(|cols| line(cols.iter().map(String::as_str).collect())),
     );
+    for review in reviews {
+        match &review.composition {
+            Composition::NotApplicable => {}
+            Composition::Unknown { reason } => {
+                out.push(format!("composed: {}: unknown: {reason}", review.update));
+            }
+            known => out.push(format!("composed: {}: {known}", review.update)),
+        }
+    }
     if !failed.is_empty() {
         out.push("could not read:".to_owned());
         out.extend(
@@ -637,6 +646,15 @@ mod tests {
             session.config.obs_api_url = DEAD.to_owned();
             let _ = run(&mut session, &[SLFO, "--json"]).await;
             let out = json_out(&buf);
+            let applies = if workflow == "gitea" {
+                "known"
+            } else {
+                "not_applicable"
+            };
+            assert_eq!(
+                out["rows"][0]["composition"]["status"], applies,
+                "{workflow}: {out}"
+            );
             let notes = out["notes"].as_array().unwrap();
             assert_eq!(notes.len(), 1, "{workflow}: {notes:?}");
             assert!(
@@ -649,6 +667,65 @@ mod tests {
         }
     }
 
+    /// The trento document as `SLFO`'s, generated from `commit`.
+    async fn mount_trento_document(server: &MockServer, commit: &str) {
+        let doc = crate::commands::testkit::teregen::trento_document_json(
+            SLFO,
+            &format!("{}{PR}", server.uri()),
+            commit,
+        );
+        get(
+            server,
+            &format!("/v2/reports/{SLFO}"),
+            ResponseTemplate::new(200).set_body_string(doc),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_current_document_names_the_products_composing_each_binary() {
+        let server = MockServer::start().await;
+        mount_template(&server, SLFO).await;
+        mount_trento_document(&server, HEAD).await;
+        mount_pull(&server, owed_review(), json!([])).await;
+        let (mut session, buf) = session_for(&server);
+        run(&mut session, &[SLFO]).await.unwrap();
+        let text = buf.contents();
+        assert!(
+            text.lines()
+                .any(|l| l == "composed: SUSE:SLFO:1.2:7: SLES-SAP 16.0 only"),
+            "{text}"
+        );
+
+        let (mut session, buf) = session_for(&server);
+        run(&mut session, &[SLFO, "--json"]).await.unwrap();
+        let out = json_out(&buf);
+        let composition = &out["rows"][0]["composition"];
+        insta::assert_snapshot!(serde_json::to_string_pretty(composition).unwrap());
+        assert_eq!(out["failed"], json!([]));
+    }
+
+    /// Classic maintenance has no composition and prints no line for it.
+    #[tokio::test]
+    async fn a_maintenance_update_has_no_composition() {
+        let server = MockServer::start().await;
+        let (mut session, buf) = session_for(&server);
+        session.config.obs_api_url = DEAD.to_owned();
+        session.config.teregen_api = DEAD.to_owned();
+        let _ = run(&mut session, &["SUSE:Maintenance:9:9", "--json"]).await;
+        let out = json_out(&buf);
+        assert_eq!(
+            out["rows"][0]["composition"],
+            json!({"status": "not_applicable"})
+        );
+
+        let (mut session, buf) = session_for(&server);
+        session.config.obs_api_url = DEAD.to_owned();
+        session.config.teregen_api = DEAD.to_owned();
+        let _ = run(&mut session, &["SUSE:Maintenance:9:9"]).await;
+        assert!(!buf.contents().contains("composed:"), "{}", buf.contents());
+    }
+
     #[tokio::test]
     async fn a_template_on_another_commit_is_stale() {
         let server = MockServer::start().await;
@@ -659,6 +736,11 @@ mod tests {
         run(&mut session, &[SLFO, "--json"]).await.unwrap();
         let out = json_out(&buf);
         assert_eq!(out["rows"][0]["template"], json!({"status": "stale"}));
+        assert_eq!(
+            out["rows"][0]["composition"],
+            json!({"status": "unknown", "reason": "the published document was generated from \
+                   another commit than the pull request head"})
+        );
         assert_eq!(first_review(&out)["owner"], json!({"status": "none"}));
         assert_eq!(
             out["rows"][0]["head"],
@@ -1179,6 +1261,38 @@ mod tests {
         let out = json_out(&buf);
         assert_eq!(out["failed"][0]["source"], "document");
         assert_eq!(out["rows"][0]["template"], json!({"status": "stale"}));
+        assert_eq!(
+            out["rows"][0]["composition"],
+            json!({"status": "unknown", "reason": "TeReGen flags the published document stale"})
+        );
+    }
+
+    /// The composition status of a row whose document is at the pull request
+    /// head, with TeReGen's template status answering `status`.
+    async fn composition_at_head(status: ResponseTemplate) -> Value {
+        let server = MockServer::start().await;
+        get(&server, &format!("/reports/{SLFO}/status"), status).await;
+        mount_trento_document(&server, HEAD).await;
+        mount_pull(&server, owed_review(), json!([])).await;
+        let (mut session, buf) = session_for(&server);
+        let _ = run(&mut session, &[SLFO, "--json"]).await;
+        json_out(&buf)["rows"][0]["composition"]["status"].clone()
+    }
+
+    /// A document at the pull request head is current whatever TeReGen's
+    /// template status says.
+    #[tokio::test]
+    async fn a_document_at_head_is_composed_when_the_template_status_fails() {
+        assert_eq!(
+            composition_at_head(ResponseTemplate::new(503)).await,
+            "known"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_document_at_head_is_composed_when_teregen_reports_no_template() {
+        let missing = ok(json!({"template": false, "minion_state": "finished"}));
+        assert_eq!(composition_at_head(missing).await, "known");
     }
 
     fn group_at(group: &str, since: &str) -> GroupReview {
@@ -1207,6 +1321,7 @@ mod tests {
             head: Field::NotApplicable,
             base: Field::NotApplicable,
             template: crate::review::Template::Unknown,
+            composition: Composition::NotApplicable,
             failures: Vec::new(),
             notes: Vec::new(),
         };

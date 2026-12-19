@@ -3,6 +3,7 @@
 //! the update. Typed data for `review_state` and any other reader; nothing
 //! here assigns, locks, regenerates or loads.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
@@ -14,7 +15,7 @@ use mtui_datasources::{
     DocumentFetch, Gitea, GiteaError, HttpClient, ObsRealmCache, Osc, PullReviewGate, PullState,
     PullVerdict, TeReGen, TemplateStatus, TeregenV2, TeregenV2Error, sanitize_url,
 };
-use mtui_types::report_document::{DocWorkflow, ReportDocument};
+use mtui_types::report_document::{ComposedOn, DocWorkflow, ReportDocument};
 use mtui_types::{RequestKind, RequestReviewID};
 use serde::Serialize;
 
@@ -212,6 +213,77 @@ impl fmt::Display for Template {
     }
 }
 
+/// Which products compose each binary of an SLFO update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Composition {
+    /// Read from a document that matches the update.
+    Known {
+        /// Binary name -> the products composing it.
+        binaries: BTreeMap<String, Vec<ComposedOn>>,
+        /// The built binaries no product composes; unknown while TeReGen does
+        /// not serve the built set, so `binaries` may not be all of them.
+        not_composed: Field<Vec<String>>,
+    },
+    /// Could not be read.
+    Unknown {
+        /// Why, as one line.
+        reason: String,
+    },
+    /// Not served as a Gitea pull request.
+    NotApplicable,
+}
+
+impl Composition {
+    /// The composition `doc` declares, or not applicable unless it is a Gitea
+    /// pull request.
+    #[must_use]
+    pub fn of(doc: &ReportDocument) -> Self {
+        if doc.workflow != DocWorkflow::Gitea {
+            return Self::NotApplicable;
+        }
+        Self::Known {
+            binaries: doc.install.composition(),
+            not_composed: Field::Unknown,
+        }
+    }
+
+    pub(crate) fn unknown(reason: &str) -> Self {
+        Self::Unknown {
+            reason: one_line(reason, Some(TEXT_LIMIT)),
+        }
+    }
+}
+
+/// `SLES 16.0, SLES-SAP 16.0`, `SLES-SAP 16.0 only`; `?` when unknown.
+impl fmt::Display for Composition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let binaries = match self {
+            Self::Known { binaries, .. } => binaries,
+            Self::Unknown { .. } => return f.write_str("?"),
+            Self::NotApplicable => return f.write_str("n/a"),
+        };
+        let sets: BTreeSet<BTreeSet<(&str, &str)>> = binaries
+            .values()
+            .map(|on| {
+                on.iter()
+                    .map(|p| (p.product.as_str(), p.version.as_str()))
+                    .collect()
+            })
+            .collect();
+        let products: BTreeSet<(&str, &str)> = sets.iter().flatten().copied().collect();
+        let named: Vec<String> = products.iter().map(|(p, v)| format!("{p} {v}")).collect();
+        match named.as_slice() {
+            [] => f.write_str("no install targets in the document"),
+            [one] => write!(f, "{one} only"),
+            many if sets.len() > 1 => {
+                write!(f, "{} (not every binary on each)", many.join(", "))
+            }
+            many => f.write_str(&many.join(", ")),
+        }
+    }
+}
+
 /// The source a failure came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -271,6 +343,8 @@ pub struct UpdateReview {
     pub base: Field<String>,
     /// The template.
     pub template: Template,
+    /// Which products compose each binary.
+    pub composition: Composition,
     /// The sources that could not be read (not serialised with the row: a
     /// listing carries them once, beside its rows).
     #[serde(skip)]
@@ -292,6 +366,7 @@ impl UpdateReview {
             head: Field::Unknown,
             base: Field::Unknown,
             template: Template::Unknown,
+            composition: Composition::unknown("not read"),
             failures: Vec::new(),
             notes: Vec::new(),
         }
@@ -491,6 +566,9 @@ pub async fn read_update(
             out.workflow = Field::Known(Workflow::Gitea);
             fill_pull(&mut out, read_pulls(ctx, &api, groups).await);
             out.template = Template::NotApplicable;
+            out.composition = Composition::unknown(
+                "a pull request URL names no RRID, so no published document is read",
+            );
         }
         Target::Rrid(rrid) => {
             let id = rrid.to_string();
@@ -500,6 +578,7 @@ pub async fn read_update(
                     DocRead::Doc(doc) if matches!(doc.workflow, DocWorkflow::Gitea) => {
                         out.workflow = Field::Known(Workflow::Gitea);
                         note_arches(&mut out, &doc);
+                        out.composition = Composition::of(&doc);
                         match pull_of(&doc, &rrid) {
                             Ok(api) => {
                                 let pulls = read_pulls(ctx, &api, groups).await;
@@ -532,10 +611,13 @@ pub async fn read_update(
                     DocRead::Doc(doc) => {
                         out.workflow = Field::Known(Workflow::Obs);
                         note_arches(&mut out, &doc);
+                        out.composition = Composition::NotApplicable;
                         fill_obs(&mut out, &rrid, read_obs(ctx, &rrid).await);
                         Commit::NotNeeded
                     }
                     DocRead::Stale => {
+                        out.composition =
+                            Composition::unknown("TeReGen flags the published document stale");
                         out.fail(
                             Source::Document,
                             "TeReGen flags the published document stale, so it names no pull \
@@ -544,6 +626,7 @@ pub async fn read_update(
                         Commit::ServerStale
                     }
                     DocRead::Failed(reason) => {
+                        out.composition = Composition::unknown(&reason);
                         out.fail(
                             Source::Document,
                             &format!(
@@ -554,9 +637,15 @@ pub async fn read_update(
                         Commit::Unknown
                     }
                 };
+                if matches!(out.composition, Composition::Known { .. })
+                    && let Some(reason) = unmatched(&commit)
+                {
+                    out.composition = Composition::unknown(reason);
+                }
                 out.template = template_of(&mut out, status, commit);
             } else {
                 out.workflow = Field::Known(Workflow::Obs);
+                out.composition = Composition::NotApplicable;
                 let (status, gate) = tokio::join!(read_status(ctx, &id), read_obs(ctx, &rrid));
                 fill_obs(&mut out, &rrid, gate);
                 out.template = template_of(&mut out, status, Commit::NotNeeded);
@@ -564,6 +653,30 @@ pub async fn read_update(
         }
     }
     out
+}
+
+/// Why a document's composition cannot be taken as the update's, judged by
+/// its origin commit against the pull request head; `None` when they match.
+fn unmatched(commit: &Commit) -> Option<&'static str> {
+    match commit {
+        Commit::Compare {
+            commit: Some(commit),
+            head: Some(head),
+        } if commit == head => None,
+        Commit::Compare {
+            commit: Some(_),
+            head: Some(_),
+        } => Some(
+            "the published document was generated from another commit than the pull request head",
+        ),
+        Commit::Compare { commit: None, .. } => {
+            Some("the published document names no update.origin.commit")
+        }
+        Commit::Compare { head: None, .. } => Some("the pull request could not be read"),
+        Commit::NotNeeded | Commit::ServerStale | Commit::Unknown => {
+            Some("the published document's pull request could not be confirmed as the update's")
+        }
+    }
 }
 
 fn note_arches(out: &mut UpdateReview, doc: &ReportDocument) {
@@ -791,6 +904,47 @@ fn template_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn composed(binaries: &[(&str, &[&str])]) -> Composition {
+        Composition::Known {
+            binaries: binaries
+                .iter()
+                .map(|(b, products)| {
+                    let on = products
+                        .iter()
+                        .map(|p| ComposedOn {
+                            product: (*p).to_owned(),
+                            version: "16.0".to_owned(),
+                            archs: vec!["x86_64".to_owned()],
+                        })
+                        .collect();
+                    ((*b).to_owned(), on)
+                })
+                .collect(),
+            not_composed: Field::Unknown,
+        }
+    }
+
+    #[test]
+    fn composition_summaries() {
+        let cases = [
+            (composed(&[("a", &["SLES-SAP"])]), "SLES-SAP 16.0 only"),
+            (
+                composed(&[("a", &["SLES", "SLES-SAP"]), ("b", &["SLES", "SLES-SAP"])]),
+                "SLES 16.0, SLES-SAP 16.0",
+            ),
+            (
+                composed(&[("a", &["SLES", "SLES-SAP"]), ("b", &["SLES-SAP"])]),
+                "SLES 16.0, SLES-SAP 16.0 (not every binary on each)",
+            ),
+            (composed(&[]), "no install targets in the document"),
+            (Composition::unknown("x"), "?"),
+            (Composition::NotApplicable, "n/a"),
+        ];
+        for (composition, want) in cases {
+            assert_eq!(composition.to_string(), want);
+        }
+    }
 
     fn status(
         template: bool,
