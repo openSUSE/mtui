@@ -954,7 +954,7 @@ async fn read_base<R>(
     ran_under: Option<&ScopeSlot>,
     f: impl FnOnce(&TestReportBase) -> Result<R, McpCommandError>,
 ) -> Result<R, McpCommandError> {
-    let _scope = session.scoped_lock(template).await;
+    let _scope = session.target_lock(template).await?;
     let guard = session.session().lock().await;
     let rrid = resolve_rrid(&guard, template)?;
     record_scope(ran_under, || CallScope::Templates(vec![rrid.clone()]));
@@ -1010,7 +1010,7 @@ async fn write_expanded(
     keep_stored: bool,
     f: impl FnOnce(&mut TestReportBase, Value) -> Result<Written, McpCommandError>,
 ) -> Result<Value, McpCommandError> {
-    let _scope = session.scoped_lock(template).await;
+    let _scope = session.target_lock(template).await?;
     let mut guard = session.session().lock().await;
     let rrid = resolve_rrid(&guard, template)?;
     record_scope(ran_under, || CallScope::Templates(vec![rrid.clone()]));
@@ -1221,7 +1221,7 @@ async fn report_files(
     template: Option<&str>,
     ran_under: Option<&ScopeSlot>,
 ) -> Result<Value, McpCommandError> {
-    let _scope = session.scoped_lock(template).await;
+    let _scope = session.target_lock(template).await?;
     let FileScope {
         id,
         dir,
@@ -1320,7 +1320,7 @@ async fn report_file_read(
     template: Option<&str>,
     ran_under: Option<&ScopeSlot>,
 ) -> Result<Value, McpCommandError> {
-    let _scope = session.scoped_lock(template).await;
+    let _scope = session.target_lock(template).await?;
     let FileScope {
         id,
         dir,
@@ -2006,7 +2006,7 @@ async fn report_statistics_write(
             one_line(&Value::from(dropped).to_string(), Some(MESSAGE_LIMIT))
         )));
     }
-    let _scope = session.scoped_lock(template).await;
+    let _scope = session.target_lock(template).await?;
     let mut guard = session.session().lock().await;
     let rrid = resolve_rrid(&guard, template)?;
     record_scope(ran_under, || CallScope::Templates(vec![rrid.clone()]));

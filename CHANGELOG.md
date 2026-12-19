@@ -1323,6 +1323,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- MCP: with several templates loaded, `regenerate` called with neither
+  `template=` nor an RRID is refused with `more than one template is loaded
+  (…); pass -T/--template <RRID> (template=<RRID> over MCP)`, taking no
+  template lock and not the session exclusively, instead of regenerating
+  whichever template was active. The `report_*` tools, `get` and `put` called
+  with no `template=` are refused the same way before taking any template
+  lock, instead of first waiting for any call running on the active template
+  (#1139).
 - Rollback checks order blocks by start time and entry. Unstamped blocks
   precede stamped blocks and are ordered by entry number. Findings give each block's start time
   when it is recorded.

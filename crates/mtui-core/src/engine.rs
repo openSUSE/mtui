@@ -11,7 +11,7 @@
 
 use clap::ArgMatches;
 
-use crate::command::{Command, Scope, addresses_template};
+use crate::command::{Command, Scope, addresses_template, takes_all_templates};
 use crate::error::CommandError;
 use crate::registry::Registry;
 use crate::session::Session;
@@ -232,8 +232,10 @@ fn base_subcommand(command: &dyn Command) -> clap::Command {
                 .help("RRID of a single loaded template to act on"),
         );
     }
+    if !takes_all_templates(command) {
+        return cmd;
+    }
     let all_templates_help = match command.scope() {
-        Scope::Single => return cmd,
         Scope::Fanout => {
             "Act on every loaded template (the default for this command); =false narrows to the \
              active or sole one"
@@ -246,6 +248,7 @@ fn base_subcommand(command: &dyn Command) -> clap::Command {
             "Act on every loaded template; omitted, acts on the active one, or on all headlessly \
              with several loaded"
         }
+        Scope::Single => return cmd,
     };
 
     cmd.arg(

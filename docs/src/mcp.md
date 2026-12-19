@@ -411,12 +411,13 @@ Omitting both parameters resolves per command: a read/annotate tool
 output with an `=== <RRID> ===` banner. A host-mutating or remote-write tool
 (`update`, `prepare`, `downgrade`, `install`, `uninstall`, `set_repo`, `run`,
 `reboot`, `lock`, `unlock`, `add_host`, `remove_host`, `approve`, `reject`,
-`assign`, `unassign`, `request_review`, `commit`, plus the hand-written `get`/
-`put` transfer tools) **never implicitly fans out**: with several templates
-loaded and neither parameter set, the call is refused rather than guessed at —
-the error names the loaded RRIDs and the `template=`/`all_templates=true`
-escape hatches. This is the same rule the `report_*` tools use for their own
-required-with-several-loaded `template` parameter (below).
+`assign`, `unassign`, `request_review`, `commit`, `regenerate` without an
+`rrid`, plus the hand-written `get`/`put` transfer tools) **never implicitly
+fans out**: with several templates loaded and neither parameter set, the call
+is refused rather than guessed at — the error names the loaded RRIDs and the
+`template=` escape hatch, and `all_templates=true` for a tool that accepts it
+(not `regenerate`, `get` or `put`). This is the same rule the `report_*` tools
+use for their own required-with-several-loaded `template` parameter (below).
 
 A fanned-out call that fails on one template keeps running on the others and
 reports an aggregate failure at the end.
@@ -441,9 +442,10 @@ one by one in sorted order, holding those it has taken and listing them in
 `session_info`'s `locks`; two such reads cannot deadlock because both take the
 locks in that order. A call whose template does not resolve (`template=`
 naming one that is not loaded, or no `template=` for a tool that acts on one
-template while several are loaded) takes no template lock and no gate, and
-fails with its own error. A forced or changed reload of a loaded template,
-`unload`, `regenerate`, the setters, a write that fans out over several
+template while several are loaded, `regenerate` without an `rrid` included)
+takes no template lock and no gate, and fails with its own error. A forced or
+changed reload of a loaded template, `unload`, `regenerate` (with an `rrid`,
+or a template it resolves to), the setters, a write that fans out over several
 templates and a call with nothing loaded take the gate exclusively, so they
 wait for every running call on the session to end.
 
@@ -1949,14 +1951,15 @@ and nothing is written there.
 
 ## Report document tools
 
-Fifteen hand-written tools work on the loaded report as a **document**: eleven read
-and edit it as named sections and issues rather than lines of text, two list
-and read its files, and two write and back-fill its `statistics`. Each accepts an optional
-**`template="<RRID>"`** selecting which loaded template to act on; with more than
-one template loaded an unscoped call is refused — the same "one template, or
-refuse" rule described under [Multiple templates: scoping and
-fan-out](#multiple-templates-scoping-and-fan-out) — and with zero or one loaded
-it may be omitted. All refuse cleanly when no report is loaded.
+Fifteen hand-written tools work on the loaded report as a **document**: eleven
+read and edit it as named sections and issues rather than lines of text, two
+list and read its files, and two write and back-fill its `statistics`. Each
+accepts an optional **`template="<RRID>"`** selecting which loaded template to
+act on; with more than one template loaded an unscoped call is refused before
+it takes a template lock — the same "one template, or refuse" rule described
+under [Multiple templates: scoping and
+fan-out](#multiple-templates-scoping-and-fan-out) — and with zero or one
+loaded it may be omitted. All refuse cleanly when no report is loaded.
 
 The sections are `verdict`, `comment`, `people`, `update`, `install`, `issues`,
 `new_issues`, `testing` and `review`; `review` is absent from a PI report, and
