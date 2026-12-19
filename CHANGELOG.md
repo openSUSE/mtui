@@ -34,6 +34,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   whose section is not an object mtui can write into; it stops before the
   next template on a cancel, and is refused with no report loaded.
   **MCP schema note:** two new tools, both in the `core` profile.
+- MCP: `session_info` adds `reports`, one row per loaded template with its
+  `rrid`, its report document's current `revision` (`null` without a
+  document), `dirty` and `busy`, so a client can see that its read is stale
+  without reading the report. A template a running call holds is `busy` with
+  `revision` and `dirty` `null`, and `reports` is `null` while an exclusive
+  call holds the session; `session_info` still waits for neither. **MCP
+  schema note:** the `session_info` description names the new key; no
+  property changed.
 - `commit` sends the report's `statistics` while TeReGen serves the section,
   writing mtui's parts into TeReGen's section and sending every other part of
   it back as it came, keys mtui does not model included. A section mtui
