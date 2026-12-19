@@ -277,9 +277,18 @@ The three lifecycle tools are always part of the `core` profile.
   server restarted, see [Instance ids](#instance-ids)), the session's `kind`
   (`process`, `connection` or `handle`), `transport`, `idle_timeout_s`, `idle_remaining_s`
   (`null` on stdio, where nothing sweeps), the loaded `templates`, the
-  `active` one, `jobs_running`, `locks`, `waiting_exclusive` and `faults`.
-  `templates` and `active` are
-  `null` while an exclusive call holds the session. `locks` lists every call
+  `active` one, `reports`, `jobs_running`, `locks`, `waiting_exclusive` and
+  `faults`.
+  `templates`, `active` and `reports` are
+  `null` while an exclusive call holds the session. `reports` has one row
+  per loaded template: its `rrid`, the `revision` of its report document as
+  the `report_*` reads return it (`null` when the template has no document;
+  see [`revision` and
+  `if_revision`](#several-clients-on-one-report-revision-and-if_revision)),
+  `dirty` (whether the document holds uncommitted edits) and `busy`. A
+  template a running call holds is listed with `busy` `true` and `revision`
+  and `dirty` `null`, since reading them would mean waiting for that call.
+  That call is one of the `locks` rows. `locks` lists every call
   holding or waiting on this session's registry gate, a template lock or the
   session itself, oldest first: its `tool`, `rrid` (`null` for a gate-only
   request), `job` (a background job's id, else `null`), `gate` (`shared` or
@@ -1978,7 +1987,9 @@ loaded document's content, such as `r3f9c2a1b77d0`. Every write
 (`report_section_write`, `report_section_clear`, `report_field_write`,
 `report_field_patch`, `report_issue_write`, `report_new_issue_write`,
 `report_new_issue_delete`) takes an optional `if_revision` and returns the
-document's new `revision`.
+document's new `revision`. `session_info` lists each loaded template's
+current `revision` under `reports`, so a client can tell that its read is
+stale without reading the report again.
 
 - With `if_revision`, a write is checked before anything else, under the
   template's lock, and refused when the document is no longer the one that

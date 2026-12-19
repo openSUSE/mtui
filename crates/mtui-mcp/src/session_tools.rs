@@ -16,6 +16,7 @@ use crate::provider::SessionRegistry;
 use crate::session::{JobState, McpCommandError, McpSession, SessionKind};
 use crate::tool_args::{opt_str, refuse, reject_unknown_for, schema};
 use crate::tools::ToolDescriptor;
+use mtui_core::{ReportAccess, Session};
 use mtui_types::sanitize::{QUOTE_LIMIT, one_line};
 
 /// The `_meta` key that carries a handle when a client cannot add a tool argument.
@@ -59,7 +60,11 @@ pub fn session_tool_descriptors() -> Vec<ToolDescriptor> {
                           restarted) and `instance_started`, `kind` (process, connection, \
                           handle), \
                           `transport`, `idle_timeout_s`, `idle_remaining_s` (null when nothing \
-                          sweeps it), loaded `templates`, the `active` one, `jobs_running` \
+                          sweeps it), loaded `templates`, the `active` one, `reports`: each \
+                          loaded template's `rrid`, its report document's current `revision` \
+                          (null without a document), `dirty` and `busy` (true, with \
+                          `revision` and `dirty` null, while a running call holds the \
+                          template), `jobs_running` \
                           and `locks`: every call holding or waiting on the session's registry \
                           gate, a template lock or the session itself (`tool`, `rrid`, `job`, \
                           `gate`, `state`, `started_ms`, `elapsed_s`), `waiting_exclusive`: \
@@ -245,12 +250,13 @@ async fn info(session: &Arc<McpSession>) -> Value {
         .count();
 
     // A call holding the session exclusively must not stall a status read.
-    let (templates, active) = match session.session().try_lock() {
+    let (templates, active, reports) = match session.session().try_lock() {
         Ok(guard) => (
             json!(guard.templates.rrids()),
             json!(guard.templates.active_rrid()),
+            json!(report_rows(&guard)),
         ),
-        Err(_) => (Value::Null, Value::Null),
+        Err(_) => (Value::Null, Value::Null, Value::Null),
     };
     json!({
         "instance": session.instance().id(),
@@ -261,11 +267,36 @@ async fn info(session: &Arc<McpSession>) -> Value {
         "idle_remaining_s": idle_remaining_s,
         "templates": templates,
         "active": active,
+        "reports": reports,
         "jobs_running": jobs_running,
         "locks": session.lock_view(),
         "faults": session.fault_view(),
         "waiting_exclusive": session.waiting_exclusive_view(),
     })
+}
+
+/// One row per loaded template: its document's revision and dirty flag, or
+/// `busy` when a running call holds its entry. Never waits.
+fn report_rows(session: &Session) -> Vec<Value> {
+    let rrids = session.templates.rrids();
+    let rows = rrids.into_iter().filter_map(|rrid| {
+        // Read through the session: it holds its own guard on the active entry.
+        let read = session.with_report(&rrid, |report| {
+            let base = report.base();
+            let revision = base.document_revision().and_then(Result::ok);
+            (revision, base.document_dirty)
+        });
+        match read {
+            Ok((revision, dirty)) => Some(json!({
+                "rrid": rrid, "revision": revision, "dirty": dirty, "busy": false,
+            })),
+            Err(ReportAccess::Busy) => Some(json!({
+                "rrid": rrid, "revision": null, "dirty": null, "busy": true,
+            })),
+            Err(ReportAccess::NotLoaded) => None,
+        }
+    });
+    rows.collect()
 }
 
 #[cfg(test)]
@@ -378,6 +409,7 @@ mod tests {
                 "jobs_running",
                 "kind",
                 "locks",
+                "reports",
                 "templates",
                 "transport",
                 "waiting_exclusive",
@@ -398,6 +430,7 @@ mod tests {
         let remaining = info["idle_remaining_s"].as_u64().expect("a number");
         assert!((599..=600).contains(&remaining), "{info}");
         assert_eq!(info["templates"], json!([]));
+        assert_eq!(info["reports"], json!([]));
         assert_eq!(info["active"], Value::Null);
         assert_eq!(info["jobs_running"], 0);
         assert_eq!(info["locks"], json!([]));
@@ -473,7 +506,133 @@ mod tests {
             .await
             .expect("must not block behind an exclusive dispatch");
         assert_eq!(info["templates"], Value::Null);
+        assert_eq!(info.get("reports"), Some(&Value::Null));
         assert_eq!(info["active"], Value::Null);
+    }
+
+    const RRID_A: &str = "SUSE:Maintenance:1:1";
+    const RRID_B: &str = "SUSE:Maintenance:2:2";
+
+    /// A session holding one report per `(rrid, document)`, none of them guarded.
+    async fn loaded(reports: &[(&str, Option<&str>)]) -> Arc<McpSession> {
+        use mtui_testreport::{ObsReport, TestReport};
+        use mtui_types::RequestReviewID;
+
+        let session = McpSession::new(Config::default());
+        {
+            let mut guard = session.session().lock().await;
+            for (rrid, document) in reports {
+                let mut report = ObsReport::new(guard.config.clone());
+                report.base_mut().rrid = Some(RequestReviewID::parse(rrid).unwrap());
+                report.base_mut().document = document.map(|raw| raw.parse().unwrap());
+                guard.templates.add(Box::new(report));
+            }
+        }
+        session
+    }
+
+    /// A report tool's reply for `rrid`.
+    async fn report_tool(session: &McpSession, name: &str, rrid: &str, mut kwargs: Value) -> Value {
+        kwargs["template"] = json!(rrid);
+        crate::document_tools::dispatch_document_tool(
+            session,
+            name,
+            kwargs.as_object().unwrap(),
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{name} failed: {e:?}"))
+    }
+
+    /// `info` under a deadline, so a row that waits on a lock fails the test.
+    async fn info_at_once(session: &Arc<McpSession>) -> Value {
+        tokio::time::timeout(std::time::Duration::from_secs(2), info(session))
+            .await
+            .expect("session_info must not wait")
+    }
+
+    /// Kills: every row read off the active report, and the active entry
+    /// try-locked past the guard the session itself holds on it.
+    #[tokio::test]
+    async fn info_reports_each_templates_own_revision() {
+        use mtui_types::fixtures::{MAINTENANCE_OBS, PI};
+
+        let session = loaded(&[(RRID_A, Some(MAINTENANCE_OBS)), (RRID_B, Some(PI))]).await;
+        assert!(session.session().lock().await.activate(RRID_A).is_active());
+        let read_a = report_tool(&session, "report_sections", RRID_A, json!({})).await;
+        let read_b = report_tool(&session, "report_sections", RRID_B, json!({})).await;
+        assert!(read_a["revision"].is_string(), "{read_a}");
+        assert_ne!(read_a["revision"], read_b["revision"]);
+
+        let info = info_at_once(&session).await;
+        assert_eq!(
+            info["reports"],
+            json!([
+                { "rrid": RRID_A, "revision": read_a["revision"], "dirty": false, "busy": false },
+                { "rrid": RRID_B, "revision": read_b["revision"], "dirty": false, "busy": false },
+            ])
+        );
+        assert_eq!(info["templates"], json!([RRID_A, RRID_B]));
+        assert_eq!(info["active"], RRID_A);
+    }
+
+    /// Kills: a revision kept from the first read instead of the document's
+    /// current one.
+    #[tokio::test]
+    async fn info_revision_moves_with_a_write() {
+        let session = loaded(&[(RRID_A, Some(mtui_types::fixtures::MAINTENANCE_OBS))]).await;
+        let before = info_at_once(&session).await["reports"][0].clone();
+        assert!(before["revision"].is_string(), "{before}");
+
+        let written = report_tool(
+            &session,
+            "report_section_write",
+            RRID_A,
+            json!({ "section": "verdict", "value": "PASSED" }),
+        )
+        .await;
+        assert_ne!(written["revision"], before["revision"]);
+
+        let after = info_at_once(&session).await["reports"][0].clone();
+        assert_eq!(after["revision"], written["revision"]);
+        assert_eq!(
+            (&before["dirty"], &after["dirty"]),
+            (&json!(false), &json!(true))
+        );
+    }
+
+    /// Kills: a row that waits for its entry, and a held entry reported as a
+    /// template without a document.
+    #[tokio::test]
+    async fn info_marks_a_held_template_busy_without_waiting() {
+        use mtui_types::fixtures::{MAINTENANCE_OBS, PI};
+
+        let session = loaded(&[(RRID_A, Some(MAINTENANCE_OBS)), (RRID_B, Some(PI))]).await;
+        let entry = {
+            let mut guard = session.session().lock().await;
+            guard.templates.set_active(RRID_A);
+            guard.templates.handle(RRID_B).expect("loaded")
+        };
+        let _held = entry.lock_owned().await;
+
+        let info = info_at_once(&session).await;
+        assert_eq!(info["reports"][0]["busy"], false, "{info}");
+        assert!(info["reports"][0]["revision"].is_string(), "{info}");
+        assert_eq!(
+            info["reports"][1],
+            json!({ "rrid": RRID_B, "revision": null, "dirty": null, "busy": true })
+        );
+    }
+
+    /// Kills: "no document" and "busy" collapsed into one state.
+    #[tokio::test]
+    async fn info_tells_a_template_without_a_document_from_a_busy_one() {
+        let session = loaded(&[(RRID_A, None)]).await;
+        let info = info_at_once(&session).await;
+        assert_eq!(
+            info["reports"],
+            json!([{ "rrid": RRID_A, "revision": null, "dirty": false, "busy": false }])
+        );
     }
 
     #[tokio::test]
