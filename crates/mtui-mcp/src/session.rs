@@ -656,7 +656,7 @@ impl PanickedCall {
 }
 
 /// What a [`ReportEntry`] shares; a [`Fault`] holds it weakly.
-type EntryCell = Mutex<Box<dyn mtui_testreport::TestReport + Send + Sync>>;
+pub(crate) type EntryCell = Mutex<Box<dyn mtui_testreport::TestReport + Send + Sync>>;
 
 /// A loaded template's entry, as a call that may panic on it found it.
 pub(crate) type Suspect = (String, std::sync::Weak<EntryCell>);
@@ -962,6 +962,8 @@ pub struct McpSession {
     stranded: StdMutex<Vec<(String, ReportEntry)>>,
     /// Templates a non-read-only call panicked on; see [`Fault`].
     faults: StdMutex<Vec<Fault>>,
+    /// Which client's tag holds each loaded template for the report writes.
+    writers: crate::writers::WriterBoard,
     /// Cancelled once the server's shutdown reached this session: every new
     /// call, job and dispatch is refused from then on.
     shutdown: CancellationToken,
@@ -1233,6 +1235,7 @@ impl McpSession {
             retired: Arc::new(AtomicBool::new(false)),
             stranded: StdMutex::new(Vec::new()),
             faults: StdMutex::new(Vec::new()),
+            writers: crate::writers::WriterBoard::default(),
             shutdown: CancellationToken::new(),
             shutdown_grace: std::sync::OnceLock::new(),
             teregen_writer: StdMutex::new(None),
@@ -2374,6 +2377,11 @@ impl McpSession {
                 panic_guard::resume(panicked)
             }
         }
+    }
+
+    /// The writer tags of this session's loaded templates.
+    pub(crate) fn writers(&self) -> &crate::writers::WriterBoard {
+        &self.writers
     }
 
     /// The live faults, for `session_info`.
@@ -10702,6 +10710,55 @@ mod tests {
             .expect("the job exists");
         assert_eq!(status.state, JobState::Running);
         sess.job_cancel(&job).await.expect("cancel answers");
+    }
+
+    /// A verdict write to `RRID_B` carrying `extra`.
+    async fn write_verdict(
+        sess: &McpSession,
+        value: &str,
+        extra: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let mut kwargs =
+            serde_json::json!({"section": "verdict", "value": value, "template": RRID_B});
+        for (key, arg) in extra.as_object().unwrap() {
+            kwargs[key] = arg.clone();
+        }
+        let kwargs = kwargs.as_object().unwrap();
+        crate::document_tools::dispatch_document_tool(sess, "report_section_write", kwargs, None)
+            .await
+            .map_err(|e| e.stderr)
+    }
+
+    /// Mutations caught: a writer's hold dropped by a `load_template` that
+    /// only reactivates, or kept across one that replaces the loaded copy.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_writers_hold_lasts_until_load_template_replaces_the_copy() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
+        let (sess, registry, job, _teregen, _dir) = reload_behind_a_job(true).await;
+        sess.job_cancel(&job).await.expect("cancel answers");
+        let tagged = serde_json::json!({"writer": "agent-a"});
+        write_verdict(&sess, "PASSED", tagged).await.unwrap();
+
+        let out = sess
+            .run_command(&registry, "load_template", &load_argv(RRID_B))
+            .await
+            .expect("the reload is not refused");
+        assert!(out.contains(&format!("activated {RRID_B}")), "{out}");
+        let msg = write_verdict(&sess, "FAILED", serde_json::json!({})).await;
+        assert!(
+            msg.unwrap_err()
+                .starts_with(&format!("template {RRID_B} is held by writer `agent-a`")),
+        );
+
+        let mut argv = load_argv(RRID_B);
+        argv.push("--discard-authored".to_owned());
+        sess.run_command(&registry, "load_template", &argv)
+            .await
+            .expect("the full reload");
+        write_verdict(&sess, "FAILED", serde_json::json!({}))
+            .await
+            .unwrap();
     }
 
     /// A reload of a template whose server copy changed still needs the

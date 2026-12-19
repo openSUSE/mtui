@@ -52,6 +52,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   whose section is not an object mtui can write into; it stops before the
   next template on a cancel, and is refused with no report loaded.
   **MCP schema note:** two new tools, both in the `core` profile.
+- MCP: the report write tools (`report_section_write`,
+  `report_section_clear`, `report_field_write`, `report_field_patch`,
+  `report_issue_write`, `report_new_issue_write`, `report_new_issue_delete`)
+  take an optional `writer` tag, so clients sharing a session can tell who
+  is editing a template. The first tagged write holds the template: a write
+  with another tag, or none, is then refused, naming the holder.
+  `takeover="<holder>"` with `writer` replaces that holder and is refused
+  when a third tag holds the template by then. A refused write never takes
+  or moves the hold, which lasts until the loaded copy is unloaded or
+  replaced by a reload (a `load_template` that only reactivates an unchanged
+  template keeps it) and shows as `writer` in `session_info`'s `reports`
+  rows. The tag is
+  self-declared, not a security boundary, and nothing changes until a client
+  sends one. **MCP schema note:** the seven tools gain the optional string
+  properties `writer` and `takeover`, and the `session_info` description
+  names the new row key.
 - MCP: `session_info` adds `reports`, one row per loaded template with its
   `rrid`, its report document's current `revision` (`null` without a
   document), `dirty` and `busy`, so a client can see that its read is stale

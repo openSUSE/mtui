@@ -6309,3 +6309,385 @@ async fn report_statistics_sync_is_refused_with_nothing_loaded() {
 
     assert!(msg.contains("no report loaded"), "{msg}");
 }
+
+// ---- writer / takeover -------------------------------------------------- //
+
+fn held_message(rrid: &str, holder: &str) -> String {
+    format!(
+        "template {rrid} is held by writer `{holder}`; nothing was written. To replace that \
+         writer, repeat the write with your own `writer` and `takeover=\"{holder}\"`"
+    )
+}
+
+/// A verdict write to `rrid` carrying `extra`, `writer` and `takeover` among it.
+async fn try_verdict(
+    session: &McpSession,
+    rrid: &str,
+    value: &str,
+    extra: Value,
+) -> Result<Value, String> {
+    let mut kwargs = json!({"section": "verdict", "value": value, "template": rrid});
+    for (key, arg) in extra.as_object().unwrap() {
+        kwargs[key] = arg.clone();
+    }
+    try_call(session, "report_section_write", kwargs)
+        .await
+        .map_err(|e| e.stderr)
+}
+
+async fn verdict(session: &McpSession, rrid: &str) -> Value {
+    let args = json!({"section": "verdict", "template": rrid});
+    call(session, "report_section_read", args).await["data"].clone()
+}
+
+/// A session with `RRID` and `OTHER` loaded.
+async fn loaded_two() -> Arc<McpSession> {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    let mut guard = session.session().lock().await;
+    let second = report(&guard, OTHER, Some(MAINTENANCE_OBS));
+    guard.templates.add(Box::new(second));
+    drop(guard);
+    session
+}
+
+/// Mutations caught: the hold never taken; the holder's own tag refused; a
+/// held template admitting another tag or an untagged write; an unheld one
+/// refusing an untagged write.
+#[tokio::test]
+async fn a_tagged_write_holds_the_template_against_other_writers() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    try_verdict(&session, RRID, "FAILED", json!({}))
+        .await
+        .unwrap();
+    try_verdict(&session, RRID, "PASSED", json!({}))
+        .await
+        .unwrap();
+
+    try_verdict(&session, RRID, "FAILED", json!({"writer": "agent-a"}))
+        .await
+        .unwrap();
+    try_verdict(&session, RRID, "PASSED", json!({"writer": "agent-a"}))
+        .await
+        .unwrap();
+
+    let held = state(&session, RRID).await;
+    for extra in [json!({"writer": "agent-b"}), json!({})] {
+        let msg = try_verdict(&session, RRID, "FAILED", extra.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(msg, held_message(RRID, "agent-a"), "{extra}");
+        assert_eq!(state(&session, RRID).await, held, "{extra}");
+    }
+}
+
+/// Mutations caught: `takeover` ignored; the hold left with the replaced
+/// writer; a retried takeover refused once it has landed.
+#[tokio::test]
+async fn a_takeover_naming_the_holder_moves_the_hold() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    try_verdict(&session, RRID, "PASSED", json!({"writer": "agent-a"}))
+        .await
+        .unwrap();
+
+    let takeover = json!({"writer": "agent-b", "takeover": "agent-a"});
+    try_verdict(&session, RRID, "FAILED", takeover.clone())
+        .await
+        .unwrap();
+    assert_eq!(verdict(&session, RRID).await, "FAILED");
+
+    let msg = try_verdict(&session, RRID, "PASSED", json!({"writer": "agent-a"})).await;
+    assert_eq!(msg.unwrap_err(), held_message(RRID, "agent-b"));
+    try_verdict(&session, RRID, "PASSED", takeover)
+        .await
+        .unwrap();
+    try_verdict(&session, RRID, "FAILED", json!({"writer": "agent-b"}))
+        .await
+        .unwrap();
+}
+
+/// Mutation caught: a takeover admitted whoever holds the template.
+#[tokio::test]
+async fn a_takeover_naming_a_replaced_holder_is_refused() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    try_verdict(&session, RRID, "PASSED", json!({"writer": "agent-a"}))
+        .await
+        .unwrap();
+    let first = json!({"writer": "agent-b", "takeover": "agent-a"});
+    try_verdict(&session, RRID, "FAILED", first).await.unwrap();
+
+    let held = state(&session, RRID).await;
+    let late = json!({"writer": "agent-c", "takeover": "agent-a"});
+    let msg = try_verdict(&session, RRID, "PASSED", late)
+        .await
+        .unwrap_err();
+    assert_eq!(msg, held_message(RRID, "agent-b"));
+    assert_eq!(state(&session, RRID).await, held);
+    try_verdict(&session, RRID, "PASSED", json!({"writer": "agent-b"}))
+        .await
+        .unwrap();
+}
+
+/// Mutation caught: a takeover refused because nobody holds the template.
+#[tokio::test]
+async fn a_takeover_of_an_unheld_template_takes_the_hold() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    let takeover = json!({"writer": "agent-b", "takeover": "agent-a"});
+    try_verdict(&session, RRID, "PASSED", takeover)
+        .await
+        .unwrap();
+    let msg = try_verdict(&session, RRID, "FAILED", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(msg, held_message(RRID, "agent-b"));
+}
+
+/// Mutation caught: `takeover` alone taken as a tag of its own, or as a way
+/// past the holder.
+#[tokio::test]
+async fn a_takeover_without_a_writer_is_refused() {
+    const NEEDS_WRITER: &str = "`takeover` needs `writer`, the tag that takes the template over";
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    let clean = state(&session, RRID).await;
+    let alone = json!({"takeover": "agent-a"});
+    let msg = try_verdict(&session, RRID, "PASSED", alone.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(msg, NEEDS_WRITER);
+    assert_eq!(state(&session, RRID).await, clean);
+
+    try_verdict(&session, RRID, "PASSED", json!({"writer": "agent-a"}))
+        .await
+        .unwrap();
+    let msg = try_verdict(&session, RRID, "FAILED", alone)
+        .await
+        .unwrap_err();
+    assert_eq!(msg, NEEDS_WRITER);
+    assert_eq!(verdict(&session, RRID).await, "PASSED");
+}
+
+/// Mutation caught: the hold taken before the write is known to land.
+#[tokio::test]
+async fn a_refused_write_does_not_take_the_hold() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    let tagged = json!({"writer": "agent-a"});
+    let invalid = try_verdict(&session, RRID, "NOT-A-VERDICT", tagged).await;
+    assert!(invalid.unwrap_err().contains("/verdict"));
+    let old = json!({"writer": "agent-a", "if_revision": "r000000000000"});
+    let msg = try_verdict(&session, RRID, "PASSED", old)
+        .await
+        .unwrap_err();
+    assert!(msg.starts_with(STALE), "{msg}");
+    try_verdict(&session, RRID, "PASSED", json!({}))
+        .await
+        .unwrap();
+}
+
+/// Mutation caught: the hold moved before the takeover's write is known to
+/// land.
+#[tokio::test]
+async fn a_refused_takeover_does_not_move_the_hold() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    let holder = json!({"writer": "agent-a"});
+    try_verdict(&session, RRID, "PASSED", holder.clone())
+        .await
+        .unwrap();
+
+    let old = json!({"writer": "agent-b", "takeover": "agent-a", "if_revision": "r000000000000"});
+    let msg = try_verdict(&session, RRID, "FAILED", old)
+        .await
+        .unwrap_err();
+    assert!(msg.starts_with(STALE), "{msg}");
+    let invalid = json!({"writer": "agent-b", "takeover": "agent-a"});
+    let msg = try_verdict(&session, RRID, "NOT-A-VERDICT", invalid).await;
+    assert!(msg.unwrap_err().contains("/verdict"));
+    try_verdict(&session, RRID, "FAILED", holder).await.unwrap();
+}
+
+/// Mutation caught: the revision checked before the holder.
+#[tokio::test]
+async fn the_holder_is_checked_before_the_revision() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    let holder = json!({"writer": "agent-a"});
+    try_verdict(&session, RRID, "PASSED", holder).await.unwrap();
+    let other = json!({"writer": "agent-b", "if_revision": "r000000000000"});
+    let msg = try_verdict(&session, RRID, "FAILED", other)
+        .await
+        .unwrap_err();
+    assert_eq!(msg, held_message(RRID, "agent-a"));
+}
+
+/// Mutation caught: a hold matched by RRID, or without comparing the loaded
+/// entry, so it outlives the template it was taken on.
+#[tokio::test]
+async fn an_unload_or_a_reload_drops_the_hold() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    try_verdict(&session, RRID, "PASSED", json!({"writer": "agent-a"}))
+        .await
+        .unwrap();
+    {
+        let mut guard = session.session().lock().await;
+        let again = report(&guard, RRID, Some(MAINTENANCE_OBS));
+        guard.templates.add(Box::new(again));
+    }
+    try_verdict(&session, RRID, "FAILED", json!({}))
+        .await
+        .unwrap();
+
+    try_verdict(&session, RRID, "PASSED", json!({"writer": "agent-a"}))
+        .await
+        .unwrap();
+    {
+        let mut guard = session.session().lock().await;
+        guard.templates.remove(RRID).await.unwrap();
+        let again = report(&guard, RRID, Some(MAINTENANCE_OBS));
+        guard.templates.add(Box::new(again));
+    }
+    try_verdict(&session, RRID, "FAILED", json!({"writer": "agent-b"}))
+        .await
+        .unwrap();
+}
+
+/// Mutation caught: one hold for the session instead of one per template.
+#[tokio::test]
+async fn each_template_has_its_own_writer() {
+    let session = loaded_two().await;
+    try_verdict(&session, RRID, "PASSED", json!({"writer": "agent-a"}))
+        .await
+        .unwrap();
+    try_verdict(&session, OTHER, "PASSED", json!({}))
+        .await
+        .unwrap();
+    try_verdict(&session, OTHER, "FAILED", json!({"writer": "agent-b"}))
+        .await
+        .unwrap();
+
+    let msg = try_verdict(&session, RRID, "FAILED", json!({"writer": "agent-b"})).await;
+    assert_eq!(msg.unwrap_err(), held_message(RRID, "agent-a"));
+    let msg = try_verdict(&session, OTHER, "PASSED", json!({"writer": "agent-a"})).await;
+    assert_eq!(msg.unwrap_err(), held_message(OTHER, "agent-b"));
+    try_verdict(&session, RRID, "FAILED", json!({"writer": "agent-a"}))
+        .await
+        .unwrap();
+}
+
+/// Mutation caught: one board for the process. The two sessions share one
+/// loaded entry, as nothing else could tell their boards apart.
+#[tokio::test]
+async fn each_session_has_its_own_writers() {
+    let first = loaded(Some(MAINTENANCE_OBS)).await;
+    let second = McpSession::new(Config::default());
+    let entry = first.session().lock().await.templates.handle(RRID).unwrap();
+    assert!(second.session().lock().await.adopt_template(RRID, entry));
+
+    try_verdict(&first, RRID, "PASSED", json!({"writer": "agent-a"}))
+        .await
+        .unwrap();
+    try_verdict(&second, RRID, "FAILED", json!({}))
+        .await
+        .unwrap();
+    try_verdict(&second, RRID, "PASSED", json!({"writer": "agent-b"}))
+        .await
+        .unwrap();
+    let msg = try_verdict(&first, RRID, "FAILED", json!({"writer": "agent-b"})).await;
+    assert_eq!(msg.unwrap_err(), held_message(RRID, "agent-a"));
+}
+
+/// Mutations caught: the length bound off by one or dropped; a tag holding
+/// whitespace, a control character, a quote or a non-ASCII letter accepted;
+/// the refused tag echoed; `takeover` left unchecked.
+#[tokio::test]
+async fn a_bad_tag_is_refused_and_never_echoed() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    let clean = state(&session, RRID).await;
+    let long = "a".repeat(65);
+    for bad in [
+        "",
+        " ",
+        "a b",
+        "a\nb",
+        "a\u{7}",
+        "a`b",
+        "a\"b",
+        "é",
+        "a\u{202e}b",
+        &long,
+    ] {
+        for key in ["writer", "takeover"] {
+            let extra = if key == "writer" {
+                json!({"writer": bad})
+            } else {
+                json!({"writer": "agent-a", "takeover": bad})
+            };
+            let msg = try_verdict(&session, RRID, "PASSED", extra)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                msg,
+                format!("`{key}` must be 1 to 64 ASCII letters, digits or `._:@-`"),
+                "{bad:?}"
+            );
+        }
+    }
+    let msg = try_verdict(&session, RRID, "PASSED", json!({"writer": 1})).await;
+    assert_eq!(msg.unwrap_err(), "writer must be a string, got 1");
+    assert_eq!(state(&session, RRID).await, clean);
+
+    let longest = format!("{}.A_z:9@-", "a".repeat(56));
+    assert_eq!(longest.len(), 64);
+    try_verdict(&session, RRID, "PASSED", json!({"writer": longest}))
+        .await
+        .unwrap();
+    let msg = try_verdict(&session, RRID, "FAILED", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(msg, held_message(RRID, &longest));
+}
+
+/// Mutations caught: a write tool without the properties, or one that skips
+/// the holder check; the statistics tools gated by a tag that names the
+/// document's writer.
+#[tokio::test]
+async fn every_write_tool_is_held_by_the_writer_tag() {
+    for d in document_tool_descriptors().iter().filter(|d| !d.read_only) {
+        let props = d.input_schema["properties"].as_object().unwrap();
+        let tagged = WRITE_TOOLS.contains(&d.name.as_str());
+        for key in ["writer", "takeover"] {
+            assert_eq!(props.contains_key(key), tagged, "{} {key}", d.name);
+            let required = d.input_schema.get("required").and_then(Value::as_array);
+            assert!(
+                required.is_none_or(|r| !r.contains(&json!(key))),
+                "{}",
+                d.name
+            );
+        }
+    }
+
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    let tag = |mut kwargs: Value, writer: &str| {
+        kwargs["writer"] = json!(writer);
+        kwargs
+    };
+    for tool in WRITE_TOOLS {
+        let kwargs = write_kwargs(&session, tool).await;
+        if tool == WRITE_TOOLS[0] {
+            call(&session, tool, tag(kwargs, "agent-a")).await;
+            continue;
+        }
+        let before = state(&session, RRID).await;
+        for refused in [kwargs.clone(), tag(kwargs.clone(), "agent-b")] {
+            let msg = refusal(&session, tool, refused).await;
+            assert_eq!(msg, held_message(RRID, "agent-a"), "{tool}");
+        }
+        assert_eq!(state(&session, RRID).await, before, "{tool}");
+        call(&session, tool, tag(kwargs, "agent-a")).await;
+        assert_ne!(state(&session, RRID).await, before, "{tool}");
+    }
+
+    serve_statistics(&session, RRID).await;
+    let untagged = json!({"statistics": {"time": {"wall": {"total": 5}}}});
+    call(&session, "report_statistics_write", untagged).await;
+    assert_eq!(
+        local_statistics(&session, RRID).await["time"]["wall"]["total"],
+        5.0
+    );
+}

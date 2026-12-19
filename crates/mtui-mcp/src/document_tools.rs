@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use mtui_core::ReportAccess;
 use mtui_datasources::teregen::{ArtifactEntry, TeregenV2, TeregenV2Error};
@@ -36,6 +37,7 @@ use crate::slim::{cap_output, cap_saved_output};
 use crate::tool_args::{TEMPLATE_NOTE, opt_str, refuse, reject_unknown_for, schema, template_prop};
 use crate::tools::ToolDescriptor;
 use crate::transfer_tools::resolve_rrid;
+use crate::writers::Claim;
 
 const DOCUMENT_NOTE: &str =
     "Needs a loaded report document; without one it refuses (run load_template or regenerate).";
@@ -85,6 +87,20 @@ fn if_revision_prop() -> Value {
     json!({
         "type": "string",
         "description": "The `revision` the read this write is based on returned; refused when the document has changed since.",
+    })
+}
+
+fn writer_prop() -> Value {
+    json!({
+        "type": "string",
+        "description": "Tag naming this client as the template's writer, 1 to 64 ASCII letters, digits or `._:@-`: from then on a write with another tag, or none, is refused.",
+    })
+}
+
+fn takeover_prop() -> Value {
+    json!({
+        "type": "string",
+        "description": "With `writer`: the holder's tag to replace; refused when a third writer holds the template, ignored when nobody does.",
     })
 }
 
@@ -186,6 +202,8 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
                     ),
                 ),
                 ("if_revision", if_revision_prop()),
+                ("writer", writer_prop()),
+                ("takeover", takeover_prop()),
                 ("template", template_prop()),
             ],
             &["section", "value"],
@@ -211,6 +229,8 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
                     section_prop(nullable, "Section to set back to unanswered."),
                 ),
                 ("if_revision", if_revision_prop()),
+                ("writer", writer_prop()),
+                ("takeover", takeover_prop()),
                 ("template", template_prop()),
             ],
             &["section"],
@@ -259,6 +279,8 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
                     ),
                 ),
                 ("if_revision", if_revision_prop()),
+                ("writer", writer_prop()),
+                ("takeover", takeover_prop()),
                 ("template", template_prop()),
             ],
             &["pointer", "value"],
@@ -372,6 +394,8 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
                     json!({ "type": "integer", "minimum": 1, "default": 1, "description": "How many times the old text or block must occur; each is replaced." }),
                 ),
                 ("if_revision", if_revision_prop()),
+                ("writer", writer_prop()),
+                ("takeover", takeover_prop()),
                 ("template", template_prop()),
             ],
             &["pointer", "new_text"],
@@ -422,6 +446,8 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
                     ),
                 ),
                 ("if_revision", if_revision_prop()),
+                ("writer", writer_prop()),
+                ("takeover", takeover_prop()),
                 ("template", template_prop()),
             ],
             &["issue_id", "value"],
@@ -453,6 +479,8 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
                     json!({ "type": "string", "description": "Optional free text about the bug." }),
                 ),
                 ("if_revision", if_revision_prop()),
+                ("writer", writer_prop()),
+                ("takeover", takeover_prop()),
                 ("template", template_prop()),
             ],
             &["issue_id", "title"],
@@ -474,6 +502,8 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
                     issue_id_prop("Key of a tester-filed bug, such as `bsc#1234567`."),
                 ),
                 ("if_revision", if_revision_prop()),
+                ("writer", writer_prop()),
+                ("takeover", takeover_prop()),
                 ("template", template_prop()),
             ],
             &["issue_id"],
@@ -681,7 +711,10 @@ async fn dispatch_document_tool_inner(
     }
 
     let template = opt_str(kwargs, "template")?;
-    let if_revision = opt_str(kwargs, "if_revision")?;
+    let terms = Terms {
+        if_revision: opt_str(kwargs, "if_revision")?,
+        claim: Claim::from_kwargs(kwargs)?,
+    };
     let out = match name {
         "report_sections" => report_sections(session, template, ran_under).await?,
         "report_section_read" => {
@@ -705,7 +738,7 @@ async fn dispatch_document_tool_inner(
                 section.is_tester_writable()
                     && !matches!(section, Section::Verdict | Section::Comment),
             )?;
-            report_section_write(session, section, value, template, if_revision, ran_under).await?
+            report_section_write(session, section, value, template, terms, ran_under).await?
         }
         "report_section_clear" => {
             let section = section_arg(kwargs)?;
@@ -714,21 +747,13 @@ async fn dispatch_document_tool_inner(
                     "section {section} cannot be cleared: only verdict and comment can be unanswered"
                 )));
             }
-            report_section_write(
-                session,
-                section,
-                Value::Null,
-                template,
-                if_revision,
-                ran_under,
-            )
-            .await?
+            report_section_write(session, section, Value::Null, template, terms, ran_under).await?
         }
         "report_field_write" => {
             let pointer =
                 opt_str(kwargs, "pointer")?.ok_or_else(|| refuse("`pointer` is required"))?;
             let value = value_arg(kwargs, false)?;
-            report_field_write(session, pointer, value, template, if_revision, ran_under).await?
+            report_field_write(session, pointer, value, template, terms, ran_under).await?
         }
         "report_field_read" => {
             let pointer =
@@ -763,14 +788,7 @@ async fn dispatch_document_tool_inner(
                 )));
             }
             report_field_patch(
-                session,
-                pointer,
-                selector,
-                new_text,
-                expected,
-                template,
-                if_revision,
-                ran_under,
+                session, pointer, selector, new_text, expected, template, terms, ran_under,
             )
             .await?
         }
@@ -793,7 +811,7 @@ async fn dispatch_document_tool_inner(
             let issue_id =
                 opt_str(kwargs, "issue_id")?.ok_or_else(|| refuse("`issue_id` is required"))?;
             let value = value_arg(kwargs, true)?;
-            report_issue_write(session, issue_id, value, template, if_revision, ran_under).await?
+            report_issue_write(session, issue_id, value, template, terms, ran_under).await?
         }
         "report_new_issue_write" => {
             let issue_id =
@@ -801,20 +819,14 @@ async fn dispatch_document_tool_inner(
             let title = opt_str(kwargs, "title")?.ok_or_else(|| refuse("`title` is required"))?;
             let comment = opt_str(kwargs, "comment")?;
             report_new_issue_write(
-                session,
-                issue_id,
-                title,
-                comment,
-                template,
-                if_revision,
-                ran_under,
+                session, issue_id, title, comment, template, terms, ran_under,
             )
             .await?
         }
         "report_new_issue_delete" => {
             let issue_id =
                 opt_str(kwargs, "issue_id")?.ok_or_else(|| refuse("`issue_id` is required"))?;
-            report_new_issue_delete(session, issue_id, template, if_revision, ran_under).await?
+            report_new_issue_delete(session, issue_id, template, terms, ran_under).await?
         }
         "report_statistics_write" => {
             let value = kwargs
@@ -988,14 +1000,14 @@ async fn read_base<R>(
 async fn write_base(
     session: &McpSession,
     template: Option<&str>,
-    if_revision: Option<&str>,
+    terms: Terms<'_>,
     ran_under: Option<&ScopeSlot>,
     f: impl FnOnce(&mut TestReportBase) -> Result<Written, McpCommandError>,
 ) -> Result<Value, McpCommandError> {
     write_expanded(
         session,
         template,
-        if_revision,
+        terms,
         ran_under,
         "",
         Value::Null,
@@ -1003,6 +1015,13 @@ async fn write_base(
         |base, _| f(base),
     )
     .await
+}
+
+/// What a write must meet before it is applied.
+#[derive(Clone, Copy)]
+struct Terms<'a> {
+    if_revision: Option<&'a str>,
+    claim: Claim<'a>,
 }
 
 /// A write's reply, and the save of the document it changed.
@@ -1014,7 +1033,9 @@ type Written = (Value, Result<Option<SaveJob>, SaveError>);
 /// stands outside a comment field leaves the document untouched. With
 /// `keep_stored`, a string equal to the stored one is kept as it is. With
 /// `if_revision`, a document whose revision differs refuses before anything
-/// else; the reply carries the revision `f` left.
+/// is written; the reply carries the revision `f` left. A template another
+/// writer tag holds refuses before that, and only a write that was applied
+/// takes or moves the hold.
 ///
 /// The save of the changed document runs on a blocking thread after the
 /// session mutex is released; the template's scoped lock stays held, so it
@@ -1024,7 +1045,7 @@ type Written = (Value, Result<Option<SaveJob>, SaveError>);
 async fn write_expanded(
     session: &McpSession,
     template: Option<&str>,
-    if_revision: Option<&str>,
+    terms: Terms<'_>,
     ran_under: Option<&ScopeSlot>,
     at: &str,
     value: Value,
@@ -1038,7 +1059,11 @@ async fn write_expanded(
     if let Some(refusal) = session.quarantined(&guard, std::slice::from_ref(&rrid)) {
         return Err(refusal);
     }
-    if let Some(given) = if_revision {
+    let entry = guard.templates.handle(&rrid).map(|e| Arc::downgrade(&e));
+    if let Some(entry) = &entry {
+        session.writers().admit(&rrid, entry, terms.claim)?;
+    }
+    if let Some(given) = terms.if_revision {
         guard
             .with_report(&rrid, |report| report.base().check_revision(given))
             .map_err(|access| access_refusal(access, &rrid))?
@@ -1067,6 +1092,9 @@ async fn write_expanded(
                     Ok((reply, save))
                 })
                 .map_err(|access| access_refusal(access, &rrid))??;
+            if let Some(entry) = entry {
+                session.writers().hold(entry, terms.claim);
+            }
             drop(guard);
             let saved = match save {
                 Ok(Some(job)) => match crate::panic_guard::join_blocking({
@@ -1870,7 +1898,7 @@ async fn report_section_write(
     section: Section,
     value: Value,
     template: Option<&str>,
-    if_revision: Option<&str>,
+    terms: Terms<'_>,
     ran_under: Option<&ScopeSlot>,
 ) -> Result<Value, McpCommandError> {
     let at = format!("/{}", section.as_str());
@@ -1878,7 +1906,7 @@ async fn report_section_write(
     write_expanded(
         session,
         template,
-        if_revision,
+        terms,
         ran_under,
         &at,
         value,
@@ -1906,13 +1934,13 @@ async fn report_field_write(
     pointer: &str,
     value: Value,
     template: Option<&str>,
-    if_revision: Option<&str>,
+    terms: Terms<'_>,
     ran_under: Option<&ScopeSlot>,
 ) -> Result<Value, McpCommandError> {
     write_expanded(
         session,
         template,
-        if_revision,
+        terms,
         ran_under,
         pointer,
         value,
@@ -1960,7 +1988,7 @@ async fn report_field_patch(
     new_text: &str,
     expected: usize,
     template: Option<&str>,
-    if_revision: Option<&str>,
+    terms: Terms<'_>,
     ran_under: Option<&ScopeSlot>,
 ) -> Result<Value, McpCommandError> {
     let seams = reference_seams(new_text);
@@ -1968,7 +1996,7 @@ async fn report_field_patch(
     write_expanded(
         session,
         template,
-        if_revision,
+        terms,
         ran_under,
         pointer,
         json!(new_text),
@@ -2173,7 +2201,7 @@ async fn report_issue_write(
     issue_id: &str,
     value: Value,
     template: Option<&str>,
-    if_revision: Option<&str>,
+    terms: Terms<'_>,
     ran_under: Option<&ScopeSlot>,
 ) -> Result<Value, McpCommandError> {
     let at = issue_pointer(issue_id);
@@ -2181,7 +2209,7 @@ async fn report_issue_write(
     write_expanded(
         session,
         template,
-        if_revision,
+        terms,
         ran_under,
         &at,
         value,
@@ -2208,7 +2236,7 @@ async fn report_new_issue_write(
     title: &str,
     comment: Option<&str>,
     template: Option<&str>,
-    if_revision: Option<&str>,
+    terms: Terms<'_>,
     ran_under: Option<&ScopeSlot>,
 ) -> Result<Value, McpCommandError> {
     // A filed bug is stored under `issues`, so its fields share their pointers.
@@ -2217,7 +2245,7 @@ async fn report_new_issue_write(
     write_expanded(
         session,
         template,
-        if_revision,
+        terms,
         ran_under,
         &at,
         value,
@@ -2250,10 +2278,10 @@ async fn report_new_issue_delete(
     session: &McpSession,
     issue_id: &str,
     template: Option<&str>,
-    if_revision: Option<&str>,
+    terms: Terms<'_>,
     ran_under: Option<&ScopeSlot>,
 ) -> Result<Value, McpCommandError> {
-    write_base(session, template, if_revision, ran_under, |base| {
+    write_base(session, template, terms, ran_under, |base| {
         let doc = base.document.as_ref().ok_or_else(no_document)?;
         let updated = doc.without_new_issue(issue_id).map_err(write_refusal)?;
         let id = updated.id.clone();
