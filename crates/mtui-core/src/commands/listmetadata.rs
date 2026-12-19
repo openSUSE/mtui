@@ -9,6 +9,7 @@ use mtui_types::RequestReviewID;
 use crate::command::{Command, Scope};
 use crate::commands::support::{session_http, unless_cancelled};
 use crate::error::{CommandError, CommandResult};
+use crate::review::Composition;
 use crate::session::Session;
 
 /// Lists the patchinfo metadata for the loaded test report: the QEM
@@ -73,7 +74,8 @@ impl Command for ListMetadata {
             Some(e) => e.reason().map(ToString::to_string),
         };
         let state = embargo.as_ref().map_or("unknown", Embargo::as_str);
-        let rows = session.metadata().show_yourself_data();
+        let mut rows = session.metadata().show_yourself_data();
+        rows.insert(0, ("Composed".to_owned(), composed(session)));
         if args.get_flag("json") {
             let metadata: Vec<serde_json::Value> = rows
                 .iter()
@@ -107,6 +109,29 @@ impl Command for ListMetadata {
             ));
         }
         Ok(())
+    }
+}
+
+/// Which products compose the loaded update's binaries, as one line.
+fn composed(session: &Session) -> String {
+    let base = session.metadata().base();
+    let composition = match &base.document {
+        None => match &base.rrid {
+            None => Composition::unknown("no update is loaded"),
+            Some(rrid) if !rrid.kind.is_gitea_pull() => Composition::NotApplicable,
+            Some(_) => Composition::unknown("the loaded update carries no report document"),
+        },
+        Some(doc) => match Composition::of(doc) {
+            Composition::Known { .. } if base.stale_hash_warning.is_some() => Composition::unknown(
+                "the loaded template was generated from another commit than the pull \
+                     request head",
+            ),
+            known => known,
+        },
+    };
+    match composition {
+        Composition::Unknown { reason } => format!("unknown ({reason})"),
+        other => other.to_string(),
     }
 }
 
@@ -182,6 +207,78 @@ mod tests {
     }
 
     const RRID: &str = "SUSE:Maintenance:4100:900001";
+
+    /// The `Composed` row for a loaded `document`, with the hash check
+    /// `stale` or not.
+    async fn composed_row(document: &str, stale: bool) -> String {
+        let (mut session, buf) = session_with_hosts("SUSE:SLFO:1.2:7819", &["h1"], "ok");
+        session.config.qem_dashboard_api = "http://127.0.0.1:9".to_owned();
+        let base = session.metadata_mut().base_mut();
+        base.document = Some(document.parse().unwrap());
+        if stale {
+            base.stale_hash_warning = Some("stale".to_owned());
+        }
+        ListMetadata
+            .call(&mut session, &matches(&ListMetadata, &[]))
+            .await
+            .unwrap();
+        let out = buf.contents();
+        let row = out.lines().find(|l| l.starts_with("Composed "));
+        row.unwrap_or_else(|| panic!("{out}")).to_owned()
+    }
+
+    #[tokio::test]
+    async fn a_loaded_slfo_update_names_the_products_composing_it() {
+        assert_eq!(
+            composed_row(mtui_types::fixtures::SLFO_GITEA, false).await,
+            "Composed       : SLES-SAP 16.0 only"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_loaded_template_leaves_the_composition_unknown() {
+        assert_eq!(
+            composed_row(mtui_types::fixtures::SLFO_GITEA, true).await,
+            "Composed       : unknown (the loaded template was generated from another commit \
+             than the pull request head)"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_loaded_maintenance_update_has_no_composition() {
+        assert_eq!(
+            composed_row(mtui_types::fixtures::MAINTENANCE_OBS, false).await,
+            "Composed       : n/a"
+        );
+    }
+
+    /// A loaded maintenance update has no composition, document or not.
+    #[tokio::test]
+    async fn a_maintenance_update_without_a_document_has_no_composition() {
+        let (mut session, buf) = session_with_hosts(RRID, &["h1"], "ok");
+        session.config.qem_dashboard_api = "http://127.0.0.1:9".to_owned();
+        session.metadata_mut().base_mut().document = None;
+        ListMetadata
+            .call(&mut session, &matches(&ListMetadata, &[]))
+            .await
+            .unwrap();
+        let out = buf.contents();
+        assert!(out.lines().any(|l| l == "Composed       : n/a"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn no_document_leaves_the_composition_unknown() {
+        let (mut session, buf) = empty_session();
+        ListMetadata
+            .call(&mut session, &matches(&ListMetadata, &["--json"]))
+            .await
+            .unwrap();
+        let doc: Value = serde_json::from_str(buf.contents().trim()).unwrap();
+        assert_eq!(
+            doc["metadata"][0],
+            json!({"label": "Composed", "value": "unknown (no update is loaded)"})
+        );
+    }
 
     fn list(entries: Vec<Value>) -> ResponseTemplate {
         ResponseTemplate::new(200).set_body_json(Value::Array(entries))

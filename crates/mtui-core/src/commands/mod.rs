@@ -483,6 +483,17 @@ pub(crate) mod testkit {
             )
         }
 
+        /// The trento document (`mtui_types::fixtures::SLFO_GITEA`, composed
+        /// on SLES-SAP 16.0 only) recast as `id`, naming the pull request at
+        /// `api` and generated from `commit`.
+        pub(crate) fn trento_document_json(id: &str, api: &str, commit: &str) -> String {
+            let mut doc: serde_json::Value =
+                serde_json::from_str(mtui_types::fixtures::SLFO_GITEA).expect("fixture is JSON");
+            doc["id"] = serde_json::json!(id);
+            doc["update"]["origin"] = serde_json::json!({"api": api, "commit": commit});
+            doc.to_string()
+        }
+
         /// [`document_json`] with its top `verdict` and `comment` set, and any
         /// review comments written.
         pub(crate) fn decided_document_json(
