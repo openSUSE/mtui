@@ -562,7 +562,7 @@ fn resolve_doer(
     match registry.action_commands(role, release, transactional) {
         Ok(cmds) => Some(cmds),
         Err(e) => {
-            error!(role = ?role, release = %release, transactional, error = %e, "missing doer");
+            error!(role = ?role, release = %product_text(release), transactional, error = %e, "missing doer");
             None
         }
     }
@@ -4071,6 +4071,60 @@ pub(crate) mod tests {
             transactional,
         );
         (t, handle)
+    }
+
+    /// A SLES host whose version starts with an escape, so its release does.
+    fn hostile_release_target(hostname: &str) -> Target {
+        let (mut t, _handle) = sles_target(hostname, "");
+        t.set_system(
+            System::new(
+                SystemProduct::new("SLES", HOSTILE_VERSION, "x86_64"),
+                BTreeSet::new(),
+                false,
+            ),
+            false,
+        );
+        t
+    }
+
+    #[tokio::test]
+    async fn install_and_uninstall_show_a_hostile_release_as_one_line() {
+        let mut group = HostsGroup::new(vec![hostile_release_target("h1")], false);
+        let err = perform_install(&mut group, &["pkg-a".to_owned()], &mut Vec::new())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.reason,
+            "Missing Installer for 1: no installer command for h1 (SLES 1 2, \
+             non-transactional); no host was touched"
+        );
+        let err = perform_uninstall(&mut group, &["pkg-a".to_owned()], &mut Vec::new())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.reason,
+            "Missing Uninstaller for 1: no uninstaller command for h1 (SLES 1 2, \
+             non-transactional); no host was touched"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_doer_logs_a_hostile_release_as_one_line() {
+        let (doer, logs) = capture_logs(async {
+            resolve_doer(
+                &WorkflowRegistry::default(),
+                Role::Prepare,
+                "1\u{1b}",
+                false,
+            )
+        })
+        .await;
+        assert!(doer.is_none());
+        assert_eq!(
+            logs,
+            "missing doer role=Prepare release=1 transactional=false \
+             error=Missing Preparer for 1"
+        );
     }
 
     #[test]

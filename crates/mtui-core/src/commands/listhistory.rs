@@ -175,4 +175,22 @@ mod tests {
         let err = ListHistory.call(&mut session, &args).await.unwrap_err();
         assert!(matches!(err, CommandError::NoRefhostsDefined));
     }
+
+    #[tokio::test]
+    async fn a_hostile_system_is_listed_as_one_bounded_line() {
+        use crate::commands::testkit::{hostile_host, hostile_system_shown, session_with_targets};
+        let host = hostile_host("h1", "1678886400:user:test command\n");
+        let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", vec![host]);
+        ListHistory
+            .call(&mut session, &matches(&ListHistory, &["-t", "h1"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "history from h1 ({}):\nWednesday, 15.03.2023 13:20, user: test command\n\n",
+                hostile_system_shown()
+            )
+        );
+    }
 }

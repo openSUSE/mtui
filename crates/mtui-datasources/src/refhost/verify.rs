@@ -29,6 +29,7 @@
 
 use std::collections::BTreeMap;
 
+use mtui_types::sanitize::{QUOTE_LIMIT, one_line};
 use mtui_types::{Addon, Host, System, Version, VersionField};
 
 /// Addon names the detected-side parser never reports as installed (it skips
@@ -112,19 +113,25 @@ fn fmt_version(version: Option<&Version>) -> String {
     let Some(version) = version else {
         return String::new();
     };
-    match &version.minor {
+    shown(&match &version.minor {
         None => version.major.to_string(),
         Some(VersionField::Text(s)) if s.is_empty() => version.major.to_string(),
         Some(VersionField::Num(n)) => format!("{}.{n}", version.major),
         Some(VersionField::Text(s)) => format!("{}-{s}", version.major),
-    }
+    })
+}
+
+/// Text a host's product files supplied, as one printable, bounded line.
+fn shown(text: &str) -> String {
+    one_line(text, Some(QUOTE_LIMIT))
 }
 
 /// Render `"name x.y"` (or just `"name"` when the version renders empty).
 fn named(name: &str, version: Option<&Version>) -> String {
     let rendered = fmt_version(version);
+    let name = shown(name);
     if rendered.is_empty() {
-        name.to_owned()
+        name
     } else {
         format!("{name} {rendered}")
     }
@@ -220,7 +227,8 @@ pub fn compare(system: &System, host: &Host) -> ProductDiff {
         if !base.name.eq_ignore_ascii_case(&expected.name) {
             problems.push(format!(
                 "name {:?} != {:?} (metadata)",
-                base.name, expected.name
+                shown(&base.name),
+                expected.name
             ));
         }
         let detected_version = normalize_version(&base.version);
@@ -229,7 +237,7 @@ pub fn compare(system: &System, host: &Host) -> ProductDiff {
         {
             problems.push(format!(
                 "version {:?} != {:?} (metadata)",
-                base.version,
+                shown(&base.version),
                 fmt_version(Some(expected_version))
             ));
         }
@@ -237,7 +245,8 @@ pub fn compare(system: &System, host: &Host) -> ProductDiff {
     if !base.arch.is_empty() && !host.arch.is_empty() && base.arch != host.arch {
         problems.push(format!(
             "arch {:?} != {:?} (metadata)",
-            base.arch, host.arch
+            shown(&base.arch),
+            host.arch
         ));
     }
     if !problems.is_empty() {
@@ -286,7 +295,8 @@ pub fn compare(system: &System, host: &Host) -> ProductDiff {
             && det_version.as_ref() != Some(meta_version)
         {
             diff.mismatched_addons.push(format!(
-                "{det_name} (installed {} != metadata {})",
+                "{} (installed {} != metadata {})",
+                shown(det_name),
                 fmt_version(det_version.as_ref()),
                 fmt_version(Some(meta_version))
             ));
@@ -400,6 +410,43 @@ mod tests {
     }
 
     // --- compare: base ------------------------------------
+
+    #[test]
+    fn hostile_detected_products_are_shown_as_one_bounded_line() {
+        use mtui_types::fixtures::{
+            hostile_field as hostile, hostile_field_shown as hostile_shown,
+        };
+        let (name, version, arch) = (hostile("SLES"), hostile("9"), hostile("arm"));
+        let (sdk, extra) = (hostile("sdk"), hostile("extra"));
+        let sys = system(
+            (&name, &version, &arch),
+            &[(&sdk, &version, "x86_64"), (&extra, &version, "x86_64")],
+            false,
+        );
+        let h = host("x86_64", ("sles", 15, num(5)), &[(&sdk, 15, num(5))]);
+
+        let version = hostile_shown("9");
+        assert_eq!(
+            compare(&sys, &h).warnings(),
+            vec![
+                format!(
+                    "base product mismatch: name \"{}\" != \"sles\" (metadata); \
+                     version \"{version}\" != \"15.5\" (metadata); \
+                     arch \"{}\" != \"x86_64\" (metadata)",
+                    hostile_shown("SLES"),
+                    hostile_shown("arm")
+                ),
+                format!(
+                    "addons installed but not in metadata: {} {version}",
+                    hostile_shown("extra")
+                ),
+                format!(
+                    "addons with version mismatch: {} (installed {version} != metadata 15.5)",
+                    hostile_shown("sdk")
+                ),
+            ]
+        );
+    }
 
     #[test]
     fn sle16_exact_match_no_warnings() {

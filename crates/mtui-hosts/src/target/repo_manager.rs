@@ -1110,6 +1110,27 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn an_add_that_matches_nothing_logs_hostile_products_as_one_line() {
+        let hostile = mtui_types::fixtures::hostile_field("SLES");
+        let base = SystemProduct::new(hostile, "15\u{1b}[2J\n5", "x86_64\u{202e}");
+        let (mut t, _conn) = target_with(system_of(base, &[]), false);
+        let repos = BTreeMap::from([(product("SLES", "15-SP5"), "http://r/".to_owned())]);
+
+        let events = crate::target::test_support::capture_events(async {
+            t.repo_manager().run_zypper("ar", &repos, &rrid()).await;
+        })
+        .await;
+
+        let warning = format!(
+            " message=set_repo add on host1.example.com did nothing: none of the update's \
+             products [\"SLES-15-SP5.x86_64\"] match the host's installed products \
+             [\"{}-15 5.x86_64\"]",
+            mtui_types::fixtures::hostile_field_shown("SLES")
+        );
+        assert_eq!(events.lines().next(), Some(warning.as_str()));
+    }
+
     #[test]
     fn a_no_match_cuts_an_overlong_product_field_on_its_own() {
         let long = "SLES".repeat(30);

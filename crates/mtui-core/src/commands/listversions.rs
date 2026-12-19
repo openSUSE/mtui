@@ -230,4 +230,26 @@ mod tests {
             "no packages to query (SUSE:SLFO:1.2:7819 is a minimal report: no product composes this update, so there is nothing to install)"
         );
     }
+
+    #[tokio::test]
+    async fn hostile_systems_are_listed_as_one_bounded_line_each() {
+        use crate::commands::testkit::{hostile_host, hostile_system_shown, session_with_targets};
+        let hosts = vec![
+            hostile_host("h1", "bash 5.1-1\n"),
+            hostile_host("h2", "bash 5.2-1\n"),
+        ];
+        let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", hosts);
+        ListVersions
+            .call(&mut session, &matches(&ListVersions, &["-p", "bash"]))
+            .await
+            .unwrap();
+        let system = hostile_system_shown();
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "version history from:\n  h1 ({system})\n\nbash:\n-> 5.1-1\n\n\
+                 version history from:\n  h2 ({system})\n\nbash:\n-> 5.2-1\n\n"
+            )
+        );
+    }
 }

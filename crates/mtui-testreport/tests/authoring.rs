@@ -155,3 +155,35 @@ fn a_broken_golden_missing_a_required_nullable_key_fails_validation() {
         .expect_err("a missing required-nullable key must fail conformance");
     assert!(format!("{err}").contains("verdict"), "{err}");
 }
+
+/// The log shows the product fields cleaned; the authored check keeps them as read.
+#[test]
+fn an_unmatched_hosts_hostile_product_is_logged_as_one_bounded_line() {
+    let hostile = mtui_types::fixtures::hostile_field("SLES");
+    let shown = mtui_types::fixtures::hostile_field_shown("SLES");
+    let host = ManualHost {
+        hostname: "h1".to_owned(),
+        system: String::new(),
+        product: SystemProduct::new(&hostile, &hostile, &hostile),
+        packages: Vec::new(),
+        hostlog: HostLog::new(),
+    };
+    let document: ReportDocument = mtui_types::fixtures::MAINTENANCE_OBS.parse().unwrap();
+
+    let mut checks = Vec::new();
+    let events = crate::log_capture::capture_events(|| {
+        checks = install_from_hosts(&[host], &document.install).checks;
+    });
+
+    assert_eq!(
+        events,
+        format!(
+            " message=no install.targets[] row matches this host's product/version/arch; \
+             authoring its check from the observed triple anyway hostname=h1 \
+             product={shown} version={shown} arch={shown}"
+        )
+    );
+    assert_eq!(checks[0].target.product, hostile);
+    assert_eq!(checks[0].target.version, hostile);
+    assert_eq!(checks[0].target.arch, hostile);
+}

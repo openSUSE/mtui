@@ -897,6 +897,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unknown_hostile_product_is_named_as_one_bounded_line() {
+        use mtui_types::fixtures::{hostile_field, hostile_field_shown};
+        let reason = format!(
+            "not checked: base product \"{}\" maps to no known release",
+            hostile_field_shown("SLES")
+        );
+        for json in [false, true] {
+            let sys = system(&hostile_field("SLES"), "1");
+            let t = target("h1", mock("h1"), sys, Transactional::No);
+            let (mut session, buf) = session_with_targets(RRID, vec![t]);
+            let argv: &[&str] = if json { &["--json"] } else { &[] };
+            let _ = CheckHosts
+                .call(&mut session, &matches(&CheckHosts, argv))
+                .await
+                .unwrap_err();
+            if json {
+                let doc: Value = serde_json::from_str(&buf.contents()).expect("one JSON document");
+                assert_eq!(doc["hosts"][0]["reason"], reason.as_str());
+            } else {
+                assert_eq!(
+                    buf.contents(),
+                    format!(
+                        "check_hosts: unknown — 0 ok, 0 warn, 0 fail, 1 unknown of 1 hosts\n\
+                         h1: unknown — {reason}\n"
+                    )
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn min_root_free_from_the_config_reaches_the_check() {
         let (h1, _) = host("h1", &[], "");
         let (mut session, buf) = session_with_targets(RRID, vec![h1]);

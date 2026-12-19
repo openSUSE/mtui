@@ -505,4 +505,27 @@ mod tests {
             )
         );
     }
+
+    #[tokio::test]
+    async fn a_hostile_system_is_listed_as_one_bounded_line() {
+        use crate::commands::testkit::{hostile_host, hostile_system_shown, session_with_targets};
+        let host = hostile_host("h1", "bash 5.1-1\n");
+        let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", vec![host]);
+        ListPackages
+            .call(
+                &mut session,
+                &matches(&ListPackages, &["-p", "bash", "-t", "h1"]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "packages on h1 ({}):\n{:30}: {:20} \n\n",
+                hostile_system_shown(),
+                "bash",
+                "5.1-1"
+            )
+        );
+    }
 }

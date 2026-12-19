@@ -107,4 +107,19 @@ mod tests {
         let err = ListSessions.call(&mut session, &args).await.unwrap_err();
         assert!(matches!(err, CommandError::Other(_)));
     }
+
+    #[tokio::test]
+    async fn a_hostile_system_is_listed_as_one_bounded_line() {
+        use crate::commands::testkit::{hostile_host, hostile_system_shown, session_with_targets};
+        let host = hostile_host("h1", "10.0.0.1\n");
+        let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", vec![host]);
+        ListSessions
+            .call(&mut session, &matches(&ListSessions, &["-t", "h1"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            buf.contents(),
+            format!("sessions on h1 ({}):\n10.0.0.1\n\n", hostile_system_shown())
+        );
+    }
 }

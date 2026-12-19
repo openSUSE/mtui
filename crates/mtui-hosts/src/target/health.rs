@@ -24,6 +24,7 @@ use std::time::Duration;
 use mtui_types::enums::TargetState;
 use mtui_types::hostlog::CommandLog;
 use mtui_types::rrid::RequestReviewID;
+use mtui_types::sanitize::{self, one_line};
 use mtui_types::shellquote::quote_args;
 use mtui_types::zypper::{ZYPPER_EXIT_INF_REBOOT_NEEDED, ZYPPER_EXIT_ZYPP_LOCKED};
 use tokio_util::sync::CancellationToken;
@@ -274,7 +275,8 @@ impl fmt::Display for NotChecked {
             Self::NotConnected => f.write_str("not checked: the host is not connected"),
             Self::UnknownSystem(name) => write!(
                 f,
-                "not checked: base product {name:?} maps to no known release"
+                "not checked: base product {:?} maps to no known release",
+                one_line(name, Some(sanitize::QUOTE_LIMIT))
             ),
             Self::Yum => f.write_str("not checked: a YUM-family host, and the checks are zypper's"),
         }
@@ -3195,6 +3197,21 @@ mod tests {
         );
         assert!(disabled_handle.commands().is_empty());
         assert!(yum_handle.commands().is_empty());
+    }
+
+    #[test]
+    fn an_unknown_system_is_named_as_one_bounded_line() {
+        assert_eq!(
+            NotChecked::UnknownSystem("gentoo".to_owned()).to_string(),
+            "not checked: base product \"gentoo\" maps to no known release"
+        );
+        assert_eq!(
+            NotChecked::UnknownSystem(mtui_types::fixtures::hostile_field("gentoo")).to_string(),
+            format!(
+                "not checked: base product \"{}\" maps to no known release",
+                mtui_types::fixtures::hostile_field_shown("gentoo")
+            )
+        );
     }
 
     #[tokio::test(start_paused = true)]

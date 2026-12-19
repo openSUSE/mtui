@@ -2,6 +2,7 @@
 
 use async_trait::async_trait;
 use clap::ArgMatches;
+use mtui_types::sanitize::{QUOTE_LIMIT, one_line};
 
 use super::support::{add_hosts_arg, host_completion, host_op_budget, select_hosts};
 use crate::command::{Command, Scope};
@@ -79,7 +80,7 @@ impl Command for ReloadProducts {
                     Ok(Ok(())) => {}
                 }
                 tracing::info!(host = %name, "reloaded products");
-                let product = t.system().get_base().name.clone();
+                let product = one_line(&t.system().get_base().name, Some(QUOTE_LIMIT));
                 lines.push(format!("{name}: reloaded products ({product})"));
                 reloaded.push(name);
                 // With no package metadata there is nothing to seed from.
@@ -184,6 +185,32 @@ mod tests {
         assert_eq!(ReloadProducts.name(), "reload_products");
         // `-t`-only, so it stays active rather than fanning out per template.
         assert_eq!(ReloadProducts.scope(), Scope::Active);
+    }
+
+    #[tokio::test]
+    async fn a_hostile_product_name_is_reported_as_one_bounded_line() {
+        use mtui_types::fixtures::{hostile_field, hostile_field_shown};
+        let prod = format!(
+            "<product><name>{}</name><version>15.5</version><arch>x86_64</arch></product>",
+            hostile_field("SLES")
+        );
+        let conn = MockConnection::new("h1")
+            .with_listing("/etc/products.d", ["SLES.prod"])
+            .with_link("/etc/products.d/baseproduct", "SLES.prod")
+            .with_file("/etc/products.d/SLES.prod", prod.into_bytes());
+        let target = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+        let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &[], "ok");
+        session.targets_mut().add(target);
+
+        let args = matches(&ReloadProducts, &["-t", "h1"]);
+        ReloadProducts.call(&mut session, &args).await.unwrap();
+
+        let base = session.targets().get("h1").unwrap().system().get_base();
+        assert_eq!(base.name, hostile_field("SLES"));
+        assert_eq!(
+            buf.contents(),
+            format!("h1: reloaded products ({})\n", hostile_field_shown("SLES"))
+        );
     }
 
     #[tokio::test]
