@@ -340,7 +340,7 @@ async fn transfer_session(
     template: Option<&str>,
     ran_under: Option<&ScopeSlot>,
 ) -> Result<(CommandLock, CallSession), McpCommandError> {
-    let scope = session.scoped_lock(template).await;
+    let scope = session.target_lock(template).await?;
     let mut guard = session.session().lock().await;
     if matches!(
         guard.resolve_single_template(template, false),
