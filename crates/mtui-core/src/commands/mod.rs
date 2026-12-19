@@ -2254,6 +2254,21 @@ mod session_level_scope_guard {
         }
     }
 
+    /// The refusal text offers `--all-templates` by this rule, never by
+    /// `ArgMatches`, which accepts an undeclared id in a release build.
+    #[test]
+    fn takes_all_templates_agrees_with_every_parser() {
+        let registry = register_all();
+        for name in registry.names() {
+            let command = registry.get(name).expect("registered");
+            assert_eq!(
+                crate::command::takes_all_templates(command.as_ref()),
+                has_arg(command.as_ref(), "all_templates"),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn every_parser_declares_the_flags_its_scope_earns() {
         let registry = register_all();

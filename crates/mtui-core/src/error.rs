@@ -50,22 +50,14 @@ pub enum CommandError {
     /// pointer; see [`Session::resolve_single_template`](crate::Session::resolve_single_template).
     /// `Display` shares [`ambiguous_template_message`](crate::ambiguous_template_message)
     /// with the MCP tools.
-    #[error(
-        "{}",
-        crate::ambiguous_template_message(
-            .loaded,
-            &format!(
-                "pass -T/--template <RRID> (template=<RRID> over MCP), or --all-templates to run \
-                 it on all {}",
-                .loaded.len()
-            )
-        )
-    )]
+    #[error("{}", ambiguous_template_text(.loaded, *.all_templates))]
     AmbiguousTemplate {
         /// The command that was refused, for logging.
         command: &'static str,
         /// The loaded RRIDs, in registry order.
         loaded: Vec<String>,
+        /// Whether the command takes `--all-templates`, so the text offers it.
+        all_templates: bool,
     },
 
     /// A command resolved to no runnable target — every candidate template was
@@ -144,6 +136,20 @@ pub enum CommandError {
     Other(String),
 }
 
+/// [`CommandError::AmbiguousTemplate`]'s text.
+fn ambiguous_template_text(loaded: &[String], all_templates: bool) -> String {
+    let named = "pass -T/--template <RRID> (template=<RRID> over MCP)";
+    let remedy = if all_templates {
+        format!(
+            "{named}, or --all-templates to run it on all {}",
+            loaded.len()
+        )
+    } else {
+        named.to_owned()
+    };
+    crate::ambiguous_template_message(loaded, &remedy)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,12 +208,23 @@ mod tests {
         let e = CommandError::AmbiguousTemplate {
             command: "update",
             loaded: vec!["SUSE:Maintenance:1:1".into(), "SUSE:Maintenance:2:2".into()],
+            all_templates: true,
         };
         assert_eq!(
             e.to_string(),
             "more than one template is loaded (SUSE:Maintenance:1:1, SUSE:Maintenance:2:2); \
              pass -T/--template <RRID> (template=<RRID> over MCP), or --all-templates to run it \
              on all 2"
+        );
+        let e = CommandError::AmbiguousTemplate {
+            command: "regenerate",
+            loaded: vec!["SUSE:Maintenance:1:1".into(), "SUSE:Maintenance:2:2".into()],
+            all_templates: false,
+        };
+        assert_eq!(
+            e.to_string(),
+            "more than one template is loaded (SUSE:Maintenance:1:1, SUSE:Maintenance:2:2); \
+             pass -T/--template <RRID> (template=<RRID> over MCP)"
         );
     }
 
