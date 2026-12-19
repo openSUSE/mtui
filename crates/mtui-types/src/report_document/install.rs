@@ -51,7 +51,7 @@ impl Install {
 }
 
 /// A product composing a binary, on the architectures it composes it for.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct ComposedOn {
     pub product: String,
     pub version: String,
@@ -108,9 +108,13 @@ mod tests {
     }
 
     fn target(product: &str, arch: &str, binaries: &[&str]) -> Target {
+        target_at(product, "16.0", arch, binaries)
+    }
+
+    fn target_at(product: &str, version: &str, arch: &str, binaries: &[&str]) -> Target {
         Target {
             product: product.to_owned(),
-            version: "16.0".to_owned(),
+            version: version.to_owned(),
             arch: arch.to_owned(),
             repository: "http://x/r".to_owned(),
             binaries: binaries
@@ -155,5 +159,29 @@ mod tests {
         );
         assert_eq!(composition["b"], [on("SLES-SAP", "16.0", &["x86_64"])]);
         assert_eq!(composition.len(), 2);
+    }
+
+    #[test]
+    fn two_versions_of_one_product_stay_apart() {
+        let install = Install {
+            repository: "http://x/".to_owned(),
+            targets: vec![
+                target_at("SLE-Product-SLES", "15-SP6", "x86_64", &["a"]),
+                target_at("SLE-Product-SLES", "16.0", "aarch64", &["a", "b"]),
+            ],
+            test_platforms: Vec::new(),
+        };
+        let composition = install.composition();
+        assert_eq!(
+            composition["a"],
+            [
+                on("SLE-Product-SLES", "15-SP6", &["x86_64"]),
+                on("SLE-Product-SLES", "16.0", &["aarch64"]),
+            ]
+        );
+        assert_eq!(
+            composition["b"],
+            [on("SLE-Product-SLES", "16.0", &["aarch64"])]
+        );
     }
 }

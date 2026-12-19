@@ -14,8 +14,8 @@ use crate::command::{Command, Scope};
 use crate::commands::support::one_line;
 use crate::error::{CommandError, CommandResult};
 use crate::review::{
-    Composition, Failure, Field, GroupReview, Owner, ReadContext, TEXT_LIMIT, UpdateReview,
-    parse_target, read_update,
+    COMPOSED_NOTE, Composition, Failure, Field, GroupReview, Owner, ReadContext, TEXT_LIMIT,
+    UpdateReview, parse_target, read_update,
 };
 use crate::session::Session;
 
@@ -50,7 +50,8 @@ impl Command for ReviewState {
     fn about(&self) -> Option<&'static str> {
         Some(
             "Shows who holds an update's QA review, whether its verdict is owed and whether \
-             its template is current, without loading it.",
+             its template is current, without loading it. For an SLFO update it also names the \
+             products composing its binaries.",
         )
     }
 
@@ -72,7 +73,11 @@ impl Command for ReviewState {
              request's base branch as Gitea names it; for an SLFO RRID it must be \
              slfo-<codestream> (slfo-1.2 for SUSE:SLFO:1.2:<n>), for an SLFO_Kernel RRID \
              slfo-kernel-<codestream> (slfo-kernel-1.0 for SUSE:SLFO_Kernel:1.0:<n>), or \
-             the row fails.",
+             the row fails. Under the table, each SLFO row has a line \
+             \"composed: <update>: <products>\" naming the products whose install targets in \
+             the published document list its binaries, or \"unknown: <reason>\" when no \
+             document at the pull request head could be read; a binary no product composes is \
+             not shown, because the built set is not served.",
         )
         .arg(
             Arg::new("update")
@@ -101,7 +106,9 @@ impl Command for ReviewState {
                 .action(ArgAction::SetTrue)
                 .help(
                     "print {\"rows\": [...], \"failed\": [...], \"notes\": [...]} instead of the \
-                     table; still fails when a lookup failed",
+                     table; still fails when a lookup failed. Each row's composition groups \
+                     an SLFO update's binaries by the products (product, version, archs) \
+                     composing them",
                 ),
         )
     }
@@ -417,6 +424,12 @@ fn render_table(
             known => out.push(format!("composed: {}: {known}", review.update)),
         }
     }
+    if reviews
+        .iter()
+        .any(|r| matches!(r.composition, Composition::Known { .. }))
+    {
+        out.push(format!("note: {COMPOSED_NOTE}"));
+    }
     if !failed.is_empty() {
         out.push("could not read:".to_owned());
         out.extend(
@@ -691,9 +704,16 @@ mod tests {
         let (mut session, buf) = session_for(&server);
         run(&mut session, &[SLFO]).await.unwrap();
         let text = buf.contents();
-        assert!(
-            text.lines()
-                .any(|l| l == "composed: SUSE:SLFO:1.2:7: SLES-SAP 16.0 only"),
+        let at = text
+            .lines()
+            .position(|l| l == "composed: SUSE:SLFO:1.2:7: SLES-SAP 16.0 only");
+        let at = at.unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(
+            text.lines().nth(at + 1),
+            Some(
+                "note: composed names only the binaries some product composes; binaries no \
+                 product composes are not shown, because the built set is unknown"
+            ),
             "{text}"
         );
 
@@ -703,6 +723,72 @@ mod tests {
         let composition = &out["rows"][0]["composition"];
         insta::assert_snapshot!(serde_json::to_string_pretty(composition).unwrap());
         assert_eq!(out["failed"], json!([]));
+    }
+
+    /// The document's product and version reach neither the text nor the
+    /// JSON as sent.
+    #[tokio::test]
+    async fn hostile_product_text_reaches_neither_text_nor_json() {
+        use crate::commands::testkit::teregen::{
+            HOSTILE_SUMMARY, hostile_left, hostile_targets, trento_document_json,
+        };
+        let server = MockServer::start().await;
+        mount_template(&server, SLFO).await;
+        let doc = trento_document_json(SLFO, &format!("{}{PR}", server.uri()), HEAD);
+        get(
+            &server,
+            &format!("/v2/reports/{SLFO}"),
+            ResponseTemplate::new(200).set_body_string(hostile_targets(&doc)),
+        )
+        .await;
+        mount_pull(&server, owed_review(), json!([])).await;
+
+        let (mut session, buf) = session_for(&server);
+        run(&mut session, &[SLFO]).await.unwrap();
+        let text = buf.contents();
+        assert_eq!(hostile_left(&text), [""; 0], "{text:?}");
+        let want = format!("composed: {SLFO}: {HOSTILE_SUMMARY}");
+        assert!(text.lines().any(|l| l == want), "{text:?}");
+
+        let (mut session, buf) = session_for(&server);
+        run(&mut session, &[SLFO, "--json"]).await.unwrap();
+        let raw = buf.contents();
+        assert_eq!(hostile_left(&raw), [""; 0], "{raw:?}");
+        let on = &json_out(&buf)["rows"][0]["composition"]["groups"][0]["on"][0];
+        assert_eq!(on["product"], "SLESX");
+        assert_eq!(on["version"], "16.0 forged: line");
+    }
+
+    /// Without `update.origin.commit` the document cannot be matched to the
+    /// pull request head.
+    #[tokio::test]
+    async fn a_document_naming_no_commit_leaves_the_composition_unknown() {
+        let server = MockServer::start().await;
+        mount_template(&server, SLFO).await;
+        let doc = crate::commands::testkit::teregen::trento_document_json(
+            SLFO,
+            &format!("{}{PR}", server.uri()),
+            HEAD,
+        );
+        let mut doc: Value = serde_json::from_str(&doc).unwrap();
+        doc["update"]["origin"]
+            .as_object_mut()
+            .unwrap()
+            .remove("commit");
+        get(
+            &server,
+            &format!("/v2/reports/{SLFO}"),
+            ResponseTemplate::new(200).set_body_string(doc.to_string()),
+        )
+        .await;
+        mount_pull(&server, owed_review(), json!([])).await;
+        let (mut session, buf) = session_for(&server);
+        let _ = run(&mut session, &[SLFO, "--json"]).await;
+        assert_eq!(
+            json_out(&buf)["rows"][0]["composition"],
+            json!({"status": "unknown",
+                   "reason": "the published document names no update.origin.commit"})
+        );
     }
 
     /// Classic maintenance has no composition and prints no line for it.
@@ -770,6 +856,22 @@ mod tests {
         assert!(
             seen.iter().all(|(_, p)| !p.starts_with("/reports")),
             "{seen:?}"
+        );
+        let reason = "a pull request URL names no RRID, so no published document is read";
+        assert_eq!(
+            out["rows"][0]["composition"],
+            json!({"status": "unknown", "reason": reason})
+        );
+
+        let (mut session, buf) = session_for(&server);
+        run(&mut session, &[&url]).await.unwrap();
+        let text = buf.contents();
+        let composed: Vec<&str> = text.lines().filter(|l| l.contains("composed")).collect();
+        assert_eq!(composed.len(), 1, "{text}");
+        assert!(composed[0].starts_with("composed: "), "{text}");
+        assert!(
+            composed[0].ends_with(&format!("/products/SLFO/pulls/7: unknown: {reason}")),
+            "{text}"
         );
     }
 
@@ -1326,6 +1428,23 @@ mod tests {
             notes: Vec::new(),
         };
         assert_eq!(since_cell(&review), "2026-09-02T07:25:47");
+    }
+
+    /// One known row is enough for the note, whatever the other rows are.
+    #[test]
+    fn the_note_follows_one_known_row_among_others() {
+        let mut known = UpdateReview::new(SLFO.to_owned());
+        known.composition = Composition::Known {
+            groups: Vec::new(),
+            not_composed: Field::Unknown,
+        };
+        let mut other = UpdateReview::new("SUSE:Maintenance:9:9".to_owned());
+        other.composition = Composition::NotApplicable;
+        let lines = render_table(&[known, other], &[None, None], &[], &[]);
+        assert!(
+            lines.contains(&format!("note: {COMPOSED_NOTE}")),
+            "{lines:?}"
+        );
     }
 
     #[tokio::test]

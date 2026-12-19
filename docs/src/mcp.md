@@ -943,21 +943,28 @@ and nothing is written there.
     "unknown"}`, …), so a client never parses `?` or `approved, stale`.
   - For an SLFO pull request, each row's `composition` names the products
     composing each binary, read from the published document's
-    `install.targets`: `{"status": "known", "binaries": {"<binary>":
-    [{"product", "version", "archs"}]}, "not_composed": {"status":
-    "unknown"}}`. TeReGen does not serve the built set yet, so the binaries
-    no product composes are unknown and `binaries` may not be all of the
+    `install.targets`: `{"status": "known", "groups": [{"binaries":
+    ["<binary>"], "on": [{"product", "version", "archs"}]}], "not_composed":
+    {"status": "unknown"}}`. Binaries composed by the same products, versions
+    and architectures share one group, so each name and each product list is
+    sent once. TeReGen does not serve the built set yet, so the binaries
+    no product composes are unknown and `groups` may not hold all of the
     update's. The text adds one `composed: <update>: <products>` line per row
     (`SLES-SAP 16.0 only` for one product, `(not every binary on each)` when
     the binaries' products differ; `no install targets in the document` when
-    it lists none). The document counts only when its `update.origin.commit`
+    it lists none) and, when any row's composition is known, one `note:` line
+    saying that only the binaries some product composes are named. The text
+    summary ignores architectures; the JSON has them. Product, version,
+    architecture and binary name are sanitised like the row's other text.
+    The document counts only when its `update.origin.commit`
     is the pull request head, whatever TeReGen's template status says.
     Without a document, with one TeReGen flags stale or generated from
     another commit, or when the commit or the head cannot be read, it is
     `{"status": "unknown", "reason"}` (`composed: <update>: unknown:
     <reason>`), never "composed nowhere"; another commit leaves the row
-    unfailed, as the `template` column already says `stale`. A maintenance or
-    PI update is `not_applicable` and prints no line.
+    unfailed, as the `template` column already says `stale`. A pull request
+    URL names no RRID, so no document is read and its composition is unknown
+    too. A maintenance or PI update is `not_applicable` and prints no line.
 
 - `coverage` (read-only) answers, per declared test-platform slot of each
   loaded report (a platform in `install.test_platforms` and one of its archs),
@@ -998,7 +1005,8 @@ and nothing is written there.
     template as it was loaded (a push since is not seen until it is loaded
     again): `unknown (<reason>)` without a document or when the load
     proceeded on a stale one, `n/a` for a maintenance or PI update;
-    `--json` carries it as the first `metadata` row.
+    `--json` carries it as the first `metadata` row. A known value ends
+    `(built set unknown: binaries no product composes are not shown)`.
   - `list_metadata` puts `Embargoed` first and reads the dashboard once per
     template; a failed read shows `unknown (<reason>)` and the call still
     succeeds. `list_metadata --json` prints `{"rrid", "embargoed",
@@ -1055,7 +1063,10 @@ and nothing is written there.
   for the kernel queue, `not_read` while its key is unset); each row's `live` object carries `standing`, `owner`,
   `gate`, `since`, `created`, `template` and `composed` (`review_state`'s
   composition summary) as the row shows them (unknown is `null`) and the
-  typed read under `review`. It fails the same way. Without
+  typed read under `review`, whose `composition` keeps its `status` (and
+  `reason`) but not its `groups`: ask `review_state` for those. When any
+  row's composition is known, `notes` (a `note:` line in the text) says that
+  only the binaries some product composes are named. It fails the same way. Without
   `live` the tool's output and cost are unchanged. The tool is still
   advertised `read_only: false`; `live` adds only reads.
   - Together with `embargoed` (or `field: ["Embargoed"]`) the embargo filter

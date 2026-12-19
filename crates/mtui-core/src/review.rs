@@ -213,16 +213,29 @@ impl fmt::Display for Template {
     }
 }
 
+/// Said beside a known composition shown as text.
+pub(crate) const COMPOSED_NOTE: &str = "composed names only the binaries some product composes; \
+     binaries no product composes are not shown, because the built set is unknown";
+
+/// The binaries composed by one same list of products.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ComposedGroup {
+    /// The binary names.
+    pub binaries: Vec<String>,
+    /// The products composing each of them.
+    pub on: Vec<ComposedOn>,
+}
+
 /// Which products compose each binary of an SLFO update.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Composition {
     /// Read from a document that matches the update.
     Known {
-        /// Binary name -> the products composing it.
-        binaries: BTreeMap<String, Vec<ComposedOn>>,
+        /// The binaries, grouped by the products composing them.
+        groups: Vec<ComposedGroup>,
         /// The built binaries no product composes; unknown while TeReGen does
-        /// not serve the built set, so `binaries` may not be all of them.
+        /// not serve the built set, so `groups` may not hold all of them.
         not_composed: Field<Vec<String>>,
     },
     /// Could not be read.
@@ -242,8 +255,27 @@ impl Composition {
         if doc.workflow != DocWorkflow::Gitea {
             return Self::NotApplicable;
         }
+        // Grouped: one entry per binary outgrows the MCP output cap.
+        let mut groups: BTreeMap<Vec<ComposedOn>, BTreeSet<String>> = BTreeMap::new();
+        for (binary, on) in doc.install.composition() {
+            let on = on
+                .iter()
+                .map(|p| ComposedOn {
+                    product: text(&p.product),
+                    version: text(&p.version),
+                    archs: p.archs.iter().map(|a| text(a)).collect(),
+                })
+                .collect();
+            groups.entry(on).or_default().insert(text(&binary));
+        }
         Self::Known {
-            binaries: doc.install.composition(),
+            groups: groups
+                .into_iter()
+                .map(|(on, binaries)| ComposedGroup {
+                    binaries: binaries.into_iter().collect(),
+                    on,
+                })
+                .collect(),
             not_composed: Field::Unknown,
         }
     }
@@ -258,15 +290,15 @@ impl Composition {
 /// `SLES 16.0, SLES-SAP 16.0`, `SLES-SAP 16.0 only`; `?` when unknown.
 impl fmt::Display for Composition {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let binaries = match self {
-            Self::Known { binaries, .. } => binaries,
+        let groups = match self {
+            Self::Known { groups, .. } => groups,
             Self::Unknown { .. } => return f.write_str("?"),
             Self::NotApplicable => return f.write_str("n/a"),
         };
-        let sets: BTreeSet<BTreeSet<(&str, &str)>> = binaries
-            .values()
-            .map(|on| {
-                on.iter()
+        let sets: BTreeSet<BTreeSet<(&str, &str)>> = groups
+            .iter()
+            .map(|g| {
+                g.on.iter()
                     .map(|p| (p.product.as_str(), p.version.as_str()))
                     .collect()
             })
@@ -907,7 +939,7 @@ mod tests {
 
     fn composed(binaries: &[(&str, &[&str])]) -> Composition {
         Composition::Known {
-            binaries: binaries
+            groups: binaries
                 .iter()
                 .map(|(b, products)| {
                     let on = products
@@ -918,7 +950,10 @@ mod tests {
                             archs: vec!["x86_64".to_owned()],
                         })
                         .collect();
-                    ((*b).to_owned(), on)
+                    ComposedGroup {
+                        binaries: vec![(*b).to_owned()],
+                        on,
+                    }
                 })
                 .collect(),
             not_composed: Field::Unknown,
@@ -944,6 +979,147 @@ mod tests {
         for (composition, want) in cases {
             assert_eq!(composition.to_string(), want);
         }
+    }
+
+    fn trento() -> ReportDocument {
+        mtui_types::fixtures::SLFO_GITEA.parse().unwrap()
+    }
+
+    fn one_target(product: &str, version: &str, arch: &str, binaries: &[String]) -> ReportDocument {
+        let mut doc = trento();
+        let mut target = doc.install.targets[0].clone();
+        target.product = product.to_owned();
+        target.version = version.to_owned();
+        target.arch = arch.to_owned();
+        target.binaries = binaries
+            .iter()
+            .map(|b| (b.clone(), "1-1.noarch".to_owned()))
+            .collect();
+        doc.install.targets = vec![target];
+        doc
+    }
+
+    /// Product, version, arch and binary name are the document's text, each
+    /// sanitised where the composition is built.
+    #[test]
+    fn a_composition_is_sanitised_where_it_is_built() {
+        use crate::commands::testkit::teregen::{HOSTILE_PRODUCT, HOSTILE_VERSION};
+        let doc = one_target(
+            HOSTILE_PRODUCT,
+            HOSTILE_VERSION,
+            "x86_64\u{1b}[2J\u{2028}a",
+            &["trento\u{202e}\u{9b}2J\nb".to_owned()],
+        );
+        assert_eq!(
+            Composition::of(&doc),
+            Composition::Known {
+                groups: vec![ComposedGroup {
+                    binaries: vec!["trento b".to_owned()],
+                    on: vec![ComposedOn {
+                        product: "SLESX".to_owned(),
+                        version: "16.0 forged: line".to_owned(),
+                        archs: vec!["x86_64 a".to_owned()],
+                    }],
+                }],
+                not_composed: Field::Unknown,
+            }
+        );
+    }
+
+    #[test]
+    fn an_unknown_compositions_reason_is_one_clean_line() {
+        assert_eq!(
+            Composition::unknown("a\u{1b}[2J\nb\u{2028}c\u{202e}"),
+            Composition::Unknown {
+                reason: "a b c".to_owned()
+            }
+        );
+    }
+
+    /// 200 binaries on the same products serialise as one group: each name
+    /// once and the product list once, not once per binary.
+    #[test]
+    fn a_200_binary_update_serialises_as_one_group_under_8_kib() {
+        let binaries: Vec<String> = (0..200).map(|i| format!("binary-number-{i:03}")).collect();
+        let mut doc = one_target("SLES", "16.0", "x86_64", &binaries);
+        for arch in ["aarch64", "ppc64le", "s390x"] {
+            let mut target = doc.install.targets[0].clone();
+            target.arch = arch.to_owned();
+            doc.install.targets.push(target);
+        }
+        let composition = Composition::of(&doc);
+        let Composition::Known { groups, .. } = &composition else {
+            panic!("{composition:?}");
+        };
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].binaries.len(), 200);
+        let size = serde_json::to_string_pretty(&composition).unwrap().len();
+        assert!(size < 8 * 1024, "{size} bytes");
+    }
+
+    /// Binaries on different products form one group per product list.
+    #[test]
+    fn binaries_are_grouped_by_the_products_composing_them() {
+        let mut doc = one_target("SLES", "16.0", "x86_64", &["a".to_owned(), "b".to_owned()]);
+        let mut sap = doc.install.targets[0].clone();
+        sap.product = "SLES-SAP".to_owned();
+        sap.binaries.remove("b");
+        doc.install.targets.push(sap);
+        let json = serde_json::to_value(Composition::of(&doc)).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "status": "known",
+                "groups": [
+                    {"binaries": ["b"], "on": [
+                        {"product": "SLES", "version": "16.0", "archs": ["x86_64"]},
+                    ]},
+                    {"binaries": ["a"], "on": [
+                        {"product": "SLES", "version": "16.0", "archs": ["x86_64"]},
+                        {"product": "SLES-SAP", "version": "16.0", "archs": ["x86_64"]},
+                    ]},
+                ],
+                "not_composed": {"status": "unknown"},
+            })
+        );
+    }
+
+    /// Architectures split the groups; the text summary names products only.
+    #[test]
+    fn architectures_split_the_groups_but_not_the_text() {
+        let both = ["a".to_owned(), "b".to_owned()];
+        let mut doc = one_target("SLES", "16.0", "x86_64", &both);
+        let mut aarch64 = doc.install.targets[0].clone();
+        aarch64.arch = "aarch64".to_owned();
+        aarch64.binaries.remove("b");
+        doc.install.targets.push(aarch64);
+        let composition = Composition::of(&doc);
+        let Composition::Known { groups, .. } = &composition else {
+            panic!("{composition:?}");
+        };
+        let archs: Vec<(&[String], &[String])> = groups
+            .iter()
+            .map(|g| (g.binaries.as_slice(), g.on[0].archs.as_slice()))
+            .collect();
+        assert_eq!(
+            archs,
+            [
+                (
+                    &["a".to_owned()][..],
+                    &["aarch64".to_owned(), "x86_64".to_owned()][..]
+                ),
+                (&["b".to_owned()][..], &["x86_64".to_owned()][..]),
+            ]
+        );
+        assert_eq!(composition.to_string(), "SLES 16.0 only");
+
+        let mut sap = doc.install.targets[0].clone();
+        sap.product = "SLES-SAP".to_owned();
+        doc.install.targets.push(sap);
+        assert_eq!(
+            Composition::of(&doc).to_string(),
+            "SLES 16.0, SLES-SAP 16.0"
+        );
     }
 
     fn status(

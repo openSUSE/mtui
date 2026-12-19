@@ -3,68 +3,28 @@ source: crates/mtui-core/src/commands/review_state.rs
 expression: "serde_json::to_string_pretty(composition).unwrap()"
 ---
 {
-  "binaries": {
-    "ansible-trento": [
-      {
-        "archs": [
-          "ppc64le",
-          "x86_64"
-        ],
-        "product": "SLES-SAP",
-        "version": "16.0"
-      }
-    ],
-    "mcp-server-trento": [
-      {
-        "archs": [
-          "ppc64le",
-          "x86_64"
-        ],
-        "product": "SLES-SAP",
-        "version": "16.0"
-      }
-    ],
-    "trento-agent": [
-      {
-        "archs": [
-          "ppc64le",
-          "x86_64"
-        ],
-        "product": "SLES-SAP",
-        "version": "16.0"
-      }
-    ],
-    "trento-checks": [
-      {
-        "archs": [
-          "ppc64le",
-          "x86_64"
-        ],
-        "product": "SLES-SAP",
-        "version": "16.0"
-      }
-    ],
-    "trento-wanda": [
-      {
-        "archs": [
-          "ppc64le",
-          "x86_64"
-        ],
-        "product": "SLES-SAP",
-        "version": "16.0"
-      }
-    ],
-    "trento-web": [
-      {
-        "archs": [
-          "ppc64le",
-          "x86_64"
-        ],
-        "product": "SLES-SAP",
-        "version": "16.0"
-      }
-    ]
-  },
+  "groups": [
+    {
+      "binaries": [
+        "ansible-trento",
+        "mcp-server-trento",
+        "trento-agent",
+        "trento-checks",
+        "trento-wanda",
+        "trento-web"
+      ],
+      "on": [
+        {
+          "archs": [
+            "ppc64le",
+            "x86_64"
+          ],
+          "product": "SLES-SAP",
+          "version": "16.0"
+        }
+      ]
+    }
+  ],
   "not_composed": {
     "status": "unknown"
   },
