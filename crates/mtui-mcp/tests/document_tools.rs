@@ -5746,6 +5746,139 @@ async fn statistics_write_refuses_when_nothing_fits_or_no_document() {
     assert!(msg.contains("no report document loaded"), "{msg}");
 }
 
+/// `MAINTENANCE_OBS`'s `id`.
+const DOCUMENT_ID: &str = "SUSE:Maintenance:46455:423390";
+
+/// Sets what mtui read of TeReGen's section and the waits it measured.
+async fn seed_statistics(session: &McpSession, rrid: &str, server: Value, waits: Value) {
+    let mut guard = session.session().lock().await;
+    guard
+        .with_report_mut(rrid, |r| {
+            let base = r.base_mut();
+            base.statistics = Some(serde_json::from_value(server).unwrap());
+            base.statistics_waits = serde_json::from_value(waits).unwrap();
+        })
+        .expect("report reachable");
+}
+
+/// Mutations caught: only this session's writes returned (`harness`,
+/// `session_busy` missing), only TeReGen's copy returned (`total` 9), and
+/// `served` not reported.
+#[tokio::test]
+async fn statistics_read_lays_written_and_measured_parts_over_teregens() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    serve_statistics(&session, RRID).await;
+    call(
+        &session,
+        "report_statistics_write",
+        json!({"statistics": {"time": {"wall": {"total": 6}}}}),
+    )
+    .await;
+    seed_statistics(
+        &session,
+        RRID,
+        json!({"time": {"wall": {"total": 9}}, "tokens": {"harness": "srv"}}),
+        json!({"session_busy": 2}),
+    )
+    .await;
+
+    let out = call(&session, "report_statistics_read", json!({})).await;
+
+    assert_eq!(
+        out,
+        json!({
+            "id": DOCUMENT_ID,
+            "served": true,
+            "statistics": {
+                "time": {"wall": {"total": 6.0}, "waits": {"session_busy": 2.0}},
+                "tokens": {"harness": "srv"},
+            },
+        })
+    );
+}
+
+/// Unserved, `commit` sends TeReGen's section as it came. Mutations caught:
+/// mtui's measured part shown as if it were sent (`session_busy`), `served`
+/// true, and the note dropped.
+#[tokio::test]
+async fn statistics_read_of_an_unserved_template_shows_only_teregens_copy() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    seed_statistics(
+        &session,
+        RRID,
+        json!({"tokens": {"harness": "srv"}}),
+        json!({"session_busy": 2}),
+    )
+    .await;
+
+    let out = call(&session, "report_statistics_read", json!({})).await;
+
+    assert_eq!(
+        out,
+        json!({
+            "id": DOCUMENT_ID,
+            "served": false,
+            "statistics": {"tokens": {"harness": "srv"}},
+            "not_served": "TeReGen's schema was not confirmed to serve the statistics \
+                           section; `commit` sends none of mtui's parts",
+        })
+    );
+}
+
+/// Mutations caught: the `template` argument ignored, and an unscoped read
+/// with two templates loaded answered from the active one.
+#[tokio::test]
+async fn statistics_read_reads_the_named_template_and_needs_one_named_among_two() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    {
+        let mut guard = session.session().lock().await;
+        let second = report(&guard, OTHER, Some(PI));
+        guard.templates.add(Box::new(second));
+    }
+    serve_statistics(&session, OTHER).await;
+    seed_statistics(
+        &session,
+        OTHER,
+        json!({"tokens": {"harness": "other"}}),
+        json!({}),
+    )
+    .await;
+
+    let out = call(
+        &session,
+        "report_statistics_read",
+        json!({"template": OTHER}),
+    )
+    .await;
+    assert_eq!(
+        out,
+        json!({
+            "id": serde_json::from_str::<Value>(PI).unwrap()["id"],
+            "served": true,
+            "statistics": {"tokens": {"harness": "other"}},
+        })
+    );
+
+    let msg = refusal(&session, "report_statistics_read", json!({})).await;
+    assert!(msg.contains("more than one template is loaded"), "{msg}");
+}
+
+/// Mutations caught: a served template with nothing to send answering `{}`
+/// instead of null, and a read without a document answered.
+#[tokio::test]
+async fn statistics_read_is_null_with_nothing_to_send_and_refused_without_a_document() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    serve_statistics(&session, RRID).await;
+    assert_eq!(
+        call(&session, "report_statistics_read", json!({})).await,
+        json!({"id": DOCUMENT_ID, "served": true, "statistics": null})
+    );
+
+    let bare = loaded(None).await;
+    let msg = refusal(&bare, "report_statistics_read", json!({})).await;
+    assert!(msg.contains("no report document loaded"), "{msg}");
+}
+
 /// Without the section on the server, sync names every template once and
 /// sends nothing; a served template with nothing to send needs no client.
 /// Mutation caught: uploading regardless of `statistics_served`.

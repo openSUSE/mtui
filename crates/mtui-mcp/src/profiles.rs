@@ -78,6 +78,7 @@ pub const CORE: &[&str] = &[
     "report_files",
     "report_file_read",
     "report_statistics_write",
+    "report_statistics_read",
     "report_statistics_sync",
     "job_list",
     "job_status",

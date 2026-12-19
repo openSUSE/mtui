@@ -10,6 +10,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- MCP: `report_statistics_read` returns the parts mtui reads of the report's
+  `statistics` section as `commit` would send it now:
+  `report_statistics_write`'s parts laid over what mtui measured, laid over
+  TeReGen's copy, or null when mtui has nothing to add and read nothing.
+  `served` is whether TeReGen's schema was confirmed to serve the section;
+  when it was not, `statistics` is what mtui read of TeReGen's copy alone
+  and `not_served` says so. **MCP schema note:** a new read-only tool, in
+  the `core` profile.
 - MCP: `report_statistics_write` merges a client's parts of the report's
   `statistics` section into this session's copy for a loaded template, part
   by part over TeReGen's, dropping and naming each part the schema refuses
@@ -1373,9 +1381,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - TeReGen's report schema now carries an optional `statistics` section, and
   mtui accepts it as its own: loading a report no longer logs schema drift
   for it, and `cargo xtask schema-check` passes. A server whose schema lacks
-  exactly that section is not drift either. `commit` still refuses a
-  document that could not be read whole while the server serves the
-  section, because mtui does not carry `statistics` back yet.
+  exactly that section is not drift either.
 - `commit` no longer aborts on an install log above TeReGen's 16 MiB
   artifact cap: a `.log` over the cap in the install-log directory or
   `results/` is gzipped to `<name>.log.gz`, the plain file removed, before

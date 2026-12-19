@@ -561,6 +561,25 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
         read_only: false,
     };
 
+    let statistics_read = ToolDescriptor {
+        name: "report_statistics_read".to_owned(),
+        description: format!(
+            "Read the parts mtui reads of the report's `statistics` section as `commit` would \
+             send it now: report_statistics_write's parts laid over what mtui measured, laid \
+             over TeReGen's copy. `statistics` is null when mtui has nothing to add and read \
+             nothing. Parts of TeReGen's section mtui does not model are sent back but not \
+             shown, and `waits.session_busy` is as last measured by report_statistics_write, \
+             report_statistics_sync or `commit`. The reply is not input for \
+             report_statistics_write: write only the parts the client owns, because a \
+             written-back `waits` or `host_time` replaces what mtui measures later. `served` \
+             is whether TeReGen's schema was confirmed to serve the section; when false, \
+             `statistics` is what mtui read of TeReGen's copy alone and `not_served` says so. \
+             {DOCUMENT_NOTE} {TEMPLATE_NOTE}"
+        ),
+        input_schema: schema(vec![("template", template_prop())], &[]),
+        read_only: true,
+    };
+
     let statistics_sync = ToolDescriptor {
         name: "report_statistics_sync".to_owned(),
         description: "Write each loaded template's statistics (report_statistics_write's, laid \
@@ -594,6 +613,7 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
         files,
         file_read,
         statistics_write,
+        statistics_read,
         statistics_sync,
     ]
     .into_iter()
@@ -804,6 +824,7 @@ async fn dispatch_document_tool_inner(
                 .ok_or_else(|| refuse("`statistics` must be an object"))?;
             report_statistics_write(session, value, template, ran_under).await?
         }
+        "report_statistics_read" => report_statistics_read(session, template, ran_under).await?,
         "report_statistics_sync" => report_statistics_sync(session, cancel, ran_under).await?,
         "report_files" => report_files(session, template, ran_under).await?,
         "report_file_read" => {
@@ -2027,6 +2048,28 @@ async fn report_statistics_write(
             Ok(json!({ "id": id, "dropped": dropped }))
         })
         .map_err(|access| access_refusal(access, &rrid))?
+}
+
+async fn report_statistics_read(
+    session: &McpSession,
+    template: Option<&str>,
+    ran_under: Option<&ScopeSlot>,
+) -> Result<Value, McpCommandError> {
+    read_base(session, template, ran_under, |base| {
+        let id = &base.document.as_ref().ok_or_else(no_document)?.id;
+        if base.statistics_served {
+            let statistics = base.statistics_to_send();
+            return Ok(json!({ "id": id, "served": true, "statistics": statistics }));
+        }
+        Ok(json!({
+            "id": id,
+            "served": false,
+            "statistics": base.statistics,
+            "not_served": "TeReGen's schema was not confirmed to serve the statistics section; \
+                           `commit` sends none of mtui's parts",
+        }))
+    })
+    .await
 }
 
 /// Back-fills every loaded template's statistics; see the tool's description.

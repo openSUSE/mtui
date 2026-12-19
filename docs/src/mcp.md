@@ -1949,9 +1949,9 @@ and nothing is written there.
 
 ## Report document tools
 
-Fifteen hand-written tools work on the loaded report as a **document**: eleven read
+Sixteen hand-written tools work on the loaded report as a **document**: eleven read
 and edit it as named sections and issues rather than lines of text, two list
-and read its files, and two write and back-fill its `statistics`. Each accepts an optional
+and read its files, and three write, read and back-fill its `statistics`. Each accepts an optional
 **`template="<RRID>"`** selecting which loaded template to act on; with more than
 one template loaded an unscoped call is refused — the same "one template, or
 refuse" rule described under [Multiple templates: scoping and
@@ -2566,6 +2566,26 @@ edit and is not saved to disk.
   `commit` says so. A statistics part TeReGen refuses with a 422 is not
   stored: the document is stored with TeReGen's own section and `commit`
   names the refused pointers.
+
+### `report_statistics_read` (read-only)
+
+`report_statistics_read()` returns `{id, served, statistics}`: the parts mtui
+reads of the section as `commit` would send it now, which is
+`report_statistics_write`'s parts laid over what mtui measured, laid over
+TeReGen's copy as loaded or last stored. `statistics` is null when mtui has
+nothing to add and read nothing. It reads this session's state and sends no
+request; a `commit` refused for schema drift sends none of it.
+
+- **Not shown:** parts of TeReGen's section mtui does not model; `commit`
+  still sends them back as they came.
+- **Waits:** `time.waits.session_busy` is the value last measured by
+  `report_statistics_write`, `report_statistics_sync` or `commit`; the read
+  does not measure it again.
+- **Not input for a write:** pass `report_statistics_write` only the parts
+  the client owns, because a written-back `waits` or `host_time` replaces
+  what mtui measures later.
+- **Not served:** `served` is false, `statistics` is what mtui read of
+  TeReGen's copy alone, and `not_served` says so.
 
 ### `report_statistics_sync`
 
