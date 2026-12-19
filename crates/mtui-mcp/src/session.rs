@@ -1889,7 +1889,9 @@ impl McpSession {
             return Ok(LockPlan::Exclusive);
         };
         let session = if command.requires_canonical_session(argv) {
-            if loaded_target(command.as_ref(), argv).is_none() {
+            if loaded_target(command.as_ref(), argv).is_none()
+                && !picks_its_template(command.as_ref(), argv)
+            {
                 return Ok(LockPlan::Exclusive);
             }
             tokio::time::timeout(GATE_EXCLUSIVE_WAIT, self.session.lock())
@@ -1933,6 +1935,13 @@ impl McpSession {
                         key,
                         known: true,
                     })
+                }
+                // Fails at dispatch with its own error, as below.
+                None if addresses_template(command)
+                    && resolve_command_templates(command, session, argv)
+                        == ResolvedTemplates::Unresolved =>
+                {
+                    LockPlan::Unresolved
                 }
                 _ => LockPlan::Exclusive,
             };
@@ -2154,7 +2163,24 @@ impl McpSession {
     /// is canonicalized, so short spellings take the same lock as the full RRID.
     /// Resolve and validate the target report *inside* the body.
     pub async fn scoped_lock(&self, rrid: Option<&str>) -> CommandLock {
-        self.scoped_lock_filed(rrid, self.locks.open_resolving(Caller::current()))
+        self.scoped_lock_filed(rrid, self.locks.open_resolving(Caller::current()), false)
+            .await
+            .expect("only a target_lock is refused")
+    }
+
+    /// [`scoped_lock`](Self::scoped_lock) for a tool's `template` argument:
+    /// with none given and several templates loaded it is refused, naming
+    /// them, before any template lock, never taken on whichever one is active.
+    ///
+    /// # Errors
+    ///
+    /// The ambiguous-template refusal of
+    /// [`resolve_rrid`](crate::transfer_tools::resolve_rrid).
+    pub(crate) async fn target_lock(
+        &self,
+        template: Option<&str>,
+    ) -> Result<CommandLock, McpCommandError> {
+        self.scoped_lock_filed(template, self.locks.open_resolving(Caller::current()), true)
             .await
     }
 
@@ -2164,35 +2190,53 @@ impl McpSession {
     async fn release_lock(&self, rrid: &str) -> CommandLock {
         let ticket = self.locks.open_resolving(Caller::current());
         ticket.never_yield();
-        self.scoped_lock_filed(Some(rrid), ticket).await
+        self.scoped_lock_filed(Some(rrid), ticket, false)
+            .await
+            .expect("a named template is never refused")
     }
 
-    /// [`scoped_lock`](Self::scoped_lock) for the request `ticket` files.
-    async fn scoped_lock_filed(&self, rrid: Option<&str>, mut ticket: Ticket) -> CommandLock {
+    /// [`scoped_lock`](Self::scoped_lock) for the request `ticket` files;
+    /// with `refuse`, [`target_lock`](Self::target_lock)'s refusal.
+    async fn scoped_lock_filed(
+        &self,
+        rrid: Option<&str>,
+        mut ticket: Ticket,
+        refuse: bool,
+    ) -> Result<CommandLock, McpCommandError> {
         loop {
             let target = ticket
-                .wait(Phase::WaitingResolve, self.scope_key(rrid))
-                .await;
-            let still = async || (self.scope_key(rrid).await == target).then_some(());
+                .wait(Phase::WaitingResolve, self.scope_key(rrid, refuse))
+                .await?;
+            let still = async || {
+                matches!(self.scope_key(rrid, refuse).await, Ok(now) if now == target).then_some(())
+            };
             match self
                 .scoped_attempt(ticket, std::slice::from_ref(&target), None, false, still)
                 .await
             {
-                Ok((held, ())) => return held,
+                Ok((held, ())) => return Ok(held),
                 Err(back) => ticket = back,
             }
         }
     }
 
-    /// The per-RRID lock `scoped_lock(rrid)` takes.
+    /// The per-RRID lock `scoped_lock(rrid)` takes, or with `refuse` and no
+    /// `rrid`, the refusal of several loaded templates.
     ///
     /// Interned under the session mutex, which every load and unload holds, so
     /// a key is in `rrid_locks` only while it names a loaded template or a
     /// load of it runs. An unloaded name gets an ephemeral lock instead — the
     /// body resolves next and refuses — so distinct bogus strings cannot grow
     /// the map; the empty fallback stays a single fixed entry.
-    async fn scope_key(&self, rrid: Option<&str>) -> TemplateKey {
+    async fn scope_key(
+        &self,
+        rrid: Option<&str>,
+        refuse: bool,
+    ) -> Result<TemplateKey, McpCommandError> {
         let session = self.session.lock().await;
+        if refuse && rrid.is_none() && session.templates.len() > 1 {
+            crate::transfer_tools::resolve_rrid(&session, None)?;
+        }
         let (key, known) = match rrid {
             Some(r) => {
                 let key = canonical_template_name(r);
@@ -2211,7 +2255,7 @@ impl McpSession {
         } else {
             Arc::new(Mutex::new(()))
         };
-        TemplateKey { key, known, lock }
+        Ok(TemplateKey { key, known, lock })
     }
 
     /// The registry-wide exclusive hold a nothing-loaded dispatch takes, for a
@@ -4013,6 +4057,20 @@ fn reactivates_loaded(command: &dyn Command, argv: &[String]) -> bool {
     command_parser(command)
         .try_get_matches_from(argv)
         .is_ok_and(|matches| command.reactivates_loaded(&matches))
+}
+
+/// Whether `argv` leaves `command` to pick one of the loaded templates itself.
+fn picks_its_template(command: &dyn Command, argv: &[String]) -> bool {
+    let Ok(matches) = command_parser(command).try_get_matches_from(argv) else {
+        return false;
+    };
+    addresses_template(command)
+        && matches
+            .try_get_one::<String>("template")
+            .ok()
+            .flatten()
+            .is_none()
+        && command.invocation_scope(&matches).ok() == Some(mtui_core::Scope::Explicit)
 }
 
 /// The template `argv` loads ([`Command::loaded_target`]), if it parses.

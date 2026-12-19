@@ -9,13 +9,15 @@
 #![cfg(feature = "mcp")]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use mtui_config::Config;
 use mtui_core::{Registry, ambiguous_template_message, register_all};
 use mtui_mcp::{McpSession, dispatch_document_tool, dispatch_transfer_tool};
 use mtui_testreport::{ObsReport, TestReport};
 use mtui_types::RequestReviewID;
-use serde_json::{Map, json};
+use mtui_types::report_document::ReportDocument;
+use serde_json::{Map, Value, json};
 
 const RRID_A: &str = "SUSE:Maintenance:1:1";
 const RRID_B: &str = "SUSE:Maintenance:2:2";
@@ -58,6 +60,11 @@ async fn core_dispatch_explicit_scope_matches_the_shared_stem() {
         "core dispatch stderr must contain the shared stem: {}",
         err.stderr
     );
+    assert!(
+        err.stderr.contains("--all-templates to run it on all 2"),
+        "a command taking --all-templates is still offered it: {}",
+        err.stderr
+    );
 }
 
 #[tokio::test]
@@ -88,4 +95,193 @@ async fn report_sections_matches_the_shared_stem() {
         "report_sections stderr must contain the shared stem: {}",
         err.stderr
     );
+}
+
+/// [`two_loaded`] with a document in each, `RRID_A` active.
+async fn two_documents() -> Arc<McpSession> {
+    let session = two_loaded().await;
+    let mut guard = session.session().lock().await;
+    for rrid in [RRID_A, RRID_B] {
+        guard
+            .with_report_mut(rrid, |report| {
+                report.base_mut().document = Some(
+                    mtui_types::fixtures::MAINTENANCE_OBS
+                        .parse::<ReportDocument>()
+                        .unwrap(),
+                );
+            })
+            .unwrap();
+    }
+    assert_eq!(guard.templates.active_rrid(), Some(RRID_A));
+    drop(guard);
+    session
+}
+
+/// Each template's serialised document.
+async fn documents(session: &McpSession) -> Vec<String> {
+    let guard = session.session().lock().await;
+    [RRID_A, RRID_B]
+        .map(|rrid| {
+            guard
+                .with_report(rrid, |r| serde_json::to_string(&r.base().document).unwrap())
+                .unwrap()
+        })
+        .to_vec()
+}
+
+fn kwargs(value: Value) -> Map<String, Value> {
+    value.as_object().cloned().unwrap()
+}
+
+/// With several templates loaded, a call naming no template is refused at
+/// once, naming them, while another call holds the active one, and a write
+/// changes nothing; naming one writes only it. Kills: the tool taking the
+/// active template's lock before resolving its target, which waits out the
+/// hold.
+#[tokio::test]
+async fn a_call_naming_no_template_is_refused_before_any_lock() {
+    let session = two_documents().await;
+    let before = documents(&session).await;
+    let held = session.scoped_lock(Some(RRID_A)).await;
+    let writes = [
+        (
+            "report_section_write",
+            json!({"section": "comment", "value": "x"}),
+        ),
+        ("report_section_clear", json!({"section": "verdict"})),
+        (
+            "report_field_write",
+            json!({"pointer": "/comment", "value": "x"}),
+        ),
+        (
+            "report_field_patch",
+            json!({"pointer": "/comment", "old_text": "a", "new_text": "b"}),
+        ),
+        (
+            "report_issue_write",
+            json!({"issue_id": "bsc#1", "value": {}}),
+        ),
+        (
+            "report_new_issue_write",
+            json!({"issue_id": "bsc#1", "title": "t"}),
+        ),
+        ("report_new_issue_delete", json!({"issue_id": "bsc#1"})),
+        (
+            "report_statistics_write",
+            json!({"statistics": {"tokens": {"harness": "h"}}}),
+        ),
+        ("report_section_read", json!({"section": "verdict"})),
+        ("report_files", json!({})),
+        ("report_file_read", json!({"path": "checkers.log"})),
+    ];
+    let mut refusals = Vec::new();
+    for (name, args) in writes {
+        let args = kwargs(args);
+        let call = dispatch_document_tool(&session, name, &args, None);
+        refusals.push((
+            name,
+            tokio::time::timeout(Duration::from_secs(10), call).await,
+        ));
+    }
+    let args = kwargs(json!({"content": "x", "filename": "f"}));
+    let put = dispatch_transfer_tool(&session, "put", &args, None);
+    refusals.push((
+        "put",
+        tokio::time::timeout(Duration::from_secs(10), put).await,
+    ));
+    let args = kwargs(json!({"remote": "/etc/hostname"}));
+    let get = dispatch_transfer_tool(&session, "get", &args, None);
+    refusals.push((
+        "get",
+        tokio::time::timeout(Duration::from_secs(10), get).await,
+    ));
+    let registry = register_all();
+    let regenerate = session.run_command(&registry, "regenerate", &[]);
+    let regenerate = tokio::time::timeout(Duration::from_secs(10), regenerate).await;
+    let regenerate = regenerate.map(|out| out.map(|_| Value::Null));
+    refusals.push(("regenerate", regenerate));
+
+    let wrong: Vec<String> = refusals
+        .into_iter()
+        .filter_map(|(name, out)| match out {
+            Err(_) => Some(format!("{name} waited on the active template's lock")),
+            Ok(Ok(_)) => Some(format!("{name} succeeded")),
+            Ok(Err(e)) if !e.stderr.contains(&expected_stem()) => {
+                Some(format!("{name}: {}", e.stderr))
+            }
+            Ok(Err(_)) => None,
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert_eq!(documents(&session).await, before);
+
+    let args = kwargs(json!({"section": "comment", "value": "x", "template": RRID_B}));
+    let named = dispatch_document_tool(&session, "report_section_write", &args, None);
+    tokio::time::timeout(Duration::from_secs(10), named)
+        .await
+        .expect("B is not held")
+        .expect("a write naming B succeeds");
+    let after = documents(&session).await;
+    assert_eq!(after[0], before[0]);
+    assert_ne!(after[1], before[1]);
+    drop(held);
+}
+
+/// With one template loaded, a write naming none still takes its lock, and
+/// waits while another call holds it. Kills: the refusal skipping the lock.
+#[tokio::test(start_paused = true)]
+async fn a_write_naming_no_template_on_one_loaded_still_waits_for_its_lock() {
+    let session = McpSession::new(Config::default());
+    {
+        let mut guard = session.session().lock().await;
+        let mut report = ObsReport::new(guard.config.clone());
+        report.base_mut().rrid = Some(RequestReviewID::parse(RRID_A).unwrap());
+        report.base_mut().document = Some(
+            mtui_types::fixtures::MAINTENANCE_OBS
+                .parse::<ReportDocument>()
+                .unwrap(),
+        );
+        guard.templates.add(Box::new(report));
+    }
+    let held = session.scoped_lock(Some(RRID_A)).await;
+    let args = kwargs(json!({"section": "comment", "value": "x"}));
+    let write = dispatch_document_tool(&session, "report_section_write", &args, None);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(60), write)
+            .await
+            .is_err(),
+        "the write ran under another call's hold"
+    );
+    drop(held);
+    dispatch_document_tool(&session, "report_section_write", &args, None)
+        .await
+        .expect("the write succeeds once the lock is free");
+}
+
+/// A `regenerate` naming no template that plans while another call briefly
+/// holds the session waits for it, then is refused without the gate. Kills:
+/// planning such a call exclusive whenever the session is held, which queues
+/// it behind the active template's hold.
+#[tokio::test]
+async fn a_regenerate_naming_no_template_waits_out_a_brief_session_hold() {
+    let session = two_documents().await;
+    let held = session.scoped_lock(Some(RRID_A)).await;
+    let guard = session.session().lock().await;
+    let regenerate = tokio::spawn({
+        let session = Arc::clone(&session);
+        async move {
+            session
+                .run_command(&register_all(), "regenerate", &[])
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(guard);
+    let err = tokio::time::timeout(Duration::from_secs(10), regenerate)
+        .await
+        .expect("regenerate waited on the active template's lock")
+        .expect("regenerate ran")
+        .expect_err("ambiguous regenerate must refuse");
+    assert!(err.stderr.contains(&expected_stem()), "{}", err.stderr);
+    drop(held);
 }

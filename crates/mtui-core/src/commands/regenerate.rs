@@ -63,6 +63,16 @@ impl Command for Regenerate {
         Scope::Single
     }
 
+    /// Without an RRID it acts on the resolved template, which must be named
+    /// headlessly while several are loaded.
+    fn invocation_scope(&self, args: &ArgMatches) -> Result<Scope, CommandError> {
+        Ok(if args.contains_id("rrid") {
+            Scope::Single
+        } else {
+            Scope::Explicit
+        })
+    }
+
     fn requires_canonical_session(&self, _argv: &[String]) -> bool {
         true
     }
@@ -601,6 +611,45 @@ mod tests {
         assert_eq!(Regenerate.name(), "regenerate");
         // It names its own target, so it must never fan out across siblings.
         assert_eq!(Regenerate.scope(), Scope::Single);
+    }
+
+    /// Headless with two templates loaded, naming no RRID resolves to nothing
+    /// and the run refuses before any request, naming both; `-T`, a
+    /// positional RRID, the REPL and a single template resolve as before.
+    #[tokio::test]
+    async fn several_loaded_headless_needs_a_named_target() {
+        use crate::command::{ResolvedTemplates, resolve_command_templates};
+        const A: &str = "SUSE:Maintenance:1:1";
+        const B: &str = "SUSE:Maintenance:2:2";
+        let resolve = |session: &Session, argv: &[&str]| {
+            let argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
+            resolve_command_templates(&Regenerate, session, &argv)
+        };
+        let loaded = |rrid: &str| ResolvedTemplates::Loaded(vec![rrid.to_owned()]);
+        let (mut session, _buf) = session_with_hosts(A, &["h1"], "ok");
+        session.is_repl = false;
+        assert_eq!(resolve(&session, &[]), loaded(A));
+
+        session.templates.add(fake_report(B, &["h2"], "ok"));
+        assert_eq!(session.templates.active_rrid(), Some(A));
+        assert_eq!(resolve(&session, &[]), ResolvedTemplates::Unresolved);
+        assert_eq!(resolve(&session, &["-T", B]), loaded(B));
+        assert_eq!(resolve(&session, &[B]), loaded(A));
+
+        let args = crate::engine::command_parser(&Regenerate)
+            .try_get_matches_from(Vec::<String>::new())
+            .expect("parses");
+        let err = Regenerate.run(&mut session, &args).await.unwrap_err();
+        assert!(
+            matches!(&err, CommandError::AmbiguousTemplate { loaded, .. } if loaded == &[A, B]),
+            "{err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("-T/--template <RRID>"), "{msg}");
+        assert!(!msg.contains("all-templates"), "{msg}");
+
+        session.is_repl = true;
+        assert_eq!(resolve(&session, &[]), loaded(A));
     }
 
     #[test]

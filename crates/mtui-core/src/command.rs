@@ -59,6 +59,11 @@ pub fn addresses_template<C: Command + ?Sized>(command: &C) -> bool {
     !(command.scope() == Scope::Single && !command.reads_resolved_report())
 }
 
+/// Whether `command`'s parser declares `--all-templates`.
+pub(crate) fn takes_all_templates<C: Command + ?Sized>(command: &C) -> bool {
+    command.scope() != Scope::Single
+}
+
 /// An executable mtui command.
 ///
 /// Concrete commands implement [`name`](Command::name) and
@@ -247,7 +252,7 @@ pub trait Command: Send + Sync {
             session.refresh_active_guard();
             return out;
         }
-        let resolved = resolve_templates(self.name(), self.invocation_scope(args)?, session, args)?;
+        let resolved = resolve_templates(self, self.invocation_scope(args)?, session, args)?;
 
         if resolved.len() <= 1 {
             let restore = (!self.repoints_active())
@@ -461,8 +466,8 @@ fn restore_active(session: &mut Session, restore: Option<String>) {
 ///
 /// An empty session resolves to a single empty-RRID entry (the null report), so
 /// `run` takes the single-call path.
-fn resolve_templates(
-    command: &'static str,
+fn resolve_templates<C: Command + ?Sized>(
+    command: &C,
     scope: Scope,
     session: &Session,
     args: &ArgMatches,
@@ -493,9 +498,11 @@ fn resolve_templates(
         return match session.resolve_single_template(None, session.is_repl) {
             SingleTemplate::One(rrid) => Ok(vec![rrid]),
             SingleTemplate::NothingLoaded => Ok(active()),
-            SingleTemplate::Ambiguous(loaded) => {
-                Err(CommandError::AmbiguousTemplate { command, loaded })
-            }
+            SingleTemplate::Ambiguous(loaded) => Err(CommandError::AmbiguousTemplate {
+                command: command.name(),
+                loaded,
+                all_templates: takes_all_templates(command),
+            }),
             SingleTemplate::NotLoaded(rrid) => Err(CommandError::TemplateNotLoaded(rrid)),
         };
     }
@@ -550,7 +557,7 @@ pub fn resolve_command_templates(
     let Ok(scope) = command.invocation_scope(&matches) else {
         return ResolvedTemplates::Unresolved;
     };
-    match resolve_templates(command.name(), scope, session, &matches) {
+    match resolve_templates(command, scope, session, &matches) {
         Ok(resolved) if resolved == [""] => ResolvedTemplates::NullReport,
         Ok(resolved) => ResolvedTemplates::Loaded(resolved),
         Err(_) => ResolvedTemplates::Unresolved,
@@ -1188,7 +1195,7 @@ mod tests {
         let args = parser
             .try_get_matches_from(["-T", template])
             .expect("argv should parse");
-        resolve_templates("explicit_probe", Scope::Explicit, session, &args)
+        resolve_templates(&ExplicitProbe, Scope::Explicit, session, &args)
     }
 
     #[test]
