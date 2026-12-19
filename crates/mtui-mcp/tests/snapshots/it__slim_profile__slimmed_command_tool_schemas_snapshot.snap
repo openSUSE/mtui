@@ -83,7 +83,7 @@ expression: pretty
           "type": "array"
         },
         "if_revision": {
-          "description": "Approve only while the loaded document is the one this revision names (the `revision` the MCP report_* tools return); nothing is uploaded or posted otherwise. The revision the document has after -r or --override recorded onto it is printed.",
+          "description": "Approve only while the loaded document is the one this revision names (the `revision` the MCP report_* tools and session_info return); nothing is uploaded or posted otherwise. The revision the document has after -r or --override recorded onto it is printed.",
           "type": "string"
         },
         "override": {
@@ -399,7 +399,7 @@ expression: pretty
           "type": "array"
         },
         "if_revision": {
-          "description": "Export only while the loaded document is the one this revision names (the `revision` the MCP report_* tools return); nothing is written otherwise. Acts on one template: refused with --all-templates. The revision the document has after the export is printed.",
+          "description": "Export only while the loaded document is the one this revision names (the `revision` the MCP report_* tools and session_info return); nothing is written otherwise. Acts on one template (the active one in the REPL, `template` over MCP when several are loaded): refused with --all-templates. The revision the document has after the export is printed.",
           "type": "string"
         },
         "template": {
@@ -1249,7 +1249,7 @@ expression: pretty
           "type": "array"
         },
         "if_revision": {
-          "description": "Reject only while the loaded document is the one this revision names (the `revision` the MCP report_* tools return); nothing is uploaded or posted otherwise. The revision the document has after --reviewer recorded onto it is printed.",
+          "description": "Reject only while the loaded document is the one this revision names (the `revision` the MCP report_* tools and session_info return); nothing is uploaded or posted otherwise. The revision the document has after --reviewer recorded onto it is printed.",
           "type": "string"
         },
         "message": {
@@ -1458,7 +1458,7 @@ expression: pretty
           "type": "string"
         },
         "if_revision": {
-          "description": "Request review only while the loaded document is the one this revision names (the `revision` the MCP report_* tools return); nothing is posted to Slack or uploaded otherwise. The revision the document has after the request was recorded onto it is printed.",
+          "description": "Request review only while the loaded document is the one this revision names (the `revision` the MCP report_* tools and session_info return); nothing is posted to Slack or uploaded otherwise. The revision the document has after the request was recorded onto it is printed.",
           "type": "string"
         },
         "message": {

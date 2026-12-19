@@ -2073,13 +2073,13 @@ stale without reading the report again.
   write until it reads again.
 - `commit`, `approve`, `reject`, `request_review` and `export` take
   `if_revision` too, and refuse on a mismatch, or with no document loaded,
-  before anything is uploaded, posted or written. Each refusal says what was
-  left undone: `…; nothing was uploaded. Read it again and retry with its
+  before anything is uploaded, posted or written. On a mismatch the refusal
+  says what was left undone: `…; nothing was uploaded. Read it again and retry with its
   revision` from `commit`, `nothing was uploaded or posted` from `approve`
   and `reject`, `nothing was posted to Slack or uploaded` from
   `request_review`, `nothing was written` from `export`. A revision names
   one template's document, so with `if_revision` only `template` applies:
-  `all_templates` is refused by all five, and with several templates loaded
+  `all_templates=true` is refused by all five, and with several templates loaded
   the call needs `template`, whatever the ambiguity error offers besides.
   A `request_review` started with `background: true` answers with a job id
   first; the refusal is then that job's failure, seen as `failed` in
@@ -2087,10 +2087,8 @@ stale without reading the report again.
 - `export` is a write of the loaded document, not a publish: it uploads
   nothing, and its `if_revision` keeps it from overwriting `testing.install`,
   `testing.openqa` and `people.testers` under another client's edits.
-  Without `if_revision` it writes every loaded template.
 - The check compares the copy this session has loaded. A change another
-  session made on TeReGen is not seen by it; the upload's `ETag` and the
-  verdict gate still catch that one.
+  session made on TeReGen is not seen by it.
 - Given `if_revision`, `approve`, `reject`, `request_review` and `export`
   also answer with the revision the document then has, on a line
   `document revision: <revision>`, as each of them can change it, and
@@ -2099,6 +2097,8 @@ stale without reading the report again.
   post, and also when a record, a cancel or the post then fails: a reviewer
   or an override reason stored before the failure has moved the revision,
   so retry with the printed one.
+  `request_review` prints it before a watch starts, and also after the
+  warning that recording the marker failed.
 - `report_files`, `report_file_read` and the `published_*` tools carry no
   `revision`, nor does a `source: "uncommitted"` read: the token names the
   loaded document, not the saved copy that read returns.

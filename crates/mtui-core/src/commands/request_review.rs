@@ -326,9 +326,9 @@ impl Command for RequestReview {
         )
         .arg(if_revision_arg(
             "Request review only while the loaded document is the one this revision names \
-             (the `revision` the MCP report_* tools return); nothing is posted to Slack or \
-             uploaded otherwise. The revision the document has after the request was \
-             recorded onto it is printed.",
+             (the `revision` the MCP report_* tools and session_info return); nothing is \
+             posted to Slack or uploaded otherwise. The revision the document has after \
+             the request was recorded onto it is printed.",
         ))
     }
 
@@ -1255,6 +1255,93 @@ mod tests {
                 slack.verify().await;
                 teregen.verify().await;
             }
+        }
+
+        /// A marker stored before its artifacts failed moved the revision, so
+        /// the run that warns still names it. Mutation caught: the line
+        /// printed only when the record succeeded.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_failed_record_still_prints_the_revision() {
+            let (mut session, buf, slack, teregen, tmp) = world(1, 1).await;
+            Mock::given(method("PUT"))
+                .and(wpath(format!("/reports/{ID}/artifacts/h1.log")))
+                .respond_with(ResponseTemplate::new(500))
+                .expect(1)
+                .mount(&teregen)
+                .await;
+            std::fs::create_dir_all(tmp.path().join("install_logs")).unwrap();
+            std::fs::write(tmp.path().join("install_logs/h1.log"), b"log").unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let read = session.metadata().base().document_revision().unwrap();
+            let read = read.unwrap();
+            let args = matches(&RequestReview, &["--if-revision", &read]);
+
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+            RequestReview.call(&mut session, &args).await.unwrap();
+
+            let base = session.metadata().base();
+            assert_eq!(base.slack_review, None, "premise: the record failed");
+            let now = base.document_revision().unwrap().unwrap();
+            assert_ne!(now, read, "premise: the stored marker moved the revision");
+            let out = buf.contents();
+            let from_warning = &out[out.find("warning: ").expect(&out)..];
+            assert_eq!(
+                from_warning,
+                format!(
+                    "warning: review request posted, but recording it failed: 1 artifact \
+                     upload(s) failed; the marker is stored on teregen, re-run request_review \
+                     to retry the artifacts\n\
+                     approve will not see this request; re-run request_review once fixed\n\
+                     requested review of SUSE:Maintenance:1:2 in {CHANNEL}\n\
+                     document revision: {now}\n"
+                )
+            );
+            slack.verify().await;
+            teregen.verify().await;
+        }
+
+        /// With `--watch` the revision is named before the watch starts, as
+        /// the watch can run for an hour or fail. Mutation caught: the line
+        /// printed after the watch.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn the_revision_is_printed_before_the_watch() {
+            let (mut session, buf, slack, teregen, _tmp) = world(1, 1).await;
+            mount(
+                &slack,
+                "reactions.get",
+                json!({ "ok": true, "message": { "reactions": [] }}),
+            )
+            .await;
+            session.config.slack_watch_timeout = 5;
+            session.config.slack_poll_interval = 60;
+            let dir = tempfile::tempdir().unwrap();
+            let read = session.metadata().base().document_revision().unwrap();
+            let read = read.unwrap();
+            let args = matches(&RequestReview, &["--watch", "--if-revision", &read]);
+            // Cancelled up front, so the watch stops at its first sleep.
+            session.cancel_token().cancel();
+
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+            RequestReview.call(&mut session, &args).await.unwrap();
+
+            let now = session.metadata().base().document_revision().unwrap();
+            let now = now.unwrap();
+            assert_ne!(now, read, "premise: the record moved the revision");
+            let out = buf.contents();
+            let from_request = &out[out.find("requested review of ").expect(&out)..];
+            assert_eq!(
+                from_request,
+                format!(
+                    "requested review of SUSE:Maintenance:1:2 in {CHANNEL}\n\
+                     recorded the request on the report document and uploaded it\n\
+                     document revision: {now}\n\
+                     watching for reactions (up to 5s, Ctrl-C / job_cancel to stop)\n\
+                     SUSE:Maintenance:1:2: stopped watching; the request is still posted\n"
+                )
+            );
+            teregen.verify().await;
         }
 
         /// Mutation caught: relying on `check_revision`, which passes when no

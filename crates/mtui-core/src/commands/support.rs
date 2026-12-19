@@ -1578,30 +1578,30 @@ mod tests {
             let scope = |extra: &[&str]| {
                 let args = crate::engine::command_parser(command)
                     .try_get_matches_from([base, extra].concat())
-                    .unwrap();
+                    .expect(name);
                 command.invocation_scope(&args)
             };
             assert_eq!(
                 scope(&["--if-revision", "r000000000000", "--all-templates"])
-                    .unwrap_err()
+                    .expect_err(name)
                     .to_string(),
                 "--if-revision names one template's document; drop --all-templates and pick \
                  one with -T",
                 "{name}"
             );
             assert_eq!(
-                scope(&["--if-revision", "r000000000000"]).unwrap(),
+                scope(&["--if-revision", "r000000000000"]).expect(name),
                 Scope::Explicit,
                 "{name}"
             );
             assert_eq!(
-                scope(&["--if-revision", "r000000000000", "--all-templates=false"]).unwrap(),
+                scope(&["--if-revision", "r000000000000", "--all-templates=false"]).expect(name),
                 Scope::Explicit,
                 "{name}"
             );
-            assert_eq!(scope(&[]).unwrap(), command.scope(), "{name}");
+            assert_eq!(scope(&[]).expect(name), command.scope(), "{name}");
             assert_eq!(
-                scope(&["--all-templates"]).unwrap(),
+                scope(&["--all-templates"]).expect(name),
                 command.scope(),
                 "{name}"
             );
