@@ -1165,7 +1165,7 @@ Options:
           With --reviewer, upload a template that loaded with a stale Gitea hash (load_template --force-continue); refused otherwise.
 
       --if-revision <REVISION>
-          Reject only while the loaded document is the one this revision names (the `revision` the MCP report_* tools return); nothing is uploaded or posted otherwise. The revision the document has after --reviewer recorded onto it is printed.
+          Reject only while the loaded document is the one this revision names (the `revision` the MCP report_* tools and session_info return); nothing is uploaded or posted otherwise. The revision the document has after --reviewer recorded onto it is printed.
 
   -h, --help
           Print help
@@ -1212,7 +1212,7 @@ Options:
           With [report] approve_check on, approve although TeReGen's copy owes report_check errors: REASON and the errors are first appended to the report's top comment and committed, and a failed record approves nothing; refused with approve_check off, and from MCP unless the operator set [report] approve_override_mcp = true
 
       --if-revision <REVISION>
-          Approve only while the loaded document is the one this revision names (the `revision` the MCP report_* tools return); nothing is uploaded or posted otherwise. The revision the document has after -r or --override recorded onto it is printed.
+          Approve only while the loaded document is the one this revision names (the `revision` the MCP report_* tools and session_info return); nothing is uploaded or posted otherwise. The revision the document has after -r or --override recorded onto it is printed.
 
   -h, --help
           Print help
@@ -1273,7 +1273,7 @@ Options:
           Request review of a template that loaded with a stale Gitea hash (load_template --force-continue); refused otherwise.
 
       --if-revision <REVISION>
-          Request review only while the loaded document is the one this revision names (the `revision` the MCP report_* tools return); nothing is posted to Slack or uploaded otherwise. The revision the document has after the request was recorded onto it is printed.
+          Request review only while the loaded document is the one this revision names (the `revision` the MCP report_* tools and session_info return); nothing is posted to Slack or uploaded otherwise. The revision the document has after the request was recorded onto it is printed.
 
   -h, --help
           Print help
@@ -1300,7 +1300,7 @@ Options:
           Export a template that loaded with a stale Gitea hash (load_template --force-continue); refused otherwise.
 
       --if-revision <REVISION>
-          Export only while the loaded document is the one this revision names (the `revision` the MCP report_* tools return); nothing is written otherwise. Acts on one template: refused with --all-templates. The revision the document has after the export is printed.
+          Export only while the loaded document is the one this revision names (the `revision` the MCP report_* tools and session_info return); nothing is written otherwise. Acts on one template (the active one in the REPL, `template` over MCP when several are loaded): refused with --all-templates. The revision the document has after the export is printed.
 
   -h, --help
           Print help

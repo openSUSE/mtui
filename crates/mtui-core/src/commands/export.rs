@@ -118,9 +118,10 @@ impl Command for Export {
             )
             .arg(if_revision_arg(
                 "Export only while the loaded document is the one this revision names (the \
-                 `revision` the MCP report_* tools return); nothing is written otherwise. \
-                 Acts on one template: refused with --all-templates. The revision the \
-                 document has after the export is printed.",
+                 `revision` the MCP report_* tools and session_info return); nothing is \
+                 written otherwise. Acts on one template (the active one in the REPL, \
+                 `template` over MCP when several are loaded): refused with \
+                 --all-templates. The revision the document has after the export is printed.",
             ))
     }
 

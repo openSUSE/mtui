@@ -585,9 +585,9 @@ impl Command for Reject {
             )
             .arg(if_revision_arg(
                 "Reject only while the loaded document is the one this revision names (the \
-                 `revision` the MCP report_* tools return); nothing is uploaded or posted \
-                 otherwise. The revision the document has after --reviewer recorded onto it is \
-                 printed.",
+                 `revision` the MCP report_* tools and session_info return); nothing is \
+                 uploaded or posted otherwise. The revision the document has after \
+                 --reviewer recorded onto it is printed.",
             ))
     }
     fn complete(&self, session: &Session, text: &str, _line: &str) -> Vec<String> {
@@ -652,7 +652,7 @@ impl Command for Reject {
             Ok(())
         }
         .await;
-        // Before a failed record or post returns: either may have moved it.
+        // Before a failed record or post returns: the record may have moved it.
         if revision_given {
             print_revision(session);
         }
@@ -1888,14 +1888,19 @@ mod tests {
         }
 
         /// The record moved the revision, so a run that then fails still names
-        /// the new one: the post refused, or artifacts failing once the
-        /// document is stored. Mutations caught: the line printed after the
-        /// post, or only after the record succeeded.
+        /// the new one: the post refused, the verdict read refusing, or
+        /// artifacts failing once the document is stored. Mutations caught:
+        /// the line printed after the post, after the verdict read, or only
+        /// after the record succeeded.
         #[tokio::test]
         #[serial_test::serial(osc_config_env)]
         async fn a_failure_after_the_record_still_prints_the_revision() {
             for (case, wants) in [
                 ("post", "gitea reject failed: "),
+                (
+                    "verdict",
+                    "gitea reject failed: report document for SUSE:SLFO:1.2:5 has verdict PASSED",
+                ),
                 (
                     "artifacts",
                     "1 artifact upload(s) failed, not rejecting; the reviewer is already stored",
@@ -1908,6 +1913,15 @@ mod tests {
                     .mount(&gitea)
                     .await;
                 let teregen = teregen_storing(1).await;
+                if case == "verdict" {
+                    Mock::given(method("GET"))
+                        .and(wiremock::matchers::path(format!("/reports/{ID}")))
+                        .respond_with(with(Some(Verdict::Passed), Some("ok")))
+                        .with_priority(1)
+                        .expect(1)
+                        .mount(&teregen)
+                        .await;
+                }
                 let dir = tempfile::tempdir().unwrap();
                 let (mut session, buf, tmp) = session_with_display(&gitea, &teregen).await;
                 if case == "artifacts" {
@@ -1940,6 +1954,77 @@ mod tests {
                 );
                 teregen.verify().await;
             }
+        }
+
+        /// On OBS too a decline that fails after the record names the new
+        /// revision. Mutation caught: the line printed in the Gitea arm only,
+        /// unless the record failed.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_failed_obs_post_still_prints_the_recorded_revision() {
+            use wiremock::matchers::path as wpath;
+
+            const OBS_ID: &str = "SUSE:Maintenance:1:1";
+            let server = MockServer::start().await;
+            mount_auth_success(&server).await;
+            let failed =
+                decided_document_json(OBS_ID, "maintenance", Some(Verdict::Failed), Some("broken"));
+            Mock::given(method("GET"))
+                .and(wpath(format!("/reports/{OBS_ID}")))
+                .respond_with(stored(&failed))
+                .mount(&server)
+                .await;
+            Mock::given(method("PUT"))
+                .and(wpath(format!("/reports/{OBS_ID}")))
+                .respond_with(EchoDocument)
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(wpath("/request/1"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(
+                    "<request id='1'><state name='review'/>\
+                     <review state='new' by_user='alice'/></request>",
+                ))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(wpath("/request/1"))
+                .respond_with(ResponseTemplate::new(500))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let (mut session, buf) = session_with_hosts(OBS_ID, &["h1"], "ok");
+            session.config.obs_api_url = server.uri();
+            session.config.teregen_api_v2 = server.uri();
+            let _tmp = set_bare_report_wd(&mut session);
+            let base = session.metadata_mut().base_mut();
+            base.document = Some(ReportDocument::from_str(&failed).unwrap());
+            base.document_etag = Some("\"stored\"".to_owned());
+            let read = session.metadata().base().document_revision().unwrap();
+            let read = read.unwrap();
+            let argv = ["-r", "regression", "--reviewer", "alice"];
+            let args = matches(&Reject, &[&argv[..], &["--if-revision", &read]].concat());
+
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &server));
+            let err = Reject.call(&mut session, &args).await.unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::Other(m) if m.starts_with("obs reject failed: ")),
+                "{err:?}"
+            );
+            assert_eq!(session.metadata().base().reviewer, "alice");
+            let now = session.metadata().base().document_revision().unwrap();
+            let now = now.unwrap();
+            assert_ne!(now, read, "premise: the record moved the revision");
+            let out = buf.contents();
+            let lines: Vec<&str> = out
+                .lines()
+                .filter(|l| l.starts_with("document revision: "))
+                .collect();
+            assert_eq!(lines, [format!("document revision: {now}")], "{out}");
+            server.verify().await;
         }
 
         /// With nothing to record the revision is still answered. Mutation

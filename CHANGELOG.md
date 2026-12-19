@@ -38,18 +38,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   a suffix on the `Composed` row. The text summary ignores architectures.
 - `approve`, `reject`, `request_review` and `export` take `--if-revision
   REVISION`, as `commit` does: when the loaded document is no longer the one
-  that revision names, or no document is loaded, the command is refused
-  before anything is uploaded, posted or written (`…; nothing was uploaded or
-  posted`, `…; nothing was posted to Slack or uploaded`, `…; nothing was
-  written`). A revision names one template's document, so `--if-revision`
+  that revision names (`…; nothing was uploaded or posted`, `…; nothing was
+  posted to Slack or uploaded`, `…; nothing was written`), or no document is
+  loaded, the command is refused before anything is uploaded, posted or
+  written. A revision names one template's document, so `--if-revision`
   with `--all-templates` is refused, by `commit` too, and `export
   --if-revision` never fans out: in the REPL it writes the active template
-  only, and over MCP with several templates loaded it needs `template`.
-  Given the flag, each of the four also prints the revision the document
-  then has, as `document revision: <revision>`: `export` after it wrote or
-  skipped, `request_review` after the marker is recorded, `approve` and
-  `reject` after their records and before the backend post, and also when a
-  record, a cancel or the post then fails, so a failed run still shows the
+  unless `-T` names another, and over MCP with several templates loaded it
+  needs `template`. Given the flag, each of the four also prints the
+  revision the document then has, as `document revision: <revision>`: `export` after it wrote or
+  skipped, `request_review` after the marker is recorded or the warning
+  that recording it failed, `approve` and `reject` after their records and
+  before the backend post, and also when a record, a cancel or the post
+  then fails, so a failed run still shows the
   revision a stored reviewer or override reason left. Output without the
   flag is unchanged. **MCP schema note:**
   `approve`, `reject`, `request_review` and `export` gain an optional
@@ -869,6 +870,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `edit` does not change it. A TeReGen still serving the schema without it
   is not schema drift, so writes work against either server. Releases before
   this one refuse every write once TeReGen serves the new schema.
+- `commit --if-revision REVISION` is refused with `--all-templates`, also
+  with one template loaded: a revision names one template's document. Drop
+  `--all-templates` and pick the template with `-T` (`template` over MCP).
 - MCP: an exclusive call (`unload`, a full reload, `regenerate`, the setters,
   a fan-out) waiting for the session no longer has later calls overtake it:
   a call that arrives while one waits, a background job included, waits for
