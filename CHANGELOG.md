@@ -955,7 +955,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   loaded, and no template named while several are loaded for a tool that
   never fans out on its own (`run`, `update`, `install`, `set_repo`,
   `add_host`, …; a plain `check_hosts` still starts one job per template).
-  `all_templates=true`, `regenerate` and foreground calls are unchanged.
+  `all_templates=true` on a call that accepts it, and foreground calls, are
+  unchanged.
 - MCP: a `session busy` refusal now times each holder from when it took the
   session, not from when it asked for it, so `holding 697s` is how long a job
   has held the session.
@@ -1487,6 +1488,28 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   characters; `reload_products` and the connect warning print it. Every
   `sftp path not found on …` and `sftp request timed out on …` error shows
   its path that way, whatever file it names (#1156).
+- MCP: a command tool's `more than one template is loaded (…)` refusal names
+  only tool arguments, and only those the refused call accepts. It ends `pass
+  template=<RRID>`, plus `, or all_templates=true to run it on all N` where
+  the call accepts that; it used to end `pass -T/--template <RRID>
+  (template=<RRID> over MCP)` and to add `--all-templates` for every tool
+  that declares it. `all_templates` is no longer offered to
+  `report_artifact_put`, to `check_hosts`, `list_metadata`, `report_check`
+  or `show_update_repos` with `json=true`, or to `show_log` with
+  `timing=true`, which act on one template. With `all_templates=true` those
+  arguments are refused with `json reports one template; drop all_templates
+  and pick one with template=<RRID>` (`timing reports …`). In the REPL the
+  same refusals now share one form: `--json reports one template; drop
+  --all-templates and pick one with -T`, `--timing reports one template; …`
+  and `report_artifact_put attaches to one report; …`. `checkers` given
+  `rrid` with `template` or `all_templates` answers `rrid names its own
+  update; it takes no template or all_templates` over MCP. A background
+  `regenerate` with several templates loaded and neither `template` nor
+  `rrid`, or naming a `template` that is not loaded, is refused with `not
+  started: …` and no job id; so is a background `check_hosts` with
+  `json=true` and `all_templates=true`. **MCP schema note:** `regenerate`'s
+  `rrid` description no longer says it defaults to the loaded template
+  whatever is loaded: with several loaded, `template` must name it (#1146).
 - A host's product name and version are shown as one clean line in `update`,
   `prepare` and `downgrade` errors, in `set_repo`'s per-host result and in the
   reason a connected host is unusable: a line break or terminal escape in the
@@ -1503,13 +1526,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   host (#1143).
 - MCP: with several templates loaded, `regenerate` called with neither
   `template=` nor an RRID is refused with `more than one template is loaded
-  (…); pass -T/--template <RRID> (template=<RRID> over MCP)`, taking no
-  template lock and not the session exclusively, instead of regenerating
-  whichever template was active; if any other call is using the session at
+  (…); pass template=<RRID>`, taking no template lock and not the session
+  exclusively, instead of regenerating whichever template was active; if any other call is using the session at
   that instant, it waits for the session exclusively as before, and is then
   refused the same way, or with `session busy` if it does not get it. The
   `report_*` tools, `get` and `put` called with no `template=` are refused
-  the same way before taking any template lock, instead of first waiting for
+  too before taking any template lock, instead of first waiting for
   any call running on the active template (#1139).
 - `downgrade` on a report that names no package versions now fails, as
   `prepare` and `update` do. It used to log a warning, send no host a command

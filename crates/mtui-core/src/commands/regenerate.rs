@@ -133,11 +133,11 @@ impl Command for Regenerate {
                      packages its prepare ran for, were not rolled back on one of its hosts",
                 ),
         )
-        .arg(
-            Arg::new("rrid")
-                .value_name("RRID")
-                .help("template to regenerate even if not loaded (default: the loaded template)"),
-        )
+        .arg(Arg::new("rrid").value_name("RRID").help(
+            "template to regenerate even if not loaded (default: the only loaded \
+                     template; with several loaded, the active one in the REPL, while over MCP \
+                     `template` must name it)",
+        ))
     }
 
     fn complete(&self, session: &Session, text: &str, _line: &str) -> Vec<String> {
@@ -651,9 +651,10 @@ mod tests {
             matches!(&err, CommandError::AmbiguousTemplate { loaded, .. } if loaded == &[A, B]),
             "{err:?}"
         );
-        let msg = err.to_string();
-        assert!(msg.contains("-T/--template <RRID>"), "{msg}");
-        assert!(!msg.contains("all-templates"), "{msg}");
+        assert_eq!(
+            err.to_string(),
+            format!("more than one template is loaded ({A}, {B}); pass template=<RRID>")
+        );
 
         session.is_repl = true;
         assert_eq!(resolve(&session, &[]), loaded(A));

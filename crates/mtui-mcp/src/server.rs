@@ -1584,6 +1584,15 @@ mod tests {
             .await
     }
 
+    /// Loads `SUSE:Maintenance:2:2` beside whatever the session holds.
+    async fn add_second_template(session: &McpSession) {
+        let mut guard = session.session().lock().await;
+        let mut report = ObsReport::new(guard.config.clone());
+        report.base_mut().rrid =
+            Some(RequestReviewID::parse("SUSE:Maintenance:2:2").expect("rrid"));
+        guard.templates.add(Box::new(report));
+    }
+
     /// Read back every audit record.
     fn audit_records(path: &std::path::Path) -> Vec<Value> {
         let text = std::fs::read_to_string(path).expect("sink readable");
@@ -2665,11 +2674,9 @@ mod tests {
         assert_eq!(session.job_list().len(), 2, "one job per template: {text}");
     }
 
-    /// `regenerate` lands on the canonical session, so the unresolved-scope
-    /// refusal skips it: its job starts and fails at dispatch. Kills dropping
-    /// the canonical-session exemption.
+    /// Kills exempting a canonical-session command from the refusal, and refusing a named `rrid`.
     #[tokio::test]
-    async fn a_background_regenerate_of_an_unloaded_template_starts_and_fails() {
+    async fn a_background_regenerate_whose_scope_does_not_resolve_is_refused() {
         let session = McpSession::new(test_config());
         seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
         let server = McpServer::new(Arc::new(register_all()), session.clone());
@@ -2680,19 +2687,83 @@ mod tests {
             json!({"background": true, "template": "SUSE:Maintenance:2:2"}),
         )
         .await
+        .expect("a refusal is a result");
+        assert_eq!(
+            response_text(&response),
+            "command failed (exit_code=1): not started: template SUSE:Maintenance:2:2 is not \
+             loaded; load it, or pass template=<a loaded RRID>"
+        );
+        assert!(session.job_list().is_empty(), "no job minted");
+
+        add_second_template(&session).await;
+        let response = audited_call(&server, "regenerate", json!({"background": true}))
+            .await
+            .expect("a refusal is a result");
+        assert_eq!(
+            response_text(&response),
+            "command failed (exit_code=1): not started: several templates are loaded and \
+             `regenerate` acts on one template; pass template=<RRID>"
+        );
+        assert!(session.job_list().is_empty(), "no job minted");
+
+        audited_call(
+            &server,
+            "regenerate",
+            json!({"background": true, "rrid": "not-an-rrid"}),
+        )
+        .await
         .expect("background start answers");
-        let text = response_text(&response);
         let jobs = session.job_list();
-        assert_eq!(jobs.len(), 1, "{text}");
+        assert_eq!(jobs.len(), 1, "a named rrid starts a job");
         let err = session
             .job_result_wait(&jobs[0].id, std::time::Duration::from_secs(10))
             .await
-            .expect_err("the job fails at dispatch");
-        assert!(
-            err.stderr
-                .contains("Template not loaded: SUSE:Maintenance:2:2"),
-            "{err:?}"
+            .expect_err("the job fails on its rrid");
+        assert!(err.stderr.contains("invalid RRID"), "{err:?}");
+    }
+
+    /// Kills offering `all_templates` to a pinned call, and minting a job that fails on the pin.
+    #[tokio::test]
+    async fn a_background_call_pinned_to_one_template_is_refused_before_any_job() {
+        let session = McpSession::new(test_config());
+        seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
+        add_second_template(&session).await;
+        let server = McpServer::new(Arc::new(register_all()), session.clone());
+
+        let response = audited_call(
+            &server,
+            "check_hosts",
+            json!({"background": true, "json": true}),
+        )
+        .await
+        .expect("a refusal is a result");
+        assert_eq!(
+            response_text(&response),
+            "command failed (exit_code=1): not started: several templates are loaded and \
+             `check_hosts` acts on one template; pass template=<RRID>"
         );
+        let response = audited_call(
+            &server,
+            "check_hosts",
+            json!({"background": true, "json": true, "all_templates": true}),
+        )
+        .await
+        .expect("a refusal is a result");
+        assert_eq!(
+            response_text(&response),
+            "command failed (exit_code=1): not started: json reports one template; drop \
+             all_templates and pick one with template=<RRID>"
+        );
+        assert!(session.job_list().is_empty(), "no job minted");
+
+        audited_call(
+            &server,
+            "check_hosts",
+            json!({"background": true, "all_templates": true}),
+        )
+        .await
+        .expect("background start answers");
+        assert_eq!(session.job_list().len(), 2, "one job per template");
     }
 
     /// A `session busy` refusal times a holding job from when it took the

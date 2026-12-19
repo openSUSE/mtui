@@ -14,7 +14,7 @@ use thiserror::Error;
 
 use super::apicall::teregen_v2_writer;
 use super::support::{complete_with_templates, one_line, require_update};
-use crate::command::{Command, Scope};
+use crate::command::{Command, OneTemplate, Scope};
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
 
@@ -449,15 +449,8 @@ impl Command for ReportArtifactPut {
         Scope::Explicit
     }
 
-    fn invocation_scope(&self, args: &ArgMatches) -> Result<Scope, CommandError> {
-        if args.try_get_one::<bool>("all_templates").ok().flatten() == Some(&true) {
-            return Err(CommandError::Other(
-                "report_artifact_put attaches to one report: drop --all-templates and pick the \
-                 template with -T"
-                    .to_owned(),
-            ));
-        }
-        Ok(self.scope())
+    fn one_template(&self, _args: &ArgMatches) -> Option<OneTemplate> {
+        Some(OneTemplate::Command("attaches to one report"))
     }
 
     fn configure(&self, cmd: clap::Command) -> clap::Command {
@@ -1507,11 +1500,38 @@ mod tests {
         let args = crate::engine::command_parser(&ReportArtifactPut)
             .try_get_matches_from(["probe.c", "--content", "x", "--all-templates"])
             .unwrap();
+        assert!(s.is_repl);
         let err = ReportArtifactPut.run(&mut s, &args).await.unwrap_err();
         assert_eq!(
             err.to_string(),
-            "report_artifact_put attaches to one report: drop --all-templates and pick the \
-             template with -T"
+            "report_artifact_put attaches to one report; drop --all-templates and pick one \
+             with -T"
+        );
+        s.is_repl = false;
+        let err = ReportArtifactPut.run(&mut s, &args).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "report_artifact_put attaches to one report; drop all_templates and pick one with \
+             template=<RRID>"
+        );
+    }
+
+    /// Kills offering `all_templates`, which the command always refuses.
+    #[tokio::test]
+    async fn several_templates_headless_offer_only_a_template() {
+        const RRID_B: &str = "SUSE:Maintenance:2:2";
+        let (mut s, _buf) = host_session(MockConnection::new("h1"), TargetState::Enabled);
+        s.is_repl = false;
+        s.templates
+            .add(crate::commands::testkit::fake_report(RRID_B, &[], "ok"));
+        let loaded = s.templates.rrids().join(", ");
+        let args = crate::engine::command_parser(&ReportArtifactPut)
+            .try_get_matches_from(["probe.c", "--content", "x"])
+            .unwrap();
+        let err = ReportArtifactPut.run(&mut s, &args).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("more than one template is loaded ({loaded}); pass template=<RRID>")
         );
     }
 

@@ -60,11 +60,46 @@ async fn core_dispatch_explicit_scope_matches_the_shared_stem() {
         "core dispatch stderr must contain the shared stem: {}",
         err.stderr
     );
-    assert!(
-        err.stderr.contains("--all-templates to run it on all 2"),
-        "a command taking --all-templates is still offered it: {}",
-        err.stderr
-    );
+}
+
+/// Kills the REPL's flags in an MCP reply, and offering `all_templates` to a pinned call.
+#[tokio::test]
+async fn the_refusal_offers_only_what_the_call_accepts() {
+    let session = two_loaded().await;
+    let registry: Registry = register_all();
+    let named = format!("{}; pass template=<RRID>", expected_stem());
+    let offered = format!("{named}, or all_templates=true to run it on all 2");
+    let argv = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+    for (name, args, expected) in [
+        ("update", argv(&[]), &offered),
+        ("commit", argv(&[]), &offered),
+        ("check_hosts", argv(&["--all-templates=false"]), &offered),
+        ("check_hosts", argv(&["--json"]), &named),
+        ("show_log", argv(&["--timing"]), &named),
+        ("list_metadata", argv(&["--json"]), &named),
+        ("report_check", argv(&["--json"]), &named),
+        ("show_update_repos", argv(&["--check", "--json"]), &named),
+        (
+            "report_artifact_put",
+            argv(&["probe.c", "--content", "x"]),
+            &named,
+        ),
+        ("regenerate", argv(&[]), &named),
+    ] {
+        let err = session
+            .run_command(&registry, name, &args)
+            .await
+            .expect_err("ambiguous headless dispatch must refuse");
+        assert_eq!(&err.stderr, expected, "{name} {args:?}");
+    }
+
+    // The offered remedy is accepted: the call gets past template resolution.
+    let err = session
+        .run_command(&registry, "commit", &argv(&["--all-templates"]))
+        .await
+        .expect_err("neither template has a document");
+    assert!(err.stderr.contains("fan-out failed on"), "{}", err.stderr);
 }
 
 #[tokio::test]

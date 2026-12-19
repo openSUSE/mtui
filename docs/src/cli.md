@@ -1233,7 +1233,7 @@ Usage: regenerate [OPTIONS] [RRID]
 
 Arguments:
   [RRID]
-          template to regenerate even if not loaded (default: the loaded template)
+          template to regenerate even if not loaded (default: the only loaded template; with several loaded, the active one in the REPL, while over MCP `template` must name it)
 
 Options:
       --force

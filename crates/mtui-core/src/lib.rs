@@ -38,7 +38,8 @@ pub mod test_support;
 
 pub use args::{Args, ColorArg, LONG_VERSION, Sut, Update};
 pub use command::{
-    Command, ResolvedTemplates, Scope, addresses_template, resolve_command_templates,
+    Command, OneTemplate, ResolvedTemplates, Scope, accepts_all_templates, addresses_template,
+    resolve_command_templates, resolved_scope,
 };
 pub use display::{ColorMode, CommandPromptDisplay};
 pub use engine::{EngineError, command_parser, dispatch_argv, dispatch_command, dispatch_line};

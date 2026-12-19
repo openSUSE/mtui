@@ -427,9 +427,11 @@ output with an `=== <RRID> ===` banner. A host-mutating or remote-write tool
 `rrid`, plus the hand-written `get`/`put` transfer tools) **never implicitly
 fans out**: with several templates loaded and neither parameter set, the call
 is refused rather than guessed at — the error names the loaded RRIDs and the
-`template=` escape hatch, and `all_templates=true` for a tool that accepts it
-(not `regenerate`, `get` or `put`). This is the same rule the `report_*` tools
-use for their own required-with-several-loaded `template` parameter (below).
+`template=` escape hatch, and `all_templates=true` for a call that accepts it
+(not `regenerate`, `report_artifact_put`, `get` or `put`, nor a call with an
+argument that acts on one template: `json=true`, `timing=true`). This is the
+same rule the `report_*` tools use for their own required-with-several-loaded
+`template` parameter (below).
 
 A fanned-out call that fails on one template keeps running on the others and
 reports an aggregate failure at the end.
@@ -535,14 +537,15 @@ wait for every running call on the session to end.
   none, several are loaded and the call does not fan out on its own: a tool that [never
   implicitly fans out](#multiple-templates-scoping-and-fan-out) (`run`,
   `update`, `downgrade`, `prepare`, `install`, `uninstall`, `set_repo`,
-  `reboot`, `add_host`, `request_review`), `check_hosts` with `json=true`, or
-  any tool given `all_templates=false`. A plain `check_hosts` fans out
-  instead, one job per template. Pass `template=` a loaded RRID, or
-  `all_templates=true`, which is not refused. This is not a `session busy`
-  refusal: the same call is refused again until the template is loaded.
-  `regenerate` is not checked, since it always runs on the whole session: its
-  job starts and fails with `Template not loaded: <RRID>`. Foreground calls
-  are not checked either. With nothing loaded, a background job still starts
+  `reboot`, `add_host`, `request_review`, `regenerate` without an `rrid`),
+  `check_hosts` with `json=true`, or any tool given `all_templates=false`. A
+  plain `check_hosts` fans out instead, one job per template. Pass `template=`
+  a loaded RRID, or `all_templates=true` where the refusal names it: it does
+  not for `regenerate`, nor for `check_hosts` with `json=true`, which given
+  `all_templates=true` is refused with `not started: json reports one
+  template; …`. This is not a `session busy` refusal: the same call is refused
+  again until the template is loaded. Foreground calls are not checked. With
+  nothing loaded, a background job still starts
   and runs on the hosts added with `add_host`, holding the session
   exclusively while it runs.
 - `unload`, `load_template`, `regenerate`, `checkout`, `approve` and `reject`

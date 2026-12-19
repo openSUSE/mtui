@@ -6,8 +6,8 @@ use mtui_datasources::QemDashboardClient;
 use mtui_datasources::qem_dashboard::{Embargo, EmbargoUnknown};
 use mtui_types::RequestReviewID;
 
-use crate::command::{Command, Scope};
-use crate::commands::support::{session_http, unless_cancelled};
+use crate::command::{Command, OneTemplate, Scope};
+use crate::commands::support::{json_pin, session_http, unless_cancelled};
 use crate::error::{CommandError, CommandResult};
 use crate::review::Composition;
 use crate::session::Session;
@@ -35,17 +35,8 @@ impl Command for ListMetadata {
         Scope::Fanout
     }
 
-    fn invocation_scope(&self, args: &ArgMatches) -> Result<Scope, CommandError> {
-        if !args.get_flag("json") {
-            return Ok(self.scope());
-        }
-        if args.try_get_one::<bool>("all_templates").ok().flatten() == Some(&true) {
-            return Err(CommandError::Other(
-                "--json reports one template; drop --all-templates and pick one with -T".to_owned(),
-            ));
-        }
-        // One JSON document per call: never fan out implicitly.
-        Ok(Scope::Explicit)
+    fn one_template(&self, args: &ArgMatches) -> Option<OneTemplate> {
+        json_pin(args)
     }
 
     fn configure(&self, cmd: clap::Command) -> clap::Command {
@@ -525,20 +516,22 @@ mod tests {
                 .try_get_matches_from(argv)
                 .unwrap()
         };
-        let err = ListMetadata
-            .invocation_scope(&parsed(&["--json", "--all-templates"]))
-            .unwrap_err();
+        let scope = |argv: &[&str], repl| {
+            crate::command::resolved_scope(&ListMetadata, &parsed(argv), repl)
+        };
         assert_eq!(
-            err.to_string(),
+            scope(&["--json", "--all-templates"], true)
+                .unwrap_err()
+                .to_string(),
             "--json reports one template; drop --all-templates and pick one with -T"
         );
         assert_eq!(
-            ListMetadata.invocation_scope(&parsed(&["--json"])).unwrap(),
-            Scope::Explicit
+            scope(&["--json", "--all-templates"], false)
+                .unwrap_err()
+                .to_string(),
+            "json reports one template; drop all_templates and pick one with template=<RRID>"
         );
-        assert_eq!(
-            ListMetadata.invocation_scope(&parsed(&[])).unwrap(),
-            Scope::Fanout
-        );
+        assert_eq!(scope(&["--json"], false).unwrap(), Scope::Explicit);
+        assert_eq!(scope(&[], false).unwrap(), Scope::Fanout);
     }
 }
