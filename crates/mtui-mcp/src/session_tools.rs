@@ -60,11 +60,10 @@ pub fn session_tool_descriptors() -> Vec<ToolDescriptor> {
                           restarted) and `instance_started`, `kind` (process, connection, \
                           handle), \
                           `transport`, `idle_timeout_s`, `idle_remaining_s` (null when nothing \
-                          sweeps it), loaded `templates`, the `active` one, `reports`: each \
-                          loaded template's `rrid`, its report document's current `revision` \
-                          (null without a document), `dirty` and `busy` (true, with \
-                          `revision` and `dirty` null, while a running call holds the \
-                          template), `jobs_running` \
+                          sweeps it), loaded `templates`, the `active` one, `reports`: every \
+                          loaded template's report document (`rrid`, `revision`, null without \
+                          a document, `dirty`, `busy`, true with `revision` and `dirty` null \
+                          while a running call holds the template), `jobs_running` \
                           and `locks`: every call holding or waiting on the session's registry \
                           gate, a template lock or the session itself (`tool`, `rrid`, `job`, \
                           `gate`, `state`, `started_ms`, `elapsed_s`), `waiting_exclusive`: \
