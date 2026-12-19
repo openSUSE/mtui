@@ -12,17 +12,22 @@ expression: buf.contents()
         "value": "slfo-1.2"
       },
       "composition": {
-        "binaries": {
-          "a": [
-            {
-              "archs": [
-                "x86_64"
-              ],
-              "product": "n",
-              "version": "v"
-            }
-          ]
-        },
+        "groups": [
+          {
+            "binaries": [
+              "a"
+            ],
+            "on": [
+              {
+                "archs": [
+                  "x86_64"
+                ],
+                "product": "n",
+                "version": "v"
+              }
+            ]
+          }
+        ],
         "not_composed": {
           "status": "unknown"
         },

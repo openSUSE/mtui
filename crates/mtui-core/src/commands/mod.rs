@@ -494,6 +494,36 @@ pub(crate) mod testkit {
             doc.to_string()
         }
 
+        /// A product carrying ESC, an OSC 52 clipboard write, BEL and U+202E.
+        pub(crate) const HOSTILE_PRODUCT: &str = "SLES\u{1b}]52;c;ZXZpbA==\u{7}\u{202e}X";
+        /// A version carrying U+009B (CSI) and U+2028.
+        pub(crate) const HOSTILE_VERSION: &str = "16.0\u{9b}2J\u{2028}forged: line";
+        /// How a composition of only the hostile product reads once sanitised.
+        pub(crate) const HOSTILE_SUMMARY: &str = "SLESX 16.0 forged: line only";
+
+        /// The document `doc` with every install target's product and version
+        /// set to [`HOSTILE_PRODUCT`] and [`HOSTILE_VERSION`].
+        pub(crate) fn hostile_targets(doc: &str) -> String {
+            let mut doc: serde_json::Value = serde_json::from_str(doc).expect("document is JSON");
+            for target in doc["install"]["targets"].as_array_mut().expect("targets") {
+                target["product"] = serde_json::json!(HOSTILE_PRODUCT);
+                target["version"] = serde_json::json!(HOSTILE_VERSION);
+            }
+            doc.to_string()
+        }
+
+        /// What of the hostile text is left in `out`, raw or as a JSON escape:
+        /// serde escapes ESC and BEL but passes U+202E, U+009B and U+2028.
+        pub(crate) fn hostile_left(out: &str) -> Vec<&'static str> {
+            [
+                "\u{1b}", "\u{7}", "\u{202e}", "\u{9b}", "\u{2028}", "\\u001b", "\\u0007",
+                "\\u202e", "\\u009b", "\\u2028", "ZXZpbA",
+            ]
+            .into_iter()
+            .filter(|bad| out.contains(bad))
+            .collect()
+        }
+
         /// [`document_json`] with its top `verdict` and `comment` set, and any
         /// review comments written.
         pub(crate) fn decided_document_json(

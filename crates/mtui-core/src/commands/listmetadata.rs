@@ -25,7 +25,10 @@ impl Command for ListMetadata {
     }
 
     fn about(&self) -> Option<&'static str> {
-        Some("Lists the patchinfo metadata for the loaded test report.")
+        Some(
+            "Lists the patchinfo metadata for the loaded test report, and the products \
+             composing an SLFO update's binaries.",
+        )
     }
 
     fn scope(&self) -> Scope {
@@ -54,7 +57,8 @@ impl Command for ListMetadata {
                     "print one JSON object {rrid, embargoed, embargoed_reason, metadata: \
                      [{label, value}]} for one template: with --json the command never fans \
                      out, so --all-templates is refused and, with several templates loaded, \
-                     -T picks one",
+                     -T picks one. The first metadata row is Composed, the products composing \
+                     a loaded SLFO update's binaries",
                 ),
         )
     }
@@ -112,6 +116,9 @@ impl Command for ListMetadata {
     }
 }
 
+/// Said after a known `Composed` value.
+const BUILT_SET_UNKNOWN: &str = "built set unknown: binaries no product composes are not shown";
+
 /// Which products compose the loaded update's binaries, as one line.
 fn composed(session: &Session) -> String {
     let base = session.metadata().base();
@@ -131,7 +138,8 @@ fn composed(session: &Session) -> String {
     };
     match composition {
         Composition::Unknown { reason } => format!("unknown ({reason})"),
-        other => other.to_string(),
+        known @ Composition::Known { .. } => format!("{known} ({BUILT_SET_UNKNOWN})"),
+        Composition::NotApplicable => Composition::NotApplicable.to_string(),
     }
 }
 
@@ -231,8 +239,36 @@ mod tests {
     async fn a_loaded_slfo_update_names_the_products_composing_it() {
         assert_eq!(
             composed_row(mtui_types::fixtures::SLFO_GITEA, false).await,
-            "Composed       : SLES-SAP 16.0 only"
+            "Composed       : SLES-SAP 16.0 only (built set unknown: binaries no product \
+             composes are not shown)"
         );
+    }
+
+    #[tokio::test]
+    async fn hostile_product_text_does_not_reach_the_composed_row() {
+        use crate::commands::testkit::teregen::{HOSTILE_SUMMARY, hostile_targets};
+        let doc = hostile_targets(mtui_types::fixtures::SLFO_GITEA);
+        assert_eq!(
+            composed_row(&doc, false).await,
+            format!(
+                "Composed       : {HOSTILE_SUMMARY} (built set unknown: binaries no product \
+                 composes are not shown)"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_loaded_slfo_update_without_a_document_is_unknown() {
+        let (mut session, buf) = session_with_hosts("SUSE:SLFO:1.2:7819", &["h1"], "ok");
+        session.config.qem_dashboard_api = "http://127.0.0.1:9".to_owned();
+        session.metadata_mut().base_mut().document = None;
+        ListMetadata
+            .call(&mut session, &matches(&ListMetadata, &[]))
+            .await
+            .unwrap();
+        let out = buf.contents();
+        let want = "Composed       : unknown (the loaded update carries no report document)";
+        assert!(out.lines().any(|l| l == want), "{out}");
     }
 
     #[tokio::test]

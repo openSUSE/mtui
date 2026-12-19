@@ -198,7 +198,9 @@ impl Command for Updates {
                     "check each shown row against its live review gate, as review_state \
                      reads it, dropping given verdicts from the unassigned and --mine views, \
                      and list the open pull requests of [gitea] pulls_repo and of [gitea] \
-                     kernel_pulls_repo that are not in TeReGen's testing list",
+                     kernel_pulls_repo that are not in TeReGen's testing list. Each row gains \
+                     a composed cell, the products composing an SLFO update's binaries as \
+                     review_state summarises them",
                 ),
         )
         .group(

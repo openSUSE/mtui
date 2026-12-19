@@ -19,8 +19,8 @@ use crate::commands::review_state::{SOURCE_BUDGET, row_cells, until_cancelled};
 use crate::commands::support::one_line;
 use crate::error::{CommandError, CommandResult};
 use crate::review::{
-    Failure, Field, Gate, GateState, GroupReview, Owner, ReadContext, Source, TEXT_LIMIT, Target,
-    UpdateReview, Workflow, read_update,
+    COMPOSED_NOTE, Composition, Failure, Field, Gate, GateState, GroupReview, Owner, ReadContext,
+    Source, TEXT_LIMIT, Target, UpdateReview, Workflow, read_update,
 };
 use crate::session::Session;
 
@@ -526,13 +526,20 @@ fn with_live(entry: Entry) -> Value {
         .zip(live_cells(&entry.review))
         .map(|(k, v)| ((*k).to_owned(), json_cell(&v)))
         .collect();
-    let live = serde_json::to_value(LiveJson {
+    let mut live = serde_json::to_value(LiveJson {
         standing: entry.judged.standing,
         cells,
         review: &entry.review,
         failures: &entry.review.failures,
     })
     .expect("serialising a live read is infallible");
+    // The `composed` cell summarises them; every row's groups would fill the output cap.
+    if let Some(composition) = live
+        .pointer_mut("/review/composition")
+        .and_then(Value::as_object_mut)
+    {
+        composition.remove("groups");
+    }
     let mut row = entry.row;
     match row.as_object_mut() {
         Some(obj) => {
@@ -1127,11 +1134,18 @@ pub(super) async fn finish(session: &mut Session, listing: Listing<'_>) -> Comma
         .iter()
         .flat_map(|e| e.review.failures.iter().cloned())
         .collect();
-    let notes: Vec<String> = classified
+    let mut notes: Vec<String> = classified
         .entries
         .iter()
         .flat_map(|e| e.review.notes.iter().cloned())
         .collect();
+    if classified
+        .entries
+        .iter()
+        .any(|e| matches!(e.review.composition, Composition::Known { .. }))
+    {
+        notes.push(COMPOSED_NOTE.to_owned());
+    }
     let result = outcome(&classified, &field_failed, embargo_failure);
     let kernel_listed = !session.config.gitea_kernel_pulls_repo.is_empty();
     if as_json {
