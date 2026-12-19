@@ -8783,6 +8783,56 @@ mod tests {
         assert_eq!(group.leftovers().len(), 0, "{:?}", group.leftovers());
     }
 
+    /// A cancel landing while the patch runs (past the last checkpoint) must
+    /// not abort the rollback of the failed update.
+    /// Mutation caught: dropping `suspend_cancellation`, which lets the
+    /// downgrade's own checkpoint stop the recovery before anything is sent;
+    /// and dropping the token's restore, which loses the cancel.
+    #[tokio::test]
+    async fn a_cancel_during_the_patch_still_rolls_back_every_host() {
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        let patch = zypper_patch_command(&packages);
+        let token = HostsGroup::new(Vec::new(), false).cancel_token();
+        let host = |name: &str| {
+            let conn = MockConnection::new(name)
+                .with_default(CommandLog::new("", "pkg-a = 1.0-1\n", "", 0, 0))
+                .with_response(
+                    patch.clone(),
+                    CommandLog::new(patch.clone(), "", "", 104, 0),
+                )
+                .with_cancel_on_command(patch.clone(), token.clone());
+            sles15_on(name, conn)
+        };
+        let (t1, h1) = host("h1");
+        let (t2, h2) = host("h2");
+        let mut group = HostsGroup::new(vec![t1, t2], false);
+        group.set_cancel_token(token);
+
+        report
+            .perform_update(
+                &mut group,
+                UpdateOptions::default().noprepare().allow_removal(),
+                &mut Vec::new(),
+            )
+            .await
+            .expect_err("the patch failed on both hosts");
+
+        assert!(
+            group.cancel_requested(),
+            "the cancel landed and is restored"
+        );
+        for h in [&h1, &h2] {
+            assert!(
+                h.commands()
+                    .iter()
+                    .any(|c| c.contains("--oldpackage") && !c.contains("--dry-run")),
+                "the rollback was sent: {:?}",
+                h.commands()
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_downgrade_not_completed_keeps_the_update_on_that_host() {
         let packages = vec!["pkg-a".to_owned()];
