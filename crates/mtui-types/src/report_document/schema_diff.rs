@@ -41,6 +41,9 @@ pub struct SchemaDrift {
     /// Whether the live schema serves the `statistics` section. One lacking
     /// exactly that section (a rollback or staging server) is not drift.
     pub statistics_served: bool,
+    /// Whether the live schema serves `install.no_targets`. One lacking
+    /// exactly that change (a server not yet upgraded) is not drift.
+    pub no_targets_served: bool,
 }
 
 impl Default for SchemaDrift {
@@ -49,6 +52,7 @@ impl Default for SchemaDrift {
             breaking: Vec::new(),
             additive: Vec::new(),
             statistics_served: true,
+            no_targets_served: true,
         }
     }
 }
@@ -67,17 +71,19 @@ pub fn classify_drift(live: &Value) -> SchemaDrift {
     let committed: Value =
         serde_json::from_str(SCHEMA_JSON).expect("the committed schema is valid JSON");
     let mut out = SchemaDrift::default();
+    let mut restored = live.clone();
     if lacks_statistics(live) {
         out.statistics_served = false;
-        let mut restored = live.clone();
         restored["properties"]["statistics"] = committed["properties"]["statistics"].clone();
         for name in STATISTICS_DEFS {
             restored["$defs"][name] = committed["$defs"][name].clone();
         }
-        walk(&committed, &restored, &mut String::new(), false, &mut out);
-    } else {
-        walk(&committed, live, &mut String::new(), false, &mut out);
     }
+    if lacks_no_targets(live) {
+        out.no_targets_served = false;
+        restore_no_targets(&committed, &mut restored);
+    }
+    walk(&committed, &restored, &mut String::new(), false, &mut out);
     out
 }
 
@@ -91,6 +97,48 @@ fn lacks_statistics(live: &Value) -> bool {
             .get("$defs")
             .and_then(Value::as_object)
             .is_some_and(|defs| STATISTICS_DEFS.iter().all(|name| !defs.contains_key(*name)))
+}
+
+const TARGETS: &str = "/$defs/install/properties/targets";
+const PRODUCTS: &str = "/$defs/update/properties/products";
+
+/// Whether `live` lacks `install.no_targets` and nothing more of that change
+/// is there: no such property, and both lists still bounded by `minItems: 1`.
+fn lacks_no_targets(live: &Value) -> bool {
+    let at_least_one = |list: &str| {
+        live.pointer(list)
+            .and_then(|node| node.get("minItems"))
+            .and_then(Value::as_u64)
+            == Some(1)
+    };
+    live.pointer("/$defs/install/properties")
+        .and_then(Value::as_object)
+        .is_some_and(|props| !props.contains_key("no_targets"))
+        && at_least_one(TARGETS)
+        && at_least_one(PRODUCTS)
+}
+
+/// Puts the committed `install.no_targets` change into `restored`, which
+/// [`lacks_no_targets`]. The rule is appended whatever `allOf` holds, so one
+/// already there stays a difference; the two live descriptions are
+/// overwritten, so never reported.
+fn restore_no_targets(committed: &Value, restored: &mut Value) {
+    restored["$defs"]["install"]["properties"]["no_targets"] =
+        committed["$defs"]["install"]["properties"]["no_targets"].clone();
+    if let Some(rules) = restored.get_mut("allOf").and_then(Value::as_array_mut) {
+        rules.push(committed["allOf"][2].clone());
+    }
+    for list in [TARGETS, PRODUCTS] {
+        if let Some(node) = restored.pointer_mut(list).and_then(Value::as_object_mut) {
+            node.remove("minItems");
+            node.insert(
+                "description".to_owned(),
+                committed
+                    .pointer(list)
+                    .map_or(Value::Null, |c| c["description"].clone()),
+            );
+        }
+    }
 }
 
 /// Keywords whose change never affects validation.
@@ -760,8 +808,19 @@ mod tests {
         }
     }
 
-    /// `GET /api/v2/schema` as served on 2026-12-14, the first with `statistics`.
-    const DEPLOYED: &str = include_str!("../../tests/fixtures/schema/live-2026-12-14.json");
+    /// The first schema served with `statistics`, the last without
+    /// `install.no_targets`.
+    fn deployed() -> Value {
+        serde_json::from_str(crate::fixtures::SCHEMA_DEPLOYED).unwrap()
+    }
+
+    fn breaking_pointers(drift: &SchemaDrift) -> Vec<&str> {
+        drift
+            .breaking
+            .iter()
+            .map(|d| d.split_once(": ").expect("pointer: detail").0)
+            .collect()
+    }
 
     fn without_statistics(mut live: Value) -> Value {
         live["properties"]
@@ -779,11 +838,245 @@ mod tests {
         live
     }
 
+    /// Mutations caught: the tolerance removed (four breaking entries), or the
+    /// two descriptions not restored (two additive ones).
     #[test]
     fn deployed_schema_is_not_drift() {
-        let live: Value = serde_json::from_str(DEPLOYED).unwrap();
-        assert_eq!(classify_drift(&live), SchemaDrift::default());
-        assert!(classify_drift(&live).statistics_served);
+        assert_eq!(
+            classify_drift(&deployed()),
+            SchemaDrift {
+                no_targets_served: false,
+                ..SchemaDrift::default()
+            }
+        );
+    }
+
+    /// Mutation caught: the test for the absent property dropped.
+    #[test]
+    fn no_targets_added_alone_is_breaking() {
+        let mut live = deployed();
+        live["$defs"]["install"]["properties"]["no_targets"] =
+            committed()["$defs"]["install"]["properties"]["no_targets"].clone();
+
+        let drift = classify_drift(&live);
+        assert_eq!(
+            breaking_pointers(&drift),
+            [
+                "/$defs/install/properties/targets/minItems",
+                "/$defs/update/properties/products/minItems",
+                "/allOf"
+            ]
+        );
+        assert!(drift.no_targets_served);
+    }
+
+    /// Mutation caught: the test of `targets.minItems` dropped.
+    #[test]
+    fn targets_min_items_removed_alone_is_breaking() {
+        let mut live = deployed();
+        live.pointer_mut(TARGETS)
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .remove("minItems")
+            .expect("the deployed schema bounds targets");
+
+        let drift = classify_drift(&live);
+        assert_eq!(
+            breaking_pointers(&drift),
+            [
+                "/$defs/install/properties/no_targets",
+                "/$defs/update/properties/products/minItems",
+                "/allOf"
+            ]
+        );
+        assert!(drift.no_targets_served);
+    }
+
+    /// Mutation caught: the test of `products.minItems` dropped.
+    #[test]
+    fn products_min_items_removed_alone_is_breaking() {
+        let mut live = deployed();
+        live.pointer_mut(PRODUCTS)
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .remove("minItems")
+            .expect("the deployed schema bounds products");
+
+        let drift = classify_drift(&live);
+        assert_eq!(
+            breaking_pointers(&drift),
+            [
+                "/$defs/install/properties/no_targets",
+                "/$defs/install/properties/targets/minItems",
+                "/allOf"
+            ]
+        );
+        assert!(drift.no_targets_served);
+    }
+
+    /// Mutation caught: the rule pushed only when the live schema has none.
+    #[test]
+    fn the_no_targets_rule_added_alone_is_breaking() {
+        let mut live = deployed();
+        live["allOf"]
+            .as_array_mut()
+            .unwrap()
+            .push(committed()["allOf"][2].clone());
+
+        assert_eq!(breaking_pointers(&classify_drift(&live)), ["/allOf"]);
+    }
+
+    /// Mutation caught: `allOf` replaced wholesale by the committed one.
+    #[test]
+    fn a_changed_rule_beside_a_missing_no_targets_is_breaking() {
+        let mut live = deployed();
+        live["allOf"][0]["then"]["required"] = serde_json::json!(["review", "comment"]);
+
+        assert_eq!(
+            breaking_pointers(&classify_drift(&live)),
+            ["/allOf/0/then/required"]
+        );
+    }
+
+    /// Mutation caught: `minItems` tested for presence, not for `1`.
+    #[test]
+    fn a_min_items_other_than_one_is_breaking() {
+        for bound in [TARGETS, PRODUCTS] {
+            let mut live = deployed();
+            live.pointer_mut(bound).unwrap()["minItems"] = serde_json::json!(2);
+
+            let drift = classify_drift(&live);
+            assert!(
+                breaking_pointers(&drift).contains(&format!("{bound}/minItems").as_str()),
+                "{bound}: {}",
+                drift.breaking.join(", ")
+            );
+            assert!(drift.no_targets_served, "{bound}");
+        }
+    }
+
+    /// Mutation caught: a list node replaced whole by the committed one.
+    #[test]
+    fn another_keyword_beside_min_items_is_breaking() {
+        for list in [TARGETS, PRODUCTS] {
+            let mut live = deployed();
+            live.pointer_mut(list).unwrap()["maxItems"] = serde_json::json!(5);
+
+            let drift = classify_drift(&live);
+            assert_eq!(
+                breaking_pointers(&drift),
+                [format!("{list}/maxItems")],
+                "{list}"
+            );
+            assert!(!drift.no_targets_served, "{list}");
+        }
+    }
+
+    #[test]
+    fn another_removal_beside_a_missing_no_targets_is_breaking() {
+        let mut live = deployed();
+        live["properties"].as_object_mut().unwrap().remove("review");
+
+        let drift = classify_drift(&live);
+        assert_eq!(
+            drift.breaking,
+            vec!["/properties/review: removed from live"]
+        );
+        assert!(drift.additive.is_empty(), "{}", drift.additive.join(", "));
+    }
+
+    /// Mutation caught: a mis-vendored hunk of the schema.
+    #[test]
+    fn the_shipped_schema_carries_the_no_targets_rule_and_definition() {
+        let schema = committed();
+        assert_eq!(
+            schema["allOf"][2],
+            serde_json::json!({
+                "$comment": "Nothing to install is said explicitly, never by an empty list alone.",
+                "if": {"required": ["install"], "properties": {"install": {"required": ["no_targets"]}}},
+                "then": {"properties": {
+                    "workflow": {"const": "gitea"},
+                    "install": {"properties": {"targets": {"maxItems": 0}}},
+                    "update": {"properties": {"products": {"maxItems": 0}}}
+                }},
+                "else": {"properties": {
+                    "install": {"properties": {"targets": {"minItems": 1}}},
+                    "update": {"properties": {"products": {"minItems": 1}}}
+                }}
+            })
+        );
+        assert_eq!(schema["allOf"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            schema["$defs"]["install"]["properties"]["no_targets"],
+            serde_json::json!({
+                "description": "Present when the update has nothing to install, so `targets` and `update.products` are empty.",
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["reason", "searched"],
+                "properties": {
+                    "reason": {
+                        "description": "`not_composed`: no product repository of the pull request holds any of its RPMs.",
+                        "enum": ["not_composed"]
+                    },
+                    "searched": {
+                        "description": "Product repositories that were searched.",
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "string", "format": "uri"}
+                    }
+                }
+            })
+        );
+        for bound in [TARGETS, PRODUCTS] {
+            assert_eq!(
+                schema.pointer(bound).unwrap().get("minItems"),
+                None,
+                "{bound}"
+            );
+        }
+    }
+
+    /// Mutation caught: one tolerance applied instead of the other.
+    #[test]
+    fn a_schema_lacking_statistics_and_no_targets_is_not_drift() {
+        assert_eq!(
+            classify_drift(&without_statistics(deployed())),
+            SchemaDrift {
+                statistics_served: false,
+                no_targets_served: false,
+                ..SchemaDrift::default()
+            }
+        );
+    }
+
+    /// Mutation caught: `install.not_composed` vendored with this schema.
+    #[test]
+    fn not_composed_is_an_optional_addition_on_either_server() {
+        let not_composed = serde_json::json!({
+            "description": "Package name to every `version-release.arch` built, for the binaries the update built that no target carries. Served for Gitea pull requests; empty when every built binary is in a target.",
+            "type": "object",
+            "additionalProperties": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {"type": "string", "pattern": "^[^-]+-[^-]+\\.[A-Za-z0-9_]+$"}
+            }
+        });
+        for (name, mut live) in [("committed", committed()), ("deployed", deployed())] {
+            live["$defs"]["install"]["properties"]["not_composed"] = not_composed.clone();
+
+            let drift = classify_drift(&live);
+            assert!(
+                drift.breaking.is_empty(),
+                "{name}: {}",
+                drift.breaking.join(", ")
+            );
+            assert_eq!(
+                drift.additive,
+                vec!["/$defs/install/properties/not_composed: added to live as optional"],
+                "{name}"
+            );
+        }
     }
 
     #[test]

@@ -194,6 +194,7 @@ mod tests {
                 repository: "https://example/repo".into(),
                 targets: Vec::new(),
                 test_platforms: Vec::new(),
+                no_targets: None,
             },
             issues: Issues::default(),
             new_issues: None,

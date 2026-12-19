@@ -134,6 +134,7 @@ mod tests {
                 binaries: BTreeMap::from([("bash".into(), "1-1.x86_64".into())]),
             }],
             test_platforms: Vec::<TestPlatform>::new(),
+            no_targets: None,
         }
     }
 

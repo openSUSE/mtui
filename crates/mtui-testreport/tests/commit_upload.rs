@@ -218,6 +218,67 @@ async fn an_unmodelled_key_survives_load_edit_and_put() {
     }
 }
 
+/// Mutation caught: `install.no_targets` left to the unmodelled keys, which
+/// a body that cannot be read whole does not keep.
+#[tokio::test]
+async fn no_targets_goes_back_unchanged_even_from_an_unreadable_body() {
+    let minimal = mtui_types::fixtures::slfo_minimal();
+    let no_targets =
+        serde_json::from_str::<serde_json::Value>(&minimal).unwrap()["install"]["no_targets"]
+            .clone();
+    assert!(
+        no_targets.is_object(),
+        "the fixture says nothing to install"
+    );
+    let unreadable = format!(
+        "{}, \"zz\": 1e400}}",
+        minimal
+            .strip_suffix('}')
+            .expect("the fixture is one object")
+    );
+
+    for raw in [minimal, unreadable] {
+        let server = MockServer::start().await;
+        let (_dir, store_file) = store_path();
+        mount_auth_success(&server).await;
+        let doc = ReportDocument::from_str(&raw).expect("fixture document parses");
+        let id = doc.id.clone();
+        Mock::given(method("PUT"))
+            .and(path(format!("/reports/{id}")))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .set_body_string(serde_json::to_string(&doc).unwrap())
+                    .insert_header("etag", "\"fresh\""),
+            )
+            .mount(&server)
+            .await;
+        let mut base = TestReportBase::new(Config::default());
+        base.document = Some(doc);
+        base.document_etag = Some("\"x\"".to_owned());
+        base.adopt_unmodelled(&raw);
+        let whole = !raw.contains("1e400");
+        assert_eq!(
+            matches!(
+                base.document_unmodelled,
+                mtui_types::report_document::Unmodelled::Unreadable
+            ),
+            !whole
+        );
+
+        upload_current(&mut base, &client(&server, store_file), vec![])
+            .await
+            .expect("upload succeeds");
+
+        let requests = server.received_requests().await.unwrap();
+        let put = requests
+            .iter()
+            .find(|r| r.url.path() == format!("/reports/{id}"))
+            .expect("the document PUT reached teregen");
+        let sent: serde_json::Value = serde_json::from_slice(&put.body).unwrap();
+        assert_eq!(sent["install"]["no_targets"], no_targets, "whole: {whole}");
+    }
+}
+
 /// The document PUT must precede any artifact PUT.
 #[tokio::test]
 async fn document_is_sent_before_artifacts() {

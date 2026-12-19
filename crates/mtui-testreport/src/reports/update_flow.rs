@@ -20440,6 +20440,7 @@ mod tests {
             repository: String::new(),
             targets: Vec::new(),
             test_platforms: Vec::new(),
+            no_targets: None,
         };
         let mut judged = 0;
         for before in states {

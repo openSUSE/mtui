@@ -23,6 +23,19 @@
       "$comment": "Only a PI rolls up updateinfo entries.",
       "if": {"required": ["kind"], "properties": {"kind": {"const": "pi"}}},
       "then": {"properties": {"update": {"required": ["patches"]}}}
+    },
+    {
+      "$comment": "Nothing to install is said explicitly, never by an empty list alone.",
+      "if": {"required": ["install"], "properties": {"install": {"required": ["no_targets"]}}},
+      "then": {"properties": {
+        "workflow": {"const": "gitea"},
+        "install": {"properties": {"targets": {"maxItems": 0}}},
+        "update": {"properties": {"products": {"maxItems": 0}}}
+      }},
+      "else": {"properties": {
+        "install": {"properties": {"targets": {"minItems": 1}}},
+        "update": {"properties": {"products": {"minItems": 1}}}
+      }}
     }
   ],
 
@@ -174,9 +187,8 @@
           }
         },
         "products": {
-          "description": "Products this update ships to.",
+          "description": "Products this update ships to; empty only with `install.no_targets`.",
           "type": "array",
-          "minItems": 1,
           "items": { "$ref": "#/$defs/product" }
         }
       }
@@ -205,10 +217,27 @@
           "format": "uri"
         },
         "targets": {
-          "description": "One self-contained row per product and architecture.",
+          "description": "One self-contained row per product and architecture; empty only with `no_targets`.",
           "type": "array",
-          "minItems": 1,
           "items": { "$ref": "#/$defs/target" }
+        },
+        "no_targets": {
+          "description": "Present when the update has nothing to install, so `targets` and `update.products` are empty.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["reason", "searched"],
+          "properties": {
+            "reason": {
+              "description": "`not_composed`: no product repository of the pull request holds any of its RPMs.",
+              "enum": ["not_composed"]
+            },
+            "searched": {
+              "description": "Product repositories that were searched.",
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "string", "format": "uri" }
+            }
+          }
         },
         "test_platforms": {
           "description": "Reference-host platforms to validate on.",

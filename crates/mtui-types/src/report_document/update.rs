@@ -11,7 +11,7 @@ pub struct Update {
     /// Source package names this update rebuilds (schema `minItems: 1`).
     pub source_packages: Vec<String>,
     pub origin: Origin,
-    /// Products this update ships to (schema `minItems: 1`).
+    /// Products this update ships to; empty only with `install.no_targets`.
     pub products: Vec<Product>,
     /// Patchinfo category verbatim, such as `security` or `recommended`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

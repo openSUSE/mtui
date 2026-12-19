@@ -1136,6 +1136,58 @@ mod ingest_tests {
         );
     }
 
+    /// Mutation caught: a schema without `install.no_targets` taken for drift.
+    #[tokio::test]
+    async fn a_report_with_nothing_to_install_loads_against_either_schema() {
+        const ID: &str = "SUSE:SLFO:1.2:7819";
+        for schema in [
+            mtui_types::report_document::SCHEMA_JSON,
+            mtui_types::fixtures::SCHEMA_DEPLOYED,
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path(format!("/reports/{ID}")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_string(mtui_types::fixtures::slfo_minimal()),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/schema"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(schema))
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let config = config_for(&server);
+            let mut report = tr_factory(&UpdateID::parse(ID).unwrap(), config.clone());
+
+            load_via_document(
+                &mut report,
+                &RequestReviewID::parse(ID).unwrap(),
+                &config,
+                &http(),
+                &dir.path().join("log"),
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("a report with nothing to install loads");
+
+            let base = report.base();
+            assert_eq!(base.schema_drift, None);
+            assert!(
+                base.schema_additions.is_empty(),
+                "{:?}",
+                base.schema_additions
+            );
+            assert!(!base.schema_unchecked);
+            assert!(base.packages.is_empty(), "{:?}", base.packages);
+            let document = base.document.as_ref().expect("the document is kept");
+            assert!(document.install.no_targets.is_some());
+        }
+    }
+
     #[tokio::test]
     async fn an_unreadable_schema_does_not_fail_the_load() {
         assert_eq!(

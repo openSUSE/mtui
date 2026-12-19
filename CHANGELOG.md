@@ -806,6 +806,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- mtui ships TeReGen's report schema that allows a report with nothing to
+  install: `install.no_targets` (a reason and the product repositories
+  searched) beside empty `install.targets` and `update.products`. Such a
+  report loads, every upload sends `install.no_targets` back unchanged, and
+  `edit` does not change it. A TeReGen still serving the schema without it
+  is not schema drift, so writes work against either server. Releases before
+  this one refuse every write once TeReGen serves the new schema.
 - MCP: an exclusive call (`unload`, a full reload, `regenerate`, the setters,
   a fan-out) waiting for the session no longer has later calls overtake it:
   a call that arrives while one waits, a background job included, waits for

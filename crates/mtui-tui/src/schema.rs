@@ -212,7 +212,7 @@ impl Schema {
             Some(Json::Array(items)) => items
                 .iter()
                 .enumerate()
-                .map(|(i, item)| condition(item, &format!("/allOf/{i}")))
+                .filter_map(|(i, item)| condition(item, &format!("/allOf/{i}")).transpose())
                 .collect::<Result<_, _>>()?,
             Some(_) => return Err(invalid("/allOf", "must be an array")),
             None => Vec::new(),
@@ -452,28 +452,98 @@ impl Ctx<'_> {
     }
 }
 
-fn condition(item: &Json, pointer: &str) -> Result<Condition, SchemaError> {
+/// `None` for the rule on `install.no_targets`: it bounds two lists and adds
+/// no required key, so a form has nothing to apply.
+fn condition(item: &Json, pointer: &str) -> Result<Option<Condition>, SchemaError> {
     let Json::Object(entries) = item else {
         return Err(invalid(pointer, "allOf members must be objects"));
     };
-    if let Some((key, _)) = entries
-        .iter()
-        .find(|(k, _)| !matches!(k.as_str(), "$comment" | "if" | "then"))
-    {
-        return Err(SchemaError::UnsupportedKeyword {
-            pointer: pointer.to_owned(),
-            keyword: key.clone(),
-        });
-    }
+    only_keys(entries, &["$comment", "if", "then", "else"], pointer)?;
     let (Some(Json::Object(cond)), Some(Json::Object(then))) =
         (get(entries, "if"), get(entries, "then"))
     else {
         return Err(invalid(pointer, "allOf members must carry if and then"));
     };
-    Ok(Condition {
+    if tests_no_targets(cond) {
+        let Some(Json::Object(otherwise)) = get(entries, "else") else {
+            return Err(invalid(pointer, "this rule must carry else"));
+        };
+        no_targets_test(cond, &format!("{pointer}/if"))?;
+        list_bounds(then, &format!("{pointer}/then"))?;
+        list_bounds(otherwise, &format!("{pointer}/else"))?;
+        return Ok(None);
+    }
+    only_keys(entries, &["$comment", "if", "then"], pointer)?;
+    Ok(Some(Condition {
         kinds: kinds_selected(cond, &format!("{pointer}/if"))?,
         then: overlay(then, &format!("{pointer}/then"))?,
-    })
+    }))
+}
+
+fn tests_no_targets(cond: &[(String, Json)]) -> bool {
+    matches!(get(cond, "properties"), Some(Json::Object(props)) if get(props, "install").is_some())
+}
+
+/// `{"required": ["install"], "properties": {"install": {"required": ["no_targets"]}}}`.
+fn no_targets_test(cond: &[(String, Json)], pointer: &str) -> Result<(), SchemaError> {
+    only_keys(cond, &["required", "properties"], pointer)?;
+    if names(get(cond, "required"), pointer)? != ["install"] {
+        return Err(invalid(pointer, "if must require exactly install"));
+    }
+    let Some(Json::Object(props)) = get(cond, "properties") else {
+        return Err(invalid(pointer, "if must test properties.install"));
+    };
+    let [(_, Json::Object(test))] = props.as_slice() else {
+        return Err(invalid(pointer, "if must test exactly one property"));
+    };
+    let at = format!("{pointer}/properties/install");
+    only_keys(test, &["required"], &at)?;
+    if names(get(test, "required"), &at)? != ["no_targets"] {
+        return Err(invalid(&at, "must require exactly no_targets"));
+    }
+    Ok(())
+}
+
+/// A branch of the `install.no_targets` rule: `workflow` by `const`, and the
+/// length of `install.targets` and `update.products`.
+fn list_bounds(branch: &[(String, Json)], pointer: &str) -> Result<(), SchemaError> {
+    only_keys(branch, &["properties"], pointer)?;
+    let pointer = format!("{pointer}/properties");
+    let Some(Json::Object(props)) = get(branch, "properties") else {
+        return Err(invalid(&pointer, "must be an object"));
+    };
+    for (key, node) in props {
+        let at = format!("{pointer}/{key}");
+        let Json::Object(inner) = node else {
+            return Err(invalid(&at, "must be an object"));
+        };
+        match key.as_str() {
+            "workflow" => only_keys(inner, &["const"], &at)?,
+            "install" | "update" => {
+                only_keys(inner, &["properties"], &at)?;
+                let Some(Json::Object(lists)) = get(inner, "properties") else {
+                    return Err(invalid(&at, "must carry properties"));
+                };
+                for (name, bounds) in lists {
+                    let at = format!("{at}/properties/{name}");
+                    let Json::Object(bounds) = bounds else {
+                        return Err(invalid(&at, "must be an object"));
+                    };
+                    if !matches!(
+                        (key.as_str(), name.as_str()),
+                        ("install", "targets") | ("update", "products")
+                    ) {
+                        return Err(invalid(&at, "not a list this rule may bound"));
+                    }
+                    only_keys(bounds, &["minItems", "maxItems"], &at)?;
+                    count(bounds, "minItems", &at)?;
+                    count(bounds, "maxItems", &at)?;
+                }
+            }
+            _ => return Err(invalid(&at, "not a property this rule may bound")),
+        }
+    }
+    Ok(())
 }
 
 fn only_keys(

@@ -32,7 +32,7 @@ Repo automation lives in the `xtask` crate, invoked through the alias in
 | Regenerate generated docs | `cargo xtask gen-docs` | `docs/src/cli.md` + `docs/src/invocation.md` |
 | Build a release tarball | `cargo xtask package --version <VER> --target <TRIPLE> [--bin-dir <DIR>] [--out-dir <DIR>]` | `dist/release/…tar.gz` (binaries are read from `target/<TRIPLE>/release` unless `--bin-dir` is given) |
 | Probe the teregen v1↔v2 corpus | `cargo xtask corpus-survey [--v1-base <URL>] [--v2-base <URL>]` | Read-only 200/404/409-stale/503/other split by RRID kind |
-| Check for teregen schema drift | `cargo xtask schema-check [--url <URL>]` | Diffs the live `/api/v2/schema` against the committed copy (`schema-check` still lists every difference; mtui itself tolerates added optional properties) |
+| Check for teregen schema drift | `cargo xtask schema-check [--url <URL>]` | Diffs the live `/api/v2/schema` against the committed copy (`schema-check` still lists every difference; mtui itself tolerates added optional properties, and a server lacking exactly `statistics` or `install.no_targets`) |
 | Mint/reuse a teregen v2 auth token | `cargo xtask teregen-login [--base <URL>] [--user <NAME>] [--namespace <NS>] [--no-store] [--no-probe]` | Signs teregen's SSH challenge with your oscrc key, caches the bearer token, and probes `GET /schema`; never prints the token |
 | Probe the teregen v2 write client | `cargo xtask teregen-put --id <RRID> [--base <URL>] [--user <NAME>] [--file <PATH>] [--if-match <ETAG>\|--create] [--dry-run]` | GETs a document and re-PUTs it with the just-received `ETag` by default; `--file`/`--if-match`/`--create` drive a backfill or a deliberate negative case; `--dry-run` prints the request instead of sending it |
 

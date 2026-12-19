@@ -3,10 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use mtui_types::fixtures::slfo_minimal;
 use mtui_types::report_document::{
-    BuildLog, DocWorkflow, DocumentKind, Install, Origin, People, Product, ReportDocument, Review,
-    ReviewSource, Reviewer, SchemaVersion, Target, Testing, Update, dropped_pointers,
-    parse_and_log_dropped_keys, project_new_issues,
+    BuildLog, DocWorkflow, DocumentKind, Install, NoTargets, Origin, People, Product,
+    ReportDocument, Review, ReviewSource, Reviewer, SchemaVersion, Target, Testing, Unmodelled,
+    Update, dropped_pointers, parse_and_log_dropped_keys, project_new_issues,
 };
 use serde_json::{Value, json};
 
@@ -32,31 +33,129 @@ const FIXTURES: [(&str, &str); 7] = [
     ("pi", PI),
 ];
 
+/// [`FIXTURES`] and the derived report with nothing to install.
+fn fixtures() -> Vec<(&'static str, String)> {
+    FIXTURES
+        .into_iter()
+        .map(|(name, raw)| (name, raw.to_owned()))
+        .chain([("slfo_minimal", slfo_minimal())])
+        .collect()
+}
+
 // --- Property 1: semantic round-trip (P1-D3). ---
 
 #[test]
 fn every_fixture_round_trips_to_an_identical_value() {
-    for (name, raw) in FIXTURES {
+    for (name, raw) in fixtures() {
         let doc: ReportDocument = raw
             .parse()
             .unwrap_or_else(|e| panic!("{name}: failed to parse: {e}"));
         let round_tripped = serde_json::to_value(&doc).unwrap();
-        let original: Value = serde_json::from_str(raw).unwrap();
+        let original: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(round_tripped, original, "{name}: round-trip mismatch");
     }
+}
+
+/// The fixture must hold what the round trip above is meant to keep.
+#[test]
+fn the_minimal_fixture_says_there_is_nothing_to_install() {
+    let doc: ReportDocument = slfo_minimal().parse().unwrap();
+    let full: ReportDocument = SLFO_GITEA.parse().unwrap();
+
+    assert!(doc.install.targets.is_empty());
+    assert!(doc.install.test_platforms.is_empty());
+    assert!(doc.update.products.is_empty());
+    let no_targets = doc.install.no_targets.expect("no_targets is modelled");
+    assert_eq!(no_targets.reason, "not_composed");
+    let [searched] = no_targets.searched.as_slice() else {
+        panic!("one repository searched: {:?}", no_targets.searched);
+    };
+    assert!(
+        full.install.targets[0]
+            .repository
+            .strip_prefix(searched.as_str())
+            .is_some_and(|rest| rest.starts_with('/')),
+        "{searched}"
+    );
+    assert_eq!(full.install.no_targets, None);
+}
+
+/// Mutation caught: `reason` narrowed to the values this build knows.
+#[test]
+fn an_unknown_no_targets_reason_loads_and_goes_back_unchanged() {
+    let mut value: Value = serde_json::from_str(&slfo_minimal()).unwrap();
+    value["install"]["no_targets"]["reason"] = json!("zz");
+
+    let doc: ReportDocument = value.to_string().parse().unwrap();
+
+    assert_eq!(
+        doc.install.no_targets,
+        Some(NoTargets {
+            reason: "zz".to_owned(),
+            searched: doc.install.no_targets.as_ref().unwrap().searched.clone(),
+        })
+    );
+    assert_eq!(serde_json::to_value(&doc).unwrap(), value);
+}
+
+/// Mutation caught: unknown keys denied inside `install.no_targets`.
+#[test]
+fn an_unknown_key_inside_no_targets_loads_and_goes_back_unchanged() {
+    let mut value: Value = serde_json::from_str(&slfo_minimal()).unwrap();
+    value["install"]["no_targets"]["zz"] = json!(1);
+    let raw = value.to_string();
+
+    let doc: ReportDocument = raw.parse().unwrap();
+
+    let body = Unmodelled::of(&raw, &doc).body(&doc).unwrap();
+    assert!(body.lost.is_empty(), "{:?}", body.lost);
+    assert_eq!(serde_json::from_str::<Value>(&body.json).unwrap(), value);
 }
 
 // --- Property 2: schema conformance. ---
 
 #[test]
 fn every_fixture_serialised_form_validates_against_the_schema() {
-    for (name, raw) in FIXTURES {
+    for (name, raw) in fixtures() {
         let doc: ReportDocument = raw.parse().unwrap();
         let value = serde_json::to_value(&doc).unwrap();
         assert_eq!(
             validate_against_schema(&value),
             Ok(()),
             "{name}: serialised form does not validate"
+        );
+    }
+}
+
+/// Mutations caught: any one bound of the schema's `no_targets` rule, or its
+/// `workflow` constant, left out when vendoring.
+#[test]
+fn nothing_to_install_is_valid_only_when_said_and_only_when_true() {
+    let minimal: Value = serde_json::from_str(&slfo_minimal()).unwrap();
+    let full: Value = serde_json::from_str(SLFO_GITEA).unwrap();
+    assert_eq!(validate_against_schema(&minimal), Ok(()));
+
+    let mut with_target = minimal.clone();
+    with_target["install"]["targets"] = json!([full["install"]["targets"][0]]);
+    let mut with_product = minimal.clone();
+    with_product["update"]["products"] = json!([full["update"]["products"][0]]);
+    let mut obs = minimal.clone();
+    obs["workflow"] = json!("obs");
+    let mut no_targets_unsaid = full.clone();
+    no_targets_unsaid["install"]["targets"] = json!([]);
+    let mut no_products_unsaid = full.clone();
+    no_products_unsaid["update"]["products"] = json!([]);
+    for (name, doc, pointer) in [
+        ("a target", with_target, "/install/targets"),
+        ("a product", with_product, "/update/products"),
+        ("workflow obs", obs, "/workflow"),
+        ("empty targets", no_targets_unsaid, "/install/targets"),
+        ("empty products", no_products_unsaid, "/update/products"),
+    ] {
+        let errors = validate_against_schema(&doc).expect_err(name);
+        assert!(
+            errors.iter().any(|(at, _)| at == pointer),
+            "{name}: {errors:?}"
         );
     }
 }
@@ -107,6 +206,7 @@ fn minimal_document() -> ReportDocument {
                 binaries: BTreeMap::from([("pkg".to_owned(), "1.0-1.x86_64".to_owned())]),
             }],
             test_platforms: vec![],
+            no_targets: None,
         },
         issues: BTreeMap::new(),
         new_issues: None,
