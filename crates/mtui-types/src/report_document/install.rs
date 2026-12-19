@@ -10,11 +10,24 @@ use serde::{Deserialize, Serialize};
 pub struct Install {
     /// Base repository for the whole update.
     pub repository: String,
-    /// One self-contained row per product and architecture (schema
-    /// `minItems: 1`).
+    /// One self-contained row per product and architecture; empty only with
+    /// `no_targets`.
     pub targets: Vec<Target>,
     /// Reference-host platforms to validate on.
     pub test_platforms: Vec<TestPlatform>,
+    /// Present when the update has nothing to install.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_targets: Option<NoTargets>,
+}
+
+/// Why `install.targets` and `update.products` are empty (`install.no_targets`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoTargets {
+    /// Stays a `String`: a reason this build does not know must still load
+    /// and go back unchanged.
+    pub reason: String,
+    /// Product repositories that were searched.
+    pub searched: Vec<String>,
 }
 
 impl Install {
@@ -148,6 +161,7 @@ mod tests {
                 target("SLES", "aarch64", &["a"]),
             ],
             test_platforms: Vec::new(),
+            no_targets: None,
         };
         let composition = install.composition();
         assert_eq!(
@@ -170,6 +184,7 @@ mod tests {
                 target_at("SLE-Product-SLES", "16.0", "aarch64", &["a", "b"]),
             ],
             test_platforms: Vec::new(),
+            no_targets: None,
         };
         let composition = install.composition();
         assert_eq!(

@@ -33,6 +33,26 @@ pub fn slfo_kernel_gitea() -> String {
             r"products\/SLFO_Kernel\/pulls\/420",
         )
 }
+/// [`SLFO_GITEA`] recast as a report with nothing to install: its three lists
+/// emptied, and the product repository of its first target as the one searched.
+#[must_use]
+pub fn slfo_minimal() -> String {
+    let mut doc: serde_json::Value = serde_json::from_str(SLFO_GITEA).expect("fixture is JSON");
+    let searched = doc["install"]["targets"][0]["repository"]
+        .as_str()
+        .and_then(|url| url.rsplit_once('/'))
+        .expect("the first target has a repository")
+        .0
+        .to_owned();
+    doc["install"]["targets"] = serde_json::json!([]);
+    doc["install"]["test_platforms"] = serde_json::json!([]);
+    doc["update"]["products"] = serde_json::json!([]);
+    doc["install"]["no_targets"] =
+        serde_json::json!({"reason": "not_composed", "searched": [searched]});
+    doc.to_string()
+}
+/// `GET /api/v2/schema` as served on 2026-12-14, before `install.no_targets`.
+pub const SCHEMA_DEPLOYED: &str = include_str!("../tests/fixtures/schema/live-2026-12-14.json");
 /// Maintenance-request document with an openQA L3 `testing` block.
 pub const MAINTENANCE_OPENQA_L3: &str =
     include_str!("../tests/fixtures/document/maintenance_openqa_l3.json");

@@ -90,7 +90,10 @@ implementation detail. The `crates/*/tests/` fixtures are the authority.
   where they can be paired with the typed model and sent back; an explicit
   `null` on a key the model omits is not resent. A live schema lacking
   exactly the optional `statistics` section and its `$defs` (a rollback or
-  staging server) is not drift; mtui records it as not served.
+  staging server) is not drift; mtui records it as not served. Likewise a live
+  schema lacking exactly `install.no_targets` (no such property, and
+  `minItems: 1` still on `install.targets` and `update.products`): a server
+  not yet upgraded. Any part of that change without the rest is drift.
 - **Remote-lock wire format** — one line, `timestamp:user:pid[:comment]`, shared
   by the operation lock and the pool-claim lock (see
   [Workflow concepts](concepts.md#locking)).

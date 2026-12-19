@@ -285,6 +285,20 @@ fn a_read_only_leaf_refuses_an_edit_and_stays_put() {
     assert!(field(&form, "/issues/bsc#1234567/status").editable);
 }
 
+/// Mutation caught: `install.no_targets` listed among the editable leaves.
+#[test]
+fn no_targets_is_read_only() {
+    let mut form = form(&mtui_types::fixtures::slfo_minimal());
+    assert!(!field(&form, "/install/no_targets/reason").editable);
+
+    let err = form
+        .set("/install/no_targets/reason", json!("not_composed"))
+        .unwrap_err();
+
+    assert_eq!(err.message, "read-only");
+    assert!(!form.is_dirty());
+}
+
 #[test]
 fn a_value_outside_an_enum_is_refused_at_the_field() {
     let mut form = form(MAXIMAL);

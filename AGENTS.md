@@ -288,6 +288,10 @@ next actionable task before working on a subsystem.
   mtui's changed parts into the server's section as it came
   (`Statistics::onto`), so keys the model lacks survive, and an unreadable
   section goes back byte for byte; mtui's parts are sent only while served.
+  A live schema lacking exactly the `install.no_targets` change (no such
+  property, `minItems: 1` on both `install.targets` and `update.products`) is
+  not drift either; it is recorded as `SchemaDrift::no_targets_served = false`.
+  Any part of that change without the rest stays drift.
 - **Remote lock wire format** — one line `timestamp:user:pid[:comment]` (parsed
   with a 3-way split so the comment keeps embedded colons). Two locks share this
   layout: the operation lock `/var/lock/mtui.lock` (PID-based ownership, guards
