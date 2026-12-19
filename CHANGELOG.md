@@ -1344,10 +1344,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `template=` nor an RRID is refused with `more than one template is loaded
   (…); pass -T/--template <RRID> (template=<RRID> over MCP)`, taking no
   template lock and not the session exclusively, instead of regenerating
-  whichever template was active. The `report_*` tools, `get` and `put` called
-  with no `template=` are refused the same way before taking any template
-  lock, instead of first waiting for any call running on the active template
-  (#1139).
+  whichever template was active; if any other call is using the session at
+  that instant, it waits for the session exclusively as before, and is then
+  refused the same way, or with `session busy` if it does not get it. The
+  `report_*` tools, `get` and `put` called with no `template=` are refused
+  the same way before taking any template lock, instead of first waiting for
+  any call running on the active template (#1139).
 - Rollback checks order blocks by start time and entry. Unstamped blocks
   precede stamped blocks and are ordered by entry number. Findings give each block's start time
   when it is recorded.

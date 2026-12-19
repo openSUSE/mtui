@@ -1745,7 +1745,9 @@ impl McpSession {
     ///   [`take_template_locks`](Self::take_template_locks);
     /// * a template that does not resolve (not loaded, ambiguous, or an argv
     ///   that does not parse) → no template lock and no gate: the dispatch
-    ///   fails with its own error before it claims anything;
+    ///   fails with its own error before it claims anything (a `regenerate`
+    ///   naming no template while the session is in use: the gate
+    ///   *exclusive*, then the same error);
     /// * a write over several templates, other canonical-session commands, or
     ///   nothing loaded → the gate *exclusive*, once in-flight calls drain;
     ///   see [`gate_exclusive`](Self::gate_exclusive);
@@ -1889,9 +1891,13 @@ impl McpSession {
             return Ok(LockPlan::Exclusive);
         };
         let session = if command.requires_canonical_session(argv) {
-            if loaded_target(command.as_ref(), argv).is_none()
-                && !picks_its_template(command.as_ref(), argv)
-            {
+            if loaded_target(command.as_ref(), argv).is_none() {
+                // Held: files exclusive; several loaded are refused at dispatch.
+                if picks_its_template(command.as_ref(), argv)
+                    && let Ok(session) = self.session.try_lock()
+                {
+                    return Ok(self.plan_in(&session, command.as_ref(), argv));
+                }
                 return Ok(LockPlan::Exclusive);
             }
             tokio::time::timeout(GATE_EXCLUSIVE_WAIT, self.session.lock())
@@ -2234,8 +2240,12 @@ impl McpSession {
         refuse: bool,
     ) -> Result<TemplateKey, McpCommandError> {
         let session = self.session.lock().await;
-        if refuse && rrid.is_none() && session.templates.len() > 1 {
-            crate::transfer_tools::resolve_rrid(&session, None)?;
+        if refuse
+            && rrid.is_none()
+            && let mtui_core::SingleTemplate::Ambiguous(loaded) =
+                session.resolve_single_template(None, false)
+        {
+            return Err(crate::transfer_tools::ambiguous(&loaded));
         }
         let (key, known) = match rrid {
             Some(r) => {
@@ -4633,6 +4643,149 @@ mod tests {
         cancelled.abort();
         let _ = cancelled.await;
         assert_eq!(sess.waiting_exclusive_view(), serde_json::json!([]));
+    }
+
+    /// A `regenerate` task naming no template.
+    fn unnamed_regenerate(
+        sess: &Arc<McpSession>,
+    ) -> tokio::task::JoinHandle<Result<String, McpCommandError>> {
+        let sess = Arc::clone(sess);
+        tokio::spawn(async move { sess.run_command(&register_all(), "regenerate", &[]).await })
+    }
+
+    /// With one template loaded, a `regenerate` naming none files as an
+    /// exclusive waiter while an exclusive call holds the session, and the
+    /// gate's budget refuses it. Kills: planning it on the session mutex.
+    #[tokio::test(start_paused = true)]
+    async fn an_unnamed_regenerate_on_one_template_waits_as_an_exclusive_call() {
+        let sess = session(test_config());
+        seed_one_template(&sess, RRID_A).await;
+        let _excl = sess.exclusive_lock().await.expect("exclusive hold");
+        let _guard = sess.session().lock().await;
+
+        let regenerate = unnamed_regenerate(&sess);
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert_eq!(
+            sess.waiting_exclusive_view(),
+            serde_json::json!([{ "tool": "regenerate", "rrid": null, "job": null, "waited_s": 7 }])
+        );
+        let err = regenerate.await.expect("joins").expect_err("refused");
+        assert!(
+            err.stderr
+                .contains("no exclusive hold on the session within 60s"),
+            "{}",
+            err.stderr
+        );
+        assert_eq!(sess.waiting_exclusive_view(), serde_json::json!([]));
+    }
+
+    /// Its whole wait stays within the gate's budget when the session frees
+    /// late and the gate does not. Kills: a wait for the session mutex ahead
+    /// of the gate's.
+    #[tokio::test(start_paused = true)]
+    async fn an_unnamed_regenerate_waits_no_longer_than_the_gate_budget() {
+        let sess = session(test_config());
+        seed_one_template(&sess, RRID_A).await;
+        let _excl = sess.exclusive_lock().await.expect("exclusive hold");
+        let guard = sess.session().lock().await;
+
+        let started = tokio::time::Instant::now();
+        let regenerate = unnamed_regenerate(&sess);
+        tokio::time::sleep(Duration::from_secs(59)).await;
+        drop(guard);
+        regenerate.await.expect("joins").expect_err("refused");
+        assert_eq!(started.elapsed().as_secs(), GATE_EXCLUSIVE_WAIT.as_secs());
+    }
+
+    /// With several templates loaded, a `regenerate` naming none that planned
+    /// exclusive under a held session is refused at dispatch, naming them,
+    /// and leaves no hold. Kills: such a dispatch resolving to the active one.
+    #[tokio::test]
+    async fn an_unnamed_regenerate_planned_exclusive_is_refused_at_dispatch() {
+        let sess = session(test_config());
+        seed_one_template(&sess, RRID_B).await;
+        seed_one_template(&sess, RRID_A).await;
+        let guard = sess.session().lock().await;
+
+        let regenerate = unnamed_regenerate(&sess);
+        await_lock_row(&sess, |r| {
+            r["tool"] == "regenerate" && r["gate"] == "exclusive" && r["state"] == "holding"
+        })
+        .await;
+        drop(guard);
+        let err = regenerate.await.expect("joins").expect_err("refused");
+        assert!(
+            err.stderr.contains("more than one template is loaded"),
+            "{}",
+            err.stderr
+        );
+        assert_eq!(sess.lock_view(), serde_json::json!([]));
+        assert!(completes(sess.exclusive_lock()).await);
+    }
+
+    /// An unscoped tool call is on the lock board while it waits for the
+    /// session to resolve its target, and off it once refused. Kills: the
+    /// target resolved before the request is filed.
+    #[tokio::test]
+    async fn an_unscoped_tool_call_is_listed_while_it_resolves() {
+        let sess = session(test_config());
+        seed_one_template(&sess, RRID_B).await;
+        seed_one_template(&sess, RRID_A).await;
+        let guard = sess.session().lock().await;
+
+        let call = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            Caller::tool("report_files").scope(async move { sess.target_lock(None).await })
+        });
+        await_lock_row(&sess, |r| {
+            r["tool"] == "report_files" && r["state"] == "waiting_resolve"
+        })
+        .await;
+        drop(guard);
+        let err = call.await.expect("joins").err().expect("refused");
+        assert!(
+            err.stderr.contains("more than one template is loaded"),
+            "{}",
+            err.stderr
+        );
+        assert_eq!(sess.lock_view(), serde_json::json!([]));
+    }
+
+    /// An unscoped tool call that waited on the one loaded template's lock is
+    /// refused, holding nothing, when a second template was loaded meanwhile.
+    /// Kills: the held target confirmed without the refusal.
+    #[tokio::test]
+    async fn an_unscoped_tool_call_is_refused_when_a_template_loads_while_it_waits() {
+        use mtui_testreport::{ObsReport, TestReport};
+        use mtui_types::RequestReviewID;
+        let sess = session(test_config());
+        seed_one_template(&sess, RRID_A).await;
+        let held = sess.scoped_lock(Some(RRID_A)).await;
+
+        let call = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            Caller::tool("report_files").scope(async move { sess.target_lock(None).await })
+        });
+        await_lock_row(&sess, |r| {
+            r["tool"] == "report_files" && r["state"] == "waiting_template"
+        })
+        .await;
+        {
+            let mut guard = sess.session().lock().await;
+            let mut report = ObsReport::new(guard.config.clone());
+            report.base_mut().rrid = Some(RequestReviewID::parse(RRID_B).unwrap());
+            guard.templates.add(Box::new(report));
+            assert_eq!(guard.templates.active_rrid(), Some(RRID_A));
+        }
+        drop(held);
+        let err = call.await.expect("joins").err().expect("refused");
+        assert!(
+            err.stderr.contains("more than one template is loaded"),
+            "{}",
+            err.stderr
+        );
+        assert_eq!(sess.lock_view(), serde_json::json!([]));
+        assert!(completes(sess.exclusive_lock()).await);
     }
 
     /// A shared call behind two waiting exclusive calls waits for both, not

@@ -289,11 +289,13 @@ pub(crate) fn resolve_rrid(
                 }
             )))
         }
-        SingleTemplate::Ambiguous(loaded) => Err(refuse(ambiguous_template_message(
-            &loaded,
-            "pass `template=<rrid>`",
-        ))),
+        SingleTemplate::Ambiguous(loaded) => Err(ambiguous(&loaded)),
     }
+}
+
+/// The refusal of a call naming none of the several `loaded` templates.
+pub(crate) fn ambiguous(loaded: &[String]) -> McpCommandError {
+    refuse(ambiguous_template_message(loaded, "pass `template=<rrid>`"))
 }
 
 /// The session a transfer fans out on.

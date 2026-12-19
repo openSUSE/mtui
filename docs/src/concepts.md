@@ -88,8 +88,9 @@ connected host writes only `testing.openqa` (install results and overview
 rows); `testing.install` and the install logs wait for an export after
 `add_host` and `update`.
 
-[`regenerate`](cli.md#regenerate) also runs exactly once, on the active template
-by default; `-T` names another loaded one.
+[`regenerate`](cli.md#regenerate) also runs exactly once: on the one loaded
+template, or, in the REPL with several loaded, on the active one unless `-T`
+names another. Headless with several loaded it must name its template.
 
 Over MCP the same model applies through per-call `template=` / `all_templates=`
 parameters — see [MCP server](mcp.md#multiple-templates-scoping-and-fan-out).

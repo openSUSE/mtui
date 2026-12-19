@@ -443,7 +443,11 @@ one by one in sorted order, holding those it has taken and listing them in
 locks in that order. A call whose template does not resolve (`template=`
 naming one that is not loaded, or no `template=` for a tool that acts on one
 template while several are loaded, `regenerate` without an `rrid` included)
-takes no template lock and no gate, and fails with its own error. A forced or
+takes no template lock and no gate, and fails with its own error. Such a
+`regenerate` does so only when no other call is using the session at that
+instant: otherwise it waits for the gate exclusively, like any `regenerate`,
+and is then refused the same way, or with `session busy` if it does not get
+it. A forced or
 changed reload of a loaded template, `unload`, `regenerate` (with an `rrid`,
 or a template it resolves to), the setters, a write that fans out over several
 templates and a call with nothing loaded take the gate exclusively, so they

@@ -257,31 +257,3 @@ async fn a_write_naming_no_template_on_one_loaded_still_waits_for_its_lock() {
         .await
         .expect("the write succeeds once the lock is free");
 }
-
-/// A `regenerate` naming no template that plans while another call briefly
-/// holds the session waits for it, then is refused without the gate. Kills:
-/// planning such a call exclusive whenever the session is held, which queues
-/// it behind the active template's hold.
-#[tokio::test]
-async fn a_regenerate_naming_no_template_waits_out_a_brief_session_hold() {
-    let session = two_documents().await;
-    let held = session.scoped_lock(Some(RRID_A)).await;
-    let guard = session.session().lock().await;
-    let regenerate = tokio::spawn({
-        let session = Arc::clone(&session);
-        async move {
-            session
-                .run_command(&register_all(), "regenerate", &[])
-                .await
-        }
-    });
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    drop(guard);
-    let err = tokio::time::timeout(Duration::from_secs(10), regenerate)
-        .await
-        .expect("regenerate waited on the active template's lock")
-        .expect("regenerate ran")
-        .expect_err("ambiguous regenerate must refuse");
-    assert!(err.stderr.contains(&expected_stem()), "{}", err.stderr);
-    drop(held);
-}
