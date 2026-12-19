@@ -252,7 +252,7 @@ async fn given_verdicts_are_dropped_and_counted() {
     assert!(lines[4].contains("SUSE:SLFO:1.2:7"), "{out}");
     assert!(
         lines[4].ends_with(&format!(
-            "owner=- gate=owed since={} created={} template=current",
+            "owner=- gate=owed since={} created={} template=current composed=n v only",
             ts(3),
             ts(1)
         )),
@@ -2326,7 +2326,7 @@ async fn an_untracked_pull_request_with_a_sha256_head_is_read() {
     run(&mut session, &["--live"]).await.unwrap();
     let out = buf.contents();
     assert!(
-        line_with(&out, "/products/SLFO/pulls/12").ends_with("owner=- gate=owed since=2026-01-03T00:00:00+00:00 created=2026-01-01T00:00:00+00:00 template=n/a"),
+        line_with(&out, "/products/SLFO/pulls/12").ends_with("owner=- gate=owed since=2026-01-03T00:00:00+00:00 created=2026-01-01T00:00:00+00:00 template=n/a composed=?"),
         "{out}"
     );
 }
@@ -2671,11 +2671,12 @@ async fn an_unset_kernel_queue_leaves_the_text_listing_unchanged() {
          Update queue (1):\n  \
          prio=93    testing    SLFO         -           SUSE:SLFO:1.2:7 assignee=unassigned \
          owner=- gate=owed since=2026-01-03T00:00:00+00:00 \
-         created=2026-01-01T00:00:00+00:00 template=current\n\
+         created=2026-01-01T00:00:00+00:00 template=current composed=n v only\n\
          Untracked: open pull requests requesting the review of qam-sle that are not in \
          TeReGen's testing list (1):\n  \
          <gitea>/products/SLFO/pulls/12 owner=- gate=owed \
-         since=2026-01-03T00:00:00+00:00 created=2026-01-01T00:00:00+00:00 template=n/a\n"
+         since=2026-01-03T00:00:00+00:00 created=2026-01-01T00:00:00+00:00 template=n/a \
+         composed=?\n"
     );
     assert!(paths(&server).await.iter().all(|p| p != KERNEL_PULLS));
 }
@@ -2851,4 +2852,51 @@ async fn embargoed_yes_reads_no_kernel_list() {
         buf.contents()
     );
     assert!(paths(&server).await.iter().all(|p| p != KERNEL_PULLS));
+}
+
+/// The `composed` cell follows `template`: the products composing the
+/// update's binaries, read from the published document.
+#[tokio::test]
+async fn the_composed_cell_names_the_products_composing_the_update() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(7)])).await;
+    mount_status(&server, &slfo(7)).await;
+    let doc = crate::commands::testkit::teregen::trento_document_json(
+        &slfo(7),
+        &format!("{}/api/v1/repos/products/SLFO/pulls/7", server.uri()),
+        HEAD,
+    );
+    get(
+        &server,
+        &format!("/v2/reports/{}", slfo(7)),
+        ResponseTemplate::new(200).set_body_string(doc),
+    )
+    .await;
+    mount_pull_in(
+        &server,
+        "products/SLFO",
+        7,
+        "open",
+        review("REQUEST_REVIEW"),
+        json!([]),
+        HEAD,
+        "slfo-1.2",
+    )
+    .await;
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live"]).await.unwrap();
+    let out = buf.contents();
+    assert!(
+        line_with(&out, &slfo(7)).ends_with("template=current composed=SLES-SAP 16.0 only"),
+        "{out}"
+    );
+
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live", "--json"]).await.unwrap();
+    let doc: Value = serde_json::from_str(&buf.contents()).unwrap();
+    assert_eq!(
+        doc["rows"][0]["live"]["composed"],
+        json!("SLES-SAP 16.0 only"),
+        "{doc}"
+    );
 }

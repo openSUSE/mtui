@@ -4,5 +4,6 @@ expression: buf.contents()
 ---
 UPDATE              OWNER  GATE  SINCE  CREATED  HEAD  BASE  TEMPLATE
 SUSE:SLFO:1.2:7787  ?      ?     ?      ?        ?     ?     ?
+composed: SUSE:SLFO:1.2:7787: unknown: the published document's pull request could not be confirmed as the update's
 could not read:
   SUSE:SLFO:1.2:7787: gitea: pull request 7787's base branch is slfo-main, not slfo-1.2

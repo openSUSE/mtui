@@ -59,7 +59,7 @@ use serde_json::Value;
 use serde_path_to_error::{Path, Segment};
 use thiserror::Error;
 
-pub use install::{Install, PlatformRef, Target, TestPlatform};
+pub use install::{ComposedOn, Install, PlatformRef, Target, TestPlatform};
 pub use issues::{
     Issue, IssueKey, IssueKeyParseError, IssueStatus, Issues, L3, NewIssue, NotAFiledBugId,
     Severity, project_new_issues,

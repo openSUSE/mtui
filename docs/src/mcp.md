@@ -941,6 +941,23 @@ and nothing is written there.
   - `--json` prints `{"rows", "failed", "notes"}`; each row's values are
     typed objects (`{"status": "known", "value": …}`, `{"status":
     "unknown"}`, …), so a client never parses `?` or `approved, stale`.
+  - For an SLFO pull request, each row's `composition` names the products
+    composing each binary, read from the published document's
+    `install.targets`: `{"status": "known", "binaries": {"<binary>":
+    [{"product", "version", "archs"}]}, "not_composed": {"status":
+    "unknown"}}`. TeReGen does not serve the built set yet, so the binaries
+    no product composes are unknown and `binaries` may not be all of the
+    update's. The text adds one `composed: <update>: <products>` line per row
+    (`SLES-SAP 16.0 only` for one product, `(not every binary on each)` when
+    the binaries' products differ; `no install targets in the document` when
+    it lists none). The document counts only when its `update.origin.commit`
+    is the pull request head, whatever TeReGen's template status says.
+    Without a document, with one TeReGen flags stale or generated from
+    another commit, or when the commit or the head cannot be read, it is
+    `{"status": "unknown", "reason"}` (`composed: <update>: unknown:
+    <reason>`), never "composed nowhere"; another commit leaves the row
+    unfailed, as the `template` column already says `stale`. A maintenance or
+    PI update is `not_applicable` and prints no line.
 
 - `coverage` (read-only) answers, per declared test-platform slot of each
   loaded report (a platform in `install.test_platforms` and one of its archs),
@@ -976,6 +993,12 @@ and nothing is written there.
   the URL names another pull number the reason says so (`its pull request
   URL names another pull request, …`). A Product Increment has no incident
   and is always `unknown`.
+  - `list_metadata` then shows `Composed`, the products composing the loaded
+    SLFO update's binaries as `review_state` summarises them, from the
+    template as it was loaded (a push since is not seen until it is loaded
+    again): `unknown (<reason>)` without a document or when the load
+    proceeded on a stale one, `n/a` for a maintenance or PI update;
+    `--json` carries it as the first `metadata` row.
   - `list_metadata` puts `Embargoed` first and reads the dashboard once per
     template; a failed read shows `unknown (<reason>)` and the call still
     succeeds. `list_metadata --json` prints `{"rrid", "embargoed",
@@ -1030,8 +1053,9 @@ and nothing is written there.
   "untracked_kernel", "notes", "truncation"?}` (`untracked` is an object with
   its `status`, counts, `rows` and `dropped`; `untracked_kernel` is the same
   for the kernel queue, `not_read` while its key is unset); each row's `live` object carries `standing`, `owner`,
-  `gate`, `since`, `created` and `template` as the row shows them (unknown is
-  `null`) and the typed read under `review`. It fails the same way. Without
+  `gate`, `since`, `created`, `template` and `composed` (`review_state`'s
+  composition summary) as the row shows them (unknown is `null`) and the
+  typed read under `review`. It fails the same way. Without
   `live` the tool's output and cost are unchanged. The tool is still
   advertised `read_only: false`; `live` adds only reads.
   - Together with `embargoed` (or `field: ["Embargoed"]`) the embargo filter
