@@ -145,7 +145,8 @@ fn slmicro(force: bool) -> ActionCommands {
         .with_mode(SubstMode::Safe)
 }
 
-/// yum downgrade.
+/// yum downgrade. It has no version probe, so the flow fails its hosts
+/// instead of sending this.
 fn yum() -> ActionCommands {
     ActionCommands::command_only(YUM_CMD).with_mode(SubstMode::Safe)
 }
