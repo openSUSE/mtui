@@ -387,17 +387,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_transport_failure_is_unknown() {
-        let port = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap().port()
-        };
-        let got = client_at(format!("http://127.0.0.1:{port}/api"))
+        let refused = std::net::TcpStream::connect("127.0.0.1:1").expect_err("nothing listens");
+        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+        let got = client_at("http://127.0.0.1:1/api".to_owned())
             .embargo(&rrid(MAINT), UpdateSource::Obs, None, &[])
             .await;
-        assert!(
-            matches!(got, Embargo::Unknown(EmbargoUnknown::Unreadable(_))),
-            "{got:?}"
-        );
+        let Embargo::Unknown(EmbargoUnknown::Unreadable(reason)) = &got else {
+            panic!("{got:?}");
+        };
+        // The wording is the system's own, so compare with a refusal it gave.
+        assert!(reason.ends_with(&refused.to_string()), "{reason}");
     }
 
     #[tokio::test]
