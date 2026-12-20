@@ -647,6 +647,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_line_whose_user_reads_as_ours_only_once_cleaned_is_not_renewed() {
+        let conn = held("h1");
+        let k = keeper();
+        assert_eq!(k.register(&conn, 1, op_reg()).await, Leasable::Yes);
+        conn.clone()
+            .sftp_write(
+                Path::new(TARGET_LOCK_PATH),
+                format!("1:test\u{200b}user:1:lease={ME}").as_bytes(),
+                false,
+            )
+            .await
+            .unwrap();
+        conn.set_host_time(NOW + 180);
+
+        let events = capture_events(k.renew_all()).await;
+
+        assert!(events.contains("hold lost"), "{events}");
+        assert!(!k.is_registered("h1", 1));
+        assert_ne!(conn.mtime_of(TARGET_LOCK_PATH), Some(NOW + 180), "renewed");
+    }
+
+    #[tokio::test]
     async fn a_missing_lockfile_keeps_its_registration() {
         let conn = held("h1");
         let k = keeper();

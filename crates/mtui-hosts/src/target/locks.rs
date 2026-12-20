@@ -2318,6 +2318,39 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_hostile_long_comment_is_created_on_the_host_as_given() {
+        use mtui_types::fixtures::hostile_inline;
+        let comment = format!("{}{}", hostile_inline(300), "x".repeat(50));
+        let conn = MockConnection::new("h1");
+        let handle = conn.clone();
+        let mut lock = tl(conn, FakeClock::new(now()));
+
+        lock.lock(&comment).await.unwrap();
+
+        assert_eq!(
+            String::from_utf8(handle.file_contents(TARGET_LOCK_PATH).unwrap()).unwrap(),
+            format!("{}:testuser:{}:{comment}", now(), std::process::id())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hostile_long_comment_is_restamped_on_the_host_as_given() {
+        use mtui_types::fixtures::hostile_inline;
+        let comment = format!("{}{}", hostile_inline(300), "x".repeat(50));
+        let conn = MockConnection::new("h1");
+        let handle = conn.clone();
+        let mut lock = tl(conn, FakeClock::new(now()));
+        lock.lock("first").await.unwrap();
+
+        lock.lock(&comment).await.unwrap();
+
+        assert_eq!(
+            String::from_utf8(handle.file_contents(TARGET_LOCK_PATH).unwrap()).unwrap(),
+            format!("{}:testuser:{}:{comment}", now(), std::process::id())
+        );
+    }
+
     #[test]
     fn roundtrip_preserves_fields() {
         let original = RemoteLock {
@@ -4851,6 +4884,30 @@ mod lease_tests {
     }
 
     #[tokio::test]
+    async fn reap_if_stale_keeps_an_expired_lease_whose_user_reads_as_ours_only_once_cleaned() {
+        let line = format!("{}:test\u{200b}user:4242:lease=dead01", NOW - 100);
+        let conn = host_with(TARGET_LOCK_PATH, &line, NOW - 901);
+        let handle = conn.clone();
+        let mut lock = op(conn);
+
+        assert!(!lock.reap_if_stale().await.unwrap());
+
+        assert_eq!(contents(&handle, TARGET_LOCK_PATH).unwrap(), line);
+    }
+
+    #[tokio::test]
+    async fn reap_expired_mine_keeps_an_expired_lease_whose_user_reads_as_ours_only_once_cleaned() {
+        let line = format!("{}:test\u{200b}user:4242:lease=dead01", NOW - 100);
+        let conn = host_with(TARGET_LOCK_PATH, &line, NOW - 901);
+        let handle = conn.clone();
+        let mut lock = op(conn);
+
+        assert_eq!(lock.reap_expired_mine().await.unwrap(), None);
+
+        assert_eq!(contents(&handle, TARGET_LOCK_PATH).unwrap(), line);
+    }
+
+    #[tokio::test]
     async fn this_process_never_reaps_its_own_lapsed_lease() {
         let line = format!("{}:testuser:4242:lease={ME}", NOW - 100);
         let conn = host_with(TARGET_LOCK_PATH, &line, NOW - 5000);
@@ -5289,6 +5346,24 @@ mod lease_tests {
             contents(&handle, TARGET_LOCK_PATH).unwrap(),
             format!("{NOW}:testuser:{}:reservation lease={ME}", pid()),
             "an operation re-lock keeps the reservation"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hostile_long_comment_is_written_unleased_as_given() {
+        use mtui_types::fixtures::hostile_inline;
+        let comment = format!("{}{}", hostile_inline(300), "x".repeat(50));
+        let conn = MockConnection::new("h1")
+            .with_host_time(NOW)
+            .with_failing_touch();
+        let handle = conn.clone();
+        let mut lock = op(conn);
+
+        lock.lock(&comment).await.unwrap();
+
+        assert_eq!(
+            contents(&handle, TARGET_LOCK_PATH).unwrap(),
+            format!("{NOW}:testuser:{}:{comment}", pid())
         );
     }
 

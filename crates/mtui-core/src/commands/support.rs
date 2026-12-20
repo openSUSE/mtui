@@ -2989,6 +2989,24 @@ mod tests {
     }
 
     #[test]
+    fn earlier_update_notices_judge_a_claim_by_its_user_and_rrid_as_read() {
+        use mtui_hosts::LeaseState::Live;
+        let rrid = "SUSE:Maintenance:1:1";
+        let updates = [earlier(rrid, "alice", 1_765_000_000)];
+        for (case, user, comment) in [
+            ("user", "al\u{200b}ice", rrid.to_owned()),
+            ("rrid", "alice", format!("{rrid}\u{200b}")),
+        ] {
+            let row = claim(user, &comment, Some(Live), Some(300));
+            assert_eq!(
+                earlier_update_notices("h1", &updates, "SUSE:Maintenance:9:9", Some(&row)),
+                [format!("{UPDATE_HEAD}; {NO_CLAIM}")],
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
     fn earlier_update_notices_judge_a_prepare_by_its_pool_claim() {
         let mut prepare = earlier("SUSE:Maintenance:1:1", "alice", 1_765_000_000);
         prepare.kind = mtui_hosts::EarlierKind::Prepare;
