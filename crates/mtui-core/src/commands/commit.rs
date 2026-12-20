@@ -107,13 +107,12 @@ impl Command for Commit {
         revision_gate(session, args, "nothing was uploaded")?;
         let fans_out = resolve_templates(self, self.invocation_scope(args)?, session, args)
             .is_ok_and(|resolved| resolved.len() > 1);
-        let dirty = session.metadata().base().document_dirty;
-        if fans_out && untouched_minimal(session) && !dirty && !has_artifacts(session) {
+        if fans_out && untouched_minimal(session) && !has_artifacts(session) {
             let line = with_minimal_report(
                 session,
                 "skipped: the loaded copy holds no tester content and there is no artifact to \
-                 upload, and an upload stops TeReGen replacing a minimal report with the full \
-                 one; a `commit` of this template alone uploads it",
+                 upload, and an upload that changes it stops TeReGen replacing a minimal report \
+                 with the full one; a `commit` of this template alone uploads it",
             );
             session.display.println(&line);
             return Ok(());
@@ -131,8 +130,9 @@ impl Command for Commit {
     }
 }
 
-/// Whether `commit` would send an artifact; an unreadable directory counts as one.
-fn has_artifacts(session: &Session) -> bool {
+/// Whether `commit` would send an artifact; an unreadable directory counts as
+/// one, so the upload reports why.
+pub(crate) fn has_artifacts(session: &Session) -> bool {
     let Ok(wd) = session.metadata().base().report_wd() else {
         return true;
     };
@@ -407,7 +407,7 @@ pub(crate) async fn upload_and_report(
     for line in mirror::report_lines(&mirror, report.etag.as_deref()) {
         session.display.println(&line);
     }
-    // An unchanged document keeps its ETag, and TeReGen may still replace it.
+    // An unchanged document keeps its ETag, and TeReGen still replaces it.
     if total > failed || report.etag != loaded_etag {
         note_minimal_upload(session);
     }
@@ -835,9 +835,10 @@ mod tests {
 
     /// `commit --all-templates` leaves a minimal report alone that holds no
     /// tester content, no uncommitted edit and no artifact, and says why; a
-    /// `commit` of that template alone uploads it. Mutations caught: the skip
-    /// dropped or applied to a single commit, one of its conditions dropped, or
-    /// a report directory that cannot be read taken for one with no artifact.
+    /// `commit` of that template alone uploads it; a pending saved copy is
+    /// refused as on any report. Mutations caught: the skip dropped or applied
+    /// to a single commit, one of its conditions dropped, or a report
+    /// directory that cannot be read taken for one with no artifact.
     #[tokio::test]
     #[serial_test::serial(osc_config_env)]
     async fn a_fan_out_commit_skips_an_untouched_minimal_report() {
@@ -846,6 +847,7 @@ mod tests {
         for (case, fan_out, edit, skipped) in [
             ("untouched", true, "", true),
             ("commented", true, "comment", false),
+            ("pending", true, "pending", false),
             ("dirty", true, "dirty", false),
             ("artifact", true, "artifact", false),
             ("no directory", true, "no directory", false),
@@ -869,6 +871,13 @@ mod tests {
                     base.document.as_mut().unwrap().comment = Req(Some("fine".to_owned()));
                 }
                 "dirty" => base.document_dirty = true,
+                "pending" => {
+                    base.document_dirty = true;
+                    base.pending_uncommitted = Some(mtui_testreport::PendingEdits {
+                        path: "/nowhere/document.uncommitted.json".into(),
+                        saved: Err("unread".to_owned()),
+                    });
+                }
                 "artifact" => {
                     std::fs::create_dir_all(tmp.path().join("results")).unwrap();
                     std::fs::write(tmp.path().join("results/h1.log"), b"log").unwrap();
@@ -921,17 +930,29 @@ mod tests {
                 .unwrap();
             let res = Commit.run(&mut session, &args).await;
 
-            let unreadable = matches!(case, "no directory" | "bad artifact");
+            let unreadable = matches!(case, "no directory" | "bad artifact" | "pending");
             assert_eq!(res.is_err(), unreadable, "{case}: {res:?}");
+            if case == "pending" {
+                assert_eq!(
+                    res.as_ref().unwrap_err().to_string(),
+                    format!(
+                        "fan-out failed on {id} ({id}: uploading to teregen failed: uncommitted \
+                         edits saved by an earlier run are waiting at \
+                         /nowhere/document.uncommitted.json; load_template with \
+                         --restore-uncommitted or --discard-authored first)"
+                    )
+                );
+            }
             let out = buf.contents();
             let skips: Vec<&str> = out.lines().filter(|l| l.starts_with("skipped")).collect();
             let wanted: Vec<String> = skipped
                 .then(|| {
                     format!(
                         "skipped: the loaded copy holds no tester content and there is no \
-                         artifact to upload, and an upload stops TeReGen replacing a minimal \
-                         report with the full one; a `commit` of this template alone uploads \
-                         it ({id} is a minimal report: no product composes this update, so \
+                         artifact to upload, and an upload that changes it stops TeReGen replacing \
+                         a minimal report with the full one; a `commit` of this template \
+                         alone uploads it ({id} is a minimal report: no product composes this \
+                         update, so \
                          there is nothing to install)"
                     )
                 })

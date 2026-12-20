@@ -330,7 +330,7 @@ pub fn note_minimal_report(session: &mut Session) {
         .unwrap_or_default();
     session.display.println(&format!(
         "note: {}; TeReGen{searched} replaces this report with the full one if a product \
-         composes the update, unless something was uploaded to it",
+         composes the update, unless an upload changed it",
         minimal.why
     ));
 }
@@ -345,22 +345,36 @@ pub(crate) fn untouched_minimal_guard(
     let Some(minimal) = minimal_report(session) else {
         return Ok(());
     };
-    if !untouched_minimal(session) {
+    let meta = session.metadata();
+    let document = meta.base().document.as_ref();
+    if document.is_none_or(|doc| doc.has_tester_content()) {
         return Ok(());
     }
+    // First: the loaded copy is the server's while a saved copy is pending.
+    pending_edits_guard(session, &meta.id())?;
+    let (holds, way) = if untouched_minimal(session) {
+        (
+            "no tester content yet",
+            ", or reload the template if it was committed elsewhere",
+        )
+    } else {
+        ("uncommitted edits but no tester content", "")
+    };
     Err(CommandError::Other(format!(
-        "{verb} refused: {}, and the loaded copy holds no tester content yet; recording \
-         {what} would upload it, and TeReGen replaces a minimal report with the full one only \
-         until something is uploaded to it. Set the verdict and `commit` first, or reload the \
-         template if it was committed elsewhere",
+        "{verb} refused: {}, and the loaded copy holds {holds}; recording {what} would upload \
+         it, and TeReGen replaces a minimal report with the full one only until an upload \
+         changes it. Set the verdict and `commit` first{way}",
         minimal.why
     )))
 }
 
-/// Whether the loaded report is a minimal one that holds no tester content.
+/// Whether the loaded report is a minimal one with no tester content and no
+/// uncommitted edit.
 pub(crate) fn untouched_minimal(session: &Session) -> bool {
-    let document = session.metadata().base().document.as_ref();
-    document.is_some_and(|doc| doc.install.no_targets.is_some() && !doc.has_tester_content())
+    let base = session.metadata().base();
+    !base.document_dirty
+        && (base.document.as_ref())
+            .is_some_and(|doc| doc.install.no_targets.is_some() && !doc.has_tester_content())
 }
 
 /// Prints, after an upload TeReGen stored, that a minimal report stays one.
@@ -376,10 +390,17 @@ pub(crate) fn note_minimal_upload(session: &mut Session) {
     let edited = doc.verdict.is_some()
         || !doc.people.testers.is_empty()
         || doc.issues.values().any(|issue| issue.new == Some(true));
-    let way = if edited {
+    let base = meta.base();
+    let pending = base.pending_uncommitted.is_some();
+    // A pending copy is dirty but the server's; any other dirty one leaves TeReGen's unknown.
+    let way = if base.document_dirty && !pending {
+        "`regenerate --force --discard-authored` asks for the full report and discards what \
+         this one holds, but TeReGen refuses it if its copy already holds a verdict, a tester \
+         or a tester-filed issue"
+    } else if edited {
         "TeReGen refuses `regenerate` once its copy holds a verdict, a tester or a \
          tester-filed issue"
-    } else if doc.has_tester_content() || meta.base().document_dirty {
+    } else if pending || doc.has_tester_content() {
         "`regenerate --force --discard-authored` asks for the full report and discards what \
          this one holds"
     } else {

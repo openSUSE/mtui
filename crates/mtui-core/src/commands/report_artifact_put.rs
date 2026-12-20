@@ -1186,12 +1186,19 @@ mod tests {
                                report and discards what this one holds";
         const EDITED: &str = "TeReGen refuses `regenerate` once its copy holds a verdict, a \
                               tester or a tester-filed issue";
+        const EITHER: &str = "`regenerate --force --discard-authored` asks for the full \
+                              report and discards what this one holds, but TeReGen refuses it \
+                              if its copy already holds a verdict, a tester or a tester-filed \
+                              issue";
         for (case, ending) in [
             ("untouched", ASK),
             ("tester", EDITED),
             ("filed issue", EDITED),
             ("comment", DISCARD),
-            ("dirty", DISCARD),
+            ("dirty", EITHER),
+            ("dirty verdict", EITHER),
+            ("pending", DISCARD),
+            ("pending verdict", EDITED),
             ("copy lost", ASK),
         ] {
             let server = MockServer::start().await;
@@ -1216,8 +1223,19 @@ mod tests {
                 "comment" => {
                     doc.comment = mtui_types::report_document::Req(Some("fine".to_owned()));
                 }
-                "dirty" => base.document_dirty = true,
                 _ => {}
+            }
+            if case.ends_with("verdict") {
+                doc.verdict = mtui_types::report_document::Req(Some(
+                    mtui_types::report_document::Verdict::Passed,
+                ));
+            }
+            base.document_dirty = case.starts_with("dirty") || case.starts_with("pending");
+            if case.starts_with("pending") {
+                base.pending_uncommitted = Some(mtui_testreport::PendingEdits {
+                    path: "/nowhere/document.uncommitted.json".into(),
+                    saved: Err("unread".to_owned()),
+                });
             }
             Mock::given(method("PUT"))
                 .and(wpath(format!("/reports/{id}/artifacts/{STORED}")))

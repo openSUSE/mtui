@@ -618,8 +618,40 @@ pub(crate) mod testkit {
                 "{verb} refused: {id} is a minimal report: no product composes this update, so \
                  there is nothing to install, and the loaded copy holds no tester content yet; \
                  recording {what} would upload it, and TeReGen replaces a minimal report with \
-                 the full one only until something is uploaded to it. Set the verdict and \
-                 `commit` first, or reload the template if it was committed elsewhere"
+                 the full one only until an upload changes it. Set the verdict and `commit` \
+                 first, or reload the template if it was committed elsewhere"
+            )
+        }
+
+        /// Leaves the loaded minimal report with edits no `commit` sent, as a
+        /// pending saved copy or as a dirty document, and gives the refusal
+        /// of recording `what` onto it.
+        pub(crate) fn hold_unsent_edits(
+            session: &mut Session,
+            pending: bool,
+            verb: &str,
+            what: &str,
+        ) -> String {
+            let id = session.metadata().id();
+            let base = session.metadata_mut().base_mut();
+            base.document_dirty = true;
+            if pending {
+                base.pending_uncommitted = Some(mtui_testreport::PendingEdits {
+                    path: "/nowhere/document.uncommitted.json".into(),
+                    saved: Err("unread".to_owned()),
+                });
+                return format!(
+                    "{id} holds uncommitted edits an earlier run saved at \
+                     /nowhere/document.uncommitted.json; load_template --restore-uncommitted \
+                     restores them, --discard-authored deletes them"
+                );
+            }
+            format!(
+                "{verb} refused: {id} is a minimal report: no product composes this update, so \
+                 there is nothing to install, and the loaded copy holds uncommitted edits but \
+                 no tester content; recording {what} would upload it, and TeReGen replaces a \
+                 minimal report with the full one only until an upload changes it. Set the \
+                 verdict and `commit` first"
             )
         }
 

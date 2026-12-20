@@ -907,40 +907,48 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   template that has no host like any other host-less one, without giving the
   reason.
 - mtui uploads to a minimal report (`install.no_targets`) only when the
-  tester asked, because TeReGen replaces it with the full report once a
-  product composes the update only until something is uploaded to it. While
-  the loaded copy holds no tester content, `approve -r`, `approve
+  tester asked. Once a product composes the update, TeReGen replaces a
+  minimal report with the full one, but only until an upload changes it.
+  While the loaded copy holds no tester content, `approve -r`, `approve
   --override`, `reject --reviewer` and `request_review` refuse before any
-  request, Slack post or edit: `<command> refused: <RRID> is a minimal
+  request, Slack post or edit: ``<command> refused: <RRID> is a minimal
   report: no product composes this update, so there is nothing to install,
   and the loaded copy holds no tester content yet; recording <the
   reviewer|the override|the request> would upload it, and TeReGen replaces a
-  minimal report with the full one only until something is uploaded to it.
-  Set the verdict and `commit` first, or reload the template if it was
-  committed elsewhere`. A verdict
-  written locally and not yet committed counts as content. `commit
-  --all-templates` over several templates skips a minimal one whose loaded
-  copy holds no tester content, no uncommitted edit and no artifact to
-  upload, with `skipped: the loaded copy holds no tester content and there
-  is no artifact to upload, and an upload stops TeReGen replacing a minimal
-  report with the full one; a `commit` of this template alone uploads it
-  (<RRID> is a minimal report: …)`; a `commit` of one template uploads as
-  before. MCP `report_statistics_sync` reports a minimal template whose
-  TeReGen copy holds no tester content, with statistics to send, as
-  `skipped: a minimal report with no tester content yet, which an upload
-  stops TeReGen replacing with the full report; the
-  statistics go with the next `commit` of this report, do not commit for
-  them alone` and writes the others. Every upload that stored an artifact or
-  a changed document on a minimal report (`commit`, `report_artifact_put`,
-  and the records of `approve`, `reject` and `request_review`) prints `note:
-  <RRID> is a minimal report that was written to, so TeReGen keeps it and
-  will not replace it with the full report when a product composes the
-  update; `regenerate --force` asks for the full report`. The note ends
-  instead in `` `regenerate --force --discard-authored` asks for the full
-  report and discards what this one holds`` when the report holds other
-  tester content or uncommitted edits, and in `TeReGen refuses `regenerate`
-  once its copy holds a verdict, a tester or a tester-filed issue` when it
-  holds one of those.
+  minimal report with the full one only until an upload changes it. Set the
+  verdict and `commit` first, or reload the template if it was committed
+  elsewhere``. With uncommitted edits that hold no tester content the text reads `holds
+  uncommitted edits but no tester content` and ends at ``Set the verdict and
+  `commit` first``; while a saved copy is pending, the refusal is the
+  saved-copy one (`… load_template --restore-uncommitted restores them,
+  --discard-authored deletes them`). A verdict written locally and not yet
+  committed counts as content. `commit --all-templates` over several
+  templates skips a minimal one whose loaded copy holds no tester content,
+  no uncommitted edit and no artifact to upload, with ``skipped: the loaded
+  copy holds no tester content and there is no artifact to upload, and an
+  upload that changes it stops TeReGen replacing a minimal report with the
+  full one; a `commit` of this template alone uploads it (<RRID> is a
+  minimal report: …)``; a `commit` of one template uploads as before. MCP
+  `report_statistics_sync` reports a minimal template whose TeReGen copy
+  holds no tester content, with statistics to send, as ``skipped: a minimal
+  report with no tester content yet, which this write would stop TeReGen
+  replacing with the full report; the statistics go with the next `commit`
+  of this report, do not commit for them alone`` and writes the others.
+  Every upload that stored an artifact or a changed document on a minimal
+  report (`commit`, `report_artifact_put`, and the records of `approve`,
+  `reject` and `request_review`) prints ``note: <RRID> is a minimal report
+  that was written to, so TeReGen keeps it and will not replace it with the
+  full report when a product composes the update; `regenerate --force` asks
+  for the full report``. The note ends instead in `` `regenerate --force
+  --discard-authored` asks for the full report and discards what this one
+  holds `` when the loaded copy holds no verdict, tester or tester-filed
+  issue but has other tester content or a pending saved copy, and in
+  ``TeReGen refuses `regenerate` once its copy holds a verdict, a tester
+  or a tester-filed issue`` when it holds one of those three. With
+  uncommitted edits and no saved copy pending mtui cannot tell whether
+  TeReGen's copy holds one, so the `--discard-authored` ending goes on
+  `, but TeReGen refuses it if its copy already holds a verdict, a tester
+  or a tester-filed issue`.
   **MCP schema note:** the description of `report_statistics_sync` names
   the skip; no schema changes.
 - `report_check` no longer reports a missing `/testing/install` on a minimal

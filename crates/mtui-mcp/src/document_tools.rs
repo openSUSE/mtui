@@ -624,8 +624,8 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
              each template: `stored`, `nothing to send` (also when TeReGen's copy already \
              holds it, which is not written again), or why it was refused; a refused \
              template keeps its copy. A minimal report (`install.no_targets`) whose TeReGen \
-             copy holds no tester content is `skipped: ...`: a write stops TeReGen replacing it \
-             with the full report. Its statistics go with the report's next `commit`; do not \
+             copy holds no tester content is `skipped: ...`: the write would stop TeReGen \
+             replacing it with the full report. Its statistics go with the report's next `commit`; do not \
              `commit` for them alone. `not_served` names the templates whose schema was not \
              confirmed to serve the section; nothing is uploaded for them. A cancel stops the \
              call before the next template; one already being written is finished. Refused when no report is \

@@ -1701,9 +1701,9 @@ mod tests {
         use crate::commands::testkit::NoOscrc;
         use crate::commands::testkit::teregen::{
             CancelWhileReading, EchoDocument, decided_document_json, document_json, document_reads,
-            load_minimal_report, mount_auth_success, mount_report, set_bare_report_wd, stored,
-            teregen_answering, unknown_verdict_document_json, untouched_minimal_refusal,
-            write_oscrc, writes,
+            hold_unsent_edits, load_minimal_report, mount_auth_success, mount_report,
+            set_bare_report_wd, stored, teregen_answering, unknown_verdict_document_json,
+            untouched_minimal_refusal, write_oscrc, writes,
         };
 
         const ID: &str = "SUSE:SLFO:1.2:5";
@@ -1824,12 +1824,16 @@ mod tests {
 
         /// `reject --reviewer` on a minimal report nobody wrote to is refused
         /// before any request; with a verdict written locally the reviewer is
-        /// recorded with it. Mutations caught: the guard removed, which
-        /// uploads, or refusing every minimal report.
+        /// recorded with it. A pending saved copy is refused as that, and
+        /// uncommitted edits with no tester content are named. Mutations
+        /// caught: the guard removed, which uploads; refusing every minimal
+        /// report; the saved-copy check dropped; a dirty report taken for an
+        /// untouched one, or let through.
         #[tokio::test]
         #[serial_test::serial(osc_config_env)]
         async fn reviewer_is_not_recorded_on_an_untouched_minimal_report() {
-            for touched in [false, true] {
+            for state in ["untouched", "dirty", "pending", "touched"] {
+                let touched = state == "touched";
                 let gitea = MockServer::start().await;
                 let teregen = teregen_expecting(u64::from(touched)).await;
                 let dir = tempfile::tempdir().unwrap();
@@ -1840,6 +1844,13 @@ mod tests {
                         doc["comment"] = "broken".into();
                     }
                 });
+                let wanted = match state {
+                    "dirty" | "pending" => {
+                        let pending = state == "pending";
+                        hold_unsent_edits(&mut session, pending, "reject", "the reviewer")
+                    }
+                    _ => untouched_minimal_refusal(ID, "reject", "the reviewer"),
+                };
                 let args = matches(&Reject, &["-r", "regression", "--reviewer", "alice"]);
 
                 let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
@@ -1849,10 +1860,7 @@ mod tests {
                     result.unwrap();
                     assert_eq!(posts(&gitea.received_requests().await.unwrap()), 1);
                 } else {
-                    assert_eq!(
-                        result.unwrap_err().to_string(),
-                        untouched_minimal_refusal(ID, "reject", "the reviewer")
-                    );
+                    assert_eq!(result.unwrap_err().to_string(), wanted, "{state}");
                     assert!(gitea.received_requests().await.unwrap().is_empty());
                     assert!(teregen.received_requests().await.unwrap().is_empty());
                     assert_eq!(session.metadata().base().reviewer, "");

@@ -1016,8 +1016,8 @@ async fn sync_skips_a_minimal_copy_with_no_tester_content() {
             assert!(matches!(err, SyncError::Minimal), "{name}: {err:?}");
             assert_eq!(
                 err.to_string(),
-                "skipped: a minimal report with no tester content yet, which an upload stops \
-                 TeReGen replacing with the full report; the statistics go with the next \
+                "skipped: a minimal report with no tester content yet, which this write would \
+                 stop TeReGen replacing with the full report; the statistics go with the next \
                  `commit` of this report, do not commit for them alone"
             );
             assert_eq!(puts, 0, "{name}");

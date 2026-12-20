@@ -1120,7 +1120,7 @@ mod tests {
                  searched \
                  https://download.suse.de/ibs/SUSE:/SLFO:/1.2:/PullRequest:/7819:/SLES/product/repo \
                  and replaces this report with the full one if a product composes the update, \
-                 unless something was uploaded to it\n"
+                 unless an upload changed it\n"
             )
         );
     }
