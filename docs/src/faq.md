@@ -582,9 +582,11 @@ someone else. `--live` reads each shown row (after `--limit`/`--offset`) the
 way `review_state` does — the Gitea or OBS gate plus the template status per
 row, four rows at a time — and adds its `owner`, `gate`, `since`, `created`,
 `template` and `composed` (the products composing an SLFO update's binaries,
-`n/a` for a maintenance or PI one; it names only the binaries some product
-composes, as a `note:` line under the listing says, and ignores
-architectures). A missing template reads `missing (<code>): <error>` when
+`n/a` for a maintenance or PI one; it ignores architectures, ends
+`(<n> built binaries not composed)` when the report names binaries no product
+composes, a minimal report's cell included, or `(every built binary composed)`
+when it names none; a known cell with neither is a report that does not say which
+those are, as a `note:` line under the listing then says). A missing template reads `missing (<code>): <error>` when
 TeReGen gave a code for the failed generation job, such as `no_qa_rpms`;
 for that one `review_state` also names the repositories TeReGen searched.
 The rows are judged and listed like this:

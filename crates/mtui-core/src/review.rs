@@ -307,7 +307,8 @@ impl fmt::Display for Template {
 
 /// Said beside a known composition shown as text.
 pub(crate) const COMPOSED_NOTE: &str = "composed names only the binaries some product composes; \
-     binaries no product composes are not shown, because the built set is unknown";
+     where the report has no install.not_composed it does not say which built binaries no product \
+     composes";
 
 /// The binaries composed by one same list of products.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -326,9 +327,9 @@ pub enum Composition {
     Known {
         /// The binaries, grouped by the products composing them.
         groups: Vec<ComposedGroup>,
-        /// The built binaries no product composes; always unknown, as
-        /// `install.not_composed` is not read here, so `groups` may not hold
-        /// all of them.
+        /// The built binaries no product composes, by name, as the
+        /// document's `install.not_composed` lists them; unknown when it does
+        /// not say, and `groups` may then not hold all of them.
         not_composed: Field<Vec<String>>,
     },
     /// Could not be read.
@@ -369,7 +370,24 @@ impl Composition {
                     on,
                 })
                 .collect(),
-            not_composed: Field::Unknown,
+            not_composed: doc
+                .install
+                .not_composed
+                .as_ref()
+                .map_or(Field::Unknown, |names| {
+                    Field::Known(names.keys().map(|n| text(n)).collect())
+                }),
+        }
+    }
+
+    /// The names `install.not_composed` lists, when the document says.
+    pub(crate) fn not_composed(&self) -> Option<&[String]> {
+        match self {
+            Self::Known {
+                not_composed: Field::Known(names),
+                ..
+            } => Some(names),
+            _ => None,
         }
     }
 
@@ -504,9 +522,12 @@ impl UpdateReview {
         }
     }
 
-    /// Whether [`COMPOSED_NOTE`] applies: a minimal report has no binary to hide.
+    /// Whether [`COMPOSED_NOTE`] applies: a minimal report has no binary to
+    /// hide, and a known `not_composed` hides none.
     pub(crate) fn may_hide_binaries(&self) -> bool {
-        matches!(self.composition, Composition::Known { .. }) && self.nothing_to_install.is_none()
+        matches!(self.composition, Composition::Known { .. })
+            && self.composition.not_composed().is_none()
+            && self.nothing_to_install.is_none()
     }
 
     pub(crate) fn fail(&mut self, source: Source, reason: &str) {
@@ -1235,6 +1256,33 @@ mod tests {
             Composition::of(&doc).to_string(),
             "SLES 16.0, SLES-SAP 16.0"
         );
+    }
+
+    /// Absent is unknown, never empty; names are cleaned like the others.
+    #[test]
+    fn not_composed_is_the_documents_names() {
+        let names = |of: Option<&[&str]>| {
+            let mut doc = trento();
+            doc.install.not_composed = of.map(|names| {
+                names
+                    .iter()
+                    .map(|n| ((*n).to_owned(), vec!["1-1.1.x86_64".to_owned()]))
+                    .collect()
+            });
+            match Composition::of(&doc) {
+                Composition::Known { not_composed, .. } => not_composed,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(names(None), Field::Unknown);
+        assert_eq!(names(Some(&[])), Field::Known(Vec::new()));
+        assert_eq!(
+            names(Some(&["b", "a\u{1b}[2J\u{2028}x\u{202e}"])),
+            Field::Known(vec!["a x".to_owned(), "b".to_owned()])
+        );
+        let eleven: Vec<String> = (0..11).map(|i| format!("bin{i:02}")).collect();
+        let refs: Vec<&str> = eleven.iter().map(String::as_str).collect();
+        assert_eq!(names(Some(&refs)), Field::Known(eleven));
     }
 
     fn status(

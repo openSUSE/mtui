@@ -974,16 +974,25 @@ and nothing is written there.
     composing each binary, read from the published document's
     `install.targets`: `{"status": "known", "groups": [{"binaries":
     ["<binary>"], "on": [{"product", "version", "archs"}]}], "not_composed":
-    {"status": "unknown"}}`. Binaries composed by the same products, versions
-    and architectures share one group, so each name and each product list is
-    sent once. `install.not_composed` is not read here yet, so the binaries
-    no product composes are unknown and `groups` may not hold all of the
-    update's. The text adds one `composed: <update>: <products>` line per row
+    {"status": "known", "value": ["<binary>"]}}`. Binaries composed by the
+    same products, versions and architectures share one group, so each name
+    and each product list is sent once. `not_composed` names the built
+    binaries the document's `install.not_composed` lists: those no product
+    repository of the update lists on any architecture, names only (the
+    versions and architectures built are in `report_section_read`). It is
+    `{"status": "known", "value": []}` when the document says there are none,
+    and `{"status": "unknown"}` when it does not say, as for an SLFO report
+    from before TeReGen served the key; then `groups` may not hold all of the
+    update's binaries. The
+    text adds one `composed: <update>: <products>` line per row
     (`SLES-SAP 16.0 only` for one product, `(not every binary on each)` when
     the binaries' products differ; `no install targets in the document` when
-    it lists none) and, when any row's composition is known and not a minimal
-    report's, one `note:` line
-    saying that only the binaries some product composes are named. The text
+    it lists none), followed, when `not_composed` is known, by `not composed:
+    <update>: <binaries>` (`none` when empty; ten names, then `, and <n>
+    more`; the JSON has them all), a minimal report's row included. When any
+    row's composition is known, not a minimal report's, and its
+    `not_composed` unknown, one `note:` line says that for such an update the
+    report does not say which built binaries no product composes. The text
     summary ignores architectures; the JSON has them. Product, version,
     architecture and binary name are sanitised like the row's other text.
     The document counts only when its `update.origin.commit`
@@ -1135,10 +1144,16 @@ and nothing is written there.
     again): `unknown (<reason>)` without a document or when the load
     proceeded on a stale one, `n/a` for a maintenance or PI update;
     `--json` carries it as the first `metadata` row. A known value ends
-    `(built set unknown: binaries no product composes are not shown)`,
-    except for a minimal report not loaded stale: that is `none (minimal
-    report with nothing to install: …)` as `review_state` words it, and
-    `--json` then also has `review_state`'s `nothing_to_install`.
+    `(not composed: <binaries>)` with the binaries the document's
+    `install.not_composed` lists (ten names, then `, and <n> more`),
+    `(every built binary is composed)` when it lists none, and
+    `(built set unknown: binaries no product composes are not shown)` when
+    the document does not say, except for a minimal report not loaded stale:
+    that is `none (minimal report with nothing to install: …)` as
+    `review_state` words it, followed by `(not composed: <binaries>)` when it
+    names any or `(every built binary is composed)` when it lists none, and
+    nothing when it does not say; `--json` then also has `review_state`'s
+    `nothing_to_install`.
   - `list_metadata` puts `Embargoed` first and reads the dashboard once per
     template; a failed read shows `unknown (<reason>)` and the call still
     succeeds. `list_metadata --json` prints `{"rrid", "embargoed",
@@ -1205,16 +1220,23 @@ and nothing is written there.
   `gate`, `since`, `created`, `template` and `composed` (`review_state`'s
   composition summary) as the row shows them (unknown is `null`) and the
   typed read under `review`, whose `composition` keeps its `status` (and
-  `reason`) but not its `groups`: ask `review_state` for those. A missing
+  `reason`) but not its `groups`, and whose known `not_composed` has a
+  `count` in place of its `value`: ask `review_state` for those. When the
+  document lists, in `install.not_composed`, binaries no product composes,
+  `composed` ends `(<n> built binaries not composed)` (`(1 built binary not
+  composed)` for one, `(every built binary composed)` when it lists none),
+  a minimal report's cell included; a known cell with neither is a report that
+  does not say. A missing
   template reads `missing (<code>): <first error line>` as in `review_state`,
   and `review.template` has its `code` but none of the lists beside it. For a
   minimal report at the pull request head `composed` is `none (minimal
   report with nothing to install: no product composes this update)`, or
   `TeReGen gave the reason "<reason>"` there, and `review` has
   `review_state`'s `nothing_to_install` with its `reason` alone: ask
-  `review_state` for the repositories. When any row's composition is known and not
-  a minimal report's, `notes` (a `note:` line in the text) says that
-  only the binaries some product composes are named. It fails the same way. Without
+  `review_state` for the repositories. When any row's composition is known,
+  not a minimal report's, and its `not_composed` unknown, `notes` (a `note:`
+  line in the text) says that for such an update the report does not say
+  which built binaries no product composes. It fails the same way. Without
   `live` the tool's output and cost are unchanged. The tool is still
   advertised `read_only: false`; `live` adds only reads.
   - Together with `embargoed` (or `field: ["Embargoed"]`) the embargo filter

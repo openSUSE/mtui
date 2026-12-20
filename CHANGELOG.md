@@ -10,6 +10,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `review_state`, `updates --live` and `list_metadata` name the built
+  binaries no product composes when the report document lists them in
+  `install.not_composed`: `review_state` adds a `not composed: <update>:
+  <binaries>` line under the row's `composed:` line (`none` when the list
+  is empty; ten names, then `, and <n> more`), a minimal report's included,
+  `updates --live` ends the `composed` cell `(<n> built binaries not
+  composed)` (`(1 built binary not composed)`, or `(every built binary
+  composed)` when the list is empty), a minimal report's included, and
+  `list_metadata` ends the `Composed` row `(not composed: <binaries>)` or
+  `(every built binary is composed)`, a minimal report's included. A report
+  without the key keeps the `(built set unknown: …)` suffix and the `note:`
+  line, which now says that such a report does not tell which those are. **MCP note:**
+  `review_state --json` gives `composition.not_composed` as `{"status":
+  "known", "value": [<binary>…]}` for a report that lists them, every name
+  included;
+  `updates --live --json` gives it a `count` instead of the names (#958).
 - `review_state` and `updates --live` show TeReGen's code for the failed
   generation job of a missing template: the template cell reads `missing
   (<code>): <error>`, and `--json` gives the `template` object a `code`
@@ -80,7 +96,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   unknown with the reason, as it is for a pull request URL, which prints
   `composed: <url>: unknown: ...`; maintenance and PI updates are `n/a` and
   print no `composed:` line. The binaries no product composes are not read
-  yet, so wherever a composition is known the text says that only the
+  unless the document lists them in `install.not_composed` (see above); where
+  a composition is known and that key is absent, the text says that only the
   binaries some product composes are named: a `note:` line in `review_state`
   and `updates --live` (for `updates --live` also in `notes` with `--json`),
   a suffix on the `Composed` row. The text summary ignores architectures.

@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 use futures::stream::{self, StreamExt};
 use mtui_datasources::sanitize_url;
+use mtui_types::sanitize::{QUOTE_LIMIT, one_line_list};
 use serde::Serialize;
 
 use crate::command::{Command, Scope};
@@ -83,8 +84,11 @@ impl Command for ReviewState {
              <repositories>\" if the document names any, when that document is at the pull request \
              head and carries install.no_targets and no install target, or \
              \"unknown: <reason>\" when no \
-             document at the pull request head could be read; a binary no product composes is \
-             not shown, because the built set is not read. A missing \
+             document at the pull request head could be read. A line \
+             \"not composed: <update>: <binaries>\" follows it when that document lists, in \
+             install.not_composed, the built binaries no product repository lists on any \
+             architecture (\"none\" when it lists none; ten names, then a count); \
+             without that list the report does not say which those are. A missing \
              template reads \"missing (<code>): <error>\" when TeReGen gave a code for the \
              failed generation job; for no_qa_rpms, none of the update's RPMs being in its QA \
              repositories, a line \"no_qa_rpms: <update>: ...\" follows that names the \
@@ -158,7 +162,10 @@ impl Command for ReviewState {
                     "print {\"rows\": [...], \"failed\": [...], \"notes\": [...]} instead of the \
                      table; still fails when a lookup failed. Each row's composition groups \
                      an SLFO update's binaries by the products (product, version, archs) \
-                     composing them. A row whose document at the pull request head carries \
+                     composing them, and its not_composed names the built binaries the \
+                     document lists in install.not_composed: known with every name, known \
+                     and empty when it lists none, unknown when it does not say. A row \
+                     whose document at the pull request head carries \
                      install.no_targets and no install target also has nothing_to_install \
                      {reason, searched, searched_omitted?}. A missing template has code when \
                      TeReGen gave one and, for no_qa_rpms, searched (with searched_omitted?), \
@@ -570,6 +577,13 @@ fn render_table(
                     .map_or_else(|| known.to_string(), |nothing| nothing.composed(true))
             )),
         }
+        if let Some(names) = review.composition.not_composed() {
+            let names = match names {
+                [] => "none".to_owned(),
+                names => one_line_list(names, QUOTE_LIMIT),
+            };
+            out.push(format!("not composed: {}: {names}", review.update));
+        }
     }
     if reviews.iter().any(UpdateReview::may_hide_binaries) {
         out.push(format!("note: {COMPOSED_NOTE}"));
@@ -864,8 +878,9 @@ mod tests {
         assert_eq!(
             text.lines().nth(at + 1),
             Some(
-                "note: composed names only the binaries some product composes; binaries no \
-                 product composes are not shown, because the built set is unknown"
+                "note: composed names only the binaries some product composes; where the \
+                 report has no install.not_composed it does not say which built binaries no \
+                 product composes"
             ),
             "{text}"
         );
@@ -2038,6 +2053,111 @@ mod tests {
             notes: Vec::new(),
         };
         assert_eq!(since_cell(&review), "2026-09-02T07:25:47");
+    }
+
+    fn known_with(update: &str, not_composed: Field<Vec<String>>) -> UpdateReview {
+        let mut review = UpdateReview::new(update.to_owned());
+        review.composition = Composition::Known {
+            groups: Vec::new(),
+            not_composed,
+        };
+        review
+    }
+
+    /// Each known `not_composed` follows its own `composed:` line, cut at ten
+    /// names in the text only; the note stays for the row the report does
+    /// not tell about.
+    #[test]
+    fn not_composed_follows_its_row_and_only_an_unknown_one_keeps_the_note() {
+        let eleven: Vec<String> = (0..11).map(|i| format!("bin{i:02}")).collect();
+        let rows = [
+            known_with("A", Field::Known(eleven.clone())),
+            known_with("B", Field::Known(Vec::new())),
+            known_with("C", Field::Unknown),
+        ];
+        let lines = render_table(&rows, &[None; 3], &[], &[], &[]);
+        let ten = eleven[..10].join(", ");
+        assert_eq!(
+            lines[4..],
+            [
+                "composed: A: no install targets in the document".to_owned(),
+                format!("not composed: A: {ten}, and 1 more"),
+                "composed: B: no install targets in the document".to_owned(),
+                "not composed: B: none".to_owned(),
+                "composed: C: no install targets in the document".to_owned(),
+                format!("note: {COMPOSED_NOTE}"),
+            ],
+            "{lines:?}"
+        );
+        let json = serde_json::to_value(&rows[0]).unwrap();
+        assert_eq!(
+            json["composition"]["not_composed"],
+            json!({"status": "known", "value": eleven})
+        );
+
+        let lines = render_table(&rows[..2], &[None; 2], &[], &[], &[]);
+        assert!(!lines.iter().any(|l| l.starts_with("note:")), "{lines:?}");
+    }
+
+    /// A minimal report names what it built, under its own `composed:` line.
+    #[test]
+    fn a_minimal_reports_not_composed_line_is_printed_too() {
+        let mut review = known_with("M", Field::Known(vec!["a".to_owned()]));
+        review.nothing_to_install = Some(
+            crate::commands::support::NothingToInstall::of(
+                &mtui_types::fixtures::slfo_minimal().parse().unwrap(),
+            )
+            .unwrap(),
+        );
+        let lines = render_table(&[review], &[None], &[], &[], &[]);
+        assert!(
+            lines[2].starts_with("composed: M: none (minimal report"),
+            "{lines:?}"
+        );
+        assert_eq!(lines[3..], ["not composed: M: a".to_owned()], "{lines:?}");
+    }
+
+    /// The names come from a document at the pull request head, cleaned; a
+    /// document on another commit shows none of them.
+    #[tokio::test]
+    async fn the_documents_not_composed_names_are_shown_only_at_head() {
+        use crate::commands::testkit::teregen::{trento_document_json, with_not_composed};
+        const HOSTILE: &str = "evil\u{1b}[2J\u{2028}forged: x\u{202e}";
+        for (commit, shown) in [(HEAD, true), ("feedface", false)] {
+            let server = MockServer::start().await;
+            mount_template(&server, SLFO).await;
+            let doc = trento_document_json(SLFO, &format!("{}{PR}", server.uri()), commit);
+            get(
+                &server,
+                &format!("/v2/reports/{SLFO}"),
+                ResponseTemplate::new(200)
+                    .set_body_string(with_not_composed(&doc, &["tree-sitter-ruby", HOSTILE])),
+            )
+            .await;
+            mount_pull(&server, owed_review(), json!([])).await;
+
+            let (mut session, buf) = session_for(&server);
+            run(&mut session, &[SLFO]).await.unwrap();
+            let text = buf.contents();
+            let line = format!("not composed: {SLFO}: evil forged: x, tree-sitter-ruby");
+            assert_eq!(text.lines().any(|l| l == line), shown, "{text}");
+            assert!(!text.contains("tree-sitter-ruby") || shown, "{text}");
+            assert!(!text.contains(COMPOSED_NOTE), "{text}");
+
+            let (mut session, buf) = session_for(&server);
+            run(&mut session, &[SLFO, "--json"]).await.unwrap();
+            let raw = buf.contents();
+            assert!(!raw.contains("tree-sitter-ruby") || shown, "{raw}");
+            let composition = &json_out(&buf)["rows"][0]["composition"];
+            if shown {
+                assert_eq!(
+                    composition["not_composed"],
+                    json!({"status": "known", "value": ["evil forged: x", "tree-sitter-ruby"]})
+                );
+            } else {
+                assert_eq!(composition["status"], "unknown", "{composition}");
+            }
+        }
     }
 
     /// One known row is enough for the note, whatever the other rows are.
