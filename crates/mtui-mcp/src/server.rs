@@ -2730,18 +2730,21 @@ mod tests {
         add_second_template(&session).await;
         let server = McpServer::new(Arc::new(register_all()), session.clone());
 
-        let response = audited_call(
-            &server,
-            "check_hosts",
-            json!({"background": true, "json": true}),
-        )
-        .await
-        .expect("a refusal is a result");
-        assert_eq!(
-            response_text(&response),
-            "command failed (exit_code=1): not started: several templates are loaded and \
-             `check_hosts` acts on one template; pass template=<RRID>"
-        );
+        for all in [None, Some(false)] {
+            let mut kwargs = json!({"background": true, "json": true});
+            if let Some(all) = all {
+                kwargs["all_templates"] = json!(all);
+            }
+            let response = audited_call(&server, "check_hosts", kwargs)
+                .await
+                .expect("a refusal is a result");
+            assert_eq!(
+                response_text(&response),
+                "command failed (exit_code=1): not started: several templates are loaded and \
+                 `check_hosts` acts on one template; pass template=<RRID>",
+                "{all:?}"
+            );
+        }
         let response = audited_call(
             &server,
             "check_hosts",

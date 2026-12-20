@@ -1527,12 +1527,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - MCP: with several templates loaded, `regenerate` called with neither
   `template=` nor an RRID is refused with `more than one template is loaded
   (…); pass template=<RRID>`, taking no template lock and not the session
-  exclusively, instead of regenerating whichever template was active; if any other call is using the session at
-  that instant, it waits for the session exclusively as before, and is then
-  refused the same way, or with `session busy` if it does not get it. The
-  `report_*` tools, `get` and `put` called with no `template=` are refused
-  too before taking any template lock, instead of first waiting for
-  any call running on the active template (#1139).
+  exclusively, instead of regenerating whichever template was active; if any
+  other call is using the session at that instant, it waits for the session
+  exclusively as before, and is then refused the same way, or with
+  `session busy` if it does not get it. The `report_*` tools, `get` and `put`
+  called with no `template=` are refused too before taking any template
+  lock, instead of first waiting for any call running on the active template
+  (#1139).
 - `downgrade` on a report that names no package versions now fails, as
   `prepare` and `update` do. It used to log a warning, send no host a command
   and print `downgrade completed on <hosts>`, over MCP too.
