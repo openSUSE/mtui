@@ -921,8 +921,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   uncommitted edits but no tester content` and ends at ``Set the verdict and
   `commit` first``; while a saved copy is pending, the refusal is the
   saved-copy one (`… load_template --restore-uncommitted restores them,
-  --discard-authored deletes them`). A verdict written locally and not yet
-  committed counts as content. `commit --all-templates` over several
+  --discard-authored deletes them`). Plain `approve` and `reject` of a
+  minimal report with uncommitted edits, no saved copy pending and no tester
+  content end at ``set the verdict and `commit` first`` and do not offer
+  `--reviewer`. A verdict written locally and not yet committed counts as
+  content. `commit --all-templates` over several
   templates skips a minimal one whose loaded copy holds no tester content,
   no uncommitted edit and no artifact to upload, with ``skipped: the loaded
   copy holds no tester content and there is no artifact to upload, and an

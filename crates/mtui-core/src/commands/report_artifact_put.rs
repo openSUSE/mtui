@@ -1177,7 +1177,8 @@ mod tests {
     /// one note follows the usual two lines and says how `regenerate` can
     /// still ask for the full report; it also follows an upload whose local
     /// copy could not be kept. Mutations caught: the note dropped, printed
-    /// before the URL, its endings swapped, or left out when the copy is lost.
+    /// before the URL, its endings swapped, or left out when the copy is lost;
+    /// an issue the update lists taken for a tester-filed one.
     #[tokio::test]
     async fn an_upload_to_a_minimal_report_notes_that_it_stays_minimal() {
         use crate::commands::testkit::no_targets_session;
@@ -1194,6 +1195,7 @@ mod tests {
             ("untouched", ASK),
             ("tester", EDITED),
             ("filed issue", EDITED),
+            ("listed issue", ASK),
             ("comment", DISCARD),
             ("dirty", EITHER),
             ("dirty verdict", EITHER),
@@ -1212,13 +1214,13 @@ mod tests {
                 "tester" => {
                     doc.people.testers = serde_json::from_str(r#"[{"name": "alice"}]"#).unwrap();
                 }
-                "filed issue" => {
-                    let issue = r#"{"title": "t", "new": true, "reproducer": null,
-                                    "status": null, "comment": null}"#;
-                    doc.issues.insert(
-                        "bsc#1".parse().unwrap(),
-                        serde_json::from_str(issue).unwrap(),
-                    );
+                "filed issue" | "listed issue" => {
+                    let issue = r#"{"title": "t", "reproducer": null, "status": null,
+                                    "comment": null}"#;
+                    let mut issue: mtui_types::report_document::Issue =
+                        serde_json::from_str(issue).unwrap();
+                    issue.new = (case == "filed issue").then_some(true);
+                    doc.issues.insert("bsc#1".parse().unwrap(), issue);
                 }
                 "comment" => {
                     doc.comment = mtui_types::report_document::Req(Some("fine".to_owned()));
