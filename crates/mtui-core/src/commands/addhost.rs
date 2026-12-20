@@ -262,6 +262,66 @@ mod tests {
         );
     }
 
+    /// A host that answers but whose products cannot be read is told from one
+    /// that does not answer and from one lost during the read.
+    #[tokio::test]
+    async fn a_named_host_with_unreadable_products_is_not_called_unreachable() {
+        use crate::commands::testkit::{
+            product_host, unreadable_products_host, unreadable_products_reason,
+        };
+
+        let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        let _refhosts_dir = use_path_refhosts(&mut session);
+        let (down, odd) = ("down.invalid", "odd-products.invalid");
+        session.inject_mock_connection(odd, unreadable_products_host(odd));
+        let (denied, lost) = ("denied.invalid", "lost.invalid");
+        let file = "/etc/products.d/SLES.prod";
+        let refusing = |h| product_host(h, "SLES", "15", "6", false).with_open_error(file);
+        session.inject_mock_connection(denied, refusing(denied));
+        session.inject_mock_connection(lost, refusing(lost).with_link_lost_on_open(file, 4));
+
+        let args = matches(&AddHost, &["-t", odd, "-t", down, "-t", lost, "-t", denied]);
+        let err = AddHost.call(&mut session, &args).await.unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "could not attach any requested host: {denied} (products unreadable: \
+                 sftp error on {denied}: {file}: Permission denied: Permission denied), \
+                 {down} (unreachable), {lost} (unreachable), {odd} ({})",
+                unreadable_products_reason(odd)
+            )
+        );
+        assert_eq!(buf.contents(), "");
+        assert_eq!(session.targets().names(), vec!["h1".to_owned()]);
+    }
+
+    /// The same beside a host that attaches, with no update loaded.
+    #[tokio::test]
+    async fn an_unreadable_host_is_named_beside_an_attached_one_with_nothing_loaded() {
+        use crate::commands::testkit::{
+            empty_session, product_host, unreadable_products_host, unreadable_products_reason,
+        };
+
+        let (mut session, buf) = empty_session();
+        let _refhosts_dir = use_path_refhosts(&mut session);
+        assert!(session.metadata().id().is_empty(), "nothing must be loaded");
+        let (down, good, odd) = ("down.invalid", "good.invalid", "odd-unloaded.invalid");
+        session.inject_mock_connection(good, product_host(good, "SLES", "15", "6", false));
+        session.inject_mock_connection(odd, unreadable_products_host(odd));
+
+        let args = matches(&AddHost, &["-t", good, "-t", odd, "-t", down]);
+        AddHost.call(&mut session, &args).await.unwrap();
+
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "skipped {down}: unreachable\nskipped {odd}: {}\nadded {good}\n",
+                unreadable_products_reason(odd)
+            )
+        );
+    }
+
     /// A `-t` host whose key has no command set is refused, naming the host
     /// and the key, and nothing attaches, claims or locks it.
     #[tokio::test]

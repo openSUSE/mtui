@@ -231,12 +231,12 @@ mod tests {
         let result = ReloadProducts.call(&mut session, &args).await;
 
         assert!(result.is_err(), "{result:?}");
-        let shown = "product XML parse error: ill-formed document: \
+        let shown = "/etc/products.d/SLES.prod: product XML parse error: ill-formed document: \
                      expected `</product>`, but `</x h9: ok";
         assert_eq!(
             buf.contents(),
             format!(
-                "h1: reload failed (sftp error on : {shown}{}…[truncated])\n",
+                "h1: reload failed (sftp error on h1: {shown}{}…[truncated])\n",
                 "y".repeat(300 - shown.len())
             )
         );
@@ -328,7 +328,8 @@ mod tests {
         );
         assert_eq!(
             buf.contents(),
-            "h1: reload failed (sftp error on h1: open failed: /etc/products.d/SLES.prod)\n"
+            "h1: reload failed (sftp error on h1: /etc/products.d/SLES.prod: \
+             Permission denied: Permission denied)\n"
         );
         let after = session.targets().get("h1").unwrap().system();
         assert!(*after == before, "{after:?}");

@@ -74,6 +74,8 @@ struct FakeFs {
     open_message: HashMap<String, String>,
     /// The message of the failure every `write`, `remove` and `rmdir` gets.
     upload_message: Option<String>,
+    /// path -> the 1-based `open` during which the server ends the SSH session.
+    disconnect_on_open: HashMap<String, usize>,
     /// Queued holds per path, one consumed per `open`: it applies its effects,
     /// then withholds its reply.
     open_holds: HashMap<String, std::collections::VecDeque<OpenHold>>,
@@ -523,6 +525,23 @@ impl russh_sftp::server::Handler for SftpHandler {
         let delay = std::mem::replace(&mut *self.delay.lock().await, Duration::ZERO);
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
+        }
+        let ended = {
+            let fs = self.fs.lock().await;
+            fs.disconnect_on_open
+                .get(&filename)
+                .filter(|nth| fs.open_counts.get(&filename) == Some(nth))
+                .and(fs.sftp_channel.clone())
+        };
+        if let Some((session, _)) = ended {
+            let _ = session
+                .disconnect(
+                    russh::Disconnect::ByApplication,
+                    String::new(),
+                    String::new(),
+                )
+                .await;
+            tokio::time::sleep(Duration::from_secs(3600)).await;
         }
         // Effects run under one lock acquisition so the O_EXCL presence check
         // and the create cannot interleave with another open.
@@ -1437,16 +1456,58 @@ async fn a_hostile_status_text_is_shown_as_one_bounded_line() {
         .await
         .expect_err("the folder's file cannot be opened");
 
-    for err in [product, file, folder] {
+    for (err, path) in [
+        (product, "/etc/products.d/sle-ha.prod: "),
+        (file, ""),
+        (folder, ""),
+    ] {
         assert_eq!(
             err.to_string(),
             format!(
-                "sftp error on 127.0.0.1: Permission denied: a bcdef{}…[truncated]",
-                "x".repeat(274)
+                "sftp error on 127.0.0.1: {path}Permission denied: a bcdef{}…[truncated]",
+                "x".repeat(274 - path.len())
             )
         );
-        assert_eq!(sftp_reason(&err), format!("Permission denied: {message}"));
+        assert_eq!(
+            sftp_reason(&err),
+            format!("{path}Permission denied: {message}")
+        );
     }
+}
+
+/// A session that ends during the last read of a connect is seen as lost at
+/// once, without a redial; a refused read on an open one is the products' error.
+#[tokio::test]
+async fn connect_tells_a_session_lost_on_the_last_read_from_an_unreadable_file() {
+    const BASE: &str = "/etc/products.d/SLES.prod";
+    let connect_to = |lost: bool| async move {
+        let fs = baseproduct_fs(true).await;
+        {
+            let mut g = fs.lock().await;
+            g.open_status
+                .insert(BASE.to_owned(), StatusCode::PermissionDenied);
+            if lost {
+                g.disconnect_on_open.insert(BASE.to_owned(), 4);
+            }
+        }
+        let (port, sessions, _) = start_server_full(fs.clone()).await;
+        let mut target = connect_target("h1", port, TargetState::Enabled).await;
+        let err = target.connect().await.expect_err("the read fails");
+        assert_eq!(fs.lock().await.open_counts.get(BASE), Some(&4));
+        assert_eq!(sessions.load(Ordering::SeqCst), 1, "no redial");
+        err
+    };
+    let (refused, lost) = tokio::join!(connect_to(false), connect_to(true));
+
+    assert!(
+        matches!(&refused, mtui_hosts::HostError::ProductsUnreadable(e)
+            if sftp_reason(e) == format!("{BASE}: Permission denied: Permission denied")),
+        "{refused:?}"
+    );
+    assert!(
+        matches!(&lost, mtui_hosts::HostError::Sftp { .. }),
+        "{lost:?}"
+    );
 }
 
 /// A host whose `baseproduct` links to `SLES.prod`, with that file present or not.
@@ -1499,7 +1560,7 @@ async fn a_permission_error_on_the_base_product_file_fails_the_parse() {
 
     assert!(
         matches!(&err, mtui_hosts::HostError::Sftp { reason, .. }
-            if reason.starts_with("Permission denied")),
+            if reason == "/etc/products.d/SLES.prod: Permission denied: Permission denied"),
         "{err:?}"
     );
 }
@@ -1518,7 +1579,10 @@ async fn a_failed_read_of_the_opened_base_product_file_fails_the_parse() {
         .await
         .expect_err("the base product file cannot be read");
 
-    assert_eq!(err.to_string(), "sftp error on 127.0.0.1: I/O: Failure");
+    assert_eq!(
+        err.to_string(),
+        "sftp error on 127.0.0.1: /etc/products.d/SLES.prod: I/O: Failure"
+    );
 }
 
 #[tokio::test]

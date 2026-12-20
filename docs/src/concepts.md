@@ -114,9 +114,9 @@ command out across all of them.
   host because every candidate already serves another slot is named in
   `add_host`'s result.
 - If the chosen host fails to connect, mtui automatically **tries another
-  candidate** from the same slot; only when *every* candidate for a slot is
-  unreachable, claimed or locked does `add_host` name the slot and why in its result and
-  leave that slot unconnected.
+  candidate** from the same slot; only when *no* candidate for a slot was
+  attached does `add_host` name the slot and why in its result and leave that
+  slot unconnected.
 - A host the update workflow cannot drive counts as a failed draw, and the slot
   moves on to a sibling: one whose key has no command set (`no command set for
   <Product version>, <root mode>`, the root mode as detected, such as `SLES
@@ -128,6 +128,15 @@ command out across all of them.
   `load_template` shows no unserved-slot lines; it prints `skipped <host>:
   <reason>` for each host refused this way, including a pool host whose slot a
   sibling then served. A refused host's `refhosts.yml` drift is still printed.
+- A host that accepts SSH but whose products or root mode cannot be read is a
+  failed draw too. The reason reads `products unreadable: <error>`, the error as
+  one line cut at 300 characters, and `load_template` prints it in the same
+  `skipped` line. The error names the file when one could not be read or parsed;
+  that can also be a file the root mode is read from, such as
+  `transactional-update.conf`. A host whose connection is down when the last
+  try fails is `unreachable` instead. One whose reads time out on a connection
+  that is still open is `products unreadable`: mtui cannot tell whether the host
+  or only its SFTP server hangs.
 - A pool-drawn host whose live operation lock another owner holds (another
   mtui process of yours included) is a failed draw as well, checked at the
   same point, after a stale lock is reaped: its slot moves on to a sibling,

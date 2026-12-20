@@ -29,6 +29,7 @@ use mtui_testreport::{
 use mtui_types::UpdateID;
 use mtui_types::enums::{TargetState, Workflow};
 use mtui_types::hostlog::HostLog;
+use mtui_types::sanitize::{MESSAGE_LIMIT, one_line};
 use tokio::sync::OwnedMutexGuard;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -430,6 +431,9 @@ pub(crate) struct Reseed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HostFailure {
     Unreachable,
+    /// The host connected but its products or root mode could not be read; the
+    /// error as one bounded line.
+    ProductsUnreadable(String),
     /// Another process holds the remote pool claim; the claiming RRID when it
     /// could be read back.
     ClaimedBy(Option<String>),
@@ -453,6 +457,7 @@ impl HostFailure {
     pub(crate) fn render(&self) -> String {
         match self {
             Self::Unreachable => "unreachable".to_owned(),
+            Self::ProductsUnreadable(error) => format!("products unreadable: {error}"),
             Self::ClaimedBy(Some(rrid)) => format!("claimed by {rrid}"),
             Self::ClaimedBy(None) => "claimed remotely".to_owned(),
             Self::ClaimFailed => "pool claim failed".to_owned(),
@@ -467,7 +472,9 @@ impl HostFailure {
     /// the refusal is named even when a sibling served its slot.
     fn is_refusal(&self) -> bool {
         match self {
-            Self::Unusable { .. } | Self::OperationLocked { .. } => true,
+            Self::ProductsUnreadable(_) | Self::Unusable { .. } | Self::OperationLocked { .. } => {
+                true
+            }
             Self::Unreachable | Self::ClaimedBy(_) | Self::ClaimFailed => false,
         }
     }
@@ -2007,6 +2014,11 @@ impl Session {
                 target.query_versions().await;
                 let drift = Self::verify_target_products(store, &target);
                 Ok((target, (host, drift)))
+            }
+            Err(HostError::ProductsUnreadable(e)) => {
+                let error = one_line(&e.to_string(), Some(MESSAGE_LIMIT));
+                warn!(host = %host, "products unreadable, skipping: {error}");
+                Err((host, HostFailure::ProductsUnreadable(error)))
             }
             Err(e) => {
                 warn!(host = %host, "connect failed, skipping: {e}");
@@ -7491,6 +7503,142 @@ mod tests {
                 ro[0]
             )),
             "{out:?}"
+        );
+    }
+
+    /// A pool host whose products cannot be read yields its slot to a sibling,
+    /// and both `load_template`'s autoconnect and `add_host` name it.
+    #[tokio::test(start_paused = true)]
+    async fn a_pool_host_with_unreadable_products_is_named_and_backed_up() {
+        use crate::commands::testkit::{
+            matches, product_host, unreadable_products_host, unreadable_products_reason,
+        };
+
+        let tp = "base=sles(major=15,minor=5);arch=[x86_64]";
+        for load in [true, false] {
+            let (_refhosts_dir, config) = config_with_path_refhosts();
+            let mut candidates = resolve_testplatform_hosts(&config, &[tp.to_owned()]).await;
+            let good = candidates.pop().expect("a candidate");
+            assert!(!candidates.is_empty(), "a slot needs a sibling");
+            let (mut s, buf) = locking_session(config, &[], &[tp]);
+            s.shuffle = no_shuffle;
+            for h in &candidates {
+                s.inject_mock_connection(h, unreadable_products_host(h));
+            }
+            s.inject_mock_connection(&good, product_host(&good, "SLES", "15", "5", false));
+
+            if load {
+                s.autoconnect_active("SUSE:Maintenance:1:1").await;
+            } else {
+                s.hold_assumed = true;
+                let add = crate::commands::AddHost;
+                crate::command::Command::call(&add, &mut s, &matches(&add, &[]))
+                    .await
+                    .unwrap();
+            }
+
+            assert_eq!(s.targets().names(), vec![good]);
+            candidates.sort();
+            let want: Vec<String> = candidates
+                .iter()
+                .map(|h| format!("skipped {h}: {}", unreadable_products_reason(h)))
+                .collect();
+            let out = buf.contents();
+            let skipped: Vec<&str> = out.lines().filter(|l| l.contains("skipped")).collect();
+            assert_eq!(skipped, want, "load: {load}");
+        }
+    }
+
+    /// An unserved slot tells a host that stopped answering from one whose
+    /// products cannot be read.
+    #[tokio::test(start_paused = true)]
+    async fn an_unserved_slot_tells_unreadable_products_from_an_unreachable_host() {
+        use crate::commands::testkit::{unreadable_products_host, unreadable_products_reason};
+
+        let (odd, gone) = ("odd-slot.invalid", "gone-slot.invalid");
+        let (_dir, _s, _arbiter, unserved, failures) = draw_pool_primary(
+            &[
+                (odd, unreadable_products_host(odd)),
+                (
+                    gone,
+                    MockConnection::new(gone).inactive().failing_reconnect(),
+                ),
+            ],
+            odd,
+        )
+        .await;
+
+        let lines: Vec<String> = unserved.iter().map(Unserved::render).collect();
+        assert_eq!(
+            lines,
+            [format!(
+                "unserved slot slot: no candidate connected ({odd}: {}; {gone}: unreachable)",
+                unreadable_products_reason(odd)
+            )]
+        );
+        let refused: Vec<&str> = refused_hosts(&failures, &unserved)
+            .into_iter()
+            .map(|(h, _)| h)
+            .collect();
+        assert_eq!(refused, [odd]);
+    }
+
+    /// `load_template` names a template's host whose products cannot be read,
+    /// and prints nothing for one that does not answer.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn load_template_names_a_host_with_unreadable_products() {
+        use crate::commands::testkit::{
+            Buffer, NoOscrc, matches, product_host, unreadable_products_host,
+            unreadable_products_reason,
+        };
+        use crate::display::ColorMode;
+
+        let _oscrc = NoOscrc::set();
+        let rrid = "SUSE:Maintenance:1:1";
+        let (bad, down, odd) = ("bad-xml.invalid", "down.invalid", "odd-loaded.invalid");
+        let check = |host: &str| {
+            serde_json::json!({
+                "target": {"product": "n", "version": "v", "arch": "x86_64"},
+                "refhost": host, "verdict": null,
+                "before": {"a": "1-1.x86_64"}, "after": {"a": "1-1.x86_64"},
+            })
+        };
+        let edit = |doc: &mut serde_json::Value| {
+            doc["testing"]["install"] = serde_json::json!({
+                "verdict": null, "comment": null, "checks": [check(bad), check(down), check(odd)],
+            });
+        };
+        let file = "/etc/products.d/SLES.prod";
+        let malformed = product_host(bad, "SLES", "15", "6", false)
+            .with_file(file, b"<product><name>x</wrong></product>");
+        let hosts = [
+            (bad.to_owned(), malformed),
+            (odd.to_owned(), unreadable_products_host(odd)),
+        ];
+        let (mut s, _dirs, _servers) = autoconnecting_load_with(rrid, edit, &hosts).await;
+        let buf = Buffer::new();
+        s.display = CommandPromptDisplay::with_sink(Box::new(buf.clone()), ColorMode::Never);
+
+        let load = crate::commands::LoadTemplate;
+        crate::command::Command::call(&load, &mut s, &matches(&load, &["-a", rrid]))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            s.metadata().base().hostnames,
+            [bad.to_owned(), down.to_owned(), odd.to_owned()].into(),
+            "every host must have been tried"
+        );
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "skipped {bad}: products unreadable: sftp error on {bad}: {file}: \
+                 product XML parse error: ill-formed document: expected `</name>`, \
+                 but `</wrong>` was found\n\
+                 skipped {odd}: {}\nloaded {rrid} (0 hosts connected)\n",
+                unreadable_products_reason(odd)
+            )
         );
     }
 
