@@ -1469,6 +1469,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- A Unicode line or paragraph separator (U+2028, U+2029) in server text that
+  mtui logs with its line breaks written as `\n`, such as the reason TeReGen
+  refused a regeneration, is now written as `\u{2028}` or `\u{2029}`: a log
+  viewer that breaks the line there showed the rest as a record of its own
+  (#1180).
 - A terminal escape sequence or an invisible character in a URL no longer
   hides its user name and password from the masking where mtui itself logs
   or prints that URL. A URL that such a sequence split in the reason of a

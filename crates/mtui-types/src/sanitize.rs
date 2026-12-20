@@ -150,12 +150,17 @@ fn skip_control_string(chars: &mut std::iter::Peekable<std::str::Chars>) {
     }
 }
 
-/// [`sanitize_external`] for a log record, which must stay one line: `\n` is
-/// written as `\n`, so a literal backslash-n in `text` reads the same (not
-/// reversible, but it cannot start a record).
+/// [`sanitize_external`] for a log record, which must stay one line: a line
+/// feed is written as `\n`, U+2028 and U+2029 as `\u{2028}` and `\u{2029}`,
+/// so the same escape typed out in `text` reads the same (not reversible, but
+/// it cannot start a record). `limit` counts each of them as one character: the
+/// cut comes before the escaping.
 #[must_use]
 pub fn sanitize_log(text: &str, limit: Option<usize>) -> String {
-    sanitize_external(text, limit).replace('\n', "\\n")
+    sanitize_external(text, limit)
+        .replace('\n', "\\n")
+        .replace('\u{2028}', "\\u{2028}")
+        .replace('\u{2029}', "\\u{2029}")
 }
 
 /// [`sanitize_external`] for a table cell or status line: `\n`, `\t` and
@@ -368,6 +373,30 @@ mod tests {
             sanitize_log("abc\ndef", Some(4)),
             format!("abc\\n{TRUNCATION_MARK}")
         );
+    }
+
+    #[test]
+    fn sanitize_log_escapes_the_unicode_line_separators() {
+        assert_eq!(
+            sanitize_log("a\nb\u{2028}c\u{2029}d\n\u{2028}\u{2029}", None),
+            r"a\nb\u{2028}c\u{2029}d\n\u{2028}\u{2029}"
+        );
+        // Each counts as one character, and the cut never splits an escape.
+        assert_eq!(
+            sanitize_log("a\u{2028}\u{2029}bc", Some(3)),
+            format!(r"a\u{{2028}}\u{{2029}}{TRUNCATION_MARK}")
+        );
+    }
+
+    #[test]
+    fn sanitize_log_keeps_ordinary_text() {
+        for text in [
+            "plain, C:\\new \"q\" {x}",
+            "a\tb  c",
+            "Příliš 漢字 \u{1f389}",
+        ] {
+            assert_eq!(sanitize_log(text, None), text);
+        }
     }
 
     #[test]
