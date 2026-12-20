@@ -103,6 +103,33 @@ mod tests {
         matches, session_with_hosts, session_with_lock_outcomes, session_with_targets,
     };
 
+    #[tokio::test]
+    async fn a_hostile_lock_owner_is_named_as_one_clean_bounded_line() {
+        use mtui_types::fixtures::{hostile_inline, hostile_inline_shown};
+        let line = format!("1700000000:{}:4242", hostile_inline(80));
+        let conn = MockConnection::new("h1").with_file(TARGET_LOCK_PATH, line.into_bytes());
+        let (mut session, buf) = session_with_targets(
+            "SUSE:Maintenance:1:1",
+            vec![Target::with_connection(
+                "h1",
+                TargetState::Enabled,
+                Box::new(conn),
+            )],
+        );
+        HostLock
+            .call(&mut session, &matches(&HostLock, &[]))
+            .await
+            .unwrap();
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "h1: skipped, held by {} since Tuesday, 14.11.2023 22:13 UTC, possibly a live \
+                 mtui; check list_locks (unlock --force clears every selected host)\n",
+                hostile_inline_shown(80)
+            )
+        );
+    }
+
     #[test]
     fn name_and_fanout_scope() {
         assert_eq!(HostLock.name(), "lock");

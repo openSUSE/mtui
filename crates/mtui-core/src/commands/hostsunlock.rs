@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 use mtui_hosts::{
     ContendedSurface, LockKind, LockOutcome, LockOwner, RemoteLock, contended_lock_reason,
+    shown_lock_user,
 };
 
 use super::support::{
@@ -292,7 +293,7 @@ async fn reap_expired(
             Some(Sweep::Reaped(lines)) => lines
                 .iter()
                 .map(|(kind, line)| {
-                    format!("removed expired {}: {}", kind.label(), line.to_lockfile())
+                    format!("removed expired {}: {}", kind.label(), line.shown_line())
                 })
                 .collect::<Vec<_>>()
                 .join("; "),
@@ -374,7 +375,8 @@ impl UnlockKind {
             Self::Pool => format!(
                 "pool claim held by {} since {}; check list_locks \
                  (unlock --pool --force clears every selected host)",
-                owner.by, owner.since
+                shown_lock_user(&owner.by),
+                owner.since
             ),
         }
     }
@@ -513,6 +515,14 @@ mod tests {
                 Some(format!("1699999000:testuser:4242:{pool} lease=dead01")),
                 NOW - 1000,
             ),
+            "evil" => (
+                format!(
+                    "1699999000:testuser:4242:{} lease=dead01",
+                    mtui_types::fixtures::hostile_inline(300)
+                ),
+                None,
+                NOW - 1000,
+            ),
             "live" => (
                 "1699999000:testuser:4242:lease=live01".to_owned(),
                 None,
@@ -598,6 +608,25 @@ mod tests {
                 "{kept}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn expired_names_a_hostile_line_as_one_clean_bounded_line() {
+        let (mut session, buf) = crate::commands::testkit::empty_session();
+        session.config.session_user = "testuser".to_owned();
+        let args = matches(&HostsUnlock, &["--expired", "-t", "evil-1"]);
+        reap_expired(&mut session, &args, expiry_target)
+            .await
+            .unwrap();
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "removed 1 expired lease(s) of testuser on 1 host(s); 0 not checked\n\
+                 evil-1: removed expired operation lock: 1699999000:testuser:4242:{} \
+                 lease=dead01\n",
+                mtui_types::fixtures::hostile_inline_shown(300)
+            )
+        );
     }
 
     #[tokio::test]
@@ -1138,6 +1167,24 @@ mod tests {
             buf.contents()
         );
         assert!(conn.file_contents(POOL_LOCK_PATH).is_some());
+    }
+
+    #[test]
+    fn a_hostile_pool_claim_owner_is_named_as_one_clean_bounded_line() {
+        use mtui_types::fixtures::{hostile_inline, hostile_inline_shown};
+        let owner = LockOwner {
+            by: hostile_inline(80),
+            since: "then".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            UnlockKind::Pool.contended_label(&owner, "bob"),
+            format!(
+                "pool claim held by {} since then; check list_locks \
+                 (unlock --pool --force clears every selected host)",
+                hostile_inline_shown(80)
+            )
+        );
     }
 
     /// The pool claim's unnamed-owner fallback (the claim line was never read).

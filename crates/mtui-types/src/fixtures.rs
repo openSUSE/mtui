@@ -90,6 +90,20 @@ pub fn hostile_field_shown(prefix: &str) -> String {
         "x".repeat(72 - prefix.len())
     )
 }
+/// Host text without a line break: CR, CSI, a tab, OSC 52, C1 CSI, U+202E and U+2028, one
+/// character over `limit` once cleaned.
+#[must_use]
+pub fn hostile_inline(limit: usize) -> String {
+    format!(
+        "e\rv\u{1b}[2J\ti\u{1b}]52;c;AAAA\u{7}l\u{9b}31m\u{202e}\u{2028}x{}",
+        "z".repeat(limit - 6)
+    )
+}
+/// [`hostile_inline`] as one clean line cut at `limit` characters.
+#[must_use]
+pub fn hostile_inline_shown(limit: usize) -> String {
+    format!("ev il x{}…[truncated]", "z".repeat(limit - 7))
+}
 /// Gitea pull requests of an SLFO update and the package each one bumps, as
 /// captured and reduced in `tests/fixtures/gitea/` (see its `PROVENANCE.md`).
 pub mod gitea {

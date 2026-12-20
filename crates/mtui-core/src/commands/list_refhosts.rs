@@ -14,8 +14,8 @@ use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 use mtui_datasources::Refhosts;
 use mtui_datasources::refhost::{Attributes, Slot};
-use mtui_hosts::Target;
 use mtui_hosts::target::LockRow;
+use mtui_hosts::{Target, shown_lock_comment, shown_lock_user};
 use mtui_types::Host;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
@@ -84,7 +84,7 @@ impl Record {
         });
         if let Some(lock) = &self.lock {
             obj["lock"] = json!(lock);
-            obj["pool"] = json!(self.pool);
+            obj["pool"] = json!(self.pool.as_deref().map(shown_lock_comment));
             obj["lock_holder"] = holder_json(self.lock_holder.as_ref(), true, user);
             obj["pool_holder"] = holder_json(self.pool_holder.as_ref(), false, user);
         }
@@ -101,12 +101,13 @@ impl Record {
 }
 
 /// A held lock's owner, start time and lease, or `null` when free or
-/// unparseable. `lease` is `null` for an unleased line.
+/// unparseable. `lease` is `null` for an unleased line; `user` and `comment`
+/// are cleaned for display, while `mine` compares the user as read.
 fn holder_json(row: Option<&LockRow>, with_comment: bool, user: &str) -> Value {
     match row {
         Some(row) if !row.invalid => {
             let mut obj = json!({
-                "user": row.locked_by,
+                "user": shown_lock_user(&row.locked_by),
                 "since": row.time,
                 "lease": row.lease.map(mtui_hosts::LeaseState::as_str),
                 "renewed_secs_ago": row.lease_age_secs,
@@ -115,7 +116,7 @@ fn holder_json(row: Option<&LockRow>, with_comment: bool, user: &str) -> Value {
                 "this_process": row.this_process,
             });
             if with_comment {
-                obj["comment"] = json!(row.comment);
+                obj["comment"] = json!(shown_lock_comment(&row.comment));
             }
             obj
         }
@@ -210,7 +211,7 @@ fn holder_label(r: &Record) -> String {
     let by = |row: &LockRow| match &row.sibling {
         Some(label) => mtui_hosts::sibling_holder_name(label),
         None if row.is_mine => "me".to_owned(),
-        None => row.locked_by.clone(),
+        None => shown_lock_user(&row.locked_by),
     };
     let lease = |row: &LockRow| {
         row.lease
@@ -218,37 +219,29 @@ fn holder_label(r: &Record) -> String {
     };
     let mut parts = Vec::new();
     if let Some(op) = &r.lock_holder {
+        let comment = shown_lock_comment(&op.comment);
         parts.push(if op.invalid {
             "invalid lock file".to_owned()
-        } else if op.comment.is_empty() {
+        } else if comment.is_empty() {
             format!("since {} by {}{}", op.time, by(op), lease(op))
         } else {
-            format!(
-                "since {} by {} : {}{}",
-                op.time,
-                by(op),
-                op.comment,
-                lease(op)
-            )
+            format!("since {} by {} : {}{}", op.time, by(op), comment, lease(op))
         });
     }
     // A claim belongs to an RRID, which the probe does not have: never "me".
     if let Some(claim) = &r.pool_holder {
+        let comment = shown_lock_comment(&claim.comment);
+        let user = shown_lock_user(&claim.locked_by);
         parts.push(if claim.invalid {
             "invalid pool claim file".to_owned()
-        } else if claim.comment.is_empty() {
-            format!(
-                "pool since {} by {}{}",
-                claim.time,
-                claim.locked_by,
-                lease(claim)
-            )
+        } else if comment.is_empty() {
+            format!("pool since {} by {}{}", claim.time, user, lease(claim))
         } else {
             format!(
                 "pool {} since {} by {}{}",
-                claim.comment,
+                comment,
                 claim.time,
-                claim.locked_by,
+                user,
                 lease(claim)
             )
         });
@@ -1640,6 +1633,112 @@ mod tests {
             "{table}"
         );
         assert!(!table.contains("by me"), "{table}");
+    }
+
+    #[tokio::test]
+    async fn free_probe_shows_hostile_holders_as_clean_bounded_text() {
+        use mtui_hosts::{MockConnection, POOL_LOCK_PATH, TARGET_LOCK_PATH, Target};
+        use mtui_types::fixtures::{hostile_inline, hostile_inline_shown};
+
+        let by = hostile_inline(80);
+        let conn = MockConnection::new("whale-01")
+            .with_file(
+                TARGET_LOCK_PATH,
+                format!("1700000000:{by}:4242:{}", hostile_inline(300)).into_bytes(),
+            )
+            .with_file(
+                POOL_LOCK_PATH,
+                format!("1600000000:{by}:99:mtui pool SUSE:\u{1b}[2JMaintenance:\u{202e}9:9 [x]")
+                    .into_bytes(),
+            );
+        let mut target = Target::with_connection("whale-01", TargetState::Enabled, Box::new(conn));
+        let probe = probe_state(&mut target, "whale-01").await;
+        let mut recs = gather(&store(), &Filters::default());
+        recs.truncate(1);
+        apply_probe(&mut recs[0], probe);
+
+        let (user, comment) = (hostile_inline_shown(80), hostile_inline_shown(300));
+        assert_eq!(
+            holder_label(&recs[0]),
+            format!(
+                "since Tuesday, 14.11.2023 22:13 UTC by {user} : {comment}; \
+                 pool SUSE:Maintenance:9:9 since Sunday, 13.09.2020 12:26 UTC by {user}"
+            )
+        );
+        let json = recs[0].to_json("me");
+        assert_eq!(json["pool"], "SUSE:Maintenance:9:9");
+        assert_eq!(
+            json["lock_holder"],
+            json!({"user": user, "since": "Tuesday, 14.11.2023 22:13 UTC",
+                   "comment": comment, "lease": null, "renewed_secs_ago": null,
+                   "instance": null, "mine": false, "this_process": false})
+        );
+        assert_eq!(
+            json["pool_holder"],
+            json!({"user": user, "since": "Sunday, 13.09.2020 12:26 UTC", "lease": null,
+                   "renewed_secs_ago": null, "instance": null, "mine": false,
+                   "this_process": false})
+        );
+    }
+
+    #[test]
+    fn a_holder_is_mine_by_the_user_as_read() {
+        let mine = |user: &str| {
+            let row = LockRow {
+                is_locked: true,
+                locked_by: user.to_owned(),
+                ..LockRow::default()
+            };
+            let json = holder_json(Some(&row), false, "alice");
+            (json["user"].clone(), json["mine"].clone())
+        };
+        assert_eq!(mine("alice"), (json!("alice"), json!(true)));
+        assert_eq!(mine("al\u{200b}ice"), (json!("alice"), json!(false)));
+        assert_eq!(mine("\u{202e}"), (json!("an unknown owner"), json!(false)));
+    }
+
+    #[tokio::test]
+    async fn a_claims_rrid_is_shown_whole_up_to_300_characters() {
+        use mtui_hosts::{MockConnection, POOL_LOCK_PATH, Target};
+
+        for (digits, mark) in [(295, ""), (296, "…[truncated]")] {
+            let rrid = format!("SUSE:\u{1b}[2J\u{202e}{}", "9".repeat(digits));
+            let conn = MockConnection::new("whale-01").with_file(
+                POOL_LOCK_PATH,
+                format!("1600000000:alice:99:mtui pool {rrid} [x]").into_bytes(),
+            );
+            let mut target =
+                Target::with_connection("whale-01", TargetState::Enabled, Box::new(conn));
+            let probe = probe_state(&mut target, "whale-01").await;
+            let mut recs = gather(&store(), &Filters::default());
+            apply_probe(&mut recs[0], probe);
+
+            let shown = format!("SUSE:{}{mark}", "9".repeat(295));
+            assert_eq!(
+                holder_label(&recs[0]),
+                format!("pool {shown} since Sunday, 13.09.2020 12:26 UTC by alice")
+            );
+            assert_eq!(recs[0].to_json("me")["pool"], json!(shown));
+        }
+    }
+
+    /// A claim whose comment is only invisible text prints as one without a comment.
+    #[test]
+    fn a_holder_without_a_visible_comment_is_labelled_without_one() {
+        let row = LockRow {
+            is_locked: true,
+            locked_by: "bob".to_owned(),
+            time: "then".to_owned(),
+            comment: "\u{202e}".to_owned(),
+            ..LockRow::default()
+        };
+        let mut recs = gather(&store(), &Filters::default());
+        recs[0].lock_holder = Some(row.clone());
+        recs[0].pool_holder = Some(row);
+        assert_eq!(
+            holder_label(&recs[0]),
+            "since then by bob; pool since then by bob"
+        );
     }
 
     #[tokio::test]

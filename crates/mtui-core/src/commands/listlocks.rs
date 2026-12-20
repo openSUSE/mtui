@@ -134,6 +134,49 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_hostile_lock_is_listed_as_one_clean_bounded_line() {
+        use mtui_hosts::{MockConnection, POOL_LOCK_PATH, TARGET_LOCK_PATH, Target};
+        use mtui_types::enums::TargetState;
+        use mtui_types::fixtures::{hostile_inline, hostile_inline_shown};
+
+        let by = hostile_inline(80);
+        let conn = MockConnection::new("h1")
+            .with_file(
+                TARGET_LOCK_PATH,
+                format!("1700000000:{by}:4242:{}", hostile_inline(300)).into_bytes(),
+            )
+            .with_file(
+                POOL_LOCK_PATH,
+                format!("1700000000:{by}:4242:mtui pool SUSE:\u{1b}[2JMaintenance:\u{202e}9:9 [x]")
+                    .into_bytes(),
+            );
+        for (flags, comment) in [
+            (&[][..], hostile_inline_shown(300)),
+            (&["-p"][..], "SUSE:Maintenance:9:9".to_owned()),
+        ] {
+            let target =
+                Target::with_connection("h1", TargetState::Enabled, Box::new(conn.clone()));
+            let system = target.system().to_string();
+            let (mut session, buf) = crate::commands::testkit::session_with_targets(
+                "SUSE:Maintenance:1:1",
+                vec![target],
+            );
+            ListLocks
+                .call(&mut session, &matches(&ListLocks, flags))
+                .await
+                .unwrap();
+            assert_eq!(
+                buf.contents(),
+                format!(
+                    "{:20} {system:20}: since Tuesday, 14.11.2023 22:13 UTC by {} : {comment}\n",
+                    "h1",
+                    hostile_inline_shown(80)
+                )
+            );
+        }
+    }
+
     fn delayed_targets(names: &[&str], delay: std::time::Duration) -> Vec<mtui_hosts::Target> {
         use mtui_hosts::{MockConnection, Target};
         use mtui_types::enums::TargetState;

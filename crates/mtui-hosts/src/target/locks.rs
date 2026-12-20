@@ -57,7 +57,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mtui_config::Config;
-use mtui_types::sanitize::quoted;
+use mtui_types::sanitize::{MESSAGE_LIMIT, QUOTE_LIMIT, one_line, quoted, sanitize_line};
 
 use super::lease::{Leasable, LeaseKeeper, LeaseOwner, ReaderTiming, Registration, reader_timing};
 use crate::connection::Connection;
@@ -359,6 +359,25 @@ impl ContendedSurface {
     }
 }
 
+/// The user of a lock for display: one clean line cut at [`QUOTE_LIMIT`]
+/// characters, or `an unknown owner` when cleaning leaves nothing but white
+/// space. Ownership compares the user as read.
+#[must_use]
+pub fn shown_lock_user(user: &str) -> String {
+    match sanitize_line(user).trim() {
+        "" => "an unknown owner".to_owned(),
+        user => one_line(user, Some(QUOTE_LIMIT)),
+    }
+}
+
+/// The comment of a lock, or the RRID in a pool claim's, for display: one clean
+/// line cut at [`MESSAGE_LIMIT`] characters, empty when cleaning leaves nothing
+/// but white space. Ownership compares it as read.
+#[must_use]
+pub fn shown_lock_comment(comment: &str) -> String {
+    one_line(sanitize_line(comment).trim(), Some(MESSAGE_LIMIT))
+}
+
 /// Names the owner of a contended operation lock and the next safe step.
 ///
 /// Own/foreign/unknown split and hedges shared by the REPL (`lock`/`run`/`unlock`)
@@ -401,9 +420,17 @@ pub(crate) fn lock_holder_phrase(owner: &LockOwner, session_user: &str) -> Strin
     } else if owner.by.is_empty() {
         "held by an unknown owner".to_owned()
     } else if owner.by == session_user {
-        format!("held by {} (you) since {}", owner.by, owner.since)
+        format!(
+            "held by {} (you) since {}",
+            shown_lock_user(&owner.by),
+            owner.since
+        )
     } else {
-        format!("held by {} since {}", owner.by, owner.since)
+        format!(
+            "held by {} since {}",
+            shown_lock_user(&owner.by),
+            owner.since
+        )
     }
 }
 
@@ -476,15 +503,35 @@ impl RemoteLock {
         }
     }
 
-    /// Human-readable "locked by `<user>` (`<comment>`)." string.
+    /// Human-readable "locked by `<user>` (`<comment>`)." string, through
+    /// [`shown_lock_user`] and [`shown_lock_comment`].
     #[must_use]
     fn describe(&self) -> String {
-        let comment = self.comment_text();
+        let user = shown_lock_user(&self.user);
+        let comment = shown_lock_comment(self.comment_text());
         if comment.is_empty() {
-            format!("locked by {}.", self.user)
+            format!("locked by {user}.")
         } else {
-            format!("locked by {} ({comment}).", self.user)
+            format!("locked by {user} ({comment}).")
         }
+    }
+
+    /// The lockfile line for display: the timestamp and user cut at
+    /// [`QUOTE_LIMIT`] characters, the comment as [`shown_lock_comment`] with
+    /// its lease token kept whole. Never written to a host.
+    #[must_use]
+    pub fn shown_line(&self) -> String {
+        let comment = shown_lock_comment(self.comment_text());
+        Self {
+            user: shown_lock_user(&self.user),
+            timestamp: one_line(&self.timestamp, Some(QUOTE_LIMIT)),
+            pid: self.pid,
+            comment: match self.lease_instance() {
+                Some(instance) => leased_comment(&comment, instance),
+                None => comment,
+            },
+        }
+        .to_lockfile()
     }
 }
 
@@ -1094,7 +1141,7 @@ impl<C: Clock> TargetLock<C> {
                 // A guessed lease length must never hasten a reap, so only a keeper's counts.
                 LeaseState::Expired if self.lease.is_some() && self.lock.user == self.i_am_user => {
                     tracing::warn!(
-                        host = %self.hostname(), line = %self.lock.to_lockfile(),
+                        host = %self.hostname(), line = %self.lock.shown_line(),
                         renewed_secs_ago = judged.age,
                         "removing an expired lease of yours ({})", self.kind().label()
                     );
@@ -1138,12 +1185,12 @@ impl<C: Clock> TargetLock<C> {
             }
         } else if pool {
             tracing::warn!(
-                host = %self.hostname(), user = %self.lock.user, hours = age / 3600,
+                host = %self.hostname(), user = %shown_lock_user(&self.lock.user), hours = age / 3600,
                 "removing stale pool claim"
             );
         } else {
             tracing::warn!(
-                host = %self.hostname(), user = %self.lock.user, hours = age / 3600,
+                host = %self.hostname(), user = %shown_lock_user(&self.lock.user), hours = age / 3600,
                 "removing stale lock"
             );
         }
@@ -1394,7 +1441,7 @@ impl<C: Clock> TargetLock<C> {
         let poll = self.lock_wait_poll.max(1) as f64;
         let deadline = self.clock.monotonic() + wait as f64;
         tracing::warn!(
-            host = %self.hostname(), user = %self.lock.user, wait,
+            host = %self.hostname(), user = %shown_lock_user(&self.lock.user), wait,
             "locked; waiting for it to free"
         );
         loop {
@@ -1408,7 +1455,7 @@ impl<C: Clock> TargetLock<C> {
             }
             if self.clock.monotonic() >= deadline {
                 tracing::warn!(
-                    host = %self.hostname(), user = %self.lock.user, wait,
+                    host = %self.hostname(), user = %shown_lock_user(&self.lock.user), wait,
                     "still locked after wait; giving up"
                 );
                 return Ok(false);
@@ -1851,6 +1898,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 mod tests {
     use super::*;
     use crate::connection::MockConnection;
+    use mtui_types::fixtures::{hostile_inline, hostile_inline_shown};
     use std::path::Path;
     use std::sync::Arc;
 
@@ -2077,6 +2125,199 @@ mod tests {
         assert!(rl.to_string().contains("locked by testuser (testing)"));
     }
 
+    /// A foreign lock line whose user and comment are hostile and one past their limits.
+    fn hostile_line(timestamp: u64) -> String {
+        format!(
+            "{timestamp}:{}:4242:{}",
+            hostile_inline(80),
+            hostile_inline(300)
+        )
+    }
+
+    #[test]
+    fn a_hostile_lock_is_shown_as_one_clean_bounded_line() {
+        let line = hostile_line(now());
+        let lock = RemoteLock::from_lockfile(&line).unwrap();
+        let (user, comment) = (hostile_inline_shown(80), hostile_inline_shown(300));
+        assert_eq!(lock.to_string(), format!("locked by {user} ({comment})."));
+        assert_eq!(
+            lock.shown_line(),
+            format!("1700000000:{user}:4242:{comment}")
+        );
+        assert_eq!(lock.to_lockfile(), line);
+    }
+
+    #[test]
+    fn a_lock_whose_user_or_comment_cleans_to_nothing_says_so() {
+        for blank in [
+            "\u{202e}",
+            "\u{1b}]52;c;AAAA",
+            "\t\u{2028}",
+            &" ".repeat(301),
+        ] {
+            let line = format!("1:{blank}:7:{blank} lease=dead01");
+            let lock = RemoteLock::from_lockfile(&line).unwrap();
+            assert_eq!(lock.to_string(), "locked by an unknown owner.", "{blank:?}");
+        }
+        let padded = "1:\tbob\u{2028}:7:\tbusy\u{2028} lease=dead01";
+        let lock = RemoteLock::from_lockfile(padded).unwrap();
+        assert_eq!(lock.to_string(), "locked by bob (busy).");
+    }
+
+    #[test]
+    fn a_shown_line_keeps_its_lease_and_cleans_its_timestamp() {
+        let line = format!(
+            "{}:alice:7:{} lease=dead01",
+            hostile_inline(80),
+            hostile_inline(300)
+        );
+        assert_eq!(
+            RemoteLock::from_lockfile(&line).unwrap().shown_line(),
+            format!(
+                "{}:alice:7:{} lease=dead01",
+                hostile_inline_shown(80),
+                hostile_inline_shown(300)
+            )
+        );
+    }
+
+    #[test]
+    fn an_ordinary_lock_is_shown_whole() {
+        let rrid = format!("SUSE:Maintenance:{0}:{0}", u64::MAX);
+        let user = "u".repeat(80);
+        for comment in [
+            format!("mtui pool {rrid} [{rrid}]"),
+            format!("testing of {rrid}"),
+            "c".repeat(300),
+        ] {
+            let lock = RemoteLock {
+                timestamp: u64::MAX.to_string(),
+                user: user.clone(),
+                pid: u32::MAX,
+                comment: leased_comment(&comment, &"z".repeat(LEASE_ID_MAX)),
+            };
+            assert_eq!(lock.to_string(), format!("locked by {user} ({comment})."));
+            assert_eq!(lock.shown_line(), lock.to_lockfile());
+        }
+    }
+
+    #[test]
+    fn a_hostile_owner_is_named_as_one_clean_bounded_line() {
+        let owner = |by: &str| LockOwner {
+            by: by.to_owned(),
+            since: "then".to_owned(),
+            ..Default::default()
+        };
+        let hostile = hostile_inline(80);
+        let user = hostile_inline_shown(80);
+        let repl =
+            |by: &str, me: &str| contended_lock_reason(&owner(by), me, ContendedSurface::Repl);
+        assert_eq!(
+            repl(&hostile, "bob"),
+            format!(
+                "held by {user} since then, possibly a live mtui; check list_locks \
+                 (unlock --force clears every selected host)"
+            )
+        );
+        assert_eq!(
+            repl(&hostile, &hostile),
+            format!(
+                "held by {user} (you) since then, possibly another mtui of yours; check \
+                 list_locks and your other sessions (unlock --force clears every selected host)"
+            )
+        );
+        assert_eq!(
+            repl("al\u{200b}ice", "alice"),
+            "held by alice since then, possibly a live mtui; check list_locks \
+             (unlock --force clears every selected host)"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_user_that_reads_as_ours_only_once_cleaned_does_not_own_the_lock() {
+        let line = format!("{}:test\u{200b}user:{}", now(), std::process::id());
+        let conn = MockConnection::new("h1").with_file(TARGET_LOCK_PATH, line.as_bytes());
+        let handle = conn.clone();
+        let err = tl(conn, FakeClock::new(now()))
+            .unlock(false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "h1 is locked by testuser.");
+        assert_eq!(
+            handle.file_contents(TARGET_LOCK_PATH).unwrap(),
+            line.as_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_rrid_that_reads_as_ours_only_once_cleaned_does_not_own_the_claim() {
+        let line = format!(
+            "{}:testuser:1:mtui pool SUSE:Maintenance:1:\u{200b}2 [x]",
+            now()
+        );
+        let conn = MockConnection::new("h1").with_file(POOL_LOCK_PATH, line.as_bytes());
+        let handle = conn.clone();
+        let err = pool(conn, "SUSE:Maintenance:1:2")
+            .unlock(false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "h1 is locked by testuser (mtui pool SUSE:Maintenance:1:2 [x])."
+        );
+        assert_eq!(
+            handle.file_contents(POOL_LOCK_PATH).unwrap(),
+            line.as_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reaped_hostile_lock_is_logged_as_one_clean_line() {
+        let line = hostile_line(now() - 200_000);
+        let conn = |path: &str| MockConnection::new("h1").with_file(path, line.as_bytes());
+        for (mut lock, what) in [
+            (reaping_lock(conn(TARGET_LOCK_PATH)), "lock"),
+            (
+                pool(conn(POOL_LOCK_PATH), "SUSE:Maintenance:1:2"),
+                "pool claim",
+            ),
+        ] {
+            let events = capture_events(async {
+                assert!(lock.reap_if_stale().await.unwrap());
+            })
+            .await;
+            assert_eq!(
+                events,
+                format!(
+                    " message=removing stale {what} host=h1 user={} hours=55",
+                    hostile_inline_shown(80)
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_hostile_lock_is_logged_as_clean_lines() {
+        let mut c = reaping_cfg();
+        c.lock_wait = 1;
+        c.lock_wait_poll = 1;
+        let conn = MockConnection::new("h1")
+            .with_file(TARGET_LOCK_PATH, hostile_line(now() - 60).into_bytes());
+        let mut lock = TargetLock::with_clock(Box::new(conn), &c, FakeClock::new(now()));
+        let events = capture_events(async {
+            lock.lock("").await.unwrap_err();
+        })
+        .await;
+        let user = hostile_inline_shown(80);
+        assert_eq!(
+            events,
+            format!(
+                " message=locked; waiting for it to free host=h1 user={user} wait=1\n \
+                 message=still locked after wait; giving up host=h1 user={user} wait=1"
+            )
+        );
+    }
+
     #[test]
     fn roundtrip_preserves_fields() {
         let original = RemoteLock {
@@ -2091,7 +2332,7 @@ mod tests {
 
     // --- test scaffolding ---------------------------------------------------
 
-    use crate::target::test_support::{FakeClock, cfg};
+    use crate::target::test_support::{FakeClock, capture_events, cfg};
 
     fn tl(conn: MockConnection, clock: FakeClock) -> TargetLock<FakeClock> {
         TargetLock::with_clock(Box::new(conn), &cfg(), clock)
@@ -4569,6 +4810,25 @@ mod lease_tests {
         assert!(
             events.contains("removing an expired lease of yours") && events.contains(&stale),
             "{events}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reaped_hostile_lease_of_mine_is_logged_as_one_clean_line() {
+        use mtui_types::fixtures::{hostile_inline, hostile_inline_shown};
+        let line = format!("1:testuser:4242:{} lease=dead01", hostile_inline(300));
+        let mut lock = op(host_with(TARGET_LOCK_PATH, &line, NOW - 901));
+        let events = capture_events(async {
+            assert!(lock.reap_if_stale().await.unwrap());
+        })
+        .await;
+        assert_eq!(
+            events,
+            format!(
+                " message=removing an expired lease of yours (operation lock) host=h1 \
+                 line=1:testuser:4242:{} lease=dead01 renewed_secs_ago=901",
+                hostile_inline_shown(300)
+            )
         );
     }
 

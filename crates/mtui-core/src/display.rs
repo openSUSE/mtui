@@ -327,7 +327,8 @@ impl CommandPromptDisplay {
     /// Displays the lock status of a host.
     ///
     /// Takes an already-resolved [`LockStatus`]; "me" replaces `locked_by` when
-    /// [`LockStatus::is_mine`] is set.
+    /// [`LockStatus::is_mine`] is set. The user and the comment are each shown as
+    /// one clean, bounded line.
     pub(crate) fn list_locks(&mut self, hostname: &str, system: &System, lock: &LockStatus) {
         let sys = system.to_string();
         if lock.invalid {
@@ -337,12 +338,13 @@ impl CommandPromptDisplay {
             let by = match &lock.sibling {
                 Some(label) => mtui_hosts::sibling_holder_name(label),
                 None if lock.is_mine => "me".to_owned(),
-                None => lock.locked_by.clone(),
+                None => mtui_hosts::shown_lock_user(&lock.locked_by),
             };
             let since = Self::yellow(self, &format!("since {} by {by}", lock.time));
             let mut line = format!("{hostname:20} {sys:20}: {since}");
-            if !lock.comment.is_empty() {
-                line.push_str(&format!(" : {}", lock.comment));
+            let comment = mtui_hosts::shown_lock_comment(&lock.comment);
+            if !comment.is_empty() {
+                line.push_str(&format!(" : {comment}"));
             }
             if let Some(lease) = lock.lease {
                 line.push_str(&format!(" (lease {lease})"));
@@ -395,10 +397,11 @@ impl CommandPromptDisplay {
                 self.println("");
             }
             for (pkg, vers) in pvs {
-                self.println(&format!("{pkg}:"));
+                self.println(&format!("{}:", one_line(pkg, Some(MESSAGE_LIMIT))));
                 let mut sorted = vers.clone();
                 sorted.sort_by(|a, b| b.cmp(a));
                 for (indent, ver) in sorted.iter().enumerate() {
+                    let ver = one_line(&ver.to_string(), Some(MESSAGE_LIMIT));
                     self.println(&format!("{}-> {ver}", "  ".repeat(indent)));
                 }
                 self.println("");
@@ -1055,6 +1058,46 @@ mod tests {
     }
 
     #[test]
+    fn list_locks_shows_a_hostile_user_and_comment_as_one_clean_line() {
+        use mtui_types::fixtures::{hostile_inline, hostile_inline_shown};
+        let shown = |locked_by: &str, comment: &str| {
+            let (mut d, buf) = buffered(ColorMode::Never);
+            let lock = LockStatus {
+                is_locked: true,
+                locked_by: locked_by.to_owned(),
+                time: "then".to_owned(),
+                comment: comment.to_owned(),
+                lease: Some(mtui_hosts::LeaseState::Live),
+                ..Default::default()
+            };
+            d.list_locks("h", &system("SLES"), &lock);
+            rendered(&buf)
+        };
+        let head = format!(
+            "{:20} {:20}: since then by",
+            "h",
+            system("SLES").to_string()
+        );
+        assert_eq!(
+            shown(&hostile_inline(80), &hostile_inline(300)),
+            format!(
+                "{head} {} : {} (lease live)\n",
+                hostile_inline_shown(80),
+                hostile_inline_shown(300)
+            )
+        );
+        let (user, comment) = ("u".repeat(80), "c".repeat(300));
+        assert_eq!(
+            shown(&user, &comment),
+            format!("{head} {user} : {comment} (lease live)\n")
+        );
+        assert_eq!(
+            shown("alice", "\u{202e}"),
+            format!("{head} alice (lease live)\n")
+        );
+    }
+
+    #[test]
     fn list_locks_names_a_sibling_instead_of_me() {
         let (mut d, buf) = buffered(ColorMode::Never);
         let held = |sibling: &str| LockStatus {
@@ -1187,6 +1230,43 @@ mod tests {
         assert!(idx2 < idx1);
         assert!(out.contains("  -> 1.0-1"));
         assert!(!out.contains("version history from:"));
+    }
+
+    /// What `list_versions` prints for one host's `pkg` with `versions`.
+    fn versions_shown(pkg: &str, versions: &[&str]) -> String {
+        let (mut d, buf) = buffered(ColorMode::Never);
+        let versions = versions
+            .iter()
+            .map(|v| RPMVersion::parse(v).unwrap())
+            .collect();
+        d.list_versions(&[(
+            vec![("h1".to_owned(), system("SLES"))],
+            vec![(pkg.to_owned(), versions)],
+        )]);
+        rendered(&buf)
+    }
+
+    #[test]
+    fn list_versions_shows_a_hostile_name_and_version_as_one_clean_line_each() {
+        use mtui_types::fixtures::{hostile_inline, hostile_inline_shown};
+        let (hostile, shown) = (hostile_inline(300), hostile_inline_shown(300));
+        assert_eq!(
+            versions_shown(&hostile, &[&hostile]),
+            format!("{shown}:\n-> {shown}\n\n")
+        );
+        let longest = "v".repeat(300);
+        assert_eq!(
+            versions_shown(&longest, &[&longest]),
+            format!("{longest}:\n-> {longest}\n\n")
+        );
+    }
+
+    #[test]
+    fn list_versions_sorts_by_the_version_as_read() {
+        assert_eq!(
+            versions_shown("pkg", &["1.5-1", "1\u{1b}[9m.0-1"]),
+            "pkg:\n-> 1.0-1\n  -> 1.5-1\n\n"
+        );
     }
 
     #[test]

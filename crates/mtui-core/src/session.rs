@@ -20,7 +20,7 @@ use mtui_datasources::teregen::TokenStore;
 use mtui_hosts::MockConnection;
 use mtui_hosts::{
     Connection, HostArbiter, HostError, HostsGroup, LockOutcome, OpLockHolders, Owner, Prompter,
-    Target,
+    Target, shown_lock_comment, shown_lock_user,
 };
 use mtui_testreport::reports::CommandSetGap;
 use mtui_testreport::{
@@ -458,12 +458,17 @@ impl HostFailure {
         match self {
             Self::Unreachable => "unreachable".to_owned(),
             Self::ProductsUnreadable(error) => format!("products unreadable: {error}"),
-            Self::ClaimedBy(Some(rrid)) => format!("claimed by {rrid}"),
-            Self::ClaimedBy(None) => "claimed remotely".to_owned(),
+            Self::ClaimedBy(rrid) => match rrid.as_deref().map(shown_lock_comment) {
+                Some(rrid) if !rrid.is_empty() => format!("claimed by {rrid}"),
+                _ => "claimed remotely".to_owned(),
+            },
             Self::ClaimFailed => "pool claim failed".to_owned(),
             Self::Unusable { gap, .. } => gap.to_string(),
             Self::OperationLocked { by, since } => {
-                format!("operation lock held by {by} since {since}")
+                format!(
+                    "operation lock held by {} since {since}",
+                    shown_lock_user(by)
+                )
             }
         }
     }
@@ -1982,7 +1987,7 @@ impl Session {
                     match target.foreign_operation_lock().await {
                         Ok(None) => {}
                         Ok(Some(owner)) => {
-                            warn!(host = %host, by = %owner.by, since = %owner.since, "operation lock held elsewhere; skipping");
+                            warn!(host = %host, by = %shown_lock_user(&owner.by), since = %owner.since, "operation lock held elsewhere; skipping");
                             return Err((
                                 host,
                                 HostFailure::OperationLocked {
@@ -7095,6 +7100,52 @@ mod tests {
                 .file_contents(mtui_hosts::POOL_LOCK_PATH)
                 .is_some(),
             "the sibling's claim must be observable, or the check above proves nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pool_host_under_a_hostile_owners_lock_names_it_as_one_clean_line() {
+        use crate::commands::testkit::log_capture;
+        use mtui_types::fixtures::{hostile_inline, hostile_inline_shown};
+        let held = "held-primary.invalid";
+        let conn = locked_host(held, op_lock_line(&hostile_inline(80), 99, 60));
+
+        log_capture::start();
+        let (_dir, _s, _arbiter, _unserved, failures) =
+            draw_pool_primary(&[(held, conn)], held).await;
+        let events: Vec<String> = log_capture::take()
+            .into_iter()
+            .map(|e| e.fields)
+            .filter(|f| f.contains("operation lock held elsewhere"))
+            .collect();
+
+        let [(_, failure @ HostFailure::OperationLocked { since, .. })] = &failures[..] else {
+            panic!("{failures:?}");
+        };
+        let user = hostile_inline_shown(80);
+        assert_eq!(
+            failure.render(),
+            format!("operation lock held by {user} since {since}")
+        );
+        assert_eq!(
+            events,
+            [format!(
+                " message=operation lock held elsewhere; skipping host={held} by={user} \
+                 since={since}"
+            )]
+        );
+    }
+
+    #[test]
+    fn a_hostile_claim_is_named_as_one_clean_bounded_line() {
+        use mtui_types::fixtures::{hostile_inline, hostile_inline_shown};
+        assert_eq!(
+            HostFailure::ClaimedBy(Some(hostile_inline(300))).render(),
+            format!("claimed by {}", hostile_inline_shown(300))
+        );
+        assert_eq!(
+            HostFailure::ClaimedBy(Some("\u{202e}".to_owned())).render(),
+            "claimed remotely"
         );
     }
 

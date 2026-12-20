@@ -8945,6 +8945,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn abort_unlock_contended_names_a_hostile_owner_as_one_clean_bounded_line() {
+        use mtui_types::fixtures::{hostile_inline, hostile_inline_shown};
+        let mut summary = AbortUnlock {
+            session_user: "bob".to_owned(),
+            ..Default::default()
+        };
+        summary.absorb(BTreeMap::from([(
+            "h1".to_owned(),
+            LockOutcome::Contended(LockOwner {
+                by: hostile_inline(80),
+                since: "then".to_owned(),
+                ..Default::default()
+            }),
+        )]));
+        assert_eq!(
+            summary.clause(),
+            Some(format!(
+                "still locked: h1 (held by {} since then, possibly a live mtui; check with \
+                 `list_locks`; `unlock --force` releases the whole group of every loaded \
+                 template)",
+                hostile_inline_shown(80)
+            ))
+        );
+    }
+
     /// Two contended hosts with distinct foreign owners render one `still
     /// locked` segment each, naming the right owner with the whole-group scope.
     #[test]
