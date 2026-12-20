@@ -86,7 +86,7 @@ pub fn parse_os_release(bytes: &[u8]) -> Result<(String, String, String)> {
 
     let missing = |k: &str| HostError::Sftp {
         host: String::new(),
-        reason: format!("/etc/os-release missing required key {k}"),
+        reason: format!("missing required key {k}"),
     };
     let id = info.get("ID").ok_or_else(|| missing("ID"))?.clone();
     let version = info

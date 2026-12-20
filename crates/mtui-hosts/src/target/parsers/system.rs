@@ -96,12 +96,12 @@ pub async fn parse_system(conn: &mut dyn Connection) -> Result<(System, Transact
             (true, prod_files)
         }
         Err(HostError::SftpNotFound { .. }) => (false, Vec::new()),
-        Err(e) => return Err(e),
+        Err(e) => return Err(at(&hostname, PRODUCTS_DIR, e)),
     };
 
     // Step 2: non-SUSE hosts fall back to /etc/os-release, then to RHEL 6.
     if !suse {
-        return parse_non_suse(sftp.as_ref())
+        return parse_non_suse(sftp.as_ref(), &hostname)
             .await
             .map(|(system, transactional)| (system, transactional.into()));
     }
@@ -129,6 +129,17 @@ pub async fn parse_system(conn: &mut dyn Connection) -> Result<(System, Transact
     Ok((System::new(base, addons, dangling_base), transactional))
 }
 
+/// Names the host and the file in an error that carries only a reason.
+fn at(hostname: &str, path: &str, e: HostError) -> HostError {
+    match e {
+        HostError::Sftp { reason, .. } => HostError::Sftp {
+            host: hostname.to_owned(),
+            reason: format!("{}: {reason}", one_line(path, Some(QUOTE_LIMIT))),
+        },
+        e => e,
+    }
+}
+
 /// Resolves the base product through the `baseproduct` symlink, then reads it
 /// and every remaining product file at once.
 ///
@@ -141,7 +152,7 @@ async fn read_products(
     hostname: &str,
     mut files: Vec<String>,
 ) -> Result<(SystemProduct, BTreeSet<SystemProduct>, bool)> {
-    let basefile = resolve_basefile(sftp).await?;
+    let basefile = resolve_basefile(sftp, hostname).await?;
     if let Some(name) = &basefile {
         files.retain(|f| f != name);
     }
@@ -152,7 +163,11 @@ async fn read_products(
         .map(|f| format!("{PRODUCTS_DIR}/{f}"))
         .collect();
     let mut reads = stream::iter(paths)
-        .map(|path| async move { sftp.open(Path::new(&path)).await })
+        .map(|path| async move {
+            let read = sftp.open(Path::new(&path)).await;
+            read.and_then(|bytes| product::parse_product(&bytes))
+                .map_err(|e| at(hostname, &path, e))
+        })
         .buffered(MAX_CONCURRENT_READS)
         .collect::<Vec<_>>()
         .await
@@ -169,10 +184,7 @@ async fn read_products(
             SystemProduct::new("unknown", "", "")
         }
         Some(basefile) => match reads.next().expect("one read per path") {
-            Ok(bytes) => {
-                let (name, version, arch) = product::parse_product(&bytes)?;
-                SystemProduct::new(name, version, arch)
-            }
+            Ok((name, version, arch)) => SystemProduct::new(name, version, arch),
             Err(HostError::SftpNotFound { .. }) => {
                 // Dangling symlink: the target product file is gone. Warn
                 // and fall back to a best-effort base from the link name.
@@ -192,7 +204,7 @@ async fn read_products(
 
     let mut addons: BTreeSet<SystemProduct> = BTreeSet::new();
     for read in reads {
-        let (name, version, arch) = product::parse_product(&read?)?;
+        let (name, version, arch) = read?;
         addons.insert(SystemProduct::new(name, version, arch));
     }
     Ok((base, addons, dangling_base))
@@ -210,7 +222,7 @@ async fn probe_transactional(sftp: &dyn SftpSession, hostname: &str) -> Result<T
                 break;
             }
             Err(HostError::SftpNotFound { .. }) => continue,
-            Err(e) => return Err(e),
+            Err(e) => return Err(at(hostname, conf, e)),
         }
     }
 
@@ -237,7 +249,7 @@ async fn probe_transactional(sftp: &dyn SftpSession, hostname: &str) -> Result<T
                 warn!(host = %hostname, "{MOUNTS} not found; root mode unknown");
                 Transactional::Assumed
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(at(hostname, MOUNTS, e)),
         }
     };
     match transactional {
@@ -274,19 +286,17 @@ fn root_is_read_only(mounts: &[u8]) -> Option<bool> {
 
 /// Handles the non-SUSE path: `/etc/os-release` → parsed product, or RHEL 6 when
 /// that file is absent.
-async fn parse_non_suse(sftp: &dyn SftpSession) -> Result<(System, bool)> {
-    match sftp.open(Path::new(OS_RELEASE)).await {
-        Ok(bytes) => {
-            let (name, version, arch) = product::parse_os_release(&bytes)?;
-            Ok((
-                System::new(
-                    SystemProduct::new(name, version, arch),
-                    BTreeSet::new(),
-                    false,
-                ),
+async fn parse_non_suse(sftp: &dyn SftpSession, hostname: &str) -> Result<(System, bool)> {
+    let read = sftp.open(Path::new(OS_RELEASE)).await;
+    match read.and_then(|bytes| product::parse_os_release(&bytes)) {
+        Ok((name, version, arch)) => Ok((
+            System::new(
+                SystemProduct::new(name, version, arch),
+                BTreeSet::new(),
                 false,
-            ))
-        }
+            ),
+            false,
+        )),
         Err(HostError::SftpNotFound { .. }) => {
             // TODO: old RH systems have only /etc/redhat-release.
             Ok((
@@ -298,7 +308,7 @@ async fn parse_non_suse(sftp: &dyn SftpSession) -> Result<(System, bool)> {
                 false,
             ))
         }
-        Err(e) => Err(e),
+        Err(e) => Err(at(hostname, OS_RELEASE, e)),
     }
 }
 
@@ -308,11 +318,11 @@ async fn parse_non_suse(sftp: &dyn SftpSession) -> Result<(System, bool)> {
 /// (`SLES.prod`); both normalize to the basename so the product file is looked
 /// up under `/etc/products.d`. A missing/empty target yields `None` (treated as
 /// a dangling base).
-async fn resolve_basefile(sftp: &dyn SftpSession) -> Result<Option<String>> {
+async fn resolve_basefile(sftp: &dyn SftpSession, hostname: &str) -> Result<Option<String>> {
     let target = match sftp.readlink(Path::new(BASEPRODUCT_LINK)).await {
         Ok(t) => t,
         Err(HostError::SftpNotFound { .. }) => return Ok(None),
-        Err(e) => return Err(e),
+        Err(e) => return Err(at(hostname, BASEPRODUCT_LINK, e)),
     };
     if target.is_empty() {
         return Ok(None);
@@ -501,6 +511,95 @@ mod tests {
         assert_eq!(conn.sftp_session_count(), 1);
     }
 
+    #[tokio::test]
+    async fn every_read_or_parse_error_names_the_host_and_the_file() {
+        const DENIED: &str = "Permission denied: Permission denied";
+        let conf = || sles_with_two_addons().with_file("/etc/transactional-update.conf", b"");
+        let other = || MockConnection::new("sles.example").with_missing_dir("/etc/products.d");
+        let bad_xml = b"<product><name>x</wrong></product>";
+        let xml = "product XML parse error: ill-formed document: \
+                   expected `</name>`, but `</wrong>` was found";
+        let cases = [
+            (
+                sles_with_two_addons().with_transient_listdir_failures("/etc/products.d", 1),
+                "/etc/products.d",
+                "Timeout",
+            ),
+            (
+                sles_with_two_addons().with_open_error("/etc/products.d/baseproduct"),
+                "/etc/products.d/baseproduct",
+                DENIED,
+            ),
+            (
+                sles_with_two_addons().with_open_error("/etc/products.d/SLES.prod"),
+                "/etc/products.d/SLES.prod",
+                DENIED,
+            ),
+            (
+                sles_with_two_addons().with_file("/etc/products.d/SLES.prod", bad_xml),
+                "/etc/products.d/SLES.prod",
+                xml,
+            ),
+            (
+                sles_with_two_addons().with_file("/etc/products.d/sle-we.prod", bad_xml),
+                "/etc/products.d/sle-we.prod",
+                xml,
+            ),
+            (
+                sles_with_two_addons().with_open_error("/etc/transactional-update.conf"),
+                "/etc/transactional-update.conf",
+                DENIED,
+            ),
+            (
+                conf().with_open_error("/proc/self/mounts"),
+                "/proc/self/mounts",
+                DENIED,
+            ),
+            (
+                other().with_open_error("/etc/os-release"),
+                "/etc/os-release",
+                DENIED,
+            ),
+            (
+                other().with_file("/etc/os-release", b"ID=x\n"),
+                "/etc/os-release",
+                "missing required key VERSION_ID",
+            ),
+        ];
+        for (mut conn, path, reason) in cases {
+            let err = super::parse_system(&mut conn).await.expect_err(path);
+            assert_eq!(
+                err.to_string(),
+                format!("sftp error on sles.example: {path}: {reason}")
+            );
+        }
+    }
+
+    /// A file name is the server's text too: a long one must not push the cause
+    /// out of a line its reader cuts.
+    #[tokio::test]
+    async fn a_long_file_name_is_cut_before_the_cause() {
+        let name = format!("{}.prod", "x".repeat(250));
+        let path = format!("/etc/products.d/{name}");
+        let mut conn = MockConnection::new("sles.example")
+            .with_listing("/etc/products.d", ["SLES.prod", name.as_str()])
+            .with_link("/etc/products.d/baseproduct", "SLES.prod")
+            .with_file(
+                "/etc/products.d/SLES.prod",
+                b"<product><name>SLES</name></product>",
+            )
+            .with_open_error(&path);
+        let err = super::parse_system(&mut conn).await.expect_err("refused");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "sftp error on sles.example: {}{}: Permission denied: Permission denied",
+                &path[..80],
+                mtui_types::sanitize::TRUNCATION_MARK
+            )
+        );
+    }
+
     const RTT: std::time::Duration = std::time::Duration::from_millis(100);
 
     fn sftp_reason(err: crate::error::HostError) -> String {
@@ -531,7 +630,10 @@ mod tests {
         let err = super::parse_system(&mut conn)
             .await
             .expect_err("addon fails");
-        assert_eq!(sftp_reason(err), "open failed: /etc/products.d/sle-ha.prod");
+        assert_eq!(
+            sftp_reason(err),
+            "/etc/products.d/sle-ha.prod: Permission denied: Permission denied"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -543,7 +645,10 @@ mod tests {
             .with_sftp_path_delay("/usr/etc/transactional-update.conf", RTT)
             .with_sftp_path_delay("/etc/products.d/sle-ha.prod", 5 * RTT);
         let err = super::parse_system(&mut conn).await.expect_err("both fail");
-        assert_eq!(sftp_reason(err), "open failed: /etc/products.d/sle-ha.prod");
+        assert_eq!(
+            sftp_reason(err),
+            "/etc/products.d/sle-ha.prod: Permission denied: Permission denied"
+        );
     }
 
     #[tokio::test(start_paused = true)]

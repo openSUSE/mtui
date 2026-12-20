@@ -1606,6 +1606,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   products on connect, the retry uses a new subsystem. The retries went back
   to the one that had just failed, so the host could be dropped although SSH
   was still up (#1186).
+- A reference host that accepts SSH but whose products or root mode cannot be
+  read is no longer reported as `unreachable`. `add_host` gives its reason as
+  `products unreadable: <error>`, the error as one clean line cut at 300
+  characters, and `load_template`, which printed nothing for it, prints
+  `skipped <host>: products unreadable: <error>`. The error of a file that
+  cannot be read or parsed now names the host and the file, also in
+  `reload_products`' `reload failed (...)` line. A host that cannot be
+  connected, or whose connection is down when the last try fails, is still
+  `unreachable`; one whose reads time out on a connection that is still open
+  is `products unreadable`, as it may be only its SFTP server that hangs
+  (#1185).
 - Only a base product file that does not exist is taken for a dangling
   `baseproduct` link. Any other error opening or reading it was logged as one
   too, and after a permission error or a failed read the host was read with a
@@ -1613,9 +1624,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   as it does for an addon's product file. A connect tries the read up to four
   times and, if no try succeeds, logs the error and drops the host, also when
   no update is loaded. With an update loaded, a host read without a version
-  was refused before too, as `base product unreadable (...)`; now
-  `load_template` prints no line for it, `add_host` calls it `unreachable`
-  where it gives a reason, and the error itself is only in the log.
+  was refused before too, as `base product unreadable (...)`; now `add_host`
+  and `load_template` give its reason as `products unreadable: <error>`.
   `reload_products` reports the host as failed and keeps its previous
   products (#1174).
 - `upload to ... refused on ...` shows the directory it names as clean text:

@@ -1182,9 +1182,11 @@ impl Target {
     /// # Errors
     ///
     /// Propagates [`HostError::Connect`] / [`HostError::Auth`] from
-    /// [`SshConnection::connect`] when the host is unreachable or auth fails, and
-    /// the last [`parse_system`] error when the system
-    /// cannot be parsed after the retry budget is exhausted.
+    /// [`SshConnection::connect`] when the host is unreachable or auth fails.
+    /// When the system cannot be parsed after the retry budget is exhausted,
+    /// the last [`parse_system`] error comes back as
+    /// [`HostError::ProductsUnreadable`], or as it is when the SSH link is down
+    /// by then: that host is gone, whatever its products.
     pub async fn connect(&mut self) -> Result<()> {
         self.dial().await?;
 
@@ -1195,7 +1197,10 @@ impl Target {
         let lock_check = check_stale_lock(self.lock.as_mut(), &self.hostname);
         let parse = async {
             match self.connection.as_deref_mut() {
-                Some(conn) => parse_with_retries(conn, &self.hostname).await.map(Some),
+                Some(conn) => match parse_with_retries(conn, &self.hostname).await {
+                    Err(e) if conn.is_active() => Err(HostError::ProductsUnreadable(Box::new(e))),
+                    parsed => parsed.map(Some),
+                },
                 None => Ok(None),
             }
         };
@@ -2410,9 +2415,12 @@ mod tests {
             );
         let mut t = enabled_with(conn);
 
+        let err = t.connect().await.expect_err("the base file is malformed");
         assert!(
-            t.connect().await.is_err(),
-            "an unparseable system must fail connect so the host is dropped"
+            matches!(&err, HostError::ProductsUnreadable(e)
+                if matches!(&**e, HostError::Sftp { reason, .. }
+                    if reason.starts_with("/etc/products.d/SLES.prod: product XML parse error: "))),
+            "{err:?}"
         );
     }
 
@@ -2447,11 +2455,17 @@ mod tests {
             .with_open_error("/etc/products.d/SLES.prod");
         let mut t = enabled_with(conn);
 
-        let shown = "sftp error on test-host.example.com: open failed: /etc/products.d/SLES.prod";
+        let shown = "sftp error on test-host.example.com: /etc/products.d/SLES.prod: \
+                     Permission denied: Permission denied";
         let started = tokio::time::Instant::now();
         let mut events = crate::target::test_support::capture_leveled_events(async {
             let err = t.connect().await.expect_err("the base file is unreadable");
             assert_eq!(err.to_string(), shown);
+            assert!(
+                matches!(&err, HostError::ProductsUnreadable(e)
+                    if matches!(**e, HostError::Sftp { .. })),
+                "{err:?}"
+            );
         })
         .await;
 
@@ -2500,6 +2514,80 @@ mod tests {
             t.connect().await.is_err(),
             "exhausting the parse retry budget must fail connect"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_tells_unreadable_products_from_a_host_that_stopped_answering() {
+        let mut t = enabled_with(MockConnection::new("h1").with_sftp_session_error("no subsystem"));
+        let err = t.connect().await.expect_err("no SFTP session opens");
+        assert!(
+            matches!(&err, HostError::ProductsUnreadable(e)
+                if matches!(&**e, HostError::Transport { reason, .. } if reason == "no subsystem")),
+            "{err:?}"
+        );
+
+        let mut t = enabled_with(MockConnection::new("h1").inactive().failing_reconnect());
+        let err = t.connect().await.expect_err("the link is gone");
+        assert!(matches!(err, HostError::ReconnectFailed { .. }), "{err:?}");
+    }
+
+    /// A timed-out read on an open link does not prove the host gone.
+    #[tokio::test(start_paused = true)]
+    async fn connect_takes_a_timed_out_read_on_an_open_link_for_unreadable_products() {
+        let path = "/etc/products.d/SLES.prod";
+        let mut t = enabled_with(sles("h1").with_open_timeout(path));
+        let err = t.connect().await.expect_err("the read times out");
+        assert!(
+            matches!(&err, HostError::ProductsUnreadable(e)
+                if matches!(&**e, HostError::SftpTimeout { path: p, .. } if p == path)),
+            "{err:?}"
+        );
+    }
+
+    /// A link lost on the last try, where no redial follows, leaves the host
+    /// unreachable; one lost earlier leaves it to the redial.
+    #[tokio::test(start_paused = true)]
+    async fn connect_tells_a_link_lost_during_the_read_from_unreadable_products() {
+        let path = "/etc/products.d/SLES.prod";
+        let conn = sles("h1")
+            .with_open_error(path)
+            .with_link_lost_on_open(path, 4);
+        let handle = conn.clone();
+        let started = tokio::time::Instant::now();
+        let err = enabled_with(conn).connect().await.expect_err("link lost");
+        assert!(
+            matches!(&err, HostError::Sftp { reason, .. }
+                if *reason == format!("{path}: session closed")),
+            "{err:?}"
+        );
+        assert_eq!(started.elapsed(), std::time::Duration::from_millis(1500));
+        assert_eq!(handle.reconnect_count(), 0);
+
+        let conn = sles("h1")
+            .with_open_timeout(path)
+            .with_link_lost_on_open(path, 4);
+        let err = enabled_with(conn).connect().await.expect_err("link lost");
+        assert!(matches!(err, HostError::SftpTimeout { .. }), "{err:?}");
+
+        let lost_once = || sles("h1").with_link_lost_on_open(path, 1);
+        let mut t = enabled_with(lost_once().failing_reconnect());
+        let err = t.connect().await.expect_err("no redial succeeds");
+        assert!(matches!(err, HostError::ReconnectFailed { .. }), "{err:?}");
+
+        let mut t = enabled_with(lost_once());
+        t.connect().await.expect("the redial succeeds");
+        assert_eq!(t.system().get_base().name, "SLES");
+    }
+
+    /// A SLES host whose products parse.
+    fn sles(host: &str) -> MockConnection {
+        MockConnection::new(host)
+            .with_listing("/etc/products.d", ["SLES.prod"])
+            .with_link("/etc/products.d/baseproduct", "SLES.prod")
+            .with_file(
+                "/etc/products.d/SLES.prod",
+                b"<product><name>SLES</name></product>",
+            )
     }
 
     #[tokio::test]

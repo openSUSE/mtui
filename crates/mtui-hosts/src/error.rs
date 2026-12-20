@@ -131,6 +131,12 @@ pub enum HostError {
         path: String,
     },
 
+    /// The host accepted SSH, but its products or root mode could not be read,
+    /// and the link was still open after the last try — raised by
+    /// [`Target::connect`](crate::Target::connect) with that try's error.
+    #[error(transparent)]
+    ProductsUnreadable(Box<HostError>),
+
     /// A host requested from a group is not a member of it — raised by
     /// `HostsGroup::select`.
     #[error("host {host} is not connected")]

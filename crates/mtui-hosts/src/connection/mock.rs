@@ -188,6 +188,8 @@ pub struct MockConnection {
     sftp_sessions: Arc<Mutex<usize>>,
     /// See [`with_sftp_session_delay`](Self::with_sftp_session_delay).
     sftp_session_delay: std::time::Duration,
+    /// See [`with_sftp_session_error`](Self::with_sftp_session_error).
+    sftp_session_error: Option<String>,
     /// See [`with_sftp_read_delay`](Self::with_sftp_read_delay).
     sftp_read_delay: std::time::Duration,
     /// See [`with_sftp_path_delay`](Self::with_sftp_path_delay).
@@ -252,6 +254,13 @@ pub struct MockConnection {
     missing_dirs: HashSet<PathBuf>,
     /// See [`with_open_error`](Self::with_open_error).
     sftp_open_errors: HashSet<PathBuf>,
+    /// See `with_open_timeout`.
+    sftp_open_timeouts: HashSet<PathBuf>,
+    /// See [`with_link_lost_on_open`](Self::with_link_lost_on_open).
+    link_lost_on_open: Option<(PathBuf, usize)>,
+    /// Set once that loss happened, until a reconnect; shared, as the clones
+    /// ride one link.
+    link_lost: Arc<std::sync::atomic::AtomicBool>,
     /// See `with_transient_listdir_failures`. The count is shared, so it
     /// decrements across `Clone`d handles.
     listdir_transient_failures: Arc<Mutex<HashMap<PathBuf, u32>>>,
@@ -300,6 +309,7 @@ impl MockConnection {
             events: Arc::new(Mutex::new(Vec::new())),
             sftp_sessions: Arc::new(Mutex::new(0)),
             sftp_session_delay: std::time::Duration::ZERO,
+            sftp_session_error: None,
             sftp_read_delay: std::time::Duration::ZERO,
             sftp_path_delays: HashMap::new(),
             cancel_on_sftp_session: None,
@@ -328,6 +338,9 @@ impl MockConnection {
             upload_failed: None,
             missing_dirs: HashSet::new(),
             sftp_open_errors: HashSet::new(),
+            sftp_open_timeouts: HashSet::new(),
+            link_lost_on_open: None,
+            link_lost: Arc::default(),
             listdir_transient_failures: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(feature = "shell")]
             shell_output: Vec::new(),
@@ -520,6 +533,14 @@ impl MockConnection {
     #[must_use]
     pub fn with_sftp_session_delay(mut self, delay: std::time::Duration) -> Self {
         self.sftp_session_delay = delay;
+        self
+    }
+
+    /// Scripts every [`sftp_session`](Connection::sftp_session) to fail with a
+    /// [`HostError::Transport`] carrying `reason`.
+    #[must_use]
+    pub fn with_sftp_session_error(mut self, reason: impl Into<String>) -> Self {
+        self.sftp_session_error = Some(reason.into());
         self
     }
 
@@ -897,10 +918,29 @@ impl MockConnection {
     }
 
     /// Scripts a file `path` to raise a generic (non not-found)
-    /// [`HostError::Sftp`] from [`sftp_open`](Connection::sftp_open).
+    /// [`HostError::Sftp`] from [`sftp_open`](Connection::sftp_open), or a link
+    /// `path` to raise it from [`readlink`](SftpSession::readlink).
     #[must_use]
     pub fn with_open_error(mut self, path: impl Into<PathBuf>) -> Self {
         self.sftp_open_errors.insert(path.into());
+        self
+    }
+
+    /// Scripts every open of `path` to raise [`HostError::SftpTimeout`] while
+    /// the link stays active.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_open_timeout(mut self, path: impl Into<PathBuf>) -> Self {
+        self.sftp_open_timeouts.insert(path.into());
+        self
+    }
+
+    /// Loses the link during the `nth` (1-based) open of `path`: that open and
+    /// every later one fail, and [`is_active`](Connection::is_active) is false,
+    /// until a [`reconnect`](Connection::reconnect) succeeds.
+    #[must_use]
+    pub fn with_link_lost_on_open(mut self, path: impl Into<PathBuf>, nth: usize) -> Self {
+        self.link_lost_on_open = Some((path.into(), nth));
         self
     }
 
@@ -1047,8 +1087,19 @@ impl MockConnection {
         Ok(self.listings.get(path).cloned().unwrap_or_default())
     }
 
+    /// The status a server refuses a file with; like a real one, it names no path.
+    fn permission_denied(&self) -> HostError {
+        HostError::Sftp {
+            host: self.hostname.clone(),
+            reason: "Permission denied: Permission denied".to_owned(),
+        }
+    }
+
     fn readlink(&self, path: &Path) -> Result<String> {
         self.record_sftp(MockSftpOp::Readlink(path.to_path_buf()));
+        if self.sftp_open_errors.contains(path) {
+            return Err(self.permission_denied());
+        }
         // An unscripted path is a missing symlink, which the SFTP layer reports
         // as `SftpNotFound` rather than a generic error; `parse_system` relies
         // on that to degrade a missing `baseproduct` to a dangling base.
@@ -1065,12 +1116,29 @@ impl MockConnection {
     /// delay, for the batched [`SftpSession`] — which already paid it once at
     /// session open, so a batch of reads pays one handshake, not one per read.
     fn open_no_handshake(&self, path: &Path) -> Result<Vec<u8>> {
-        self.record_sftp(MockSftpOp::Open(path.to_path_buf()));
-        if self.sftp_open_errors.contains(path) {
+        let op = MockSftpOp::Open(path.to_path_buf());
+        self.record_sftp(op.clone());
+        if let Some((on, nth)) = &self.link_lost_on_open
+            && on == path
+            && self.sftp_ops().iter().filter(|o| **o == op).count() == *nth
+        {
+            self.link_lost
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if self.sftp_open_timeouts.contains(path) {
+            return Err(HostError::SftpTimeout {
+                host: self.hostname.clone(),
+                path: path.display().to_string(),
+            });
+        }
+        if self.link_lost.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(HostError::Sftp {
                 host: self.hostname.clone(),
-                reason: format!("open failed: {}", path.display()),
+                reason: "session closed".to_owned(),
             });
+        }
+        if self.sftp_open_errors.contains(path) {
+            return Err(self.permission_denied());
         }
         self.files
             .lock()
@@ -1324,7 +1392,7 @@ impl Connection for MockConnection {
     }
 
     fn is_active(&self) -> bool {
-        self.active
+        self.active && !self.link_lost.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn set_command_timeout(&mut self, timeout: CommandTimeout) {
@@ -1369,6 +1437,8 @@ impl Connection for MockConnection {
             });
         }
         self.active = true;
+        self.link_lost
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -1647,11 +1717,17 @@ impl Connection for MockConnection {
     async fn sftp_session(&mut self) -> Result<Box<dyn SftpSession + '_>> {
         // Reconnect at entry as the ssh impl does, which is what
         // `parse_system`'s reconnect-then-retry under `Target::connect` expects.
-        if !self.active {
+        if !self.is_active() {
             self.reconnect(0, false).await?;
         }
         if !self.sftp_session_delay.is_zero() {
             tokio::time::sleep(self.sftp_session_delay).await;
+        }
+        if let Some(reason) = &self.sftp_session_error {
+            return Err(HostError::Transport {
+                host: self.hostname.clone(),
+                reason: reason.clone(),
+            });
         }
         *self.sftp_sessions.lock().expect("mock sftp sessions lock") += 1;
         if let Some(token) = &self.cancel_on_sftp_session {

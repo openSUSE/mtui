@@ -1255,6 +1255,21 @@ pub(crate) mod testkit {
             )
     }
 
+    /// A host that accepts SSH but whose products cannot be read, the error
+    /// holding a line break, a CSI, U+009B, U+202E and 400 `x`.
+    pub(crate) fn unreadable_products_host(host: &str) -> MockConnection {
+        MockConnection::new(host).with_sftp_session_error(format!(
+            "a\nb\u{1b}[2Jc\u{9b}31md\u{202e}e{}",
+            "x".repeat(400)
+        ))
+    }
+
+    /// The whole reason [`unreadable_products_host`] is refused with.
+    pub(crate) fn unreadable_products_reason(host: &str) -> String {
+        let error = format!("transport error on {host}: a bcde{}", "x".repeat(400));
+        format!("products unreadable: {}…[truncated]", &error[..300])
+    }
+
     /// A session (interactive `false`) whose active report has the named hosts,
     /// each mock echoing `stdout`, plus a captured display.
     #[must_use]
