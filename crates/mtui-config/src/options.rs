@@ -127,7 +127,8 @@ pub struct ComposerProduct {
 
 impl ComposerProduct {
     /// Parse `owner/repo#branch`; `None` unless the repository is an
-    /// `owner/repo` and the branch a non-empty run of `[A-Za-z0-9._-]`.
+    /// `owner/repo` and the branch a non-empty run of `[A-Za-z0-9._-]` that
+    /// does not start with `.`.
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         let (repo, branch) = raw.split_once('#')?;
@@ -170,7 +171,7 @@ fn default_composer_products() -> BTreeMap<String, Vec<ComposerProduct>> {
 }
 
 /// `value` parsed when every codestream and product in it is valid, else
-/// `default`, logged.
+/// `default`, logged. A codestream follows the rule of a branch.
 fn validated_composer_products(
     value: Option<BTreeMap<String, Vec<String>>>,
     default: BTreeMap<String, Vec<ComposerProduct>>,
@@ -1637,8 +1638,10 @@ pub(crate) mod tests {
             r#""1.2" = ["products/SLES"]"#,
             r#""1.2" = ["products/SLES#"]"#,
             r#""1.2" = ["products/SLES#../x"]"#,
+            r#""1.2" = ["products/SLES#.x"]"#,
             r#""1.2" = ["SLES#16.0"]"#,
             r#""../1.2" = ["products/SLES#16.0"]"#,
+            r#"".2" = ["products/SLES#16.0"]"#,
             "\"1.2\" = [\"products/SLES#16.0\"]\n\"1.3\" = [\"x\"]",
         ] {
             assert_eq!(products(bad), default_composer_products(), "{bad}");
