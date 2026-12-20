@@ -1624,6 +1624,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- The REPL's question `command '…' timed out on <host>; keep waiting?` and the
+  log lines written while a command runs on a host show the command as one
+  clean line: terminal escapes, invisible characters, carriage returns and
+  other control characters are dropped, a line feed, tab or Unicode line
+  separator becomes a space, and the user name and password of a URL that an
+  escape or invisible character hid from the masking are masked. An escape in
+  the command acted on the terminal, and a line break split the question. The
+  command that runs, the stored command log and the update checks' `command
+  failed` lines are unchanged. MCP: the tool name in the
+  `audit log: outcome record lost` warning is cleaned and masked the same way,
+  and one cut at 1,024 characters now ends in `…[truncated]` (#1227).
 - MCP: `report_statistics_write` refuses a value with no part to store and
   none dropped, such as `{}` or `{"time": {}}`, with a text that says it is
   empty. The refusal ended in `fits: []`, which gave no reason. A value whose parts were all dropped is

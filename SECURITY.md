@@ -51,8 +51,8 @@ In scope: defects in mtui itself. The security-relevant areas are:
   into the audit record,
   and `mtui_types::sanitize_urls_in_text`, which only masks and can miss a URL
   with an escape sequence in it, where it is parsed. The stored command log,
-  the log lines and the timeout prompt of a command, and the headless output
-  of `run` and `show_log`, still carry text masked that last way.
+  the update checks' `command failed` log lines, and the headless output of
+  `run` and `show_log` still carry text masked that last way.
 - **The MCP server.** `mtui-mcp --transport http` binds loopback
   (`127.0.0.1`) by default and relies on rmcp's DNS-rebinding guard. It
   exposes mtui commands — including ones that mutate remote hosts — to

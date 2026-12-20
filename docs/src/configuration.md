@@ -386,10 +386,13 @@ oscrc.
   command — log lines, the timeout prompt, errors, and the command and output
   kept in the per-host log that `showlog` and `export` print — masks the userinfo
   to `***`, including a URL a remote tool echoes back in its output. A password
-  that appears without a `scheme://…@` URL around it is not recognised. The
-  stored log keeps the host's control characters: one between a password and
-  its `@`, alone or in a terminal escape sequence, hides the URL from that
-  masking. The REPL's pager drops them and masks the URL as it is then shown,
+  that appears without a `scheme://…@` URL around it is not recognised. The log
+  lines written while a command runs and the timeout prompt show the command
+  as one line: escape sequences, invisible and other control characters are
+  dropped before the masking, and a line feed, tab or Unicode line separator
+  becomes a space. The stored log keeps the host's control characters: one
+  between a password and its `@`, alone or in a terminal escape sequence, hides
+  the URL from that masking. The REPL's pager drops them and masks the URL as it is then shown,
   each line on its own: a password that a line break separates from its `@` is
   not masked.
 - Every command a host runs is kept with its output on disk, in
