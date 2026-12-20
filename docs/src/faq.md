@@ -236,8 +236,9 @@ update, so there is nothing to install; <command> ran nothing on any host`.
 to pick a host for, and leaves the workflow as it was; `add_host -t <host>`
 still attaches a host. `export`, `list_packages`, `list_versions`,
 `show_update_repos` and `coverage` give the same reason when they have
-nothing to export, list or check, and so does `set_repo -A` when it adds no
-repository. `list_metadata` has a `Composed` row reading `none (minimal
+nothing to export, list or check, and so do `set_repo -A` when it adds no
+repository and `set_repo -A` or `-R` when there is no host to run on.
+`list_metadata` has a `Composed` row reading `none (minimal
 report with nothing to install: …)` unless the template was loaded stale;
 `review_state` says the same in its `composed:` line and `updates --live` in
 its `composed` cell, without loading the update, when the published report

@@ -95,7 +95,12 @@ impl Command for SetRepo {
         };
         if selected.is_empty() {
             session.restore_split_targets(selected, remainder);
-            return Err(CommandError::NoRefhostsDefined);
+            let error = CommandError::NoRefhostsDefined;
+            return Err(if minimal_report(session).is_some() {
+                CommandError::Other(with_minimal_report(session, &error.to_string()))
+            } else {
+                error
+            });
         }
         // SL/PI/OBS can set repos; the null report cannot.
         let has_set_repo = session.metadata().as_set_repo().is_some();
@@ -109,7 +114,7 @@ impl Command for SetRepo {
             }
             let set_repo = session.metadata().as_set_repo().expect("checked above");
             selected.fanout_set_repo(operation, set_repo, None).await;
-            // A minimal report explains an add or a removal of nothing, and nothing else.
+            // With hosts to run on, a minimal report explains only an add or a removal of nothing.
             let minimal = set_repo.repositories().is_some_and(|r| r.is_empty())
                 && minimal_report(session).is_some();
             // `last_repo()` aggregates the whole per-host `zypper ar/rr` +
@@ -375,11 +380,65 @@ mod tests {
 
     /// The session `no_targets_session` gives, as a full report would be:
     /// without `install.no_targets`, and still with no repository.
-    fn no_repository_session() -> (Session, crate::commands::testkit::Buffer) {
-        let (mut session, buf, _conns) = crate::commands::testkit::no_targets_session(&["h1"]);
+    fn no_repository_session(hosts: &[&str]) -> (Session, crate::commands::testkit::Buffer) {
+        let (mut session, buf, _conns) = crate::commands::testkit::no_targets_session(hosts);
         let base = session.metadata_mut().base_mut();
         base.document.as_mut().unwrap().install.no_targets = None;
         (session, buf)
+    }
+
+    #[tokio::test]
+    async fn no_host_on_a_minimal_report_fails_with_the_reason() {
+        for flag in ["-A", "-R"] {
+            let (mut session, _buf, _conns) = crate::commands::testkit::no_targets_session(&[]);
+            let err = SetRepo
+                .call(&mut session, &matches(&SetRepo, &[flag]))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "No refhosts defined (SUSE:SLFO:1.2:7819 is a minimal report: no product \
+                 composes this update, so there is nothing to install)",
+                "{flag}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_disabled_hosts_on_a_minimal_report_fail_with_the_reason_and_stay() {
+        for flag in ["-A", "-R"] {
+            let (mut session, _buf, _conns) = crate::commands::testkit::no_targets_session(&["h1"]);
+            session
+                .targets_mut()
+                .get_mut("h1")
+                .unwrap()
+                .set_state(mtui_types::enums::TargetState::Disabled);
+            let err = SetRepo
+                .call(&mut session, &matches(&SetRepo, &[flag]))
+                .await
+                .unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.starts_with("No refhosts defined (SUSE:SLFO:1.2:7819 is a minimal report: "),
+                "{flag}: {text}"
+            );
+            assert_eq!(session.targets().names(), ["h1"], "{flag}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_host_on_any_other_report_stays_no_refhosts_defined() {
+        for flag in ["-A", "-R"] {
+            let (mut session, _buf) = no_repository_session(&[]);
+            let err = SetRepo
+                .call(&mut session, &matches(&SetRepo, &[flag]))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CommandError::NoRefhostsDefined),
+                "{flag}: {err:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -396,7 +455,7 @@ mod tests {
         );
         assert_eq!(buf.contents(), "h1: this update has no repository to add\n");
 
-        let (mut session, buf) = no_repository_session();
+        let (mut session, buf) = no_repository_session(&["h1"]);
         let err = SetRepo
             .call(&mut session, &matches(&SetRepo, &["-A"]))
             .await
@@ -440,7 +499,7 @@ mod tests {
         );
         assert_eq!(conns[0].commands(), ["zypper -n ref"]);
 
-        let (mut session, buf) = no_repository_session();
+        let (mut session, buf) = no_repository_session(&["h1"]);
         SetRepo
             .call(&mut session, &matches(&SetRepo, &["-R"]))
             .await
