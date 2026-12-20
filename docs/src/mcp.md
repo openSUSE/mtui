@@ -1127,6 +1127,15 @@ and nothing is written there.
     update without a pull request URL of its own pull number is `unknown`:
     with no repository to check, the incident cannot be confirmed as its
     own.
+  - `list_metadata` shows each value as one line without terminal escapes or
+    invisible characters, and as `?` when nothing printable is left of it.
+    The category, rating, packager, reviewer, Slack review, product and test
+    platform are cut at 300 characters, marked `…[truncated]`; the repository,
+    pull request, build check and test report URLs, the lists of packages,
+    bugs and Jira issues and the reason beside `Embargoed` are never cut. A
+    user name and password in those URLs are shown as `***`. The `metadata`
+    rows of `--json` keep the report's text as it came, except `Composed`,
+    which mtui cleans and cuts in both forms.
   - `updates` reads the dashboard only when asked, with `field:
     ["Embargoed"]` or `embargoed`, and then once for the whole queue, never
     per row. `embargoed` (`yes`, `no`, `unknown`, `all`) filters before
