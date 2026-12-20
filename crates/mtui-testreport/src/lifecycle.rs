@@ -1187,6 +1187,21 @@ mod ingest_tests {
         }
     }
 
+    /// Mutation caught: a served or a missing `install.not_composed` recorded
+    /// as a difference from the schema this build ships.
+    #[tokio::test]
+    async fn not_composed_is_no_difference_served_or_not() {
+        for schema in [
+            mtui_types::fixtures::SCHEMA_DEPLOYED,
+            mtui_types::fixtures::SCHEMA_NOT_COMPOSED,
+        ] {
+            assert_eq!(
+                drift_after_loading(ResponseTemplate::new(200).set_body_string(schema)).await,
+                (None, Vec::new(), false, true)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn an_unreadable_schema_does_not_fail_the_load() {
         assert_eq!(

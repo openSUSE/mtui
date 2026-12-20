@@ -279,6 +279,68 @@ async fn no_targets_goes_back_unchanged_even_from_an_unreadable_body() {
     }
 }
 
+/// A full and a minimal report, each served without `install.not_composed`,
+/// with an empty one and with names; the body that cannot be read whole proves
+/// the key is sent by the typed model. Mutations caught: the field not
+/// serialised, an empty map skipped, an absent one sent.
+#[tokio::test]
+async fn not_composed_goes_back_as_served_after_an_edit() {
+    let names = serde_json::json!({"b": ["1-1.aarch64", "1-1.x86_64"]});
+    for report in [
+        mtui_types::fixtures::SLFO_GITEA.to_owned(),
+        mtui_types::fixtures::slfo_minimal(),
+    ] {
+        for served in [None, Some(serde_json::json!({})), Some(names.clone())] {
+            let mut value: serde_json::Value = serde_json::from_str(&report).unwrap();
+            if let Some(served) = &served {
+                value["install"]["not_composed"] = served.clone();
+            }
+            let whole = value.to_string();
+            let unreadable = format!("{}, \"zz\": 1e400}}", whole.strip_suffix('}').unwrap());
+            for raw in [whole, unreadable] {
+                let server = MockServer::start().await;
+                let (_dir, store_file) = store_path();
+                mount_auth_success(&server).await;
+                let doc = ReportDocument::from_str(&raw).expect("fixture document parses");
+                let document_path = format!("/reports/{}", doc.id);
+                Mock::given(method("PUT"))
+                    .and(path(document_path.clone()))
+                    .respond_with(
+                        ResponseTemplate::new(202)
+                            .set_body_string(serde_json::to_string(&doc).unwrap())
+                            .insert_header("etag", "\"fresh\""),
+                    )
+                    .mount(&server)
+                    .await;
+                let mut base = TestReportBase::new(Config::default());
+                base.document = Some(
+                    doc.with_field("/comment", serde_json::json!("edited"))
+                        .unwrap(),
+                );
+                base.document_etag = Some("\"x\"".to_owned());
+                base.adopt_unmodelled(&raw);
+
+                upload_current(&mut base, &client(&server, store_file), vec![])
+                    .await
+                    .expect("upload succeeds");
+
+                let requests = server.received_requests().await.unwrap();
+                let put = requests
+                    .iter()
+                    .find(|r| r.url.path() == document_path)
+                    .expect("the document PUT reached teregen");
+                let sent: serde_json::Value = serde_json::from_slice(&put.body).unwrap();
+                assert_eq!(sent["comment"], "edited");
+                assert_eq!(
+                    sent["install"].get("not_composed"),
+                    served.as_ref(),
+                    "{raw}"
+                );
+            }
+        }
+    }
+}
+
 /// The document PUT must precede any artifact PUT.
 #[tokio::test]
 async fn document_is_sent_before_artifacts() {

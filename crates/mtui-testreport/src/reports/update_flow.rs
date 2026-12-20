@@ -20513,6 +20513,7 @@ pub(crate) mod tests {
             targets: Vec::new(),
             test_platforms: Vec::new(),
             no_targets: None,
+            not_composed: None,
         };
         let mut judged = 0;
         for before in states {

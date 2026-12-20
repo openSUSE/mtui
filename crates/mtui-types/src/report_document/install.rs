@@ -18,6 +18,11 @@ pub struct Install {
     /// Present when the update has nothing to install.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_targets: Option<NoTargets>,
+    /// Each built package that no product repository of the update lists, on
+    /// any architecture, to every `version-release.arch` built. `None` is
+    /// unknown; an empty map means there is no such package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_composed: Option<BTreeMap<String, Vec<String>>>,
 }
 
 /// Why `install.targets` and `update.products` are empty (`install.no_targets`).
@@ -162,6 +167,7 @@ mod tests {
             ],
             test_platforms: Vec::new(),
             no_targets: None,
+            not_composed: None,
         };
         let composition = install.composition();
         assert_eq!(
@@ -185,6 +191,7 @@ mod tests {
             ],
             test_platforms: Vec::new(),
             no_targets: None,
+            not_composed: None,
         };
         let composition = install.composition();
         assert_eq!(

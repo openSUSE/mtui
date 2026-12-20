@@ -135,6 +135,7 @@ mod tests {
             }],
             test_platforms: Vec::<TestPlatform>::new(),
             no_targets: None,
+            not_composed: None,
         }
     }
 

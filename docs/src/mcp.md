@@ -958,7 +958,7 @@ and nothing is written there.
     ["<binary>"], "on": [{"product", "version", "archs"}]}], "not_composed":
     {"status": "unknown"}}`. Binaries composed by the same products, versions
     and architectures share one group, so each name and each product list is
-    sent once. TeReGen does not serve the built set yet, so the binaries
+    sent once. `install.not_composed` is not read here yet, so the binaries
     no product composes are unknown and `groups` may not hold all of the
     update's. The text adds one `composed: <update>: <products>` line per row
     (`SLES-SAP 16.0 only` for one product, `(not every binary on each)` when
@@ -2506,6 +2506,13 @@ recorded: `{{log:}}` already quotes them. A file reference quotes an upload:
 - Parameters (required): `section`. Plus optional `source` and `template`.
 - Returns `{ "id", "section", "data", "revision" }`. A section the report
   lacks refuses.
+- `install` holds `not_composed` when TeReGen served it: each package the
+  update built that no product repository of the update lists, on any
+  architecture, with every `version-release.arch` built for it. `{}` means
+  there is no such package; without the key it is unknown. A package listed
+  for only some architectures is not named, and source, debuginfo and
+  debugsource packages never are. A minimal report may come with or without
+  the key.
 - `source` is `local` (the default, the loaded document) or `uncommitted`:
   the edits an earlier run saved, while `load_template` reports them waiting
   (see *Restoring after a restart*). That reply adds `"source":

@@ -239,6 +239,19 @@
             }
           }
         },
+        "not_composed": {
+          "description": "Package name to every `version-release.arch` built, for the binaries the update built that no target carries. Served for Gitea pull requests; empty when every built binary is in a target.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[^-]+-[^-]+\\.[A-Za-z0-9_]+$"
+            }
+          }
+        },
         "test_platforms": {
           "description": "Reference-host platforms to validate on.",
           "type": "array",

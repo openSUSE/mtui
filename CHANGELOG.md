@@ -63,7 +63,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   Without a document, or with one not at the pull request head, it is
   unknown with the reason, as it is for a pull request URL, which prints
   `composed: <url>: unknown: ...`; maintenance and PI updates are `n/a` and
-  print no `composed:` line. The binaries no product composes are not served
+  print no `composed:` line. The binaries no product composes are not read
   yet, so wherever a composition is known the text says that only the
   binaries some product composes are named: a `note:` line in `review_state`
   and `updates --live` (for `updates --live` also in `notes` with `--json`),
@@ -1039,6 +1039,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `edit` does not change it. A TeReGen still serving the schema without it
   is not schema drift, so writes work against either server. Releases before
   this one refuse every write once TeReGen serves the new schema.
+- mtui shows `install.not_composed` of a report whose TeReGen serves it: the
+  packages the update built that no product repository of the update lists,
+  on any architecture, each with every `version-release.arch` built. An
+  empty map means there are none; a report without the key does not say. A
+  package listed for only some architectures is not named. `edit` shows it
+  read-only, every upload sends it back as served, and a TeReGen whose schema
+  lacks it is not schema drift (#958). **MCP note:** the `data` of
+  `report_section_read` for `install` gains `not_composed` when the report
+  has it, and `report_field_read` reads it; no schema change, and the section
+  stays read-only.
 - `commit --if-revision REVISION` is refused with `--all-templates`, also
   with one template loaded: `--if-revision names one template's document;
   drop --all-templates and pick one with -T`, and over MCP `if_revision names
