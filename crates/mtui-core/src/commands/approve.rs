@@ -2955,6 +2955,211 @@ mod tests {
             teregen.verify().await;
         }
 
+        /// A reviewer write TeReGen refuses approves nothing on Gitea, leaves
+        /// the loaded document as it was and names the record. The stored
+        /// write is the control that proves the same fixture can approve.
+        /// Mutation caught: the record's failure swallowed, so the approval
+        /// goes on.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_refused_reviewer_write_approves_nothing_on_gitea() {
+            use wiremock::matchers::path as wpath;
+
+            for stored in [true, false] {
+                let gitea = gitea_approving("abc").await;
+                let teregen = MockServer::start().await;
+                mount_auth_success(&teregen).await;
+                Mock::given(method("GET"))
+                    .and(wpath(format!("/reports/{ID}")))
+                    .respond_with(with_verdict(Some(Verdict::Passed)))
+                    .mount(&teregen)
+                    .await;
+                let put = if stored {
+                    put_ok(ID, "slfo")
+                } else {
+                    ResponseTemplate::new(412).set_body_json(serde_json::json!({}))
+                };
+                Mock::given(method("PUT"))
+                    .and(wpath(format!("/reports/{ID}")))
+                    .respond_with(put)
+                    .expect(1)
+                    .mount(&teregen)
+                    .await;
+                let dir = tempfile::tempdir().unwrap();
+                let (mut session, _tmp) = gitea_session(HashCheck::Ok, &gitea.uri(), &teregen);
+                let before = session.metadata().base().document.clone();
+
+                let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+                let res = Approve
+                    .call(&mut session, &matches(&Approve, &["-r", "alice"]))
+                    .await;
+
+                let base = session.metadata().base();
+                if stored {
+                    res.unwrap();
+                    assert_eq!(base.reviewer, "alice");
+                    assert_eq!(approvals(&gitea).await, 1);
+                } else {
+                    let err = res.unwrap_err();
+                    assert!(
+                        matches!(&err, CommandError::Other(m) if m.starts_with(
+                            "failed to record reviewer on teregen, not approving: ")),
+                        "{err:?}"
+                    );
+                    assert_eq!(base.reviewer, "");
+                    assert_eq!(base.document, before);
+                    assert!(!base.document_dirty);
+                    assert_eq!(writes(&gitea.received_requests().await.unwrap()), 0);
+                }
+                teregen.verify().await;
+            }
+        }
+
+        /// On OBS a reviewer that cannot be recorded approves nothing, whether
+        /// TeReGen refuses the write or the report was loaded stale, which OBS
+        /// has no live hash verdict to excuse. The stored write is the control.
+        /// Mutations caught: the record's failure swallowed; the record always
+        /// allowed to ignore a stale load, as on Gitea.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_reviewer_that_cannot_be_recorded_approves_nothing_on_obs() {
+            use wiremock::matchers::path as wpath;
+
+            // (case, stale load, the PUT's answer, what the record attempts)
+            for (case, stale, put, puts) in [
+                ("stored", false, put_ok(OBS_ID, "maintenance"), 1),
+                (
+                    "refused",
+                    false,
+                    ResponseTemplate::new(412).set_body_json(serde_json::json!({})),
+                    1,
+                ),
+                ("stale", true, put_ok(OBS_ID, "maintenance"), 0),
+            ] {
+                let server = MockServer::start().await;
+                mount_auth_success(&server).await;
+                let passed =
+                    decided_document_json(OBS_ID, "maintenance", Some(Verdict::Passed), Some("ok"));
+                Mock::given(method("GET"))
+                    .and(wpath(format!("/reports/{OBS_ID}")))
+                    .respond_with(stored(&passed))
+                    .mount(&server)
+                    .await;
+                Mock::given(method("PUT"))
+                    .and(wpath(format!("/reports/{OBS_ID}")))
+                    .respond_with(put)
+                    .mount(&server)
+                    .await;
+                Mock::given(method("GET"))
+                    .and(wpath("/request/1"))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(
+                        "<request id='1'><state name='review'/>\
+                         <review state='accepted' by_group='qam-sle'>\
+                         <history who='alice' when='2020-01-01T00:00:00'>\
+                         <description>Review got accepted</description></history></review>\
+                         <review state='new' by_user='alice'/></request>",
+                    ))
+                    .mount(&server)
+                    .await;
+                Mock::given(method("POST"))
+                    .and(wpath("/request/1"))
+                    .respond_with(ResponseTemplate::new(200).set_body_string("<status code='ok'/>"))
+                    .mount(&server)
+                    .await;
+                let (mut session, _buf) = session_with_hosts(OBS_ID, &["h1"], "ok");
+                session.config.obs_api_url = server.uri();
+                session.config.teregen_api_v2 = server.uri();
+                let _tmp = set_bare_report_wd(&mut session);
+                let base = session.metadata_mut().base_mut();
+                base.document = Some(ReportDocument::from_str(&passed).unwrap());
+                base.document_etag = Some("\"stored\"".to_owned());
+                if stale {
+                    base.stale_hash_warning =
+                        Some("template hash mismatch (stale checkout)".to_owned());
+                }
+                let dir = tempfile::tempdir().unwrap();
+
+                let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &server));
+                let res = Approve
+                    .call(&mut session, &matches(&Approve, &["-r", "alice"]))
+                    .await;
+
+                let requests = server.received_requests().await.unwrap();
+                let sent = |verb: &str, at: &str| {
+                    requests
+                        .iter()
+                        .filter(|r| r.method.as_str() == verb && r.url.path() == at)
+                        .count()
+                };
+                assert_eq!(sent("PUT", &format!("/reports/{OBS_ID}")), puts, "{case}");
+                let accepts = sent("POST", "/request/1");
+                let base = session.metadata().base();
+                match case {
+                    "stored" => {
+                        res.unwrap();
+                        assert_eq!(base.reviewer, "alice");
+                        assert_eq!(accepts, 1);
+                    }
+                    _ => {
+                        let err = res.unwrap_err();
+                        let wants = if stale {
+                            "template hash mismatch (stale checkout); pass --allow-stale"
+                        } else {
+                            "failed to record reviewer on teregen, not approving: "
+                        };
+                        assert!(
+                            matches!(&err, CommandError::Other(m) if m.contains(wants)),
+                            "{case}: {err:?}"
+                        );
+                        assert_eq!(base.reviewer, "", "{case}");
+                        assert_eq!(accepts, 0, "{case}");
+                    }
+                }
+            }
+        }
+
+        /// `--override` alone does not commit a dirty report, as `-r` does by
+        /// recording and uploading it: the report is refused before any
+        /// request, and the committed report is the control. Mutation caught:
+        /// the committed-report check skipped once an override is given, which
+        /// records onto the unsent edits.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn an_override_does_not_commit_a_dirty_report() {
+            for dirty in [true, false] {
+                let gitea = gitea_approving("abc").await;
+                let teregen = teregen_expecting(u64::from(!dirty)).await;
+                let (mut session, _buf, _tmp) = override_session(&gitea, &teregen);
+                session.metadata_mut().base_mut().document_dirty = dirty;
+                let dir = tempfile::tempdir().unwrap();
+
+                let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+                let res = Approve
+                    .call(
+                        &mut session,
+                        &matches(&Approve, &["--override", "openQA covers it"]),
+                    )
+                    .await;
+
+                if dirty {
+                    let err = res.unwrap_err();
+                    assert!(
+                        matches!(&err, CommandError::Other(m)
+                            if m.contains("has document edits not yet committed")
+                                && m.contains("approve reads the server's copy")),
+                        "{err:?}"
+                    );
+                    assert!(gitea.received_requests().await.unwrap().is_empty());
+                    assert!(teregen.received_requests().await.unwrap().is_empty());
+                    assert!(session.metadata().base().document_dirty);
+                } else {
+                    res.unwrap();
+                    assert_eq!(approvals(&gitea).await, 1);
+                }
+                teregen.verify().await;
+            }
+        }
+
         /// `--override` is refused before any request with `approve_check`
         /// off, with a blank reason, and on a Product Increment, whose
         /// approval reads no report document. Mutation caught: dropping any
