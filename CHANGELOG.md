@@ -10,6 +10,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `review_state` and `updates --live` show TeReGen's code for the failed
+  generation job of a missing template: the template cell reads `missing
+  (<code>): <error>`, and `--json` gives the `template` object a `code`
+  (in `updates --live` under the row's `live.review`). A code mtui does not
+  know is passed on, and none is derived from the error text. For
+  `no_qa_rpms`, none of the update's RPMs being in its QA repositories,
+  `review_state` also names the repositories TeReGen searched, in a
+  `no_qa_rpms: <update>: TeReGen searched <repositories>` line (at most ten,
+  then the count of the rest; no line when TeReGen names no repository and
+  sent no list of packages) and, with `--json`, as `searched` beside the
+  `code`, with the count of the rest as `searched_omitted`; when TeReGen
+  names the binaries and source packages built, they follow in the line and
+  as `binaries` and `src_rpms`. A list TeReGen did not send is left out,
+  which is not an empty one. Without a code from TeReGen the output is unchanged. **MCP
+  note:** the `review_state` tool's `json` description and the `updates`
+  tool's `live` description name the keys; no parameter changes (#957).
 - `approve` and `reject` record when the decision was made, as
   `statistics.time.timeline.decided_at` of the report (UTC, to the second),
   once OBS or Gitea has accepted it and while TeReGen serves the section.

@@ -50,7 +50,8 @@ pub use slack::{
     Message, PostedMessage, Reaction, Reply, Slack, is_ack_reaction, is_nack_reaction,
 };
 pub use teregen::{
-    AuthHint, AuthStage, CachedToken, CheckerResult, CheckerRun, DocumentFetch, Precondition,
-    RegenOutcome, RegenRequest, TeReGen, TemplateStatus, TeregenAuth, TeregenAuthError, TeregenV2,
-    TeregenV2Error, TeregenV2WriteError, TokenStore, UpdatesQuery, UploadOutcome, describe_age,
+    AuthHint, AuthStage, CachedToken, CheckerResult, CheckerRun, DocumentFetch, MinionErrorDetail,
+    Precondition, RegenOutcome, RegenRequest, TeReGen, TemplateStatus, TeregenAuth,
+    TeregenAuthError, TeregenV2, TeregenV2Error, TeregenV2WriteError, TokenStore, UpdatesQuery,
+    UploadOutcome, describe_age,
 };

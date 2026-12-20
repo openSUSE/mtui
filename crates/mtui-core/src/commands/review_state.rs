@@ -15,7 +15,7 @@ use crate::commands::support::one_line;
 use crate::error::{CommandError, CommandResult};
 use crate::review::{
     COMPOSED_NOTE, Composition, Failure, Field, GroupReview, Owner, ReadContext, TEXT_LIMIT,
-    UpdateReview, parse_target, read_update,
+    Template, UpdateReview, parse_target, read_update,
 };
 use crate::route::{
     CALL_BINARIES, Route, RouteContext, render as render_route, route_of, within_call_budget,
@@ -84,7 +84,12 @@ impl Command for ReviewState {
              head and carries install.no_targets and no install target, or \
              \"unknown: <reason>\" when no \
              document at the pull request head could be read; a binary no product composes is \
-             not shown, because the built set is not read. \
+             not shown, because the built set is not read. A missing \
+             template reads \"missing (<code>): <error>\" when TeReGen gave a code for the \
+             failed generation job; for no_qa_rpms, none of the update's RPMs being in its QA \
+             repositories, a line \"no_qa_rpms: <update>: ...\" follows that names the \
+             repositories TeReGen searched and the binaries and source packages it reports as \
+             built, each part only when TeReGen sends it, and no line when it sends none of them. \
              --route keeps the product-composer files of a product branch for the \
              session once it has read them: a later change to them is seen only by a \
              new session. A failed read is not kept: the next call reads again. A \
@@ -155,7 +160,10 @@ impl Command for ReviewState {
                      an SLFO update's binaries by the products (product, version, archs) \
                      composing them. A row whose document at the pull request head carries \
                      install.no_targets and no install target also has nothing_to_install \
-                     {reason, searched, searched_omitted?}",
+                     {reason, searched, searched_omitted?}. A missing template has code when \
+                     TeReGen gave one and, for no_qa_rpms, searched (with searched_omitted?), \
+                     and binaries and src_rpms when TeReGen names them: a list left out is \
+                     unknown, not empty",
                 ),
         )
     }
@@ -502,8 +510,8 @@ pub(crate) fn row_cells(review: &UpdateReview, mine: Option<Mine>) -> Vec<String
     cols
 }
 
-/// The rows, the `composed:` lines and their note, `routed`, the failures,
-/// then the other notes.
+/// The rows, the `composed:` lines and their note, the `no_qa_rpms:` lines,
+/// `routed`, the failures, then the other notes.
 fn render_table(
     reviews: &[UpdateReview],
     mines: &[Option<Mine>],
@@ -566,6 +574,13 @@ fn render_table(
     if reviews.iter().any(UpdateReview::may_hide_binaries) {
         out.push(format!("note: {COMPOSED_NOTE}"));
     }
+    out.extend(reviews.iter().filter_map(|r| match &r.template {
+        Template::Missing {
+            no_qa_rpms: Some(found),
+            ..
+        } => Some(format!("no_qa_rpms: {}: {}", r.update, found.line()?)),
+        _ => None,
+    }));
     out.extend(routed.iter().cloned());
     if !failed.is_empty() {
         out.push("could not read:".to_owned());
@@ -1274,6 +1289,238 @@ mod tests {
         assert!(
             matches!(&err, CommandError::Other(m) if m.starts_with("3 lookup(s) failed")),
             "{err:?}"
+        );
+    }
+
+    const NO_DOCUMENT: &str = "TeReGen has no published document for it";
+
+    /// `argv` run on [`SLFO`], which has no document, with `status` as its
+    /// template status.
+    async fn without_template(status: &Value, argv: &[&str]) -> String {
+        let server = MockServer::start().await;
+        mount_status(&server, SLFO, status.clone()).await;
+        let (mut session, buf) = session_for(&server);
+        run(&mut session, &[&[SLFO], argv].concat())
+            .await
+            .unwrap_err();
+        buf.contents()
+    }
+
+    /// The whole text for a missing template shown as `cell`, with `found`
+    /// under the rows.
+    fn missing_text(cell: &str, found: Option<&str>) -> String {
+        let found = found.map_or_else(String::new, |f| format!("no_qa_rpms: {SLFO}: {f}\n"));
+        let header = "UPDATE           OWNER  GATE  SINCE  CREATED  HEAD  BASE  TEMPLATE";
+        format!(
+            "{header}\n{SLFO}  ?      ?     ?      ?        ?     ?     {cell}\n\
+             composed: {SLFO}: unknown: {NO_DOCUMENT}\n{found}could not read:\n  \
+             {SLFO}: document: {NO_DOCUMENT}; without the published document there is no pull \
+             request to read: pass its URL\n"
+        )
+    }
+
+    async fn template_json(status: &Value) -> Value {
+        let out: Value =
+            serde_json::from_str(&without_template(status, &["--json"]).await).unwrap();
+        out["rows"][0]["template"].clone()
+    }
+
+    /// No code is made up from the text, and a field of the wrong type is none.
+    #[tokio::test]
+    async fn a_missing_template_without_a_code_reads_as_before() {
+        let error = "No RPM packages were found in the QA repositories";
+        let plain = json!({"template": false, "minion_state": "failed", "minion_error": error});
+        let mut mistyped = plain.clone();
+        mistyped["minion_error_code"] = json!(["no_qa_rpms"]);
+        mistyped["minion_error_detail"] = json!("searched");
+        let mut codeless = plain.clone();
+        codeless["minion_error_code"] = Value::Null;
+        codeless["minion_error_detail"] = json!({"searched": [], "binaries": ["a"]});
+        for status in [plain, mistyped, codeless] {
+            assert_eq!(
+                without_template(&status, &[]).await,
+                missing_text(&format!("missing: {error}"), None),
+                "{status}"
+            );
+            assert_eq!(
+                template_json(&status).await,
+                json!({"status": "missing", "error": error}),
+                "{status}"
+            );
+        }
+    }
+
+    fn no_qa_rpms(detail: &Value) -> Value {
+        json!({"template": false, "minion_state": "failed", "minion_error": "nothing found\nat x",
+               "minion_error_code": "no_qa_rpms", "minion_error_detail": detail})
+    }
+
+    /// A list that was not sent, or is not a list of names, is unknown and
+    /// never an empty one.
+    #[tokio::test]
+    async fn a_missing_template_names_its_code_and_what_teregen_found() {
+        let url = "https://download.example.com/repo";
+        let cases = [
+            (
+                json!({"searched": [url], "binaries": ["crmsh", "crmsh-test"], "src_rpms": ["crmsh"]}),
+                Some(format!(
+                    "TeReGen searched {url}; binaries crmsh, crmsh-test; source packages crmsh"
+                )),
+                json!({"searched": [url], "binaries": ["crmsh", "crmsh-test"], "src_rpms": ["crmsh"]}),
+            ),
+            (
+                json!({"searched": [url]}),
+                Some(format!("TeReGen searched {url}")),
+                json!({"searched": [url]}),
+            ),
+            (
+                json!({"searched": [], "binaries": [], "src_rpms": ["crmsh", 1]}),
+                Some("no binaries".to_owned()),
+                json!({"searched": [], "binaries": []}),
+            ),
+            (
+                json!({"binaries": ["crmsh"]}),
+                Some("binaries crmsh".to_owned()),
+                json!({"binaries": ["crmsh"]}),
+            ),
+            (
+                json!({"src_rpms": []}),
+                Some("no source packages".to_owned()),
+                json!({"src_rpms": []}),
+            ),
+            (json!({"searched": []}), None, json!({"searched": []})),
+            (json!({"searched": url, "binaries": null}), None, json!({})),
+            (json!([url]), None, json!({})),
+        ];
+        for (detail, found, keys) in cases {
+            let status = no_qa_rpms(&detail);
+            assert_eq!(
+                without_template(&status, &[]).await,
+                missing_text("missing (no_qa_rpms): nothing found", found.as_deref()),
+                "{detail}"
+            );
+            let mut want = json!({"status": "missing", "error": "nothing found",
+                                  "code": "no_qa_rpms"});
+            want.as_object_mut()
+                .unwrap()
+                .extend(keys.as_object().unwrap().clone());
+            assert_eq!(template_json(&status).await, want, "{detail}");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_teregen_found_stands_between_composed_and_route() {
+        let status = no_qa_rpms(&json!({"searched": ["https://download.example.com/repo"]}));
+        let text = without_template(&status, &["--route"]).await;
+        let labels: Vec<&str> = text
+            .lines()
+            .skip(2)
+            .take(3)
+            .filter_map(|l| l.split(':').next())
+            .collect();
+        assert_eq!(labels, ["composed", "no_qa_rpms", "route"], "{text}");
+    }
+
+    #[tokio::test]
+    async fn what_teregen_found_stands_under_the_composed_note() {
+        let server = MockServer::start().await;
+        mount_template(&server, SLFO).await;
+        mount_slfo_document(&server, 7, HEAD).await;
+        mount_pull(&server, json!([]), json!([])).await;
+        let other = "SUSE:SLFO:1.2:8";
+        let status = no_qa_rpms(&json!({"searched": ["https://download.example.com/repo"]}));
+        mount_status(&server, other, status).await;
+        let (mut session, buf) = session_for(&server);
+        run(&mut session, &[SLFO, other]).await.unwrap_err();
+        let text = buf.contents();
+        let labels: Vec<&str> = text
+            .lines()
+            .skip(3)
+            .take(4)
+            .filter_map(|l| l.split(':').next())
+            .collect();
+        assert_eq!(
+            labels,
+            ["composed", "composed", "note", "no_qa_rpms"],
+            "{text}"
+        );
+    }
+
+    /// The detail belongs to one code: another's lists may mean another thing.
+    #[tokio::test]
+    async fn an_unknown_failure_code_passes_through() {
+        let status = json!({"template": false, "minion_state": "failed",
+                            "minion_error_code": "brand_new_code",
+                            "minion_error_detail": {"searched": [], "binaries": ["a"]}});
+        assert_eq!(
+            without_template(&status, &[]).await,
+            missing_text("missing (brand_new_code)", None)
+        );
+        assert_eq!(
+            template_json(&status).await,
+            json!({"status": "missing", "error": null, "code": "brand_new_code"})
+        );
+        let routed = without_template(&status, &["--route"]).await;
+        assert!(
+            routed.contains(&format!(
+                "route: {SLFO}: unknown: the template is missing (brand_new_code), so "
+            )),
+            "{routed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hostile_failure_fields_stay_clean_bounded_lines() {
+        let status = json!({"template": false, "minion_state": "failed",
+                            "minion_error_code": format!("a\u{1b}[2J\nb\u{202e}{}", "c".repeat(90))});
+        let code = format!("a b{}…[truncated]", "c".repeat(77));
+        assert_eq!(
+            without_template(&status, &[]).await,
+            missing_text(&format!("missing ({code})"), None)
+        );
+        assert_eq!(template_json(&status).await["code"], code.as_str());
+        let blank = json!({"template": false, "minion_error_code": "\u{1b}[2J\u{200b}"});
+        assert_eq!(
+            without_template(&blank, &[]).await,
+            missing_text("missing", None)
+        );
+
+        let names: Vec<String> = (0..12).map(|n| format!("p{n:02}\u{1b}[2J\nx")).collect();
+        let long = "n".repeat(301);
+        let urls: Vec<String> = (0..11)
+            .map(|n| {
+                format!(
+                    "https://user:s3cret@h.example.com/{n}\u{1b}[2J\n/{}",
+                    "u".repeat(200)
+                )
+            })
+            .collect();
+        let status = no_qa_rpms(&json!({"searched": urls, "binaries": names, "src_rpms": [long]}));
+        let shown = |n: usize| -> Vec<String> { (0..n).map(|n| format!("p{n:02} x")).collect() };
+        let searched: Vec<String> = (0..10)
+            .map(|n| {
+                let url = format!("https://***@h.example.com/{n}/{}", "u".repeat(200));
+                format!("{}…[truncated]", url.chars().take(200).collect::<String>())
+            })
+            .collect();
+        assert_eq!(
+            without_template(&status, &[]).await,
+            missing_text(
+                "missing (no_qa_rpms): nothing found",
+                Some(&format!(
+                    "TeReGen searched {}, and 1 more; binaries {}, and 2 more; source packages \
+                     {}…[truncated]",
+                    searched.join(", "),
+                    shown(10).join(", "),
+                    "n".repeat(80)
+                ))
+            )
+        );
+        assert_eq!(
+            template_json(&status).await,
+            json!({"status": "missing", "error": "nothing found", "code": "no_qa_rpms",
+                   "searched": searched, "searched_omitted": 1, "binaries": shown(12),
+                   "src_rpms": [format!("{}…[truncated]", "n".repeat(300))]})
         );
     }
 

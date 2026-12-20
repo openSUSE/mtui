@@ -204,7 +204,10 @@ impl Command for Updates {
                      head carries install.no_targets and no install target reads none there \
                      and, with --json, has \
                      nothing_to_install {reason} in its live.review (review_state adds \
-                     searched and searched_omitted)",
+                     searched and searched_omitted). A missing template's cell names \
+                     TeReGen's failure code when it gives one, as missing (<code>), and with \
+                     --json live.review.template carries it as code; review_state adds, for \
+                     no_qa_rpms, searched, searched_omitted, binaries and src_rpms",
                 ),
         )
         .group(

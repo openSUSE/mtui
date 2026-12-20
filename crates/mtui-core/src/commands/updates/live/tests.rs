@@ -3193,3 +3193,53 @@ async fn no_targets_beside_a_target_changes_nothing() {
     let notes = doc["notes"].as_array().unwrap();
     assert_eq!(notes.last(), Some(&json!(crate::review::COMPOSED_NOTE)));
 }
+
+/// The cell names the failure's code; the lists are left to `review_state`.
+#[tokio::test]
+async fn a_missing_template_names_its_failure_code() {
+    const CODED: &str = "SUSE:Maintenance:1:11";
+    const CODELESS: &str = "SUSE:Maintenance:1:12";
+    let server = MockServer::start().await;
+    mount_queue(
+        &server,
+        json!([{"id": CODED, "status": "testing"}, {"id": CODELESS, "status": "testing"}]),
+    )
+    .await;
+    let failed = json!({"template": false, "minion_state": "failed", "minion_error": "nothing"});
+    let mut coded = failed.clone();
+    coded["minion_error_code"] = json!("no_qa_rpms");
+    coded["minion_error_detail"] = json!({
+        "searched": vec!["https://download.example.com/repo"; 11],
+        "binaries": ["a"],
+        "src_rpms": ["b"],
+    });
+    for (rrid, status) in [(CODED, coded), (CODELESS, failed)] {
+        get(&server, &format!("/reports/{rrid}/status"), ok(status)).await;
+    }
+
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live"]).await.unwrap_err();
+    let out = buf.contents();
+    let cells = |rrid: &str| {
+        let line = line_with(&out, &format!("{rrid} assignee"));
+        line.split_once(" template=").unwrap().1.to_owned()
+    };
+    assert_eq!(cells(CODED), "missing (no_qa_rpms): nothing composed=n/a");
+    assert_eq!(cells(CODELESS), "missing: nothing composed=n/a");
+    assert!(!out.contains("download.example.com"), "{out}");
+
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live", "--json"]).await.unwrap_err();
+    let doc: Value = serde_json::from_str(&buf.contents()).unwrap();
+    let live = |n: usize| &doc["live_failed"][n]["live"];
+    assert_eq!(live(0)["template"], "missing (no_qa_rpms): nothing");
+    assert_eq!(
+        live(0)["review"]["template"],
+        json!({"status": "missing", "error": "nothing", "code": "no_qa_rpms"})
+    );
+    assert_eq!(live(1)["template"], "missing: nothing");
+    assert_eq!(
+        live(1)["review"]["template"],
+        json!({"status": "missing", "error": "nothing"})
+    );
+}

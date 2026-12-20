@@ -584,7 +584,10 @@ row, four rows at a time — and adds its `owner`, `gate`, `since`, `created`,
 `template` and `composed` (the products composing an SLFO update's binaries,
 `n/a` for a maintenance or PI one; it names only the binaries some product
 composes, as a `note:` line under the listing says, and ignores
-architectures):
+architectures). A missing template reads `missing (<code>): <error>` when
+TeReGen gave a code for the failed generation job, such as `no_qa_rpms`;
+for that one `review_state` also names the repositories TeReGen searched.
+The rows are judged and listed like this:
 
 - `-G` lists a row in any of its groups, so with `-G` a row is judged on the
   `-G` groups its own review groups also name (all `-G` groups when the row
@@ -675,8 +678,9 @@ architectures):
 `dropped`. Each row carries a `live` object: its `standing` (`owed`,
 `held`, `given` or `unsettled` with a reason, `failed`), the six cells as
 the row shows them (unknown is `null`, nothing is `"none"`), the typed read
-under `review` (its `composition` without the `groups`, which `review_state`
-serves), and its `failures`.
+under `review` (its `composition` without the `groups` and a missing
+`template` without its lists, which `review_state` serves), and its
+`failures`.
 
 `--mine` asks for the logins your review actions are recorded under: the
 `user` of the oscrc section for `[obs] api_url` (read even when the section

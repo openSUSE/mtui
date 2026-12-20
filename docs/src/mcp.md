@@ -910,8 +910,26 @@ and nothing is written there.
   group's review (`owner`), the state of that review (`gate`), when it got
   there (`since`), when the update was created, the pull request head and
   base branch, and the template (`current`, `stale`, `generating`,
-  `missing: <first error line>`, or `n/a` for a bare pull request URL, which
-  names no RRID).
+  `missing (<code>): <first error line>`, the code and the error each only
+  when TeReGen gave it, or `n/a` for a bare pull request URL, which names no
+  RRID).
+  - `<code>` is TeReGen's code for the failed generation job (`no_qa_rpms`,
+    …), passed on whatever it is and cut after 80 characters; mtui never
+    derives one from the error text. `--json` has it as the `template`
+    object's `code`, left out when there is none. For `no_qa_rpms` (none of
+    the update's RPMs is in its QA repositories) the object also has
+    `searched`, the repositories TeReGen looked in, and, when TeReGen names
+    them, `binaries` and `src_rpms`, the packages built. A list that is left
+    out is unknown, `[]` is empty. `searched` lists at most ten, without URL
+    userinfo and each cut after 200 characters; `searched_omitted` counts the
+    rest and is left out when there is none. The text adds a `no_qa_rpms:
+    <update>: TeReGen searched <repositories>` line under the `composed:`
+    lines and their note, followed by `; binaries <names>` and `; source
+    packages <names>` when TeReGen names them (`no binaries`, `no source
+    packages` for an empty list), with at most ten of each list and `, and
+    <n> more`, each name cut after 80 characters. An empty or unsent
+    `searched` is left out of the line, and when no list of packages was sent
+    either there is no line. `--json` lists every name, each cut after 300 characters.
   - SLFO: the gate comes from the group's latest review on the pull request
     that carries a verdict and is not dismissed — a later comment or draft
     does not count: `owed` (review requested, or the group only commented,
@@ -1042,9 +1060,10 @@ and nothing is written there.
     "from": "given"|"document",
     "binaries": [{"binary", "class", "products": [{"product", "class",
     "groups", "media"}]}]}`). The text prints the rows, then the `composed:`
-    lines and their note, then the `route:` lines, then `could not read:`,
-    then the other notes. `composition` is the report document's view and
-    `route` the composer files', so the two can differ for one binary.
+    lines and their note, then the `no_qa_rpms:` lines, then the `route:`
+    lines, then `could not read:`, then the other notes. `composition` is the
+    report document's view and `route` the composer files', so the two can
+    differ for one binary.
     `products_read` names every product of the codestream, and a
     `known` route has read them all, so a product absent from a binary's
     `products` was read and does not hold it. Where `products_read` is empty,
@@ -1073,6 +1092,8 @@ and nothing is written there.
     control characters, cut to its first 300 characters and then marked
     `…[truncated]`; two names that differ only in what that removes print
     alike, as two entries.
+    A route that is `unknown` because the template is not current quotes the
+    `template` cell in its reason, the failure's code included.
 
 - `coverage` (read-only) answers, per declared test-platform slot of each
   loaded report (a platform in `install.test_platforms` and one of its archs),
@@ -1175,7 +1196,9 @@ and nothing is written there.
   `gate`, `since`, `created`, `template` and `composed` (`review_state`'s
   composition summary) as the row shows them (unknown is `null`) and the
   typed read under `review`, whose `composition` keeps its `status` (and
-  `reason`) but not its `groups`: ask `review_state` for those. For a
+  `reason`) but not its `groups`: ask `review_state` for those. A missing
+  template reads `missing (<code>): <first error line>` as in `review_state`,
+  and `review.template` has its `code` but none of the lists beside it. For a
   minimal report at the pull request head `composed` is `none (minimal
   report with nothing to install: no product composes this update)`, or
   `TeReGen gave the reason "<reason>"` there, and `review` has
