@@ -19,7 +19,7 @@ use mtui_types::report_document::{
     DocumentError, ReportDocument, Unmodelled, UploadBody, parse_and_log_dropped_keys,
     statistics::Section,
 };
-use mtui_types::sanitize::{one_line, sanitize_external, sanitize_log};
+use mtui_types::sanitize::{one_line, sanitize_log};
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, RANGE};
 use serde::Deserialize;
@@ -77,7 +77,7 @@ pub enum TeregenV2Error {
     /// advertise an id both APIs reject).
     #[error("the server rejects this id: {detail}")]
     RejectedId {
-        /// The server's own error message, verbatim.
+        /// The server's own error message as one printable line, cut to 2048 bytes.
         detail: String,
     },
     /// The response was a `200`/`304` but the body did not parse as a
@@ -164,7 +164,7 @@ pub enum TeregenV2WriteError {
     /// `400 {"error":"invalid id"}` — the server rejects the id itself.
     #[error("the server rejects this id: {detail}")]
     RejectedId {
-        /// The server's own error message, verbatim.
+        /// The server's own error message as one printable line, cut to 2048 bytes.
         detail: String,
     },
 
@@ -801,7 +801,7 @@ pub enum ArtifactUploadError {
     /// `400 {"error":"invalid id"}` — the server rejects the report id itself.
     #[error("the server rejects this id: {detail}")]
     RejectedId {
-        /// The server's own error message, verbatim.
+        /// The server's own error message as one printable line, cut to 2048 bytes.
         detail: String,
     },
 
@@ -925,7 +925,7 @@ fn error_detail(bytes: &[u8]) -> String {
         .ok()
         .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
         .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned());
-    cap_detail(&sanitize_external(&detail, None).replace(['\n', '\t'], " "))
+    cap_detail(&one_line(&detail, None))
 }
 
 /// The `pointers` of a 422 body, each cleaned to one line and the list
@@ -1012,6 +1012,18 @@ mod tests {
             error_detail("plain \u{1b}[31mbo\tdy".as_bytes()),
             "plain bo dy"
         );
+    }
+
+    /// Mutations caught: U+2028 and U+2029 kept in a detail, the cut made
+    /// before the cleaning, and a mark added where it cuts.
+    #[test]
+    fn error_detail_is_one_line_cut_after_cleaning() {
+        let text = "a\u{2028}b\u{2029}c\nd\te";
+        let body = serde_json::json!({ "error": text }).to_string();
+        assert_eq!(error_detail(body.as_bytes()), "a b c d e");
+        assert_eq!(error_detail(text.as_bytes()), "a b c d e");
+        let long = "\u{2028}".repeat(MAX_DETAIL_LEN + 1);
+        assert_eq!(error_detail(long.as_bytes()), " ".repeat(MAX_DETAIL_LEN));
     }
 
     fn invalid(body: serde_json::Value) -> String {

@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use mtui_types::report_document::{
     DocWorkflow, DocumentKind, Issues, ReportDocument, Target, TestPlatform,
 };
-use mtui_types::sanitize::{sanitize_external, sanitize_log};
+use mtui_types::sanitize::{one_line, sanitize_log};
 use mtui_types::{RepoUrl, RepoUrlParseError, RequestReviewID, SystemProduct};
 
 use crate::products::{normalize, normalize_16};
@@ -35,7 +35,7 @@ pub(crate) fn check_document(doc: &ReportDocument) -> Result<(), String> {
     if doc.kind == DocumentKind::Slfo && doc.workflow == DocWorkflow::Obs {
         return Err(format!(
             "{} is served through the OBS workflow, but SLFO updates are Gitea pull requests only",
-            sanitize_external(&doc.id, None).replace(['\n', '\t'], " ")
+            one_line(&doc.id, None)
         ));
     }
     Ok(())
@@ -749,10 +749,10 @@ mod tests {
     fn check_document_refusal_sanitizes_the_id() {
         let mut d = doc(SLFO_GITEA);
         d.workflow = DocWorkflow::Obs;
-        d.id = "bad \u{9b}2J\u{202e}\nid".to_owned();
+        d.id = "bad \u{9b}2J\u{202e}\nid\u{2028}a\u{2029}b".to_owned();
         assert_eq!(
             check_document(&d),
-            Err("bad  id is served through the OBS workflow, but SLFO updates are Gitea pull requests only".to_owned())
+            Err("bad  id a b is served through the OBS workflow, but SLFO updates are Gitea pull requests only".to_owned())
         );
     }
 }

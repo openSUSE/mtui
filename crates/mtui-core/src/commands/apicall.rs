@@ -22,7 +22,6 @@ use crate::commands::support::{
     if_revision_arg, one_line, print_revision, require_update, revision_gate, revision_pin,
     template_completion, uncommitted_report_guard,
 };
-use crate::display::sanitize_external;
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
 
@@ -218,7 +217,7 @@ pub(crate) fn teregen_client(session: &Session) -> Result<TeReGen, CommandError>
 /// A failed TeReGen v1 read as one line safe to print: TeReGen's own `error`
 /// text is external, so it is stripped of terminal controls and bounded.
 pub(crate) fn teregen_failure(e: &TeReGenError) -> String {
-    sanitize_external(&e.to_string(), Some(500))
+    one_line(&e.to_string(), Some(500))
 }
 
 /// Builds an authenticated teregen v2 write client for `commit`'s document
@@ -754,6 +753,33 @@ impl Command for Comment {
 mod tests {
     use super::*;
     use crate::commands::testkit::{empty_session, matches, session_with_hosts};
+    use mtui_types::sanitize::TRUNCATION_MARK;
+
+    /// Mutation caught: `sanitize_external` in place of `one_line`.
+    #[test]
+    fn teregen_failure_is_one_line() {
+        let e = TeReGenError::Status {
+            status: 502,
+            error: Some("a\nb\tc\u{2028}d\u{2029}e".to_owned()),
+        };
+        assert_eq!(
+            teregen_failure(&e),
+            "TeReGen answered 502 Bad Gateway: a b c d e"
+        );
+    }
+
+    /// Mutations caught: the limit dropped, raised or lowered by one.
+    #[test]
+    fn teregen_failure_is_cut_at_500_characters() {
+        let start = "TeReGen fetch failed: ";
+        let fill = "x".repeat(500 - start.len());
+        let failure = |text: String| teregen_failure(&TeReGenError::Fetch(text));
+        assert_eq!(failure(fill.clone()), format!("{start}{fill}"));
+        assert_eq!(
+            failure(format!("{fill}x")),
+            format!("{start}{fill}{TRUNCATION_MARK}")
+        );
+    }
 
     #[test]
     fn names_and_scopes() {

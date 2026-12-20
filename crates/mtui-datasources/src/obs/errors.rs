@@ -6,7 +6,7 @@
 //! it into a logged `false`, as it does for [`crate::error::GiteaError`].
 //! `#[non_exhaustive]` keeps further additions additive.
 
-use mtui_types::sanitize::sanitize_external;
+use mtui_types::sanitize::one_line;
 use thiserror::Error;
 
 use crate::error::HttpError;
@@ -198,14 +198,13 @@ impl ObsError {
 /// not-applied decline is safe to retry only as a review change, so its
 /// unqualified "safe to retry" is replaced.
 fn after_reject_reason(source: &ObsError, project: &str, value: &str) -> String {
-    let note = sanitize_external(
+    let note = one_line(
         &format!(
             "the reject reason {value} was already added to {project}'s MAINT:RejectReason, \
              so running reject again would add it a second time"
         ),
         Some(500),
-    )
-    .replace(['\n', '\t'], " ");
+    );
     match source {
         ObsError::WriteNotApplied {
             what,
@@ -238,20 +237,19 @@ fn assign_partial(taken: &[String], failed: &str, pending: &[String], source: &O
 pub(crate) fn group_names<S: AsRef<str>>(groups: &[S]) -> String {
     groups
         .iter()
-        .map(|g| sanitize_external(g.as_ref(), Some(60)).replace(['\n', '\t'], " "))
+        .map(|g| one_line(g.as_ref(), Some(60)))
         .collect::<Vec<_>>()
         .join(", ")
 }
 
 fn reject_reason_unknown(source: &ObsError, project: &str, value: &str) -> String {
-    let note = sanitize_external(
+    let note = one_line(
         &format!(
             "the reject reason {value} may already be in {project}'s MAINT:RejectReason: \
              check it before running reject again"
         ),
         Some(500),
-    )
-    .replace(['\n', '\t'], " ");
+    );
     format!("{source}; {note}")
 }
 
@@ -268,6 +266,7 @@ fn summary_suffix(summary: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mtui_types::sanitize::TRUNCATION_MARK;
 
     #[test]
     fn api_error_display_includes_summary_suffix() {
@@ -349,6 +348,92 @@ mod tests {
         assert!(
             text.starts_with("assigned qam-x assigned everything but"),
             "{text:?}"
+        );
+    }
+
+    /// Mutation caught: U+2028 and U+2029 kept in a group name.
+    #[test]
+    fn group_names_are_one_line() {
+        assert_eq!(
+            group_names(&["qam\u{2028}a\u{2029}b\nc\td", "qam-x"]),
+            "qam a b c d, qam-x"
+        );
+    }
+
+    /// Mutations caught: the limit dropped, raised or lowered by one.
+    #[test]
+    fn group_names_are_cut_at_60_characters() {
+        let fill = "g".repeat(60);
+        assert_eq!(
+            group_names(&[fill.clone(), format!("{fill}g")]),
+            format!("{fill}, {fill}{TRUNCATION_MARK}")
+        );
+    }
+
+    /// Mutation caught: U+2028 and U+2029 kept in the reject reason.
+    #[test]
+    fn after_reject_reason_is_one_line() {
+        let e = ObsError::AfterRejectReason {
+            source: Box::new(ObsError::Op("refused".to_owned())),
+            project: "SUSE\u{2028}A".to_owned(),
+            value: "1:a\u{2029}b\nc\td".to_owned(),
+        };
+        assert_eq!(
+            e.to_string(),
+            "refused; the reject reason 1:a b c d was already added to SUSE A's \
+             MAINT:RejectReason, so running reject again would add it a second time"
+        );
+    }
+
+    /// Mutation caught: U+2028 and U+2029 kept in the reject reason.
+    #[test]
+    fn reject_reason_unknown_is_one_line() {
+        let e = ObsError::RejectReasonUnknown {
+            source: Box::new(ObsError::Op("refused".to_owned())),
+            project: "SUSE\u{2028}A".to_owned(),
+            value: "1:a\u{2029}b\nc\td".to_owned(),
+        };
+        assert_eq!(
+            e.to_string(),
+            "refused; the reject reason 1:a b c d may already be in SUSE A's \
+             MAINT:RejectReason: check it before running reject again"
+        );
+    }
+
+    /// The note at 500 characters, then one past it.
+    fn assert_note_is_cut(render: fn(&ObsError, &str, &str) -> String, start: &str, end: &str) {
+        let source = ObsError::Op("refused".to_owned());
+        let fill = "p".repeat(500 - start.len() - end.len());
+        assert_eq!(
+            render(&source, &fill, "1:a"),
+            format!("refused; {start}{fill}{end}")
+        );
+        assert_eq!(
+            render(&source, &format!("{fill}p"), "1:a"),
+            format!(
+                "refused; {start}{fill}p{}{TRUNCATION_MARK}",
+                &end[..end.len() - 1]
+            )
+        );
+    }
+
+    /// Mutations caught: the limit dropped, raised or lowered by one.
+    #[test]
+    fn after_reject_reason_is_cut_at_500_characters() {
+        assert_note_is_cut(
+            after_reject_reason,
+            "the reject reason 1:a was already added to ",
+            "'s MAINT:RejectReason, so running reject again would add it a second time",
+        );
+    }
+
+    /// Mutations caught: the limit dropped, raised or lowered by one.
+    #[test]
+    fn reject_reason_unknown_is_cut_at_500_characters() {
+        assert_note_is_cut(
+            reject_reason_unknown,
+            "the reject reason 1:a may already be in ",
+            "'s MAINT:RejectReason: check it before running reject again",
         );
     }
 

@@ -18,7 +18,7 @@ use mtui_datasources::qem_dashboard::incident::QemIncident;
 use mtui_datasources::{HttpClient, RegenOutcome, TeReGen};
 use mtui_hosts::Prompter;
 use mtui_types::enums::RequestKind;
-use mtui_types::sanitize::{sanitize_external, sanitize_log};
+use mtui_types::sanitize::{one_line, sanitize_log};
 use mtui_types::{UpdateID, Workflow};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -137,8 +137,7 @@ impl LoadError {
 fn null_with_error(config: Config, reason: String) -> NullReport {
     let mut report = NullReport::new(config);
     // The reason can quote the document, such as a value that failed to parse.
-    report.base_mut().load_error =
-        Some(sanitize_external(&reason, None).replace(['\n', '\t'], " "));
+    report.base_mut().load_error = Some(one_line(&reason, None));
     report
 }
 
@@ -1621,8 +1620,11 @@ mod ingest_tests {
     /// and the MCP result.
     #[test]
     fn a_load_error_is_one_clean_line() {
-        let report = null_with_error(Config::default(), "a\u{9b}2J\nb\tc".to_owned());
-        assert_eq!(report.base().load_error.as_deref(), Some("a b c"));
+        let report = null_with_error(
+            Config::default(),
+            "a\u{9b}2J\nb\tc\u{2028}d\u{2029}e".to_owned(),
+        );
+        assert_eq!(report.base().load_error.as_deref(), Some("a b c d e"));
     }
 
     /// Both fields are TeReGen's text: a job that never finishes leaves the

@@ -1594,6 +1594,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   200, which could drop the staging files even under a short path; a very long
   path can still push them past the cut. An upload to a relative destination
   fails when the server names a start directory longer than 4096 bytes (#1173).
+- A Unicode line or paragraph separator (U+2028, U+2029) is now shown as a
+  space, as a line break already was, in TeReGen's reason for rejecting an
+  id, in the reason a template failed to load, in the refusal of a document
+  `checkout` fetched, in a finding an `approve` refusal names, in the OBS
+  group names an `assign` error lists, and in the project name a `reject`
+  error repeats in its note on the reject reason. In the error of a failed
+  TeReGen lookup in `checkers` and `updates`, a line break or tab becomes a
+  space too (#1176).
 - A terminal escape sequence or an invisible character in a URL no longer
   hides its user name and password from the masking where mtui itself logs
   or prints that URL (#1161).
