@@ -1507,14 +1507,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   share one form, which `--if-revision` already had: `--json reports one
   template; drop --all-templates and pick one with -T`, `--timing reports
   one template; …` and `report_artifact_put attaches to one report; …`.
-  `checkers` given
-  `rrid` with `template` or `all_templates` answers `rrid names its own
-  update; it takes no template or all_templates` over MCP. A background
-  `regenerate` with several templates loaded and neither `template` nor
-  `rrid`, or naming a `template` that is not loaded, is refused with `not
-  started: …` and no job id; so is a background `check_hosts` with
-  `json=true` and `all_templates=true`, and a background `request_review`
-  with `if_revision` and `all_templates=true`. **MCP schema note:**
+  `checkers` given `rrid` with `template` or `all_templates` answers `rrid
+  names its own update; it takes no template or all_templates` over MCP. A
+  background call refused because several templates are loaded offers
+  `all_templates=true` by the same rule. A background `regenerate` with
+  several templates loaded and neither `template` nor `rrid`, or naming a
+  `template` that is not loaded, is refused with `not started: …` and no
+  job id; so is a background `check_hosts` with `json=true` and
+  `all_templates=true`, and a background `request_review` with
+  `if_revision` and `all_templates=true`. **MCP schema note:**
   `regenerate`'s `rrid` description no longer says it defaults to the loaded
   template whatever is loaded: with several loaded, `template` must name it
   (#1146).

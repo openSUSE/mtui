@@ -1523,7 +1523,7 @@ mod tests {
     use mtui_types::enums::TargetState;
 
     /// A revision names one template's document, so `--if-revision` never
-    /// fans out in any command that takes it. Mutation caught: a command's
+    /// fans out in the five commands that take it. Mutation caught: a command's
     /// pin dropped.
     #[test]
     fn if_revision_acts_on_one_template() {
