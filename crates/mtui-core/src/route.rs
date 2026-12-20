@@ -145,11 +145,13 @@ pub struct BinaryRoute {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Route {
-    /// Read.
+    /// Read, or not needed: no binary is named for an update with nothing to
+    /// install.
     Known {
         /// The SLFO codestream.
         codestream: String,
         /// Its products, `owner/repo#branch`: the files of each were read.
+        /// Empty only when none was needed.
         products_read: Vec<String>,
         /// Where the binary names came from.
         from: Binaries,
@@ -237,7 +239,8 @@ fn codestream(review: &UpdateReview, target: &Target) -> Result<String, Route> {
 
 /// Where `review`'s binaries ship, and the sources that could not be read.
 /// The names are `given`, or else the published document's when the
-/// template is current.
+/// template is current; a current document with nothing to install names
+/// none, and without `given` no request is sent for it.
 pub(crate) async fn route_of(
     ctx: &RouteContext,
     review: &UpdateReview,
@@ -260,6 +263,21 @@ pub(crate) async fn route_of(
         Some(p) if !p.is_empty() => p,
         _ => return (Route::NotApplicable, failures),
     };
+    if given.is_empty()
+        && review.nothing_to_install.is_some()
+        && matches!(review.template, Template::Current)
+    {
+        return (
+            Route::Known {
+                codestream,
+                products_read: Vec::new(),
+                from: Binaries::Document,
+                binaries: Vec::new(),
+                binaries_omitted: BTreeMap::new(),
+            },
+            failures,
+        );
+    }
     let (from, names): (Binaries, BTreeSet<String>) = if given.is_empty() {
         match (target, &review.template) {
             (Target::Rrid(rrid), Template::Current) => match document_binaries(ctx, rrid).await {
@@ -449,8 +467,15 @@ fn label(product: &str) -> String {
     format!("{name} {branch}").trim_end().to_owned()
 }
 
-/// The text form of `route` for `update`.
-pub(crate) fn render(update: &str, route: &Route) -> Vec<String> {
+/// The text form of `route` for `review`'s update.
+pub(crate) fn render(review: &UpdateReview, route: &Route) -> Vec<String> {
+    let update = &review.update;
+    // Only a route nothing was read for; names given with --binary are read.
+    if let (Some(nothing), Route::Known { products_read, .. }) = (&review.nothing_to_install, route)
+        && products_read.is_empty()
+    {
+        return vec![format!("route: {update}: {}", nothing.composed(false))];
+    }
     let (codestream, products, from, binaries, omitted) = match route {
         Route::NotApplicable => return vec![format!("route: {update}: n/a")],
         Route::Unknown { reason } => return vec![format!("route: {update}: unknown: {reason}")],
@@ -527,9 +552,11 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use crate::commands::ReviewState;
+    use crate::commands::support::NothingToInstall;
     use crate::commands::testkit::teregen::document_json;
     use crate::commands::testkit::{Buffer, empty_session, matches};
     use crate::error::CommandResult;
+    use crate::review::UpdateReview;
     use crate::session::Session;
 
     const SLFO: &str = "SUSE:SLFO:1.2:7";
@@ -1437,7 +1464,9 @@ mod tests {
             .collect();
         assert_eq!(shown, [(15, 0), (15, 0), (10, 5)]);
         assert_eq!(
-            super::render(SLFO, &routes[2]).last().unwrap(),
+            super::render(&UpdateReview::new(SLFO.to_owned()), &routes[2])
+                .last()
+                .unwrap(),
             "  and 5 more (5 composed): a call shows at most 40 binaries: route this update in \
              a call of its own"
         );
@@ -1524,6 +1553,255 @@ mod tests {
             "{}",
             buf.contents()
         );
+    }
+
+    const NOTHING: &str = "none (minimal report with nothing to install: no product composes \
+                           this update)";
+
+    /// A change to a report document's JSON.
+    type Edit = fn(&str) -> String;
+
+    /// Update 7 with `edit` applied to a minimal document at the head, and
+    /// the composer files, readable but not required to be read.
+    async fn mount_minimal(server: &MockServer, edit: Edit) {
+        use crate::commands::testkit::teregen::minimal_document_json;
+        mount_pull(server, "slfo-1.2").await;
+        mount_status(server).await;
+        let api = format!("{}{PR}", server.uri());
+        get(
+            server,
+            &format!("/v2/reports/{SLFO}"),
+            ResponseTemplate::new(200)
+                .set_body_string(edit(&minimal_document_json(SLFO, &api, HEAD))),
+        )
+        .await;
+        serve_required(server, "products/SLES", &SLES_16_0).await;
+        serve_required(server, SL_MICRO, &SL_MICRO_6_2).await;
+    }
+
+    /// The paths requested, sorted.
+    async fn requested(server: &MockServer) -> Vec<String> {
+        let mut paths: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_owned())
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    fn route_lines(text: &str) -> Vec<&str> {
+        text.lines().filter(|l| l.starts_with("route: ")).collect()
+    }
+
+    /// The route of a minimal report costs no request over the plain row.
+    #[tokio::test]
+    async fn a_minimal_reports_route_sends_no_request() {
+        let mut paths = Vec::new();
+        for asked in [&[SLFO][..], &[SLFO, "--route"]] {
+            let server = MockServer::start().await;
+            mount_minimal(&server, str::to_owned).await;
+            let (mut session, _buf) = session_for(&server);
+            run(&mut session, asked).await.unwrap();
+            paths.push(requested(&server).await);
+        }
+        assert_eq!(paths[1], paths[0]);
+    }
+
+    /// The line gives the row's reason without the repositories searched,
+    /// which the `composed:` line names.
+    #[tokio::test]
+    async fn a_minimal_reports_route_line_gives_the_reason() {
+        use crate::commands::testkit::teregen::{hostile_no_targets, hostile_no_targets_cleaned};
+        let (hostile, _) = hostile_no_targets_cleaned();
+        let hostile = NOTHING.replace(
+            "no product composes this update",
+            &format!("TeReGen gave the reason \"{hostile}\""),
+        );
+        let none_searched: Edit = |doc| {
+            let mut doc: Value = serde_json::from_str(doc).unwrap();
+            doc["install"]["no_targets"]["searched"] = json!([]);
+            doc.to_string()
+        };
+        let edits: [(Edit, &str); 3] = [
+            (str::to_owned, NOTHING),
+            (hostile_no_targets, &hostile),
+            (none_searched, NOTHING),
+        ];
+        for (edit, expected) in edits {
+            let server = MockServer::start().await;
+            mount_minimal(&server, edit).await;
+            let (mut session, buf) = session_for(&server);
+            run(&mut session, &[SLFO, "--route"]).await.unwrap();
+            let text = buf.contents();
+            assert_eq!(
+                route_lines(&text),
+                [format!("route: {SLFO}: {expected}")],
+                "{text:?}"
+            );
+        }
+    }
+
+    /// The JSON keeps the keys of a route that names no binary.
+    #[tokio::test]
+    async fn a_minimal_reports_json_route_keeps_its_keys() {
+        let server = MockServer::start().await;
+        mount_minimal(&server, str::to_owned).await;
+        let (mut session, buf) = session_for(&server);
+        run(&mut session, &[SLFO, "--route", "--json"])
+            .await
+            .unwrap();
+        assert_eq!(
+            json_out(&buf)["rows"][0]["route"],
+            json!({"status": "known", "codestream": "1.2", "products_read": [],
+                   "from": "document", "binaries": []})
+        );
+    }
+
+    /// A minimal document whose template is being generated, is missing or
+    /// has an unreadable status may not be what the update has now.
+    #[tokio::test]
+    async fn a_minimal_report_without_a_current_template_has_an_unknown_route() {
+        for (status, shown) in [
+            (
+                ok(json!({"template": true, "minion_state": "active"})),
+                "generating",
+            ),
+            (ok(json!({"template": false})), "missing"),
+            (ResponseTemplate::new(500), "?"),
+        ] {
+            let server = MockServer::start().await;
+            get(&server, &format!("/reports/{SLFO}/status"), status).await;
+            mount_minimal(&server, str::to_owned).await;
+            let (mut session, buf) = session_for(&server);
+            let result = run(&mut session, &[SLFO, "--route"]).await;
+            assert_eq!(result.is_err(), shown == "?", "{shown}: {result:?}");
+            let text = buf.contents();
+            assert_eq!(
+                route_lines(&text),
+                [format!(
+                    "route: {SLFO}: unknown: the template is {shown}, so no current document \
+                     names the update's binaries: pass --binary"
+                )],
+                "{text}"
+            );
+        }
+    }
+
+    /// Asked directly: the command reads no `nothing_to_install` from a stale
+    /// document, so it cannot show that the template decides for that one.
+    #[tokio::test]
+    async fn only_a_current_template_takes_the_route_of_a_minimal_report() {
+        use super::{CallReads, Route, RouteContext, route_of};
+        use crate::commands::testkit::teregen::minimal_document_json;
+        use crate::review::{Target, Template};
+        let server = MockServer::start().await;
+        let (session, _buf) = session_for(&server);
+        let ctx = RouteContext {
+            config: session.config.clone(),
+            http: session.http_client().unwrap(),
+            cache: session.composer_cache(),
+            reads: CallReads::default(),
+            budget: Duration::from_secs(5),
+        };
+        let doc = serde_json::from_str(&minimal_document_json(SLFO, "", HEAD)).unwrap();
+        let target = Target::Rrid(SLFO.parse().unwrap());
+        for (template, skipped) in [
+            (Template::Current, true),
+            (Template::Stale, false),
+            (Template::Generating, false),
+            (Template::Missing { error: None }, false),
+            (Template::Unknown, false),
+            (Template::NotApplicable, false),
+        ] {
+            let mut review = UpdateReview::new(SLFO.to_owned());
+            review.nothing_to_install = NothingToInstall::beside(&doc);
+            assert!(review.nothing_to_install.is_some());
+            review.template = template;
+            let (route, _) = route_of(&ctx, &review, &target, &[]).await;
+            let known = matches!(route, Route::Known { .. });
+            assert_eq!(known, skipped, "{}", review.template);
+        }
+        assert_eq!(requested(&server).await, Vec::<String>::new());
+    }
+
+    /// Names given with --binary are routed for a minimal report too.
+    #[tokio::test]
+    async fn a_minimal_report_routes_the_names_given() {
+        let edit: Edit = |doc| doc.replace("download.suse.de", "download.example.com");
+        let mut shown = Vec::new();
+        for json in [&[][..], &["--json"]] {
+            let server = MockServer::start().await;
+            mount_minimal(&server, edit).await;
+            let (mut session, buf) = session_for(&server);
+            run(
+                &mut session,
+                &[&[SLFO, "--binary", "crmsh", "--binary", "nope"], json].concat(),
+            )
+            .await
+            .unwrap();
+            shown.push(buf.contents().replace(&server.uri(), "<server>"));
+            shown.push(requested(&server).await.join("\n"));
+        }
+        insta::assert_snapshot!("a_minimal_report_with_names_given", shown.join("\n"));
+    }
+
+    /// A codestream without composer data is n/a in the text and the JSON.
+    #[tokio::test]
+    async fn a_minimal_report_of_an_unmapped_codestream_is_not_applicable() {
+        let server = MockServer::start().await;
+        mount_minimal(&server, str::to_owned).await;
+        let (mut session, buf) = session_for(&server);
+        session.config.composer_products.remove("1.2");
+        run(&mut session, &[SLFO, "--route"]).await.unwrap();
+        let text = buf.contents();
+        assert_eq!(
+            route_lines(&text),
+            [format!("route: {SLFO}: n/a")],
+            "{text}"
+        );
+        run(&mut session, &[SLFO, "--route", "--json"])
+            .await
+            .unwrap();
+        let out: Value = serde_json::from_str(&buf.contents()[text.len()..]).unwrap();
+        assert_eq!(out["rows"][0]["route"], json!({"status": "not_applicable"}));
+    }
+
+    /// A full report, `install.no_targets` beside its targets included, is
+    /// routed with these requests and this text.
+    #[tokio::test]
+    async fn a_full_reports_route_reads_the_composer_files() {
+        use crate::commands::testkit::teregen::no_targets_beside_targets;
+        let edits: [Edit; 2] = [str::to_owned, no_targets_beside_targets];
+        for edit in edits {
+            let server = MockServer::start().await;
+            mount_pull(&server, "slfo-1.2").await;
+            mount_status(&server).await;
+            get(
+                &server,
+                &format!("/v2/reports/{SLFO}"),
+                ResponseTemplate::new(200).set_body_string(edit(&document(
+                    &server,
+                    HEAD,
+                    &["crmsh"],
+                ))),
+            )
+            .await;
+            mount_products(&server).await;
+            let (mut session, buf) = session_for(&server);
+            run(&mut session, &[SLFO, "--route"]).await.unwrap();
+            let text = buf.contents();
+            insta::assert_snapshot!(
+                "a_full_reports_route",
+                format!(
+                    "{}\n{}",
+                    &text[text.find("route: ").unwrap()..],
+                    requested(&server).await.join("\n")
+                )
+            );
+        }
     }
 
     /// The current document named the pull request, then cannot be read for

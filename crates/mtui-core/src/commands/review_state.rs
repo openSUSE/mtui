@@ -367,7 +367,7 @@ impl ReviewState {
             let routed: Vec<String> = routes
                 .iter()
                 .flat_map(|routes| done.iter().zip(routes))
-                .filter_map(|(review, route)| Some(render_route(&review.update, route.as_ref()?)))
+                .filter_map(|(review, route)| Some(render_route(review, route.as_ref()?)))
                 .flatten()
                 .collect();
             for line in render_table(&done, &mines, &routed, &failed, &notes) {
