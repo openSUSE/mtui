@@ -31,6 +31,8 @@
 //!   per-program (`sshpass -p secret`, `curl -u user:pass`, `psql -U user`); a
 //!   value attached to one (`-pSECRET`, `-U user%pass`); and anything passed by
 //!   environment variable, stdin, or a file the tool reads.
+//! * The mask for a URL that an escape sequence hides can take commands with it,
+//!   so it writes how many words it removed, see [`mask_urls_in_record`].
 //! * Secrets are **unrepresentable**, not filtered: [`sanitize_args`] never
 //!   records a bare credential value at all — the `config_set` arm below drops
 //!   `value` for every attribute — so a future secret attribute cannot
@@ -86,6 +88,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use mtui_types::mask_urls_in_record;
 use rmcp::ErrorData as McpError;
 use serde_json::{Map, Value};
 
@@ -197,8 +200,17 @@ pub(crate) fn record_header(
         "transport": session.transport(),
         "principal": Value::Null,
         "event": event.as_str(),
-        "tool": cap_str(tool),
+        "tool": cap_str(&mask_secrets(tool)),
     })
+}
+
+/// The ids a call acted on, masked and cut as its arguments are: one that does
+/// not parse is whatever the client sent.
+pub(crate) fn recorded_rrids(rrids: &[String]) -> Value {
+    rrids
+        .iter()
+        .map(|rrid| cap_str(&mask_secrets(rrid)))
+        .collect()
 }
 
 /// Stamp the validated W3C correlation keys onto a record.
@@ -207,7 +219,7 @@ pub(crate) fn with_trace(record: &mut Value, traceparent: Option<&str>, tracesta
         record["trace"] = serde_json::json!(traceparent);
     }
     if let Some(tracestate) = tracestate {
-        record["tracestate"] = serde_json::json!(tracestate);
+        record["tracestate"] = serde_json::json!(mask_secrets(tracestate));
     }
 }
 
@@ -627,12 +639,25 @@ fn mask_token(token: &str) -> Cow<'_, str> {
     Cow::Borrowed(token)
 }
 
-/// Replace credentials in a free-text string, preserving its whitespace.
+/// Replace credentials in a free-text string: those of its words as given, then
+/// the userinfo of every URL left, one that an escape sequence hides included.
 ///
-/// Runs **before** the [`cap_str`] truncation so a secret can never be half
-/// recorded by falling across the cap. Returns the input untouched when
+/// In this order, as the second mask can remove the flag, key or header that
+/// names a secret. Runs **before** the [`cap_str`] truncation so a secret can
+/// never be half recorded by falling across the cap. Returns the input untouched when
 /// nothing matched, which is the common case.
 pub(crate) fn mask_secrets(raw: &str) -> Cow<'_, str> {
+    let words = redact_words(raw);
+    let masked = mask_urls_in_record(&words);
+    if masked == words {
+        words
+    } else {
+        Cow::Owned(masked)
+    }
+}
+
+/// Replace the credentials of each word, preserving the whitespace.
+fn redact_words(raw: &str) -> Cow<'_, str> {
     let mut out = String::new();
     let mut changed = false;
     let mut armed = false;
@@ -670,7 +695,7 @@ pub(crate) fn mask_secrets(raw: &str) -> Cow<'_, str> {
 /// [`MAX_AUDIT_STRING_LEN`] chars, arrays/objects beyond their thresholds
 /// reduce to `{"_len": n}`, and object keys longer than the string cap are
 /// relocated to `_overlong_keys` (truncated names, values dropped to bound
-/// size). Small values pass through unchanged.
+/// size). Keys are masked as values are. Small values pass through unchanged.
 pub(crate) fn sanitize_value(value: Value) -> Value {
     match value {
         Value::String(s) => Value::String(cap_str(&mask_secrets(&s))),
@@ -713,13 +738,13 @@ pub(crate) fn sanitize_value(value: Value) -> Value {
             let mut overlong = Vec::new();
             for (key, val) in map {
                 if key.chars().count() > MAX_AUDIT_STRING_LEN {
-                    overlong.push(Value::String(cap_str(&key)));
+                    overlong.push(Value::String(cap_str(&mask_secrets(&key))));
                 } else if is_secret_key(&key) {
                     // The key already says what the value is; no shape of it
                     // is worth recording.
-                    out.insert(key, Value::String(REDACTED.to_owned()));
+                    insert_masked(&mut out, &key, Value::String(REDACTED.to_owned()));
                 } else {
-                    out.insert(key, sanitize_value(val));
+                    insert_masked(&mut out, &key, sanitize_value(val));
                 }
             }
             if !overlong.is_empty() {
@@ -729,6 +754,19 @@ pub(crate) fn sanitize_value(value: Value) -> Value {
         }
         other => other,
     }
+}
+
+/// Insert `value` under the masked `key`, numbered where another argument has
+/// that name already. Counts up from 2 each time, so only for a bounded `out`.
+fn insert_masked(out: &mut Map<String, Value>, key: &str, value: Value) {
+    let masked = mask_secrets(key);
+    let mut name = masked.to_string();
+    let mut n = 1;
+    while out.contains_key(&name) {
+        n += 1;
+        name = format!("{masked} ({n})");
+    }
+    out.insert(name, value);
 }
 
 /// Redact `kwargs` for the audit record.
@@ -760,7 +798,10 @@ pub(crate) fn sanitize_args(tool: &str, kwargs: &Map<String, Value>) -> Value {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let mut redacted = Map::with_capacity(3);
-        redacted.insert("attribute".to_owned(), Value::String(attribute.to_owned()));
+        redacted.insert(
+            "attribute".to_owned(),
+            Value::String(mask_secrets(attribute).into_owned()),
+        );
         redacted.insert("value".to_owned(), Value::String(REDACTED.to_owned()));
         redacted.insert(
             "secret".to_owned(),
@@ -769,15 +810,13 @@ pub(crate) fn sanitize_args(tool: &str, kwargs: &Map<String, Value>) -> Value {
         return Value::Object(redacted);
     }
     if let Some(payload_keys) = payload_keys_for(tool) {
-        let mut out = Map::with_capacity(kwargs.len());
-        for (key, val) in kwargs {
-            if payload_keys.contains(&key.as_str()) {
-                out.insert(key.clone(), fingerprint_value(val));
-            } else {
-                out.insert(key.clone(), sanitize_value(val.clone()));
-            }
+        let is_payload = |key: &String| payload_keys.contains(&key.as_str());
+        let rest = kwargs.iter().filter(|(key, _)| !is_payload(key));
+        let mut out = sanitize_value(rest.map(|(k, v)| (k.clone(), v.clone())).collect());
+        for (key, val) in kwargs.iter().filter(|(key, _)| is_payload(key)) {
+            out[key] = fingerprint_value(val);
         }
-        return Value::Object(out);
+        return out;
     }
     sanitize_value(Value::Object(kwargs.clone()))
 }
@@ -1498,6 +1537,443 @@ mod tests {
         assert_eq!(
             mask_secrets("curl https://u:p$a(s;s@h.example/x"),
             "curl https://***@h.example/x"
+        );
+    }
+
+    /// Commands with a credentialed URL that escape sequences, invisible
+    /// characters or another URL obscure, each with the record of it.
+    const OBSCURED: [(&str, &str); 13] = [
+        (
+            "curl https://alice:s3cret\u{1b}]x/\u{7}@host.example/p -o f",
+            "curl https://<words redacted: 1>@host.example/p -o f",
+        ),
+        (
+            "curl https://alice:s3cret\u{9d}x?\u{9c}@host.example/p -o f",
+            "curl https://<words redacted: 1>@host.example/p -o f",
+        ),
+        // The sequence holds white space, so it spans two tokens.
+        (
+            "curl https://alice:s3cret\u{1b}]0; a title\u{7}@host.example/p -o f",
+            "curl https://<words redacted: 3>@host.example/p -o f",
+        ),
+        (
+            "curl https://alice\u{1b}[/m:s3cret@host.example/p -o f",
+            "curl https://<words redacted: 1>@host.example/p -o f",
+        ),
+        // The sequence takes the `@`.
+        (
+            "curl https://alice:s3cret\u{1b}[/@host.example/p -o f",
+            "curl https://<words redacted: 1>@host.example/p -o f",
+        ),
+        (
+            "curl https://alice:s3cret\u{1b}]/@\u{7}host.example/p -o f",
+            "curl https://<words redacted: 1>@\u{7}host.example/p -o f",
+        ),
+        (
+            "curl https:\u{200b}//alice:s3cret@host.example/p -o f",
+            "curl https:\u{200b}//<words redacted: 1>@host.example/p -o f",
+        ),
+        (
+            "curl https:/\u{1b}[m/alice:s3cret@host.example/p -o f",
+            "curl https:/\u{1b}[m/<words redacted: 1>@host.example/p -o f",
+        ),
+        (
+            "curl https://alice:s3cret\u{200b}@host.example/p -o f",
+            "curl https://***@host.example/p -o f",
+        ),
+        (
+            "curl https://alice:s3cret\u{b}@host.example/p -o f",
+            "curl https://<words redacted: 1>@host.example/p -o f",
+        ),
+        // A second URL in the token of a first.
+        (
+            "curl https://host.example/r?m=https://alice:s3cret@h2.example/q -o f",
+            "curl https://host.example/r?m=https://<words redacted: 1>@h2.example/q -o f",
+        ),
+        // `",` would end the URL in a JSON text.
+        (
+            "curl https://alice:s3\",cret@host.example/p -o f",
+            "curl https://***@host.example/p -o f",
+        ),
+        // An unterminated sequence after the URL does not cut the record.
+        (
+            "curl https://alice:s3cret\u{1b}]/\u{7}@host.example/p; printf \u{1b}]0;t; reboot",
+            "curl https://<words redacted: 1>@host.example/p; printf \u{1b}]0;t; reboot",
+        ),
+    ];
+
+    #[test]
+    fn mask_secrets_masks_userinfo_an_escape_sequence_hides() {
+        let misses: Vec<_> = OBSCURED
+            .iter()
+            .map(|&(raw, want)| (mask_secrets(raw), want))
+            .filter(|(got, want)| got != want)
+            .collect();
+        assert!(misses.is_empty(), "{misses:#?}");
+    }
+
+    /// Where the mask for hidden URLs takes more than userinfo, commands
+    /// included, the record says how many words it took.
+    #[test]
+    fn mask_secrets_marks_what_it_takes_with_a_hidden_url() {
+        for (raw, want) in [
+            (
+                "curl https://h\u{1b}]; reboot; echo a@b",
+                "curl https://<words redacted: 4>@b",
+            ),
+            (
+                "curl https://h\u{1b}]; reboot; echo \u{7}@x",
+                "curl https://<words redacted: 4>@x",
+            ),
+            (
+                "curl https://h\u{1b}[ ; reboot;echo@x",
+                "curl https://<words redacted: 3>@x",
+            ),
+            (
+                "curl https://h\u{1b} ;reboot;echo@x",
+                "curl https://<words redacted: 2>@x",
+            ),
+            (
+                "curl https://h\r;reboot;echo@x",
+                "curl https://<words redacted: 2>@x",
+            ),
+            (
+                "curl https://h\u{1b}];\nreboot\necho a@b",
+                "curl https://<words redacted: 4>@b",
+            ),
+            // No `://` as given.
+            (
+                "echo x:\u{1b}] ls /a/ ; reboot; echo a@b",
+                "echo x:\u{1b}] ls /a/<words redacted: 4>@b",
+            ),
+            // Commands in one word.
+            (
+                "curl https://h\u{1b}]/;reboot;echo@x",
+                "curl https://<words redacted: 1>@x",
+            ),
+            (
+                "curl https://h/?m=https://i;reboot;echo@x",
+                "curl https://h/?m=https://<words redacted: 1>@x",
+            ),
+            // The plain mask took the first part of the same span.
+            (
+                "curl https://alice:s3cret@h\u{1b}]; reboot; echo a@b",
+                "curl https://<words redacted: 4>@b",
+            ),
+        ] {
+            assert_eq!(mask_secrets(raw), want, "{raw:?}");
+        }
+    }
+
+    /// A hidden URL in front of a flag, key or header does not take its name
+    /// away before its value is redacted.
+    #[test]
+    fn mask_secrets_redacts_named_values_after_a_hidden_url() {
+        for (raw, want) in [
+            (
+                "curl https://h\u{1b}]0;t --password p@ssw0rd",
+                "curl https://h\u{1b}]0;t --password <redacted>",
+            ),
+            (
+                "curl https://h\u{1b}]0;t ; DB_PASSWORD=p@ssw0rd ./x",
+                "curl https://h\u{1b}]0;t ; DB_PASSWORD=<redacted> ./x",
+            ),
+            (
+                "curl https://h\u{1b}]0;t -H 'Authorization: Bearer p@ssw0rd'",
+                "curl https://h\u{1b}]0;t -H 'Authorization: Bearer <redacted>",
+            ),
+            (
+                "curl https://h\u{1b}]0;t -d '{\"password\":\"p@ssw0rd\"}'",
+                "curl https://h\u{1b}]0;t -d '{\"password\":<redacted>",
+            ),
+            (
+                "curl https://h\u{1b}]x \u{7};DB_PASSWORD=p@ssw0rd ./x",
+                "curl https://h\u{1b}]x \u{7};DB_PASSWORD=<redacted> ./x",
+            ),
+            (
+                "curl https://h\u{1b}]x -H me@x-auth-token: hunter2",
+                "curl https://<words redacted: 3>@x-auth-token: <redacted>",
+            ),
+        ] {
+            assert_eq!(mask_secrets(raw), want, "{raw:?}");
+        }
+    }
+
+    /// Any of these at any place, but not inside the `://`, the flag and its
+    /// value or the command looked for: no secret is recorded, and the command
+    /// after it is recorded or its loss is marked.
+    #[test]
+    fn mask_secrets_marks_every_loss_whatever_is_inserted() {
+        const PIECES: [&str; 17] = [
+            "\u{7}",
+            "\u{9c}",
+            "\r",
+            "\u{200b}",
+            "\u{1b}]",
+            "\u{1b}] ",
+            "\u{9d}",
+            "\u{1b}[",
+            "\u{1b}[ ",
+            "\u{9b}",
+            "\u{1b} ",
+            "\u{1b}[31m",
+            "\u{9d}/\u{9c}",
+            "\u{9b}/m",
+            "\u{1b}]0; a/b\u{7}",
+            "\u{90}a\nb\u{1b}\\",
+            "\u{1b}]@\u{7}",
+        ];
+        let full = "curl https://UUU:WWW@host.example/p --password VV@V; reboot; echo a@b";
+        let at = |part: &str| full.find(part).expect("in the command line");
+        let (sep, flag, flag_end) = (at("://"), at("--password"), at(" reboot"));
+        let (cmd, cmd_end) = (at("reboot"), at(" echo"));
+        let (mut kept, mut marked) = (0, 0);
+        // The last `@` is one behind the command, or the one in the secret.
+        for base in [full, &full[..cmd_end]] {
+            let places = (0..=base.len()).filter(|p| {
+                !(sep + 1..sep + 3).contains(p)
+                    && !(flag..flag_end).contains(p)
+                    && !(cmd + 1..cmd_end).contains(p)
+            });
+            for (i, piece) in places.flat_map(|i| PIECES.map(|piece| (i, piece))) {
+                let raw = format!("{}{piece}{}", &base[..i], &base[i..]);
+                let record = mask_secrets(&raw);
+                assert!(!record.contains(['U', 'V', 'W']), "{raw:?}");
+                let marks = record.contains("<words redacted: ");
+                assert!(marks || record == redact_words(&raw), "{raw:?}");
+                if record.contains("reboot") {
+                    kept += 1;
+                } else {
+                    assert!(marks, "{raw:?}");
+                    marked += 1;
+                }
+            }
+        }
+        assert!(kept > 0 && marked > 0, "{kept} {marked}");
+    }
+
+    /// What `docs/src/mcp.md` names as not covered.
+    #[test]
+    fn mask_secrets_known_limits() {
+        for (raw, want) in [
+            // Commands in the word of a plain URL, unmarked.
+            ("curl https://h;reboot;echo@x", "curl https://***@x"),
+            // The sequence ends early, so its `/` is shown.
+            (
+                "curl https://alice:s3cret\u{1b}]x\u{1b}/\u{7}@host.example/p",
+                "curl https://alice:s3cret\u{1b}]x\u{1b}/\u{7}@host.example/p",
+            ),
+            // Not a character that is dropped for display.
+            (
+                "curl https:\u{fe0f}//alice:s3cret@host.example/p",
+                "curl https:\u{fe0f}//alice:s3cret@host.example/p",
+            ),
+            // The `@` goes with the value of a key inside the sequence.
+            (
+                "curl https://alice:s3cret\u{1b}]0; token:x\u{7}@host.example/p",
+                "curl https://alice:s3cret\u{1b}]0; token:<redacted>",
+            ),
+            (
+                "curl https://alice:s3cret\u{1b}]0; --password x\u{7}@host.example/p",
+                "curl https://alice:s3cret\u{1b}]0; --password <redacted>",
+            ),
+            // `",` ends a URL that is not the first of its word.
+            (
+                "curl https://h/r?m=https://alice:s3\",cret@h2/q",
+                "curl https://h/r?m=https://alice:s3\",cret@h2/q",
+            ),
+            (
+                "curl https://h/r?m=https://alice:s3\",cret@h2/q\r",
+                "curl https://h/r?m=https://alice:s3\",cret@h2/q\r",
+            ),
+            (
+                "curl https://h/r?m=https://alice:s3\",cret\u{1b}[31m@h2/q",
+                "curl https://h/r?m=https://alice:s3\",cret\u{1b}[31m@h2/q",
+            ),
+            // A key the scanner does not see, and a value it sees in part.
+            (
+                "DB_PASSWORD=hunter2;u=https://h/p",
+                "DB_PASSWORD=hunter2;u=https://h/p",
+            ),
+            (
+                "docker run --env=DB_PASSWORD=hunter2",
+                "docker run --env=DB_PASSWORD=hunter2",
+            ),
+            (
+                r#"{"user":"bob","password":"hunter2"}"#,
+                r#"{"user":"bob","password":"hunter2"}"#,
+            ),
+            (
+                "\u{1b}[1mpassword:\u{1b}[0m hunter2",
+                "\u{1b}[1mpassword:\u{1b}[0m hunter2",
+            ),
+            (
+                "--password \"correct horse\"",
+                "--password <redacted> horse\"",
+            ),
+            // Commands in the word of a redacted value.
+            ("DB_PASSWORD=x;reboot;echo", "DB_PASSWORD=<redacted>"),
+            // The redacted value held the start of the sequence, so `/` is shown.
+            (
+                "DB_TOKEN=a\u{1b}]0; curl https://alice:s3cret/\u{7}@host.example/p",
+                "DB_TOKEN=<redacted> curl https://alice:s3cret/\u{7}@host.example/p",
+            ),
+            // Masked userinfo held it.
+            (
+                "curl https://a\u{1b}]0;b@h https://alice:s3cret/\u{7}@h2/p",
+                "curl https://***@h https://alice:s3cret/\u{7}@h2/p",
+            ),
+            // The value held the end, so the `/` after `h` is not.
+            (
+                "printf \u{1b}]0; token=abc\u{7}; curl https://h/p; reboot; echo a@b",
+                "printf \u{1b}]0; token=<redacted> curl https://<words redacted: 4>@b",
+            ),
+        ] {
+            assert_eq!(mask_secrets(raw), want, "{raw:?}");
+        }
+    }
+
+    /// A name is masked as a value is, and one that this makes equal to
+    /// another is numbered.
+    #[test]
+    fn sanitize_masks_names_as_values_and_loses_none() {
+        assert_eq!(
+            sanitize_value(json!({
+                "https://a:1@h/": 1,
+                "https://b:2@h/": 2,
+                "https://c:3@h/": 3,
+                "https://alice:s3\",cret@h/p": 4,
+                "--password hunter2": 5,
+                "x https://a:1@h/_token": 6,
+                "x https://b:2@h/_token": 7,
+            })),
+            json!({
+                "https://***@h/": 1,
+                "https://***@h/ (2)": 2,
+                "https://***@h/ (3)": 3,
+                "https://***@h/p": 4,
+                "--password <redacted>": 5,
+                "x https://***@h/_token": "<redacted>",
+                "x https://***@h/_token (2)": "<redacted>",
+            })
+        );
+        let put = json!({
+            "https://a:1@h/": 1,
+            "https://b:2@h/": 2,
+            "--password hunter2": 3,
+            "x_token": "hunter2",
+        });
+        assert_eq!(
+            sanitize_args("put", put.as_object().expect("object")),
+            json!({
+                "https://***@h/": 1,
+                "https://***@h/ (2)": 2,
+                "--password <redacted>": 3,
+                "x_token": "<redacted>",
+            })
+        );
+        let config = json!({"attribute": "--password hunter2"});
+        assert_eq!(
+            sanitize_args("config_set", config.as_object().expect("object"))["attribute"],
+            json!("--password <redacted>")
+        );
+        let rrids = vec!["SUSE:Maintenance:1:2".to_owned(); 2 * MAX_AUDIT_ARRAY_LEN];
+        assert_eq!(recorded_rrids(&rrids), json!(rrids));
+        let id = "i".repeat(2 * MAX_AUDIT_STRING_LEN);
+        assert_eq!(
+            recorded_rrids(std::slice::from_ref(&id)),
+            json!([cap_str(&id)])
+        );
+        let long = "n".repeat(MAX_AUDIT_STRING_LEN);
+        assert_eq!(
+            sanitize_value(json!({format!("--password hunter2 {long}"): 1})),
+            json!({"_overlong_keys": [cap_str(&format!("--password <redacted> {long}"))]})
+        );
+    }
+
+    /// The other arguments of a payload tool are bounded as any tool's are.
+    #[test]
+    fn sanitize_args_bounds_the_names_beside_a_payload() {
+        let mut put: Map<String, Value> = (0..=MAX_AUDIT_OBJECT_KEYS)
+            .map(|i| (format!("https://a{i}:x@h/"), json!(i)))
+            .collect();
+        put.insert("content".to_owned(), json!("abc"));
+        assert_eq!(
+            sanitize_args("put", &put),
+            json!({"_len": MAX_AUDIT_OBJECT_KEYS + 1, "content": fingerprint_value(&json!("abc"))})
+        );
+    }
+
+    /// A line of compact JSON is recorded as sent whatever ends it.
+    #[test]
+    fn mask_secrets_records_compact_json_whatever_ends_the_line() {
+        for end in ["\n", "\r\n", "\u{1b}[0m\n"] {
+            let raw = format!(r#"{{"a":"https://h/x","b":"https://h2","c":"a@b"}}{end}"#);
+            assert_eq!(mask_secrets(&raw), raw);
+        }
+        let array = r#"["https://h/x","https://h2"]@x"#;
+        assert_eq!(mask_secrets(array), array);
+    }
+
+    /// Escape sequences around a URL are recorded, and a secret named after
+    /// one is still redacted.
+    #[test]
+    fn mask_secrets_records_escape_sequences_outside_userinfo() {
+        for raw in [
+            "printf '\u{1b}[31mred\u{1b}[0m' admin@example.com",
+            "\u{1b}]0;title\u{7}curl https://host.example/users/me@example.com\r",
+            "curl https://host.example\u{1b}[0m admin@example.com",
+        ] {
+            assert_eq!(mask_secrets(raw), raw);
+        }
+        assert_eq!(
+            mask_secrets("curl https://alice:s3cret\u{7}@host.example/p --password hunter2"),
+            "curl https://***@host.example/p --password <redacted>"
+        );
+    }
+
+    #[test]
+    fn sanitize_value_masks_hidden_userinfo_at_any_nesting_and_in_keys() {
+        let (raw, want) = OBSCURED[0];
+        assert_eq!(
+            sanitize_value(json!({
+                "command": ["sh", raw],
+                "nested": [{"deep": {raw: raw}}],
+                format!("{raw}_token"): "hunter2",
+            })),
+            json!({
+                "command": ["sh", want],
+                "nested": [{"deep": {want: want}}],
+                format!("{want}_token"): "<redacted>",
+            })
+        );
+    }
+
+    /// The mask comes before the cut, or the cut could take the `@`.
+    #[test]
+    fn sanitize_masks_userinfo_before_it_cuts() {
+        let long = "p".repeat(2 * MAX_AUDIT_STRING_LEN);
+        let raw = format!("https://alice:{long}\u{1b}]/\u{7}@host.example/p");
+        let want = "https://<words redacted: 1>@host.example/p";
+        assert_eq!(sanitize_value(json!(raw)), json!(want));
+        assert_eq!(
+            sanitize_value(json!({raw: 1})),
+            json!({"_overlong_keys": [want]})
+        );
+    }
+
+    #[test]
+    fn sanitize_args_masks_userinfo_for_the_special_tools() {
+        let (raw, want) = OBSCURED[0];
+        let args =
+            |tool: &str, kwargs: Value| sanitize_args(tool, kwargs.as_object().expect("object"));
+        assert_eq!(
+            args("config_set", json!({"attribute": raw, "value": "x"})),
+            json!({"attribute": want, "value": "<redacted>", "secret": false})
+        );
+        assert_eq!(
+            args("put", json!({"content": "abc", raw: raw})),
+            json!({"content": fingerprint_value(&json!("abc")), want: want})
         );
     }
 

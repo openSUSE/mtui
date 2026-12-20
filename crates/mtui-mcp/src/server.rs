@@ -927,7 +927,7 @@ impl McpServer {
             record["args"] = serde_json::json!(args);
             record["outcome"] = serde_json::json!(outcome.as_str());
             record["duration_ms"] = serde_json::json!(start.elapsed().as_millis() as u64);
-            record["rrids"] = serde_json::json!(scope.rrids());
+            record["rrids"] = crate::audit::recorded_rrids(scope.rrids());
             record["hosts"] = serde_json::json!(hosts);
             if let Some(intent) = intent_seq {
                 record["intent"] = serde_json::json!(intent);
@@ -4095,6 +4095,90 @@ mod tests {
         assert!(seq.parse::<u64>().is_ok(), "seq is the join key: {seq:?}");
         assert!(!logs.contains("127.0.0.1"), "no endpoint leaks: {logs}");
         exporter.shutdown().await;
+    }
+
+    /// Both records of a call, in the file and at the collector with the
+    /// attributes beside them: the tool name, the arguments, an id that does
+    /// not parse and the vendor trace state keep no userinfo.
+    #[tokio::test]
+    async fn no_audit_record_of_a_call_holds_userinfo() {
+        let (mock, bodies) = otlp_mock().await;
+        let exporter = otlp_exporter(&format!("{}/v1/logs", mock.uri()));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audit.jsonl");
+        let mut config = test_config();
+        config.mcp_audit_log = Some(path.clone());
+        let session = McpSession::new_with_otel(config, "stdio", Some(exporter.clone()));
+        let server = McpServer::new(Arc::new(register_all()), session);
+
+        let marked = "https://<words redacted: 1>@host.example/p";
+        let long = "p".repeat(2000);
+        for (hidden, masked) in [
+            ("\u{1b}]x/\u{7}", marked),
+            ("\u{1b}[/m", marked),
+            ("\u{200b}", "https://***@host.example/p"),
+            (long.as_str(), "https://***@host.example/p"),
+        ] {
+            let url = format!("https://alice:s3cret{hidden}@host.example/p");
+            audited_call(&server, "run", json!({"command": ["curl", url], &url: 1}))
+                .await
+                .expect("a refused call still answers");
+            audited_call(&server, &url, json!({"template": url}))
+                .await
+                .expect_err("no such tool");
+            let _ = audited_call_traced(
+                &server,
+                "checkers",
+                json!({"rrid": url}),
+                None,
+                Some("a=https://alice:s3cret@host.example/p"),
+            )
+            .await;
+
+            let records = audit_records(&path);
+            let recorded: Vec<Value> = records[records.len() - 5..]
+                .iter()
+                .map(|r| {
+                    json!([
+                        r["event"],
+                        r["tool"],
+                        r["args"],
+                        r["rrids"],
+                        r["tracestate"]
+                    ])
+                })
+                .collect();
+            // A name this long is listed instead.
+            let run = if url.len() > crate::audit::MAX_AUDIT_STRING_LEN {
+                json!({"command": ["curl", masked], "_overlong_keys": [masked]})
+            } else {
+                json!({"command": ["curl", masked], masked: 1})
+            };
+            let unknown = json!({"template": masked});
+            assert_eq!(
+                recorded,
+                [
+                    json!(["intent", "run", run, null, null]),
+                    json!(["call", "run", run, [], null]),
+                    json!(["intent", masked, unknown, null, null]),
+                    json!(["call", masked, unknown, [], null]),
+                    json!([
+                        "call",
+                        "checkers",
+                        {"rrid": masked},
+                        [masked],
+                        "a=https://***@host.example/p"
+                    ]),
+                ],
+                "{hidden:?}"
+            );
+        }
+        exporter.shutdown().await;
+        let body = bodies.lock().expect("body").clone();
+        let count = |text: &[u8]| body.windows(text.len()).filter(|w| *w == text).count();
+        assert_eq!(count(br#""event":"intent""#), 8, "every record is exported");
+        assert_eq!(count(br#""event":"call""#), 12, "every record is exported");
+        assert_eq!(count(b"s3cret"), 0);
     }
 
     #[tokio::test]

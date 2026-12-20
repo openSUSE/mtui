@@ -3387,8 +3387,9 @@ persisted. Always fingerprinted, never inline, regardless of size — the same
 redaction feeds the file body, the OTLP body, and the size accounting, and no
 payload key is ever an indexed OTLP attribute.
 
-Everything else is **masked**, not trusted. Every recorded string, at any
-nesting — `run` and `comment` argv included — runs through a token scanner that
+Everything else is **masked**, not trusted. Every string a client sends, at any
+nesting — `run` and `comment` argv, argument names and an id that does not
+parse included — runs through a token scanner that
 strips URL userinfo (and only that: every other byte of a URL is kept, since
 the record is of what ran) and
 replaces the value of a secret-named flag or key: `--password secret`,
@@ -3398,14 +3399,44 @@ through the quoting a shell line or a JSON payload wraps them in, while
 `token_bucket=50`, `max_tokens=100`, `grep token file` and `ssh -p 22 host` are
 left legible. `Bearer`, `Basic` and `token` keep their place in front of the
 credential they name — but only after a key that is itself a credential name,
-so `Basic functionality verified` stays a sentence.
+so `Basic functionality verified` stays a sentence. Argument names that become
+equal are numbered: `name`, `name (2)`.
+
+A second mask then covers the URLs the scanner does not see: one hidden by a
+terminal escape sequence, or by a control or invisible character that mtui
+drops for display, and one that is not the first in its word. **It can remove
+commands that ran.** It removes everything from the `://` to the last `@`
+before the next whitespace, `/`, `?` or `#` that is shown, and nothing inside
+an escape sequence is shown, while a shell still splits there. So it never
+writes a plain `***@`, but how many words it removed:
+`curl https://<words redacted: 4>@b` can stand for one URL or for a URL and
+the commands after it. Escape sequences elsewhere are recorded as sent. A `"`
+followed by `,`, `:`, `}` or `]` ends a URL too, as in compact JSON, unless a
+dropped character breaks its `://`, or whitespace, `/`, `?` or `#` that is not
+shown stands before its last `@`; a colour code has none of these. What is shown
+is judged after the scanner has replaced its values and userinfo, so one that
+held the start or the end of an escape sequence changes what the second mask
+removes, and can leave a password in place.
 
 The scanner keys on the name beside the value, so what it does **not** catch is
 worth knowing rather than discovering: a bare secret with no key beside it; a
 single-letter flag, whose meaning is per-program (`sshpass -p secret`,
 `curl -u user:pass`, `psql -U user`); a value attached to one (`-pSECRET`,
 `-U user%pass`); and anything passed by environment variable, stdin or a file
-the tool reads.
+the tool reads. It also misses a key that is not the first in its word
+(`--env=DB_PASSWORD=x`, the second key of compact JSON), one in a word that
+holds a `://`, one with an escape sequence in it, and the rest of a quoted value
+after a space. Nor does either mask catch the password of a URL whose `://` or
+userinfo is broken by a character that is shown: a `/` after a sequence that
+ended early, or a variation selector in the `://`, which is not dropped for
+display; nor one whose `@` stands in or behind the value of a secret-named flag
+or key inside an escape sequence, as that value is replaced first; nor one that
+holds a `"` followed by `,`, `:`, `}` or `]` in a URL that is not the first in
+its word and that this ends, as above. And the scanner works on whole words, so
+commands in the same word go unmarked: with userinfo, which it reads up to the
+last `@` of the authority (`https://h;reboot;echo@x` records `https://***@x`),
+and with a redacted value (`DB_PASSWORD=x;reboot` records
+`DB_PASSWORD=<redacted>`).
 
 All file I/O runs on the blocking pool (`spawn_blocking`), so a down or slow
 disk never stalls the dispatch worker or the other calls it is serving — the

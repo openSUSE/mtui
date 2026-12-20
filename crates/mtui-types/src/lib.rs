@@ -50,6 +50,6 @@ pub use system::{System, SystemProduct, UnknownSystemError};
 pub use test::Test;
 pub use update_source::UpdateSource;
 pub use updateid::UpdateID;
-pub use url_redaction::{sanitize_text, sanitize_url, sanitize_urls_in_text};
+pub use url_redaction::{mask_urls_in_record, sanitize_text, sanitize_url, sanitize_urls_in_text};
 pub use urls::URLs;
 pub use version::{Version, VersionField};

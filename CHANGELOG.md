@@ -1716,6 +1716,21 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   group already accepted or held also the group, the reviewer and the date,
   each cut at 80 characters, except in the command such a refusal suggests
   (#1179).
+- MCP: the audit record, in the file and over OTLP, now masks in most cases the
+  user name and password of a URL that a terminal escape sequence, or a control
+  or invisible character that mtui drops for display, hid from the masking;
+  `docs/src/mcp.md` lists what is still missed. Such a URL is recorded as
+  `https://<words redacted: N>@host`: everything from its `://` to the last `@`
+  before the next whitespace, `/`, `?` or `#` that is shown is removed. Inside
+  an escape sequence nothing is shown, so this can remove whole commands that
+  ran, and `N` counts the words removed. The same mark stands for the userinfo
+  of a URL that is not the first in its word. Argument names, the name of an
+  unknown tool, `rrids`, `tracestate` and the `mtui.tool`, `mtui.template` and
+  `mtui.job_id` attributes are now masked as argument values are; a name that
+  this makes equal to another gets a number, as in `name (2)`. The arguments
+  beside the content of `put` and of the tools that write to the report now
+  follow the same size limits, and the same redaction of a secret-named
+  argument, as those of any other tool (#1181).
 - A terminal escape sequence or an invisible character in a URL no longer
   hides its user name and password from the masking where mtui itself logs
   or prints that URL (#1161).

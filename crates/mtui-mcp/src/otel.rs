@@ -1276,12 +1276,14 @@ pub(crate) const OTEL_KWARG_ALLOWLIST: &[&str] =
     &["template", "all_templates", "background", "job_id"];
 
 // Allowlisted kwarg attrs for one call, with in-record-only caps. Strings
-// cap at 1024 chars; bools pass through; other shapes are ignored (the body
-// keeps them verbatim). `config_set` contributes nothing.
+// are masked, then cap at 1024 chars; bools pass through; other shapes are
+// ignored (the body keeps them). `config_set` contributes nothing.
 pub(crate) fn kwarg_otlp_attrs(
     tool: &str,
     kwargs: &serde_json::Map<String, serde_json::Value>,
 ) -> Vec<Vec<u8>> {
+    use crate::audit::{cap_str, mask_secrets};
+
     if tool == "config_set" {
         return Vec::new();
     }
@@ -1292,11 +1294,11 @@ pub(crate) fn kwarg_otlp_attrs(
         };
         match (*key, value) {
             ("template", serde_json::Value::String(s)) => {
-                let capped = crate::audit::cap_str(&canonical_template_name(s));
+                let capped = cap_str(&mask_secrets(&canonical_template_name(s)));
                 out.push(str_attr("mtui.template", &capped));
             }
             ("job_id", serde_json::Value::String(s)) => {
-                let capped = crate::audit::cap_str(s);
+                let capped = cap_str(&mask_secrets(s));
                 out.push(str_attr("mtui.job_id", &capped));
             }
             ("background", serde_json::Value::Bool(b))
@@ -1798,6 +1800,28 @@ mod tests {
             !blob.windows(6).any(|w| w == b"S:M:1:"),
             "short form leaked"
         );
+    }
+
+    #[test]
+    fn kwarg_attrs_are_masked_as_the_body_is() {
+        let long = format!("https://alice:{}@host.example/p", "p".repeat(2000));
+        for key in ["job_id", "template"] {
+            for (raw, want) in [
+                (
+                    "https://alice:s3cret\u{1b}]x/\u{7}@host.example/p",
+                    "https://<words redacted: 1>@host.example/p",
+                ),
+                // Masked before the cut, which would take the `@`.
+                (long.as_str(), "https://***@host.example/p"),
+                ("token=hunter2", "token=<redacted>"),
+            ] {
+                let kwargs = serde_json::json!({key: raw});
+                assert_eq!(
+                    kwarg_otlp_attrs("run", kwargs.as_object().expect("object")),
+                    [str_attr(&format!("mtui.{key}"), want)],
+                );
+            }
+        }
     }
 
     #[test]

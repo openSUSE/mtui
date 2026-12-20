@@ -8,7 +8,9 @@
 //! [`sanitize_url`] also drops control and invisible format characters, for a
 //! URL that is shown, and [`sanitize_text`] does so for free text that is
 //! shown. [`mask_userinfo`] and [`sanitize_urls_in_text`] mask userinfo only,
-//! for a record of what ran and for text that is stored and parsed.
+//! for a single URL that was sent and for text that is stored or parsed.
+//! [`mask_urls_in_record`] finds URLs as [`sanitize_text`] does, marks how much
+//! the mask took and filters nothing, for a record of what ran.
 //!
 //! This is not secret detection: only the userinfo of a `scheme://` authority
 //! (and, for [`sanitize_url`], a bare `…@…` string) is masked. A password
@@ -155,23 +157,88 @@ pub fn sanitize_text(text: &str) -> String {
     if kept_chars(text).map(|(_, c)| c.len_utf8()).sum::<usize>() == text.len() {
         return sanitize_urls_in_text(text);
     }
+    mask_spans(text, false, |_| "***".to_owned())
+}
+
+/// [`sanitize_text`] for a stored record of what ran: the same spans are
+/// masked, and what that function drops is kept outside them.
+///
+/// A span can hold commands, so `<words redacted: N>@` stands for it, with the
+/// number of words removed. Only a `***` that was there before stays as it is:
+/// mask plain URLs first where those are to read `***@`.
+///
+/// As in [`sanitize_urls_in_text`], a `"` closing a JSON string ends a span,
+/// but not where a dropped character breaks the `://`, or whitespace or
+/// `/ ? #` that is not shown stands before the last `@`: there it can be part of
+/// the password.
+#[must_use]
+pub fn mask_urls_in_record(text: &str) -> String {
+    mask_spans(text, true, |removed| {
+        if removed == "***" {
+            return removed.to_owned();
+        }
+        format!("<words redacted: {}>", removed.split_whitespace().count())
+    })
+}
+
+/// An open span of [`mask_spans`]. Each place is an index into the text and one
+/// into the result.
+struct Span {
+    start: (usize, usize),
+    last_at: Option<(usize, usize)>,
+    /// `last_at` as it was where a JSON string closed.
+    json_at: Option<Option<(usize, usize)>>,
+    /// Whether the last shown character is a `"`.
+    quote: bool,
+}
+
+impl Span {
+    /// Writes `stand_in` once, for all up to the last `@` that counts.
+    fn close(self, text: &str, out: &mut String, stand_in: &impl Fn(&str) -> String) {
+        let (from, start) = self.start;
+        let hidden = |at: usize| {
+            !text[..from].ends_with("://")
+                || text[from..at].contains(|c: char| c.is_whitespace() || "/?#".contains(c))
+        };
+        let mut last = self.last_at;
+        if let (Some((at, _)), Some(json_at)) = (last, self.json_at)
+            && !hidden(at)
+        {
+            last = json_at;
+        }
+        if let Some((at, end)) = last {
+            out.replace_range(start..end, &stand_in(&text[from..at]));
+        }
+    }
+}
+
+/// The spans of [`sanitize_text`] masked, or with `keep_dropped` those of
+/// [`mask_urls_in_record`].
+fn mask_spans(text: &str, keep_dropped: bool, stand_in: impl Fn(&str) -> String) -> String {
     let mut out = String::with_capacity(text.len());
     let mut kept = kept_chars(text).peekable();
-    // Where the open span starts in `out`.
-    let mut span: Option<usize> = None;
+    let mut span: Option<Span> = None;
     // Whether a `:`, and a `:/`, was just read, dropped characters aside.
     let (mut colon, mut slash) = (false, false);
     for (at, c) in text.char_indices() {
         let shown = kept.next_if(|&(k, _)| k == at).is_some();
-        if shown {
-            if ends_authority(c) {
-                span = None;
-            }
-            out.push(c);
+        if let Some(open) = span.take_if(|_| shown && ends_authority(c)) {
+            open.close(text, &mut out, &stand_in);
         }
-        if let Some(start) = span.filter(|_| c == '@') {
-            out.truncate(start);
-            out.push_str("***@");
+        if let Some(open) = &mut span {
+            if c == '@' {
+                open.last_at = Some((at, out.len()));
+            }
+            if shown {
+                if keep_dropped && open.quote && matches!(c, ',' | ':' | '}' | ']') {
+                    open.json_at.get_or_insert(open.last_at);
+                }
+                open.quote = c == '"';
+            }
+        }
+        // The `@` of a span stays, also where it is dropped.
+        if shown || keep_dropped || (c == '@' && span.is_some()) {
+            out.push(c);
         }
         let starts = slash && c == '/';
         (colon, slash) = (
@@ -179,8 +246,16 @@ pub fn sanitize_text(text: &str) -> String {
             (colon && c == '/') || (!shown && slash),
         );
         if starts && span.is_none() {
-            span = Some(out.len());
+            span = Some(Span {
+                start: (at + c.len_utf8(), out.len()),
+                last_at: None,
+                json_at: None,
+                quote: false,
+            });
         }
+    }
+    if let Some(open) = span {
+        open.close(text, &mut out, &stand_in);
     }
     out
 }
@@ -846,6 +921,130 @@ mod tests {
         assert_eq!(texts.map(sanitize_text), texts.map(sanitize_urls_in_text),);
     }
 
+    /// The record loses the span up to the `@`, marks that, and keeps every
+    /// other character that is dropped for display.
+    #[test]
+    fn mask_urls_in_record_keeps_what_is_dropped_outside_a_span() {
+        for (text, want) in [
+            (
+                "\u{1b}[1mGET\u{1b}[0m https://alice:s3cret\u{1b}]x/\u{7}@host.example/p\u{7} \u{9d}t\u{9c}failed\r",
+                "\u{1b}[1mGET\u{1b}[0m https://<words redacted: 1>@host.example/p\u{7} \u{9d}t\u{9c}failed\r",
+            ),
+            (
+                "https:\u{200b}//alice:s3cret@host\u{202e}.example/p",
+                "https:\u{200b}//<words redacted: 1>@host\u{202e}.example/p",
+            ),
+            (
+                "\u{1b}]8;;https://alice:s3cret@host.example/\u{7}link\u{1b}]8;;\u{7} end",
+                "\u{1b}]8;;https://<words redacted: 1>@host.example/\u{7}link\u{1b}]8;;\u{7} end",
+            ),
+            // Nothing dropped; userinfo that is masked already is not marked.
+            (
+                r#"{"a":"https://h1","b":"c@d"} https://u:p@h/ https://***@h"#,
+                r#"{"a":"https://h1","b":"c@d"} https://<words redacted: 1>@h/ https://***@h"#,
+            ),
+            (
+                "https://***@h\u{7} https://u:\u{1b}] p\nq@h",
+                "https://***@h\u{7} https://<words redacted: 3>@h",
+            ),
+            // An unterminated sequence hides the rest from a terminal only.
+            (
+                "curl https://alice:s3cret@host.example/p; printf \u{1b}]0; reboot",
+                "curl https://<words redacted: 1>@host.example/p; printf \u{1b}]0; reboot",
+            ),
+            (
+                "\u{1b}[31merror\u{1b}[0m: https://host.example/p mail admin@example.com\u{7}",
+                "\u{1b}[31merror\u{1b}[0m: https://host.example/p mail admin@example.com\u{7}",
+            ),
+        ] {
+            assert_eq!(mask_urls_in_record(text), want, "{text:?}");
+        }
+    }
+
+    /// A line ending or a colour code in compact JSON does not make the mask take
+    /// more of it: the `@` of another string stays.
+    #[test]
+    fn mask_urls_in_record_keeps_compact_json() {
+        for text in [
+            r#"{"a":"https://h/x","b":"https://h2","c":"a@b"}"#,
+            "{\"a\":\"https://h/x\",\"b\":\"https://h2\",\"c\":\"a@b\"}\n",
+            "{\"a\":\"https://h/x\",\"b\":\"https://h2\",\"c\":\"a@b\"}\r\n",
+            "\u{1b}[1m{\"a\":[\"https://h2\"],\"c\":\"a@b\"}\u{1b}[0m",
+            "{\"a\":\"https://h2\"}\u{1b}[0m@x",
+            // The colours of each token.
+            "{\u{1b}[0m\"https://h2\"\u{1b}[0m\u{1b}[1;39m:\u{1b}[0m\u{1b}[0;32m\"a@b\"\u{1b}[0m}",
+        ] {
+            assert_eq!(mask_urls_in_record(text), text);
+        }
+        for end in ["\n", "\r\n", "\u{1b}[0m"] {
+            assert_eq!(
+                mask_urls_in_record(&format!(
+                    r#"{{"a":"https://u:p@h1","b":"c@d","e":"https://u:p@h2"}}{end}"#
+                )),
+                format!(
+                    r#"{{"a":"https://<words redacted: 1>@h1","b":"c@d","e":"https://<words redacted: 1>@h2"}}{end}"#
+                )
+            );
+        }
+    }
+
+    /// A `",` in the password of a hidden URL does not end its span.
+    #[test]
+    fn mask_urls_in_record_takes_a_json_quote_in_a_hidden_password() {
+        for (text, want) in [
+            (
+                "https:\u{200b}//alice:s3\",cret@h/p",
+                "https:\u{200b}//<words redacted: 1>@h/p",
+            ),
+            (
+                "https://alice:s3\",cret\u{1b}]/\u{7}@h/p",
+                "https://<words redacted: 1>@h/p",
+            ),
+            (
+                "https://alice:s3\",cret\u{9d}?\u{7}@h/p",
+                "https://<words redacted: 1>@h/p",
+            ),
+            (
+                "https://alice:s3\",cret\u{1b}[#m@h/p",
+                "https://<words redacted: 1>@h/p",
+            ),
+            (
+                "https://alice:s3\",cret\u{1b}]0; t\u{7}@h/p",
+                "https://<words redacted: 2>@h/p",
+            ),
+            (
+                "https://alice:s3\",cret\r@h/p",
+                "https://<words redacted: 1>@h/p",
+            ),
+        ] {
+            assert_eq!(mask_urls_in_record(text), want, "{text:?}");
+        }
+    }
+
+    /// A span is read for its stand-in once, however many `@` it holds: the
+    /// text comes from a client, and may be megabytes long.
+    #[test]
+    fn mask_spans_reads_a_span_once() {
+        let ats = "a@b ".repeat(1000);
+        for (text, want) in [
+            (
+                format!("https:\u{200b}//{}h", ats.replace(' ', "")),
+                "https:\u{200b}//X@bh",
+            ),
+            (format!("https://h\u{1b}]{ats}"), "https://X@b "),
+            (format!("https://{}/", ats.replace(' ', "")), "https://X@b/"),
+        ] {
+            let read = std::cell::RefCell::new(Vec::new());
+            let out = mask_spans(&text, true, |removed| {
+                read.borrow_mut().push(removed.len());
+                "X".to_owned()
+            });
+            assert_eq!(out, want);
+            let read = read.into_inner();
+            assert_eq!(read.len(), 1, "{} bytes read", read.iter().sum::<usize>());
+        }
+    }
+
     /// Any two of these at any two places up to just past the `@` and not
     /// inside the `://`: no character of the userinfo is shown, no control or
     /// invisible one, also for text that was masked as given before. No piece
@@ -880,6 +1079,12 @@ mod tests {
                 .flat_map(|a| PIECES.iter().map(move |b| (a, b)))
             {
                 let text = format!("{}{a}{}{b}{}", &base[..i], &base[i..j], &base[j..]);
+                let record = mask_urls_in_record(&text);
+                assert!(!record.contains(['U', 'W']), "{text:?} -> {record:?}");
+                assert!(
+                    record.ends_with("ost.example/p failed"),
+                    "{text:?} -> {record:?}"
+                );
                 for out in [
                     sanitize_text(&text),
                     sanitize_text(&sanitize_urls_in_text(&text)),
