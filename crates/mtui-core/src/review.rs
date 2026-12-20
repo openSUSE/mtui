@@ -12,10 +12,14 @@ use std::time::Duration;
 use mtui_config::Config;
 use mtui_datasources::obs::gate::{GroupOwner, GroupVerdict, RequestGate};
 use mtui_datasources::{
-    DocumentFetch, Gitea, GiteaError, HttpClient, ObsRealmCache, Osc, PullReviewGate, PullState,
-    PullVerdict, TeReGen, TemplateStatus, TeregenV2, TeregenV2Error, sanitize_url,
+    DocumentFetch, Gitea, GiteaError, HttpClient, MinionErrorDetail, ObsRealmCache, Osc,
+    PullReviewGate, PullState, PullVerdict, TeReGen, TemplateStatus, TeregenV2, TeregenV2Error,
+    sanitize_url,
 };
 use mtui_types::report_document::{ComposedOn, DocWorkflow, ReportDocument};
+use mtui_types::sanitize::{
+    POINTER_LIMIT, QUOTE_LIMIT, join_omitted, one_line_items, one_line_list,
+};
 use mtui_types::{RequestKind, RequestReviewID};
 use serde::Serialize;
 
@@ -190,6 +194,12 @@ pub enum Template {
     Missing {
         /// The first line of the generation job's error.
         error: Option<String>,
+        /// TeReGen's code for that error; an open set.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        /// For the code `no_qa_rpms`, what TeReGen says of it.
+        #[serde(flatten)]
+        no_qa_rpms: Option<NoQaRpms>,
     },
     /// A generation job is running.
     Generating,
@@ -199,13 +209,95 @@ pub enum Template {
     NotApplicable,
 }
 
+/// The failure code of an update with none of its RPMs in the QA repositories.
+const NO_QA_RPMS: &str = "no_qa_rpms";
+
+/// What TeReGen says of a `no_qa_rpms` failure. A `None` list is unknown,
+/// not empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NoQaRpms {
+    /// The repositories TeReGen searched: the first ten.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub searched: Option<Vec<String>>,
+    /// How many more there were.
+    #[serde(skip_serializing_if = "crate::route::is_zero")]
+    pub searched_omitted: usize,
+    /// The binaries built.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binaries: Option<Vec<String>>,
+    /// The source packages built.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub src_rpms: Option<Vec<String>>,
+}
+
+impl NoQaRpms {
+    /// `None` when TeReGen sent no readable list.
+    fn of(detail: &MinionErrorDetail) -> Option<Self> {
+        if *detail == MinionErrorDetail::default() {
+            return None;
+        }
+        let names = |list: &Option<Vec<String>>| -> Option<Vec<String>> {
+            Some(list.as_ref()?.iter().map(|n| text(n)).collect())
+        };
+        let (searched, searched_omitted) = detail
+            .searched
+            .as_ref()
+            .map(|urls| {
+                let urls: Vec<String> = urls.iter().map(|u| sanitize_url(u)).collect();
+                one_line_items(&urls, POINTER_LIMIT)
+            })
+            .unzip();
+        Some(Self {
+            searched,
+            searched_omitted: searched_omitted.unwrap_or_default(),
+            binaries: names(&detail.binaries),
+            src_rpms: names(&detail.src_rpms),
+        })
+    }
+
+    /// What there is to show as text: a list that was not sent is left out,
+    /// an empty name list reads `no binaries`.
+    pub(crate) fn line(&self) -> Option<String> {
+        let names = |what: &str, list: &Option<Vec<String>>| {
+            list.as_deref().map(|names| match names {
+                [] => format!("no {what}"),
+                names => format!("{what} {}", one_line_list(names, QUOTE_LIMIT)),
+            })
+        };
+        let searched = self
+            .searched
+            .as_deref()
+            .filter(|urls| !urls.is_empty())
+            .map(|urls| {
+                format!(
+                    "TeReGen searched {}",
+                    join_omitted(urls, self.searched_omitted)
+                )
+            });
+        let parts: Vec<String> = [
+            searched,
+            names("binaries", &self.binaries),
+            names("source packages", &self.src_rpms),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+}
+
 impl fmt::Display for Template {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Current => f.write_str("current"),
             Self::Stale => f.write_str("stale"),
-            Self::Missing { error: None } => f.write_str("missing"),
-            Self::Missing { error: Some(e) } => write!(f, "missing: {e}"),
+            Self::Missing { error, code, .. } => {
+                f.write_str("missing")?;
+                if let Some(code) = code {
+                    write!(f, " ({code})")?;
+                }
+                error.as_ref().map_or(Ok(()), |e| write!(f, ": {e}"))
+            }
             Self::Generating => f.write_str("generating"),
             Self::Unknown => f.write_str("?"),
             Self::NotApplicable => f.write_str("n/a"),
@@ -921,6 +1013,14 @@ fn template_of(
                 .as_deref()
                 .and_then(|e| e.lines().map(str::trim).find(|l| !l.is_empty()))
                 .map(text),
+            code: status
+                .minion_error_code
+                .as_deref()
+                .map(|c| one_line(c, Some(QUOTE_LIMIT)))
+                .filter(|c| !c.trim().is_empty()),
+            no_qa_rpms: (status.minion_error_code.as_deref() == Some(NO_QA_RPMS))
+                .then(|| NoQaRpms::of(&status.minion_error_detail))
+                .flatten(),
         };
     }
     match commit {
@@ -1146,6 +1246,8 @@ mod tests {
             template,
             minion_state: state.map(str::to_owned),
             minion_error: error.map(str::to_owned),
+            minion_error_code: None,
+            minion_error_detail: MinionErrorDetail::default(),
         })
     }
 
@@ -1193,6 +1295,18 @@ mod tests {
         assert_eq!(out.failures[1].source, Source::Document);
         assert_eq!(Template::NotApplicable.to_string(), "n/a");
         assert_eq!(Template::Unknown.to_string(), "?");
+    }
+
+    /// A failed regeneration leaves the template it did not replace.
+    #[test]
+    fn an_existing_template_keeps_its_state_beside_a_failure_code() {
+        let mut out = UpdateReview::new("U".to_owned());
+        let mut failed = status(true, Some("failed"), Some("x")).unwrap();
+        failed.minion_error_code = Some(NO_QA_RPMS.to_owned());
+        assert_eq!(
+            template_of(&mut out, Ok(failed), Commit::NotNeeded),
+            Template::Current
+        );
     }
 
     #[test]
@@ -1264,7 +1378,12 @@ mod tests {
             serde_json::json!({"status": "unknown"})
         );
         assert_eq!(
-            serde_json::to_value(Template::Missing { error: None }).unwrap(),
+            serde_json::to_value(Template::Missing {
+                error: None,
+                code: None,
+                no_qa_rpms: None
+            })
+            .unwrap(),
             serde_json::json!({"status": "missing", "error": null})
         );
     }

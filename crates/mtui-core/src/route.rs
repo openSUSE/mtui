@@ -1712,7 +1712,14 @@ mod tests {
             (Template::Current, true),
             (Template::Stale, false),
             (Template::Generating, false),
-            (Template::Missing { error: None }, false),
+            (
+                Template::Missing {
+                    error: None,
+                    code: None,
+                    no_qa_rpms: None,
+                },
+                false,
+            ),
             (Template::Unknown, false),
             (Template::NotApplicable, false),
         ] {

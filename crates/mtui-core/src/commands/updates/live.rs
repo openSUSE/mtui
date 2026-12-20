@@ -541,6 +541,10 @@ fn with_live(entry: Entry) -> Value {
         ("composition", "groups"),
         ("nothing_to_install", "searched"),
         ("nothing_to_install", "searched_omitted"),
+        ("template", "searched"),
+        ("template", "searched_omitted"),
+        ("template", "binaries"),
+        ("template", "src_rpms"),
     ] {
         if let Some(object) = live
             .pointer_mut(&format!("/review/{object}"))

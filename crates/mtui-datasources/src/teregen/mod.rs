@@ -225,6 +225,23 @@ pub struct TemplateStatus {
     /// The latest generation job's error, as TeReGen wrote it (external text,
     /// capped but not sanitized).
     pub minion_error: Option<String>,
+    /// TeReGen's code for that error, external text like it; an open set.
+    pub minion_error_code: Option<String>,
+    /// What TeReGen adds to the code `no_qa_rpms`.
+    pub minion_error_detail: MinionErrorDetail,
+}
+
+/// The lists of a status's `minion_error_detail`, as TeReGen wrote them
+/// (external text, neither capped nor sanitized). `None` is unknown, not
+/// empty: the list was not sent or holds something other than strings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MinionErrorDetail {
+    /// The repository URLs searched.
+    pub searched: Option<Vec<String>>,
+    /// The binaries built.
+    pub binaries: Option<Vec<String>>,
+    /// The source packages built.
+    pub src_rpms: Option<Vec<String>>,
 }
 
 impl TemplateStatus {
@@ -378,10 +395,24 @@ impl TeReGen {
                 .filter(|s| !s.trim().is_empty())
                 .map(cap_detail)
         };
+        let list = |key: &str| -> Option<Vec<String>> {
+            body.get("minion_error_detail")?
+                .get(key)?
+                .as_array()?
+                .iter()
+                .map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        };
         Ok(TemplateStatus {
             template,
             minion_state: text("minion_state"),
             minion_error: text("minion_error"),
+            minion_error_code: text("minion_error_code"),
+            minion_error_detail: MinionErrorDetail {
+                searched: list("searched"),
+                binaries: list("binaries"),
+                src_rpms: list("src_rpms"),
+            },
         })
     }
 
@@ -919,6 +950,8 @@ mod tests {
                 template: false,
                 minion_state: Some("failed".to_owned()),
                 minion_error: Some("no build\nmore".to_owned()),
+                minion_error_code: None,
+                minion_error_detail: MinionErrorDetail::default(),
             }
         );
         assert!(!status.generating());
@@ -937,6 +970,46 @@ mod tests {
             ..status
         };
         assert!(!no_job.generating());
+    }
+
+    /// A list holding anything but strings is unknown as a whole: a part of it
+    /// would pass for all of it.
+    #[tokio::test]
+    async fn template_status_reads_the_failure_code_and_detail_leniently() {
+        let names = |names: &[&str]| Some(names.iter().map(|n| (*n).to_owned()).collect());
+        let cases = [
+            (
+                json!("no_qa_rpms"),
+                json!({"searched": ["u"], "binaries": ["a", "b"], "src_rpms": []}),
+                Some("no_qa_rpms"),
+                MinionErrorDetail {
+                    searched: names(&["u"]),
+                    binaries: names(&["a", "b"]),
+                    src_rpms: names(&[]),
+                },
+            ),
+            (
+                json!(7),
+                json!({"searched": "u", "binaries": ["a", 1], "src_rpms": null}),
+                None,
+                MinionErrorDetail::default(),
+            ),
+            (
+                json!(" "),
+                json!(["searched"]),
+                None,
+                MinionErrorDetail::default(),
+            ),
+        ];
+        for (code, detail, want_code, want_detail) in cases {
+            let server = status_server(ResponseTemplate::new(200).set_body_json(json!({
+                "template": false, "minion_error_code": code, "minion_error_detail": detail
+            })))
+            .await;
+            let status = client(&server).template_status(RRID).await.unwrap();
+            assert_eq!(status.minion_error_code.as_deref(), want_code, "{detail}");
+            assert_eq!(status.minion_error_detail, want_detail, "{detail}");
+        }
     }
 
     #[tokio::test]
