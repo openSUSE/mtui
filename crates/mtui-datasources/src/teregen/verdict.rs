@@ -5,7 +5,7 @@ use std::fmt;
 
 use mtui_types::report_document::check::{Finding, FindingSeverity, check};
 use mtui_types::report_document::{ReportDocument, Verdict};
-use mtui_types::sanitize::{one_line, sanitize_external};
+use mtui_types::sanitize::one_line;
 use mtui_types::{RequestReviewID, Workflow};
 use thiserror::Error;
 
@@ -197,6 +197,15 @@ async fn report_document(v2: &TeregenV2, rrid: &RequestReviewID) -> Result<Repor
     }
 }
 
+/// `cause` can carry TeReGen's own words; keep it one printable line.
+fn unreadable(rrid: &RequestReviewID, decision: Decision, cause: &str) -> VerdictRefusal {
+    VerdictRefusal::Unreadable {
+        rrid: rrid.to_string(),
+        decision,
+        cause: one_line(cause, Some(MAX_CAUSE)),
+    }
+}
+
 /// Whether TeReGen's copy of `rrid`'s report document, fetched fresh, allows
 /// `decision`. With `content_check`, an approval also needs the document to
 /// have no `report_check` error under that workflow; it reads the same copy.
@@ -212,12 +221,7 @@ pub async fn verdict_gate(
 ) -> Result<(), VerdictRefusal> {
     let document = report_document(v2, rrid)
         .await
-        .map_err(|cause| VerdictRefusal::Unreadable {
-            rrid: rrid.to_string(),
-            decision,
-            // It can carry TeReGen's own words; keep it one printable line.
-            cause: sanitize_external(&cause, Some(MAX_CAUSE)).replace(['\n', '\t'], " "),
-        })?;
+        .map_err(|cause| unreadable(rrid, decision, &cause))?;
     let (verdict, comment) = (document.verdict.0, document.comment.0.as_deref());
     if verdict != Some(decision.required()) {
         return Err(VerdictRefusal::WrongVerdict {
@@ -294,6 +298,24 @@ mod tests {
         assert_eq!(
             named(&format!("{fill}x")),
             format!("unanswered {fill}{TRUNCATION_MARK}")
+        );
+    }
+
+    /// Mutations caught: U+2028, U+2029, a newline or a tab kept in the cause,
+    /// and the limit dropped, raised or lowered by one.
+    #[test]
+    fn an_unreadable_cause_is_one_line_cut_at_max_cause() {
+        let shown =
+            |cause: &str| unreadable(&ID.parse().unwrap(), Decision::Approve, cause).to_string();
+        let text = |cause: &str| {
+            format!("cannot read the report document for {ID} ({cause}); refusing to approve")
+        };
+        assert_eq!(shown("a\u{2028}b\u{2029}c\nd\te"), text("a b c d e"));
+        let fill = "x".repeat(MAX_CAUSE);
+        assert_eq!(shown(&fill), text(&fill));
+        assert_eq!(
+            shown(&format!("{fill}x")),
+            text(&format!("{fill}{TRUNCATION_MARK}"))
         );
     }
 
