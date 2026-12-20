@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use futures::future;
+use mtui_types::sanitize::{QUOTE_LIMIT, quoted};
 use russh_sftp::client::RawSftpSession;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::rawsession::Limits;
@@ -306,11 +307,16 @@ pub(super) fn parse_uid(exitcode: i16, stdout: &str) -> std::result::Result<u32,
         return Err(unknown(format!("`id -u` exited with {exitcode}")));
     }
     let text = stdout.trim();
+    let unexpected = || {
+        unknown(format!(
+            "unexpected `id -u` output {}",
+            quoted(text, QUOTE_LIMIT)
+        ))
+    };
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(unknown(format!("unexpected `id -u` output {text:?}")));
+        return Err(unexpected());
     }
-    text.parse()
-        .map_err(|_| unknown(format!("unexpected `id -u` output {text:?}")))
+    text.parse().map_err(|_| unexpected())
 }
 
 /// A destination split into plain directory components and a file name.
@@ -1824,6 +1830,36 @@ mod tests {
             assert!(
                 matches!(parse_uid(code, out), Err(UploadRefusal::UnknownUser(_))),
                 "{code} {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unexpected_uid_output_is_shown_escaped_and_bounded() {
+        // A line break, CSI, OSC, C1 CSI and a bidi override: 28 characters.
+        let hostile = "a\nb\u{1b}[2Jc\u{1b}]52;c;AAAA\u{7}d\u{9b}31me\u{202e}f";
+        let escaped = r"a\nb\u{1b}[2Jc\u{1b}]52;c;AAAA\u{7}d\u{9b}31me\u{202e}f";
+        for (out, shown) in [
+            (
+                format!("{hostile}{}", "x".repeat(52)),
+                format!("\"{escaped}{}\"", "x".repeat(52)),
+            ),
+            (
+                format!("{hostile}{}", "x".repeat(53)),
+                format!("\"{escaped}{}\"…[truncated]", "x".repeat(52)),
+            ),
+            ("9".repeat(80), format!("\"{}\"", "9".repeat(80))),
+            (
+                "9".repeat(81),
+                format!("\"{}\"…[truncated]", "9".repeat(80)),
+            ),
+            ("root".to_owned(), "\"root\"".to_owned()),
+        ] {
+            assert_eq!(
+                parse_uid(0, &out),
+                Err(UploadRefusal::UnknownUser(format!(
+                    "unexpected `id -u` output {shown}"
+                ))),
             );
         }
     }

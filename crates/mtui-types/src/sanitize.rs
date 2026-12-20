@@ -189,6 +189,16 @@ pub fn one_line(text: &str, limit: Option<usize>) -> String {
     sanitize_external(text, limit).replace(['\n', '\t', '\u{2028}', '\u{2029}'], " ")
 }
 
+/// `text` escaped as `{:?}` escapes it, cut to `limit` characters before the
+/// escape; [`TRUNCATION_MARK`] follows the closing quote.
+#[must_use]
+pub fn quoted(text: &str, limit: usize) -> String {
+    match text.char_indices().nth(limit) {
+        Some((cut, _)) => format!("{:?}{TRUNCATION_MARK}", &text[..cut]),
+        None => format!("{text:?}"),
+    }
+}
+
 /// `items` as one comma-separated line, each through [`one_line`] at `limit`:
 /// the first ten, then how many more there were.
 #[must_use]
@@ -418,6 +428,24 @@ mod tests {
         assert_eq!(
             long,
             format!("{}{TRUNCATION_MARK}", "x".repeat(QUOTE_LIMIT))
+        );
+    }
+
+    #[test]
+    fn quoted_cuts_before_the_escape_and_marks_after_the_quote() {
+        assert_eq!(quoted("", 3), "\"\"");
+        assert_eq!(quoted("", 0), "\"\"");
+        assert_eq!(quoted("a", 0), format!("\"\"{TRUNCATION_MARK}"));
+        assert_eq!(quoted("ab", 3), "\"ab\"");
+        assert_eq!(quoted("abc", 3), "\"abc\"");
+        assert_eq!(quoted("abcd", 3), format!("\"abc\"{TRUNCATION_MARK}"));
+        // Multibyte at the cut: a byte-wise cut at 3 would slice mid-`é`.
+        assert_eq!(quoted("abé", 3), "\"abé\"");
+        assert_eq!(quoted("abéd", 3), format!("\"abé\"{TRUNCATION_MARK}"));
+        // One character can escape to several; the limit counts the character.
+        assert_eq!(
+            quoted("a\n\u{202e}d", 3),
+            format!("\"a\\n\\u{{202e}}\"{TRUNCATION_MARK}")
         );
     }
 

@@ -1488,6 +1488,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   products on connect, the retry uses a new subsystem. The retries went back
   to the one that had just failed, so the host could be dropped although SSH
   was still up (#1186).
+- An `sftp error on <host>: ...` message shows its reason as one clean line
+  cut at 300 characters. The reason can be the text the host's SFTP server
+  sent with a status, and a line break, terminal escape or bidirectional
+  control in it could add a line to the output or drive the terminal, as in
+  `reload_products`' `reload failed (...)` line and the connect warning.
+  Where the reason names a local file of `get` or `put`, the cause now comes
+  before the path (`read failed: No such file or directory (os error 2):
+  <path>`), so the cut takes the end of a long path and not the cause. The
+  cause in `write failed: ...` can be the text the server sent with a failing
+  read; it is cut at 80 characters on its own, so the path still follows it.
+  A remote file without a size is refused as `refusing an unbounded read:
+  server reported no size for <path>`. `unsafe SFTP entry name from ...`
+  shows the first 300 characters of the name and an upload refusal the first
+  80 of an unexpected `id -u` output, escaped as before, so the shown text
+  can be longer than that. The `upload to ... failed` and `... may or may
+  not have been published` errors are not changed (#1170).
 - A terminal escape sequence or an invisible character in a URL no longer
   hides its user name and password from the masking where mtui itself logs
   or prints that URL (#1161).

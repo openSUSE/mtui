@@ -5,7 +5,7 @@
 //! `#[non_exhaustive]` and deliberately standalone, like `mtui-datasources`'s enums,
 //! rather than folded into `mtui-types::Error` via `#[from]`.
 
-use mtui_types::sanitize::{MESSAGE_LIMIT, QUOTE_LIMIT, one_line};
+use mtui_types::sanitize::{MESSAGE_LIMIT, QUOTE_LIMIT, one_line, quoted};
 use thiserror::Error;
 
 /// Convenience alias for `Result<T, `[`HostError`]`>`.
@@ -89,11 +89,15 @@ pub enum HostError {
     },
 
     /// An SFTP operation failed (open/put/get/listdir/remove).
-    #[error("sftp error on {host}: {reason}")]
+    ///
+    /// The message shows `reason` as one line cut at [`MESSAGE_LIMIT`]
+    /// characters; the field keeps it whole.
+    #[error("sftp error on {host}: {}", one_line(.reason, Some(MESSAGE_LIMIT)))]
     Sftp {
         /// The host the error occurred on.
         host: String,
-        /// A human-readable reason (SFTP status / I/O message).
+        /// A human-readable reason (SFTP status / I/O message); a status
+        /// carries the text the host's server sent.
         reason: String,
     },
 
@@ -234,10 +238,11 @@ pub enum HostError {
     /// or carries a control byte).
     ///
     /// The peer controls entry names, so concatenating one verbatim into a
-    /// local path is a path-traversal hole. The crafted name is quoted via
-    /// `{name:?}` and no local path is echoed, so the diagnostic cannot leak
-    /// the attacker-chosen target.
-    #[error("unsafe SFTP entry name from {host}: {name:?}")]
+    /// local path is a path-traversal hole. The first [`MESSAGE_LIMIT`]
+    /// characters of the crafted name are shown, escaped as `{:?}` escapes
+    /// them, and no local path is echoed, so the diagnostic cannot leak the
+    /// attacker-chosen target.
+    #[error("unsafe SFTP entry name from {host}: {}", quoted(.name, MESSAGE_LIMIT))]
     UnsafeSftpName {
         /// The host that supplied the entry name.
         host: String,
@@ -439,6 +444,32 @@ mod tests {
             HostError::SftpTimeout { host, path }.to_string(),
             format!("sftp request timed out on h1: {shown}")
         );
+    }
+
+    #[test]
+    fn an_sftp_error_shows_a_hostile_reason_as_one_bounded_line() {
+        // A line break, CSI, OSC, C1 CSI and a bidi override.
+        let hostile = "a\nb\u{1b}[2Jc\u{1b}]52;c;AAAA\u{7}d\u{9b}31me\u{202e}f";
+        for (reason, shown) in [
+            (
+                format!("{hostile}{}", "x".repeat(293)),
+                format!("a bcdef{}", "x".repeat(293)),
+            ),
+            (
+                format!("{hostile}{}", "x".repeat(294)),
+                format!("a bcdef{}…[truncated]", "x".repeat(293)),
+            ),
+            (
+                "Permission denied: Permission denied".to_owned(),
+                "Permission denied: Permission denied".to_owned(),
+            ),
+        ] {
+            let err = HostError::Sftp {
+                host: "h1".to_owned(),
+                reason,
+            };
+            assert_eq!(err.to_string(), format!("sftp error on h1: {shown}"));
+        }
     }
 
     #[test]
