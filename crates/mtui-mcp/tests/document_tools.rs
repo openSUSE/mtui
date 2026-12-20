@@ -5824,6 +5824,143 @@ async fn statistics_read_of_an_unserved_template_shows_only_teregens_copy() {
     );
 }
 
+/// The reason a statistics text is dropped for a character it holds.
+const TEXT_REFUSAL: &str = "holds a control character other than tab, newline and carriage \
+                            return, an invisible format character, or a line or paragraph separator";
+
+/// A C1 control (a one-character CSI), a bidi control and a line separator.
+const UNSHOWN: [&str; 3] = ["\u{9b}", "\u{202e}", "\u{2028}"];
+
+/// `report_statistics_read` of a served template whose TeReGen copy holds
+/// `tokens`, read as a load reads it.
+async fn read_of_teregens_tokens(tokens: Value) -> Value {
+    read_of_tokens(tokens, true).await
+}
+
+async fn read_of_tokens(tokens: Value, served: bool) -> Value {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    if served {
+        serve_statistics(&session, RRID).await;
+    }
+    let mut raw: Value = serde_json::from_str(MAINTENANCE_OBS).unwrap();
+    raw["statistics"] = json!({ "tokens": tokens });
+    session
+        .session()
+        .lock()
+        .await
+        .with_report_mut(RRID, |r| r.base_mut().adopt_unmodelled(&raw.to_string()))
+        .expect("report reachable");
+    call(&session, "report_statistics_read", json!({})).await
+}
+
+fn read_reply(tokens: Value) -> Value {
+    json!({ "id": DOCUMENT_ID, "served": true, "statistics": { "tokens": tokens } })
+}
+
+/// Mutations caught: only C0 controls refused in statistics text, the
+/// format characters let through, and the separators let through.
+#[tokio::test]
+async fn statistics_read_shows_no_harness_holding_a_character_it_refuses() {
+    for bad in UNSHOWN {
+        let out = read_of_teregens_tokens(json!({
+            "harness": format!("open{bad}code"),
+            "attribution": "exact",
+        }))
+        .await;
+        assert_eq!(out, read_reply(json!({"attribution": "exact"})), "{bad:?}");
+    }
+}
+
+/// The unserved reply is TeReGen's copy alone, read by the same rule.
+/// Mutations as for `harness` above.
+#[tokio::test]
+async fn statistics_read_of_an_unserved_template_shows_no_text_it_refuses() {
+    for bad in UNSHOWN {
+        let out = read_of_tokens(
+            json!({
+                "harness": format!("open{bad}code"),
+                "model": ["fine", format!("m{bad}1")],
+                "by_tool": [{"tool": format!("run{bad}"), "calls": 2}, {"tool": "ok"}],
+            }),
+            false,
+        )
+        .await;
+        assert_eq!(
+            out,
+            json!({
+                "id": DOCUMENT_ID,
+                "served": false,
+                "statistics": {"tokens": {"model": ["fine"], "by_tool": [{"tool": "ok"}]}},
+                "not_served": "TeReGen's schema was not confirmed to serve the statistics \
+                               section; `commit` sends none of mtui's parts",
+            }),
+            "{bad:?}"
+        );
+    }
+}
+
+/// Mutations as for `harness`, for a single `model` and for one in a list.
+#[tokio::test]
+async fn statistics_read_shows_no_model_holding_a_character_it_refuses() {
+    for bad in UNSHOWN {
+        let name = format!("m{bad}1");
+        let one = read_of_teregens_tokens(json!({"model": name, "attribution": "exact"})).await;
+        assert_eq!(one, read_reply(json!({"attribution": "exact"})), "{bad:?}");
+        let many = read_of_teregens_tokens(json!({"model": ["fine", name]})).await;
+        assert_eq!(many, read_reply(json!({"model": ["fine"]})), "{bad:?}");
+    }
+}
+
+/// Mutations as for `harness`, for a `by_tool` item's `tool`.
+#[tokio::test]
+async fn statistics_read_shows_no_tool_holding_a_character_it_refuses() {
+    for bad in UNSHOWN {
+        let out = read_of_teregens_tokens(json!({"by_tool": [
+            {"tool": format!("run{bad}"), "calls": 2},
+            {"tool": "ok", "calls": 1},
+        ]}))
+        .await;
+        assert_eq!(
+            out,
+            read_reply(json!({"by_tool": [{"tool": "ok", "calls": 1}]})),
+            "{bad:?}"
+        );
+    }
+}
+
+/// A written text holding such a character is named and not stored.
+/// Mutations as for `harness` above.
+#[tokio::test]
+async fn statistics_write_drops_and_names_text_holding_a_character_it_refuses() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    serve_statistics(&session, RRID).await;
+
+    let out = call(
+        &session,
+        "report_statistics_write",
+        json!({"statistics": {"tokens": {
+            "harness": "a\u{9b}31m",
+            "model": ["m", "x\u{202e}"],
+            "by_tool": [{"tool": "t\u{2028}"}],
+            "attribution": "exact",
+        }}}),
+    )
+    .await;
+
+    assert_eq!(
+        out["dropped"],
+        json!([
+            {"pointer": "/statistics/tokens/model/1", "reason": TEXT_REFUSAL},
+            {"pointer": "/statistics/tokens/harness", "reason": TEXT_REFUSAL},
+            {"pointer": "/statistics/tokens/by_tool/0", "reason": TEXT_REFUSAL},
+        ])
+    );
+    assert_eq!(
+        local_statistics(&session, RRID).await,
+        json!({"tokens": {"model": ["m"], "attribution": "exact", "by_tool": []}})
+    );
+}
+
 /// Mutations caught: the `template` argument ignored, and an unscoped read
 /// with two templates loaded answered from the active one.
 #[tokio::test]

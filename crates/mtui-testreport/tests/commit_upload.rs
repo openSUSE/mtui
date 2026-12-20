@@ -557,6 +557,80 @@ async fn served_statistics_go_back_with_local_values_written_into_the_server_sec
     );
 }
 
+/// Texts mtui does not read for a character they hold go back as TeReGen
+/// sent them, beside a part written next to them. Mutation caught: the
+/// section rebuilt from mtui's reading, which loses all three.
+#[tokio::test]
+async fn statistics_text_mtui_refuses_goes_back_as_it_came() {
+    let server = MockServer::start().await;
+    let (_dir, store_file) = store_path();
+    mount_auth_success(&server).await;
+    mount_document_put(&server).await;
+    let section = serde_json::json!({"tokens": {
+        "harness": "a\u{9b}31m",
+        "model": ["m", "x\u{202e}"],
+        "by_tool": [{"tool": "t\u{2028}", "calls": 1}, {"tool": "ok"}],
+    }});
+    let mut base = base_with_statistics(Some(section.clone()));
+    assert_eq!(
+        serde_json::to_value(&base.statistics).unwrap(),
+        serde_json::json!({"tokens": {"model": ["m"], "by_tool": [{"tool": "ok"}]}})
+    );
+    base.statistics_served = true;
+    base.statistics_local = Some(statistics(
+        serde_json::json!({"tokens": {"attribution": "exact"}}),
+    ));
+
+    let report = upload_current(&mut base, &client(&server, store_file), vec![])
+        .await
+        .unwrap();
+
+    assert_eq!(report.statistics, StatisticsOutcome::Sent);
+    let mut expected = section;
+    expected["tokens"]["attribution"] = serde_json::json!("exact");
+    assert_eq!(sent_documents(&server).await[0]["statistics"], expected);
+}
+
+/// A list the client wrote differently from mtui's reading replaces
+/// TeReGen's, so the item and the model name mtui left out are not sent back;
+/// the `harness` beside them is. Mutation caught: a list TeReGen holds kept
+/// when the client wrote another.
+#[tokio::test]
+async fn a_written_list_replaces_teregens_with_the_items_mtui_refused() {
+    let server = MockServer::start().await;
+    let (_dir, store_file) = store_path();
+    mount_auth_success(&server).await;
+    mount_document_put(&server).await;
+    let section = serde_json::json!({"tokens": {
+        "harness": "a\u{9b}31m",
+        "model": ["fine", "m\u{202e}1"],
+        "by_tool": [{"tool": "run\u{9b}", "calls": 2}, {"tool": "ok", "calls": 1}],
+    }});
+    let mut base = base_with_statistics(Some(section.clone()));
+    assert_eq!(
+        serde_json::to_value(&base.statistics).unwrap(),
+        serde_json::json!({"tokens": {
+            "model": ["fine"],
+            "by_tool": [{"tool": "ok", "calls": 1}],
+        }})
+    );
+    base.statistics_served = true;
+    let written = serde_json::json!({"tokens": {
+        "model": ["fine", "new"],
+        "by_tool": [{"tool": "ok", "calls": 2}],
+    }});
+    base.statistics_local = Some(statistics(written.clone()));
+
+    let report = upload_current(&mut base, &client(&server, store_file), vec![])
+        .await
+        .unwrap();
+
+    assert_eq!(report.statistics, StatisticsOutcome::Sent);
+    let mut expected = written;
+    expected["tokens"]["harness"] = section["tokens"]["harness"].clone();
+    assert_eq!(sent_documents(&server).await[0]["statistics"], expected);
+}
+
 /// A key mtui does not model goes back as it came at every depth, the value
 /// beside it read and written. Mutations caught: an object holding a written
 /// value replaced whole (`wall.paused`), the section rebuilt from mtui's

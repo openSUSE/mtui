@@ -5008,6 +5008,39 @@ mod tests {
         assert_eq!(lines[9..], [BAD_TOTAL], "{out}");
     }
 
+    /// Mutations caught: only C0 controls refused in statistics text, the
+    /// format characters let through, and the separators let through.
+    #[tokio::test]
+    async fn a_statistics_text_holding_a_refused_character_is_a_warning() {
+        const WHY: &str = "holds a control character other than tab, newline and carriage \
+                           return, an invisible format character, or a line or paragraph \
+                           separator; left out of what mtui read of TeReGen's copy";
+        let doc = finished_manual();
+        let raw = with_statistics(
+            &doc,
+            json!({"tokens": {
+                "harness": "a\u{9b}31m",
+                "model": "x\u{202e}",
+                "by_tool": [{"tool": "t\u{2028}"}],
+            }}),
+        );
+
+        let (mut s, buf, _wd) = session_with_protocol(&doc).await;
+        s.metadata_mut().base_mut().adopt_unmodelled(&raw);
+        run(&mut s, &[]).await.unwrap();
+        let out = buf.contents();
+        let warnings: Vec<&str> = out.lines().filter(|l| l.starts_with("warning")).collect();
+        assert_eq!(
+            warnings,
+            [
+                format!("warning statistics-malformed /statistics/tokens/model: {WHY}"),
+                format!("warning statistics-malformed /statistics/tokens/harness: {WHY}"),
+                format!("warning statistics-malformed /statistics/tokens/by_tool/0: {WHY}"),
+            ],
+            "{out}"
+        );
+    }
+
     /// Mutations caught: a line whenever the section is present, or whenever
     /// it is absent.
     #[tokio::test]
