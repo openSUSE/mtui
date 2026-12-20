@@ -72,6 +72,8 @@ struct FakeFs {
     open_status: HashMap<String, StatusCode>,
     /// The message sent with a path's `open_status`, in place of the code's own.
     open_message: HashMap<String, String>,
+    /// The message of the failure every `write`, `remove` and `rmdir` gets.
+    upload_message: Option<String>,
     /// Queued holds per path, one consumed per `open`: it applies its effects,
     /// then withholds its reply.
     open_holds: HashMap<String, std::collections::VecDeque<OpenHold>>,
@@ -96,6 +98,15 @@ struct FakeFs {
     max_packet_len: Option<u64>,
     /// Payload length of every `write` request, in arrival order.
     write_lens: Vec<usize>,
+}
+
+impl FakeFs {
+    fn upload_failure(&self) -> Result<(), StatusReply> {
+        match &self.upload_message {
+            Some(message) => Err(StatusCode::Failure.with_message(message)),
+            None => Ok(()),
+        }
+    }
 }
 
 /// The server's answer to `posix-rename@openssh.com`.
@@ -614,6 +625,7 @@ impl russh_sftp::server::Handler for SftpHandler {
         let append = self.append.contains(&handle);
         let mut fs = self.fs.lock().await;
         fs.write_lens.push(data.len());
+        fs.upload_failure()?;
         let buf = fs.files.entry(handle).or_default();
         let start = if append { buf.len() } else { offset as usize };
         if buf.len() < start + data.len() {
@@ -803,14 +815,18 @@ impl russh_sftp::server::Handler for SftpHandler {
     }
 
     async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
-        match self.fs.lock().await.files.remove(&filename) {
+        let mut fs = self.fs.lock().await;
+        fs.upload_failure()?;
+        match fs.files.remove(&filename) {
             Some(_) => Ok(Self::ok(id)),
             None => Err(StatusCode::NoSuchFile.into()),
         }
     }
 
     async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
-        self.fs.lock().await.dirs.remove(&path);
+        let mut fs = self.fs.lock().await;
+        fs.upload_failure()?;
+        fs.dirs.remove(&path);
         Ok(Self::ok(id))
     }
 
@@ -1794,6 +1810,44 @@ async fn sftp_put_does_not_fall_back_when_the_rename_is_unsupported() {
         state.files.keys().all(|k| !k.contains("/payload")),
         "stage cleaned"
     );
+}
+
+/// The server's status text is cut, the staging it left behind is not.
+#[tokio::test]
+async fn sftp_put_bounds_a_status_text_and_names_the_staging_left_behind() {
+    // A line break, CSI, OSC, C1 CSI and a bidi override: `a bcdef` when shown.
+    let hostile = "a\nb\u{1b}[2Jc\u{1b}]52;c;AAAA\u{7}d\u{9b}31me\u{202e}f";
+    for (message, cause) in [
+        (
+            format!("{hostile}{}", "x".repeat(400)),
+            format!("Failure: a bcdef{}…[truncated]", "x".repeat(64)),
+        ),
+        (
+            "No space left on device".to_owned(),
+            "Failure: No space left on device".to_owned(),
+        ),
+    ] {
+        let fs = SharedFs::default();
+        fs.lock().await.upload_message = Some(message);
+        let port = start_server(fs.clone()).await;
+        let mut conn = connect(port, CommandTimeout::from_secs(5)).await;
+
+        let err = conn
+            .sftp_put_bytes(b"NEW", std::path::Path::new("/pub/upload.bin"))
+            .await
+            .expect_err("the write fails");
+
+        let state = fs.lock().await;
+        let (stage, _) = state.mkdirs.last().expect("a staging directory");
+        assert!(stage.starts_with("/pub/.mtui-upload-"), "{stage}");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "upload to /pub/upload.bin failed on 127.0.0.1: write at offset 0: {cause}; \
+                 staging left behind (remove {stage}/payload: {cause}; remove {stage}: {cause})"
+            )
+        );
+    }
 }
 
 /// A rename whose reply never arrives may already have taken effect, so it is

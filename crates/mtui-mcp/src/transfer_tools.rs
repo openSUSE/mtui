@@ -38,6 +38,9 @@ use crate::session::{
 use crate::tool_args::{TEMPLATE_NOTE, opt_str, refuse, reject_unknown_for, schema, template_prop};
 use crate::tools::ToolDescriptor;
 
+/// Characters of a host's `put` error: room for the staging files under an ordinary path.
+const PUT_ERROR_LIMIT: usize = 2000;
+
 /// The two transfer tool descriptors (transport-free).
 #[must_use]
 pub fn transfer_tool_descriptors() -> Vec<ToolDescriptor> {
@@ -768,9 +771,12 @@ async fn transfer_put(
     let failures: Vec<String> = map
         .iter()
         .filter_map(|(host, res)| {
-            res.as_ref()
-                .err()
-                .map(|e| format!("{host} ({})", one_line(&e.to_string(), Some(POINTER_LIMIT))))
+            res.as_ref().err().map(|e| {
+                format!(
+                    "{host} ({})",
+                    one_line(&e.to_string(), Some(PUT_ERROR_LIMIT))
+                )
+            })
         })
         .collect();
     if !failures.is_empty() {
@@ -1815,27 +1821,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn put_host_failure_cleans_and_bounds_the_quoted_filename() {
-        let hostile = crate::testkit::hostile_text();
-        // The mock's error stands in for a server reason that quotes the path.
-        let bad = MockConnection::new("h1").with_sftp_put_failure(format!("open {hostile}"));
+    async fn put_host_failure_names_the_staging_left_behind_in_full() {
+        let stage = format!("/tmp/.mtui-upload-{}", "0123456789abcdef".repeat(2));
+        let why = "Permission denied: Permission denied";
+        let reason = format!(
+            "write at offset 0: {why}; \
+             staging left behind (remove {stage}/payload: {why}; remove {stage}: {why})"
+        );
+        let bad = MockConnection::new("h1").with_upload_failed(&reason);
         let (session, tmp) = session_with(|_| {});
         load_with_targets(&session, &tmp, RRID, vec![enabled("h1", bad)]).await;
 
-        let err = refusal(
-            call(
-                &session,
-                "put",
-                json!({ "filename": hostile, "content": "x" }),
-            )
-            .await,
-        );
+        let err = refusal(call(&session, "put", json!({ "filename": "f", "content": "x" })).await);
 
-        assert!(
-            err.starts_with("upload failed on: h1 (sftp error on h1: open ab FORGED y"),
-            "{err}"
+        assert_eq!(
+            err,
+            format!("upload failed on: h1 (upload to /tmp/f failed on h1: {reason})")
         );
-        crate::testkit::assert_cleaned_and_bounded(&err);
+    }
+
+    #[tokio::test]
+    async fn put_host_failure_is_cleaned_and_cut_at_2000_characters() {
+        let shown = "upload to /tmp/ab FORGED failed on h1: ";
+        let room = "x".repeat(2000 - shown.len());
+        for (reason, end) in [
+            (room.clone(), ""),
+            (format!("{room}x"), mtui_types::sanitize::TRUNCATION_MARK),
+        ] {
+            let bad = MockConnection::new("h1").with_upload_failed(reason);
+            let (session, tmp) = session_with(|_| {});
+            load_with_targets(&session, &tmp, RRID, vec![enabled("h1", bad)]).await;
+
+            let args = json!({ "filename": "a\u{1b}[31mb\nFORGED", "content": "x" });
+            let err = refusal(call(&session, "put", args).await);
+
+            assert_eq!(err, format!("upload failed on: h1 ({shown}{room}{end})"));
+        }
     }
 
     // ---- put source ------------------------------------------------------

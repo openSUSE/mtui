@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use futures::future;
-use mtui_types::sanitize::{QUOTE_LIMIT, quoted};
+use mtui_types::sanitize::{QUOTE_LIMIT, one_line, quoted};
 use russh_sftp::client::RawSftpSession;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::rawsession::Limits;
@@ -35,6 +35,8 @@ pub(super) const POSIX_RENAME: &str = "posix-rename@openssh.com";
 const LIMITS: &str = "limits@openssh.com";
 const STAGE_PREFIX: &str = ".mtui-upload-";
 const PAYLOAD: &str = "payload";
+/// Longest start directory accepted from the server: Linux's `PATH_MAX`.
+const MAX_START_DIR: usize = 4096;
 const STAGE_ATTEMPTS: usize = 3;
 const DEFAULT_CHUNK: usize = 32 * 1024;
 const WRITE_WINDOW: usize = 8;
@@ -454,9 +456,20 @@ fn transport_lost(e: &SftpError) -> bool {
     }
 }
 
+/// `e` as one bounded line: a status carries the text the server sent.
+fn cause(e: &SftpError) -> String {
+    one_line(&e.to_string(), Some(QUOTE_LIMIT))
+}
+
+/// `path` as one line, cleaned by component: an unclosed escape ends with its own.
+fn shown(path: &str) -> String {
+    let parts: Vec<_> = path.split('/').map(|part| one_line(part, None)).collect();
+    parts.join("/")
+}
+
 fn stopped(what: &str, e: &SftpError) -> Stop {
     Stop {
-        reason: format!("{what}: {e}"),
+        reason: format!("{what}: {}", cause(e)),
         lost: transport_lost(e),
     }
 }
@@ -479,9 +492,16 @@ async fn verified_parent<O: SftpOps>(
     let mut dir = if dest.absolute {
         "/".to_owned()
     } else {
-        ops.realpath(".")
+        let start = ops
+            .realpath(".")
             .await
-            .map_err(|e| failed("resolve the SFTP start directory", &e))?
+            .map_err(|e| failed("resolve the SFTP start directory", &e))?;
+        if start.len() > MAX_START_DIR {
+            return Err(Fail::plain(format!(
+                "the SFTP start directory is longer than {MAX_START_DIR} bytes"
+            )));
+        }
+        start
     };
     let mut chain = vec![dir.clone()];
     for part in &dest.dirs {
@@ -514,13 +534,15 @@ async fn verified_parent<O: SftpOps>(
                     Ok(attrs) => attrs,
                     Err(e) => {
                         return Err(match made {
-                            Err(mkdir_err) => failed(&format!("create {current}"), &mkdir_err),
-                            Ok(()) => failed(&format!("inspect {current}"), &e),
+                            Err(mkdir_err) => {
+                                failed(&format!("create {}", shown(current)), &mkdir_err)
+                            }
+                            Ok(()) => failed(&format!("inspect {}", shown(current)), &e),
                         });
                     }
                 }
             }
-            Err(e) => return Err(failed(&format!("inspect {current}"), &e)),
+            Err(e) => return Err(failed(&format!("inspect {}", shown(current)), &e)),
         };
         check_ancestor(current, &attrs, uid)?;
     }
@@ -546,10 +568,13 @@ async fn create_stage<O: SftpOps>(
         match ops.mkdir(&dir, 0o700).await {
             Ok(()) => {}
             Err(SftpError::Status(s)) if s.status_code == StatusCode::Failure => {
-                last = Some(format!("{dir} already exists"));
+                last = Some(format!("{} already exists", shown(&dir)));
                 continue;
             }
-            Err(e) => return Err(failed(&format!("create staging directory {dir}"), &e)),
+            Err(e) => {
+                let what = format!("create staging directory {}", shown(&dir));
+                return Err(failed(&what, &e));
+            }
         }
         let staged = Staged {
             payload: join(&dir, PAYLOAD),
@@ -574,7 +599,7 @@ async fn verify_stage<O: SftpOps>(ops: &O, dir: &str, uid: u32) -> std::result::
     let attrs = ops
         .lstat(dir)
         .await
-        .map_err(|e| failed(&format!("inspect staging directory {dir}"), &e))?;
+        .map_err(|e| failed(&format!("inspect staging directory {}", shown(dir)), &e))?;
     let (Some(perm), Some(owner)) = (permission_bits(&attrs), attrs.uid) else {
         return Err(UploadRefusal::MissingAttributes {
             dir: dir.to_owned(),
@@ -583,7 +608,8 @@ async fn verify_stage<O: SftpOps>(ops: &O, dir: &str, uid: u32) -> std::result::
     };
     if perm & S_IFMT != S_IFDIR || owner != uid || perm & 0o777 != 0o700 {
         return Err(Fail::plain(format!(
-            "staging directory {dir} is not private to the upload user"
+            "staging directory {} is not private to the upload user",
+            shown(dir)
         )));
     }
     Ok(())
@@ -657,15 +683,15 @@ async fn clean_up<O: SftpOps>(
     if let Some(h) = handle
         && let Err(e) = ops.close(h).await
     {
-        left.push(format!("close handle: {e}"));
+        left.push(format!("close handle: {}", cause(&e)));
     }
     match ops.remove(&staged.payload).await {
         Ok(()) => {}
         Err(e) if is_missing(&e) => {}
-        Err(e) => left.push(format!("remove {}: {e}", staged.payload)),
+        Err(e) => left.push(format!("remove {}: {}", shown(&staged.payload), cause(&e))),
     }
     if let Err(e) = ops.rmdir(&staged.dir).await {
-        left.push(format!("remove {}: {e}", staged.dir));
+        left.push(format!("remove {}: {}", shown(&staged.dir), cause(&e)));
     }
     (!left.is_empty()).then(|| format!("staging left behind ({})", left.join("; ")))
 }
@@ -718,8 +744,9 @@ async fn run<O: SftpOps>(
             Ok(())
         }
         Err(e) if transport_lost(&e) => Err(Fail::Indeterminate(format!(
-            "publishing rename got no verdict ({e}); staging {} may remain",
-            staged.dir
+            "publishing rename got no verdict ({}); staging {} may remain",
+            cause(&e),
+            shown(&staged.dir)
         ))),
         Err(e) => Err(abandon(ops, &staged, None, stopped("publish the upload", &e)).await),
     }
@@ -734,7 +761,10 @@ async fn abandon<O: SftpOps>(
 ) -> Fail {
     let Stop { reason, lost } = stop;
     let note = if lost {
-        Some(format!("staging {} left behind (session lost)", staged.dir))
+        Some(format!(
+            "staging {} left behind (session lost)",
+            shown(&staged.dir)
+        ))
     } else {
         clean_up(ops, staged, handle).await
     };
@@ -796,6 +826,7 @@ mod tests {
         reported_size_delta: u64,
         mkdir_ignores_mode: bool,
         bare_stage_attrs: bool,
+        start: String,
         lstats_in_flight: AtomicUsize,
         peak_lstats_in_flight: AtomicUsize,
     }
@@ -829,6 +860,7 @@ mod tests {
                 reported_size_delta: 0,
                 mkdir_ignores_mode: false,
                 bare_stage_attrs: false,
+                start: "/home/u".to_owned(),
                 lstats_in_flight: AtomicUsize::new(0),
                 peak_lstats_in_flight: AtomicUsize::new(0),
             }
@@ -921,7 +953,7 @@ mod tests {
     impl SftpOps for Fake {
         async fn realpath(&self, path: &str) -> std::result::Result<String, SftpError> {
             self.record("realpath", path)?;
-            Ok("/home/u".to_owned())
+            Ok(self.start.clone())
         }
 
         async fn lstat(&self, path: &str) -> std::result::Result<FileAttributes, SftpError> {
@@ -1307,6 +1339,255 @@ mod tests {
         };
         assert!(reason.contains("write at offset"), "{reason}");
         assert!(reason.contains("staging left behind"), "{reason}");
+    }
+
+    /// A line break, CSI, OSC, C1 CSI and a bidi override: `a bcdef` when shown.
+    const HOSTILE: &str = "a\nb\u{1b}[2Jc\u{1b}]52;c;AAAA\u{7}d\u{9b}31me\u{202e}f";
+
+    /// Server texts sent with `code`, each with the cause a message shows.
+    fn status_texts(code: StatusCode) -> Vec<(String, String)> {
+        let room = 80 - format!("{code}: a bcdef").len();
+        let shown = format!("{code}: a bcdef{}", "x".repeat(room));
+        vec![
+            (format!("{HOSTILE}{}", "x".repeat(room)), shown.clone()),
+            (
+                format!("{HOSTILE}{}", "x".repeat(room + 1)),
+                format!("{shown}…[truncated]"),
+            ),
+            (
+                "No space left on device".to_owned(),
+                format!("{code}: No space left on device"),
+            ),
+        ]
+    }
+
+    fn status_with(code: StatusCode, text: &str) -> SftpError {
+        SftpError::Status(Status {
+            id: 0,
+            status_code: code,
+            error_message: text.to_owned(),
+            language_tag: String::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_failed_upload_shows_a_status_text_as_one_bounded_line() {
+        for (text, cause) in status_texts(StatusCode::Failure) {
+            let fake = Fake::new();
+            fake.fail("write", "", status_with(StatusCode::Failure, &text));
+
+            let err = upload(&fake, b"NEW", "/srv/a").await.unwrap_err();
+
+            assert_eq!(
+                err.to_string(),
+                format!("upload to /srv/a failed on h1: write at offset 0: {cause}")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_staging_note_is_whole_after_a_status_text() {
+        for (text, cause) in status_texts(StatusCode::Failure) {
+            let fake = Fake::new();
+            for op in ["write", "close", "remove", "rmdir"] {
+                fake.fail(op, "", status_with(StatusCode::Failure, &text));
+            }
+
+            let err = upload(&fake, b"NEW", "/srv/a").await.unwrap_err();
+
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "upload to /srv/a failed on h1: write at offset 0: {cause}; \
+                     staging left behind (close handle: {cause}; \
+                     remove /srv/.mtui-upload-n1/payload: {cause}; \
+                     remove /srv/.mtui-upload-n1: {cause})"
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_session_shows_its_status_text_bounded_and_the_stage_whole() {
+        for (text, cause) in status_texts(StatusCode::ConnectionLost) {
+            let lost = || status_with(StatusCode::ConnectionLost, &text);
+
+            let fake = Fake::new();
+            fake.fail("write", "", lost());
+            let err = upload(&fake, b"NEW", "/srv/a").await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "upload to /srv/a failed on h1: write at offset 0: {cause}; \
+                     staging /srv/.mtui-upload-n1 left behind (session lost)"
+                )
+            );
+
+            let fake = Fake::new();
+            fake.fail("posix_rename", "", lost());
+            let err = upload(&fake, b"NEW", "/srv/a").await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "upload to /srv/a on h1 may or may not have been published: \
+                     publishing rename got no verdict ({cause}); \
+                     staging /srv/.mtui-upload-n1 may remain"
+                )
+            );
+        }
+    }
+
+    /// The start directory the server names ends in an OSC it never closes.
+    fn fake_with_hostile_start() -> Fake {
+        let mut fake = Fake::new();
+        fake.start = format!("/home/{HOSTILE}\u{1b}]0;");
+        let dir = Node::Dir {
+            mode: 0o755,
+            uid: UID,
+        };
+        fake.put(&fake.start, dir);
+        fake
+    }
+
+    #[tokio::test]
+    async fn a_hostile_start_directory_never_hides_the_name_after_it() {
+        let why = "Permission denied: Permission denied";
+        let stage = "/home/a bcdef/.mtui-upload-n1";
+        for (op, at, dest, reason) in [
+            (
+                "lstat",
+                HOSTILE,
+                "f",
+                format!("inspect /home/a bcdef: {why}"),
+            ),
+            (
+                "mkdir",
+                "/d",
+                "d/f",
+                format!("create /home/a bcdef/d: {why}"),
+            ),
+            (
+                "mkdir",
+                STAGE_PREFIX,
+                "f",
+                format!("create staging directory {stage}: {why}"),
+            ),
+            (
+                "lstat",
+                STAGE_PREFIX,
+                "f",
+                format!("inspect staging directory {stage}: {why}"),
+            ),
+        ] {
+            let fake = fake_with_hostile_start();
+            fake.fail(op, at, status(StatusCode::PermissionDenied));
+            let err = upload(&fake, b"NEW", dest).await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("upload to {dest} failed on h1: {reason}")
+            );
+        }
+
+        // The directory was made, and then could not be inspected.
+        let fake = fake_with_hostile_start();
+        fake.fail("lstat", "/d", status(StatusCode::NoSuchFile));
+        fake.fail("lstat", "/d", status(StatusCode::PermissionDenied));
+        let err = upload(&fake, b"NEW", "d/f").await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("upload to d/f failed on h1: inspect /home/a bcdef/d: {why}")
+        );
+
+        let mut fake = fake_with_hostile_start();
+        fake.mkdir_ignores_mode = true;
+        let err = upload(&fake, b"NEW", "f").await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "upload to f failed on h1: \
+                 staging directory {stage} is not private to the upload user"
+            )
+        );
+
+        let fake = fake_with_hostile_start();
+        for _ in 0..STAGE_ATTEMPTS {
+            fake.fail("mkdir", STAGE_PREFIX, status(StatusCode::Failure));
+        }
+        let err = upload(&fake, b"NEW", "f").await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "upload to f failed on h1: could not create a fresh staging directory: \
+             /home/a bcdef/.mtui-upload-n3 already exists"
+        );
+
+        let fake = fake_with_hostile_start();
+        for op in ["write", "remove", "rmdir"] {
+            fake.fail(op, "", status(StatusCode::PermissionDenied));
+        }
+        let err = upload(&fake, b"NEW", "f").await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "upload to f failed on h1: write at offset 0: {why}; \
+                 staging left behind (remove {stage}/payload: {why}; remove {stage}: {why})"
+            )
+        );
+
+        let fake = fake_with_hostile_start();
+        fake.fail("write", "", SftpError::Timeout);
+        let err = upload(&fake, b"NEW", "f").await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "upload to f failed on h1: write at offset 0: Timeout; \
+                 staging {stage} left behind (session lost)"
+            )
+        );
+
+        let fake = fake_with_hostile_start();
+        fake.fail("posix_rename", "", SftpError::Timeout);
+        let err = upload(&fake, b"NEW", "f").await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "upload to f on h1 may or may not have been published: \
+                 publishing rename got no verdict (Timeout); staging {stage} may remain"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_start_directory_is_refused_over_4096_bytes_and_shown_uncut_up_to_there() {
+        let mut fake = Fake::new();
+        fake.start = format!("/{}", "é".repeat(2048));
+        let err = upload(&fake, b"NEW", "f").await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "upload to f failed on h1: the SFTP start directory is longer than 4096 bytes"
+        );
+        assert_eq!(fake.ops(), ["realpath ."]);
+
+        fake.start = format!("/x{}", "é".repeat(2047));
+        let dir = Node::Dir {
+            mode: 0o755,
+            uid: UID,
+        };
+        fake.put(&fake.start, dir);
+        upload(&fake, b"NEW", "f").await.expect("upload");
+
+        for op in ["write", "remove", "rmdir"] {
+            fake.fail(op, "", status(StatusCode::PermissionDenied));
+        }
+        let err = upload(&fake, b"NEW", "f").await.unwrap_err();
+        let stage = format!("{}/.mtui-upload-n2", fake.start);
+        let why = "Permission denied: Permission denied";
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "upload to f failed on h1: write at offset 0: {why}; \
+                 staging left behind (remove {stage}/payload: {why}; remove {stage}: {why})"
+            )
+        );
     }
 
     #[tokio::test]

@@ -246,6 +246,8 @@ pub struct MockConnection {
     sftp_append_errors: HashSet<PathBuf>,
     /// See [`with_sftp_put_failure`](Self::with_sftp_put_failure).
     fail_sftp_put: Option<String>,
+    /// See [`with_upload_failed`](Self::with_upload_failed).
+    upload_failed: Option<String>,
     /// See [`with_missing_dir`](Self::with_missing_dir).
     missing_dirs: HashSet<PathBuf>,
     /// See [`with_open_error`](Self::with_open_error).
@@ -323,6 +325,7 @@ impl MockConnection {
             exclusive_write_timeouts: HashSet::new(),
             sftp_append_errors: HashSet::new(),
             fail_sftp_put: None,
+            upload_failed: None,
             missing_dirs: HashSet::new(),
             sftp_open_errors: HashSet::new(),
             listdir_transient_failures: Arc::new(Mutex::new(HashMap::new())),
@@ -413,6 +416,15 @@ impl MockConnection {
     #[must_use]
     pub fn with_sftp_put_failure(mut self, msg: impl Into<String>) -> Self {
         self.fail_sftp_put = Some(msg.into());
+        self
+    }
+
+    /// Scripts [`sftp_put_bytes`](Connection::sftp_put_bytes) to fail with a
+    /// [`HostError::UploadFailed`] carrying `reason`, which it shows uncut. The
+    /// op is still recorded before failing.
+    #[must_use]
+    pub fn with_upload_failed(mut self, reason: impl Into<String>) -> Self {
+        self.upload_failed = Some(reason.into());
         self
     }
 
@@ -1403,6 +1415,13 @@ impl Connection for MockConnection {
             data: data.to_vec(),
             remote: remote.to_path_buf(),
         });
+        if let Some(reason) = &self.upload_failed {
+            return Err(HostError::UploadFailed {
+                host: self.hostname.clone(),
+                path: remote.display().to_string(),
+                reason: reason.clone(),
+            });
+        }
         if let Some(reason) = &self.fail_sftp_put {
             return Err(HostError::Sftp {
                 host: self.hostname.clone(),

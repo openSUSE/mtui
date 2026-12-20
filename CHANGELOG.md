@@ -1582,8 +1582,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   80 of an unexpected `id -u` output and `got weird format in lockfile: bad
   pid ...`, an error no command prints, the first 24 of the pid. They are
   escaped as before, so the shown text can be longer than that. The `upload
-  to ... failed` and `... may or may not have been published` errors are not
-  changed here; #1173 covers them (#1170).
+  to ... failed` and `... may or may not have been published` errors are
+  covered by the next entry (#1170).
+- `upload to ... failed on ...` and `upload to ... may or may not have been
+  published` show each SFTP error in their reason as clean text cut at 80
+  characters: without terminal escapes and other control or invisible
+  characters, and with a space for a line break. The text of a status comes
+  from the host's SFTP server and was printed as it came. The directories the
+  reason names, also those of staging files left behind, are cleaned the same
+  way but not cut. MCP `put` now cuts a host's error at 2000 characters, not at
+  200, which could drop the staging files even under a short path; a very long
+  path can still push them past the cut. An upload to a relative destination
+  fails when the server names a start directory longer than 4096 bytes (#1173).
 - A terminal escape sequence or an invisible character in a URL no longer
   hides its user name and password from the masking where mtui itself logs
   or prints that URL (#1161).
