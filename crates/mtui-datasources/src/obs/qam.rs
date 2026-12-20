@@ -450,6 +450,7 @@ fn refuse_held(
     force: bool,
 ) -> Result<(), ObsError> {
     let hold = group_hold(request, group, user);
+    let (whole_group, whole_id) = (one_line(group, None), one_line(&request.reqid, None));
     let (group, reqid) = (shown(group), shown(&request.reqid));
     match hold {
         GroupHold::Free => Ok(()),
@@ -462,7 +463,7 @@ fn refuse_held(
                 "{group} review on request {reqid} was already accepted{by}; refusing to \
                  assign (it would open a new review for {user}). If the group must test it \
                  again, re-request its review first — mtui has no command for that; \
-                 `osc review add -G {group} {reqid}` does it"
+                 `osc review add -G {whole_group} {whole_id}` does it"
             )))
         }
         GroupHold::HeldBy { user: holder } => Err(ObsError::Op(format!(

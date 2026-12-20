@@ -660,11 +660,16 @@ async fn held_refusals_print_obs_values_as_one_clean_line() {
 #[tokio::test]
 async fn held_refusals_cut_each_value_past_the_quote_limit() {
     let full = "x".repeat(80);
-    for (long, cut) in [
-        (full.clone(), full.clone()),
-        ("x".repeat(81), format!("{full}…[truncated]")),
+    let longer = "x".repeat(81);
+    for (long, cut, whole) in [
+        (full.clone(), full.clone(), &full),
+        (longer.clone(), format!("{full}…[truncated]"), &longer),
         // Escape sequences do not use up the limit.
-        (format!("{}{full}", "\u{1b}[31m".repeat(40)), full.clone()),
+        (
+            format!("{}{full}", "\u{1b}[31m".repeat(40)),
+            full.clone(),
+            &full,
+        ),
     ] {
         let accepted = group_review(&long, "accepted", &[(&long, &long, ACCEPT)]);
         let text = assign_refusal(request_with_id(&long, "review", &accepted), &long).await;
@@ -674,8 +679,8 @@ async fn held_refusals_cut_each_value_past_the_quote_limit() {
             )),
             "{text:?}"
         );
-        // The four above, and the group and the id in the suggested command.
-        assert_eq!(text.matches(&cut).count(), 6, "{text:?}");
+        // A cut name would make the suggested command fail.
+        assert!(text.contains(&format!(" -G {whole} {whole}`")), "{text:?}");
 
         let held = group_review("qam-sle", "accepted", &[(&long, T_ASSIGNED, ACCEPT)])
             + &user_review(&long, "new", &[(&long, T_ASSIGNED, ASSIGN)]);
