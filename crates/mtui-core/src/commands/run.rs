@@ -8,8 +8,8 @@ use clap::{Arg, ArgMatches};
 use mtui_hosts::{ContendedSurface, LockOutcome, contended_lock_reason};
 
 use super::support::{
-    CompletionFlags, add_hosts_arg, complete_fanout_flags, completion_flags, page_output, per_host,
-    select_hosts,
+    CompletionFlags, add_hosts_arg, complete_fanout_flags, completion_flags, page_host_output,
+    per_host, select_hosts,
 };
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
@@ -245,7 +245,7 @@ impl Command for Run {
             session.display.println(&format!("FAILED on {summary}"));
         }
 
-        page_output(session, &output).await;
+        page_host_output(session, &output).await;
 
         // The REPL also gets a trailing verdict, since a terminal user reads
         // the bottom of a paged screen, not the (already scrolled-off) head.
@@ -527,6 +527,52 @@ mod tests {
         let first = out.find("FAILED on h2 (exit 1)").expect("verdict present");
         let diag = out.find("h1:->").expect("missing h1 banner");
         assert!(first < diag, "first verdict must precede the body: {out}");
+    }
+
+    /// The REPL's pager shows no userinfo of a URL its filter joins, and no
+    /// less of a line with nothing to drop; headless output is the record.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    #[allow(unsafe_code)]
+    async fn paged_host_output_is_masked_as_it_is_shown() {
+        use crate::commands::testkit::session_with_targets;
+        use mtui_hosts::{MockConnection, Target};
+        use mtui_types::enums::TargetState;
+        use mtui_types::hostlog::CommandLog;
+
+        let given = "see https://alice:s3cret\u{9b}@host.example/p";
+        let record = r#"{"a":"https://host","email":"a@b.c"}"#;
+        let shown = |is_repl: bool| async move {
+            let conn = MockConnection::new("h1").with_default(CommandLog::new(
+                "",
+                format!("{given}\n{record}\r\n"),
+                "",
+                0,
+                0,
+            ));
+            let target = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+            let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", vec![target]);
+            session.is_repl = is_repl;
+            Run.call(&mut session, &matches(&Run, &["true"]))
+                .await
+                .unwrap();
+            buf.contents()
+        };
+        unsafe {
+            std::env::set_var("ACCTEST_COLS", "80");
+            std::env::set_var("ACCTEST_ROWS", "40");
+        }
+        let (repl, headless) = (shown(true).await, shown(false).await);
+        unsafe {
+            std::env::remove_var("ACCTEST_COLS");
+            std::env::remove_var("ACCTEST_ROWS");
+        }
+        assert!(
+            repl.contains("\nsee https://***@host.example/p\n"),
+            "{repl:?}"
+        );
+        assert!(repl.contains(&format!("\n{record}\n")), "{repl:?}");
+        assert!(headless.contains(&format!("\n{given}\n")), "{headless:?}");
     }
 
     #[tokio::test]

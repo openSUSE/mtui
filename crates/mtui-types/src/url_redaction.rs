@@ -5,16 +5,16 @@
 //! requested; only the copy that reaches a log line, error message, prompt or
 //! stored command log goes through these helpers.
 //!
-//! [`sanitize_url`] also drops control and invisible format characters, for
-//! text that is shown. [`mask_userinfo`] and [`sanitize_urls_in_text`] mask
-//! userinfo only, for a record of what ran and for text that is stored and
-//! parsed.
+//! [`sanitize_url`] also drops control and invisible format characters, for a
+//! URL that is shown, and [`sanitize_text`] does so for free text that is
+//! shown. [`mask_userinfo`] and [`sanitize_urls_in_text`] mask userinfo only,
+//! for a record of what ran and for text that is stored and parsed.
 //!
 //! This is not secret detection: only the userinfo of a `scheme://` authority
 //! (and, for [`sanitize_url`], a bare `…@…` string) is masked. A password
 //! printed without a URL, or carried in a path or query, is not recognised.
 
-use crate::sanitize::sanitize_external;
+use crate::sanitize::{kept_chars, sanitize_external};
 
 /// Return `url` with any userinfo (`user[:password]@`) replaced by `***`, for
 /// safe logging/diagnostics.
@@ -137,6 +137,50 @@ pub fn sanitize_urls_in_text(text: &str) -> String {
         rest = &rest[end..];
     }
     out.push_str(rest);
+    out
+}
+
+/// Free `text` for display: what [`sanitize_external`] drops is dropped and
+/// URL userinfo is masked, in one step.
+///
+/// With nothing to drop this is [`sanitize_urls_in_text`]. Otherwise a span
+/// starts after every `://` outside an open span, whether its three characters
+/// are shown or dropped, as long as nothing shown stands between them. It runs to the
+/// first character that is shown and ends an authority (whitespace or
+/// `/ ? #`). Where a span holds an `@`, shown or dropped, `***@` stands for
+/// the span up to its last `@`.
+#[must_use]
+pub fn sanitize_text(text: &str) -> String {
+    if kept_chars(text).map(|(_, c)| c.len_utf8()).sum::<usize>() == text.len() {
+        return sanitize_urls_in_text(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut kept = kept_chars(text).peekable();
+    // Where the open span starts in `out`.
+    let mut span: Option<usize> = None;
+    // Whether a `:`, and a `:/`, was just read, dropped characters aside.
+    let (mut colon, mut slash) = (false, false);
+    for (at, c) in text.char_indices() {
+        let shown = kept.next_if(|&(k, _)| k == at).is_some();
+        if shown {
+            if ends_authority(c) {
+                span = None;
+            }
+            out.push(c);
+        }
+        if let Some(start) = span.filter(|_| c == '@') {
+            out.truncate(start);
+            out.push_str("***@");
+        }
+        let starts = slash && c == '/';
+        (colon, slash) = (
+            c == ':' || (!shown && colon),
+            (colon && c == '/') || (!shown && slash),
+        );
+        if starts && span.is_none() {
+            span = Some(out.len());
+        }
+    }
     out
 }
 
@@ -574,6 +618,272 @@ mod tests {
     fn text_without_a_scheme_separator_is_untouched() {
         let t = "plain u:p@h/r text";
         assert_eq!(sanitize_urls_in_text(t), t);
+    }
+
+    /// The `cases` that [`sanitize_text`] does not turn into their second
+    /// half, each with what it gave.
+    fn text_misses<'a>(cases: &[(&'a str, &str)]) -> Vec<(&'a str, String)> {
+        cases
+            .iter()
+            .map(|&(text, want)| (text, want, sanitize_text(text)))
+            .filter(|(_, want, got)| got != want)
+            .map(|(text, _, got)| (text, got))
+            .collect()
+    }
+
+    /// A dropped sequence before the `@`, or one that takes the `@` with it,
+    /// does not show the userinfo.
+    #[test]
+    fn sanitize_text_masks_userinfo_whatever_becomes_of_its_at_sign() {
+        let want = "GET https://***@host.example/p failed";
+        let misses = text_misses(&[
+            (
+                "GET https://alice:s3cret\u{1b}]0;title\u{7}@host.example/p failed",
+                want,
+            ),
+            (
+                "GET https://alice:s3cret\u{1b}]x/\u{7}@host.example/p failed",
+                want,
+            ),
+            ("GET https://alice:s3cret\u{9b}@host.example/p failed", want),
+            (
+                "GET https://alice:s3cret\u{1b}[/@host.example/p failed",
+                want,
+            ),
+            (
+                "GET https://alice:s3cret\u{9b}/@host.example/p failed",
+                want,
+            ),
+            ("GET https://alice:s3cret\u{1b}@host.example/p failed", want),
+            (
+                "GET https://alice:s3cret\u{1b}]@\u{7}host.example/p failed",
+                want,
+            ),
+            (
+                "GET https://alice:s3cret\u{1b}]/@\u{7}host.example/p failed",
+                want,
+            ),
+            // An unterminated sequence takes the `@` and the rest of the text.
+            (
+                "GET https://alice:s3\u{1b}]cret@host.example/p failed",
+                "GET https://***@",
+            ),
+        ]);
+        assert!(misses.is_empty(), "{misses:#?}");
+    }
+
+    /// A separator that the dropping makes, or takes in part or whole, still
+    /// starts a span.
+    #[test]
+    fn sanitize_text_finds_a_separator_through_dropped_characters() {
+        let misses = text_misses(&[
+            (
+                "see https:\u{200b}//alice:s3cret@host.example/p",
+                "see https://***@host.example/p",
+            ),
+            (
+                "see https:/\u{1b}[m/alice:s3cret@host.example/p",
+                "see https://***@host.example/p",
+            ),
+            (
+                "GET https\u{9b}://alice:s3cret@host.example/p",
+                "GET https***@host.example/p",
+            ),
+            (
+                "GET https:\u{9b}//alice:s3cret@host.example/p",
+                "GET https:***@host.example/p",
+            ),
+            (
+                "GET https:/\u{9b}/alice:s3cret@host.example/p",
+                "GET https:/***@host.example/p",
+            ),
+            (
+                "\u{1b}]0;https://\u{7}alice:s3cret@host.example/p",
+                "***@host.example/p",
+            ),
+        ]);
+        assert!(misses.is_empty(), "{misses:#?}");
+    }
+
+    /// Nothing of a span is shown before its last `@`; a `/` that is dropped
+    /// does not end the span and a separator inside it does not restart it.
+    #[test]
+    fn sanitize_text_shows_nothing_of_a_span_before_its_last_at_sign() {
+        let want = "https://***@host.example/p";
+        let misses = text_misses(&[
+            ("https://\u{1b}]@\u{7}alice:s3cret@host.example/p", want),
+            ("https://\u{1b}]@/\u{7}alice:s3cret@host.example/p", want),
+            ("https://alice:s3\u{1b}]://\u{7}cret@host.example/p", want),
+            ("https://alice\u{7}:s3cret@b@host.example/p", want),
+            // The price: a `"` that closes a JSON string does not end a span.
+            (
+                "{\"a\":\"https://host\",\"email\":\"a@b.c\"}\u{7}",
+                r#"{"a":"https://***@b.c"}"#,
+            ),
+        ]);
+        assert!(misses.is_empty(), "{misses:#?}");
+    }
+
+    /// An `@` past the end of a span stays: after the URL or in its path.
+    #[test]
+    fn sanitize_text_keeps_an_at_sign_outside_a_span() {
+        let misses = text_misses(&[
+            (
+                "see https://host.example/p\u{7} or mail admin@example.com",
+                "see https://host.example/p or mail admin@example.com",
+            ),
+            (
+                "https://host.example\u{1b}[0m admin@example.com",
+                "https://host.example admin@example.com",
+            ),
+            (
+                "a\nhttps://host.example\nadmin@example.com\r",
+                "a\nhttps://host.example\nadmin@example.com",
+            ),
+            (
+                "https://host.example\tadmin@example.com\r",
+                "https://host.example\tadmin@example.com",
+            ),
+            (
+                "https://host.example/users/me@example.com\u{7}",
+                "https://host.example/users/me@example.com",
+            ),
+            (
+                "https://host.example?to=me@example.com\u{7}",
+                "https://host.example?to=me@example.com",
+            ),
+            (
+                "https://host.example#me@example.com\u{7}",
+                "https://host.example#me@example.com",
+            ),
+        ]);
+        assert!(misses.is_empty(), "{misses:#?}");
+    }
+
+    /// Text with no `://`, as given or as shown, is only filtered.
+    #[test]
+    fn sanitize_text_keeps_an_at_sign_in_text_without_a_url() {
+        let misses = text_misses(&[
+            (
+                "\u{1b}[31merror\u{1b}[0m: mail admin@example.com",
+                "error: mail admin@example.com",
+            ),
+            (
+                "alice:s3cret\u{7}@host.example/p",
+                "alice:s3cret@host.example/p",
+            ),
+            // A `]` is shown inside the separator.
+            (
+                "\u{9d}x https:\u{1b}]//alice:s3cret@host.example/p",
+                "]//alice:s3cret@host.example/p",
+            ),
+        ]);
+        assert!(misses.is_empty(), "{misses:#?}");
+    }
+
+    #[test]
+    fn sanitize_text_masks_each_url_of_a_line() {
+        let misses = text_misses(&[
+            (
+                "a https://alice:s3cret\u{7}@h1.example/x b https://host.example/y \
+                 c https://alice:s3cret@h2.example/q admin@example.com",
+                "a https://***@h1.example/x b https://host.example/y \
+                 c https://***@h2.example/q admin@example.com",
+            ),
+            (
+                "https://alice:s3cret@h1.example;https://alice:s3cret\u{9b}@h2.example/x",
+                "https://***@h1.example;https://***@h2.example/x",
+            ),
+        ]);
+        assert!(misses.is_empty(), "{misses:#?}");
+    }
+
+    /// Text of several bytes a character, kept and dropped.
+    #[test]
+    fn sanitize_text_masks_in_multi_byte_text() {
+        let misses = text_misses(&[
+            (
+                "żółw https://ålice:påss\u{200b}@høst.example/ü — ok",
+                "żółw https://***@høst.example/ü — ok",
+            ),
+            (
+                "żółw\u{9b}m https://ålice:påss\u{9b}@høst.example/ü",
+                "żółw https://***@høst.example/ü",
+            ),
+        ]);
+        assert!(misses.is_empty(), "{misses:#?}");
+    }
+
+    /// With nothing to drop the result is that of [`sanitize_urls_in_text`].
+    #[test]
+    fn sanitize_text_of_plain_text_is_the_mask_alone() {
+        let record = r#"{"a":"https://host","email":"a@b.c"}"#;
+        assert_eq!(sanitize_text(record), record);
+        let texts = [
+            "zypper ar 'https://alice:s3cret@host.example/r' x; echo https://a:b@j/q",
+            "GET https://alice:s3cret@host.example/p failed",
+            "GET https://***@host.example/p failed",
+            r#"{"a":"https://høst","ü":"a@b.c"}"#,
+            r#"{"a":"https://alice:s3cret@h1","b":"https://alice:s3cret@h2/x"}"#,
+            "https://host;echo@x rest",
+            "https://host user@example https://h2",
+            "a\nhttps://alice:s3cret@host.example/r\n\tb",
+            "no urls here, only alice@host",
+            "alice:s3cret@host.example/p",
+            "",
+        ];
+        assert_eq!(texts.map(sanitize_text), texts.map(sanitize_urls_in_text),);
+    }
+
+    /// Any two of these at any two places up to just past the `@` and not
+    /// inside the `://`: no character of the userinfo is shown, no control or
+    /// invisible one, also for text that was masked as given before. No piece
+    /// can show a `/`, `?`, `#` or whitespace, which would end the URL as shown.
+    #[test]
+    fn sanitize_text_shows_no_userinfo_whatever_is_dropped() {
+        const PIECES: [&str; 15] = [
+            "\u{7}",
+            "\u{9c}",
+            "\r",
+            "\u{200b}",
+            "\u{202e}",
+            "\u{1b}]",
+            "\u{9d}",
+            "\u{1b}[",
+            "\u{9b}",
+            "\u{1b}[31m",
+            "\u{9d}/\u{9c}",
+            "\u{9d}?\u{7}",
+            "\u{90}#\u{9c}",
+            "\u{9b}/m",
+            "\u{1b}]@\u{7}",
+        ];
+        let base = "GET https://UUU:WWW@host.example/p failed";
+        let sep = base.find("://").unwrap();
+        let places =
+            || (0..=base.find('@').unwrap() + 2).filter(|p| !(sep + 1..sep + 3).contains(p));
+        for (i, j) in places().flat_map(|i| places().filter(move |&j| j >= i).map(move |j| (i, j)))
+        {
+            for (a, b) in PIECES
+                .iter()
+                .flat_map(|a| PIECES.iter().map(move |b| (a, b)))
+            {
+                let text = format!("{}{a}{}{b}{}", &base[..i], &base[i..j], &base[j..]);
+                for out in [
+                    sanitize_text(&text),
+                    sanitize_text(&sanitize_urls_in_text(&text)),
+                ] {
+                    assert!(
+                        !out.contains(|c: char| {
+                            matches!(c, 'U' | 'W')
+                                || (c.is_control() && c != '\n')
+                                || crate::sanitize::is_invisible_format(c)
+                        }),
+                        "{text:?} -> {out:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

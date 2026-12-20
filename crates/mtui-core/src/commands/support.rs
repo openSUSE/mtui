@@ -1022,6 +1022,22 @@ pub(crate) async fn page_output(session: &mut Session, output: &[String]) {
     }
 }
 
+/// [`page_output`] for host output. The REPL's pager drops what a terminal
+/// would act on, which can join a URL the record's mask saw in two parts, so
+/// each line is masked and filtered on its own first; headless callers get the
+/// record as it is.
+pub(crate) async fn page_host_output(session: &mut Session, output: &[String]) {
+    if session.is_repl {
+        let shown: Vec<String> = output
+            .iter()
+            .map(|line| mtui_types::sanitize_text(line.trim_end_matches(['\r', '\n'])))
+            .collect();
+        page_output(session, &shown).await;
+    } else {
+        page_output(session, output).await;
+    }
+}
+
 /// An RRID naming an update that need not be loaded, refused unless it parses
 /// and its canonical form stands in a URL path as one segment. The refusal is
 /// the reason alone; the caller names the argument.
