@@ -1618,9 +1618,10 @@ pub(crate) fn validate_sftp_component<'a>(name: &'a str, host: &str) -> Result<&
 ///
 /// Every read verb runs against the *same* subsystem — no per-op handshake —
 /// and routes failures through the shared [`sftp_err_at_for`] mapper so the
-/// error surface is identical to the per-op [`Connection`] path. A session-fatal
-/// failure, or a read dropped unfinished, also drops that subsystem from the
-/// cache, so a caller that retries the batch gets a fresh one.
+/// error surface is identical to the per-op [`Connection`] path; only a readlink
+/// on a path that is no symlink has its own [`HostError::SftpNotALink`]. A
+/// session-fatal failure, or a read dropped unfinished, also drops that subsystem
+/// from the cache, so a caller that retries the batch gets a fresh one.
 struct SshSftpSession {
     sftp: Arc<RusshSftpSession>,
     shared: Arc<Shared>,
@@ -1661,13 +1662,25 @@ impl SftpSession for SshSftpSession {
     }
 
     async fn readlink(&self, path: &Path) -> Result<String> {
+        use russh_sftp::client::error::Error as SftpError;
+        use russh_sftp::protocol::StatusCode;
+
         self.shared
             .sftp_request(
                 &self.sftp,
                 self.sftp.read_link(path.to_string_lossy().to_string()),
             )
             .await
-            .map_err(|e| self.verb_err_at(e, path))
+            .map_err(|e| match e {
+                // OpenSSH's answer for a path that is not a symlink (`EINVAL`).
+                SftpError::Status(s) if s.status_code == StatusCode::BadMessage => {
+                    HostError::SftpNotALink {
+                        host: self.hostname.clone(),
+                        path: path.to_string_lossy().into_owned(),
+                    }
+                }
+                e => self.verb_err_at(e, path),
+            })
     }
 
     async fn close(&self) -> Result<()> {

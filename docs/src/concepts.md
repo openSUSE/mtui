@@ -122,9 +122,10 @@ command out across all of them.
   <Product version>, <root mode>`, the root mode as detected, such as `SLES
   15-SP6, transactional`), one whose base product mtui does not map (SLE
   Micro 5.x, Leap, Leap Micro: `unrecognised product …`), and one whose
-  `baseproduct` link is missing or dangling (`base product unreadable …`). The
-  check runs after connecting and before any claim or lock is written. A pool
-  draw needs a loaded update, since its testplatforms come from one.
+  `baseproduct` is missing, dangling or not a symlink (`base product
+  unreadable …`). The check runs after connecting and before any claim or lock
+  is written. A pool draw needs a loaded update, since its testplatforms come
+  from one.
   `load_template` shows no unserved-slot lines; it prints `skipped <host>:
   <reason>` for each host refused this way, including a pool host whose slot a
   sibling then served. A refused host's `refhosts.yml` drift is still printed.
@@ -182,9 +183,10 @@ with no `arch=[…]` segment, one that does not parse, or an empty arch in it
 When a host connects, mtui checks that the products actually installed on it (from
 `/etc/products.d`) match what `refhosts.yml` records for that host. Any drift — a
 wrong or wrong-version base product, a wrong architecture, missing/unexpected
-addons, or a dangling `baseproduct` symlink — is logged as a **WARNING** and the
-host is **kept** (the check never aborts a connect). The `qa` product is ignored,
-and hosts not listed in `refhosts.yml` are skipped silently.
+addons, or a `baseproduct` that is missing, dangling or not a symlink — is logged
+as a **WARNING** and the host is **kept** (the check never aborts a connect).
+The `qa` product is ignored, and hosts not listed in `refhosts.yml` are skipped
+silently.
 
 ## Package baseline
 

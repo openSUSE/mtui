@@ -44,7 +44,9 @@ pub trait SftpSession: Send + Sync {
     /// # Errors
     ///
     /// Returns [`HostError::SftpNotFound`](crate::HostError::SftpNotFound) when
-    /// the link is missing, or [`HostError::Sftp`](crate::HostError::Sftp)
+    /// the link is missing,
+    /// [`HostError::SftpNotALink`](crate::HostError::SftpNotALink) when the
+    /// path is not a symlink, or [`HostError::Sftp`](crate::HostError::Sftp)
     /// otherwise.
     async fn readlink(&self, path: &Path) -> Result<String>;
 

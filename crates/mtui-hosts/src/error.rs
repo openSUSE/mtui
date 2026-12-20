@@ -137,6 +137,19 @@ pub enum HostError {
     #[error(transparent)]
     ProductsUnreadable(Box<HostError>),
 
+    /// An SFTP readlink was refused with `SSH_FX_BAD_MESSAGE`, as OpenSSH
+    /// answers one on a path that exists but is not a symlink.
+    ///
+    /// Distinct from the catch-all [`Sftp`](Self::Sftp) because the host-system
+    /// parser handles such a `baseproduct` like a missing one.
+    #[error("sftp path is not a symlink on {host}: {}", one_line(.path, Some(MESSAGE_LIMIT)))]
+    SftpNotALink {
+        /// The host the error occurred on.
+        host: String,
+        /// The remote path that is not a symlink.
+        path: String,
+    },
+
     /// A host requested from a group is not a member of it — raised by
     /// `HostsGroup::select`.
     #[error("host {host} is not connected")]
@@ -449,6 +462,14 @@ mod tests {
             }
             .to_string(),
             format!("sftp path not found on h1: {shown}")
+        );
+        assert_eq!(
+            HostError::SftpNotALink {
+                host: host.clone(),
+                path: path.clone()
+            }
+            .to_string(),
+            format!("sftp path is not a symlink on h1: {shown}")
         );
         assert_eq!(
             HostError::SftpTimeout { host, path }.to_string(),

@@ -87,9 +87,9 @@ pub struct UnknownSystemError {
 pub struct System {
     base: SystemProduct,
     addons: BTreeSet<SystemProduct>,
-    /// `true` when `/etc/products.d/baseproduct` is a dangling symlink, so
-    /// [`base`](System::get_base) is a best-effort guess from the symlink
-    /// target name rather than a parsed product file.
+    /// `true` when `/etc/products.d/baseproduct` is missing, dangling or not a
+    /// symlink, so [`base`](System::get_base) is no parsed product file: it is a
+    /// guess from the name of a dangling link's target, else `unknown`.
     pub dangling_base: bool,
 }
 
