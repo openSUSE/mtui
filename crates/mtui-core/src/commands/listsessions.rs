@@ -15,7 +15,8 @@ const SESSION_CMD: &str = r"ss -r  | sed -n 's/^[^:]*:ssh *\([^ ]*\):.*/\1/p' | 
 /// Lists the active SSH sessions connected to each reference host.
 ///
 /// Runs the `ss`/`sed` probe on the selected hosts and then reports each
-/// host's last stdout through `display.list_sessions`.
+/// host's last stdout through `display.list_sessions`, line by line, each as
+/// one clean, bounded line.
 pub struct ListSessions;
 
 #[async_trait]
@@ -82,6 +83,27 @@ mod tests {
         let out = buf.contents();
         assert!(out.contains("sessions on h1"), "{out}");
         assert!(out.contains("10.0.0.1"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn hostile_probe_output_is_listed_as_clean_lines() {
+        let (mut session, buf) = session_with_hosts(
+            "SUSE:Maintenance:1:1",
+            &["h1"],
+            "10.0.0.1\r\u{1b}[2Jforged\u{202e}\n\u{9b}31mpeer\u{2028}two\tx\n",
+        );
+        let header = format!(
+            "sessions on h1 ({}):\n",
+            session.targets().get("h1").expect("h1").system()
+        );
+        ListSessions
+            .call(&mut session, &matches(&ListSessions, &["-t", "h1"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            buf.contents(),
+            format!("{header}10.0.0.1forged\npeer two x\n\n")
+        );
     }
 
     #[tokio::test]
