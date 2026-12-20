@@ -1487,7 +1487,7 @@ mod tests {
         use super::*;
         use crate::commands::approve::Approve;
         use crate::commands::testkit::NoOscrc;
-        use crate::commands::testkit::teregen::minimal_document;
+        use crate::commands::testkit::teregen::{load_minimal_report, minimal_document};
 
         const MAINT: &str = "SUSE:Maintenance:1:1";
 
@@ -1537,6 +1537,51 @@ mod tests {
                     teregen.received_requests().await.unwrap().is_empty(),
                     "{verb}"
                 );
+            }
+        }
+
+        /// The refusal of a dirty document offers `--reviewer` except on a
+        /// minimal report with no tester content, where that is refused too.
+        /// Mutations caught: the clause always or never there, the condition
+        /// inverted, or judged by the minimal report or the content alone.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_dirty_document_is_offered_reviewer_only_where_it_is_accepted() {
+            const REVIEWER: &str = "run `commit` first, or pass --reviewer NAME (who \
+                                    reviewed this report) to record them and upload";
+            let _oscrc = NoOscrc::set();
+            for (cmd, argv, verb) in plain_commands() {
+                for (state, way) in [
+                    ("minimal, no content", "set the verdict and `commit` first"),
+                    ("minimal, verdict", REVIEWER),
+                    ("minimal, comment", REVIEWER),
+                    ("full, no content", REVIEWER),
+                ] {
+                    let (mut session, _obs, _teregen) = session_over_mocks(true).await;
+                    if state.starts_with("minimal") {
+                        load_minimal_report(&mut session, |doc| match state {
+                            "minimal, verdict" => doc["verdict"] = "PASSED".into(),
+                            "minimal, comment" => doc["comment"] = "fine".into(),
+                            _ => {}
+                        });
+                    }
+                    let doc = session.metadata().base().document.as_ref().unwrap();
+                    assert_eq!(doc.has_tester_content(), !state.ends_with("no content"));
+
+                    let err = cmd
+                        .call(&mut session, &matches(&*cmd, &argv))
+                        .await
+                        .unwrap_err();
+
+                    assert_eq!(
+                        err.to_string(),
+                        format!(
+                            "{MAINT} has document edits not yet committed, and {verb} reads \
+                             the server's copy; {way}"
+                        ),
+                        "{verb}, {state}"
+                    );
+                }
             }
         }
 

@@ -337,6 +337,8 @@ pub fn note_minimal_report(session: &mut Session) {
 
 /// Refuses recording `what` onto a minimal report that holds no tester
 /// content: the upload would stop TeReGen replacing it with the full report.
+/// A pending saved copy is refused first, with the saved-copy text; a dirty
+/// report gets its own text.
 pub(crate) fn untouched_minimal_guard(
     session: &Session,
     verb: &str,
@@ -373,7 +375,9 @@ pub(crate) fn untouched_minimal_guard(
 pub(crate) fn untouched_minimal(session: &Session) -> bool {
     let base = session.metadata().base();
     !base.document_dirty
-        && (base.document.as_ref())
+        && base
+            .document
+            .as_ref()
             .is_some_and(|doc| doc.install.no_targets.is_some() && !doc.has_tester_content())
 }
 
@@ -655,10 +659,16 @@ pub(crate) fn uncommitted_report_guard(
             saved_edits_pending(session, rrid)
                 .map(|why| format!("{why}; {verb} reads the server's copy"))
                 .unwrap_or_else(|| {
+                    // Not where `--reviewer` would be refused in turn.
+                    let way = if untouched_minimal_guard(session, verb, "the reviewer").is_ok() {
+                        "run `commit` first, or pass --reviewer NAME (who reviewed this \
+                         report) to record them and upload"
+                    } else {
+                        "set the verdict and `commit` first"
+                    };
                     format!(
                         "{rrid} has document edits not yet committed, and {verb} reads the \
-                         server's copy; run `commit` first, or pass --reviewer NAME (who \
-                         reviewed this report) to record them and upload"
+                         server's copy; {way}"
                     )
                 }),
         )),
