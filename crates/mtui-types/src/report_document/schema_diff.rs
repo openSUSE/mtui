@@ -66,6 +66,7 @@ impl SchemaDrift {
 }
 
 /// Classifies `live` against the schema this build ships (see [`SchemaDrift`]).
+/// A `live` lacking `install.not_composed` is not drift and is not recorded.
 #[must_use]
 pub fn classify_drift(live: &Value) -> SchemaDrift {
     let committed: Value =
@@ -82,6 +83,10 @@ pub fn classify_drift(live: &Value) -> SchemaDrift {
     if lacks_no_targets(live) {
         out.no_targets_served = false;
         restore_no_targets(&committed, &mut restored);
+    }
+    if lacks_not_composed(live) {
+        restored["$defs"]["install"]["properties"]["not_composed"] =
+            committed["$defs"]["install"]["properties"]["not_composed"].clone();
     }
     walk(&committed, &restored, &mut String::new(), false, &mut out);
     out
@@ -139,6 +144,14 @@ fn restore_no_targets(committed: &Value, restored: &mut Value) {
             );
         }
     }
+}
+
+/// Whether `live` (a rollback or staging server) lacks `install.not_composed`.
+/// Not recorded: mtui only sends the key back as served.
+fn lacks_not_composed(live: &Value) -> bool {
+    live.pointer("/$defs/install/properties")
+        .and_then(Value::as_object)
+        .is_some_and(|props| !props.contains_key("not_composed"))
 }
 
 /// Keywords whose change never affects validation.
@@ -1049,34 +1062,101 @@ mod tests {
         );
     }
 
-    /// Mutation caught: `install.not_composed` vendored with this schema.
-    #[test]
-    fn not_composed_is_an_optional_addition_on_either_server() {
-        let not_composed = serde_json::json!({
-            "description": "Package name to every `version-release.arch` built, for the binaries the update built that no target carries. Served for Gitea pull requests; empty when every built binary is in a target.",
-            "type": "object",
-            "additionalProperties": {
-                "type": "array",
-                "minItems": 1,
-                "uniqueItems": true,
-                "items": {"type": "string", "pattern": "^[^-]+-[^-]+\\.[A-Za-z0-9_]+$"}
-            }
-        });
-        for (name, mut live) in [("committed", committed()), ("deployed", deployed())] {
-            live["$defs"]["install"]["properties"]["not_composed"] = not_composed.clone();
+    /// The schema served with `install.not_composed`.
+    fn with_not_composed() -> Value {
+        serde_json::from_str(crate::fixtures::SCHEMA_NOT_COMPOSED).unwrap()
+    }
 
-            let drift = classify_drift(&live);
-            assert!(
-                drift.breaking.is_empty(),
-                "{name}: {}",
-                drift.breaking.join(", ")
-            );
+    fn without_not_composed(mut live: Value) -> Value {
+        live["$defs"]["install"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("not_composed")
+            .expect("the schema has install.not_composed");
+        live
+    }
+
+    /// Mutation caught: a mis-vendored `install.not_composed`, its
+    /// description included.
+    #[test]
+    fn the_shipped_not_composed_is_the_served_one() {
+        assert_eq!(
+            classify_drift(&with_not_composed()),
+            SchemaDrift {
+                no_targets_served: false,
+                ..SchemaDrift::default()
+            }
+        );
+    }
+
+    /// Alone and beside each tolerated gap. Mutation caught: the property not
+    /// restored.
+    #[test]
+    fn a_schema_lacking_not_composed_is_not_drift() {
+        let alone = without_not_composed(committed());
+        let no_targets_too = without_not_composed(with_not_composed());
+        for (name, live, statistics_served, no_targets_served) in [
+            ("alone", alone.clone(), true, true),
+            ("statistics", without_statistics(alone), false, true),
+            ("no_targets", no_targets_too.clone(), true, false),
+            ("both", without_statistics(no_targets_too), false, false),
+        ] {
             assert_eq!(
-                drift.additive,
-                vec!["/$defs/install/properties/not_composed: added to live as optional"],
+                classify_drift(&live),
+                SchemaDrift {
+                    statistics_served,
+                    no_targets_served,
+                    ..SchemaDrift::default()
+                },
                 "{name}"
             );
         }
+    }
+
+    /// Mutation caught: the committed property restored over a served one.
+    #[test]
+    fn a_not_composed_of_another_constraint_is_breaking() {
+        const AT: &str = "/$defs/install/properties/not_composed";
+        for (keyword, value) in [
+            (
+                "/additionalProperties/items/pattern",
+                serde_json::json!("^.+$"),
+            ),
+            ("/additionalProperties/minItems", serde_json::json!(0)),
+            (
+                "/additionalProperties/uniqueItems",
+                serde_json::json!(false),
+            ),
+            ("/type", serde_json::json!("array")),
+        ] {
+            for served in [committed(), with_not_composed()] {
+                let mut live = served;
+                *live
+                    .pointer_mut(&format!("{AT}{keyword}"))
+                    .expect("the served property has the keyword") = value.clone();
+
+                assert_eq!(
+                    breaking_pointers(&classify_drift(&live)),
+                    [format!("{AT}{keyword}")],
+                );
+            }
+        }
+    }
+
+    /// Mutation caught: the whole `install` definition restored.
+    #[test]
+    fn another_removal_beside_a_missing_not_composed_is_breaking() {
+        let mut live = without_not_composed(committed());
+        live["$defs"]["install"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("test_platforms")
+            .unwrap();
+
+        assert_eq!(
+            classify_drift(&live).breaking,
+            vec!["/$defs/install/properties/test_platforms: removed from live"]
+        );
     }
 
     #[test]

@@ -105,6 +105,7 @@ mod tests {
                 targets: Vec::new(),
                 test_platforms: Vec::new(),
                 no_targets: None,
+                not_composed: None,
             },
             issues: Issues::default(),
             new_issues: None,

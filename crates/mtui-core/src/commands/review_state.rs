@@ -84,7 +84,7 @@ impl Command for ReviewState {
              head and carries install.no_targets and no install target, or \
              \"unknown: <reason>\" when no \
              document at the pull request head could be read; a binary no product composes is \
-             not shown, because the built set is not served. \
+             not shown, because the built set is not read. \
              --route keeps the product-composer files of a product branch for the \
              session once it has read them: a later change to them is seen only by a \
              new session. A failed read is not kept: the next call reads again. A \

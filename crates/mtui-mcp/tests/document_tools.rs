@@ -246,6 +246,47 @@ async fn a_pipeline_owned_section_refuses_a_non_json_string_as_read_only() {
     assert_eq!(state(&session, RRID).await, (document, false));
 }
 
+/// Read as served, an empty map apart from an absent one, and never
+/// writable. Mutations caught: the field not serialised or skipped when
+/// empty, `/install/not_composed` made editable.
+#[tokio::test]
+async fn not_composed_is_read_as_served_and_never_written() {
+    for served in [None, Some(json!({})), Some(json!({"b": ["1-1.noarch"]}))] {
+        let mut raw: Value = serde_json::from_str(MAINTENANCE_OBS).unwrap();
+        if let Some(served) = &served {
+            raw["install"]["not_composed"] = served.clone();
+        }
+        let session = loaded(Some(&raw.to_string())).await;
+        let (document, _) = state(&session, RRID).await;
+
+        let mut install = call(
+            &session,
+            "report_section_read",
+            json!({"section": "install"}),
+        )
+        .await["data"]
+            .clone();
+        assert_eq!(install.get("not_composed"), served.as_ref());
+
+        let msg = refusal(
+            &session,
+            "report_field_write",
+            json!({"pointer": "/install/not_composed", "value": {"c": ["1-1.noarch"]}}),
+        )
+        .await;
+        assert!(msg.contains("read-only"), "{msg}");
+        install["not_composed"] = json!({"c": ["1-1.noarch"]});
+        let msg = refusal(
+            &session,
+            "report_section_write",
+            json!({"section": "install", "value": install}),
+        )
+        .await;
+        assert!(msg.contains("read-only"), "{msg}");
+        assert_eq!(state(&session, RRID).await, (document, false));
+    }
+}
+
 #[tokio::test]
 async fn a_section_the_report_lacks_reads_and_writes_as_a_refusal() {
     let session = loaded(Some(PI)).await;

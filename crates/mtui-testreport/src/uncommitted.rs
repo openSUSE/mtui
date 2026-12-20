@@ -1502,6 +1502,42 @@ mod tests {
         assert_eq!(body["verdict"], json!("PASSED"));
     }
 
+    /// Mutations caught: an empty map saved as an absent one, an absent one
+    /// restored as empty.
+    #[test]
+    fn not_composed_survives_save_and_restore() {
+        for served in [
+            None,
+            Some(json!({})),
+            Some(json!({"b": ["1-1.aarch64", "1-1.x86_64"]})),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut raw: Value = serde_json::from_str(MAINTENANCE_OBS).unwrap();
+            if let Some(served) = &served {
+                raw["install"]["not_composed"] = served.clone();
+            }
+            let doc: ReportDocument = raw.to_string().parse().unwrap();
+            let mut first = loaded(tmp.path(), Some("\"e1\""));
+            first.document = Some(doc.clone());
+            set_verdict(&mut first, "PASSED");
+            plant_saved(&first);
+            let mut second = report_found(tmp.path(), Some("\"e1\""));
+            second.base_mut().document = Some(doc);
+
+            restore_uncommitted(&mut second).unwrap();
+
+            let document = second.base().document.as_ref().unwrap();
+            assert_eq!(document.section(Section::Verdict), Some(json!("PASSED")));
+            assert_eq!(
+                document
+                    .section(Section::Install)
+                    .unwrap()
+                    .get("not_composed"),
+                served.as_ref()
+            );
+        }
+    }
+
     #[test]
     fn no_copy_leaves_the_report_clean() {
         let tmp = tempfile::tempdir().unwrap();

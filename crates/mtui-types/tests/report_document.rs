@@ -112,6 +112,51 @@ fn an_unknown_key_inside_no_targets_loads_and_goes_back_unchanged() {
     assert_eq!(serde_json::from_str::<Value>(&body.json).unwrap(), value);
 }
 
+/// A full and a minimal report, each without `install.not_composed`, with an
+/// empty one and with names.
+fn not_composed_documents() -> Vec<(String, Value)> {
+    let names = json!({"a-doc": ["1-1.noarch"], "b": ["1-1.aarch64", "1-1.x86_64"]});
+    let mut out = Vec::new();
+    for (report, raw) in [("full", SLFO_GITEA.to_owned()), ("minimal", slfo_minimal())] {
+        for (key, served) in [
+            ("absent", None),
+            ("empty", Some(json!({}))),
+            ("names", Some(names.clone())),
+        ] {
+            let mut value: Value = serde_json::from_str(&raw).unwrap();
+            if let Some(served) = served {
+                value["install"]["not_composed"] = served;
+            }
+            out.push((format!("{report}, {key}"), value));
+        }
+    }
+    out
+}
+
+/// Mutations caught: an empty map skipped like an absent one, an absent one
+/// written as empty or `null`.
+#[test]
+fn not_composed_absent_empty_and_named_each_round_trip() {
+    for (name, value) in not_composed_documents() {
+        let doc: ReportDocument = value.to_string().parse().unwrap();
+
+        let round_tripped = serde_json::to_value(&doc).unwrap();
+        assert_eq!(round_tripped, value, "{name}");
+        assert_eq!(validate_against_schema(&round_tripped), Ok(()), "{name}");
+    }
+}
+
+/// Mutation caught: a field that refuses `null`.
+#[test]
+fn a_null_not_composed_loads_as_unknown() {
+    let mut value: Value = serde_json::from_str(SLFO_GITEA).unwrap();
+    value["install"]["not_composed"] = Value::Null;
+
+    let doc: ReportDocument = value.to_string().parse().unwrap();
+
+    assert_eq!(doc.install.not_composed, None);
+}
+
 // --- Property 2: schema conformance. ---
 
 #[test]
@@ -207,6 +252,7 @@ fn minimal_document() -> ReportDocument {
             }],
             test_platforms: vec![],
             no_targets: None,
+            not_composed: None,
         },
         issues: BTreeMap::new(),
         new_issues: None,

@@ -93,7 +93,9 @@ implementation detail. The `crates/*/tests/` fixtures are the authority.
   staging server) is not drift; mtui records it as not served. Likewise a live
   schema lacking exactly `install.no_targets` (no such property, and
   `minItems: 1` still on `install.targets` and `update.products`): a server
-  not yet upgraded. Any part of that change without the rest is drift.
+  not yet upgraded. Any part of that change without the rest is drift. A live
+  schema lacking `install.not_composed` is not drift either, alone or beside
+  those gaps.
 - **Remote-lock wire format** — one line, `timestamp:user:pid[:comment]`, shared
   by the operation lock and the pool-claim lock (see
   [Workflow concepts](concepts.md#locking)).

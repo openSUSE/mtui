@@ -234,8 +234,9 @@ pub enum Composition {
     Known {
         /// The binaries, grouped by the products composing them.
         groups: Vec<ComposedGroup>,
-        /// The built binaries no product composes; unknown while TeReGen does
-        /// not serve the built set, so `groups` may not hold all of them.
+        /// The built binaries no product composes; always unknown, as
+        /// `install.not_composed` is not read here, so `groups` may not hold
+        /// all of them.
         not_composed: Field<Vec<String>>,
     },
     /// Could not be read.

@@ -2,7 +2,8 @@
 //!
 //! It understands only the keywords the shipped schema uses and refuses the
 //! rest, so a server-side schema change that adds a construct the editor cannot
-//! interpret fails the load instead of being silently skipped. Declared
+//! interpret fails the load instead of being silently skipped. `uniqueItems` is
+//! accepted and not enforced: no list the editor changes has it. Declared
 //! property order is kept so a form lists fields as the schema does.
 
 use std::collections::BTreeSet;
@@ -29,6 +30,7 @@ const NODE_KEYWORDS: &[&str] = &[
     "pattern",
     "minLength",
     "minItems",
+    "uniqueItems",
     "minProperties",
     "format",
 ];

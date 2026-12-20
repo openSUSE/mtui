@@ -53,6 +53,9 @@ pub fn slfo_minimal() -> String {
 }
 /// `GET /api/v2/schema` as served on 2026-12-14, before `install.no_targets`.
 pub const SCHEMA_DEPLOYED: &str = include_str!("../tests/fixtures/schema/live-2026-12-14.json");
+/// `GET /api/v2/schema` as served on 2026-12-20: [`SCHEMA_DEPLOYED`] with
+/// `install.not_composed`, still before `install.no_targets`.
+pub const SCHEMA_NOT_COMPOSED: &str = include_str!("../tests/fixtures/schema/live-2026-12-20.json");
 /// Maintenance-request document with an openQA L3 `testing` block.
 pub const MAINTENANCE_OPENQA_L3: &str =
     include_str!("../tests/fixtures/document/maintenance_openqa_l3.json");

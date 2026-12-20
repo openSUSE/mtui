@@ -299,6 +299,27 @@ fn no_targets_is_read_only() {
     assert!(!form.is_dirty());
 }
 
+/// Mutations caught: `install.not_composed` listed among the editable leaves,
+/// or left out of the form.
+#[test]
+fn not_composed_is_shown_read_only() {
+    for (value, leaf) in [
+        (json!({"b": ["1-1.noarch"]}), "/install/not_composed/b/0"),
+        (json!({}), "/install/not_composed"),
+    ] {
+        let mut raw: Value = serde_json::from_str(&mtui_types::fixtures::slfo_minimal()).unwrap();
+        raw["install"]["not_composed"] = value;
+        let mut form = form(&raw.to_string());
+        form.locate(leaf).expect("the form shows it");
+        assert!(!field(&form, leaf).editable, "{leaf}");
+
+        let err = form.set(leaf, json!("2-1.noarch")).unwrap_err();
+
+        assert_eq!(err.message, "read-only", "{leaf}");
+        assert!(!form.is_dirty());
+    }
+}
+
 #[test]
 fn a_value_outside_an_enum_is_refused_at_the_field() {
     let mut form = form(MAXIMAL);

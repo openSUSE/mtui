@@ -22,7 +22,8 @@
 //!   serializes back to `null` (never omitted). No field in this schema is both
 //!   optional and nullable, so `Req<T>` is unambiguous.
 //! - Maps are `BTreeMap` for deterministic, server-matching key order:
-//!   `issues`, `target.binaries`, `install_check.before`/`after`.
+//!   `issues`, `target.binaries`, `install.not_composed`,
+//!   `install_check.before`/`after`.
 //! - Two objects — `testing` and `testing.openqa` — are schema-**open**
 //!   (`additionalProperties: true`): their `extra: BTreeMap<String, Value>`
 //!   catch-all preserves an unknown key across a round trip rather than

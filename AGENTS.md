@@ -292,6 +292,11 @@ next actionable task before working on a subsystem.
   property, `minItems: 1` on both `install.targets` and `update.products`) is
   not drift either; it is recorded as `SchemaDrift::no_targets_served = false`.
   Any part of that change without the rest stays drift.
+  A live schema lacking `install.not_composed` is not drift either, alone or
+  beside those two gaps; nothing records it, as mtui only sends the key back
+  as served. It maps each built package that no product repository of the
+  update lists, on any architecture, to every `version-release.arch` built:
+  an absent key is unknown and `{}` is none, so never turn one into the other.
 - **Remote lock wire format** — one line `timestamp:user:pid[:comment]` (parsed
   with a 3-way split so the comment keeps embedded colons). Two locks share this
   layout: the operation lock `/var/lock/mtui.lock` (PID-based ownership, guards
