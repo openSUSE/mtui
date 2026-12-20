@@ -2621,6 +2621,7 @@ dependencies = [
  "mtui-types",
  "nix 0.32.0",
  "rand",
+ "regex",
  "reqwest",
  "rmcp",
  "serde_json",

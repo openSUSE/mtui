@@ -2099,7 +2099,8 @@ client picks for itself, and `takeover`:
   for its tag, a stale `if_revision`, its value or any other reason leaves
   the holder as it was.
 - A tag is 1 to 64 ASCII letters, digits or `._:@-`; a string outside that
-  set is refused without being echoed.
+  set is refused without being echoed. The two schemas say the same with
+  `minLength`, `maxLength` and `pattern`.
 - Until some client sends `writer`, nothing changes: untagged writes go
   through as before.
 - The hold lives in the MCP session, per template, and goes with the loaded
@@ -2111,16 +2112,20 @@ client picks for itself, and `takeover`:
   `takeover`. `session_info` shows each template's holder as `writer` under
   `reports`.
 - The tag is self-declared and not a security boundary: any client can send
-  any tag or take over. It gates these seven write tools only.
+  any tag or take over. It gates these seven write tools only, and only
+  they take `writer` and `takeover`: every other tool refuses them as
+  unknown arguments (`unknown argument(s): writer`) and is called without
+  them.
   `report_statistics_write` and `report_statistics_sync` write the
-  statistics beside the document and ignore it, as do `commit`, `export`
-  and the review commands; guard `commit` with `if_revision`. These change
-  a held template's document without the tag too: `openqa_overview` with
-  `export` writes its rows into it, `checkout` with `discard_authored`
-  replaces it with the server's copy and leaves the hold in place, and
-  `load_template` or `regenerate` with `discard_authored` drops the edits
-  along with the hold. `report_artifact_put` uploads a file beside the
-  document and ignores the tag.
+  statistics beside the document whoever holds it, and `commit`, `export`
+  and the review commands run on a held template as on any other; guard
+  `commit` with `if_revision`. These change a held template's document
+  whoever holds it: `openqa_overview` with `export` writes its rows into
+  it, `checkout` with `discard_authored` replaces it with the server's copy
+  and leaves the hold in place, and `load_template` with
+  `discard_authored`, or `regenerate` with it once it has reloaded, drops
+  the edits along with the hold. `report_artifact_put` uploads a file
+  beside the document whoever holds it.
 
 ### Quoting the command log
 

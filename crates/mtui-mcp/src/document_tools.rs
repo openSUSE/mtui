@@ -37,7 +37,7 @@ use crate::slim::{cap_output, cap_saved_output};
 use crate::tool_args::{TEMPLATE_NOTE, opt_str, refuse, reject_unknown_for, schema, template_prop};
 use crate::tools::ToolDescriptor;
 use crate::transfer_tools::resolve_rrid;
-use crate::writers::Claim;
+use crate::writers::{Claim, tag_schema};
 
 const DOCUMENT_NOTE: &str =
     "Needs a loaded report document; without one it refuses (run load_template or regenerate).";
@@ -91,17 +91,15 @@ fn if_revision_prop() -> Value {
 }
 
 fn writer_prop() -> Value {
-    json!({
-        "type": "string",
-        "description": "Tag naming this client as the template's writer, 1 to 64 ASCII letters, digits or `._:@-`: from then on a write with another tag, or none, is refused.",
-    })
+    tag_schema(
+        "Tag naming this client as the template's writer, 1 to 64 ASCII letters, digits or `._:@-`: from then on a write with another tag, or none, is refused.",
+    )
 }
 
 fn takeover_prop() -> Value {
-    json!({
-        "type": "string",
-        "description": "With `writer`: the holder's tag to replace; refused when a third writer holds the template, ignored when nobody does.",
-    })
+    tag_schema(
+        "With `writer`: the holder's tag to replace; refused when a third writer holds the template, ignored when nobody does.",
+    )
 }
 
 fn access_refusal(access: ReportAccess, rrid: &str) -> McpCommandError {

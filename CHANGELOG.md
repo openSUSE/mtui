@@ -65,9 +65,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   template keeps it) and shows as `writer` in `session_info`'s `reports`
   rows. The tag is
   self-declared, not a security boundary, and nothing changes until a client
-  sends one. **MCP schema note:** the seven tools gain the optional string
-  properties `writer` and `takeover`, and the `session_info` description
-  names the new row key.
+  sends one. No other tool takes the two: `report_statistics_write`,
+  `report_statistics_sync`, `commit` and `export` among them refuse a
+  `writer` as an unknown argument. **MCP schema note:** the seven tools gain
+  the optional string properties `writer` and `takeover`, each with
+  `minLength` 1, `maxLength` 64 and a `pattern` for the allowed characters,
+  and the `session_info` description names the new row key.
 - MCP: `session_info` adds `reports`, one row per loaded template with its
   `rrid`, its report document's current `revision` (`null` without a
   document), `dirty` and `busy`, so a client can see that its read is stale
