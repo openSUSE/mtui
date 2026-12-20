@@ -5,7 +5,7 @@ use std::fmt;
 
 use mtui_types::report_document::check::{Finding, FindingSeverity, check};
 use mtui_types::report_document::{ReportDocument, Verdict};
-use mtui_types::sanitize::sanitize_external;
+use mtui_types::sanitize::{one_line, sanitize_external};
 use mtui_types::{RequestReviewID, Workflow};
 use thiserror::Error;
 
@@ -172,7 +172,7 @@ impl fmt::Display for Named<'_> {
             .take(MAX_NAMED)
             .map(|x| format!("{} {}", x.code, x.pointer))
             .collect();
-        let line = sanitize_external(&named.join(", "), Some(MAX_CAUSE)).replace(['\n', '\t'], " ");
+        let line = one_line(&named.join(", "), Some(MAX_CAUSE));
         f.write_str(&line)?;
         match self.0.len().saturating_sub(MAX_NAMED) {
             0 => Ok(()),
@@ -250,6 +250,7 @@ pub async fn verdict_gate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mtui_types::sanitize::TRUNCATION_MARK;
 
     const ID: &str = "SUSE:Maintenance:1:56789";
 
@@ -273,6 +274,27 @@ mod tests {
             pointer: pointer.to_owned(),
             message: "absent".to_owned(),
         }
+    }
+
+    /// Mutation caught: U+2028 and U+2029 kept in a named pointer.
+    #[test]
+    fn named_findings_are_one_line() {
+        assert_eq!(
+            Named(&unanswered(&["/a\u{2028}b\u{2029}c\nd\te", "/f"])).to_string(),
+            "unanswered /a b c d e, unanswered /f"
+        );
+    }
+
+    /// Mutations caught: the limit dropped, raised or lowered by one.
+    #[test]
+    fn named_findings_are_cut_at_max_cause() {
+        let fill = "x".repeat(MAX_CAUSE - "unanswered ".len());
+        let named = |pointer: &str| Named(&unanswered(&[pointer])).to_string();
+        assert_eq!(named(&fill), format!("unanswered {fill}"));
+        assert_eq!(
+            named(&format!("{fill}x")),
+            format!("unanswered {fill}{TRUNCATION_MARK}")
+        );
     }
 
     /// The refusals are a user-facing contract shared by both backends: pin
