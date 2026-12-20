@@ -1588,6 +1588,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- MCP: `report_statistics_write` refuses a value with no part to store and
+  none dropped, such as `{}` or `{"time": {}}`, with a text that says it is
+  empty. The refusal ended in `fits: []`, which gave no reason. A value whose parts were all dropped is
+  refused with their list as before (#1206). **MCP note:** no schema change.
 - A Unicode line or paragraph separator (U+2028, U+2029) in server text that
   mtui logs with its line breaks written as `\n`, such as the reason TeReGen
   refused a regeneration, is now written as `\u{2028}` or `\u{2029}`: a log

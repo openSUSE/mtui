@@ -2060,6 +2060,9 @@ async fn report_statistics_write(
         )
         .collect();
     if written == Statistics::default() {
+        if dropped.is_empty() {
+            return Err(refuse("`statistics` is empty: nothing in it holds a value"));
+        }
         return Err(refuse(format!(
             "nothing in `statistics` fits: {}",
             one_line(&Value::from(dropped).to_string(), Some(MESSAGE_LIMIT))
