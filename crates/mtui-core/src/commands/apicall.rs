@@ -15,12 +15,12 @@ use mtui_datasources::teregen::{Decision, TeregenAuth, TeregenV2, verdict_gate};
 use mtui_datasources::{Gitea, GiteaError, Osc, TeReGen, TeReGenError};
 use mtui_types::{RequestReviewID, UpdateSource};
 
-use crate::command::{Command, Scope};
+use crate::command::{Command, OneTemplate, Scope};
 use crate::commands::commit::{ReviewAction, prepare_reviewer};
 use crate::commands::open_groups;
 use crate::commands::support::{
-    if_revision_arg, one_line, print_revision, require_update, revision_gate,
-    single_revision_scope, template_completion, uncommitted_report_guard,
+    if_revision_arg, one_line, print_revision, require_update, revision_gate, revision_pin,
+    template_completion, uncommitted_report_guard,
 };
 use crate::display::sanitize_external;
 use crate::error::{CommandError, CommandResult};
@@ -544,8 +544,8 @@ impl Command for Reject {
     fn scope(&self) -> Scope {
         Scope::Explicit
     }
-    fn invocation_scope(&self, args: &ArgMatches) -> Result<Scope, CommandError> {
-        single_revision_scope(args, self.scope())
+    fn one_template(&self, args: &ArgMatches) -> Option<OneTemplate> {
+        revision_pin(args)
     }
     fn configure(&self, cmd: clap::Command) -> clap::Command {
         add_common_args(cmd)

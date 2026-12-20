@@ -15,7 +15,7 @@ use mtui_types::report_document::{ReportDocument, Req, policy};
 use mtui_types::sanitize::sanitize_log;
 use mtui_types::{RequestReviewID, Workflow};
 
-use crate::command::{Command, Scope};
+use crate::command::{Command, OneTemplate, Scope};
 use crate::commands::apicall::{
     approve_content_check, gitea_client_and_http, is_gitea_workflow, obs_failure, osc_client,
     require_committed_report, require_gitea_verdict_checked, slow_answer_note, teregen_reader,
@@ -25,7 +25,7 @@ use crate::commands::commit::{RecordError, ReviewAction, prepare_reviewer, recor
 use crate::commands::open_groups;
 use crate::commands::support::{
     CompletionFlags, completion_flags, if_revision_arg, one_line, print_revision, require_document,
-    require_update, revision_gate, single_revision_scope, template_completion,
+    require_update, revision_gate, revision_pin, template_completion,
 };
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
@@ -94,8 +94,8 @@ impl Command for Approve {
         Scope::Explicit
     }
 
-    fn invocation_scope(&self, args: &ArgMatches) -> Result<Scope, CommandError> {
-        single_revision_scope(args, self.scope())
+    fn one_template(&self, args: &ArgMatches) -> Option<OneTemplate> {
+        revision_pin(args)
     }
 
     fn configure(&self, cmd: clap::Command) -> clap::Command {
@@ -1036,6 +1036,25 @@ mod tests {
         assert!(msg.contains("request_review"), "says what to do: {msg}");
         // Nothing was asked of Slack: the marker check short-circuits.
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Mutation caught: the revision gate after the Slack gate.
+    #[tokio::test]
+    async fn a_stale_revision_is_refused_before_slack_is_asked() {
+        let server = wiremock::MockServer::start().await;
+        let rrid = "SUSE:Maintenance:1:1";
+        let (mut session, _buf) = gated_session(&server, rrid, Some(("C1", "1.0")));
+        session.metadata_mut().base_mut().document =
+            Some(crate::commands::testkit::teregen::minimal_document(rrid));
+
+        let args = matches(&Approve, &["--if-revision", "r000000000000"]);
+        let err = Approve.call(&mut session, &args).await.unwrap_err();
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(
+            err.to_string()
+                .starts_with("the report changed since you read it (revision r000000000000,"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

@@ -21,12 +21,12 @@ use mtui_testreport::SlackReviewMarker;
 use mtui_types::report_document::SlackRef;
 use tokio_util::sync::CancellationToken;
 
-use crate::command::{Command, Scope};
+use crate::command::{Command, OneTemplate, Scope};
 use crate::commands::apicall::teregen_v2_writer;
 use crate::commands::commit::{RecordError, record_onto_document};
 use crate::commands::support::{
-    if_revision_arg, print_revision, require_document, require_update, revision_gate,
-    single_revision_scope, stale_hash_gate, template_completion,
+    if_revision_arg, print_revision, require_document, require_update, revision_gate, revision_pin,
+    stale_hash_gate, template_completion,
 };
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
@@ -285,8 +285,8 @@ impl Command for RequestReview {
         Scope::Explicit
     }
 
-    fn invocation_scope(&self, args: &ArgMatches) -> Result<Scope, CommandError> {
-        single_revision_scope(args, self.scope())
+    fn one_template(&self, args: &ArgMatches) -> Option<OneTemplate> {
+        revision_pin(args)
     }
 
     fn configure(&self, cmd: clap::Command) -> clap::Command {

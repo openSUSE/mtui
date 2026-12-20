@@ -35,7 +35,7 @@ impl Command for ShowLog {
     }
 
     fn one_template(&self, args: &ArgMatches) -> Option<OneTemplate> {
-        timing_flag(args).then_some(OneTemplate::Arg("timing"))
+        timing_flag(args).then_some(OneTemplate::Arg("timing", "reports one template"))
     }
 
     /// Opts out of the driver's host-less skip: it reads the *in-memory*

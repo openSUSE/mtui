@@ -429,9 +429,9 @@ fans out**: with several templates loaded and neither parameter set, the call
 is refused rather than guessed at — the error names the loaded RRIDs and the
 `template=` escape hatch, and `all_templates=true` for a call that accepts it
 (not `regenerate`, `report_artifact_put`, `get` or `put`, nor a call with an
-argument that acts on one template: `json=true`, `timing=true`). This is the
-same rule the `report_*` tools use for their own required-with-several-loaded
-`template` parameter (below).
+argument that acts on one template: `json=true`, `timing=true`,
+`if_revision=`). This is the same rule the `report_*` tools use for their own
+required-with-several-loaded `template` parameter (below).
 
 A fanned-out call that fails on one template keeps running on the others and
 reports an aggregate failure at the end.
@@ -541,11 +541,13 @@ wait for every running call on the session to end.
   `check_hosts` with `json=true`, or any tool given `all_templates=false`. A
   plain `check_hosts` fans out instead, one job per template. Pass `template=`
   a loaded RRID, or `all_templates=true` where the refusal names it: it does
-  not for `regenerate`, nor for `check_hosts` with `json=true`, which given
-  `all_templates=true` is refused with `not started: json reports one
-  template; …`. This is not a `session busy` refusal: the same call is refused
-  again until the template is loaded. Foreground calls are not checked. With
-  nothing loaded, a background job still starts
+  not for `regenerate`, nor for `check_hosts` with `json=true` or
+  `request_review` with `if_revision`, which given `all_templates=true` are
+  refused with `not started: json reports one template; …` and `not started:
+  if_revision names one template's document; …`. This is not a `session busy`
+  refusal: the same call is refused again until the template is loaded.
+  Foreground calls are not checked. With nothing loaded, a background job
+  still starts
   and runs on the hosts added with `add_host`, holding the session
   exclusively while it runs.
 - `unload`, `load_template`, `regenerate`, `checkout`, `approve` and `reject`
@@ -2170,11 +2172,16 @@ stale without reading the report again.
   and `reject`, `nothing was posted to Slack or uploaded` from
   `request_review`, `nothing was written` from `export`. A revision names
   one template's document, so with `if_revision` only `template` applies:
-  `all_templates=true` is refused by all five, and with several templates loaded
-  the call needs `template`, whatever the ambiguity error offers besides.
-  A `request_review` started with `background: true` answers with a job id
-  first; the refusal is then that job's failure, seen as `failed` in
-  `job_status`, its text returned by `job_result`.
+  `all_templates=true` is refused by all five (`if_revision names one
+  template's document; drop all_templates and pick one with
+  template=<RRID>`), and with several templates loaded the call needs
+  `template`, the only argument the ambiguity error then offers.
+  A `request_review` started with `background: true` and refused for
+  `all_templates=true`, or for naming no template while several are loaded,
+  is `not started: …` with no job id. A mismatch, or a missing document, is
+  found by the job: the call answers with a job id first, and the refusal is
+  that job's failure, seen as `failed` in `job_status`, its text returned by
+  `job_result`.
 - `export` is a write of the loaded document, not a publish: it uploads
   nothing, and its `if_revision` keeps it from overwriting `testing.install`,
   `testing.openqa` and `people.testers` under another client's edits.

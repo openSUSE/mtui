@@ -14,10 +14,10 @@ use super::commit::document_check_line;
 use super::openqa_overview::{OverviewOpts, OverviewParams, fetch_overview};
 use super::support::{
     OpenqaCtx, add_hosts_arg, if_revision_arg, minimal_report, named_hosts, pending_edits_guard,
-    print_revision, require_document, require_update, revision_gate, select_hosts, selects_hosts,
-    session_http, single_revision_scope, stale_hash_gate, template_completion,
+    print_revision, require_document, require_update, revision_gate, revision_pin, select_hosts,
+    selects_hosts, session_http, stale_hash_gate, template_completion,
 };
-use crate::command::{Command, Scope};
+use crate::command::{Command, OneTemplate, Scope};
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
 
@@ -78,8 +78,8 @@ impl Command for Export {
         Scope::Fanout
     }
 
-    fn invocation_scope(&self, args: &ArgMatches) -> Result<Scope, CommandError> {
-        single_revision_scope(args, self.scope())
+    fn one_template(&self, args: &ArgMatches) -> Option<OneTemplate> {
+        revision_pin(args)
     }
 
     /// Opts out of the driver's host-less skip: every workflow has openQA data to
@@ -590,6 +590,21 @@ mod tests {
             Some("template hash mismatch (stale checkout)".to_owned());
 
         let args = matches(&Export, &[]);
+        let err = Export.call(&mut session, &args).await.unwrap_err();
+        assert!(
+            matches!(&err, CommandError::Other(m) if m.contains("--allow-stale")),
+            "{err:?}"
+        );
+    }
+
+    /// Mutation caught: the revision gate ahead of the stale-hash gate.
+    #[tokio::test]
+    async fn a_stale_hash_outranks_a_stale_revision() {
+        let (mut session, _buf, _dir, _server) = manual_export_fixture(&["h1"]).await;
+        session.metadata_mut().base_mut().stale_hash_warning =
+            Some("template hash mismatch (stale checkout)".to_owned());
+
+        let args = matches(&Export, &["--if-revision", "r000000000000"]);
         let err = Export.call(&mut session, &args).await.unwrap_err();
         assert!(
             matches!(&err, CommandError::Other(m) if m.contains("--allow-stale")),
