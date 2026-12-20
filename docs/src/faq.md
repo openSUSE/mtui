@@ -228,7 +228,8 @@ A report with nothing to install is the other cause. TeReGen serves such a
 minimal report for an update no product composes: it has no install targets
 or products, and no test platform unless it names one. `load_template` says
 so in a `note:` line that names the repositories TeReGen searched, as does
-the `mtui -a`/`-k` startup load. On it `prepare`, `update` and
+the `mtui -a`/`-k` startup load. A repository or reason that holds an `@` is
+shown as `***@` and what follows its last `@`. On it `prepare`, `update` and
 `downgrade` refuse with `<RRID> is a minimal report: no product composes this
 update, so there is nothing to install; <command> ran nothing on any host`.
 `add_host` without `-t` refuses too unless the report names a test platform

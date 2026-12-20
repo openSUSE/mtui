@@ -155,7 +155,7 @@ impl Command for ReviewState {
                      an SLFO update's binaries by the products (product, version, archs) \
                      composing them. A row whose document at the pull request head carries \
                      install.no_targets and no install target also has nothing_to_install \
-                     {reason, searched}",
+                     {reason, searched, searched_omitted?}",
                 ),
         )
     }
@@ -1097,7 +1097,7 @@ mod tests {
                 format!(
                     "composed: SUSE:SLFO:1.2:8: none (minimal report with nothing to install: \
                      TeReGen gave the reason \"{reason}\"; TeReGen searched {})",
-                    searched.join(", ")
+                    searched.join(", ") + ", and 2 more"
                 )
                 .as_str()
             ),
@@ -1110,7 +1110,7 @@ mod tests {
         run(&mut session, &[MINIMAL, "--json"]).await.unwrap();
         assert_eq!(
             json_out(&buf)["rows"][0]["nothing_to_install"],
-            json!({"reason": reason, "searched": searched})
+            json!({"reason": reason, "searched": searched, "searched_omitted": 2})
         );
     }
 

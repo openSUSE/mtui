@@ -623,7 +623,7 @@ pub async fn read_update(
                         out.workflow = Field::Known(Workflow::Gitea);
                         note_arches(&mut out, &doc);
                         out.composition = Composition::of(&doc);
-                        out.nothing_to_install = NothingToInstall::beside(&doc, &out.composition);
+                        out.nothing_to_install = NothingToInstall::beside(&doc);
                         match pull_of(&doc, &rrid) {
                             Ok(api) => {
                                 let pulls = read_pulls(ctx, &api, groups).await;

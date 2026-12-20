@@ -584,7 +584,7 @@ expression: pretty
         },
         "json": {
           "default": false,
-          "description": "print one JSON object {rrid, embargoed, embargoed_reason, metadata: [{label, value}]} for one template: with --json the command never fans out, so --all-templates is refused and, with several templates loaded, -T picks one. The first metadata row is Composed, the products composing a loaded SLFO update's binaries; when it reads none, the object also has nothing_to_install {reason, searched}, the report's install.no_targets",
+          "description": "print one JSON object {rrid, embargoed, embargoed_reason, metadata: [{label, value}]} for one template: with --json the command never fans out, so --all-templates is refused and, with several templates loaded, -T picks one. The first metadata row is Composed, the products composing a loaded SLFO update's binaries; when it reads none, the object also has nothing_to_install {reason, searched, searched_omitted?}, the report's install.no_targets",
           "type": "boolean"
         },
         "template": {
@@ -1495,7 +1495,7 @@ expression: pretty
         },
         "json": {
           "default": false,
-          "description": "print {\"rows\": [...], \"failed\": [...], \"notes\": [...]} instead of the table; still fails when a lookup failed. Each row's composition groups an SLFO update's binaries by the products (product, version, archs) composing them. A row whose document at the pull request head carries install.no_targets and no install target also has nothing_to_install {reason, searched}",
+          "description": "print {\"rows\": [...], \"failed\": [...], \"notes\": [...]} instead of the table; still fails when a lookup failed. Each row's composition groups an SLFO update's binaries by the products (product, version, archs) composing them. A row whose document at the pull request head carries install.no_targets and no install target also has nothing_to_install {reason, searched, searched_omitted?}",
           "type": "boolean"
         },
         "mine": {
@@ -2056,7 +2056,7 @@ expression: pretty
         },
         "live": {
           "default": false,
-          "description": "check each shown row against its live review gate, as review_state reads it, dropping given verdicts from the unassigned and --mine views, and list the open pull requests of [gitea] pulls_repo and of [gitea] kernel_pulls_repo that are not in TeReGen's testing list. Each row gains a composed cell, the products composing an SLFO update's binaries as review_state summarises them; a row whose document at the pull request head carries install.no_targets and no install target reads none there and, with --json, has nothing_to_install {reason} in its live.review (review_state adds searched)",
+          "description": "check each shown row against its live review gate, as review_state reads it, dropping given verdicts from the unassigned and --mine views, and list the open pull requests of [gitea] pulls_repo and of [gitea] kernel_pulls_repo that are not in TeReGen's testing list. Each row gains a composed cell, the products composing an SLFO update's binaries as review_state summarises them; a row whose document at the pull request head carries install.no_targets and no install target reads none there and, with --json, has nothing_to_install {reason} in its live.review (review_state adds searched and searched_omitted)",
           "type": "boolean"
         },
         "mine": {

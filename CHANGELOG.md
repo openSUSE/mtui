@@ -83,10 +83,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   "<reason>"` for another reason, in place of `no install targets in the
   document`; `review_state` and `list_metadata` add `; TeReGen searched
   <repositories>` inside the brackets when any is named. `--json` gains the key
-  `nothing_to_install: {"reason", "searched"}` for such a report only: on
+  `nothing_to_install: {"reason", "searched", "searched_omitted"?}` for such
+  a report only (at most ten repositories, then the count of the rest): on
   the row in `review_state`, at the top level in `list_metadata`, and under
-  the row's `live.review` in `updates --live`, there without `searched`; no
-  `status` value changes. Rows of minimal reports alone get no `note:` about
+  the row's `live.review` in `updates --live`, there with `reason` alone; no
+  `status` value changes. A reason or repository that holds an `@` shows only
+  `***@` and what follows its last `@`, here and in the notes and errors of
+  other commands, so no URL userinfo is shown there; a mail address, or an `@`
+  in a URL's path, hides the text before it too. The `report_*` tools still
+  return the document as it is. Rows of minimal reports alone get no `note:` about
   binaries no product composes. A document that is not at the pull request
   head, or a template loaded stale, stays `unknown` and gets no key. **MCP
   schema note:** the descriptions of `review_state`'s and `list_metadata`'s

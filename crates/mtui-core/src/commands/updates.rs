@@ -204,7 +204,7 @@ impl Command for Updates {
                      head carries install.no_targets and no install target reads none there \
                      and, with --json, has \
                      nothing_to_install {reason} in its live.review (review_state adds \
-                     searched)",
+                     searched and searched_omitted)",
                 ),
         )
         .group(

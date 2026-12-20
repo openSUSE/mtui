@@ -540,6 +540,7 @@ fn with_live(entry: Entry) -> Value {
     for (object, list) in [
         ("composition", "groups"),
         ("nothing_to_install", "searched"),
+        ("nothing_to_install", "searched_omitted"),
     ] {
         if let Some(object) = live
             .pointer_mut(&format!("/review/{object}"))

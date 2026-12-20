@@ -85,7 +85,7 @@ pub(crate) const CALL_BINARIES: usize = 40;
 /// Groups, and media, one answer lists.
 const MAX_LISTED: usize = 10;
 
-fn is_zero(n: &usize) -> bool {
+pub(crate) fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
