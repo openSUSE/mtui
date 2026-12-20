@@ -785,7 +785,8 @@ prompt at the REPL never blocks waiting for input:
   restores the saved document (still uncommitted; `commit` uploads it) or
   `discard_authored=true` deletes it. Meanwhile every `report_*` write, the
   REPL `edit`, `export`, `openqa_overview --export` and a `reviewer` record
-  are refused, and `regenerate` refuses the RRID unless `discard_authored`.
+  are refused, `request_review` is refused before anything is posted to
+  Slack, and `regenerate` refuses the RRID unless `discard_authored`.
   The REPL's `mtui -a/-k` startup load prints the same notice as
   `load_template`. Edits made on a
   server copy that has changed since (another ETag, or none) are never
