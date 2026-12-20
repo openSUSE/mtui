@@ -373,6 +373,42 @@ mod tests {
         );
     }
 
+    /// In the returned error and in each connect log line that carries it.
+    #[tokio::test(start_paused = true)]
+    async fn a_vanished_product_file_shows_a_hostile_file_name_as_one_bounded_line() {
+        use mtui_types::fixtures::hostile_field;
+        let gone = format!("{}.prod", hostile_field("SLES").repeat(4));
+        let mut conn = MockConnection::new("h1")
+            .with_listing("/etc/products.d", ["SLES.prod", gone.as_str()])
+            .with_link("/etc/products.d/baseproduct", "SLES.prod")
+            .with_file(
+                "/etc/products.d/SLES.prod",
+                b"<product><name>SLES</name></product>".to_vec(),
+            );
+
+        let name = format!("SLES h9: ok {}", "x".repeat(90));
+        let shown = format!(
+            "sftp path not found on h1: /etc/products.d/{name}{name}SLES h9: ok {}…[truncated]",
+            "x".repeat(68)
+        );
+        let events = crate::target::test_support::capture_events(async {
+            let err = crate::target::parse_with_retries(&mut conn, "h1")
+                .await
+                .expect_err("no file");
+            assert_eq!(err.to_string(), shown);
+        })
+        .await;
+
+        let logged: Vec<&str> = events
+            .lines()
+            .filter(|l| l.contains("connect: system parse failed"))
+            .collect();
+        assert_eq!(logged.len(), 4, "{events}");
+        for line in logged {
+            assert!(line.contains(&format!(" error={shown} ")), "{line}");
+        }
+    }
+
     #[tokio::test]
     async fn parse_system_opens_single_sftp_session() {
         // Handshake-count oracle: a host with a base + 2 addons

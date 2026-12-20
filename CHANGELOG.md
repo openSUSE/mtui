@@ -1481,7 +1481,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `baseproduct` link included. A line break or terminal escape in the host's
   product file or link could add a line to that output or drive the terminal;
   each field is cut at 80 characters, which `check_hosts` now applies to an
-  unknown product's name too. Ordinary names print as before (#1156).
+  unknown product's name too. Ordinary names print as before. The error for a
+  product file that does not parse, or that is listed and cannot be found, is
+  one clean line as well, with the file's text or path it quotes cut at 300
+  characters; `reload_products` and the connect warning print it (#1156).
 - A host's product name and version are shown as one clean line in `update`,
   `prepare` and `downgrade` errors, in `set_repo`'s per-host result and in the
   reason a connected host is unusable: a line break or terminal escape in the

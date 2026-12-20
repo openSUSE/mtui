@@ -5,7 +5,7 @@
 //! `#[non_exhaustive]` and deliberately standalone, like `mtui-datasources`'s enums,
 //! rather than folded into `mtui-types::Error` via `#[from]`.
 
-use mtui_types::sanitize::{QUOTE_LIMIT, one_line};
+use mtui_types::sanitize::{MESSAGE_LIMIT, QUOTE_LIMIT, one_line};
 use thiserror::Error;
 
 /// Convenience alias for `Result<T, `[`HostError`]`>`.
@@ -104,7 +104,7 @@ pub enum HostError {
     /// Distinct from [`Sftp`](Self::Sftp)/[`Transport`](Self::Transport) because a
     /// timed-out exclusive create may have landed server-side: the lock protocol matches
     /// on this variant to re-read and adopt the file.
-    #[error("sftp request timed out on {host}: {path}")]
+    #[error("sftp request timed out on {host}: {}", one_line(.path, Some(MESSAGE_LIMIT)))]
     SftpTimeout {
         /// The host the request timed out against.
         host: String,
@@ -119,7 +119,7 @@ pub enum HostError {
     /// parser branches on "not found": no `/etc/products.d` means "not a SUSE
     /// host", no `/etc/os-release` means "fall back to RHEL", and a missing
     /// product file behind `baseproduct` means "dangling symlink".
-    #[error("sftp path not found on {host}: {path}")]
+    #[error("sftp path not found on {host}: {}", one_line(.path, Some(MESSAGE_LIMIT)))]
     SftpNotFound {
         /// The host the error occurred on.
         host: String,
@@ -418,6 +418,27 @@ mod tests {
                 format!("Missing {name} for {shown}")
             );
         }
+    }
+
+    #[test]
+    fn an_sftp_path_error_shows_a_hostile_path_as_one_bounded_line() {
+        let (host, path) = (
+            "h1".to_owned(),
+            format!("/d/a\u{1b}[2J\nh9: ok{}", "x".repeat(400)),
+        );
+        let shown = format!("/d/a h9: ok{}…[truncated]", "x".repeat(289));
+        assert_eq!(
+            HostError::SftpNotFound {
+                host: host.clone(),
+                path: path.clone()
+            }
+            .to_string(),
+            format!("sftp path not found on h1: {shown}")
+        );
+        assert_eq!(
+            HostError::SftpTimeout { host, path }.to_string(),
+            format!("sftp request timed out on h1: {shown}")
+        );
     }
 
     #[test]

@@ -117,7 +117,6 @@ mod tests {
     fn host(product: SystemProduct, packages: Vec<Package>) -> ManualHost {
         ManualHost {
             hostname: "h1".into(),
-            system: product.to_string(),
             product,
             packages,
             hostlog: HostLog::new(),

@@ -18,6 +18,8 @@ use thiserror::Error;
 use crate::sanitize::{QUOTE_LIMIT, one_line};
 
 /// One product field as read from a host, as one printable, bounded line.
+/// A stripped character leaves no mark, so a field that differs from a known
+/// value only by one reads like that value in a message that rejects it.
 fn field(text: &str) -> String {
     one_line(text, Some(QUOTE_LIMIT))
 }
@@ -187,7 +189,7 @@ impl std::fmt::Display for System {
         write!(
             f,
             "{}{}-{}-{}",
-            field(&self.base.name).to_lowercase(),
+            field(&self.base.name.to_lowercase()),
             modules,
             field(&self.base.version),
             field(&self.base.arch)
@@ -256,6 +258,26 @@ mod tests {
         assert_eq!(sys("openSUSE", "15.5").get_release().unwrap(), "15");
         assert_eq!(sys("sle-studioonsite", "1").get_release().unwrap(), "11");
         assert_eq!(sys("SL-Micro", "6.0").get_release().unwrap(), "slmicro");
+    }
+
+    /// Mutation caught: matching or slicing the cleaned field.
+    #[test]
+    fn release_reads_the_fields_as_parsed() {
+        assert_eq!(
+            sys("SLES", "\u{200b}15").get_release().unwrap(),
+            "\u{200b}1"
+        );
+        let err = sys("SLES\u{200b}", "15.5").get_release().unwrap_err();
+        assert_eq!(err.name, "SLES\u{200b}");
+    }
+
+    #[test]
+    fn display_cuts_a_name_that_grows_in_lowercase_at_the_limit() {
+        // U+0130 lowercases to two characters.
+        assert_eq!(
+            sys(&"\u{130}".repeat(80), "15.5").to_string(),
+            format!("{}…[truncated]-15.5-x86_64", "i\u{307}".repeat(40))
+        );
     }
 
     #[test]

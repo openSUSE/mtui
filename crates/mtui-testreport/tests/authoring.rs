@@ -50,7 +50,6 @@ fn host_for(document: &ReportDocument) -> ManualHost {
     pkg.set_after(Some("1-2")).unwrap();
     ManualHost {
         hostname: "authoring-test-host".to_owned(),
-        system: product.to_string(),
         product,
         packages: vec![pkg],
         hostlog: HostLog::new(),
@@ -163,7 +162,6 @@ fn an_unmatched_hosts_hostile_product_is_logged_as_one_bounded_line() {
     let shown = mtui_types::fixtures::hostile_field_shown("SLES");
     let host = ManualHost {
         hostname: "h1".to_owned(),
-        system: String::new(),
         product: SystemProduct::new(&hostile, &hostile, &hostile),
         packages: Vec::new(),
         hostlog: HostLog::new(),
