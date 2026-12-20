@@ -10,6 +10,26 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `approve` and `reject` record when the decision was made, as
+  `statistics.time.timeline.decided_at` of the report (UTC, to the second),
+  once OBS or Gitea has accepted it and while TeReGen serves the section.
+  The latest accepted decision wins: a `decided_at` TeReGen's copy holds is
+  replaced. Only a `decided_at` the client wrote with
+  `report_statistics_write` in this session is kept, sent or not, until the
+  template is reloaded, and nothing is stamped then. The stamp is one more
+  upload, of TeReGen's current copy with only that value set, and never
+  fails the decision: stored, it prints nothing; not stored (schema drift, a
+  refused upload) it prints `note: decided_at <time> was not recorded in the
+  report's statistics: <cause>` after the usual lines. Given up after 15
+  seconds without an answer or on a cancel during it, or failed in a way
+  that does not show the upload was refused (an unexpected status, an answer
+  that cannot be read, a connection error), the line reads `may not have
+  been recorded` and ends `; if the next commit of this template is refused
+  as changed, reload it`, as an upload already sent is not recalled. The 15
+  seconds are per template under `--all-templates`. The document's
+  `revision` is unchanged by it. **MCP schema note:** no parameter changes;
+  the `approve` and `reject` tool descriptions name the upload and the
+  `note:` line.
 - MCP: `report_statistics_read` returns the parts mtui reads of the report's
   `statistics` section as `commit` would send it now:
   `report_statistics_write`'s parts laid over what mtui measured, laid over

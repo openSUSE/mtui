@@ -2933,6 +2933,52 @@ written is finished. An MCP client that cancels the call gets no reply to it,
 so `"cancelled": true` with the results so far is seen only when the call
 ended as the cancel landed. Refused when no report is loaded.
 
+### `decided_at`, stamped by `approve` and `reject`
+
+Once the backend has accepted an approval or a rejection, `approve` and
+`reject` record the time as `statistics.time.timeline.decided_at`, in UTC to
+the second (`2026-12-19T10:00:00Z`). A refused, failed or cancelled decision
+is not stamped.
+
+- **The latest accepted decision wins:** the stamp replaces a `decided_at`
+  TeReGen's copy holds, so a rejection followed by an approval, or a second
+  group's approval on OBS, leaves the later time.
+- **Only this session's client value outranks it:** nothing is stamped, and
+  nothing sent, once a `decided_at` was written with
+  `report_statistics_write` in this session, whether `commit` or
+  `report_statistics_sync` has sent it or not; the client's value stands
+  until the template is reloaded. A value written in another session, or
+  before a reload, is replaced like any other.
+- **What is sent:** one more upload, as `report_statistics_sync` makes it:
+  TeReGen's current copy with only `decided_at` set, under that copy's
+  `ETag`; the other keys of its `timeline`, modelled or not, go back as they
+  came. Uncommitted edits and statistics not yet sent stay in the session.
+  With `all_templates` each template is stamped after its own decision.
+- **Best effort:** the decision is already posted, so the stamp never fails
+  the call. A stamp that is stored prints nothing. One that is not (schema
+  drift, a refused upload, a cancel that landed before the stamp started)
+  prints one last line, `note: decided_at <time> was not recorded in the
+  report's statistics: <cause>`, with the time to write by hand. While the
+  section is not served nothing is sent and nothing printed.
+- **Given up, not recalled:** the stamp is given up after 15 seconds without
+  an answer, or when a cancel lands during it, and it can fail in a way that
+  does not show the upload was refused: an unexpected status, an answer that
+  cannot be read, a connection error. An upload already sent may still be
+  stored, so the line then reads `note: decided_at <time> may not have been
+  recorded in the report's statistics: <cause>; if the next commit of this
+  template is refused as changed, reload it`: if it was stored, the session
+  still holds the older `ETag`. A reload drops statistics written with
+  `report_statistics_write` and not yet sent (`report_statistics_sync` still
+  sends them first, as it reads TeReGen's copy itself), and with uncommitted
+  edits it needs `discard_authored`. The 15
+  seconds are per template, so with `all_templates` a TeReGen that does not
+  answer delays each later template's decision by that long. An MCP client
+  that cancels its own call gets no reply, so it sees neither line; the REPL
+  and a job stopped with `job_cancel` do.
+- **`revision`:** unchanged by the stamp, as statistics are not part of the
+  document it names; the `document revision:` line `if_revision` printed
+  before the post still holds.
+
 ## Published report tools
 
 Four hand-written read-only tools read TeReGen's published copy of a report,

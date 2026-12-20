@@ -1142,7 +1142,7 @@ Options:
 
 ## `reject`
 
-Rejects a review request.
+Rejects a review request. Once accepted, tries to store the time as the report's decided_at, replacing one already stored; a failed or uncertain upload adds a last `note:` line.
 
 ```text
 Usage: reject [OPTIONS] --reason <reason>
@@ -1194,7 +1194,7 @@ Options:
 
 ## `approve`
 
-Approves the loaded update, dispatching to OSC or Gitea like the other backend-API commands.
+Approves the loaded update, dispatching to OSC or Gitea like the other backend-API commands. Once accepted, tries to store the time as the report's decided_at, replacing one already stored; a failed or uncertain upload adds a last `note:` line.
 
 ```text
 Usage: approve [OPTIONS]

@@ -24,6 +24,7 @@ use crate::commands::apicall::{
 use crate::commands::commit::{
     RecordError, ReviewAction, has_artifacts, prepare_reviewer, record_onto_document,
 };
+use crate::commands::decided_at;
 use crate::commands::open_groups;
 use crate::commands::support::{
     CompletionFlags, completion_flags, if_revision_arg, one_line, print_revision, require_document,
@@ -64,7 +65,7 @@ enum Backend {
 /// checks) run before that upload, so an approval they refuse publishes
 /// nothing; the verdict check cannot, as it reads the uploaded document, and
 /// on Gitea the LGTM is refused if the PR head moves during the upload.
-/// Without `-r` nothing is uploaded: on OBS and Gitea alike (not on a PI) a
+/// Without `-r` nothing is uploaded before the approval: on OBS and Gitea alike (not on a PI) a
 /// report with uncommitted edits is refused with a `commit` hint, because the
 /// verdict gate reads the server's copy. On the Gitea path a checkout-hash mismatch prompts
 /// for confirmation in the REPL (default no) and refuses non-interactively
@@ -78,6 +79,8 @@ enum Backend {
 /// With `--if-revision`, refuses before anything is uploaded or posted unless
 /// the loaded document still has that revision, and prints the revision the
 /// records left before the approval is posted.
+/// An accepted approval is stamped on the report, best effort
+/// (`decided_at::stamp`).
 pub struct Approve;
 
 #[async_trait]
@@ -88,7 +91,7 @@ impl Command for Approve {
 
     fn about(&self) -> Option<&'static str> {
         Some(
-            "Approves the loaded update, dispatching to OSC or Gitea like the other backend-API commands.",
+            "Approves the loaded update, dispatching to OSC or Gitea like the other backend-API commands. Once accepted, tries to store the time as the report's decided_at, replacing one already stored; a failed or uncertain upload adds a last `note:` line.",
         )
     }
 
@@ -245,7 +248,7 @@ impl Command for Approve {
         }
         let content_check = recorded?;
 
-        let lines = match backend {
+        let (decided, lines) = match backend {
             Backend::Gitea(gitea, head) => {
                 require_gitea_verdict_checked(session, &rrid, Decision::Approve, content_check)
                     .await?;
@@ -262,7 +265,7 @@ impl Command for Approve {
                     };
                     CommandError::Other(format!("gitea approve failed: {e}{hint}"))
                 })?;
-                vec![format!("approved {rrid}")]
+                (decided_at::now(), vec![format!("approved {rrid}")])
             }
             Backend::Obs(osc) => {
                 tracing::info!("Approving request {}", rrid.review_id);
@@ -270,6 +273,7 @@ impl Command for Approve {
                     .approve(&groups, content_check)
                     .await
                     .map_err(|e| obs_failure("approve", e))?;
+                let decided = decided_at::now();
                 // The approval has happened: a failed read must not turn it into a failure.
                 let mut lines: Vec<String> =
                     slow_answer_note(change, "accept").into_iter().collect();
@@ -287,13 +291,14 @@ impl Command for Approve {
                         one_line(&cause, Some(500))
                     )]
                 }));
-                lines
+                (decided, lines)
             }
         };
 
         for line in lines {
             session.display.println(&line);
         }
+        decided_at::stamp(session, decided).await;
         Ok(())
     }
 }

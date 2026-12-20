@@ -17,6 +17,7 @@ use mtui_types::{RequestReviewID, UpdateSource};
 
 use crate::command::{Command, OneTemplate, Scope};
 use crate::commands::commit::{ReviewAction, prepare_reviewer};
+use crate::commands::decided_at;
 use crate::commands::open_groups;
 use crate::commands::support::{
     if_revision_arg, one_line, print_revision, require_update, revision_gate, revision_pin,
@@ -525,11 +526,13 @@ enum Backend {
 /// `--reviewer NAME` records the reviewer on the report document and uploads it
 /// with the artifacts *before* the rejection, as `approve -r` does; a template
 /// that loaded with a stale Gitea hash is refused unless `--allow-stale`. Without it
-/// nothing is uploaded: on OBS and Gitea alike (not on a PI) a report with
+/// nothing is uploaded before the rejection: on OBS and Gitea alike (not on a PI) a report with
 /// uncommitted edits is refused with a `commit` hint, because the verdict gate
 /// reads the server's copy. With `--if-revision`, refuses before anything is
 /// uploaded or posted unless the loaded document still has that revision, and
 /// prints the revision the record left before the rejection is posted.
+/// An accepted rejection is stamped on the report, best effort
+/// (`decided_at::stamp`).
 pub struct Reject;
 
 #[async_trait]
@@ -539,7 +542,9 @@ impl Command for Reject {
     }
 
     fn about(&self) -> Option<&'static str> {
-        Some("Rejects a review request.")
+        Some(
+            "Rejects a review request. Once accepted, tries to store the time as the report's decided_at, replacing one already stored; a failed or uncertain upload adds a last `note:` line.",
+        )
     }
     fn scope(&self) -> Scope {
         Scope::Explicit
@@ -677,7 +682,9 @@ impl Command for Reject {
                 }
             }
         }
+        let decided = decided_at::now();
         session.display.println(&format!("rejected {rrid}"));
+        decided_at::stamp(session, decided).await;
         Ok(())
     }
 }
