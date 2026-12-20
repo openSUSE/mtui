@@ -2973,3 +2973,180 @@ async fn hostile_product_text_does_not_reach_the_json() {
     let doc: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(doc["rows"][0]["live"]["composed"], json!(HOSTILE_SUMMARY));
 }
+
+/// Row `n` as [`mount_slfo`] mounts it, owed, with `document` (given its pull
+/// request API URL) as its published document.
+async fn mount_slfo_with(server: &MockServer, n: u64, document: impl Fn(&str, &str) -> String) {
+    let rrid = slfo(n);
+    mount_status(server, &rrid).await;
+    let api = format!("{}/api/v1/repos/products/SLFO/pulls/{n}", server.uri());
+    get(
+        server,
+        &format!("/v2/reports/{rrid}"),
+        ResponseTemplate::new(200).set_body_string(document(&rrid, &api)),
+    )
+    .await;
+    let reviews = review("REQUEST_REVIEW");
+    mount_pull_in(
+        server,
+        "products/SLFO",
+        n,
+        "open",
+        reviews,
+        json!([]),
+        HEAD,
+        "slfo-1.2",
+    )
+    .await;
+}
+
+fn minimal_document(rrid: &str, api: &str) -> String {
+    crate::commands::testkit::teregen::minimal_document_json(rrid, api, HEAD)
+}
+
+/// A full and a minimal report side by side: only the minimal row's
+/// `composed` cell says so, and only it has `nothing_to_install`.
+#[tokio::test]
+async fn a_minimal_report_is_named_in_its_composed_cell() {
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(7), slfo_row(8)])).await;
+    mount_slfo(&server, 7, "open", review("REQUEST_REVIEW"), json!([])).await;
+    mount_slfo_with(&server, 8, minimal_document).await;
+
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live"]).await.unwrap();
+    let out = buf.contents();
+    let cells = format!(
+        "owner=- gate=owed since={} created={} template=current composed=",
+        ts(3),
+        ts(1)
+    );
+    assert_eq!(
+        out.lines().skip(3).collect::<Vec<_>>(),
+        [
+            "Update queue (2):".to_owned(),
+            format!(
+                "  prio=93    testing    SLFO         -           SUSE:SLFO:1.2:7 \
+                 assignee=unassigned {cells}n v only"
+            ),
+            format!(
+                "  prio=92    testing    SLFO         -           SUSE:SLFO:1.2:8 \
+                 assignee=unassigned {cells}none (minimal report with nothing to install: no \
+                 product composes this update)"
+            ),
+            format!("note: {}", crate::review::COMPOSED_NOTE),
+        ],
+        "{out}"
+    );
+    let per_row = |n: u64| {
+        let mark = [format!(":{n}"), format!("/{n}")];
+        move |p: &String| {
+            mark.iter()
+                .any(|m| p.ends_with(m) || p.contains(&format!("{m}/")))
+        }
+    };
+    let seen = paths(&server).await;
+    assert_eq!(
+        seen.iter().filter(|p| per_row(7)(p)).count(),
+        seen.iter().filter(|p| per_row(8)(p)).count(),
+        "{seen:?}"
+    );
+
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live", "--json"]).await.unwrap();
+    let doc: Value = serde_json::from_str(&buf.contents()).unwrap();
+    let (full, minimal) = (&doc["rows"][0]["live"], &doc["rows"][1]["live"]);
+    assert_eq!(full["composed"], "n v only");
+    assert_eq!(full["review"].get("nothing_to_install"), None, "{full}");
+    assert_eq!(
+        minimal["composed"],
+        "none (minimal report with nothing to install: no product composes this update)"
+    );
+    // Without `searched`: every row's list would fill the output cap.
+    assert_eq!(
+        minimal["review"]["nothing_to_install"],
+        json!({"reason": "not_composed"})
+    );
+    assert_eq!(
+        minimal["review"]["composition"],
+        json!({"status": "known", "not_composed": {"status": "unknown"}})
+    );
+    assert_eq!(minimal["standing"], full["standing"]);
+    assert_eq!(minimal["template"], "current");
+}
+
+#[tokio::test]
+async fn a_hostile_minimal_report_stays_in_its_bounded_cell() {
+    use crate::commands::testkit::teregen::{hostile_no_targets, hostile_no_targets_cleaned};
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(8)])).await;
+    mount_slfo_with(&server, 8, |rrid, api| {
+        hostile_no_targets(&minimal_document(rrid, api))
+    })
+    .await;
+    let (reason, _) = hostile_no_targets_cleaned();
+    let cell = format!(
+        "none (minimal report with nothing to install: TeReGen gave the reason \"{reason}\")"
+    );
+
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live"]).await.unwrap();
+    let out = buf.contents();
+    // No note either: a minimal report has no binary to hide.
+    assert_eq!(out.lines().count(), 5, "{out:?}");
+    assert!(
+        out.lines()
+            .nth(4)
+            .unwrap()
+            .ends_with(&format!(" composed={cell}")),
+        "{out:?}"
+    );
+
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live", "--json"]).await.unwrap();
+    let doc: Value = serde_json::from_str(&buf.contents()).unwrap();
+    let live = &doc["rows"][0]["live"];
+    assert_eq!(live["composed"], cell.as_str());
+    assert_eq!(
+        live["review"]["nothing_to_install"],
+        json!({"reason": reason})
+    );
+    assert_eq!(doc["notes"], json!([]));
+}
+
+/// A document with `no_targets` and a target is shown by its composition.
+#[tokio::test]
+async fn no_targets_beside_a_target_changes_nothing() {
+    use crate::commands::testkit::teregen::{no_targets_beside_targets, trento_document_json};
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(8)])).await;
+    mount_slfo_with(&server, 8, |rrid, api| {
+        no_targets_beside_targets(&trento_document_json(rrid, api, HEAD))
+    })
+    .await;
+
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live"]).await.unwrap();
+    let out = buf.contents();
+    assert!(
+        out.lines()
+            .nth(4)
+            .unwrap()
+            .ends_with(" composed=SLES-SAP 16.0 only"),
+        "{out:?}"
+    );
+    assert_eq!(
+        out.lines().last(),
+        Some(format!("note: {}", crate::review::COMPOSED_NOTE).as_str()),
+        "{out:?}"
+    );
+
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live", "--json"]).await.unwrap();
+    let doc: Value = serde_json::from_str(&buf.contents()).unwrap();
+    let live = &doc["rows"][0]["live"];
+    assert_eq!(live["composed"], "SLES-SAP 16.0 only");
+    assert_eq!(live["review"].get("nothing_to_install"), None, "{live}");
+    let notes = doc["notes"].as_array().unwrap();
+    assert_eq!(notes.last(), Some(&json!(crate::review::COMPOSED_NOTE)));
+}

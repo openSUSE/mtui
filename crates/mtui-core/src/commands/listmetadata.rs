@@ -7,7 +7,7 @@ use mtui_datasources::qem_dashboard::{Embargo, EmbargoUnknown};
 use mtui_types::RequestReviewID;
 
 use crate::command::{Command, OneTemplate, Scope};
-use crate::commands::support::{json_pin, session_http, unless_cancelled};
+use crate::commands::support::{NothingToInstall, json_pin, session_http, unless_cancelled};
 use crate::error::{CommandError, CommandResult};
 use crate::review::Composition;
 use crate::session::Session;
@@ -49,7 +49,8 @@ impl Command for ListMetadata {
                      [{label, value}]} for one template: with --json the command never fans \
                      out, so --all-templates is refused and, with several templates loaded, \
                      -T picks one. The first metadata row is Composed, the products composing \
-                     a loaded SLFO update's binaries",
+                     a loaded SLFO update's binaries; when it reads none, the object also has \
+                     nothing_to_install {reason, searched}, the report's install.no_targets",
                 ),
         )
     }
@@ -70,18 +71,22 @@ impl Command for ListMetadata {
         };
         let state = embargo.as_ref().map_or("unknown", Embargo::as_str);
         let mut rows = session.metadata().show_yourself_data();
-        rows.insert(0, ("Composed".to_owned(), composed(session)));
+        let (composed, nothing) = composed(session);
+        rows.insert(0, ("Composed".to_owned(), composed));
         if args.get_flag("json") {
             let metadata: Vec<serde_json::Value> = rows
                 .iter()
                 .map(|(label, value)| serde_json::json!({"label": label, "value": value}))
                 .collect();
-            let doc = serde_json::json!({
+            let mut doc = serde_json::json!({
                 "rrid": rrid.as_ref().map(ToString::to_string),
                 "embargoed": state,
                 "embargoed_reason": reason,
                 "metadata": metadata,
             });
+            if let Some(nothing) = nothing {
+                doc["nothing_to_install"] = serde_json::json!(nothing);
+            }
             session.display.println(
                 &serde_json::to_string_pretty(&doc)
                     .expect("serialising a serde_json::Value is infallible"),
@@ -110,8 +115,9 @@ impl Command for ListMetadata {
 /// Said after a known `Composed` value.
 const BUILT_SET_UNKNOWN: &str = "built set unknown: binaries no product composes are not shown";
 
-/// Which products compose the loaded update's binaries, as one line.
-fn composed(session: &Session) -> String {
+/// Which products compose the loaded update's binaries, as one line, and the
+/// `install.no_targets` behind a `none`.
+fn composed(session: &Session) -> (String, Option<NothingToInstall>) {
     let base = session.metadata().base();
     let composition = match &base.document {
         None => match &base.rrid {
@@ -127,11 +133,18 @@ fn composed(session: &Session) -> String {
             known => known,
         },
     };
-    match composition {
+    let text = match composition {
         Composition::Unknown { reason } => format!("unknown ({reason})"),
-        known @ Composition::Known { .. } => format!("{known} ({BUILT_SET_UNKNOWN})"),
+        known @ Composition::Known { .. } => {
+            let doc = base.document.as_ref();
+            if let Some(nothing) = doc.and_then(|doc| NothingToInstall::beside(doc, &known)) {
+                return (nothing.composed(true), Some(nothing));
+            }
+            format!("{known} ({BUILT_SET_UNKNOWN})")
+        }
         Composition::NotApplicable => Composition::NotApplicable.to_string(),
-    }
+    };
+    (text, None)
 }
 
 /// The dashboard's embargo state for the loaded update. Never fails: every
@@ -269,6 +282,140 @@ mod tests {
             "Composed       : unknown (the loaded template was generated from another commit \
              than the pull request head)"
         );
+    }
+
+    const MINIMAL_COMPOSED: &str = "none (minimal report with nothing to install: no product \
+         composes this update; TeReGen searched \
+         https://download.suse.de/ibs/SUSE:/SLFO:/1.2:/PullRequest:/7819:/SLES/product/repo)";
+
+    /// `list_metadata --json` of a loaded `document`.
+    async fn json_of(document: &str, stale: bool) -> Value {
+        let (mut session, buf) = session_with_hosts("SUSE:SLFO:1.2:7819", &["h1"], "ok");
+        session.config.qem_dashboard_api = "http://127.0.0.1:9".to_owned();
+        let base = session.metadata_mut().base_mut();
+        base.document = Some(document.parse().unwrap());
+        if stale {
+            base.stale_hash_warning = Some("stale".to_owned());
+        }
+        ListMetadata
+            .call(&mut session, &matches(&ListMetadata, &["--json"]))
+            .await
+            .unwrap();
+        serde_json::from_str(buf.contents().trim()).unwrap()
+    }
+
+    /// A full and a minimal report side by side, as text and as JSON.
+    #[tokio::test]
+    async fn a_loaded_minimal_report_is_composed_by_none() {
+        let minimal = mtui_types::fixtures::slfo_minimal();
+        assert_eq!(
+            composed_row(&minimal, false).await,
+            format!("Composed       : {MINIMAL_COMPOSED}")
+        );
+        let doc = json_of(&minimal, false).await;
+        assert_eq!(
+            doc["metadata"][0],
+            json!({"label": "Composed", "value": MINIMAL_COMPOSED})
+        );
+        assert_eq!(
+            doc["nothing_to_install"],
+            json!({"reason": "not_composed", "searched": [
+                "https://download.suse.de/ibs/SUSE:/SLFO:/1.2:/PullRequest:/7819:/SLES/product/repo"
+            ]})
+        );
+
+        let full = json_of(mtui_types::fixtures::SLFO_GITEA, false).await;
+        assert_eq!(
+            full["metadata"][0]["value"],
+            "SLES-SAP 16.0 only (built set unknown: binaries no product composes are not shown)"
+        );
+        assert_eq!(
+            full.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["embargoed", "embargoed_reason", "metadata", "rrid"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hostile_minimal_report_stays_one_bounded_line() {
+        use crate::commands::testkit::teregen::{hostile_no_targets, hostile_no_targets_cleaned};
+        let doc = hostile_no_targets(&mtui_types::fixtures::slfo_minimal());
+        let (reason, searched) = hostile_no_targets_cleaned();
+        let value = format!(
+            "none (minimal report with nothing to install: TeReGen gave the reason \
+             \"{reason}\"; TeReGen searched {})",
+            searched.join(", ")
+        );
+        assert_eq!(
+            composed_row(&doc, false).await,
+            format!("Composed       : {value}")
+        );
+        let out = json_of(&doc, false).await;
+        assert_eq!(out["metadata"][0]["value"], value.as_str());
+        assert_eq!(
+            out["nothing_to_install"],
+            json!({"reason": reason, "searched": searched})
+        );
+    }
+
+    /// A document with `no_targets` and a target is shown by its composition.
+    #[tokio::test]
+    async fn no_targets_beside_a_target_changes_nothing() {
+        use crate::commands::testkit::teregen::no_targets_beside_targets;
+        let doc = no_targets_beside_targets(mtui_types::fixtures::SLFO_GITEA);
+        let value =
+            "SLES-SAP 16.0 only (built set unknown: binaries no product composes are not shown)";
+        assert_eq!(
+            composed_row(&doc, false).await,
+            format!("Composed       : {value}")
+        );
+        let out = json_of(&doc, false).await;
+        assert_eq!(out["metadata"][0]["value"], value);
+        assert_eq!(out.get("nothing_to_install"), None, "{out}");
+
+        let mut bare: Value = serde_json::from_str(&doc).unwrap();
+        for target in bare["install"]["targets"].as_array_mut().unwrap() {
+            target["binaries"] = json!({});
+        }
+        let out = json_of(&bare.to_string(), false).await;
+        assert_eq!(
+            out["metadata"][0]["value"],
+            "no install targets in the document (built set unknown: binaries no product \
+             composes are not shown)"
+        );
+        assert_eq!(out.get("nothing_to_install"), None, "{out}");
+    }
+
+    /// A minimal report that names no searched repository says nothing of them.
+    #[tokio::test]
+    async fn a_minimal_report_that_searched_nothing_names_no_repository() {
+        let mut doc: Value = serde_json::from_str(&mtui_types::fixtures::slfo_minimal()).unwrap();
+        doc["install"]["no_targets"]["searched"] = json!([]);
+        let doc = doc.to_string();
+        let value = "none (minimal report with nothing to install: no product composes this \
+                     update)";
+        assert_eq!(
+            composed_row(&doc, false).await,
+            format!("Composed       : {value}")
+        );
+        assert_eq!(
+            json_of(&doc, false).await["nothing_to_install"],
+            json!({"reason": "not_composed", "searched": []})
+        );
+    }
+
+    /// A stale minimal template is unknown like any other, in both forms.
+    #[tokio::test]
+    async fn a_stale_minimal_template_leaves_the_composition_unknown() {
+        let minimal = mtui_types::fixtures::slfo_minimal();
+        let unknown = "unknown (the loaded template was generated from another commit than the \
+                       pull request head)";
+        assert_eq!(
+            composed_row(&minimal, true).await,
+            format!("Composed       : {unknown}")
+        );
+        let doc = json_of(&minimal, true).await;
+        assert_eq!(doc["metadata"][0]["value"], unknown);
+        assert_eq!(doc.get("nothing_to_install"), None, "{doc}");
     }
 
     #[tokio::test]

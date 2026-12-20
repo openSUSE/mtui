@@ -295,27 +295,77 @@ pub(crate) struct MinimalReport {
     pub(crate) searched: Option<String>,
 }
 
+/// A report document's `install.no_targets`, in text safe to print.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct NothingToInstall {
+    /// TeReGen's reason, userinfo masked, as one bounded line.
+    pub reason: String,
+    /// The repositories TeReGen searched, userinfo masked: the first ten, one
+    /// bounded line each, then how many more there were.
+    pub searched: Vec<String>,
+}
+
+impl NothingToInstall {
+    pub(crate) fn of(doc: &mtui_types::report_document::ReportDocument) -> Option<Self> {
+        use mtui_types::sanitize::{POINTER_LIMIT, QUOTE_LIMIT, one_line_items};
+        let no_targets = doc.install.no_targets.as_ref()?;
+        let urls: Vec<String> = no_targets
+            .searched
+            .iter()
+            .map(|url| mtui_datasources::sanitize_url(url))
+            .collect();
+        // Cleaned first: an escape sequence inside userinfo would hide it from the mask.
+        let reason = mtui_types::sanitize_urls_in_text(&one_line(&no_targets.reason, None));
+        Some(Self {
+            reason: one_line(&reason, Some(QUOTE_LIMIT)),
+            searched: one_line_items(&urls, POINTER_LIMIT),
+        })
+    }
+
+    /// [`Self::of`] `doc`, unless it has an install target or its `composition` is not known.
+    pub(crate) fn beside(
+        doc: &mtui_types::report_document::ReportDocument,
+        composition: &crate::review::Composition,
+    ) -> Option<Self> {
+        use crate::review::Composition::Known;
+        (matches!(composition, Known { .. }) && doc.install.targets.is_empty())
+            .then(|| Self::of(doc))
+            .flatten()
+    }
+
+    /// The reason as a clause.
+    fn why(&self) -> String {
+        match self.reason.as_str() {
+            "not_composed" => "no product composes this update".to_owned(),
+            other => format!("TeReGen gave the reason \"{other}\""),
+        }
+    }
+
+    /// What stands for the composing products, `with_searched` repositories or not.
+    pub(crate) fn composed(&self, with_searched: bool) -> String {
+        let searched = if with_searched && !self.searched.is_empty() {
+            format!("; TeReGen searched {}", self.searched.join(", "))
+        } else {
+            String::new()
+        };
+        format!(
+            "none (minimal report with nothing to install: {}{searched})",
+            self.why()
+        )
+    }
+}
+
 /// The explanation of a loaded report that carries `install.no_targets`.
 pub(crate) fn minimal_report(session: &Session) -> Option<MinimalReport> {
-    use mtui_types::sanitize::{POINTER_LIMIT, QUOTE_LIMIT, one_line_list};
     let meta = session.metadata();
-    let no_targets = meta.base().document.as_ref()?.install.no_targets.as_ref()?;
-    let id = meta.id();
-    let reason = match no_targets.reason.as_str() {
-        "not_composed" => "no product composes this update".to_owned(),
-        other => format!(
-            "TeReGen gave the reason \"{}\"",
-            one_line(other, Some(QUOTE_LIMIT))
-        ),
-    };
-    let urls: Vec<String> = no_targets
-        .searched
-        .iter()
-        .map(|url| mtui_datasources::sanitize_url(url))
-        .collect();
+    let nothing = NothingToInstall::of(meta.base().document.as_ref()?)?;
     Some(MinimalReport {
-        why: format!("{id} is a minimal report: {reason}, so there is nothing to install"),
-        searched: (!urls.is_empty()).then(|| one_line_list(&urls, POINTER_LIMIT)),
+        why: format!(
+            "{} is a minimal report: {}, so there is nothing to install",
+            meta.id(),
+            nothing.why()
+        ),
+        searched: (!nothing.searched.is_empty()).then(|| nothing.searched.join(", ")),
     })
 }
 
@@ -2545,6 +2595,23 @@ mod tests {
 
         let (session, _buf, _conns) = no_targets_session_with(&[], |n| n.searched.clear());
         assert!(minimal_report(&session).unwrap().searched.is_none());
+    }
+
+    /// Userinfo that the reason's length limit would cut in two is masked whole.
+    #[test]
+    fn a_reason_cut_inside_userinfo_shows_none_of_it() {
+        use crate::commands::testkit::no_targets_session_with;
+        let (session, _buf, _conns) = no_targets_session_with(&[], |no_targets| {
+            no_targets.reason = format!("{} https://user:secret@host.invalid/x", "r".repeat(60));
+        });
+        assert_eq!(
+            minimal_report(&session).unwrap().why,
+            format!(
+                "SUSE:SLFO:1.2:7819 is a minimal report: TeReGen gave the reason \
+                 \"{} https://***@host.in…[truncated]\", so there is nothing to install",
+                "r".repeat(60)
+            )
+        );
     }
 
     #[test]

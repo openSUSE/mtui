@@ -7,7 +7,7 @@ use clap::{Arg, ArgAction, ArgGroup, ArgMatches};
 use mtui_hosts::{RepoOp, RepoOutcome};
 use mtui_testreport::reports::warn_on_unlock_failures;
 
-use super::support::{add_hosts_arg, complete_fanout};
+use super::support::{add_hosts_arg, complete_fanout, minimal_report, with_minimal_report};
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
@@ -109,6 +109,9 @@ impl Command for SetRepo {
             }
             let set_repo = session.metadata().as_set_repo().expect("checked above");
             selected.fanout_set_repo(operation, set_repo, None).await;
+            // A minimal report explains an add or a removal of nothing, and nothing else.
+            let minimal = set_repo.repositories().is_some_and(|r| r.is_empty())
+                && minimal_report(session).is_some();
             // `last_repo()` aggregates the whole per-host `zypper ar/rr` +
             // refresh run; any recorded error must fail the command, so an MCP
             // call never silently succeeds on a repo that failed to apply.
@@ -123,6 +126,9 @@ impl Command for SetRepo {
                 };
                 reported += 1;
                 match outcome {
+                    Ok(RepoOutcome::Done) if minimal => {
+                        lines.push(format!("{name}: this update has no repository to remove"));
+                    }
                     Ok(outcome) => {
                         lines.push(format!("{name}: {outcome}"));
                         if *outcome != RepoOutcome::Done {
@@ -150,10 +156,15 @@ impl Command for SetRepo {
                 )))
             } else if !untouched.is_empty() && untouched.len() == reported {
                 // Nothing was added anywhere, which must not read as success.
-                Err(CommandError::Other(format!(
+                let error = format!(
                     "set_repo added no repository to any selected host ({})",
                     untouched.join(", ")
-                )))
+                );
+                Err(CommandError::Other(if minimal {
+                    with_minimal_report(session, &error)
+                } else {
+                    error
+                }))
             } else {
                 Ok(())
             }
@@ -360,6 +371,93 @@ mod tests {
         let args = matches(&SetRepo, &["-R"]);
         SetRepo.call(&mut session, &args).await.unwrap();
         assert_eq!(buf.contents().lines().collect::<Vec<_>>(), vec!["h1: ok"]);
+    }
+
+    /// The session `no_targets_session` gives, as a full report would be:
+    /// without `install.no_targets`, and still with no repository.
+    fn no_repository_session() -> (Session, crate::commands::testkit::Buffer) {
+        let (mut session, buf, _conns) = crate::commands::testkit::no_targets_session(&["h1"]);
+        let base = session.metadata_mut().base_mut();
+        base.document.as_mut().unwrap().install.no_targets = None;
+        (session, buf)
+    }
+
+    #[tokio::test]
+    async fn an_add_on_a_minimal_report_fails_with_the_reason() {
+        let (mut session, buf, _conns) = crate::commands::testkit::no_targets_session(&["h1"]);
+        let err = SetRepo
+            .call(&mut session, &matches(&SetRepo, &["-A"]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "set_repo added no repository to any selected host (h1) (SUSE:SLFO:1.2:7819 is a \
+             minimal report: no product composes this update, so there is nothing to install)"
+        );
+        assert_eq!(buf.contents(), "h1: this update has no repository to add\n");
+
+        let (mut session, buf) = no_repository_session();
+        let err = SetRepo
+            .call(&mut session, &matches(&SetRepo, &["-A"]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "set_repo added no repository to any selected host (h1)"
+        );
+        assert_eq!(buf.contents(), "h1: this update has no repository to add\n");
+    }
+
+    /// A minimal report that names a repository after all fails for another reason.
+    #[tokio::test]
+    async fn an_add_on_a_minimal_report_with_a_repository_gives_no_reason() {
+        let (mut session, _buf, _conns) = crate::commands::testkit::no_targets_session(&["h1"]);
+        session.metadata_mut().base_mut().update_repos.insert(
+            SystemProduct::new("SLES", "16.1", "x86_64"),
+            "http://repo.invalid/r".to_owned(),
+        );
+        let err = SetRepo
+            .call(&mut session, &matches(&SetRepo, &["-A"]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "set_repo added no repository to any selected host (h1)"
+        );
+    }
+
+    /// A remove still refreshes and succeeds, but does not read as a change.
+    #[tokio::test]
+    async fn a_remove_on_a_minimal_report_says_there_was_nothing_to_remove() {
+        let (mut session, buf, conns) = crate::commands::testkit::no_targets_session(&["h1"]);
+        SetRepo
+            .call(&mut session, &matches(&SetRepo, &["-R"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            buf.contents(),
+            "h1: this update has no repository to remove\n"
+        );
+        assert_eq!(conns[0].commands(), ["zypper -n ref"]);
+
+        let (mut session, buf) = no_repository_session();
+        SetRepo
+            .call(&mut session, &matches(&SetRepo, &["-R"]))
+            .await
+            .unwrap();
+        assert_eq!(buf.contents(), "h1: ok\n");
+
+        // A minimal report that names a repository after all is not described so.
+        let (mut session, buf, _conns) = crate::commands::testkit::no_targets_session(&["h1"]);
+        session.metadata_mut().base_mut().update_repos.insert(
+            SystemProduct::new("SLES", "16.1", "x86_64"),
+            "http://repo.invalid/r".to_owned(),
+        );
+        SetRepo
+            .call(&mut session, &matches(&SetRepo, &["-R"]))
+            .await
+            .unwrap();
+        assert_eq!(buf.contents(), "h1: ok\n");
     }
 
     #[tokio::test]
