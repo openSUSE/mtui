@@ -6205,6 +6205,104 @@ async fn report_statistics_sync_writes_adopts_and_refuses_a_drifted_schema() {
     assert_eq!(etag.as_deref(), Some("\"new\""));
 }
 
+/// Sync moves the saved copy of a template's uncommitted edits to the stored
+/// copy's `ETag`, so a restart still restores them. Mutation caught: the
+/// saved copy left on the `ETag` TeReGen no longer holds.
+#[tokio::test]
+async fn report_statistics_sync_moves_the_saved_edits_to_the_stored_copy() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    mount_teregen_auth(&server).await;
+    mount_teregen_copy(&server, RRID).await;
+    let session = sync_session(&server, dir.path().join("token.json")).await;
+    let wd = dir.path().join("report");
+    session
+        .session()
+        .lock()
+        .await
+        .with_report_mut(RRID, |r| {
+            let base = r.base_mut();
+            base.path = Some(wd.join("log"));
+            base.mark_document_authored(&["/comment"]).expect("saved");
+        })
+        .unwrap();
+    let saved = || -> Value {
+        let file = mtui_testreport::uncommitted::file_in(&wd);
+        serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
+    };
+    assert_eq!(saved()["etag"], json!("\"srv\""));
+
+    let out = call(&session, "report_statistics_sync", json!({})).await;
+
+    assert_eq!(out["results"][RRID], json!("stored"), "{out}");
+    assert_eq!(saved()["etag"], json!("\"new\""));
+}
+
+/// Sync saves after the session mutex is released: while the save is stuck
+/// on the lock file (a FIFO with no reader), the session can be locked.
+/// Mutations caught: the save run inside the session lock, or not at all.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn report_statistics_sync_saves_with_the_session_unlocked() {
+    use std::time::{Duration, Instant};
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    mount_teregen_auth(&server).await;
+    mount_teregen_copy(&server, RRID).await;
+    let session = sync_session(&server, dir.path().join("token.json")).await;
+    let wd = dir.path().join("report");
+    std::fs::create_dir(&wd).unwrap();
+    let fifo = wd.join(mtui_testreport::uncommitted::LOCK_NAME);
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    session
+        .session()
+        .lock()
+        .await
+        .with_report_mut(RRID, |r| {
+            let base = r.base_mut();
+            base.path = Some(wd.join("log"));
+            base.document_dirty = true;
+        })
+        .unwrap();
+
+    let sync = {
+        let session = Arc::clone(&session);
+        tokio::spawn(async move { call(&session, "report_statistics_sync", json!({})).await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut unlocked_while_saving = false;
+    // Polled without the runtime's timer: a save run inside the lock stalls it.
+    while Instant::now() < deadline && !sync.is_finished() {
+        if let Ok(guard) = session.session().try_lock() {
+            let etag = guard.with_report(RRID, |r| r.base().document_etag.clone());
+            drop(guard);
+            if matches!(etag, Ok(Some(etag)) if etag == "\"new\"") && !sync.is_finished() {
+                unlocked_while_saving = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Frees a stuck save; opened read-write, as a read-only open waits for one.
+    let _reader = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo)
+        .unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(10), sync)
+        .await
+        .expect("the sync finishes once the FIFO has a reader")
+        .unwrap();
+
+    let saved = mtui_testreport::uncommitted::file_in(&wd);
+    assert!(saved.is_file(), "the sync saved nothing");
+    assert!(
+        unlocked_while_saving,
+        "the session stayed locked during the save"
+    );
+    assert_eq!(out["results"][RRID], json!("stored"), "{out}");
+}
+
 /// With a minimal and a full report loaded, sync writes the full one and
 /// skips the minimal one nobody uploaded to, saying why. Mutation caught: the
 /// minimal copy written, which would stop TeReGen replacing it.

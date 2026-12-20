@@ -2176,10 +2176,18 @@ async fn report_statistics_sync(
                     else {
                         return Ok(false);
                     };
-                    let _ = shared
+                    let adopted = shared
                         .lock()
                         .await
                         .with_report_mut(&target, |report| report.base_mut().adopt_synced(&synced));
+                    if let Ok(Some(Some(job))) = adopted
+                        && let Err(e) = tokio::task::spawn_blocking(move || job.run())
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|saved| saved.map_err(|e| e.to_string()))
+                    {
+                        tracing::warn!(error = %e, "uncommitted document edits not saved");
+                    }
                     Ok::<_, mtui_testreport::SyncError>(true)
                 });
                 match write.await {

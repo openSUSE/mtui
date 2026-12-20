@@ -543,7 +543,7 @@ impl Command for Reject {
 
     fn about(&self) -> Option<&'static str> {
         Some(
-            "Rejects a review request. Once accepted, tries to store the time as the report's decided_at, replacing one already stored; a failed or uncertain upload adds a last `note:` line.",
+            "Rejects a review request. Once accepted, tries to store the time as the report's decided_at, replacing one already stored. Stores nothing and adds no line when report_statistics_write set a decided_at since the template was loaded, while TeReGen does not serve the statistics section, or when no report document is loaded. A failed or uncertain upload adds a last `note:` line.",
         )
     }
     fn scope(&self) -> Scope {

@@ -4,7 +4,8 @@
 //! Every authored write saves the whole document, the `ETag` it was based on,
 //! the time and the writing process to `<report_wd>/`[`FILE_NAME`]
 //! (atomically, mode `0600`). A successful `commit`, or a refresh that replaces
-//! the document, removes it. A load that finds one leaves the report reading as
+//! the document, removes it; a write of the statistics alone moves its `ETag`
+//! with the report's. A load that finds one leaves the report reading as
 //! dirty, with the copy [pending](TestReportBase::pending_uncommitted) until it
 //! is restored ([`restore_uncommitted`]) or discarded
 //! ([`TestReportBase::discard_uncommitted`]).
@@ -889,6 +890,48 @@ impl TestReportBase {
         self.prepare_save()?.map(SaveJob::run).transpose()
     }
 
+    /// The save that moves the saved copy onto
+    /// [`document_etag`](Self::document_etag) after a write that left the
+    /// server's document as it was under `was` (only its statistics changed),
+    /// so the edits stay restorable; `None` when there is nothing to move.
+    ///
+    /// A [pending](Self::pending_uncommitted) copy keeps its own document and
+    /// moves only when it was made on `was`: one made on another copy still
+    /// conflicts.
+    #[must_use = "run the returned save"]
+    pub(crate) fn rebase_saved(&mut self, was: &str) -> Option<SaveJob> {
+        if !self.document_dirty {
+            return None;
+        }
+        let unsaved = |e: &dyn std::fmt::Display| {
+            tracing::warn!(error = %e, "uncommitted document edits not saved");
+        };
+        let Some(pending) = self.pending_uncommitted.as_mut() else {
+            return self.prepare_save().inspect_err(|e| unsaved(e)).ok()?;
+        };
+        if !pending.base_matches(Some(was)) {
+            return None;
+        }
+        let saved = pending.saved.as_mut().ok()?;
+        let dir = pending.path.parent()?.to_path_buf();
+        let bytes = serde_json::to_vec(&SavedRef {
+            format: FORMAT,
+            saved_at: &saved.saved_at,
+            etag: self.document_etag.as_deref(),
+            writer: &saved.writer,
+            document: &saved.document,
+        })
+        .inspect_err(|e| unsaved(e))
+        .ok()?;
+        saved.etag.clone_from(&self.document_etag);
+        Some(SaveJob {
+            slot: Arc::clone(&self.uncommitted_disk),
+            seq: self.uncommitted_disk.ticket(),
+            dir,
+            bytes,
+        })
+    }
+
     /// Clears the dirty state after the document was uploaded or replaced by
     /// the server's, removing the saved copy this report owns on a blocking
     /// thread. A failed removal is kept in
@@ -1297,6 +1340,124 @@ mod tests {
             Err(SaveError::Pending(_))
         ));
         assert_eq!(std::fs::read(file_in(tmp.path())).unwrap(), before);
+    }
+
+    /// A statistics write stored onto the copy at `from`, now at `to`.
+    fn synced(from: &str, to: &str) -> crate::commit_upload::Synced {
+        crate::commit_upload::Synced {
+            based_on: from.to_owned(),
+            etag: Some(to.to_owned()),
+            raw: MAINTENANCE_OBS.to_owned(),
+        }
+    }
+
+    /// What a later run restores from the saved copy in `dir`, loading the
+    /// server's copy at `etag`: the verdict it brings back.
+    fn restored_later(dir: &Path, etag: &str) -> Result<Value, RestoreError> {
+        let later = tempfile::tempdir().unwrap();
+        plant(later.path(), &std::fs::read(file_in(dir)).unwrap());
+        let mut report = report_found(later.path(), Some(etag));
+        restore_uncommitted(&mut report)?;
+        Ok(report
+            .base()
+            .document
+            .as_ref()
+            .unwrap()
+            .section(Section::Verdict)
+            .unwrap())
+    }
+
+    /// A statistics write moves the `ETag` and leaves the document, so the
+    /// saved edits follow it and a later run restores them; a write onto
+    /// another copy moves nothing. Mutations caught: the saved copy left on
+    /// the older `ETag`, the adoption not bound to the copy written onto.
+    #[test]
+    fn a_statistics_write_moves_the_saved_edits_onto_the_stored_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut base = loaded(tmp.path(), Some("\"e1\""));
+        set_verdict(&mut base, "PASSED");
+        base.mark_document_authored(&["/verdict"]).expect("saved");
+        let before = std::fs::read(file_in(tmp.path())).unwrap();
+
+        assert!(base.adopt_synced(&synced("\"other\"", "\"e2\"")).is_none());
+        assert_eq!(std::fs::read(file_in(tmp.path())).unwrap(), before);
+        assert!(matches!(
+            restored_later(tmp.path(), "\"e2\""),
+            Err(RestoreError::BaseChanged)
+        ));
+
+        let job = base
+            .adopt_synced(&synced("\"e1\"", "\"e2\""))
+            .expect("adopted");
+        job.expect("a save").run().unwrap();
+
+        assert_eq!(base.document_etag.as_deref(), Some("\"e2\""));
+        assert_eq!(saved_json(tmp.path())["etag"], json!("\"e2\""));
+        assert_eq!(
+            restored_later(tmp.path(), "\"e2\"").unwrap(),
+            json!("PASSED")
+        );
+    }
+
+    /// Mutation caught: a clean report given a saved copy by the write.
+    #[test]
+    fn a_statistics_write_saves_nothing_for_a_clean_report() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut base = loaded(tmp.path(), Some("\"e1\""));
+
+        let adopted = base.adopt_synced(&synced("\"e1\"", "\"e2\""));
+
+        assert!(matches!(adopted, Some(None)));
+        assert!(!file_in(tmp.path()).exists());
+    }
+
+    /// A copy an earlier run saved on the copy written onto moves its base
+    /// only: its document, time and writer stay, and it restores in this run
+    /// and in a later one. Mutations caught: the loaded document written over
+    /// the saved edits, the base moved on disk only.
+    #[test]
+    fn a_statistics_write_moves_the_base_of_a_pending_copy_and_keeps_its_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let before = orphan(tmp.path(), "PASSED");
+        let mut report = report_found(tmp.path(), Some("\"e1\""));
+
+        let job = report.base_mut().adopt_synced(&synced("\"e1\"", "\"e2\""));
+        job.expect("adopted").expect("a save").run().unwrap();
+
+        let mut wanted: Value = serde_json::from_slice(&before).unwrap();
+        wanted["etag"] = json!("\"e2\"");
+        assert_eq!(saved_json(tmp.path()), wanted);
+        assert_eq!(
+            restored_later(tmp.path(), "\"e2\"").unwrap(),
+            json!("PASSED")
+        );
+        assert!(report.base().pending_uncommitted.is_some());
+        restore_uncommitted(&mut report).expect("restored in this run");
+        let document = report.base().document.as_ref().unwrap();
+        assert_eq!(document.section(Section::Verdict).unwrap(), json!("PASSED"));
+    }
+
+    /// A copy an earlier run saved on another copy of the document is left as
+    /// it is, so its restore still reports the conflict. Mutation caught: a
+    /// pending copy's base moved whatever it was made on.
+    #[test]
+    fn a_statistics_write_leaves_a_pending_copy_made_on_another_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let before = orphan(tmp.path(), "PASSED");
+        let mut report = report_found(tmp.path(), Some("\"e5\""));
+
+        let adopted = report.base_mut().adopt_synced(&synced("\"e5\"", "\"e6\""));
+
+        assert!(matches!(adopted, Some(None)));
+        assert_eq!(std::fs::read(file_in(tmp.path())).unwrap(), before);
+        assert!(matches!(
+            restore_uncommitted(&mut report),
+            Err(RestoreError::BaseChanged)
+        ));
+        assert!(matches!(
+            restored_later(tmp.path(), "\"e6\""),
+            Err(RestoreError::BaseChanged)
+        ));
     }
 
     #[test]
