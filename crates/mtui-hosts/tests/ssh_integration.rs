@@ -24,11 +24,13 @@ use russh_sftp::protocol::{
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
+use mtui_hosts::connection::SftpSession;
 use mtui_hosts::{
     CommandTimeout, Connection, HostKeyPolicy, HostsGroup, MAX_STREAM_BYTES, SshConnection,
     TARGET_LOCK_PATH, Target, TargetLock,
 };
 use mtui_types::enums::TargetState;
+use mtui_types::system::{System, SystemProduct};
 
 /// How long the `quiet-then-exit` scripted command stays silent.
 const QUIET_COMMAND_DURATION: Duration = Duration::from_millis(2500);
@@ -62,7 +64,8 @@ struct FakeFs {
     failing_reads: std::collections::HashSet<String>,
     /// Number of `open` requests received per path, across every subsystem.
     open_counts: HashMap<String, usize>,
-    /// Paths whose `open` is answered with this status, before any effect.
+    /// Paths whose `open` or `opendir` is answered with this status, before any
+    /// effect.
     open_status: HashMap<String, StatusCode>,
     /// Queued holds per path, one consumed per `open`: it applies its effects,
     /// then withholds its reply.
@@ -614,6 +617,9 @@ impl russh_sftp::server::Handler for SftpHandler {
     }
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+        if let Some(code) = self.fs.lock().await.open_status.get(&path) {
+            return Err(*code);
+        }
         self.listed.insert(path.clone(), false);
         Ok(Handle {
             id,
@@ -2877,9 +2883,8 @@ async fn sftp_retry_lost_reply_on_a_lock_restamp_keeps_the_new_stamp() {
     hold.release.notify_one();
 }
 
-/// Closes the most recent SFTP channel from the server side and waits for the
-/// client's SFTP runner to notice, so its next request is never sent.
-async fn close_sftp_channel(fs: &SharedFs) {
+/// Closes the most recent SFTP channel from the server side.
+async fn send_sftp_channel_close(fs: &SharedFs) {
     let (handle, id) = fs
         .lock()
         .await
@@ -2888,6 +2893,12 @@ async fn close_sftp_channel(fs: &SharedFs) {
         .expect("an sftp subsystem is open");
     handle.eof(id).await.expect("eof");
     handle.close(id).await.expect("close");
+}
+
+/// Closes the most recent SFTP channel and waits for the client's SFTP runner
+/// to notice, so its next request is never sent.
+async fn close_sftp_channel(fs: &SharedFs) {
+    send_sftp_channel_close(fs).await;
     // The client observes the close asynchronously and exposes no signal for
     // it; a request sent before it does would be queued, not refused.
     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -3045,6 +3056,264 @@ async fn sftp_retry_read_only_timeout_on_a_fresh_session_is_not_replayed() {
     assert_eq!(open_count(&fs, "/slow").await, 1);
     assert_eq!(count.load(Ordering::SeqCst), 1);
     hold.release.notify_one();
+}
+
+// ----------------------------------------------------------------------------
+// Batched SFTP session: a session-fatal failure drops its own subsystem.
+// ----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn connect_retries_the_product_read_on_a_fresh_subsystem_after_a_timeout() {
+    let product = |name: &str| {
+        format!(
+            "<product><name>{name}</name><baseversion>15</baseversion>\
+             <patchlevel>5</patchlevel><arch>x86_64</arch></product>"
+        )
+        .into_bytes()
+    };
+    let addon = "/etc/products.d/sle-ha.prod";
+    let fs = SharedFs::default();
+    {
+        let mut g = fs.lock().await;
+        g.dirs.insert(
+            "/etc/products.d".to_owned(),
+            vec!["SLES.prod".to_owned(), "sle-ha.prod".to_owned()],
+        );
+        g.links.insert(
+            "/etc/products.d/baseproduct".to_owned(),
+            "SLES.prod".to_owned(),
+        );
+        g.files
+            .insert("/etc/products.d/SLES.prod".to_owned(), product("SLES"));
+        g.files.insert(addon.to_owned(), product("sle-ha"));
+    }
+    // Never released: the server stays stuck on this request.
+    let _hold = hold_next_open(&fs, addon).await;
+    let (port, sessions, subsystems) = start_server_full(fs.clone()).await;
+    let conn = connect(port, CommandTimeout::from_secs(2)).await;
+    let mut target = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+
+    target.connect().await.expect("the second try succeeds");
+
+    assert_eq!(
+        *target.system(),
+        System::new(
+            SystemProduct::new("SLES", "15-SP5", "x86_64"),
+            [SystemProduct::new("sle-ha", "15-SP5", "x86_64")].into(),
+            false,
+        )
+    );
+    assert_eq!(open_count(&fs, addon).await, 2, "one failed try, one retry");
+    assert_eq!(subsystems.load(Ordering::SeqCst), 2);
+    assert_eq!(sessions.load(Ordering::SeqCst), 1, "SSH itself stayed up");
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BatchedRead {
+    Open,
+    Listdir,
+    Readlink,
+}
+
+impl BatchedRead {
+    async fn run(self, session: &dyn SftpSession) -> mtui_hosts::Result<()> {
+        let path = match self {
+            Self::Open => "/a",
+            Self::Listdir => "/d",
+            Self::Readlink => "/l",
+        };
+        self.run_at(session, path).await
+    }
+
+    async fn run_at(self, session: &dyn SftpSession, path: &str) -> mtui_hosts::Result<()> {
+        let path = std::path::Path::new(path);
+        match self {
+            Self::Open => session.open(path).await.map(drop),
+            Self::Listdir => session.listdir(path).await.map(drop),
+            Self::Readlink => session.readlink(path).await.map(drop),
+        }
+    }
+
+    /// Repeats the read until the closing channel fails it, since the server
+    /// may still answer one that overtakes the close.
+    async fn run_until_closed(self, session: &dyn SftpSession) -> mtui_hosts::HostError {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Err(e) = self.run(session).await {
+                    break e;
+                }
+            }
+        })
+        .await
+        .expect("the closed channel fails a read")
+    }
+}
+
+/// `/a`, `/d` and `/l` for every [`BatchedRead`].
+async fn batched_read_fs() -> SharedFs {
+    let fs = SharedFs::default();
+    {
+        let mut g = fs.lock().await;
+        g.files.insert("/a".to_owned(), b"1".to_vec());
+        g.dirs.insert("/d".to_owned(), vec!["a".to_owned()]);
+        g.links.insert("/l".to_owned(), "/a".to_owned());
+    }
+    fs
+}
+
+#[tokio::test]
+async fn a_batched_read_on_a_closed_subsystem_drops_it_from_the_cache() {
+    for read in [
+        BatchedRead::Open,
+        BatchedRead::Listdir,
+        BatchedRead::Readlink,
+    ] {
+        let fs = batched_read_fs().await;
+        let (port, sessions, subsystems) = start_server_full(fs.clone()).await;
+        let mut conn = connect(port, CommandTimeout::from_secs(30)).await;
+
+        let session = conn.sftp_session().await.expect("first session");
+        send_sftp_channel_close(&fs).await;
+        let err = read.run_until_closed(session.as_ref()).await;
+        assert!(
+            matches!(err, mtui_hosts::HostError::Sftp { .. }),
+            "{read:?} is no timeout: {err:?}"
+        );
+        drop(session);
+
+        let session = conn.sftp_session().await.expect("second session");
+        read.run(session.as_ref())
+            .await
+            .unwrap_or_else(|e| panic!("{read:?} on a fresh subsystem: {e}"));
+        assert_eq!(subsystems.load(Ordering::SeqCst), 2, "{read:?}");
+        assert_eq!(sessions.load(Ordering::SeqCst), 1, "{read:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_batched_read_refused_with_a_status_keeps_the_subsystem() {
+    let path = std::path::Path::new;
+    let fs = batched_read_fs().await;
+    fs.lock().await.open_status.extend([
+        ("/locked".to_owned(), StatusCode::PermissionDenied),
+        ("/gone".to_owned(), StatusCode::NoSuchFile),
+    ]);
+    let (port, _sessions, subsystems) = start_server_full(fs).await;
+    let mut conn = connect(port, CommandTimeout::from_secs(5)).await;
+
+    for read in [
+        BatchedRead::Open,
+        BatchedRead::Listdir,
+        BatchedRead::Readlink,
+    ] {
+        let session = conn.sftp_session().await.expect("session");
+        let missing = read
+            .run_at(session.as_ref(), "/gone")
+            .await
+            .expect_err("nothing there");
+        drop(session);
+        assert!(
+            matches!(missing, mtui_hosts::HostError::SftpNotFound { .. }),
+            "{read:?}: {missing:?}"
+        );
+        conn.sftp_session().await.expect("next session");
+        assert_eq!(subsystems.load(Ordering::SeqCst), 1, "{read:?}");
+    }
+    let session = conn.sftp_session().await.expect("session");
+    let denied = session.open(path("/locked")).await.expect_err("refused");
+    drop(session);
+    assert!(
+        matches!(&denied, mtui_hosts::HostError::Sftp { reason, .. } if reason.contains("Permission denied")),
+        "{denied:?}"
+    );
+
+    let session = conn.sftp_session().await.expect("last session");
+    assert_eq!(session.open(path("/a")).await.expect("read"), b"1");
+    assert_eq!(subsystems.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_batched_read_refused_after_its_open_drops_the_subsystem() {
+    let fs = batched_read_fs().await;
+    fs.lock().await.failing_reads.insert("/a".to_owned());
+    let (port, _sessions, subsystems) = start_server_full(fs.clone()).await;
+    let mut conn = connect(port, CommandTimeout::from_secs(5)).await;
+
+    let session = conn.sftp_session().await.expect("first session");
+    let err = BatchedRead::Open
+        .run(session.as_ref())
+        .await
+        .expect_err("the read is refused");
+    drop(session);
+    assert!(matches!(err, mtui_hosts::HostError::Sftp { .. }), "{err:?}");
+    assert!(
+        !fs.lock().await.reads.is_empty(),
+        "the open itself succeeded"
+    );
+
+    conn.sftp_session().await.expect("second session");
+    assert_eq!(subsystems.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_late_failure_of_an_old_batched_session_keeps_the_subsystem_opened_since() {
+    let fs = batched_read_fs().await;
+    let (port, _sessions, subsystems) = start_server_full(fs.clone()).await;
+    let mut main = connect(port, CommandTimeout::from_secs(30)).await;
+    let (mut first, mut second) = (main.clone_box(), main.clone_box());
+    let early = first.sftp_session().await.expect("early session");
+    let late = second.sftp_session().await.expect("late session");
+    assert_eq!(subsystems.load(Ordering::SeqCst), 1, "both share one");
+
+    send_sftp_channel_close(&fs).await;
+    BatchedRead::Open.run_until_closed(early.as_ref()).await;
+    main.sftp_session().await.expect("fresh session");
+    assert_eq!(subsystems.load(Ordering::SeqCst), 2);
+
+    BatchedRead::Open
+        .run(late.as_ref())
+        .await
+        .expect_err("the old subsystem is closed");
+    let session = main.sftp_session().await.expect("cached session");
+    BatchedRead::Open
+        .run(session.as_ref())
+        .await
+        .expect("the fresh subsystem still answers");
+    assert_eq!(subsystems.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_timed_out_batched_read_leaves_the_subsystem_usable_for_another_clone() {
+    let fs = batched_read_fs().await;
+    fs.lock()
+        .await
+        .files
+        .insert("/slow".to_owned(), b"2".to_vec());
+    let (port, _sessions, subsystems) = start_server_full(fs.clone()).await;
+    let mut main = connect(port, CommandTimeout::from_secs(2)).await;
+    let mut clone = main.clone_box();
+    let other = clone.sftp_session().await.expect("the clone's session");
+    let session = main.sftp_session().await.expect("session");
+    let hold = hold_next_open(&fs, "/slow").await;
+
+    let err = session
+        .open(std::path::Path::new("/slow"))
+        .await
+        .expect_err("held past the request budget");
+    assert!(
+        matches!(err, mtui_hosts::HostError::SftpTimeout { .. }),
+        "{err:?}"
+    );
+    drop(session);
+    hold.release.notify_one();
+
+    BatchedRead::Open
+        .run(other.as_ref())
+        .await
+        .expect("the clone reads on over the subsystem it holds");
+    assert_eq!(subsystems.load(Ordering::SeqCst), 1);
+    main.sftp_session().await.expect("next session");
+    assert_eq!(subsystems.load(Ordering::SeqCst), 2);
 }
 
 // ----------------------------------------------------------------------------
