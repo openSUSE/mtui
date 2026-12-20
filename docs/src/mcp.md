@@ -547,9 +547,8 @@ wait for every running call on the session to end.
   if_revision names one template's document; …`. This is not a `session busy`
   refusal: the same call is refused again until the template is loaded.
   Foreground calls are not checked. With nothing loaded, a background job
-  still starts
-  and runs on the hosts added with `add_host`, holding the session
-  exclusively while it runs.
+  still starts and runs on the hosts added with `add_host`, holding the
+  session exclusively while it runs.
 - `unload`, `load_template`, `regenerate`, `checkout`, `approve` and `reject`
   on a template another call holds are refused with `template busy: <RRID>`,
   naming the holder when the lock view knows it. Their check for uncommitted
@@ -2178,10 +2177,9 @@ stale without reading the report again.
   `template`, the only argument the ambiguity error then offers.
   A `request_review` started with `background: true` and refused for
   `all_templates=true`, or for naming no template while several are loaded,
-  is `not started: …` with no job id. A mismatch, or a missing document, is
-  found by the job: the call answers with a job id first, and the refusal is
-  that job's failure, seen as `failed` in `job_status`, its text returned by
-  `job_result`.
+  is `not started: …` with no job id. A mismatch is found by the job: the
+  call answers with a job id first, and the refusal is that job's failure,
+  seen as `failed` in `job_status`, its text returned by `job_result`.
 - `export` is a write of the loaded document, not a publish: it uploads
   nothing, and its `if_revision` keeps it from overwriting `testing.install`,
   `testing.openqa` and `people.testers` under another client's edits.

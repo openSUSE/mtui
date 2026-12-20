@@ -2769,11 +2769,11 @@ mod tests {
         assert_eq!(session.job_list().len(), 2, "one job per template");
     }
 
-    /// Kills a background `request_review` minting a job that fails on its revision pin.
+    /// Kills minting a job that fails on its revision pin, and refusing a call that names its template.
     #[tokio::test]
-    async fn a_background_request_review_with_a_revision_is_refused_before_any_job() {
+    async fn a_background_request_review_with_a_revision_starts_only_for_a_named_template() {
         let session = McpSession::new(test_config());
-        seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
+        seed_audit_host_with_document(&session).await;
         add_second_template(&session).await;
         let server = McpServer::new(Arc::new(register_all()), session.clone());
 
@@ -2804,6 +2804,25 @@ mod tests {
             assert_eq!(response_text(&response), expected, "{all:?}");
         }
         assert!(session.job_list().is_empty(), "no job minted");
+
+        audited_call(
+            &server,
+            "request_review",
+            json!({"background": true, "if_revision": "r000000000000", "template": AUDIT_RRID}),
+        )
+        .await
+        .expect("background start answers");
+        let jobs = session.job_list();
+        assert_eq!(jobs.len(), 1, "the revision is checked by the job");
+        let err = session
+            .job_result_wait(&jobs[0].id, std::time::Duration::from_secs(10))
+            .await
+            .expect_err("the job fails on its revision");
+        assert!(
+            err.stderr
+                .contains("the report changed since you read it (revision r000000000000,"),
+            "{err:?}"
+        );
     }
 
     /// A `session busy` refusal times a holding job from when it took the

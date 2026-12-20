@@ -2384,7 +2384,7 @@ mod session_level_scope_guard {
     }
 
     /// Each flag that parses alone with a dummy value takes `--all-templates` or is a declared pin.
-    /// Kills a refusal hand-rolled in `invocation_scope`, and pins the list of pins.
+    /// Kills a refusal hand-rolled in `invocation_scope`, and pins which of them are pins.
     /// A pin refuses `--all-templates=false` only where it refuses every selector.
     #[test]
     fn all_templates_is_refused_only_where_a_pin_declares_it() {
