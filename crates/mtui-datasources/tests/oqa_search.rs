@@ -2016,19 +2016,14 @@ async fn incident_info_names_every_build_of_the_incident() {
 /// URL, whose six scenario filters would push the cause past a row's cap.
 #[tokio::test]
 async fn scenario_history_names_a_connection_failure_without_the_url() {
-    // A pooled MockServer outlives its drop, so free a port of our own.
-    let closed = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        format!("http://{}", listener.local_addr().expect("addr"))
-    };
     let err = scenario_history(
-        &oqa_client(&closed),
+        &oqa_client("http://127.0.0.1:1"),
         &history_scenario(),
         &own(&[":own"]),
         5,
     )
     .await
-    .expect_err("nothing listens there any more")
+    .expect_err("nothing listens on port 1")
     .to_string();
     assert!(
         err.starts_with("openQA/Dashboard request failed: could not connect: "),
