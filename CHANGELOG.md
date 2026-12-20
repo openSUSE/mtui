@@ -1573,6 +1573,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   does not parse. `list_sessions` cuts each line at 300 characters and
   shows 100 lines, then `(lines not shown: N)`. Ordinary output prints as
   before (#1169). **MCP note:** no schema change.
+- `list_history` names the disabled hosts it was to list in a last line,
+  `skipped disabled: <hosts>`, and prints no header for them. The command
+  never reached a disabled host, so it was listed with a header and no rows,
+  like a host without history. It also counted towards the three hosts from
+  which each is asked for 10 rows instead of 50; only enabled hosts count now
+  (#1205). **MCP note:** no schema change.
 - When a host's SFTP subsystem dies or gets stuck while mtui reads the host's
   products on connect, the retry uses a new subsystem. The retries went back
   to the one that had just failed, so the host could be dropped although SSH

@@ -217,7 +217,9 @@ Each connected host has a state, set with
 [`set_host_state`](cli.md#set_host_state):
 
 - **`enabled`** — runs all issued commands (the default).
-- **`disabled`** — runs nothing and prints nothing.
+- **`disabled`** — `run` and `update` run no command on it, `list_history` and
+  `package_diff` name it as skipped, and `check_hosts` reports it as not
+  checked. The `reboot` command still reboots it.
 
 Commands designed to run in parallel (like [`run`](cli.md#run)) always fan out
 concurrently across enabled hosts.

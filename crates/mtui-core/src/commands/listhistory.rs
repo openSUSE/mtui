@@ -2,6 +2,7 @@
 
 use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
+use mtui_types::enums::TargetState;
 use mtui_types::system::System;
 
 use super::support::{add_hosts_arg, per_host, select_hosts};
@@ -24,7 +25,7 @@ const EVENTS: [&str; 6] = [
 /// Fetches the tail of `/var/log/mtui.log` from each selected host (optionally
 /// `grep`-filtered by `-e/--event`) and renders its `when:who:event` lines
 /// through `list_history`, which shows the text of a row as one clean, bounded
-/// line. Disabled hosts are included.
+/// line. Disabled hosts are skipped and named.
 pub struct ListHistory;
 
 /// Builds the log-fetch command for `count` entries and optional `events`.
@@ -84,19 +85,25 @@ impl Command for ListHistory {
             .unwrap_or_default();
 
         let targets = session.targets_mut();
-        // enabled=false: history is read even from disabled hosts.
+        // enabled=false: a disabled host is named below, not asked.
         let hosts = select_hosts(targets, args, false)?;
         if hosts.is_empty() {
             return Err(CommandError::NoRefhostsDefined);
         }
 
+        let (enabled, disabled): (Vec<String>, Vec<String>) = hosts.into_iter().partition(|h| {
+            targets
+                .get(h)
+                .is_some_and(|t| t.state() == TargetState::Enabled)
+        });
+
         // Caps at 50 entries, dropping to 10 once 3+ hosts are queried.
-        let count = if hosts.len() >= 3 { 10 } else { 50 };
+        let count = if enabled.len() >= 3 { 10 } else { 50 };
         targets
-            .run(per_host(&history_command(count, &events), &hosts))
+            .run(per_host(&history_command(count, &events), &enabled))
             .await;
 
-        let rows: Vec<(String, System, Vec<String>)> = hosts
+        let rows: Vec<(String, System, Vec<String>)> = enabled
             .iter()
             .filter_map(|name| {
                 targets.get(name).map(|t| {
@@ -107,6 +114,11 @@ impl Command for ListHistory {
             .collect();
         for (name, system, lines) in rows {
             session.display.list_history(&name, &system, &lines, count);
+        }
+        if !disabled.is_empty() {
+            session
+                .display
+                .println(&format!("skipped disabled: {}", disabled.join(", ")));
         }
         Ok(())
     }
@@ -257,6 +269,16 @@ mod tests {
     /// What `list_history` with `argv` prints for `hosts`, each answering that many
     /// rows of its own, and the commands each host received.
     async fn asked(hosts: &[(&str, usize)], argv: &[&str]) -> (String, Vec<Vec<String>>) {
+        let (out, received, _) = asked_beside(hosts, &[], argv).await;
+        (out, received)
+    }
+
+    /// [`asked`] with the hosts named in `disabled` disabled, and the session.
+    async fn asked_beside(
+        hosts: &[(&str, usize)],
+        disabled: &[&str],
+        argv: &[&str],
+    ) -> (String, Vec<Vec<String>>, Session) {
         let conns: Vec<MockConnection> = hosts
             .iter()
             .map(|&(h, n)| {
@@ -266,7 +288,13 @@ mod tests {
         let targets = hosts
             .iter()
             .zip(&conns)
-            .map(|(&(h, _), c)| host_with_own_system(h, c.clone()))
+            .map(|(&(h, _), c)| {
+                let mut target = host_with_own_system(h, c.clone());
+                if disabled.contains(&h) {
+                    target.set_state(TargetState::Disabled);
+                }
+                target
+            })
             .collect();
         let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", targets);
         ListHistory
@@ -274,7 +302,7 @@ mod tests {
             .await
             .unwrap();
         let received = conns.iter().map(MockConnection::commands).collect();
-        (buf.contents(), received)
+        (buf.contents(), received, session)
     }
 
     #[tokio::test]
@@ -305,6 +333,53 @@ mod tests {
         assert_eq!(out, lens.map(|(h, n)| listing_of(h, n, 50)).concat());
         let tail = vec!["tail -n 50 /var/log/mtui.log".to_owned()];
         assert_eq!(received, [tail.clone(), tail]);
+    }
+
+    #[tokio::test]
+    async fn a_disabled_host_is_named_not_listed_or_counted() {
+        let hosts = [("h1", 11), ("h2", 11), ("h3", 11)];
+        let (out, received, session) = asked_beside(&hosts, &["h2"], &[]).await;
+        assert_eq!(
+            out,
+            format!(
+                "{}{}skipped disabled: h2\n",
+                listing_of("h1", 11, 50),
+                listing_of("h3", 11, 50)
+            )
+        );
+        let tail = vec!["tail -n 50 /var/log/mtui.log".to_owned()];
+        assert_eq!(received, [tail.clone(), Vec::new(), tail]);
+        assert!(session.targets().get("h2").unwrap().out().is_empty());
+    }
+
+    #[tokio::test]
+    async fn four_enabled_hosts_beside_a_disabled_one_list_ten_rows_each() {
+        let hosts = ["h1", "h2", "h3", "h4", "h5"].map(|h| (h, 11));
+        let (out, received, _) = asked_beside(&hosts, &["h2"], &[]).await;
+        let listings = ["h1", "h3", "h4", "h5"]
+            .map(|h| listing_of(h, 11, 10))
+            .concat();
+        assert_eq!(out, format!("{listings}skipped disabled: h2\n"));
+        let tail = vec!["tail -n 10 /var/log/mtui.log".to_owned()];
+        let tails = [tail.clone(), tail.clone(), tail];
+        assert_eq!(received[0], tails[0]);
+        assert_eq!(received[2..], tails);
+    }
+
+    #[tokio::test]
+    async fn a_disabled_host_not_selected_is_not_named() {
+        let hosts = [("h1", 1), ("h2", 1)];
+        let (out, _, _) = asked_beside(&hosts, &["h2"], &["-t", "h1"]).await;
+        assert_eq!(out, listing_of("h1", 1, 50));
+    }
+
+    #[tokio::test]
+    async fn only_disabled_hosts_are_named_and_nothing_is_listed() {
+        let (out, _, session) = asked_beside(&[("h1", 1), ("h2", 1)], &["h1", "h2"], &[]).await;
+        assert_eq!(out, "skipped disabled: h1, h2\n");
+        for host in ["h1", "h2"] {
+            assert!(session.targets().get(host).unwrap().out().is_empty());
+        }
     }
 
     #[tokio::test]
