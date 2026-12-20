@@ -404,7 +404,7 @@ run zypper lr            # runs only on the still-enabled hosts
 set_host_state enabled   # re-enable all
 ```
 
-`disabled` hosts run nothing (and print nothing).
+`run` sends nothing to a `disabled` host; the `reboot` command still reboots it.
 
 ## Can I export the update log from a specific refhost?
 

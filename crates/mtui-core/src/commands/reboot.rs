@@ -218,6 +218,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_disabled_host_is_rebooted_named_or_not() {
+        use mtui_hosts::{MockConnection, Target};
+        use mtui_types::enums::TargetState;
+        use mtui_types::hostlog::CommandLog;
+
+        use crate::commands::testkit::session_with_targets;
+
+        for argv in [&[][..], &["-t", "h1"]] {
+            let conn = MockConnection::new("h1")
+                .with_default(CommandLog::new("", "", "", 0, 0))
+                .with_changing_boot_id();
+            let target =
+                Target::with_connection("h1", TargetState::Disabled, Box::new(conn.clone()));
+            let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", vec![target]);
+            Reboot
+                .call(&mut session, &matches(&Reboot, argv))
+                .await
+                .unwrap();
+            assert_eq!(conn.fired_commands(), ["reboot"]);
+            assert_eq!(buf.contents(), "h1: rebooted & reconnected\n");
+        }
+    }
+
+    #[tokio::test]
     async fn one_host_never_rebooted_errors_and_reports_both() {
         // h2's boot id is unchanged → recorded failure; h1 rebooted cleanly.
         let (mut session, buf) =
