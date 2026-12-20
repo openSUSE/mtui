@@ -305,6 +305,35 @@ mod tests {
         assert!(out.contains("h1: reload failed"), "{out}");
     }
 
+    #[tokio::test]
+    async fn an_unreadable_base_product_file_is_reported_and_keeps_the_old_products() {
+        use mtui_types::system::{System, SystemProduct};
+        let conn = sles_15_sp5("h1").with_open_error("/etc/products.d/SLES.prod");
+        let mut target = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+        let before = System::new(
+            SystemProduct::new("SLES", "15-SP4", "x86_64"),
+            std::collections::BTreeSet::new(),
+            false,
+        );
+        target.set_system(before.clone(), false);
+        let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &[], "ok");
+        session.targets_mut().add(target);
+
+        let args = matches(&ReloadProducts, &["-t", "h1"]);
+        let err = ReloadProducts.call(&mut session, &args).await.unwrap_err();
+
+        assert!(
+            matches!(&err, CommandError::Other(m) if m == "reload_products failed on: h1"),
+            "{err:?}"
+        );
+        assert_eq!(
+            buf.contents(),
+            "h1: reload failed (sftp error on h1: open failed: /etc/products.d/SLES.prod)\n"
+        );
+        let after = session.targets().get("h1").unwrap().system();
+        assert!(*after == before, "{after:?}");
+    }
+
     /// A SLES 15-SP5 host whose products parse cleanly.
     fn sles_15_sp5(host: &str) -> MockConnection {
         let prod = br#"<product><name>SLES</name><baseversion>15</baseversion><patchlevel>5</patchlevel><arch>x86_64</arch></product>"#;

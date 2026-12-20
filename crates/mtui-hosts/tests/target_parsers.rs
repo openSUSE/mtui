@@ -262,11 +262,10 @@ async fn parse_sles_sap_16_adds_ha_addon() {
 
 #[tokio::test]
 async fn parse_dangling_baseproduct_symlink() {
-    // readlink resolves to SLES.prod but opening it raises a generic OSError.
+    // readlink resolves to SLES.prod, which is not there.
     let mut conn = MockConnection::new("host1")
-        .with_listing(PRODUCTS_DIR, ["SLES.prod"])
-        .with_link(BASEPRODUCT, "SLES.prod")
-        .with_open_error("/etc/products.d/SLES.prod");
+        .with_listing(PRODUCTS_DIR, [] as [&str; 0])
+        .with_link(BASEPRODUCT, "SLES.prod");
 
     let (system, transactional) = parse_system(&mut conn).await.expect("parse");
     assert!(system.dangling_base);

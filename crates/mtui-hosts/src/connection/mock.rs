@@ -885,9 +885,7 @@ impl MockConnection {
     }
 
     /// Scripts a file `path` to raise a generic (non not-found)
-    /// [`HostError::Sftp`] from [`sftp_open`](Connection::sftp_open), mirroring
-    /// a dangling symlink whose target open raises `OSError` rather than
-    /// `FileNotFoundError`.
+    /// [`HostError::Sftp`] from [`sftp_open`](Connection::sftp_open).
     #[must_use]
     pub fn with_open_error(mut self, path: impl Into<PathBuf>) -> Self {
         self.sftp_open_errors.insert(path.into());

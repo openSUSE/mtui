@@ -2439,6 +2439,50 @@ mod tests {
         assert_eq!(t.system().get_base().version, "15-SP6");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn connect_retries_then_reports_an_unreadable_base_product_file() {
+        let conn = MockConnection::new("test-host.example.com")
+            .with_listing("/etc/products.d", ["SLES.prod"])
+            .with_link("/etc/products.d/baseproduct", "SLES.prod")
+            .with_open_error("/etc/products.d/SLES.prod");
+        let mut t = enabled_with(conn);
+
+        let shown = "sftp error on test-host.example.com: open failed: /etc/products.d/SLES.prod";
+        let started = tokio::time::Instant::now();
+        let mut events = crate::target::test_support::capture_leveled_events(async {
+            let err = t.connect().await.expect_err("the base file is unreadable");
+            assert_eq!(err.to_string(), shown);
+        })
+        .await;
+
+        assert_eq!(started.elapsed(), std::time::Duration::from_millis(1500));
+        events.retain(|(_, l)| l.contains("system parse failed") || l.contains("dangling"));
+        let retry = |attempt: u32| {
+            (
+                tracing::Level::WARN,
+                format!(
+                    " message=connect: system parse failed; retrying \
+                     host=test-host.example.com error={shown} attempt={attempt}"
+                ),
+            )
+        };
+        assert_eq!(
+            events,
+            [
+                retry(1),
+                retry(2),
+                retry(3),
+                (
+                    tracing::Level::ERROR,
+                    format!(
+                        " message=connect: system parse failed after retries; dropping host \
+                         host=test-host.example.com error={shown} attempts=4"
+                    ),
+                ),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn connect_errors_when_transient_failure_exceeds_budget() {
         // If the SFTP session keeps timing out past the retry budget (3),

@@ -58,7 +58,7 @@ pub(crate) fn enabled_with(conn: MockConnection) -> Target {
 }
 
 thread_local! {
-    static SINK: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    static SINK: std::cell::RefCell<Option<Vec<(tracing::Level, String)>>> = const { std::cell::RefCell::new(None) };
 }
 
 struct CaptureLayer;
@@ -82,16 +82,25 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureLayer {
             if let Some(buf) = s.borrow_mut().as_mut() {
                 let mut v = FieldVisitor(String::new());
                 event.record(&mut v);
-                buf.push(v.0);
+                buf.push((*event.metadata().level(), v.0));
             }
         });
     }
 }
 
+/// The texts of [`capture_leveled_events`], one per line.
+pub(crate) async fn capture_events(f: impl std::future::Future<Output = ()>) -> String {
+    let events = capture_leveled_events(f).await;
+    let texts: Vec<String> = events.into_iter().map(|(_, text)| text).collect();
+    texts.join("\n")
+}
+
 /// Every event emitted by `f` on this thread, all fields included. The
 /// subscriber is global and only the sink is thread-local, so a callsite first
 /// reached from another thread cannot be cached as disabled.
-pub(crate) async fn capture_events(f: impl std::future::Future<Output = ()>) -> String {
+pub(crate) async fn capture_leveled_events(
+    f: impl std::future::Future<Output = ()>,
+) -> Vec<(tracing::Level, String)> {
     use tracing_subscriber::layer::SubscriberExt;
     static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     ONCE.get_or_init(|| {
@@ -101,7 +110,5 @@ pub(crate) async fn capture_events(f: impl std::future::Future<Output = ()>) -> 
     });
     SINK.with(|s| *s.borrow_mut() = Some(Vec::new()));
     f.await;
-    SINK.with(|s| s.borrow_mut().take())
-        .unwrap_or_default()
-        .join("\n")
+    SINK.with(|s| s.borrow_mut().take()).unwrap_or_default()
 }
