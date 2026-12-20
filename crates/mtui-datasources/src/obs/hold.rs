@@ -364,6 +364,36 @@ mod tests {
     }
 
     #[test]
+    fn a_comment_that_only_prints_like_the_group_or_holder_does_not_link_them() {
+        for (group, user) in [("qam-\u{200b}sle", "alice"), ("qam-sle", "al\u{200b}ice")] {
+            let reviews = grp("qam-sle", "accepted", &[("bob", T_ASSIGNED, ACCEPTED)])
+                + &usr("alice", "new", T_REASSIGNED, &reassigned(group, user));
+            assert_eq!(
+                group_hold(&req(&reviews), "qam-sle", "alice"),
+                GroupHold::Approved {
+                    by: Some(("bob".to_owned(), T_ASSIGNED.to_owned()))
+                },
+                "{group:?} {user:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_last_actor_who_only_prints_like_the_caller_does_not_make_them_the_holder() {
+        let reviews = grp(
+            "qam-sle",
+            "accepted",
+            &[("al\u{200b}ice", T_ASSIGNED, ACCEPTED)],
+        ) + &usr("alice", "new", T_REASSIGNED, "");
+        assert_eq!(
+            group_hold(&req(&reviews), "qam-sle", "alice"),
+            GroupHold::Approved {
+                by: Some(("al\u{200b}ice".to_owned(), T_ASSIGNED.to_owned()))
+            }
+        );
+    }
+
+    #[test]
     fn caller_holding_another_group_is_not_the_holder() {
         let reviews = grp("qam-sle", "accepted", &[("bob", T_ASSIGNED, ACCEPTED)])
             + &grp("qam-cloud", "accepted", &[("alice", T_APPROVED, ACCEPTED)])

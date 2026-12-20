@@ -366,6 +366,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_history_naming_a_lookalike_of_the_holder_is_disputed() {
+        let reviews =
+            accepted_by("qam-sle", "al\u{200b}ice", T1) + &user_review("alice", "new", "qam-sle");
+        assert_eq!(
+            gate("review", &reviews).groups[0].owner,
+            GroupOwner::Disputed {
+                hold: Some("alice".to_owned()),
+                history: vec!["al\u{200b}ice".to_owned()],
+            }
+        );
+    }
+
+    #[test]
+    fn a_history_of_a_lookalike_group_gives_the_group_no_owner() {
+        let reviews = "<review state='new' by_group='qam-sle'/>".to_owned()
+            + &accepted_by("qam-\u{200b}sle", "alice", T1);
+        let g = gate("review", &reviews);
+        assert_eq!(g.groups[0].group, "qam-sle");
+        assert_eq!(g.groups[0].owner, GroupOwner::Nobody);
+    }
+
     /// Automation groups are kept and flagged, as `open_reviews_in` lists
     /// them, so both views classify the same groups the same way.
     #[test]
