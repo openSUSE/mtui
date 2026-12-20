@@ -298,11 +298,30 @@ pub(crate) struct MinimalReport {
 /// A report document's `install.no_targets`, in text safe to print.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct NothingToInstall {
-    /// TeReGen's reason, userinfo masked, as one bounded line.
+    /// TeReGen's reason through `without_userinfo`, as one bounded line;
+    /// `not_composed` only when that is what TeReGen sent.
     pub reason: String,
-    /// The repositories TeReGen searched, userinfo masked: the first ten, one
-    /// bounded line each, then how many more there were.
+    /// The repositories TeReGen searched, each through `without_userinfo`:
+    /// the first ten, one bounded line each.
     pub searched: Vec<String>,
+    /// How many more there were.
+    #[serde(skip_serializing_if = "crate::route::is_zero")]
+    pub searched_omitted: usize,
+    /// Whether the reason is [`NOT_COMPOSED`], decided on the text as sent.
+    #[serde(skip)]
+    not_composed: bool,
+}
+
+/// The one reason the report schema names.
+const NOT_COMPOSED: &str = "not_composed";
+
+/// `raw`, or when it holds an `@`, `***@` and what follows its last one: the
+/// userinfo of a URL ends at an `@`, so none of it is left.
+fn without_userinfo(raw: &str) -> String {
+    match raw.rsplit_once('@') {
+        Some((_, after)) => format!("***@{after}"),
+        None => raw.to_owned(),
+    }
 }
 
 impl NothingToInstall {
@@ -312,42 +331,55 @@ impl NothingToInstall {
         let urls: Vec<String> = no_targets
             .searched
             .iter()
-            .map(|url| mtui_datasources::sanitize_url(url))
+            .map(|url| without_userinfo(url))
             .collect();
-        // Cleaned first: an escape sequence inside userinfo would hide it from the mask.
-        let reason = mtui_types::sanitize_urls_in_text(&one_line(&no_targets.reason, None));
+        // Masked before it is cleaned or cut, which can take the `@` away.
+        let mut reason = one_line(&without_userinfo(&no_targets.reason), Some(QUOTE_LIMIT));
+        if reason == NOT_COMPOSED {
+            // Spell out what cleaning hid; the real value has nothing to escape.
+            let spelled = no_targets.reason.escape_default().to_string();
+            reason = one_line(&spelled, Some(QUOTE_LIMIT));
+        }
+        let (searched, searched_omitted) = one_line_items(&urls, POINTER_LIMIT);
         Some(Self {
-            reason: one_line(&reason, Some(QUOTE_LIMIT)),
-            searched: one_line_items(&urls, POINTER_LIMIT),
+            reason,
+            searched,
+            searched_omitted,
+            not_composed: no_targets.reason == NOT_COMPOSED,
         })
     }
 
-    /// [`Self::of`] `doc`, unless it has an install target or its `composition` is not known.
-    pub(crate) fn beside(
-        doc: &mtui_types::report_document::ReportDocument,
-        composition: &crate::review::Composition,
-    ) -> Option<Self> {
-        use crate::review::Composition::Known;
-        (matches!(composition, Known { .. }) && doc.install.targets.is_empty())
+    /// [`Self::of`] `doc`, unless it has an install target.
+    pub(crate) fn beside(doc: &mtui_types::report_document::ReportDocument) -> Option<Self> {
+        doc.install
+            .targets
+            .is_empty()
             .then(|| Self::of(doc))
             .flatten()
     }
 
     /// The reason as a clause.
     fn why(&self) -> String {
-        match self.reason.as_str() {
-            "not_composed" => "no product composes this update".to_owned(),
-            other => format!("TeReGen gave the reason \"{other}\""),
+        if self.not_composed {
+            "no product composes this update".to_owned()
+        } else {
+            format!("TeReGen gave the reason \"{}\"", self.reason)
         }
+    }
+
+    /// The repositories searched as one line, when any is named.
+    fn searched_line(&self) -> Option<String> {
+        (!self.searched.is_empty())
+            .then(|| mtui_types::sanitize::join_omitted(&self.searched, self.searched_omitted))
     }
 
     /// What stands for the composing products, `with_searched` repositories or not.
     pub(crate) fn composed(&self, with_searched: bool) -> String {
-        let searched = if with_searched && !self.searched.is_empty() {
-            format!("; TeReGen searched {}", self.searched.join(", "))
-        } else {
-            String::new()
-        };
+        let searched = self
+            .searched_line()
+            .filter(|_| with_searched)
+            .map(|urls| format!("; TeReGen searched {urls}"))
+            .unwrap_or_default();
         format!(
             "none (minimal report with nothing to install: {}{searched})",
             self.why()
@@ -365,7 +397,7 @@ pub(crate) fn minimal_report(session: &Session) -> Option<MinimalReport> {
             meta.id(),
             nothing.why()
         ),
-        searched: (!nothing.searched.is_empty()).then(|| nothing.searched.join(", ")),
+        searched: nothing.searched_line(),
     })
 }
 
@@ -2582,7 +2614,7 @@ mod tests {
                  \"{reason}…[truncated]\", so there is nothing to install"
             )
         );
-        let host = |i: usize| format!("https://***@host{i}.invalid/ab");
+        let host = |i: usize| format!("***@host{i}.invalid/a b");
         let long = format!("https://long.invalid/{}…[truncated]", "p".repeat(179));
         assert_eq!(
             minimal.searched.unwrap(),
@@ -2597,7 +2629,7 @@ mod tests {
         assert!(minimal_report(&session).unwrap().searched.is_none());
     }
 
-    /// Userinfo that the reason's length limit would cut in two is masked whole.
+    /// The length limit falls on the `@`, which is found before the cut.
     #[test]
     fn a_reason_cut_inside_userinfo_shows_none_of_it() {
         use crate::commands::testkit::no_targets_session_with;
@@ -2606,12 +2638,186 @@ mod tests {
         });
         assert_eq!(
             minimal_report(&session).unwrap().why,
-            format!(
-                "SUSE:SLFO:1.2:7819 is a minimal report: TeReGen gave the reason \
-                 \"{} https://***@host.in…[truncated]\", so there is nothing to install",
-                "r".repeat(60)
+            "SUSE:SLFO:1.2:7819 is a minimal report: TeReGen gave the reason \
+             \"***@host.invalid/x\", so there is nothing to install"
+        );
+    }
+
+    /// What a minimal report with this reason and one searched entry shows.
+    fn nothing_of(reason: &str, searched: &str) -> NothingToInstall {
+        static DOC: std::sync::LazyLock<mtui_types::report_document::ReportDocument> =
+            std::sync::LazyLock::new(|| mtui_types::fixtures::slfo_minimal().parse().unwrap());
+        let mut doc = DOC.clone();
+        let no_targets = doc.install.no_targets.as_mut().unwrap();
+        no_targets.reason = reason.to_owned();
+        no_targets.searched = vec![searched.to_owned()];
+        NothingToInstall::of(&doc).unwrap()
+    }
+
+    /// A value holding an `@` shows what follows the last one, any other all of
+    /// it, as reason and as searched entry, in the text and in the JSON.
+    #[test]
+    fn a_value_shows_nothing_before_its_last_at_sign() {
+        let url = "***@host.invalid/x";
+        let mut cases = vec![
+            ("no\nsuch\tproduct".to_owned(), "no such product"),
+            ("a\nb \u{1b}]0;x:y\u{7}c".to_owned(), "a b c"),
+            (
+                "https://a.invalid\u{2028}https://b.invalid/x".to_owned(),
+                "https://a.invalid https://b.invalid/x",
+            ),
+            ("ask\nadmin@example.com".to_owned(), "***@example.com"),
+            (
+                "https://h.invalid\nask admin@example.com, then wait".to_owned(),
+                "***@example.com, then wait",
+            ),
+            (
+                "see https\u{9b}://user:secret@h.invalid/x\nno such product".to_owned(),
+                "***@h.invalid/x no such product",
+            ),
+            ("https://user:secret@".to_owned(), "***@"),
+        ];
+        for x in ["\n", "\t", "\u{2028}", "\u{2029}", "\r", "\r\n", "\n  "] {
+            for raw in [
+                format!("see https://us{x}er:secret@host.invalid/x"),
+                format!("see https://user:sec{x}ret@host.invalid/x"),
+                format!("see https://{x}user:secret{x}@host.invalid/x"),
+                format!("see https:{x}//user:secret@host.invalid/x"),
+                format!("https://a.invalid/x https:{x}//user:secret@host.invalid/x"),
+                format!("https://a.invalid https:/{x}/user:secret@host.invalid/x"),
+                format!("https://x:y@a.invalid/ https:{x}//user:secret@host.invalid/x"),
+            ] {
+                cases.push((raw, url));
+            }
+        }
+        for raw in [
+            "https://user:secret@host.invalid/x",
+            "see https://us\u{a0}er:secret@host.invalid/x",
+            "see https://us\u{3000}er:secret@host.invalid/x",
+            "see https://user:sec ret@host.invalid/x",
+            "see https://user:se\"]cret@host.invalid/x",
+            "see https://user:se/cr?e#t@host.invalid/x",
+            "see https://user:sec@ret@host.invalid/x",
+            "see https://user:secret\u{9b}@host.invalid/x",
+            "see https\u{9b}://user:secret@host.invalid/x",
+            "see https\u{1b}://user:secret@host.invalid/x",
+            "see https:\u{1b}[//user:secret@host.invalid/x",
+            "see https://user:secret\u{1b}]@\u{7}host.invalid/x",
+            "see https://user:secret\u{1b}@host.invalid/x",
+            "https://proxy.invalid/https://user:secret@host.invalid/x",
+            "https://a.invalid/ https://user:secret@host.invalid/x",
+            "https://a:b@a.invalid/ https://user:secret@host.invalid/x",
+        ] {
+            cases.push((raw.to_owned(), url));
+        }
+        let misses: Vec<_> = cases
+            .iter()
+            .filter_map(|(raw, want)| {
+                let nothing = nothing_of(raw, raw);
+                let text = nothing.composed(true);
+                let json = serde_json::to_value(&nothing).unwrap();
+                let right = json == serde_json::json!({"reason": want, "searched": [want]})
+                    && text
+                        == format!(
+                            "none (minimal report with nothing to install: TeReGen gave the \
+                             reason \"{want}\"; TeReGen searched {want})"
+                        );
+                (!right).then_some((raw, text))
+            })
+            .collect();
+        assert!(misses.is_empty(), "{misses:#?}");
+    }
+
+    /// Every ASCII character, every control, white space or invisible one of the
+    /// basic plane and some sequences, at every place of a later URL of a value:
+    /// no four characters in a row of its user name or password are shown.
+    #[test]
+    fn no_inserted_character_shows_userinfo() {
+        const USER: &str = "qwertyui";
+        const PASSWORD: &str = "zxcvbnmk";
+        let mut pieces: Vec<String> = ('\0'..='\u{ffff}')
+            .filter(|&c| {
+                c.is_ascii()
+                    || c.is_control()
+                    || c.is_whitespace()
+                    || mtui_types::sanitize::is_invisible_format(c)
+            })
+            .map(String::from)
+            .collect();
+        pieces.extend(
+            [
+                "",
+                "\r\n",
+                "\n  ",
+                "\u{2028}\u{2029}",
+                "\"]",
+                "://",
+                "\u{1b}[",
+                "\u{1b}]",
+                "\u{1b}[31m",
+                "\u{9d}/ ?\u{9c}",
+                "\u{1b}]@\u{7}",
+                "\u{1b}]@/\u{7}",
+                "\u{e0041}",
+            ]
+            .map(str::to_owned),
+        );
+        let parts: Vec<&str> = [USER, PASSWORD]
+            .iter()
+            .flat_map(|word| (0..=word.len() - 4).map(move |at| &word[at..at + 4]))
+            .collect();
+        let url = format!("https://{USER}:{PASSWORD}@h.invalid/x");
+        let mut misses = Vec::new();
+        for before in ["https://a.invalid/x ", "https://a:b@a.invalid/x "] {
+            for at in 0..=url.len() {
+                for piece in &pieces {
+                    let raw = format!("{before}{}{piece}{}", &url[..at], &url[at..]);
+                    let nothing = nothing_of(&raw, &raw);
+                    let shown = nothing.composed(true) + &serde_json::to_string(&nothing).unwrap();
+                    if parts.iter().any(|part| shown.contains(part)) {
+                        misses.push((raw, shown));
+                    }
+                }
+            }
+        }
+        assert!(
+            misses.is_empty(),
+            "{}: {:#?}",
+            misses.len(),
+            &misses[..misses.len().min(5)]
+        );
+    }
+
+    /// Only the value itself reads as `not_composed`, in the text and in the JSON.
+    #[test]
+    fn a_reason_that_only_looks_like_not_composed_is_told_apart() {
+        let shown = |raw: &str| {
+            let nothing = nothing_of(raw, "");
+            let json = serde_json::to_value(&nothing).unwrap();
+            (nothing.why(), json["reason"].as_str().unwrap().to_owned())
+        };
+        assert_eq!(
+            shown("not_composed"),
+            (
+                "no product composes this update".to_owned(),
+                "not_composed".to_owned()
             )
         );
+        for (raw, want) in [
+            ("not_composed\u{200b}", r"not_composed\u{200b}"),
+            ("not_composed\u{1b}[0m", r"not_composed\u{1b}[0m"),
+            ("\u{202e}not_composed", r"\u{202e}not_composed"),
+            ("not_\rcomposed", r"not_\rcomposed"),
+            ("not_composed\n", "not_composed "),
+        ] {
+            assert_eq!(
+                shown(raw),
+                (
+                    format!("TeReGen gave the reason \"{want}\""),
+                    want.to_owned()
+                )
+            );
+        }
     }
 
     #[test]

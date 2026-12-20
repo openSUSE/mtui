@@ -50,7 +50,8 @@ impl Command for ListMetadata {
                      out, so --all-templates is refused and, with several templates loaded, \
                      -T picks one. The first metadata row is Composed, the products composing \
                      a loaded SLFO update's binaries; when it reads none, the object also has \
-                     nothing_to_install {reason, searched}, the report's install.no_targets",
+                     nothing_to_install {reason, searched, searched_omitted?}, the report's \
+                     install.no_targets",
                 ),
         )
     }
@@ -137,7 +138,7 @@ fn composed(session: &Session) -> (String, Option<NothingToInstall>) {
         Composition::Unknown { reason } => format!("unknown ({reason})"),
         known @ Composition::Known { .. } => {
             let doc = base.document.as_ref();
-            if let Some(nothing) = doc.and_then(|doc| NothingToInstall::beside(doc, &known)) {
+            if let Some(nothing) = doc.and_then(NothingToInstall::beside) {
                 return (nothing.composed(true), Some(nothing));
             }
             format!("{known} ({BUILT_SET_UNKNOWN})")
@@ -343,7 +344,7 @@ mod tests {
         let value = format!(
             "none (minimal report with nothing to install: TeReGen gave the reason \
              \"{reason}\"; TeReGen searched {})",
-            searched.join(", ")
+            searched.join(", ") + ", and 2 more"
         );
         assert_eq!(
             composed_row(&doc, false).await,
@@ -353,7 +354,7 @@ mod tests {
         assert_eq!(out["metadata"][0]["value"], value.as_str());
         assert_eq!(
             out["nothing_to_install"],
-            json!({"reason": reason, "searched": searched})
+            json!({"reason": reason, "searched": searched, "searched_omitted": 2})
         );
     }
 

@@ -972,9 +972,18 @@ and nothing is written there.
     When that document is a minimal report (`install.no_targets` and no
     install target), the
     row's `composition` stays `known` with empty `groups`, and that row
-    alone also has `nothing_to_install: {"reason", "searched"}`: TeReGen's
-    reason and the repositories it searched, userinfo masked in both, at most
-    ten and then `and <n> more`. Its line is `composed: <update>: none (minimal
+    alone also has `nothing_to_install: {"reason", "searched",
+    "searched_omitted"?}`: TeReGen's reason and the repositories it searched,
+    without URL userinfo: of a value that holds an `@`, only `***@` and what
+    follows its last `@` is shown, so a mail address, or an `@` in a URL's
+    path, hides the text before it too. `report_section_read` and
+    `report_field_read` still return the document as it is. `searched` lists at most ten;
+    `searched_omitted` counts the rest and is left out when there is none (the
+    text ends `, and <n> more`). A reason is cut after 80 characters and a
+    repository after 200, marked `…[truncated]`. `reason` is `not_composed`
+    only when TeReGen sent exactly that: a value that merely reads so once
+    its invisible characters are dropped is given with them escaped
+    (`not_composed\u{200b}`). Its line is `composed: <update>: none (minimal
     report with nothing to install: no product composes this update; TeReGen
     searched <repositories>)`, with `TeReGen gave the reason "<reason>"` for
     another reason and no `; TeReGen searched …` when none is named. The row
@@ -1101,8 +1110,7 @@ and nothing is written there.
     `(built set unknown: binaries no product composes are not shown)`,
     except for a minimal report not loaded stale: that is `none (minimal
     report with nothing to install: …)` as `review_state` words it, and
-    `--json` then also has `review_state`'s `nothing_to_install: {"reason",
-    "searched"}`.
+    `--json` then also has `review_state`'s `nothing_to_install`.
   - `list_metadata` puts `Embargoed` first and reads the dashboard once per
     template; a failed read shows `unknown (<reason>)` and the call still
     succeeds. `list_metadata --json` prints `{"rrid", "embargoed",
@@ -1164,8 +1172,8 @@ and nothing is written there.
   minimal report at the pull request head `composed` is `none (minimal
   report with nothing to install: no product composes this update)`, or
   `TeReGen gave the reason "<reason>"` there, and `review` has
-  `review_state`'s `nothing_to_install` without its `searched`: ask
-  `review_state` for those too. When any row's composition is known and not
+  `review_state`'s `nothing_to_install` with its `reason` alone: ask
+  `review_state` for the repositories. When any row's composition is known and not
   a minimal report's, `notes` (a `note:` line in the text) says that
   only the binaries some product composes are named. It fails the same way. Without
   `live` the tool's output and cost are unchanged. The tool is still

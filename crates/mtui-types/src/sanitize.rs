@@ -199,25 +199,34 @@ pub fn quoted(text: &str, limit: usize) -> String {
     }
 }
 
-/// The first ten `items`, each through [`one_line`] at `limit`, then how many
+/// The first ten `items`, each through [`one_line`] at `limit`, and how many
 /// more there were.
 #[must_use]
-pub fn one_line_items(items: &[String], limit: usize) -> Vec<String> {
-    let mut out: Vec<String> = items
+pub fn one_line_items(items: &[String], limit: usize) -> (Vec<String>, usize) {
+    let shown = items
         .iter()
         .take(LIST_LIMIT)
         .map(|item| one_line(item, Some(limit)))
         .collect();
-    if items.len() > LIST_LIMIT {
-        out.push(format!("and {} more", items.len() - LIST_LIMIT));
+    (shown, items.len().saturating_sub(LIST_LIMIT))
+}
+
+/// `items` as one comma-separated line, then how many were `omitted`, if any.
+#[must_use]
+pub fn join_omitted(items: &[String], omitted: usize) -> String {
+    let line = items.join(", ");
+    if omitted == 0 {
+        line
+    } else {
+        format!("{line}, and {omitted} more")
     }
-    out
 }
 
 /// [`one_line_items`] as one comma-separated line.
 #[must_use]
 pub fn one_line_list(items: &[String], limit: usize) -> String {
-    one_line_items(items, limit).join(", ")
+    let (shown, omitted) = one_line_items(items, limit);
+    join_omitted(&shown, omitted)
 }
 
 /// An ECMA-48 intermediate byte (0x20–0x2F).

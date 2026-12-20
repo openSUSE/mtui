@@ -523,7 +523,7 @@ pub(crate) mod testkit {
             searched[2] = searched[2].replace("user", "us\u{1b}[?25ler");
             doc["install"]["no_targets"] = serde_json::json!({
                 "reason": format!(
-                    "zz\n\u{1b}[2Jforged\r\u{9b}1m https://us\u{1b}[0mer:secret@host.invalid/x {}",
+                    "see https://u\ns\u{1b}[0mer:sec\u{2028}ret@host.invalid/x\n\u{1b}[2Jforged\r\u{9b}1m {}",
                     "r".repeat(200)
                 ),
                 "searched": searched,
@@ -532,14 +532,13 @@ pub(crate) mod testkit {
         }
 
         /// The reason and the searched entries [`hostile_no_targets`] must
-        /// print as.
+        /// print as, two entries left out.
         pub(crate) fn hostile_no_targets_cleaned() -> (String, Vec<String>) {
             let mut searched: Vec<String> = (0..10)
-                .map(|i| format!("https://***@host{i}.invalid/ab"))
+                .map(|i| format!("***@host{i}.invalid/a b"))
                 .collect();
             searched[1] = format!("https://long.invalid/{}…[truncated]", "p".repeat(179));
-            searched.push("and 2 more".to_owned());
-            let reason = "zz forged https://***@host.invalid/x ";
+            let reason = "***@host.invalid/x forged ";
             (
                 format!("{reason}{}…[truncated]", "r".repeat(80 - reason.len())),
                 searched,
