@@ -3410,7 +3410,8 @@ before the next whitespace, `/`, `?` or `#` that is shown, and nothing inside
 an escape sequence is shown, while a shell still splits there. So it never
 writes a plain `***@`, but how many words it removed:
 `curl https://<words redacted: 4>@b` can stand for one URL or for a URL and
-the commands after it. Escape sequences elsewhere are recorded as sent. A `"`
+the commands after it. A client can bring that about on purpose, so take such a
+mark as a gap in the record. Escape sequences elsewhere are recorded as sent. A `"`
 followed by `,`, `:`, `}` or `]` ends a URL too, as in compact JSON, unless a
 dropped character breaks its `://`, or whitespace, `/`, `?` or `#` that is not
 shown stands before its last `@`; a colour code has none of these. What is shown
@@ -3436,7 +3437,8 @@ its word and that this ends, as above. And the scanner works on whole words, so
 commands in the same word go unmarked: with userinfo, which it reads up to the
 last `@` of the authority (`https://h;reboot;echo@x` records `https://***@x`),
 and with a redacted value (`DB_PASSWORD=x;reboot` records
-`DB_PASSWORD=<redacted>`).
+`DB_PASSWORD=<redacted>`). A client can do this on purpose too, and no mark
+shows it.
 
 All file I/O runs on the blocking pool (`spawn_blocking`), so a down or slow
 disk never stalls the dispatch worker or the other calls it is serving — the
@@ -3468,7 +3470,8 @@ byte-identical).
 
 Each record carries closed `mtui.*` attributes (`tool`, `event`, `seq`,
 `transport`, `session.id`, plus `outcome` when there is one, `response_bytes`
-when sized, and allowlisted kwarg keys) and the W3C trace ids when the client supplied a strict lowercase
+when sized, and allowlisted kwarg keys; `mtui.tool`, `mtui.template` and
+`mtui.job_id` are masked as in the record) and the W3C trace ids when the client supplied a strict lowercase
 55-byte `traceparent` via `_meta` (also echoed as the record's `trace` field;
 `session.id` stays server-minted). A valid `tracestate` rides the verbatim
 JSONL body as the record's `tracestate` field but is never an indexed
