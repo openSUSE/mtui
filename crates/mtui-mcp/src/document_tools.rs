@@ -573,7 +573,7 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
              list, is not sent back. A part the report schema would refuse, one that cannot be read, a key mtui does not model, or a text \
              holding a control character (DEL and C1 included) other than tab, newline and carriage return, an \
              invisible format character (a bidi control, a zero-width character or a soft hyphen, say) or a \
-             line or paragraph separator (U+2028, U+2029) is dropped and named in `dropped` (with a `by_tool` name goes its item, and the list is written without it, even when that leaves it empty); the call is refused only when nothing fits. mtui \
+             line or paragraph separator (U+2028, U+2029) is dropped and named in `dropped` (with a `by_tool` name goes its item; a `rounds` or `by_tool` list whose items were all dropped is not written, one sent empty is). An object the schema accepts, outside a list, counts as nothing when it holds nothing, and the call is refused only when nothing fits. mtui \
              adds the `waits.session_busy` and per-host `host_time` it measured; `tokens.by_tool` \
              is the client's to fill. Kept in memory while the template is loaded; `commit` \
              sends it and report_statistics_sync back-fills it. Refused, storing nothing, while \
@@ -600,7 +600,7 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
              send it now: report_statistics_write's parts laid over what mtui measured, laid \
              over TeReGen's copy. `statistics` is null when mtui has nothing to add and read \
              nothing. Parts of TeReGen's section mtui does not model or cannot read, and a `harness`, a `model` name or a `by_tool` item (its counts too) holding a \
-             character report_statistics_write drops a text for, are sent \
+             character report_statistics_write drops a text for, and, outside a list, an empty object, are sent \
              back but not shown, and `waits.session_busy` is as last measured by report_statistics_write, \
              report_statistics_sync or `commit`. The reply is not input for \
              report_statistics_write: write only the parts the client owns, because a \

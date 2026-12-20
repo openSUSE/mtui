@@ -5709,7 +5709,7 @@ async fn statistics_write_merges_part_by_part_and_names_what_it_dropped() {
     );
     assert_eq!(
         local_statistics(&session, RRID).await,
-        json!({"time": {"wall": {"total": 6.0, "active": 1.0}, "waits": {}}})
+        json!({"time": {"wall": {"total": 6.0, "active": 1.0}}})
     );
 }
 
@@ -5957,8 +5957,62 @@ async fn statistics_write_drops_and_names_text_holding_a_character_it_refuses() 
     );
     assert_eq!(
         local_statistics(&session, RRID).await,
-        json!({"tokens": {"model": ["m"], "attribution": "exact", "by_tool": []}})
+        json!({"tokens": {"model": ["m"], "attribution": "exact"}})
     );
+}
+
+/// Mutations caught: a section left with nothing answered as `{"tokens": {}}`
+/// or with an empty list in it, instead of null.
+#[tokio::test]
+async fn statistics_read_is_null_when_mtui_refuses_all_of_teregens() {
+    for tokens in [
+        json!({"harness": "open\u{9b}code"}),
+        json!({"by_tool": [{"tool": "my\u{ad}tool", "calls": 3}]}),
+        json!({"by_phase": {"Bad": {"input": 1}}}),
+    ] {
+        for served in [true, false] {
+            let out = read_of_tokens(tokens.clone(), served).await;
+            assert_eq!(out["served"], json!(served));
+            assert_eq!(out["statistics"], Value::Null, "{out}");
+        }
+    }
+}
+
+/// A write whose parts were all refused, or that holds only empty objects,
+/// is refused and leaves an earlier one alone; a list sent empty is stored.
+/// Mutations caught: an object or a list left with nothing stored, and a list
+/// sent empty refused.
+#[tokio::test]
+async fn statistics_write_stores_no_part_left_with_nothing_but_a_list_sent_empty() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    serve_statistics(&session, RRID).await;
+    let write = |statistics: Value| json!({ "statistics": statistics });
+    let earlier = json!({"tokens": {"by_tool": [{"tool": "ok", "calls": 5}]}});
+    call(&session, "report_statistics_write", write(earlier.clone())).await;
+
+    for (statistics, dropped) in [
+        (
+            json!({"tokens": {"harness": "x\u{ad}"}}),
+            json!([{"pointer": "/statistics/tokens/harness", "reason": TEXT_REFUSAL}]),
+        ),
+        (
+            json!({"tokens": {"by_tool": [{"tool": "my\u{ad}tool", "calls": 3}]}}),
+            json!([{"pointer": "/statistics/tokens/by_tool/0", "reason": TEXT_REFUSAL}]),
+        ),
+        (json!({"time": {"wall": {}}, "tokens": {}}), json!([])),
+    ] {
+        let msg = refusal(&session, "report_statistics_write", write(statistics)).await;
+        assert!(
+            msg.contains(&format!("nothing in `statistics` fits: {dropped}")),
+            "{msg}"
+        );
+        assert_eq!(local_statistics(&session, RRID).await, earlier);
+    }
+
+    let empty = json!({"tokens": {"by_tool": []}});
+    let out = call(&session, "report_statistics_write", write(empty.clone())).await;
+    assert_eq!(out, json!({"id": DOCUMENT_ID, "dropped": []}));
+    assert_eq!(local_statistics(&session, RRID).await, empty);
 }
 
 /// Mutations caught: the `template` argument ignored, and an unscoped read

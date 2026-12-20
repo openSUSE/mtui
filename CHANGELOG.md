@@ -83,9 +83,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   alone and at its own pointer, and each text holding a control character
   other than tab, newline and carriage return, an invisible format character
   (a bidi control or a zero-width character, say) or a line or paragraph
-  separator (U+2028, U+2029; with a `by_tool` name goes its item), and is
-  refused while TeReGen's
-  schema is not confirmed to serve the section; mtui adds
+  separator (U+2028, U+2029; with a `by_tool` name goes its item).
+  A `rounds` or `by_tool` list whose items were all dropped is not written,
+  one sent empty is, and an object the schema accepts, outside a list,
+  counts as nothing when it holds nothing. The call is refused when nothing
+  fits and while TeReGen's schema is not confirmed to serve the section;
+  mtui adds
   `waits.session_busy` and per-host `host_time` (prepare counted as install,
   downgrade as cleanup);
   `commit` and `report_statistics_sync` measure the waits again as they
@@ -135,11 +138,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   the section.
 - `report_check` warns `statistics-malformed` for each part of the report's
   `statistics` section mtui leaves out of what it reads, other than a key it
-  does not model, naming its pointer and the reason: a negative duration,
-  say, or a round numbered 0. A part the report schema accepts can be among
-  them: a list holding a count written as a float (`2.0`) or too large
-  (`1e30`), or a `harness` holding a character `report_statistics_write`
-  drops a text for. A section that is
+  does not model or an empty object the schema accepts, naming its pointer
+  and the reason: a negative duration, say, or a round numbered 0. A part the
+  report schema accepts can be among them: a list holding a count written
+  as a float (`2.0`) or too large (`1e30`), or a `harness` holding a
+  character `report_statistics_write` drops a text for. A section that is
   not JSON mtui can read is one warning. `commit` sends such a part back as
   it came, unless a part the client wrote or mtui measured replaces it. A
   key mtui does not model is not malformed: it gets no line at any depth,

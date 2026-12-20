@@ -307,7 +307,7 @@ fn same(a: &Value, b: &Value) -> bool {
 }
 
 /// Removes every `null` member under `value`, naming each, and every object
-/// that held only nulls, which would read as a part holding nothing.
+/// that held only nulls, which would not read where a value belongs.
 fn drop_nulls(value: &mut Value, at: &mut String, dropped: &mut Vec<Dropped>) {
     let Value::Object(members) = value else {
         return;
@@ -416,17 +416,9 @@ const SECTION: Shape = Shape::Fields(&[
     ),
 ]);
 
-/// Removes every member under `value` whose key `shape` lacks, naming each,
-/// and, with `prune`, every object left empty by that, which would read as a
-/// part holding nothing. A value of another type than `shape` expects is left
-/// as it is.
-fn strip_unmodelled(
-    value: &mut Value,
-    shape: &Shape,
-    prune: bool,
-    at: &mut String,
-    dropped: &mut Vec<Dropped>,
-) {
+/// Removes every member under `value` whose key `shape` lacks, naming each. A
+/// value of another type than `shape` expects is left as it is.
+fn strip_unmodelled(value: &mut Value, shape: &Shape, at: &mut String, dropped: &mut Vec<Dropped>) {
     match (shape, value) {
         (Shape::Fields(_) | Shape::Map(_), Value::Object(members)) => {
             members.retain(|key, member| {
@@ -441,9 +433,8 @@ fn strip_unmodelled(
                 at.push('/');
                 at.push_str(&escape_token(key));
                 let keep = if let Some(inner) = inner {
-                    let held = !matches!(member, Value::Object(m) if m.is_empty());
-                    strip_unmodelled(member, inner, prune, at, dropped);
-                    !prune || !held || !matches!(member, Value::Object(m) if m.is_empty())
+                    strip_unmodelled(member, inner, at, dropped);
+                    true
                 } else {
                     dropped.push(Dropped {
                         pointer: at.clone(),
@@ -460,8 +451,7 @@ fn strip_unmodelled(
             for (i, item) in items.iter_mut().enumerate() {
                 let mark = at.len();
                 at.push_str(&format!("/{i}"));
-                // A list item may require an object, which pruning would take.
-                strip_unmodelled(item, each, false, at, dropped);
+                strip_unmodelled(item, each, at, dropped);
                 at.truncate(mark);
             }
         }
@@ -491,13 +481,19 @@ impl Statistics {
     /// The section with every part the schema or mtui's text rule refuses
     /// removed, and each removal named. A value is never shortened: an
     /// over-long string goes whole, an over-full list or map loses its
-    /// entries past the cap.
+    /// entries past the cap. A list whose every item was refused is left out
+    /// whole, one given empty is kept (a `model` list aside); an object
+    /// outside a list that holds nothing is left out, unnamed.
     #[must_use]
     pub fn fit(self) -> (Self, Vec<Dropped>) {
         let mut fit = Fitter::default();
         let fitted = Self {
-            time: self.time.map(|t| fit.time(t, "/statistics/time")),
-            tokens: self.tokens.map(|t| fit.tokens(t, "/statistics/tokens")),
+            time: self
+                .time
+                .and_then(|t| held(fit.time(t, "/statistics/time"))),
+            tokens: self
+                .tokens
+                .and_then(|t| held(fit.tokens(t, "/statistics/tokens"))),
         };
         (fitted, fit.dropped)
     }
@@ -593,7 +589,7 @@ impl Statistics {
         let mut out = Self::default();
         let mut dropped = Vec::new();
         let mut at = String::from("/statistics");
-        strip_unmodelled(&mut section, &SECTION, true, &mut at, &mut dropped);
+        strip_unmodelled(&mut section, &SECTION, &mut at, &mut dropped);
         drop_nulls(&mut section, &mut at, &mut dropped);
         let mut unreadable = |pointer: String| {
             dropped.push(Dropped {
@@ -626,6 +622,11 @@ impl Statistics {
     }
 }
 
+/// `part`, unless it holds nothing.
+fn held<T: Default + PartialEq>(part: T) -> Option<T> {
+    (part != T::default()).then_some(part)
+}
+
 #[derive(Default)]
 struct Fitter {
     dropped: Vec<Dropped>,
@@ -642,31 +643,35 @@ impl Fitter {
 
     fn time(&mut self, time: Time, at: &str) -> Time {
         Time {
-            timeline: time.timeline.map(|t| Timeline {
-                picked_at: self.timestamp(t.picked_at, &format!("{at}/timeline/picked_at")),
-                validation_started_at: self.timestamp(
-                    t.validation_started_at,
-                    &format!("{at}/timeline/validation_started_at"),
-                ),
-                validation_finished_at: self.timestamp(
-                    t.validation_finished_at,
-                    &format!("{at}/timeline/validation_finished_at"),
-                ),
-                ready_at: self.timestamp(t.ready_at, &format!("{at}/timeline/ready_at")),
-                decided_at: self.timestamp(t.decided_at, &format!("{at}/timeline/decided_at")),
+            timeline: time.timeline.and_then(|t| {
+                held(Timeline {
+                    picked_at: self.timestamp(t.picked_at, &format!("{at}/timeline/picked_at")),
+                    validation_started_at: self.timestamp(
+                        t.validation_started_at,
+                        &format!("{at}/timeline/validation_started_at"),
+                    ),
+                    validation_finished_at: self.timestamp(
+                        t.validation_finished_at,
+                        &format!("{at}/timeline/validation_finished_at"),
+                    ),
+                    ready_at: self.timestamp(t.ready_at, &format!("{at}/timeline/ready_at")),
+                    decided_at: self.timestamp(t.decided_at, &format!("{at}/timeline/decided_at")),
+                })
             }),
-            wall: time.wall.map(|w| Wall {
-                total: self.seconds(w.total, &format!("{at}/wall/total")),
-                active: self.seconds(w.active, &format!("{at}/wall/active")),
-                waiting: self.seconds(w.waiting, &format!("{at}/wall/waiting")),
+            wall: time.wall.and_then(|w| {
+                held(Wall {
+                    total: self.seconds(w.total, &format!("{at}/wall/total")),
+                    active: self.seconds(w.active, &format!("{at}/wall/active")),
+                    waiting: self.seconds(w.waiting, &format!("{at}/wall/waiting")),
+                })
             }),
             by_phase: time
                 .by_phase
-                .map(|m| self.seconds_by_name(m, &format!("{at}/by_phase"))),
+                .and_then(|m| self.seconds_by_name(m, &format!("{at}/by_phase"))),
             by_activity: time
                 .by_activity
-                .map(|m| self.seconds_by_name(m, &format!("{at}/by_activity"))),
-            rounds: time.rounds.map(|rounds| {
+                .and_then(|m| self.seconds_by_name(m, &format!("{at}/by_activity"))),
+            rounds: time.rounds.and_then(|rounds| {
                 self.list(rounds, &format!("{at}/rounds"), |fit, round, at| {
                     fit.round(&round.kind, round.n, &at)?;
                     Some(TimeRound {
@@ -678,14 +683,14 @@ impl Fitter {
             }),
             waits: time
                 .waits
-                .map(|m| self.seconds_by_name(m, &format!("{at}/waits"))),
-            host_time: time.host_time.map(|hosts| {
+                .and_then(|m| self.seconds_by_name(m, &format!("{at}/waits"))),
+            host_time: time.host_time.and_then(|hosts| {
                 self.map(
                     hosts,
                     &format!("{at}/host_time"),
                     |host| is_valid_host(host),
                     "not a host name",
-                    |fit, ops, at| Some(fit.seconds_by_name(ops, &at)),
+                    |fit, ops, at| fit.seconds_by_name(ops, &at),
                 )
             }),
         }
@@ -700,17 +705,17 @@ impl Fitter {
             attribution: tokens.attribution,
             by_phase: tokens
                 .by_phase
-                .map(|m| self.counts_by_name(m, &format!("{at}/by_phase"))),
+                .and_then(|m| self.counts_by_name(m, &format!("{at}/by_phase"))),
             by_activity: tokens
                 .by_activity
-                .map(|m| self.counts_by_name(m, &format!("{at}/by_activity"))),
-            rounds: tokens.rounds.map(|rounds| {
+                .and_then(|m| self.counts_by_name(m, &format!("{at}/by_activity"))),
+            rounds: tokens.rounds.and_then(|rounds| {
                 self.list(rounds, &format!("{at}/rounds"), |fit, round, at| {
                     fit.round(&round.kind, round.n, &at)?;
                     Some(round)
                 })
             }),
-            by_tool: tokens.by_tool.map(|tools| {
+            by_tool: tokens.by_tool.and_then(|tools| {
                 self.list(tools, &format!("{at}/by_tool"), |fit, tool, at| {
                     fit.text(Some(tool.tool.clone()), at)?;
                     Some(tool)
@@ -723,13 +728,13 @@ impl Fitter {
         match model {
             Model::One(name) => self.text(Some(name), at.to_owned()).map(Model::One),
             Model::Many(names) => {
-                let names = self.list(names, at, |fit, name, at| fit.text(Some(name), at));
-                if names.is_empty() {
+                let names = self
+                    .list(names, at, |fit, name, at| fit.text(Some(name), at))
+                    .filter(|names| !names.is_empty());
+                if names.is_none() {
                     self.drop(at.to_owned(), "an empty model list");
-                    None
-                } else {
-                    Some(Model::Many(names))
                 }
+                names.map(Model::Many)
             }
         }
     }
@@ -752,7 +757,7 @@ impl Fitter {
         &mut self,
         map: BTreeMap<Name, Seconds>,
         at: &str,
-    ) -> BTreeMap<Name, Seconds> {
+    ) -> Option<BTreeMap<Name, Seconds>> {
         self.map(
             map,
             at,
@@ -766,13 +771,13 @@ impl Fitter {
         &mut self,
         map: BTreeMap<Name, TokenCounts>,
         at: &str,
-    ) -> BTreeMap<Name, TokenCounts> {
+    ) -> Option<BTreeMap<Name, TokenCounts>> {
         self.map(
             map,
             at,
             |name| name.is_valid(),
             "not a name",
-            |_, c, _| Some(c),
+            |_, c, _| held(c),
         )
     }
 
@@ -817,12 +822,14 @@ impl Fitter {
     }
 
     /// The items `keep` accepts, up to [`CAP`]; `keep` gets each item's pointer.
+    /// `None` when there were items and none was accepted.
     fn list<T>(
         &mut self,
         items: Vec<T>,
         at: &str,
         mut keep: impl FnMut(&mut Self, T, String) -> Option<T>,
-    ) -> Vec<T> {
+    ) -> Option<Vec<T>> {
+        let given_empty = items.is_empty();
         let mut out = Vec::new();
         for (i, item) in items.into_iter().enumerate() {
             let at = format!("{at}/{i}");
@@ -832,11 +839,11 @@ impl Fitter {
                 out.push(item);
             }
         }
-        out
+        (given_empty || !out.is_empty()).then_some(out)
     }
 
     /// The entries whose key passes `key_ok` and whose value `keep` accepts,
-    /// up to [`CAP`].
+    /// up to [`CAP`]; `None` when that leaves none.
     fn map<K: Ord + AsRef<str>, V>(
         &mut self,
         map: BTreeMap<K, V>,
@@ -844,7 +851,7 @@ impl Fitter {
         key_ok: impl Fn(&K) -> bool,
         bad_key: &str,
         mut keep: impl FnMut(&mut Self, V, String) -> Option<V>,
-    ) -> BTreeMap<K, V> {
+    ) -> Option<BTreeMap<K, V>> {
         let mut out = BTreeMap::new();
         for (key, value) in map {
             let at = format!("{at}/{}", escape_token(key.as_ref()));
@@ -856,7 +863,7 @@ impl Fitter {
                 out.insert(key, value);
             }
         }
-        out
+        (!out.is_empty()).then_some(out)
     }
 }
 

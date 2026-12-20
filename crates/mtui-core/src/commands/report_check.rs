@@ -5041,12 +5041,15 @@ mod tests {
         );
     }
 
-    /// Mutations caught: a line whenever the section is present, or whenever
-    /// it is absent.
+    /// Mutations caught: a line whenever the section is present, whenever it is
+    /// absent, or for an empty object the schema accepts.
     #[tokio::test]
     async fn absent_or_readable_statistics_add_no_line() {
         let doc = finished_manual();
-        let readable = json!({"time": {"wall": {"total": 5}}, "tokens": {"harness": "opencode"}});
+        let readable = json!({
+            "time": {"wall": {"total": 5}, "timeline": {}},
+            "tokens": {"harness": "opencode"},
+        });
         for argv in [&[][..], &["--json"]] {
             let (mut s, plain, _wd) = session_with_protocol(&doc).await;
             run(&mut s, argv).await.unwrap();
