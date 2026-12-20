@@ -4640,12 +4640,7 @@ mod embargo_tests {
     /// then fails naming the dashboard.
     #[tokio::test]
     async fn json_over_a_transport_failure_is_unknown_and_fails() {
-        let port = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap().port()
-        };
-        let (_teregen, mut session, buf) =
-            session_for(&[YES, NO], &format!("http://127.0.0.1:{port}")).await;
+        let (_teregen, mut session, buf) = session_for(&[YES, NO], "http://127.0.0.1:1").await;
         let err = run(&mut session, &["--json", "--embargoed", "all"])
             .await
             .unwrap_err();
