@@ -281,18 +281,10 @@ impl russh::server::Handler for TestSshSession {
             return Ok(());
         }
 
-        // Trickles forever: the continuous output keeps the inactivity window
-        // from firing, so only the absolute deadline can stop it.
-        if command == "trickle-forever" {
-            loop {
-                session.data(channel_id, b".".to_vec())?;
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        }
-
-        // Like `trickle-forever`, but the output is pushed from a spawned task
-        // so it is actually delivered while the command runs. `flood-async`
-        // never pauses, so the client always has a message ready.
+        // Trickles forever, so only the absolute deadline can stop it. The
+        // output is pushed from a spawned task: data queued by a handler that
+        // never returns is not sent. `flood-async` never pauses, so the client
+        // always has a message ready.
         if command.starts_with("trickle-async ") || command.starts_with("flood-async ") {
             let pause = command
                 .starts_with("trickle-async ")
@@ -1135,19 +1127,17 @@ async fn run_truncates_oversized_stdout() {
 #[tokio::test]
 async fn run_aborts_continuous_output_at_absolute_deadline() {
     let port = start_server(SharedFs::default()).await;
-    // Headless (no timeout prompt), so a short inactivity window makes the
-    // absolute deadline small and stops the trickling command. Only the
-    // *command* window is narrowed: the short value must not also bound the
-    // loopback handshake, which can exceed 50ms on a loaded CI runner.
-    let mut conn = connect(port, CommandTimeout::from_secs(5))
+    // Headless (no timeout prompt). The 30 s window cannot end a command that
+    // keeps sending, so only the absolute deadline stops it.
+    let mut conn = connect(port, CommandTimeout::from_secs(30))
         .await
-        .with_command_timeout(CommandTimeout::new(Duration::from_millis(50)));
-    let err = tokio::time::timeout(Duration::from_secs(10), conn.run("trickle-forever"))
+        .with_command_deadline(Duration::from_millis(500));
+    let err = tokio::time::timeout(Duration::from_secs(10), conn.run("trickle-async -"))
         .await
         .expect("run must return before the test-level timeout")
         .expect_err("continuous output should hit the absolute deadline");
     assert!(
-        matches!(&err, mtui_hosts::HostError::Timeout { command } if command == "trickle-forever"),
+        matches!(&err, mtui_hosts::HostError::Timeout { command } if command == "trickle-async -"),
         "unexpected error: {err:?}"
     );
 }
@@ -3138,19 +3128,21 @@ async fn run_absolute_deadline_error_and_log_mask_the_command_credentials() {
     use crate::repository_redaction::{URL, assert_no_credentials, capture_events};
 
     // `trickle-async` ends at the deadline-bounded wait; `flood-async` at the
-    // deadline check ahead of each message.
+    // deadline check ahead of each message. The 30 s window keeps a slow
+    // runner off the no-output path.
     for verb in ["trickle-async", "flood-async"] {
         let port = start_server(SharedFs::default()).await;
-        let mut conn = connect(port, CommandTimeout::from_secs(5))
+        let mut conn = connect(port, CommandTimeout::from_secs(30))
             .await
-            .with_command_timeout(CommandTimeout::new(Duration::from_millis(150)));
+            .with_command_deadline(Duration::from_millis(500));
         let command = format!("{verb} {URL}");
 
         let mut err = None;
         let events = capture_events(|| async {
             err = Some(
-                conn.run(&command)
+                tokio::time::timeout(Duration::from_secs(10), conn.run(&command))
                     .await
+                    .expect("run must return before the test-level timeout")
                     .expect_err("should hit the deadline"),
             );
         })
@@ -3220,6 +3212,9 @@ async fn target_over_ssh_stores_timeout_and_output_masked() {
     let mut group = HostsGroup::new(vec![target], false);
 
     group.run(format!("sleep-forever {URL}").as_str()).await;
+    // The next command must succeed, so its reply must not race the 300 ms.
+    let target = group.get_mut("h1").expect("member present");
+    target.set_timeout(30.try_into().expect("non-zero"));
     group.run(format!("zypper rr {URL}").as_str()).await;
 
     let t = group.get("h1").expect("member present");
