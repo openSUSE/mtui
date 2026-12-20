@@ -1016,6 +1016,12 @@ mod tests {
                 "https://alice:s3\",cret\r@h/p",
                 "https://<words redacted: 1>@h/p",
             ),
+            // Not hidden: only a `"` that is the last shown character before the
+            // `,` ends it.
+            (
+                "x=https://h/?m=https://alice:s3\"cr,et@h2/p",
+                "x=https://h/?m=https://<words redacted: 1>@h2/p",
+            ),
         ] {
             assert_eq!(mask_urls_in_record(text), want, "{text:?}");
         }
