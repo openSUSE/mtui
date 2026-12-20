@@ -585,6 +585,44 @@ pub(crate) mod testkit {
             doc.to_string()
         }
 
+        /// [`slfo_minimal`](mtui_types::fixtures::slfo_minimal), a report with
+        /// nothing to install, under `id` and changed by `edit`.
+        pub(crate) fn minimal_report_json(
+            id: &str,
+            edit: impl FnOnce(&mut serde_json::Value),
+        ) -> String {
+            let mut doc: serde_json::Value =
+                serde_json::from_str(&mtui_types::fixtures::slfo_minimal())
+                    .expect("fixture is JSON");
+            doc["id"] = id.into();
+            edit(&mut doc);
+            doc.to_string()
+        }
+
+        /// Makes the loaded document a [`minimal_report_json`] under the
+        /// report's id.
+        pub(crate) fn load_minimal_report(
+            session: &mut Session,
+            edit: impl FnOnce(&mut serde_json::Value),
+        ) {
+            let id = session.metadata().id();
+            let doc = ReportDocument::from_str(&minimal_report_json(&id, edit))
+                .expect("the edited fixture parses");
+            session.metadata_mut().base_mut().document = Some(doc);
+        }
+
+        /// The refusal to record `what` onto `id`, a minimal report with no
+        /// tester content.
+        pub(crate) fn untouched_minimal_refusal(id: &str, verb: &str, what: &str) -> String {
+            format!(
+                "{verb} refused: {id} is a minimal report: no product composes this update, so \
+                 there is nothing to install, and the loaded copy holds no tester content yet; \
+                 recording {what} would upload it, and TeReGen replaces a minimal report with \
+                 the full one only until something is uploaded to it. Set the verdict and \
+                 `commit` first, or reload the template if it was committed elsewhere"
+            )
+        }
+
         /// A `200` serving `body` as TeReGen's stored copy of the document.
         pub(crate) fn stored(body: &str) -> ResponseTemplate {
             ResponseTemplate::new(200)

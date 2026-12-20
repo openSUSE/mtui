@@ -6068,6 +6068,62 @@ async fn report_statistics_sync_writes_adopts_and_refuses_a_drifted_schema() {
     assert_eq!(etag.as_deref(), Some("\"new\""));
 }
 
+/// With a minimal and a full report loaded, sync writes the full one and
+/// skips the minimal one nobody uploaded to, saying why. Mutation caught: the
+/// minimal copy written, which would stop TeReGen replacing it.
+#[tokio::test]
+async fn report_statistics_sync_skips_a_minimal_report_with_no_tester_content() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    mount_teregen_auth(&server).await;
+    mount_teregen_copy(&server, RRID).await;
+    let mut minimal: Value = serde_json::from_str(&mtui_types::fixtures::slfo_minimal()).unwrap();
+    minimal["id"] = json!(OTHER);
+    Mock::given(method("GET"))
+        .and(path(format!("/reports/{OTHER}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(minimal.to_string())
+                .insert_header("etag", "\"srv\""),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(format!("/reports/{OTHER}")))
+        .respond_with(
+            ResponseTemplate::new(202)
+                .set_body_string(minimal.to_string())
+                .insert_header("etag", "\"new\""),
+        )
+        .mount(&server)
+        .await;
+    let session = sync_session(&server, dir.path().join("token.json")).await;
+    {
+        let mut guard = session.session().lock().await;
+        guard
+            .with_report_mut(OTHER, |r| {
+                r.base_mut().statistics_local =
+                    Some(serde_json::from_value(json!({"tokens": {"harness": "o"}})).unwrap());
+            })
+            .unwrap();
+    }
+
+    let out = call(&session, "report_statistics_sync", json!({})).await;
+
+    assert_eq!(
+        out,
+        json!({"results": {
+            RRID: "stored",
+            OTHER: "skipped: a minimal report with no tester content yet, which an upload \
+                    stops TeReGen replacing with the full report; the statistics go with the \
+                    next `commit` of this report, do not commit for them alone",
+        }})
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(puts_to(&requests, RRID).len(), 1);
+    assert!(puts_to(&requests, OTHER).is_empty());
+}
+
 /// A section TeReGen already holds is not written again, so its `ETag` stays.
 /// Mutation caught: the early return dropped, which PUTs the same section.
 #[tokio::test]

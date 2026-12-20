@@ -1292,9 +1292,45 @@ and nothing is written there.
   `export` on a manual template with no host and no openQA results stays a
   skip and gives this reason; `list_packages` without `package` fails with it, and with
   `wanted`, like `list_versions`, `show_update_repos` (with `check` too) and
-  `coverage`, appends it in brackets to its usual line or error. A call that
-  fans out over several templates skips a minimal template that has no host
-  like any other host-less one, and its reply does not give the reason.
+  `coverage`, appends it in brackets to its usual line or error. A host
+  command that fans out over several templates skips a minimal template that
+  has no host like any other host-less one, and its reply does not give the
+  reason.
+- TeReGen replaces a minimal report with the full one once a product
+  composes the update, but only until something is uploaded to it, so mtui
+  uploads to a minimal report only when the tester asked. While the
+  loaded copy holds no tester content (such as a verdict, a comment, testers,
+  issue answers, a regression result), `approve` with `reviewer` or `override`,
+  `reject` with `reviewer` and `request_review` fail before any request,
+  Slack post or edit with `<tool> refused: <RRID> is a minimal report: …, and
+  the loaded copy holds no tester content yet; recording <the reviewer|the
+  override|the request> would upload it, … Set the verdict and `commit`
+  first, or reload the template if it was committed elsewhere`. A verdict
+  written locally and not yet committed counts as content: with `reviewer`,
+  and on `request_review`, the record then uploads it, as on any report.
+  A `commit` with `all_templates` over several templates skips such a
+  report when it has no uncommitted edit and no artifact to upload either,
+  with the line `skipped: the loaded copy holds no tester content and there
+  is no artifact to upload, and an upload stops TeReGen replacing a minimal
+  report with the full one; a `commit` of this template alone uploads it
+  (<RRID> is a minimal report: …)`; a `commit` of one template uploads.
+  `report_statistics_sync` skips a minimal report whose TeReGen copy holds no
+  tester content (see below). Every upload that stored an artifact or
+  a changed document on a minimal report
+  (`commit`, `report_artifact_put`, and the records of `approve`, `reject`
+  and `request_review`) adds `note: <RRID> is a minimal report that was
+  written to, so TeReGen keeps it and will not replace it with the full
+  report when a product composes the update; …`. The note ends in
+  `` `regenerate --force` asks for the full report``, in
+  `` `regenerate --force --discard-authored` asks for the full report and
+  discards what this one holds`` when the report holds tester content or
+  uncommitted edits, or in
+  `TeReGen refuses `regenerate` once its copy holds a verdict, a tester or a
+  tester-filed issue` when it holds one of those.
+- `report_check` does not report `/testing/install` as a `missing-section`
+  on a minimal report under the manual workflow, as there is nothing to
+  install; `/testing/regression` stays owed. With `[report] approve_check`
+  on, `approve` of a finished minimal report therefore needs no `override`.
 - On a report whose metadata carries a `binaries` block, `prepare` narrows the
   package list per host to what that host's products compose, and fails by name
   a host whose products compose none of it — rather than sending a list zypper
@@ -1522,8 +1558,9 @@ and nothing is written there.
   build-log `test_suite_present`, `test_suite_sufficient` and both comments,
   and `test_suite_passed` only while `test_suite_present` is true; `verdict`
   and `comment` of `testing.install` and `testing.regression` where present),
-  `missing-section` (`testing.install` and `testing.regression` on the manual
-  workflow, `testing.regression` on the kernel workflow, nothing on auto; and,
+  `missing-section` (`testing.install`, except on a minimal report, and
+  `testing.regression` on the manual workflow, `testing.regression` on the
+  kernel workflow, nothing on auto; and,
   under any workflow, `review` on a maintenance or SLFO report, which the
   schema requires and only a PI report lacks),
   `contradiction` (a `PASSED` report over a `FAILED` install or regression
@@ -2850,8 +2887,9 @@ request; a `commit` refused for schema drift sends none of it.
 ### `report_statistics_sync`
 
 `report_statistics_sync()` writes the statistics of every loaded template
-whose section TeReGen serves, decided reports included, on each call: what
-mtui measured with `report_statistics_write`'s parts laid over it. Each is
+whose section TeReGen serves, decided reports included, on each call
+when there is something to send: what mtui measured with
+`report_statistics_write`'s parts laid over it. Each is
 written onto TeReGen's current copy under that copy's `ETag`, so uncommitted
 document edits are not sent, and parts of the section mtui does not model go
 back as TeReGen holds them; when the loaded copy was the current one, the
@@ -2860,7 +2898,14 @@ next `commit` writes against the stored copy. `results` maps each template to
 already holds it, which is not written again so its `ETag` stays), or why it
 was refused (schema drift, a busy
 template, a section TeReGen holds that is not an object mtui can write
-into, a failed write); a refused template keeps its copy. `not_served`
+into, a failed write); a refused template keeps its copy. A minimal report
+(`install.no_targets`) whose TeReGen copy holds no tester content is not
+written either, since any upload stops TeReGen replacing it with the full
+report: when there is something to send, its result is `skipped: a minimal
+report with no tester content yet, which an upload stops TeReGen replacing
+with the full report; the statistics go with the next `commit` of this
+report, do not commit for them alone`. Do not call `commit` to deliver them.
+`not_served`
 names the templates whose schema was not confirmed to serve the section, and
 nothing is uploaded for them. Each template's round trip runs under its own
 lock, not the session's, so calls on other templates go on meanwhile. A

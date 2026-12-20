@@ -335,6 +335,64 @@ pub fn note_minimal_report(session: &mut Session) {
     ));
 }
 
+/// Refuses recording `what` onto a minimal report that holds no tester
+/// content: the upload would stop TeReGen replacing it with the full report.
+pub(crate) fn untouched_minimal_guard(
+    session: &Session,
+    verb: &str,
+    what: &str,
+) -> Result<(), CommandError> {
+    let Some(minimal) = minimal_report(session) else {
+        return Ok(());
+    };
+    if !untouched_minimal(session) {
+        return Ok(());
+    }
+    Err(CommandError::Other(format!(
+        "{verb} refused: {}, and the loaded copy holds no tester content yet; recording \
+         {what} would upload it, and TeReGen replaces a minimal report with the full one only \
+         until something is uploaded to it. Set the verdict and `commit` first, or reload the \
+         template if it was committed elsewhere",
+        minimal.why
+    )))
+}
+
+/// Whether the loaded report is a minimal one that holds no tester content.
+pub(crate) fn untouched_minimal(session: &Session) -> bool {
+    let document = session.metadata().base().document.as_ref();
+    document.is_some_and(|doc| doc.install.no_targets.is_some() && !doc.has_tester_content())
+}
+
+/// Prints, after an upload TeReGen stored, that a minimal report stays one.
+pub(crate) fn note_minimal_upload(session: &mut Session) {
+    let meta = session.metadata();
+    let Some(doc) = meta.base().document.as_ref() else {
+        return;
+    };
+    if doc.install.no_targets.is_none() {
+        return;
+    }
+    // What TeReGen takes for an edited report, which it does not regenerate.
+    let edited = doc.verdict.is_some()
+        || !doc.people.testers.is_empty()
+        || doc.issues.values().any(|issue| issue.new == Some(true));
+    let way = if edited {
+        "TeReGen refuses `regenerate` once its copy holds a verdict, a tester or a \
+         tester-filed issue"
+    } else if doc.has_tester_content() || meta.base().document_dirty {
+        "`regenerate --force --discard-authored` asks for the full report and discards what \
+         this one holds"
+    } else {
+        "`regenerate --force` asks for the full report"
+    };
+    let line = format!(
+        "note: {} is a minimal report that was written to, so TeReGen keeps it and will not \
+         replace it with the full report when a product composes the update; {way}",
+        meta.id()
+    );
+    session.display.println(&line);
+}
+
 /// `text`, followed in brackets by the explanation of a minimal report.
 pub(crate) fn with_minimal_report(session: &Session, text: &str) -> String {
     match minimal_report(session) {

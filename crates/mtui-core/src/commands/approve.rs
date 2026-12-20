@@ -25,7 +25,7 @@ use crate::commands::commit::{RecordError, ReviewAction, prepare_reviewer, recor
 use crate::commands::open_groups;
 use crate::commands::support::{
     CompletionFlags, completion_flags, if_revision_arg, one_line, print_revision, require_document,
-    require_update, revision_gate, revision_pin, template_completion,
+    require_update, revision_gate, revision_pin, template_completion, untouched_minimal_guard,
 };
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
@@ -374,6 +374,7 @@ fn prepare_override(
         ));
     }
     require_document(session)?;
+    untouched_minimal_guard(session, "approve", "the override")?;
     Ok(Override {
         reason: reason.to_owned(),
         workflow,
@@ -1673,9 +1674,10 @@ mod tests {
         use crate::commands::testkit::NoOscrc;
         use crate::commands::testkit::teregen::{
             CancelWhileReading, EchoDocument, decided_document_json, document_json,
-            document_put_body, document_reads, mount_auth_success, mount_report,
-            set_bare_report_wd, stored, teregen_answering, unknown_verdict_document_json,
-            warnings_only, write_oscrc, writes,
+            document_put_body, document_reads, load_minimal_report, minimal_report_json,
+            mount_auth_success, mount_report, set_bare_report_wd, stored, teregen_answering,
+            unknown_verdict_document_json, untouched_minimal_refusal, warnings_only, write_oscrc,
+            writes,
         };
 
         const ID: &str = "SUSE:SLFO:1.2:5";
@@ -2624,6 +2626,128 @@ mod tests {
                     1,
                     "{verdict}"
                 );
+            }
+        }
+
+        /// Recording a reviewer or an override onto a minimal report nobody
+        /// wrote to is refused before any request: the upload would stop
+        /// TeReGen replacing it. Mutation caught: either guard removed, which
+        /// uploads.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn an_untouched_minimal_report_takes_no_reviewer_and_no_override() {
+            for (argv, what) in [
+                (vec!["-r", "alice"], "the reviewer"),
+                (vec!["--override", "openQA covers it"], "the override"),
+            ] {
+                let gitea = gitea_approving("abc").await;
+                let teregen = teregen_expecting(0).await;
+                let (mut session, _buf, _tmp) = override_session(&gitea, &teregen);
+                load_minimal_report(&mut session, |_| {});
+                let dir = tempfile::tempdir().unwrap();
+
+                let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+                let err = Approve
+                    .call(&mut session, &matches(&Approve, &argv))
+                    .await
+                    .unwrap_err();
+
+                assert_eq!(
+                    err.to_string(),
+                    untouched_minimal_refusal(ID, "approve", what),
+                    "{what}"
+                );
+                assert!(gitea.received_requests().await.unwrap().is_empty());
+                assert!(teregen.received_requests().await.unwrap().is_empty());
+                let doc = session.metadata().base().document.clone().unwrap();
+                assert!(!doc.has_tester_content(), "{what}");
+            }
+        }
+
+        /// A verdict written locally and not yet committed is tester content:
+        /// `-r` uploads it with the reviewer, as the tester asked, and the
+        /// approval goes on. Mutation caught: judging TeReGen's copy, or
+        /// refusing every minimal report.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_minimal_report_with_an_uncommitted_verdict_takes_a_reviewer() {
+            let gitea = gitea_approving("abc").await;
+            let teregen = teregen_expecting(1).await;
+            let (mut session, _tmp) = gitea_session(HashCheck::Ok, &gitea.uri(), &teregen);
+            load_minimal_report(&mut session, |doc| doc["verdict"] = "PASSED".into());
+            session.metadata_mut().base_mut().document_dirty = true;
+            let dir = tempfile::tempdir().unwrap();
+
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+            Approve
+                .call(&mut session, &matches(&Approve, &["-r", "alice"]))
+                .await
+                .unwrap();
+
+            let sent = document_put_body(&teregen, ID).await;
+            assert_eq!(sent["verdict"], "PASSED");
+            assert_eq!(sent["people"]["reviewer"]["name"], "alice");
+            assert_eq!(
+                sent["install"]["no_targets"]["reason"], "not_composed",
+                "{sent}"
+            );
+            assert_eq!(approvals(&gitea).await, 1);
+            teregen.verify().await;
+        }
+
+        /// A finished minimal report passes `approve_check` under the manual
+        /// workflow with no `--override`: it cannot record an install check.
+        /// The same copy without its regression section is still refused.
+        /// Mutations caught: `/testing/install` owed again, or the regression
+        /// section waived too.
+        #[tokio::test]
+        async fn a_finished_minimal_report_approves_under_the_content_check() {
+            let finish = |doc: &mut serde_json::Value| {
+                doc["verdict"] = "PASSED".into();
+                doc["comment"] = "no product composes it".into();
+                let source = &mut doc["review"]["source"];
+                source["new_version_or_package"] = false.into();
+                source["untracked_changes"] = false.into();
+                source["comment"] = "diff reviewed".into();
+                let log = &mut doc["review"]["build_log"];
+                log["test_suite_sufficient"] = true.into();
+                log["test_suite_passed"] = true.into();
+                log["comment"] = "the suite passed".into();
+            };
+            for regression in [true, false] {
+                let copy = minimal_report_json(ID, |doc| {
+                    finish(doc);
+                    if regression {
+                        doc["testing"]["regression"] = serde_json::json!({
+                            "verdict": "PASSED", "comment": "checked by hand",
+                        });
+                    }
+                });
+                let gitea = gitea_approving("abc").await;
+                let teregen = teregen_answering(ID, "slfo", 0, stored(&copy)).await;
+                let (mut session, _tmp) = gitea_session(HashCheck::Ok, &gitea.uri(), &teregen);
+                session.config.report_approve_check = true;
+                session.metadata_mut().base_mut().workflow = mtui_types::Workflow::Manual;
+                session.metadata_mut().base_mut().document = Some(copy.parse().unwrap());
+
+                let result = Approve.call(&mut session, &matches(&Approve, &[])).await;
+
+                if regression {
+                    result.unwrap();
+                    assert_eq!(approvals(&gitea).await, 1);
+                } else {
+                    let err = result.unwrap_err().to_string();
+                    assert!(
+                        err.starts_with(
+                            "gitea approve failed: report document for SUSE:SLFO:1.2:5 still \
+                             owes 1 error under the manual workflow of the loaded template \
+                             (set_workflow changes it): missing-section /testing/regression;"
+                        ),
+                        "{err}"
+                    );
+                    assert_eq!(approvals(&gitea).await, 0);
+                }
+                teregen.verify().await;
             }
         }
 

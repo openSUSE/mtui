@@ -237,6 +237,27 @@ still attaches a host. `export`, `list_packages`, `list_versions`,
 `show_update_repos` and `coverage` give the same reason when they have
 nothing to export, list or check.
 
+TeReGen replaces a minimal report with the full one once a product composes
+the update, but only until something is uploaded to it. So `approve -r`,
+`approve --override`, `reject --reviewer` and `request_review` refuse to
+record anything on a minimal report whose loaded copy holds no tester
+content yet, with `… recording … would upload it, … Set the
+verdict and `commit` first, or reload the template if it was committed
+elsewhere`. `commit --all-templates` over several templates skips such a
+report when it has no uncommitted edit and no artifact to upload either, and
+says so in a `skipped:` line; a `commit` of that template alone uploads it.
+The MCP `report_statistics_sync` skips a minimal report whose TeReGen copy
+holds no tester content. Any upload that stored something on a minimal
+report then says in a `note:` line that TeReGen keeps it and will not
+replace it. The note ends with what still gets the full
+report: `regenerate --force`, or `regenerate --force --discard-authored`
+when the report holds tester content or uncommitted edits, which that
+discards. Once TeReGen's copy holds a verdict, a tester or a tester-filed
+issue, TeReGen refuses `regenerate`, and the note says that instead.
+A minimal report is approved
+like any other: it needs a verdict and, under the manual workflow with
+`[report] approve_check` on, the regression section, but no install section.
+
 A refusal reading `<verb> refused: … review of <RRID> …` means you do not hold
 the update's review: nobody holds it, another user does, or who holds it
 could not be read. Take it with `assign` (`assign --all-groups` on OBS takes
