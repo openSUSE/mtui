@@ -14,8 +14,8 @@
 //! though the schema's `integer` accepts it. Any string parses as a name,
 //! timestamp, host key or text, and any finite number as seconds. A `null` is
 //! dropped and named. [`Statistics::fit`] only sees a section that parsed,
-//! and removes from it whatever the schema would refuse, a round with `n` of
-//! 0 included.
+//! and removes from it whatever the schema or mtui's text rule refuses, a
+//! round with `n` of 0 included.
 //!
 //! What the typed model refuses is only left out of mtui's own reading: an
 //! upload writes mtui's parts into the server's section with
@@ -479,9 +479,10 @@ pub struct Dropped {
 }
 
 impl Statistics {
-    /// The section with every part the schema would refuse removed, and each
-    /// removal named. A value is never shortened: an over-long string goes
-    /// whole, an over-full list or map loses its entries past the cap.
+    /// The section with every part the schema or mtui's text rule refuses
+    /// removed, and each removal named. A value is never shortened: an
+    /// over-long string goes whole, an over-full list or map loses its
+    /// entries past the cap.
     #[must_use]
     pub fn fit(self) -> (Self, Vec<Dropped>) {
         let mut fit = Fitter::default();
@@ -572,11 +573,12 @@ impl Statistics {
         (Section::Json(json), true)
     }
 
-    /// The parts of `section` this model reads, less what the schema would
-    /// refuse ([`fit`](Self::fit)). A key the model lacks is set aside at
-    /// its own pointer, whatever its depth, without losing the keys beside
-    /// it. Each part of `time` and `tokens` is then read on its own, so one
-    /// that cannot be read is dropped and named without losing the rest.
+    /// The parts of `section` this model reads, less what the schema or
+    /// mtui's text rule refuses ([`fit`](Self::fit)). A key the model lacks
+    /// is set aside at its own pointer, whatever its depth, without losing
+    /// the keys beside it. Each part of `time` and `tokens` is then read on
+    /// its own, so one that cannot be read is dropped and named without
+    /// losing the rest.
     #[must_use]
     pub fn read(mut section: Value) -> (Self, Vec<Dropped>) {
         let mut out = Self::default();

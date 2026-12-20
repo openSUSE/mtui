@@ -24,7 +24,7 @@ use mtui_types::package::Package;
 use mtui_types::report_document::statistics::{
     Dropped, DroppedKind, Name, Seconds, Statistics, Time,
 };
-use mtui_types::sanitize::sanitize_log;
+use mtui_types::sanitize::{one_line, sanitize_log};
 use mtui_types::{OpenQAResults, RequestReviewID, System, SystemProduct, UpdateSource, Workflow};
 
 use crate::reports::update_flow;
@@ -291,7 +291,8 @@ impl TestReportBase {
     }
 
     /// [`statistics_local`](Self::statistics_local) laid over what mtui
-    /// measured, laid over `server`, less what the schema would refuse.
+    /// measured, laid over `server`, less what the schema or mtui's text
+    /// rule refuses.
     #[must_use]
     pub fn statistics_over(&self, server: Option<Statistics>) -> Option<Statistics> {
         let local = self.statistics_local.clone().unwrap_or_default();
@@ -1013,7 +1014,7 @@ pub(crate) fn log_dropped(whose: &str, dropped: &[Dropped]) {
     for part in dropped {
         match part.kind {
             DroppedKind::Refused => tracing::warn!(
-                pointer = %sanitize_log(&part.pointer, Some(200)),
+                pointer = %one_line(&part.pointer, Some(200)),
                 reason = %part.reason,
                 "statistics: left out a part of {whose}"
             ),
@@ -1023,7 +1024,7 @@ pub(crate) fn log_dropped(whose: &str, dropped: &[Dropped]) {
     if !unmodelled.is_empty() {
         tracing::debug!(
             count = unmodelled.len(),
-            keys = %sanitize_log(&unmodelled.join(", "), Some(200)),
+            keys = %one_line(&unmodelled.join(", "), Some(200)),
             "statistics: set aside keys of {whose} this mtui does not model"
         );
     }
@@ -1765,14 +1766,14 @@ mod tests {
 
     /// The pointers hold map keys from TeReGen's copy. Mutations caught: the
     /// WARN line's pointer or the DEBUG line's keys logged as they came,
-    /// uncleaned or uncapped.
+    /// uncleaned or uncapped, or with a U+2028 or U+2029 kept.
     #[test]
     fn log_dropped_cleans_and_caps_the_pointers_it_logs() {
         use crate::reports::update_flow::tests::capture_events;
         use tracing::Level;
 
         let hostile = format!(
-            "/statistics/time/waits/\u{1b}[31mred\u{202e}\nline{}",
+            "/statistics/time/waits/\u{1b}[31mred\u{202e}\nline\u{2028}a\u{2029}b{}",
             "x".repeat(500)
         );
         let dropped = [
@@ -1780,7 +1781,7 @@ mod tests {
             part(&hostile, DroppedKind::Unmodelled),
         ];
         let ((), events) = capture_events(|| log_dropped("teregen's copy", &dropped));
-        let cleaned = format!("/statistics/time/waits/red\\nline{}", "x".repeat(169));
+        let cleaned = format!("/statistics/time/waits/red line a b{}", "x".repeat(165));
         assert_eq!(
             events,
             [
