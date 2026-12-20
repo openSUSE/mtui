@@ -1551,7 +1551,17 @@ and nothing is written there.
   for <host>...` when the host tracks none (for example, the update ships
   packages for none of its products), and `WARNING: no package version data
   recorded for <host>...` when the host's tracked packages were never checked
-  (no `update` ran in this session).
+  (no `update` ran in this session). `WARNING: <host> reported a version with
+  an empty version part, or one with a control or invisible format character
+  or over 300 characters, for: <packages>...` names the packages with such a
+  version before or after the update: that version is left out of the host's
+  row, so there a package missing from `before` or `after` may be installed,
+  and the row's verdict is `FAILED` when a version did not rise and undecided
+  otherwise. `report_check` takes a package missing from `before` as added by
+  the update, so it can ask for proof that the package is gone
+  (`leftover-unchecked`) or report a correct rollback of it as
+  `rollback-incomplete`, and it does not ask for the rollback of a package
+  missing from `after`.
 - `export` names the `testing.install.checks` rows it did not rewrite. With
   `-t` it rewrites the selected hosts' rows only and keeps every other row,
   including that of a host no longer connected:

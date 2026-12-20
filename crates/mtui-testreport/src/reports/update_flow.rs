@@ -2642,8 +2642,10 @@ async fn downgrade_verdict(
                     .entry(hostname.clone())
                     .or_default()
                     .push(format!(
-                        "{} (at {current}, update ships {required})",
-                        pkg.name
+                        "{} (at {}, update ships {})",
+                        pkg.name,
+                        current.shown(),
+                        required.shown()
                     ));
             }
         }
@@ -3348,13 +3350,13 @@ impl std::fmt::Display for PackageFinding<'_> {
             }
         };
         let shown = |check: &VersionCheck| match check {
-            VersionCheck::Installed(v) => v.to_string(),
+            VersionCheck::Installed(v) => v.shown(),
             VersionCheck::NotInstalled => "not installed".to_owned(),
             VersionCheck::NotChecked => "unknown".to_owned(),
         };
         let required = self
             .required
-            .map_or_else(|| "could not be read".to_owned(), ToString::to_string);
+            .map_or_else(|| "could not be read".to_owned(), RPMVersion::shown);
         write!(
             f,
             "{}: {} {what} (before the patch: {}; after it: {}; the update's version: {required})",
@@ -11769,6 +11771,39 @@ pub(crate) mod tests {
             Some("1.5-1")
         );
         assert_eq!(p.after().map(ToString::to_string).as_deref(), Some("1.5-1"));
+    }
+
+    #[tokio::test]
+    async fn downgrade_verdict_shows_a_hostile_version_clean_and_compares_it_as_read() {
+        let (mut t, _h) = sles_target("h1", "pkg-a 1.5\u{1b}[2J-1\u{202e}\n");
+        let mut pkg = mtui_types::package::Package::new("pkg-a");
+        // As read the host's version is above this one; as shown it is below.
+        pkg.set_required(Some("1.5.1\u{1b}]52;c;AAAA\u{7}-1\u{202e}"))
+            .unwrap();
+        t.set_packages(vec![pkg]);
+        let mut group = HostsGroup::new(vec![t], false);
+
+        let hosts: BTreeSet<String> = group.names().into_iter().collect();
+        let (not_downgraded, logs) = capture_logs(downgrade_verdict(
+            &mut group,
+            &hosts,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        ))
+        .await;
+
+        let shown = "pkg-a (at 1.5-1, update ships 1.5.1-1)";
+        assert_eq!(
+            not_downgraded,
+            BTreeMap::from([("h1".to_owned(), vec![shown.to_owned()])])
+        );
+        let named: Vec<&str> = logs.lines().filter(|l| l.starts_with("h1: ")).collect();
+        assert_eq!(
+            named,
+            [format!(
+                "h1: still at or above the update's shipped version after downgrade: {shown}"
+            )]
+        );
     }
 
     #[tokio::test]
@@ -20421,6 +20456,8 @@ pub(crate) mod tests {
         ("-", "1.0-1", None, Some(BeforeUnanswered)),
         ("1.0-1", "2.0-1", None, None),
         ("none", "1.0-1", None, None),
+        // Compared as read: `2.0` `ESC [2J` is above the `2.0` it prints as.
+        ("2.0-1", "2.0\u{1b}[2J-1", Some("2.0-1"), Some(AboveUpdate)),
     ];
 
     #[test]
@@ -20498,23 +20535,81 @@ pub(crate) mod tests {
         }
     }
 
-    /// No host whose package versions `export` records FAILED or undecided
-    /// gets a bare confirmation: every such triple draws a finding.
     #[test]
-    fn every_triple_export_does_not_pass_draws_a_finding() {
-        use crate::authoring::manual::install_from_hosts;
-        use crate::export::ManualHost;
-        use mtui_types::hostlog::HostLog;
-        use mtui_types::report_document::{Install, Verdict};
+    fn a_finding_shows_hostile_versions_as_one_clean_bounded_line() {
+        use mtui_types::fixtures::{hostile_inline, hostile_inline_shown};
+        let (hostile, shown) = (hostile_inline(300), hostile_inline_shown(300));
+        assert_eq!(
+            finding_line("h1", Unchanged, &hostile, &hostile, Some("2.0-1")),
+            format!(
+                "h1: pkg-a was not updated by the patch (before the patch: {shown}; after it: \
+                 {shown}; the update's version: 2.0-1)"
+            )
+        );
+        assert_eq!(
+            finding_line("h1", Removed, "1.0-1", "none", Some(&hostile)),
+            format!(
+                "h1: pkg-a is no longer installed after the patch (before the patch: 1.0-1; after \
+                 it: not installed; the update's version: {shown})"
+            )
+        );
+        let above = "2.0\u{1b}[2J-1";
+        assert_eq!(
+            finding_line("h1", Unchanged, above, above, Some("2.0-1")),
+            "h1: pkg-a was already above the update's version before the patch, which did not \
+             change it (before the patch: 2.0-1; after it: 2.0-1; the update's version: 2.0-1)"
+        );
+    }
 
-        let states = ["-", "none", "1.0-1", "2.0-1", "3.0-1"];
-        let install = Install {
+    #[tokio::test]
+    async fn a_version_that_only_prints_as_the_updates_is_still_a_finding() {
+        let (t, _) = versioned_target(
+            "h1",
+            false,
+            "pkg-a 1.0\u{202e}-1\n",
+            "pkg-a 2.0\u{1b}[2J-1\n",
+            Some("2.0-1"),
+        );
+        let (res, texts) = update_over(vec![t]).await;
+        assert_eq!(res, Ok(()), "{texts:?}");
+        assert_eq!(
+            texts,
+            [
+                "h1: pkg-a rose with the patch above the update's version; the update's own \
+                 build is not what is installed (before the patch: 1.0-1; after it: 2.0-1; the \
+                 update's version: 2.0-1)"
+            ]
+        );
+    }
+
+    /// The verdict `export` records for a host tracking only `pkg`.
+    fn export_verdict(
+        pkg: &mtui_types::package::Package,
+    ) -> Option<mtui_types::report_document::Verdict> {
+        let install = mtui_types::report_document::Install {
             repository: String::new(),
             targets: Vec::new(),
             test_platforms: Vec::new(),
             no_targets: None,
             not_composed: None,
         };
+        let host = crate::export::ManualHost {
+            hostname: "h1".into(),
+            product: SystemProduct::new("SLES", "15.5", "x86_64"),
+            packages: vec![pkg.clone()],
+            hostlog: mtui_types::hostlog::HostLog::new(),
+        };
+        let install = crate::authoring::manual::install_from_hosts(&[host], &install);
+        install.checks[0].verdict.0
+    }
+
+    /// When every version prints as read, a host `export` records FAILED or
+    /// undecided gets no bare confirmation: every such triple draws a finding.
+    #[test]
+    fn every_triple_export_does_not_pass_draws_a_finding() {
+        use mtui_types::report_document::Verdict;
+
+        let states = ["-", "none", "1.0-1", "2.0-1", "3.0-1"];
         let mut judged = 0;
         for before in states {
             for after in states {
@@ -20523,13 +20618,7 @@ pub(crate) mod tests {
                     pkg.set_before_check(check(before));
                     pkg.set_after_check(check(after));
                     pkg.set_required(required).unwrap();
-                    let host = ManualHost {
-                        hostname: "h1".into(),
-                        product: SystemProduct::new("SLES", "15.5", "x86_64"),
-                        packages: vec![pkg.clone()],
-                        hostlog: HostLog::new(),
-                    };
-                    let verdict = install_from_hosts(&[host], &install).checks[0].verdict.0;
+                    let verdict = export_verdict(&pkg);
                     if verdict == Some(Verdict::Passed) {
                         continue;
                     }
@@ -20547,6 +20636,22 @@ pub(crate) mod tests {
             }
         }
         assert!(judged > 0, "the export rule must reach a failing triple");
+    }
+
+    /// `update` judges the version as read, here equal to its own; only
+    /// `export` leaves the host undecided for how it prints.
+    #[tokio::test]
+    async fn update_confirms_a_version_export_leaves_undecided() {
+        let (before, after, required) = ("1.0-1", "2.0-1\u{202e}", Some("2.0-1"));
+        let mut pkg = mtui_types::package::Package::new("pkg-a");
+        pkg.set_before_check(check(before));
+        pkg.set_after_check(check(after));
+        assert_eq!(export_verdict(&pkg), None);
+
+        let (before, after) = (answer_for(before), answer_for(after));
+        let (t, _) = versioned_target("h1", false, &before, &after, required);
+        let (res, texts) = update_over(vec![t]).await;
+        assert_eq!((res, texts), (Ok(()), Vec::new()));
     }
 
     #[tokio::test]

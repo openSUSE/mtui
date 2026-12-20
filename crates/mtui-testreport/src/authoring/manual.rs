@@ -63,14 +63,18 @@ fn install_check(host: &ManualHost, targets: &Install) -> InstallCheck {
     let mut unverified = false;
 
     for package in &host.packages {
-        if let VersionCheck::Installed(v) = package.before_check() {
-            before.insert(package.name.clone(), v.to_string());
-        }
-        if let VersionCheck::Installed(v) = package.after_check() {
-            after.insert(package.name.clone(), v.to_string());
-        }
-        if !package.before_check().is_checked() || !package.after_check().is_checked() {
-            unverified = true;
+        for (check, versions) in [
+            (package.before_check(), &mut before),
+            (package.after_check(), &mut after),
+        ] {
+            match check {
+                VersionCheck::Installed(v) if v.prints_as_read() => {
+                    versions.insert(package.name.clone(), v.to_string());
+                }
+                VersionCheck::NotInstalled => {}
+                // A cleaned version would be one the host never reported.
+                VersionCheck::Installed(_) | VersionCheck::NotChecked => unverified = true,
+            }
         }
         if let (Some(b), Some(a)) = (package.before(), package.after())
             && b >= a
@@ -180,6 +184,78 @@ mod tests {
         let check = &doc.checks[0];
         assert_eq!(*check.verdict, Some(Verdict::Failed));
         assert_eq!(check.before.get("bash").map(String::as_str), Some("2"));
+    }
+
+    /// A version that does not print as read is left out like an unanswered
+    /// query, and still compared as read.
+    #[test]
+    fn an_unprintable_version_is_left_out_and_never_passes() {
+        let stored = |before: &str, after: &str| {
+            let doc = install_from_hosts(
+                &[host(sles(), vec![pkg("bash", Some(before), Some(after))])],
+                &install(),
+            );
+            serde_json::to_string(&doc.checks[0]).unwrap()
+        };
+        let row = |verdict: &str, before: &str, after: &str| {
+            format!(
+                "{{\"target\":{{\"product\":\"SLES\",\"version\":\"15.5\",\"arch\":\"x86_64\"}},\
+                 \"refhost\":\"h1\",\"verdict\":{verdict},\"before\":{{{before}}},\
+                 \"after\":{{{after}}}}}"
+            )
+        };
+        let hostile = "2.0\u{1b}[2J-1\u{202e}";
+        let (longest, too_long) = ("9".repeat(300), "9".repeat(301));
+        assert_eq!(
+            stored("1.2~rc1^git+5_a-150600.4.9.1", &longest),
+            row(
+                "\"PASSED\"",
+                "\"bash\":\"1.2~rc1^git+5_a-150600.4.9.1\"",
+                &format!("\"bash\":\"{longest}\"")
+            )
+        );
+        assert_eq!(
+            stored("1.0-1", hostile),
+            row("null", "\"bash\":\"1.0-1\"", "")
+        );
+        assert_eq!(
+            stored(hostile, "3.0-1"),
+            row("null", "", "\"bash\":\"3.0-1\"")
+        );
+        assert_eq!(
+            stored("1.0-1", &too_long),
+            row("null", "\"bash\":\"1.0-1\"", "")
+        );
+        let longest_multibyte = format!("2.{}", "\u{e9}".repeat(298));
+        let too_long_multibyte = format!("{longest_multibyte}\u{e9}");
+        assert_eq!(
+            stored("1.0-1", &longest_multibyte),
+            row(
+                "\"PASSED\"",
+                "\"bash\":\"1.0-1\"",
+                &format!("\"bash\":\"{longest_multibyte}\"")
+            )
+        );
+        for empty in ["-0", ".x86_64", "-1", "-", ".x86_64-1"] {
+            assert_eq!(
+                stored(empty, "2.0-1"),
+                row("null", "", "\"bash\":\"2.0-1\""),
+                "{empty:?}"
+            );
+        }
+        for left_out in [too_long_multibyte.as_str(), "2.0\u{2028}-1", "2.0\n-1"] {
+            assert_eq!(
+                stored("1.0-1", left_out),
+                row("null", "\"bash\":\"1.0-1\"", ""),
+                "{left_out:?}"
+            );
+        }
+        assert_eq!(
+            stored("2.0-1", hostile),
+            row("null", "\"bash\":\"2.0-1\"", ""),
+            "as read it rose, though it prints the same"
+        );
+        assert_eq!(stored(hostile, hostile), row("\"FAILED\"", "", ""));
     }
 
     /// Mirrors `manual.rs::fillup_flips_passed_when_version_increases`.

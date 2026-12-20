@@ -1148,7 +1148,7 @@ impl HostsGroup {
                         {
                             tracing::warn!(
                                 host = %hostname, package = %pkg.name,
-                                installed = %before_v, required = %req,
+                                installed = %before_v.shown(), required = %req.shown(),
                                 "package is too recent"
                             );
                         }
@@ -1159,7 +1159,7 @@ impl HostsGroup {
                     && a == b
                 {
                     tracing::warn!(
-                        host = %hostname, package = %pkg.name, version = %a,
+                        host = %hostname, package = %pkg.name, version = %a.shown(),
                         "package was not updated"
                     );
                 }
@@ -1168,7 +1168,7 @@ impl HostsGroup {
                 {
                     tracing::warn!(
                         host = %hostname, package = %pkg.name,
-                        installed = %a, required = %req,
+                        installed = %a.shown(), required = %req.shown(),
                         "package does not match required version"
                     );
                 }
@@ -5200,6 +5200,61 @@ mod tests {
         // #437: an rpm "is not installed" line is a real observation of
         // absence, not the ambiguous "never checked" state.
         assert_eq!(before_check, VersionCheck::NotInstalled);
+    }
+
+    #[tokio::test]
+    async fn package_check_logs_a_hostile_version_clean_and_compares_it_as_read() {
+        use crate::target::test_support::capture_events;
+        use mtui_types::package::Package;
+
+        let cases = [
+            // As read, `5.1` `ESC [2J` is above `5.1.1`; as shown it is below.
+            ("5.1.1-1", "5.1.1-1", "package is too recent"),
+            ("6.0-1", "6.0-1", "package does not match required version"),
+            (
+                "5.1.1\u{1b}]52;c;AAAA\u{7}-1\u{202e}",
+                "5.1.1-1",
+                "package is too recent",
+            ),
+            (
+                "6.0\u{9b}31m-1\u{1b}[2J",
+                "6.0-1",
+                "package does not match required version",
+            ),
+        ];
+        for (read, required, message) in cases {
+            let mut pkg = Package::new("bash");
+            pkg.set_required(Some(read)).unwrap();
+            let mut t = host_with_rpm_output("h1", "bash 5.1\u{1b}[2J-1\u{202e}\n");
+            t.set_packages(vec![pkg]);
+            let mut g = HostsGroup::new(vec![t], false);
+            g.package_check(false, None).await;
+            let events = capture_events(g.package_check(true, None)).await;
+            let mut logged: Vec<&str> = events
+                .lines()
+                .filter(|l| l.contains(" package=bash"))
+                .collect();
+            logged.sort_unstable();
+            let mut want = [
+                format!(
+                    " message={message} host=h1 package=bash installed=5.1-1 required={required}"
+                ),
+                " message=package was not updated host=h1 package=bash version=5.1-1".to_owned(),
+            ];
+            want.sort_unstable();
+            assert_eq!(logged, want);
+        }
+
+        // It rose as read, though both versions print the same.
+        let mut pkg = Package::new("bash");
+        pkg.set_before(Some("2.0-1")).unwrap();
+        let mut t = host_with_rpm_output("h1", "bash 2.0\u{1b}[2J-1\n");
+        t.set_packages(vec![pkg]);
+        let mut g = HostsGroup::new(vec![t], false);
+        let events = capture_events(g.package_check(true, None)).await;
+        let after = g.get("h1").unwrap().packages()[0].after().cloned();
+        assert_eq!(after.map(|v| v.shown()).as_deref(), Some("2.0-1"));
+        assert!(!events.contains("package was not updated"), "{events}");
     }
 
     /// #437: a package the version query never mentions at all must be

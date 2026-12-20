@@ -135,8 +135,8 @@ fn reseed_lines(name: &str, reseed: &Reseed, tracks_none: bool) -> Vec<String> {
     let updated = reseed.updated.iter().map(|(p, old, new)| {
         let old = old
             .as_ref()
-            .map_or_else(|| "unset".to_owned(), ToString::to_string);
-        format!("~{p} (required {old} -> {new})")
+            .map_or_else(|| "unset".to_owned(), mtui_types::RPMVersion::shown);
+        format!("~{p} (required {old} -> {})", new.shown())
     });
     let changes: Vec<String> = reseed
         .added
@@ -889,6 +889,35 @@ mod tests {
         assert_eq!(
             reseed_lines(&buf, host),
             ["unset.invalid: tracked packages: ~smc-tools (required unset -> 1.8.8-150600.3.12.1)"]
+        );
+    }
+
+    #[test]
+    fn a_hostile_required_version_is_one_clean_bounded_line() {
+        let reseed = Reseed {
+            added: Vec::new(),
+            updated: vec![
+                (
+                    "bash".to_owned(),
+                    rpm("5.1\u{1b}]52;c;AAAA\u{7}-1\u{202e}"),
+                    RPMVersion::parse("5.2\nforged: line-1\u{1b}[2J").unwrap(),
+                ),
+                (
+                    "zsh".to_owned(),
+                    None,
+                    RPMVersion::parse(&"9".repeat(301)).unwrap(),
+                ),
+            ],
+            dropped: Vec::new(),
+            kept: Vec::new(),
+        };
+        assert_eq!(
+            super::reseed_lines("h1", &reseed, false),
+            [format!(
+                "h1: tracked packages: ~bash (required 5.1-1 -> 5.2 forged: line-1), ~zsh \
+                 (required unset -> {}…[truncated])",
+                "9".repeat(300)
+            )]
         );
     }
 
