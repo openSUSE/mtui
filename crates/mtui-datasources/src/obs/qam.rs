@@ -19,6 +19,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
+use mtui_types::sanitize::{QUOTE_LIMIT, one_line};
 use mtui_types::{RequestKind, RequestReviewID, Workflow};
 
 use futures::stream::{self, StreamExt};
@@ -63,6 +64,11 @@ pub fn gates_on_report_document(rrid: &RequestReviewID) -> bool {
 /// The request id used in OBS paths (`rrid.review_id`).
 fn reqid(rrid: &RequestReviewID) -> String {
     rrid.review_id.to_string()
+}
+
+/// A name, date or id OBS served, as one bounded line for a message.
+fn shown(text: &str) -> String {
+    one_line(text, Some(QUOTE_LIMIT))
 }
 
 /// The report URL for approve/reject comments, selected by request kind.
@@ -443,13 +449,14 @@ fn refuse_held(
     user: &str,
     force: bool,
 ) -> Result<(), ObsError> {
-    let reqid = &request.reqid;
-    match group_hold(request, group, user) {
+    let hold = group_hold(request, group, user);
+    let (group, reqid) = (shown(group), shown(&request.reqid));
+    match hold {
         GroupHold::Free => Ok(()),
         GroupHold::HeldBy { .. } if force => Ok(()),
         GroupHold::Approved { by } => {
             let by = by
-                .map(|(who, when)| format!(" by {who} on {when}"))
+                .map(|(who, when)| format!(" by {} on {}", shown(&who), shown(&when)))
                 .unwrap_or_default();
             Err(ObsError::Op(format!(
                 "{group} review on request {reqid} was already accepted{by}; refusing to \
@@ -459,8 +466,9 @@ fn refuse_held(
             )))
         }
         GroupHold::HeldBy { user: holder } => Err(ObsError::Op(format!(
-            "{group} review on request {reqid} is accepted and {holder} has an open review \
-             on the request; refusing to assign (pass --force to override)"
+            "{group} review on request {reqid} is accepted and {} has an open review \
+             on the request; refusing to assign (pass --force to override)",
+            shown(&holder)
         ))),
         GroupHold::HeldByMe => Err(ObsError::Op(format!(
             "{user} already holds the {group} review on request {reqid}; nothing to do — \
@@ -553,7 +561,8 @@ pub async fn assign(
     if request.state != "new" && request.state != "review" {
         return Err(ObsError::Op(format!(
             "request {} is not open for review (state={:?}); refusing to assign",
-            request.reqid, request.state
+            shown(&request.reqid),
+            request.state
         )));
     }
     let resolved = resolve_assign_groups(client, &request, user, groups, all_groups).await?;
@@ -580,7 +589,7 @@ pub async fn assign(
         return Err(ObsError::Op(format!(
             "no open qam group review on request {} is in a group {user} belongs to \
              (open qam groups: {open}); pass -g <group> to take one anyway",
-            request.reqid
+            shown(&request.reqid)
         )));
     }
     // Every group before any POST: one refusal must not leave the request
@@ -668,7 +677,7 @@ pub async fn unassign(
     if own.is_empty() {
         return Err(ObsError::Op(format!(
             "{user} holds no review assignment on request {}; nothing to unassign",
-            request.reqid
+            shown(&request.reqid)
         )));
     }
     let resolved = if groups.is_empty() {
@@ -729,7 +738,7 @@ pub async fn approve_preflight(
     if assignments_for_user(&request, user).is_empty() {
         return Err(ObsError::Op(format!(
             "{user} is not assigned to request {}; assign it to yourself before approving",
-            request.reqid
+            shown(&request.reqid)
         )));
     }
     Ok(())

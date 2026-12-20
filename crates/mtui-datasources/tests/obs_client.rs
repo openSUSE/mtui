@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::log_capture::capture_logs;
+use super::log_capture::{capture_leveled_logs, capture_logs};
 use mtui_datasources::obs::{NoAuth, ObsClient, ObsError};
 use mtui_datasources::{HttpClient, VerifyPolicy};
 use wiremock::matchers::{header, method, path};
@@ -95,6 +95,41 @@ async fn non_2xx_raises_api_error_with_summary() {
             assert_eq!(summary, "Request 9 not found");
         }
         other => panic!("expected ObsError::Api, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn error_summary_is_one_clean_line_in_the_warning_and_the_error() {
+    for (summary, want) in [
+        ("Request 9 not found", "Request 9 not found"),
+        (
+            "Re\nquest\r \u{1b}[31m9\u{1b}]0;t\u{7} \u{9b}2Jnot\u{202e}\u{2028}found",
+            "Re quest 9 not found",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/request/9"))
+            .respond_with(ResponseTemplate::new(404).set_body_string(format!(
+                "<status code='not_found'><summary>{summary}</summary></status>"
+            )))
+            .mount(&server)
+            .await;
+        let client = client_for(&server);
+
+        let mut err = None;
+        let logs = capture_leveled_logs(|| async {
+            err = client.get("request/9", &[]).await.err();
+        })
+        .await;
+
+        let url = format!("{}/request/9", server.uri());
+        let (_, warning) = logs.split_once("WARN ").expect("a warning is logged");
+        assert_eq!(warning, format!("OBS GET {url} -> 404: {want}"));
+        assert_eq!(
+            err.expect("404 is an error").to_string(),
+            format!("OBS API returned 404 for {url}: {want}")
+        );
     }
 }
 

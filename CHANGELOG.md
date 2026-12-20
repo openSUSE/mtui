@@ -1709,6 +1709,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   **MCP note:** no schema change; in `list_refhosts --free --json`, `user`,
   `comment` and `pool` carry the shown text, so do not compare them to decide
   who owns a lock; `mine` still compares the user as read.
+- The summary OBS sends with an error status is shown as one clean line, cut
+  at 300 characters, in the error and in the logged warning: a line break or
+  terminal escape in it could add a line or drive the terminal. The refusals
+  of `assign`, `unassign` and `approve` clean the request id, and those for a
+  group already accepted or held also the group, the reviewer and the date,
+  each cut at 80 characters (#1179).
 - A terminal escape sequence or an invisible character in a URL no longer
   hides its user name and password from the masking where mtui itself logs
   or prints that URL (#1161).

@@ -15,6 +15,7 @@ use mtui_datasources::obs::client::{Clock, NoAuth, ObsClient, Wait};
 use mtui_datasources::obs::qam;
 use mtui_datasources::teregen::TeregenV2;
 use mtui_types::RequestReviewID;
+use mtui_types::sanitize::one_line;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -590,6 +591,174 @@ async fn assign_refused_when_group_accepted_directly() {
          If the group must test it again, re-request its review first — mtui has no command \
          for that; `osc review add -G qam-sle 56789` does it"
     );
+}
+
+/// `a`, then line breaks, terminal escapes and a bidi control, then `b`, as XML
+/// character references; it prints as `a  b`.
+const HOSTILE: &str = "a&#10;&#13;&#27;[31m&#27;]0;t&#7;&#x9b;2J&#x202e;&#x2028;b";
+
+/// [`HOSTILE`] as OBS means it.
+const HOSTILE_RAW: &str = "a\n\r\u{1b}[31m\u{1b}]0;t\u{7}\u{9b}2J\u{202e}\u{2028}b";
+
+/// [`request_xml`] with the id `id`.
+fn request_with_id(id: &str, state: &str, reviews: &str) -> String {
+    request_xml(state, reviews).replacen("56789", id, 1)
+}
+
+/// The refusal of `assign -g <group>` on `request`, nothing posted.
+async fn assign_refusal(request: String, group: &str) -> String {
+    let api = MockServer::start().await;
+    let reports = MockServer::start().await;
+    mount_get_request(&api, request).await;
+    mount_refused_assign(&api, &reports).await;
+    assign_groups(&api, &reports, &[group], false)
+        .await
+        .unwrap_err()
+        .to_string()
+}
+
+#[tokio::test]
+async fn held_refusals_print_obs_values_as_one_clean_line() {
+    let accepted = |who, when| group_review(HOSTILE, "accepted", &[(who, when, ACCEPT)]);
+    let open = |who| user_review(who, "new", &[(who, T_ASSIGNED, ASSIGN)]);
+
+    let approved = request_with_id(HOSTILE, "review", &accepted(HOSTILE, HOSTILE));
+    let text = assign_refusal(approved, HOSTILE_RAW).await;
+    assert!(
+        text.starts_with(
+            "a  b review on request a  b was already accepted by a  b on a  b; refusing to assign \
+             (it would open a new review for qamuser). If the group must test it again, "
+        ),
+        "{text:?}"
+    );
+    assert_eq!(text, one_line(&text, None));
+
+    let held = request_with_id(
+        HOSTILE,
+        "review",
+        &(accepted(HOSTILE, T_ASSIGNED) + &open(HOSTILE)),
+    );
+    assert_eq!(
+        assign_refusal(held, HOSTILE_RAW).await,
+        "a  b review on request a  b is accepted and a  b has an open review on the request; \
+         refusing to assign (pass --force to override)"
+    );
+
+    let own = request_with_id(
+        HOSTILE,
+        "review",
+        &(accepted(USER, T_ASSIGNED) + &open(USER)),
+    );
+    assert_eq!(
+        assign_refusal(own, HOSTILE_RAW).await,
+        "qamuser already holds the a  b review on request a  b; nothing to do — `unassign` to \
+         hand it back, unless someone else assigned qamuser: OBS records that against them, so \
+         `unassign` refuses too (--force does not re-assign your own review)"
+    );
+}
+
+#[tokio::test]
+async fn held_refusals_cut_each_value_past_the_quote_limit() {
+    for (len, mark) in [(80, ""), (81, "…[truncated]")] {
+        let long = "x".repeat(len);
+        let cut = format!("{}{mark}", "x".repeat(80));
+
+        let accepted = group_review(&long, "accepted", &[(&long, &long, ACCEPT)]);
+        let text = assign_refusal(request_with_id(&long, "review", &accepted), &long).await;
+        assert!(
+            text.starts_with(&format!(
+                "{cut} review on request {cut} was already accepted by {cut} on {cut}; refusing"
+            )),
+            "{text:?}"
+        );
+
+        let held = group_review("qam-sle", "accepted", &[(&long, T_ASSIGNED, ACCEPT)])
+            + &user_review(&long, "new", &[(&long, T_ASSIGNED, ASSIGN)]);
+        assert_eq!(
+            assign_refusal(request_xml("review", &held), "qam-sle").await,
+            format!(
+                "qam-sle review on request 56789 is accepted and {cut} has an open review on the \
+                 request; refusing to assign (pass --force to override)"
+            )
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_reviewer_who_only_prints_like_the_caller_is_another_user() {
+    let who = "qam&#x202e;user";
+    let reviews = group_review("qam-sle", "accepted", &[(who, T_ASSIGNED, ACCEPT)])
+        + &user_review(who, "new", &[(who, T_ASSIGNED, ASSIGN)]);
+    assert_eq!(
+        assign_refusal(request_xml("review", &reviews), "qam-sle").await,
+        "qam-sle review on request 56789 is accepted and qamuser has an open review on the \
+         request; refusing to assign (pass --force to override)"
+    );
+}
+
+#[tokio::test]
+async fn an_accepted_group_that_only_prints_like_the_asked_one_does_not_refuse_it() {
+    let api = MockServer::start().await;
+    let reports = MockServer::start().await;
+    let reviews = group_review(
+        "qam-&#x200b;sle",
+        "accepted",
+        &[("alice", T_ASSIGNED, ACCEPT)],
+    );
+    mount_get_request(&api, request_xml("review", &reviews)).await;
+    mount_log(&reports, "SUMMARY: PASSED\n").await;
+    mount_collection(&api, "<collection/>").await;
+    mount_post_request(&api, "56789").await;
+
+    assign_groups(&api, &reports, &["qam-sle"], false)
+        .await
+        .expect("qam-sle itself is not accepted");
+    let q = query_of(&api, wiremock::http::Method::POST, "/request/56789").await;
+    assert_eq!(query_val(&q, "by_group"), Some("qam-sle"));
+}
+
+#[tokio::test]
+async fn refusals_print_the_request_id_as_one_clean_bounded_line() {
+    let cut = format!("{}…[truncated]", "1".repeat(80));
+    for (id, want) in [(HOSTILE, "a  b"), (&"1".repeat(81), &cut)] {
+        assert_eq!(
+            assign_refusal(request_with_id(id, "declined", ""), "qam-sle").await,
+            format!(
+                "request {want} is not open for review (state=\"declined\"); refusing to assign"
+            )
+        );
+
+        let api = MockServer::start().await;
+        mount_get_request(&api, request_with_id(id, "review", "")).await;
+        mount_group(&api, "<directory/>").await;
+        let client = client_for(&api);
+        let err = qam::assign(&client, &api.uri(), &rrid(), USER, &[], false, true)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "no open qam group review on request {want} is in a group qamuser belongs to \
+                 (open qam groups: none); pass -g <group> to take one anyway"
+            )
+        );
+        let err = qam::unassign(&client, &rrid(), USER, &[])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("qamuser holds no review assignment on request {want}; nothing to unassign")
+        );
+        let err = qam::approve_preflight(&client, &rrid(), USER, &[])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "qamuser is not assigned to request {want}; assign it to yourself before approving"
+            )
+        );
+    }
 }
 
 /// No history (an OBS answer without `withfullhistory`): approved by nobody the
