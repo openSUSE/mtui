@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use futures::FutureExt as _;
 use russh::keys::{Algorithm, PrivateKey};
 use russh::server::{Auth, Msg, Server as _, Session};
 use russh::{Channel, ChannelId};
@@ -79,6 +80,9 @@ struct FakeFs {
     /// Queued holds per path, one consumed per `open`: it applies its effects,
     /// then withholds its reply.
     open_holds: HashMap<String, std::collections::VecDeque<OpenHold>>,
+    /// One hold per request and path: the next such request applies its effect,
+    /// then withholds its reply. `read-on` is a `read` past offset 0.
+    request_holds: HashMap<(&'static str, String), OpenHold>,
     /// Session handle and channel id of the most recent SFTP subsystem, so a
     /// test can close that channel from the server side.
     sftp_channel: Option<(russh::server::Handle, ChannelId)>,
@@ -454,6 +458,16 @@ struct SftpHandler {
 }
 
 impl SftpHandler {
+    /// Withholds the reply to `request` on `path` when a hold waits for it.
+    async fn withhold(&self, request: &'static str, path: &str) {
+        let key = (request, path.to_owned());
+        let hold = self.fs.lock().await.request_holds.remove(&key);
+        if let Some(hold) = hold {
+            hold.landed.notify_one();
+            hold.release.notified().await;
+        }
+    }
+
     fn ok(id: u32) -> Status {
         Status {
             id,
@@ -615,6 +629,8 @@ impl russh_sftp::server::Handler for SftpHandler {
         len: u32,
     ) -> Result<Data, Self::Error> {
         let handle = handle_key(&handle);
+        let request = if offset == 0 { "read" } else { "read-on" };
+        self.withhold(request, &handle).await;
         let mut fs = self.fs.lock().await;
         fs.reads.push((offset, len));
         if fs.failing_reads.contains(&handle) {
@@ -648,16 +664,19 @@ impl russh_sftp::server::Handler for SftpHandler {
         let mut fs = self.fs.lock().await;
         fs.write_lens.push(data.len());
         fs.upload_failure()?;
-        let buf = fs.files.entry(handle).or_default();
+        let buf = fs.files.entry(handle.clone()).or_default();
         let start = if append { buf.len() } else { offset as usize };
         if buf.len() < start + data.len() {
             buf.resize(start + data.len(), 0);
         }
         buf[start..start + data.len()].copy_from_slice(&data);
+        drop(fs);
+        self.withhold("write", &handle).await;
         Ok(Self::ok(id))
     }
 
-    async fn close(&mut self, id: u32, _handle: SftpHandle) -> Result<Status, Self::Error> {
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
+        self.withhold("close", &handle_key(&handle)).await;
         Ok(Self::ok(id))
     }
 
@@ -821,6 +840,7 @@ impl russh_sftp::server::Handler for SftpHandler {
         handle: SftpHandle,
     ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
         let handle = handle_key(&handle);
+        self.withhold("fstat", &handle).await;
         let fs = self.fs.lock().await;
         let contents = fs.files.get(&handle).ok_or(StatusCode::NoSuchFile)?;
         let size = fs
@@ -842,7 +862,10 @@ impl russh_sftp::server::Handler for SftpHandler {
     async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
         let mut fs = self.fs.lock().await;
         fs.upload_failure()?;
-        match fs.files.remove(&filename) {
+        let removed = fs.files.remove(&filename);
+        drop(fs);
+        self.withhold("remove", &filename).await;
+        match removed {
             Some(_) => Ok(Self::ok(id)),
             None => Err(StatusCode::NoSuchFile.into()),
         }
@@ -3826,6 +3849,455 @@ async fn a_timed_out_batched_read_leaves_the_subsystem_usable_for_another_clone(
     assert_eq!(subsystems.load(Ordering::SeqCst), 1);
     main.sftp_session().await.expect("next session");
     assert_eq!(subsystems.load(Ordering::SeqCst), 2);
+}
+
+// ----------------------------------------------------------------------------
+// A request dropped unfinished, and a removal on a dead session, drop the
+// subsystem from the cache.
+// ----------------------------------------------------------------------------
+
+/// Sticks the cached subsystem of `conn` on a clone's `open` of `/slow`, so any
+/// later request on it stays unanswered until the hold is released.
+async fn stick_subsystem(
+    fs: &SharedFs,
+    conn: &SshConnection,
+) -> (
+    OpenHold,
+    tokio::task::JoinHandle<mtui_hosts::Result<Vec<u8>>>,
+) {
+    fs.lock()
+        .await
+        .files
+        .insert("/slow".to_owned(), b"2".to_vec());
+    let hold = hold_next_open(fs, "/slow").await;
+    let mut clone = conn.clone_box();
+    let reader = tokio::spawn(async move { clone.sftp_open(std::path::Path::new("/slow")).await });
+    hold.landed.notified().await;
+    (hold, reader)
+}
+
+/// Polls `request` once, which sends it, and drops it unanswered.
+fn drop_unfinished<T>(request: impl Future<Output = T>) {
+    assert!(
+        request.now_or_never().is_none(),
+        "the subsystem must still owe the reply"
+    );
+}
+
+async fn hold_next_request(fs: &SharedFs, request: &'static str, path: &str) -> OpenHold {
+    let hold = OpenHold::new();
+    fs.lock()
+        .await
+        .request_holds
+        .insert((request, path.to_owned()), hold.clone());
+    hold
+}
+
+/// Drops `request` once the server has reached `hold` and owes the reply.
+async fn drop_at<T>(hold: &OpenHold, request: impl Future<Output = T>) {
+    tokio::select! {
+        _ = request => panic!("the held reply never arrives"),
+        () = hold.landed.notified() => {}
+    }
+}
+
+#[tokio::test]
+async fn a_product_reload_dropped_mid_request_leaves_the_next_one_a_fresh_subsystem() {
+    let fs = baseproduct_fs(true).await;
+    fs.lock()
+        .await
+        .dirs
+        .insert("/etc/products.d".to_owned(), vec!["SLES.prod".to_owned()]);
+    let (port, sessions, subsystems) = start_server_full(fs.clone()).await;
+    let conn = connect(port, CommandTimeout::from_secs(5)).await;
+    let mut target = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+    target.reload_system().await.expect("healthy reload");
+    assert_eq!(subsystems.load(Ordering::SeqCst), 1);
+
+    let hold = hold_next_open(&fs, "/etc/products.d/SLES.prod").await;
+    drop_at(&hold, target.reload_system()).await;
+
+    target
+        .reload_system()
+        .await
+        .expect("the next reload does not use the hung subsystem");
+    assert_eq!(subsystems.load(Ordering::SeqCst), 2);
+    assert_eq!(sessions.load(Ordering::SeqCst), 1, "SSH itself stayed up");
+}
+
+#[tokio::test]
+async fn a_batched_read_dropped_unfinished_drops_its_subsystem_from_the_cache() {
+    for read in [
+        BatchedRead::Open,
+        BatchedRead::Listdir,
+        BatchedRead::Readlink,
+    ] {
+        let fs = batched_read_fs().await;
+        let (port, _sessions, subsystems) = start_server_full(fs.clone()).await;
+        let mut conn = connect(port, CommandTimeout::from_secs(30)).await;
+        let _stuck = stick_subsystem(&fs, &conn).await;
+
+        let session = conn.sftp_session().await.expect("first session");
+        drop_unfinished(read.run(session.as_ref()));
+        drop(session);
+
+        let session = conn.sftp_session().await.expect("second session");
+        assert_eq!(subsystems.load(Ordering::SeqCst), 2, "{read:?}");
+        read.run(session.as_ref())
+            .await
+            .unwrap_or_else(|e| panic!("{read:?} on a fresh subsystem: {e}"));
+    }
+}
+
+#[tokio::test]
+async fn a_verb_dropped_on_its_first_request_drops_the_subsystem_from_the_cache() {
+    let path = std::path::Path::new("/a");
+    for verb in ["open", "write", "remove", "mtime"] {
+        let fs = batched_read_fs().await;
+        let (port, _sessions, subsystems) = start_server_full(fs.clone()).await;
+        let mut conn = connect(port, CommandTimeout::from_secs(30)).await;
+        let _stuck = stick_subsystem(&fs, &conn).await;
+
+        match verb {
+            "open" => drop_unfinished(conn.sftp_open(path)),
+            "write" => drop_unfinished(conn.sftp_write(path, b"x", false)),
+            "remove" => drop_unfinished(conn.sftp_remove(path)),
+            _ => drop_unfinished(conn.sftp_mtime(path)),
+        }
+
+        conn.sftp_session().await.expect("next session");
+        assert_eq!(subsystems.load(Ordering::SeqCst), 2, "{verb}");
+    }
+}
+
+#[tokio::test]
+async fn a_verb_dropped_on_its_replayed_request_drops_that_subsystem_too() {
+    let fs = SharedFs::default();
+    let (mut conn, count) = warm_sftp_connection(&fs).await;
+    fs.lock()
+        .await
+        .files
+        .insert("/slow".to_owned(), b"data".to_vec());
+    let _first = hold_next_open(&fs, "/slow").await;
+    let replay = hold_next_open(&fs, "/slow").await;
+
+    drop_at(&replay, conn.sftp_open(std::path::Path::new("/slow"))).await;
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+
+    conn.sftp_session().await.expect("next session");
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn a_verb_dropped_after_its_open_drops_the_subsystem_from_the_cache() {
+    let path = std::path::Path::new("/d/a");
+    let local = tempfile::tempdir().expect("tempdir");
+    // Past russh-sftp's 16 unacknowledged writes of 32 KiB, so `write_all`
+    // itself waits for the held reply.
+    let large = vec![b'x'; 1024 * 1024];
+    for (verb, request) in [
+        ("get", "read"),
+        ("get_folder", "read"),
+        ("read_whole", "read"),
+        ("read_capped", "fstat"),
+        ("read_capped", "read"),
+        ("read_capped", "read-on"),
+        ("read_capped", "close"),
+        ("write", "write"),
+        ("write", "close"),
+        ("write_large", "write"),
+    ] {
+        let fs = batched_read_fs().await;
+        fs.lock()
+            .await
+            .files
+            .insert("/d/a".to_owned(), b"1".to_vec());
+        let (port, _sessions, subsystems) = start_server_full(fs.clone()).await;
+        let mut conn = connect(port, CommandTimeout::from_secs(30)).await;
+        let hold = hold_next_request(&fs, request, "/d/a").await;
+
+        match verb {
+            "get" => drop_at(&hold, conn.sftp_get(path, &local.path().join("out"))).await,
+            "get_folder" => {
+                let folder = std::path::Path::new("/d");
+                drop_at(&hold, conn.sftp_get_folder(folder, local.path())).await;
+            }
+            "read_capped" => drop_at(&hold, conn.sftp_read_capped(path, 1)).await,
+            "read_whole" => drop_at(&hold, conn.sftp_read_capped(path, 0)).await,
+            "write_large" => drop_at(&hold, conn.sftp_write(path, &large, false)).await,
+            _ => drop_at(&hold, conn.sftp_write(path, b"x", false)).await,
+        }
+
+        conn.sftp_session().await.expect("next session");
+        assert_eq!(subsystems.load(Ordering::SeqCst), 2, "{verb}: {request}");
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_request_disturbs_no_other_user_of_the_old_or_the_new_subsystem() {
+    let fs = batched_read_fs().await;
+    let (port, _sessions, subsystems) = start_server_full(fs.clone()).await;
+    let mut main = connect(port, CommandTimeout::from_secs(30)).await;
+    let (mut first, mut second) = (main.clone_box(), main.clone_box());
+    let (hold, reader) = stick_subsystem(&fs, &main).await;
+    let early = first.sftp_session().await.expect("early session");
+    let late = second.sftp_session().await.expect("late session");
+
+    drop_unfinished(BatchedRead::Open.run(early.as_ref()));
+    main.sftp_session().await.expect("fresh session");
+    assert_eq!(subsystems.load(Ordering::SeqCst), 2);
+
+    drop_unfinished(BatchedRead::Open.run(late.as_ref()));
+    main.sftp_session().await.expect("cached session");
+    assert_eq!(
+        subsystems.load(Ordering::SeqCst),
+        2,
+        "a late drop on the old subsystem keeps the one opened since"
+    );
+
+    hold.release.notify_one();
+    let bytes = reader
+        .await
+        .expect("join")
+        .expect("the request in flight beside the dropped one is answered");
+    assert_eq!(bytes, b"2");
+}
+
+#[tokio::test]
+async fn a_late_failure_on_an_old_subsystem_keeps_the_one_opened_since() {
+    let path = std::path::Path::new("/slow");
+    let mut cases = Vec::new();
+    for verb in ["open", "replayed open", "exclusive", "fstat", "remove"] {
+        let fs = SharedFs::default();
+        let (main, count) = warm_sftp_connection(&fs).await;
+        cases.push((verb, fs, main, count));
+    }
+    // Together, as each waits for its requests to time out.
+    let cases = cases
+        .into_iter()
+        .map(|(verb, fs, mut main, count)| async move {
+            // An exclusive create of an existing file is refused, not held.
+            if verb != "exclusive" {
+                let data = b"data".to_vec();
+                fs.lock().await.files.insert("/slow".to_owned(), data);
+            }
+            let mut holds = match verb {
+                "fstat" | "remove" => vec![hold_next_request(&fs, verb, "/slow").await],
+                _ => vec![hold_next_open(&fs, "/slow").await],
+            };
+            if verb == "replayed open" {
+                holds.push(hold_next_open(&fs, "/slow").await);
+            }
+            let mut late = main.clone_box();
+            let mut request = std::pin::pin!(async {
+                match verb {
+                    "exclusive" => late.sftp_write(path, b"x", true).await.is_err(),
+                    "fstat" => late.sftp_read_capped(path, 1).await.is_err(),
+                    "remove" => late.sftp_remove(path).await.is_err(),
+                    "replayed open" => late.sftp_open(path).await.is_err(),
+                    _ => late.sftp_open(path).await.is_ok(),
+                }
+            });
+            for hold in &holds {
+                tokio::select! {
+                    _ = &mut request => panic!("{verb}: the held reply never arrives"),
+                    () = hold.landed.notified() => {}
+                }
+                // Not polled meanwhile, the held request fails only once a
+                // timed-out read queued behind it has replaced the subsystem.
+                let session = main.sftp_session().await.expect("stuck session");
+                BatchedRead::Open
+                    .run(session.as_ref())
+                    .await
+                    .expect_err("queued behind the held request");
+                drop(session);
+                main.sftp_session().await.expect("fresh session");
+            }
+            assert!(request.await, "{verb}");
+
+            main.sftp_session().await.expect("cached session");
+            assert_eq!(count.load(Ordering::SeqCst), 1 + holds.len(), "{verb}");
+        });
+    futures::future::join_all(cases).await;
+}
+
+#[tokio::test]
+async fn a_timed_out_size_request_drops_the_subsystem_from_the_cache() {
+    let path = std::path::Path::new("/warm");
+    let fs = SharedFs::default();
+    let (mut conn, count) = warm_sftp_connection(&fs).await;
+    let _hold = hold_next_request(&fs, "fstat", "/warm").await;
+
+    conn.sftp_read_capped(path, 1)
+        .await
+        .expect_err("the size request times out");
+
+    conn.sftp_session().await.expect("next session");
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_size_request_refused_with_a_status_keeps_the_subsystem() {
+    let path = std::path::Path::new("/warm");
+    let fs = SharedFs::default();
+    let (mut conn, count) = warm_sftp_connection(&fs).await;
+    let hold = hold_next_request(&fs, "fstat", "/warm").await;
+
+    let (read, ()) = tokio::join!(conn.sftp_read_capped(path, 1), async {
+        hold.landed.notified().await;
+        fs.lock().await.files.remove("/warm");
+        hold.release.notify_one();
+    });
+    let err = read.expect_err("the file is gone by its size request");
+    assert!(
+        matches!(err, mtui_hosts::HostError::SftpNotFound { .. }),
+        "{err:?}"
+    );
+
+    conn.sftp_write(path, b"v", false)
+        .await
+        .expect("the cached subsystem still answers");
+    assert_eq!(file_bytes(&fs, "/warm").await, Some(b"v".to_vec()));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_size_request_on_a_closed_subsystem_drops_it_from_the_cache() {
+    let path = std::path::Path::new("/warm");
+    let fs = SharedFs::default();
+    let (port, _sessions, count) = start_server_full(fs.clone()).await;
+    let mut conn = connect(port, CommandTimeout::from_secs(30)).await;
+    conn.sftp_write(path, b"w", false).await.expect("warm-up");
+    let hold = hold_next_request(&fs, "fstat", "/warm").await;
+
+    let (read, ()) = tokio::join!(conn.sftp_read_capped(path, 1), async {
+        hold.landed.notified().await;
+        send_sftp_channel_close(&fs).await;
+    });
+    let err = read.expect_err("the close cuts the size request off");
+    assert!(
+        matches!(err, mtui_hosts::HostError::Sftp { .. }),
+        "no timeout: {err:?}"
+    );
+
+    let session = conn.sftp_session().await.expect("next session");
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    assert_eq!(session.open(path).await.expect("read"), b"w");
+}
+
+#[tokio::test]
+async fn a_removal_refused_with_a_status_keeps_the_subsystem() {
+    let fs = SharedFs::default();
+    let (mut conn, count) = warm_sftp_connection(&fs).await;
+
+    let err = conn
+        .sftp_remove(std::path::Path::new("/missing"))
+        .await
+        .expect_err("nothing there");
+    assert!(
+        matches!(err, mtui_hosts::HostError::SftpNotFound { .. }),
+        "{err:?}"
+    );
+
+    conn.sftp_remove(std::path::Path::new("/warm"))
+        .await
+        .expect("the cached subsystem still answers");
+    assert_eq!(file_bytes(&fs, "/warm").await, None);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_removal_on_a_closed_subsystem_fails_once_and_the_next_one_uses_a_new_one() {
+    let path = std::path::Path::new("/warm");
+    let fs = SharedFs::default();
+    let (port, _sessions, count) = start_server_full(fs.clone()).await;
+    let mut conn = connect(port, CommandTimeout::from_secs(30)).await;
+    conn.sftp_write(path, b"w", false).await.expect("warm-up");
+
+    // A read that fails past its open leaves the subsystem cached, and it fails
+    // only once the client has seen the close.
+    let hold = hold_next_request(&fs, "read", "/warm").await;
+    let mut clone = conn.clone_box();
+    let (read, ()) = tokio::join!(clone.sftp_read_capped(path, 0), async {
+        hold.landed.notified().await;
+        send_sftp_channel_close(&fs).await;
+    });
+    read.expect_err("the close cuts the read off");
+
+    let err = conn
+        .sftp_remove(path)
+        .await
+        .expect_err("a removal is not repeated on a new subsystem");
+    assert!(err.to_string().contains("session closed"), "{err}");
+    assert_eq!(file_bytes(&fs, "/warm").await, Some(b"w".to_vec()));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    conn.sftp_remove(path)
+        .await
+        .expect("the closed subsystem is no longer cached");
+    assert_eq!(file_bytes(&fs, "/warm").await, None);
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_removal_that_may_have_landed_is_not_repeated() {
+    for closed in [false, true] {
+        let fs = SharedFs::default();
+        let (mut conn, count) = warm_sftp_connection(&fs).await;
+        let hold = hold_next_request(&fs, "remove", "/warm").await;
+
+        let (removed, ()) = tokio::join!(conn.sftp_remove(std::path::Path::new("/warm")), async {
+            hold.landed.notified().await;
+            fs.lock()
+                .await
+                .files
+                .insert("/warm".to_owned(), b"another owner".to_vec());
+            if closed {
+                send_sftp_channel_close(&fs).await;
+            }
+        });
+
+        removed.expect_err("the removal's reply never arrives");
+        assert_eq!(
+            file_bytes(&fs, "/warm").await,
+            Some(b"another owner".to_vec()),
+            "a second removal would take the next owner's file"
+        );
+        conn.sftp_session().await.expect("next session");
+        assert_eq!(count.load(Ordering::SeqCst), 2, "closed: {closed}");
+    }
+}
+
+#[tokio::test]
+async fn the_replay_debug_line_shows_the_servers_text_as_one_bounded_line() {
+    use crate::repository_redaction::capture_events;
+
+    let fs = SharedFs::default();
+    let (mut conn, _count) = warm_sftp_connection(&fs).await;
+    {
+        let mut g = fs.lock().await;
+        g.failing_reads.insert("/warm".to_owned());
+        g.read_message.insert(
+            "/warm".to_owned(),
+            format!("a\u{1b}[31mb\nforged{}", "x".repeat(400)),
+        );
+    }
+
+    let events = capture_events(|| async {
+        conn.sftp_open(std::path::Path::new("/warm"))
+            .await
+            .expect_err("the read is refused");
+    })
+    .await;
+
+    let line = events
+        .lines()
+        .find(|e| e.contains("stale cached sftp session on first request"))
+        .expect("the replay is logged");
+    assert!(line.contains("error=I/O: a"), "{line:?}");
+    assert!(line.contains("b forged"), "{line:?}");
+    assert!(!line.contains('\u{1b}'), "{line:?}");
+    assert!(line.contains("x…[truncated]"), "{line:?}");
 }
 
 // ----------------------------------------------------------------------------

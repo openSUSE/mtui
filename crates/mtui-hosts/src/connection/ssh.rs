@@ -392,6 +392,54 @@ struct Shared {
     subsystem: tokio::sync::Mutex<()>,
 }
 
+impl Shared {
+    /// Drops `sftp` from the cache, unless another handle has already cached a
+    /// fresh subsystem. Requests in flight on `sftp` keep it alive.
+    fn evict_sftp(&self, sftp: &Arc<RusshSftpSession>) {
+        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        if live
+            .sftp
+            .as_ref()
+            .is_some_and(|cached| Arc::ptr_eq(cached, sftp))
+        {
+            live.sftp = None;
+        }
+    }
+
+    /// Awaits `request` on `sftp`, evicting that subsystem when the caller is
+    /// dropped before the request ends: a hung one would otherwise stay cached,
+    /// and a healthy one costs only a reopen.
+    async fn sftp_request<T>(
+        &self,
+        sftp: &Arc<RusshSftpSession>,
+        request: impl Future<Output = T>,
+    ) -> T {
+        let mut guard = EvictOnDrop {
+            shared: self,
+            sftp,
+            armed: true,
+        };
+        let outcome = request.await;
+        guard.armed = false;
+        outcome
+    }
+}
+
+/// Evicts `sftp` when dropped while still armed.
+struct EvictOnDrop<'a> {
+    shared: &'a Shared,
+    sftp: &'a Arc<RusshSftpSession>,
+    armed: bool,
+}
+
+impl Drop for EvictOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.shared.evict_sftp(self.sftp);
+        }
+    }
+}
+
 /// What belongs to one SSH session and is dropped with it.
 #[derive(Default)]
 struct Live {
@@ -400,8 +448,9 @@ struct Live {
     /// instead of one channel+handshake per call. `RusshSftpSession` routes
     /// request/reply by atomically allocated id, so concurrent verbs (e.g.
     /// `sftp_get_folder`'s fan-out) safely share one `Arc` clone each. Cleared
-    /// with the session and on a failure judged session-fatal, so the next call
-    /// re-handshakes rather than reusing a dead session.
+    /// with the session, on a failure judged session-fatal and when a request is
+    /// dropped unfinished, so the next call re-handshakes rather than reusing a
+    /// dead session.
     sftp: Option<Arc<RusshSftpSession>>,
     /// The login's numeric uid, read once per SSH session for uploads.
     upload_uid: Option<u32>,
@@ -842,58 +891,22 @@ impl SshConnection {
         Ok(uid)
     }
 
-    /// Drops the cached SFTP subsystem so the next [`sftp`](Self::sftp) call
-    /// re-handshakes, if `err` is session-fatal.
-    ///
-    /// This judges the mapped error: only [`HostError::SftpTimeout`] and
-    /// [`HostError::Transport`] count as fatal. [`HostError::Sftp`] leaves the
-    /// session cached, since it carries an ordinary status reply as well as a
-    /// closed subsystem; [`is_session_fatal`] tells those apart on the raw error.
-    fn invalidate_sftp_if_fatal(&mut self, err: &HostError) {
-        if matches!(
-            err,
-            HostError::SftpTimeout { .. } | HostError::Transport { .. }
-        ) {
-            self.live().sftp = None;
-        }
-    }
-
-    /// Maps an error from an SFTP verb to [`HostError::Sftp`], which
-    /// [`invalidate_sftp_if_fatal`](Self::invalidate_sftp_if_fatal) never counts
-    /// as fatal, so this mapper never clears the cache.
-    fn sftp_verb_err(&mut self, e: impl std::fmt::Display) -> HostError {
-        let err = sftp_err_for(&self.hostname, e);
-        self.invalidate_sftp_if_fatal(&err);
-        err
+    /// Maps an error from an SFTP verb to [`HostError::Sftp`].
+    fn sftp_verb_err(&self, e: impl std::fmt::Display) -> HostError {
+        sftp_err_for(&self.hostname, e)
     }
 
     /// Like [`sftp_verb_err`](Self::sftp_verb_err), routing
     /// `SSH_FX_NO_SUCH_FILE` to [`HostError::SftpNotFound`] so the host-system
     /// parser can branch distinctly on "not found", and a request timeout to
-    /// [`HostError::SftpTimeout`], which drops the cached subsystem.
-    fn sftp_verb_err_at(&mut self, e: russh_sftp::client::error::Error, path: &Path) -> HostError {
-        let err = sftp_err_at_for(&self.hostname, e, path);
-        self.invalidate_sftp_if_fatal(&err);
-        err
+    /// [`HostError::SftpTimeout`].
+    fn sftp_verb_err_at(&self, e: russh_sftp::client::error::Error, path: &Path) -> HostError {
+        sftp_err_at_for(&self.hostname, e, path)
     }
 
-    /// The error from an **atomic exclusive create**
-    /// ([`sftp_write`](Connection::sftp_write) with `exclusive = true`); see
-    /// the free [`exclusive_create_err`] for the mapping and why it fails
-    /// closed. Invalidates the cached subsystem on a session-fatal error.
-    fn sftp_verb_exclusive_create_err(
-        &mut self,
-        e: russh_sftp::client::error::Error,
-        path_str: &str,
-    ) -> HostError {
-        let err = exclusive_create_err(&self.hostname, e, path_str);
-        self.invalidate_sftp_if_fatal(&err);
-        err
-    }
-
-    /// Runs a verb's *first* SFTP request (`open`/`read`/`read_dir`/
-    /// `read_link`/`open_with_flags` — i.e. before anything has been written)
-    /// against the cached subsystem, replaying it once on a freshly-handshaked
+    /// Runs a verb's *first* SFTP request (`open`/`read`/`read_dir`/`metadata`/
+    /// `open_with_flags` — i.e. before anything has been written)
+    /// against the cached subsystem, replaying it once on a fresh
     /// session only when the failure is session-fatal ([`is_session_fatal`]; a
     /// status reply is a normal outcome from a healthy session) and either
     ///
@@ -904,8 +917,8 @@ impl SshConnection {
     /// timeout, restarted sshd), which is the case the replay recovers. A
     /// session opened fresh in this same call is never replayed (a different,
     /// likely permanent problem), nor is any request past the first. A
-    /// session-fatal failure, including the replay's own, always drops the
-    /// cached subsystem so the next verb re-handshakes.
+    /// session-fatal failure, including the replay's own, drops the subsystem
+    /// it happened on from the cache, so the next verb does not use it.
     ///
     /// `req` receives the session and `path` rendered as the string the SFTP
     /// client takes. Returns the session alongside the result so the caller can
@@ -915,7 +928,7 @@ impl SshConnection {
         replay: FirstRequestReplay,
         path: &Path,
         req: impl Fn(Arc<RusshSftpSession>, String) -> ReqFut,
-        map_err: impl Fn(&mut Self, russh_sftp::client::error::Error) -> HostError,
+        map_err: impl Fn(&Self, russh_sftp::client::error::Error) -> HostError,
     ) -> Result<(Arc<RusshSftpSession>, T)>
     where
         ReqFut: Future<Output = std::result::Result<T, russh_sftp::client::error::Error>>,
@@ -923,28 +936,30 @@ impl SshConnection {
         let path = path.to_string_lossy().to_string();
         let from_cache = self.live().sftp.is_some();
         let sftp = self.sftp().await?;
-        let e = match req(Arc::clone(&sftp), path.clone()).await {
+        let first = req(Arc::clone(&sftp), path.clone());
+        let e = match self.shared.sftp_request(&sftp, first).await {
             Ok(v) => return Ok((sftp, v)),
             Err(e) => e,
         };
         let fatal = is_session_fatal(&e);
         if fatal {
-            self.live().sftp = None;
+            self.shared.evict_sftp(&sftp);
         }
         let replayable = replay == FirstRequestReplay::Repeatable || is_never_sent(&e);
         if !(from_cache && fatal && replayable) {
             return Err(map_err(self, e));
         }
         tracing::debug!(
-            host = %self.hostname, error = %e,
+            host = %self.hostname, error = %one_line(&e.to_string(), Some(MESSAGE_LIMIT)),
             "stale cached sftp session on first request; re-handshaking and retrying once"
         );
         let sftp = self.sftp().await?;
-        match req(Arc::clone(&sftp), path).await {
+        let second = req(Arc::clone(&sftp), path);
+        match self.shared.sftp_request(&sftp, second).await {
             Ok(v) => Ok((sftp, v)),
             Err(e) => {
                 if is_session_fatal(&e) {
-                    self.live().sftp = None;
+                    self.shared.evict_sftp(&sftp);
                 }
                 Err(map_err(self, e))
             }
@@ -974,25 +989,27 @@ impl SshConnection {
             FirstRequestReplay::Repeatable
         };
         let path_str = path.to_string_lossy().to_string();
-        let (_sftp, mut file) = self
+        let (sftp, mut file) = self
             .sftp_first_request(
                 replay,
                 path,
                 move |sftp, path| async move { sftp.open_with_flags(path, flags).await },
                 |s, e| {
                     if exclusive {
-                        s.sftp_verb_exclusive_create_err(e, &path_str)
+                        exclusive_create_err(&s.hostname, e, &path_str)
                     } else {
                         s.sftp_verb_err_at(e, path)
                     }
                 },
             )
             .await?;
-        file.write_all(data)
+        self.shared
+            .sftp_request(&sftp, async {
+                file.write_all(data).await?;
+                file.shutdown().await
+            })
             .await
-            .map_err(|e| self.sftp_verb_err(e))?;
-        file.shutdown().await.map_err(|e| self.sftp_verb_err(e))?;
-        Ok(())
+            .map_err(|e| self.sftp_verb_err(e))
     }
 
     fn transport_err(&self, e: impl std::fmt::Display) -> HostError {
@@ -1602,8 +1619,8 @@ pub(crate) fn validate_sftp_component<'a>(name: &'a str, host: &str) -> Result<&
 /// Every read verb runs against the *same* subsystem — no per-op handshake —
 /// and routes failures through the shared [`sftp_err_at_for`] mapper so the
 /// error surface is identical to the per-op [`Connection`] path. A session-fatal
-/// failure also drops that subsystem from the cache, so a caller that retries
-/// the batch gets a fresh one.
+/// failure, or a read dropped unfinished, also drops that subsystem from the
+/// cache, so a caller that retries the batch gets a fresh one.
 struct SshSftpSession {
     sftp: Arc<RusshSftpSession>,
     shared: Arc<Shared>,
@@ -1613,19 +1630,7 @@ struct SshSftpSession {
 impl SshSftpSession {
     fn verb_err_at(&self, e: russh_sftp::client::error::Error, path: &Path) -> HostError {
         if is_session_fatal(&e) {
-            let mut live = self
-                .shared
-                .live
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            // Another handle may have cached a fresh subsystem already.
-            if live
-                .sftp
-                .as_ref()
-                .is_some_and(|cached| Arc::ptr_eq(cached, &self.sftp))
-            {
-                live.sftp = None;
-            }
+            self.shared.evict_sftp(&self.sftp);
         }
         sftp_err_at_for(&self.hostname, e, path)
     }
@@ -1634,24 +1639,33 @@ impl SshSftpSession {
 #[async_trait]
 impl SftpSession for SshSftpSession {
     async fn open(&self, path: &Path) -> Result<Vec<u8>> {
-        self.sftp
-            .read(path.to_string_lossy().to_string())
+        self.shared
+            .sftp_request(
+                &self.sftp,
+                self.sftp.read(path.to_string_lossy().to_string()),
+            )
             .await
             .map_err(|e| self.verb_err_at(e, path))
     }
 
     async fn listdir(&self, path: &Path) -> Result<Vec<String>> {
         let dir = self
-            .sftp
-            .read_dir(path.to_string_lossy().to_string())
+            .shared
+            .sftp_request(
+                &self.sftp,
+                self.sftp.read_dir(path.to_string_lossy().to_string()),
+            )
             .await
             .map_err(|e| self.verb_err_at(e, path))?;
         Ok(dir.map(|e| e.file_name()).collect())
     }
 
     async fn readlink(&self, path: &Path) -> Result<String> {
-        self.sftp
-            .read_link(path.to_string_lossy().to_string())
+        self.shared
+            .sftp_request(
+                &self.sftp,
+                self.sftp.read_link(path.to_string_lossy().to_string()),
+            )
             .await
             .map_err(|e| self.verb_err_at(e, path))
     }
@@ -1659,7 +1673,8 @@ impl SftpSession for SshSftpSession {
     async fn close(&self) -> Result<()> {
         // The subsystem is shared, so dropping this `Arc` clone releases only
         // this handle's share; real teardown is `SshConnection::close` /
-        // `reconnect` or invalidation on a session-fatal error.
+        // `reconnect`, or eviction on a session-fatal error or an unfinished
+        // request.
         Ok(())
     }
 }
@@ -1934,7 +1949,7 @@ impl Connection for SshConnection {
 
     async fn sftp_get(&mut self, remote: &Path, local: &Path) -> Result<()> {
         // Streamed, not buffered whole in memory.
-        let (_sftp, mut src) = self
+        let (sftp, mut src) = self
             .sftp_first_request(
                 FirstRequestReplay::Repeatable,
                 remote,
@@ -1948,7 +1963,8 @@ impl Connection for SshConnection {
                 host: self.hostname.clone(),
                 reason: format!("create failed: {e}: {}", local.display()),
             })?;
-        tokio::io::copy(&mut src, &mut dst)
+        self.shared
+            .sftp_request(&sftp, tokio::io::copy(&mut src, &mut dst))
             .await
             .map_err(|e| HostError::Sftp {
                 host: self.hostname.clone(),
@@ -1997,7 +2013,7 @@ impl Connection for SshConnection {
         let host = self.hostname.clone();
         let sftp = &sftp;
         // The shared `sftp` session accepts concurrent `open`s (`&self`).
-        let results: Vec<Result<()>> = stream::iter(names)
+        let downloads = stream::iter(names)
             .map(|name| {
                 let host = &host;
                 // Per-host suffix contract: <local><name>.<hostname>
@@ -2028,14 +2044,8 @@ impl Connection for SshConnection {
                 }
             })
             .buffer_unordered(FOLDER_DOWNLOAD_CONCURRENCY)
-            .collect()
-            .await;
-
-        // Those futures cannot self-invalidate the session, so a fatal failure
-        // among them is handled here once the results are back.
-        if let Some(Err(e)) = results.iter().find(|r| r.is_err()) {
-            self.invalidate_sftp_if_fatal(e);
-        }
+            .collect();
+        let results: Vec<Result<()>> = self.shared.sftp_request(sftp, downloads).await;
         // Fail on the first transfer error.
         results.into_iter().collect::<Result<Vec<()>>>().map(|_| ())
     }
@@ -2055,7 +2065,7 @@ impl Connection for SshConnection {
     async fn sftp_read_capped(&mut self, path: &Path, max_bytes: usize) -> Result<SftpRead> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let (_sftp, mut file) = self
+        let (sftp, mut file) = self
             .sftp_first_request(
                 FirstRequestReplay::Repeatable,
                 path,
@@ -2066,7 +2076,8 @@ impl Connection for SshConnection {
 
         let read = if max_bytes == 0 {
             let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)
+            self.shared
+                .sftp_request(&sftp, file.read_to_end(&mut bytes))
                 .await
                 .map_err(|e| self.sftp_verb_err(e))?;
             SftpRead {
@@ -2076,10 +2087,16 @@ impl Connection for SshConnection {
             }
         } else {
             // The size is reported, never used to size an allocation.
-            let size = file
-                .metadata()
+            let size = self
+                .shared
+                .sftp_request(&sftp, file.metadata())
                 .await
-                .map_err(|e| self.sftp_verb_err_at(e, path))?
+                .map_err(|e| {
+                    if is_session_fatal(&e) {
+                        self.shared.evict_sftp(&sftp);
+                    }
+                    self.sftp_verb_err_at(e, path)
+                })?
                 .size
                 .ok_or_else(|| {
                     sftp_err_for(
@@ -2092,14 +2109,15 @@ impl Connection for SshConnection {
                 })?;
             let cap = u64::try_from(max_bytes).unwrap_or(u64::MAX);
             let mut bytes = Vec::new();
-            (&mut file)
-                .take(cap)
-                .read_to_end(&mut bytes)
+            let mut capped = (&mut file).take(cap);
+            self.shared
+                .sftp_request(&sftp, capped.read_to_end(&mut bytes))
                 .await
                 .map_err(|e| self.sftp_verb_err(e))?;
             let truncated = if bytes.len() as u64 == cap {
                 let mut probe = [0u8; 1];
-                file.read(&mut probe)
+                self.shared
+                    .sftp_request(&sftp, file.read(&mut probe))
                     .await
                     .map_err(|e| self.sftp_verb_err(e))?
                     > 0
@@ -2112,7 +2130,10 @@ impl Connection for SshConnection {
                 truncated,
             }
         };
-        file.shutdown().await.map_err(|e| self.sftp_verb_err(e))?;
+        self.shared
+            .sftp_request(&sftp, file.shutdown())
+            .await
+            .map_err(|e| self.sftp_verb_err(e))?;
         Ok(read)
     }
 
@@ -2143,10 +2164,15 @@ impl Connection for SshConnection {
 
     async fn sftp_remove(&mut self, path: &Path) -> Result<()> {
         let sftp = self.sftp().await?;
-        sftp.remove_file(path.to_string_lossy().to_string())
-            .await
-            .map_err(|e| self.sftp_verb_err_at(e, path))?;
-        Ok(())
+        let request = sftp.remove_file(path.to_string_lossy().to_string());
+        // Never repeated: another owner may have taken a lock file since the
+        // caller checked it.
+        self.shared.sftp_request(&sftp, request).await.map_err(|e| {
+            if is_session_fatal(&e) {
+                self.shared.evict_sftp(&sftp);
+            }
+            self.sftp_verb_err_at(e, path)
+        })
     }
 
     async fn sftp_mtime(&mut self, path: &Path) -> Result<Option<u64>> {

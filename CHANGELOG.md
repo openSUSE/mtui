@@ -1668,6 +1668,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `unreachable`; one whose reads time out on a connection that is still open
   is `products unreadable`, as it may be only its SFTP server that hangs
   (#1185).
+- After `reload_products` gives up on a host whose SFTP subsystem hangs
+  (`reload not completed within 45s`), the next SFTP request to that host uses
+  a new subsystem. The hung one was kept, so each further `reload_products`
+  could fail the same way. The same holds for other commands cut off during
+  an SFTP request. When the server closes the subsystem between `unlock`'s
+  read of a lock file and its removal, the removal still fails, but the closed
+  subsystem is no longer kept: the next request, such as that of a second
+  `unlock`, opens a new one instead of failing on the closed one first (#1210).
 - Only a base product file that does not exist is taken for a dangling
   `baseproduct` link. Any other error opening or reading it was logged as one
   too, and after a permission error or a failed read the host was read with a
