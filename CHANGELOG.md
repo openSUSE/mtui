@@ -1479,11 +1479,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   or prints that URL (#1161).
 - A line of host output that `run` or `show_log` pages in the REPL, and the
   reason of a failed untracked list in `updates --live`, no longer show the
-  user name and password of a URL that a terminal escape sequence or an
-  invisible format character hid from the masking, or whose `@` such a
-  sequence took with it. A line or reason with anything that mtui drops for
-  display is masked from each `://` to the last `@` before the next
-  whitespace, `/`, `?` or `#` that is shown (#1167).
+  user name and password of a URL that a terminal escape sequence, or a
+  control or invisible character that mtui drops for display, hid from the
+  masking, or whose `@` such a sequence took with it. A line or reason with
+  anything so dropped is masked from each `://` to the last `@` before the
+  next whitespace, `/`, `?` or `#` that is shown (#1167).
 - A host's product name, version and arch are shown as one clean line in
   the host lines of `list_hosts`, `list_timeout`, `list_history`,
   `list_sessions`, `list_locks`, `list_versions` and `list_packages`, in

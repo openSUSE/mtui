@@ -5,6 +5,7 @@ use super::*;
 use crate::command::Command;
 use crate::commands::testkit::teregen::{document_json, write_oscrc};
 use crate::commands::testkit::{Buffer, NoOscrc, empty_session, matches};
+use crate::display::TRUNCATION_MARK;
 use serde_json::json;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -2374,7 +2375,7 @@ fn an_untracked_failure_reason_with_an_at_sign_is_kept() {
 }
 
 /// The reason shows no userinfo of a URL that the filter joins, whose `@` it
-/// drops or whose separator it takes, and is masked before the cut.
+/// drops or whose separator it takes, and is masked, then cut.
 #[test]
 fn an_untracked_failure_reason_is_masked_as_it_is_shown() {
     let reason = |text: &str| {
@@ -2386,6 +2387,10 @@ fn an_untracked_failure_reason_is_masked_as_it_is_shown() {
         "GET https://alice:{}\u{1b}]x/\u{7}@host.example/p",
         "s".repeat(2 * TEXT_LIMIT)
     );
+    let tail = "x".repeat(2 * TEXT_LIMIT);
+    let cut = format!("GET https://alice:s3cret\u{9b}@host.example/p {tail}");
+    let shown = format!("GET https://***@host.example/p {tail}");
+    let shown = format!("{}{TRUNCATION_MARK}", &shown[..TEXT_LIMIT]);
     let given = [
         "GET https://alice:s3cret\u{1b}]x/\u{7}@host.example/p\nfailed",
         "GET https://alice:s3cret\u{9b}@host.example/p\nfailed",
@@ -2393,6 +2398,7 @@ fn an_untracked_failure_reason_is_masked_as_it_is_shown() {
         "GET https://alice:s3cret\u{9b}/@host.example/p\nfailed",
         "GET https\u{9b}://alice:s3cret@host.example/p failed",
         &long,
+        &cut,
     ];
     assert_eq!(
         given.map(reason),
@@ -2403,6 +2409,7 @@ fn an_untracked_failure_reason_is_masked_as_it_is_shown() {
             "GET https://***@host.example/p failed",
             "GET https***@host.example/p failed",
             "GET https://***@host.example/p",
+            &shown,
         ]
     );
 }
