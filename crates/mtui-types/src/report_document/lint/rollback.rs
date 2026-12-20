@@ -2,7 +2,7 @@
 
 use super::blocks::QuotedBlock;
 use super::classify::{Class, Simple, basename, parse_commands, removes_packages, simple_commands};
-use super::evidence::{added_name, same_host, shown_gone, without_arch};
+use super::evidence::{added_name, records_all, same_host, shown_gone, without_arch};
 use super::quote;
 use crate::report_document::ReportDocument;
 use crate::report_document::check::{Finding, FindingCode};
@@ -18,8 +18,17 @@ const MTUI_QUERY_FORMAT: &str = "%{Name} %{Version}-%{Release}\n";
 struct Owed<'a> {
     /// The versions its rows installed, each `version-release[.arch]`.
     updates: Vec<&'a str>,
-    /// Whether no row of the host records it installed before.
-    new: bool,
+    before: Before,
+}
+
+/// What the rows that make a package owed say of it before the update.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Before {
+    Installed,
+    /// A `PASSED` row has it in `after` only, and no row of the host in `before`.
+    NotInstalled,
+    /// None of them is `PASSED` or has it in `before`.
+    Unrecorded,
 }
 
 /// What one line of a query said of a package.
@@ -40,10 +49,12 @@ enum Shape {
 
 /// `rollback-unshown` and `rollback-incomplete`: a host whose rollback and
 /// cleanup `teardown-evidence` finds, where a package one of its rows
-/// changed (one in `after` that is new, or above its `before`) is not
-/// shown below that version, or not installed when new, by the latest block
-/// of that host after its last rollback or package removal that answers
-/// for it.
+/// changed (one in `after` that is not in `before`, or above it) is not
+/// shown below that version, or not installed when the update added it, by
+/// the latest block of that host after its last rollback or package removal
+/// that answers for it. `rollback-unshown` also names a package that a row
+/// that is not `PASSED` has in `before` and no row has in `after`, unless a
+/// `PASSED` row with it in `before` shows that the update removed it.
 pub(super) fn rollback_rules(
     doc: &ReportDocument,
     quoted: &[(QuotedBlock, Option<Class>)],
@@ -72,20 +83,37 @@ pub(super) fn rollback_rules(
                     Some(before) => version(after) > version(before),
                 };
                 if changed && version(after).is_some() {
-                    owed.entry(name)
-                        .or_insert(Owed {
-                            updates: Vec::new(),
-                            new: true,
-                        })
-                        .updates
-                        .push(after);
+                    let o = owed.entry(name).or_insert(Owed {
+                        updates: Vec::new(),
+                        before: Before::Unrecorded,
+                    });
+                    o.updates.push(after);
+                    if records_all(r) || r.before.contains_key(name) {
+                        o.before = Before::Installed;
+                    }
                 }
             }
         }
         for (name, o) in &mut owed {
-            o.new = !rows.iter().any(|r| r.before.contains_key(*name));
+            if !rows.iter().any(|r| r.before.contains_key(*name))
+                && rows
+                    .iter()
+                    .any(|r| records_all(r) && r.after.contains_key(*name))
+            {
+                o.before = Before::NotInstalled;
+            }
         }
-        if owed.is_empty() {
+        let unjudged: BTreeSet<&str> = rows
+            .iter()
+            .flat_map(|r| r.before.keys())
+            .filter(|name| {
+                !rows.iter().any(|r| {
+                    r.after.contains_key(*name) || (records_all(r) && r.before.contains_key(*name))
+                })
+            })
+            .map(String::as_str)
+            .collect();
+        if owed.is_empty() && unjudged.is_empty() {
             continue;
         }
         let mut mine: Vec<&(QuotedBlock, Option<Class>)> = quoted
@@ -126,12 +154,20 @@ pub(super) fn rollback_rules(
             let entry = block_id(block);
             let lowest = o.updates.iter().copied().min_by_key(|u| version(u));
             let still = answers.iter().find_map(|a| match a {
-                Answer::At(v) if o.new => {
+                Answer::At(v) if o.before == Before::NotInstalled => {
                     Some(format!("{name} {v} ({entry}; the update added it)"))
                 }
-                Answer::At(v) => lowest
-                    .filter(|u| version(v) >= version(u))
-                    .map(|u| format!("{name} {v} ({entry}; the update's is {u})")),
+                Answer::At(v) => {
+                    lowest
+                        .filter(|u| version(v) >= version(u))
+                        .map(|u| match o.before {
+                            Before::Unrecorded => format!(
+                                "{name} {v} ({entry}; {u} after the update in a row with no \
+                             earlier version)"
+                            ),
+                            _ => format!("{name} {v} ({entry}; the update's is {u})"),
+                        })
+                }
                 Answer::NotInstalled => None,
             });
             incomplete.extend(still);
@@ -145,6 +181,18 @@ pub(super) fn rollback_rules(
                     "{host}: the update's packages remain after its last rollback or cleanup \
                      ({boundary}): {}",
                     quote(&incomplete.join(", "))
+                ),
+            ));
+        }
+        if !unjudged.is_empty() {
+            let names: Vec<&str> = unjudged.into_iter().collect();
+            out.push(Finding::new(
+                FindingCode::RollbackUnshown,
+                pointer.clone(),
+                format!(
+                    "{host}: no version after the update is recorded for these in a row that \
+                     is not PASSED, so their rollback is not judged: {}",
+                    quote(&names.join(", "))
                 ),
             ));
         }
@@ -805,15 +853,234 @@ mod tests {
         assert_eq!(codes(&v), unshown());
     }
 
-    /// Mutation caught: judging a host teardown-evidence already owes.
+    /// `v` with its install row's verdict set to `verdict`.
+    fn decided(mut v: Value, verdict: &Value) -> Value {
+        v["testing"]["install"]["checks"][0]["verdict"] = verdict.clone();
+        v
+    }
+
+    fn extra_at(version: &str) -> Vec<String> {
+        let out = format!("examplepkg-1.2.2-1.1.x86_64\nexamplepkg-extra-{version}.x86_64\n");
+        after_teardown(&[query(5, "rpm -q examplepkg examplepkg-extra", &out)])
+    }
+
+    /// Mutations caught: reading a version missing from `before` as a new
+    /// package whatever the row's verdict, and a recorded one as missing.
+    #[test]
+    fn a_rollback_of_a_package_with_no_recorded_before_is_judged_by_its_version() {
+        for verdict in [json!(null), json!("FAILED")] {
+            let v = decided(added(&extra_at("1.2.2-1.1")), &verdict);
+            assert_eq!(messages(&v), [""; 0], "{verdict}");
+            let v = decided(added(&extra_at("1.2.3-1.1")), &verdict);
+            assert_eq!(codes(&v), incomplete(), "{verdict}");
+            assert_eq!(
+                messages(&v),
+                [format!(
+                    "{HOST}: the update's packages remain after its last rollback or \
+                     cleanup (entry 4): examplepkg-extra 1.2.3-1.1 (entry 5; 1.2.3-1.1.x86_64 \
+                     after the update in a row with no earlier version)"
+                )],
+                "{verdict}"
+            );
+            let recorded = rpm_q(5, "examplepkg-1.2.3-1.1.x86_64\n");
+            let v = decided(quoting(&after_teardown(&[recorded])), &verdict);
+            assert_eq!(
+                messages(&v),
+                [format!(
+                    "{HOST}: the update's packages remain after its last rollback or \
+                     cleanup (entry 4): examplepkg 1.2.3-1.1 (entry 5; the update's is \
+                     1.2.3-1.1.x86_64)"
+                )],
+                "{verdict}"
+            );
+        }
+    }
+
+    /// Mutations caught: owing nothing when another row has the package at the
+    /// same version before and after, taking that row's `before` for the owing
+    /// row's, and passing over a row that shows the update raised it.
+    #[test]
+    fn another_rows_before_is_not_taken_for_the_owing_rows() {
+        for (before, says) in [
+            (
+                "1.2.3-1.1.x86_64",
+                "1.2.3-1.1.x86_64 after the update in a row with no earlier version",
+            ),
+            ("1.2.2-1.1.x86_64", "the update's is 1.2.3-1.1.x86_64"),
+        ] {
+            let shown = rpm_q(5, "examplepkg-1.2.3-1.1.x86_64\n");
+            let mut v = decided(quoting(&after_teardown(&[shown])), &json!(null));
+            let rows = v["testing"]["install"]["checks"].as_array_mut().unwrap();
+            let mut other = rows[0].clone();
+            other["verdict"] = json!("FAILED");
+            other["before"]["examplepkg"] = json!(before);
+            rows[0]["before"] = json!({});
+            rows.push(other);
+            assert_eq!(codes(&v), incomplete(), "{before}");
+            assert_eq!(
+                messages(&v),
+                [format!(
+                    "{HOST}: the update's packages remain after its last rollback or \
+                     cleanup (entry 4): examplepkg 1.2.3-1.1 (entry 5; {says})"
+                )]
+            );
+        }
+    }
+
+    /// Mutations caught: taking every package of a host with an undecided row
+    /// as unrecorded, and one a `PASSED` row added as recorded.
+    #[test]
+    fn a_passed_row_of_the_host_still_says_the_update_added_a_package() {
+        let mut v = added(&extra_at("1.2.2-1.1"));
+        let rows = v["testing"]["install"]["checks"].as_array_mut().unwrap();
+        let mut undecided = rows[0].clone();
+        undecided["verdict"] = json!(null);
+        rows.insert(0, undecided);
+        assert_eq!(
+            messages(&v)[1..],
+            [format!(
+                "{HOST}: the update's packages remain after its last rollback or cleanup \
+                 (entry 4): examplepkg-extra 1.2.2-1.1 (entry 5; the update added it)"
+            )]
+        );
+    }
+
+    /// Mutation caught: saying the update added a package because some
+    /// `PASSED` row of the host exists, though that row does not have it.
+    #[test]
+    fn a_passed_row_without_the_package_does_not_say_the_update_added_it() {
+        let mut v = added(&extra_at("1.2.2-1.1"));
+        let rows = v["testing"]["install"]["checks"].as_array_mut().unwrap();
+        let mut passed = rows[0].clone();
+        passed["after"]
+            .as_object_mut()
+            .unwrap()
+            .remove("examplepkg-extra");
+        rows[0]["verdict"] = json!(null);
+        rows.push(passed);
+        assert_eq!(messages(&v), [""; 0]);
+    }
+
+    /// Mutation caught: reading a package a `PASSED` row added as having no
+    /// earlier version, when another row has it unchanged.
+    #[test]
+    fn a_passed_row_judges_a_package_another_row_has_unchanged() {
+        let mut v = added(&extra_at("1.2.3-1.1"));
+        let rows = v["testing"]["install"]["checks"].as_array_mut().unwrap();
+        let mut unchanged = rows[0].clone();
+        unchanged["verdict"] = json!(null);
+        unchanged["before"]["examplepkg-extra"] = json!("1.2.3-1.1.x86_64");
+        rows.push(unchanged);
+        assert_eq!(
+            messages(&v)[1..],
+            [format!(
+                "{HOST}: the update's packages remain after its last rollback or cleanup \
+                 (entry 4): examplepkg-extra 1.2.3-1.1 (entry 5; the update's is \
+                 1.2.3-1.1.x86_64)"
+            )]
+        );
+    }
+
+    /// Mutations caught: owing nothing for a package missing from `after`,
+    /// naming it in a `PASSED` row, and naming one another row has in `after`
+    /// or a `PASSED` row shows removed.
+    #[test]
+    fn a_package_with_no_recorded_after_is_named_as_not_judged() {
+        let removed = |verdict: &Value| {
+            let mut v = decided(
+                quoting(&after_teardown(&[query(
+                    5,
+                    "rpm -q examplepkg",
+                    "examplepkg-1.2.3-1.1.x86_64\n",
+                )])),
+                verdict,
+            );
+            v["testing"]["install"]["checks"][0]["after"] = json!({});
+            v
+        };
+        assert_eq!(messages(&removed(&json!("PASSED"))), [""; 0]);
+        for verdict in [json!(null), json!("FAILED")] {
+            let v = removed(&verdict);
+            assert_eq!(codes(&v), unshown(), "{verdict}");
+            assert_eq!(
+                messages(&v),
+                [format!(
+                    "{HOST}: no version after the update is recorded for these in a row that \
+                     is not PASSED, so their rollback is not judged: examplepkg"
+                )],
+                "{verdict}"
+            );
+        }
+        let mut v = removed(&json!(null));
+        let rows = v["testing"]["install"]["checks"].as_array_mut().unwrap();
+        let mut full = rows[0].clone();
+        full["verdict"] = json!("FAILED");
+        full["after"] = json!({"examplepkg": "1.2.3-1.1.x86_64"});
+        rows.push(full);
+        assert_eq!(codes(&v), incomplete());
+        for (before, named) in [
+            (json!({"examplepkg": "1.2.2-1.1.x86_64"}), vec![]),
+            (json!({}), unshown()),
+        ] {
+            let mut v = removed(&json!(null));
+            let rows = v["testing"]["install"]["checks"].as_array_mut().unwrap();
+            let mut passed = rows[0].clone();
+            passed["verdict"] = json!("PASSED");
+            passed["before"] = before;
+            rows.push(passed);
+            assert_eq!(codes(&v), named);
+        }
+    }
+
+    /// Mutations caught: naming a package as not judged only when the host
+    /// owes nothing else, and in place of what it owes.
+    #[test]
+    fn a_package_not_judged_is_named_beside_the_judged_ones() {
+        let mut v = decided(quoting(&after_teardown(&[])), &json!(null));
+        v["testing"]["install"]["checks"][0]["before"]["examplepkg-old"] =
+            json!("1.2.2-1.1.x86_64");
+        let messages = messages(&v);
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(
+            messages[0].ends_with("is not judged: examplepkg-old"),
+            "{messages:?}"
+        );
+        assert!(
+            messages[1].ends_with(", after it: examplepkg"),
+            "{messages:?}"
+        );
+    }
+
+    /// Mutations caught: separating the names not judged other than by a
+    /// comma, and listing them in row order rather than sorted.
+    #[test]
+    fn packages_not_judged_are_listed_sorted() {
+        let mut v = decided(quoting(&after_teardown(&[released(5)])), &json!(null));
+        let rows = v["testing"]["install"]["checks"].as_array_mut().unwrap();
+        let mut other = rows[0].clone();
+        rows[0]["before"]["examplepkg-old"] = json!("1.2.2-1.1.x86_64");
+        other["before"]["examplepkg-devel"] = json!("1.2.2-1.1.x86_64");
+        rows.push(other);
+        assert_eq!(
+            messages(&v),
+            [format!(
+                "{HOST}: no version after the update is recorded for these in a row that \
+                 is not PASSED, so their rollback is not judged: examplepkg-devel, \
+                 examplepkg-old"
+            )]
+        );
+    }
+
+    /// Mutations caught: judging a host teardown-evidence already owes, and
+    /// naming its packages as not judged.
     #[test]
     fn a_host_without_its_teardown_owes_teardown_evidence_only() {
         for blocks in [vec![rollback(3), health(4)], vec![cleanup(3), health(4)]] {
-            assert_eq!(
-                codes(&quoting(&blocks)),
-                [(FindingCode::TeardownEvidence, ROW.to_owned())],
-                "{blocks:?}"
-            );
+            let owed = [(FindingCode::TeardownEvidence, ROW.to_owned())];
+            assert_eq!(codes(&quoting(&blocks)), owed, "{blocks:?}");
+            let mut v = decided(quoting(&blocks), &json!(null));
+            v["testing"]["install"]["checks"][0]["after"] = json!({});
+            assert_eq!(codes(&v), owed, "no recorded after: {blocks:?}");
         }
     }
 }

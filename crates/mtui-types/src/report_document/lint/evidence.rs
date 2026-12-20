@@ -10,8 +10,8 @@ use super::classify::{
 };
 use super::rollback::rollback_rules;
 use super::{Field, quote};
-use crate::report_document::ReportDocument;
 use crate::report_document::check::{Finding, FindingCode};
+use crate::report_document::{InstallCheck, ReportDocument, Verdict};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// `log-mismatch` for each quoted block whose seal is broken and each sealed
@@ -304,8 +304,8 @@ pub(super) fn host_rules(doc: &ReportDocument, out: &mut Vec<Finding>) {
 
 /// `leftover-unchecked`: a host that got the update and quotes a package
 /// removal (a cleanup other than `zypper rr`), where a package the update
-/// added (one in an install check row's `after` and not its `before`) is not
-/// shown gone by a block after its last removal. A block shows a package
+/// added (one in a `PASSED` install check row's `after` and not its `before`)
+/// is not shown gone by a block after its last removal. A block shows a package
 /// gone when it is an `rpm` command naming it (or `<name>.<arch>`, or
 /// `<name>-<version>[-<release>]` of the version the update installed) that
 /// prints `package <name> is not installed`, a `zypper search
@@ -339,7 +339,7 @@ fn leftover_rules(
         for r in install
             .checks
             .iter()
-            .filter(|r| same_host(&r.refhost, host))
+            .filter(|r| same_host(&r.refhost, host) && records_all(r))
         {
             for (name, version) in r.after.iter().filter(|(p, _)| !r.before.contains_key(*p)) {
                 added.entry(name).or_default().push(version);
@@ -389,6 +389,13 @@ fn leftover_rules(
             ),
         ));
     }
+}
+
+/// Whether a package `row` leaves out was not installed: `export` also leaves
+/// out a version it could not record, and then never writes `PASSED`. A tester
+/// who sets `PASSED` on such a row hides the gap.
+pub(super) fn records_all(row: &InstallCheck) -> bool {
+    *row.verdict == Some(Verdict::Passed)
 }
 
 /// The package of `added` that `shown` names: the name itself, or the name
@@ -984,6 +991,26 @@ mod tests {
             assert_eq!(without_arch(&format!("examplepkg.{arch}")), "examplepkg");
         }
         assert_eq!(without_arch("libexample.so"), "libexample.so");
+    }
+
+    /// Mutations caught: taking a version missing from `before` as added
+    /// whatever the row's verdict, and letting an undecided row hide what a
+    /// `PASSED` row of the same host added.
+    #[test]
+    fn only_a_passed_row_says_the_update_added_a_package() {
+        let owed = [(FindingCode::LeftoverUnchecked, ROW.to_owned())];
+        let mut v = added(&[rollback(3), cleanup(4), health(5)]);
+        let passed = v["testing"]["install"]["checks"][0].clone();
+        assert_eq!(codes(&v), owed);
+        for verdict in [json!(null), json!("FAILED")] {
+            v["testing"]["install"]["checks"][0]["verdict"] = verdict.clone();
+            assert_eq!(codes(&v), [], "{verdict}");
+        }
+        v["testing"]["install"]["checks"]
+            .as_array_mut()
+            .unwrap()
+            .push(passed);
+        assert_eq!(codes(&v), owed);
     }
 
     /// Mutation caught: judging from the first cleanup, not the last.
