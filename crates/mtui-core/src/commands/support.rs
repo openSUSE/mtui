@@ -319,7 +319,7 @@ pub(crate) fn minimal_report(session: &Session) -> Option<MinimalReport> {
 }
 
 /// Prints the note a load gives on a minimal report.
-pub(crate) fn note_minimal_report(session: &mut Session) {
+pub fn note_minimal_report(session: &mut Session) {
     let Some(minimal) = minimal_report(session) else {
         return;
     };
