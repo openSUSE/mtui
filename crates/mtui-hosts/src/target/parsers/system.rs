@@ -173,7 +173,7 @@ async fn read_products(
                 let (name, version, arch) = product::parse_product(&bytes)?;
                 SystemProduct::new(name, version, arch)
             }
-            Err(_) => {
+            Err(HostError::SftpNotFound { .. }) => {
                 // Dangling symlink: the target product file is gone. Warn
                 // and fall back to a best-effort base from the link name.
                 warn!(
@@ -186,6 +186,7 @@ async fn read_products(
                 let stem = basefile.strip_suffix(".prod").unwrap_or(basefile);
                 SystemProduct::new(stem, "", "")
             }
+            Err(e) => return Err(e),
         },
     };
 

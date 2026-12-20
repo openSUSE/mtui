@@ -1433,6 +1433,97 @@ async fn a_hostile_status_text_is_shown_as_one_bounded_line() {
     }
 }
 
+/// A host whose `baseproduct` links to `SLES.prod`, with that file present or not.
+async fn baseproduct_fs(base_present: bool) -> SharedFs {
+    let fs = SharedFs::default();
+    let mut g = fs.lock().await;
+    g.dirs.insert("/etc/products.d".to_owned(), Vec::new());
+    g.links.insert(
+        "/etc/products.d/baseproduct".to_owned(),
+        "SLES.prod".to_owned(),
+    );
+    if base_present {
+        g.files.insert(
+            "/etc/products.d/SLES.prod".to_owned(),
+            b"<product><name>SLES</name></product>".to_vec(),
+        );
+    }
+    drop(g);
+    fs
+}
+
+#[tokio::test]
+async fn a_no_such_file_status_on_the_base_product_file_is_a_dangling_link() {
+    let port = start_server(baseproduct_fs(false).await).await;
+    let mut conn = connect(port, CommandTimeout::from_secs(5)).await;
+
+    let (system, _) = mtui_hosts::target::parse_system(&mut conn)
+        .await
+        .expect("falls back to the link's name");
+
+    assert!(system.dangling_base);
+    assert_eq!(system.get_base().name, "SLES");
+    assert_eq!(system.get_base().version, "");
+    assert_eq!(system.get_base().arch, "");
+}
+
+#[tokio::test]
+async fn a_permission_error_on_the_base_product_file_fails_the_parse() {
+    let fs = baseproduct_fs(true).await;
+    fs.lock().await.open_status.insert(
+        "/etc/products.d/SLES.prod".to_owned(),
+        StatusCode::PermissionDenied,
+    );
+    let port = start_server(fs).await;
+    let mut conn = connect(port, CommandTimeout::from_secs(5)).await;
+
+    let err = mtui_hosts::target::parse_system(&mut conn)
+        .await
+        .expect_err("the base product file cannot be opened");
+
+    assert!(
+        matches!(&err, mtui_hosts::HostError::Sftp { reason, .. }
+            if reason.starts_with("Permission denied")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_read_of_the_opened_base_product_file_fails_the_parse() {
+    let fs = baseproduct_fs(true).await;
+    fs.lock()
+        .await
+        .failing_reads
+        .insert("/etc/products.d/SLES.prod".to_owned());
+    let port = start_server(fs).await;
+    let mut conn = connect(port, CommandTimeout::from_secs(5)).await;
+
+    let err = mtui_hosts::target::parse_system(&mut conn)
+        .await
+        .expect_err("the base product file cannot be read");
+
+    assert_eq!(err.to_string(), "sftp error on 127.0.0.1: I/O: Failure");
+}
+
+#[tokio::test]
+async fn a_timeout_on_the_base_product_file_fails_the_parse() {
+    let fs = baseproduct_fs(true).await;
+    let port = start_server(fs.clone()).await;
+    let mut conn = connect(port, CommandTimeout::from_secs(1)).await;
+    let _hold = hold_next_open(&fs, "/etc/products.d/SLES.prod").await;
+
+    let err = mtui_hosts::target::parse_system(&mut conn)
+        .await
+        .expect_err("the base product file never opens");
+
+    // The path tells it from the probes queued behind the held open.
+    assert!(
+        matches!(&err, mtui_hosts::HostError::SftpTimeout { path, .. }
+            if path == "/etc/products.d/SLES.prod"),
+        "{err:?}"
+    );
+}
+
 /// A put to a *fresh* (non-existent) remote path must succeed: opening
 /// WRITE-only without CREATE makes a real sshd return SSH_FX_NO_SUCH_FILE on
 /// every first upload. The >64KB payload also exercises multi-chunk writes.

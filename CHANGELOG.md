@@ -1554,6 +1554,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   products on connect, the retry uses a new subsystem. The retries went back
   to the one that had just failed, so the host could be dropped although SSH
   was still up (#1186).
+- Only a base product file that does not exist is taken for a dangling
+  `baseproduct` link. Any other error opening or reading it was logged as one
+  too, and after a permission error or a failed read the host was read with a
+  base product that has no version or arch. Such an error now fails the read,
+  as it does for an addon's product file. A connect tries the read up to four
+  times and, if no try succeeds, logs the error and drops the host, also when
+  no update is loaded. With an update loaded, a host read without a version
+  was refused before too, as `base product unreadable (...)`; now
+  `load_template` prints no line for it, `add_host` calls it `unreachable`
+  where it gives a reason, and the error itself is only in the log.
+  `reload_products` reports the host as failed and keeps its previous
+  products (#1174).
 - An `sftp error on <host>: ...` message shows its reason as one clean line
   cut at 300 characters. The reason can be the text the host's SFTP server
   sent with a status, and a line break, terminal escape or bidirectional
