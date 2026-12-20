@@ -420,6 +420,9 @@ pub struct SshConnection {
     resolved: Resolved,
     policy: HostKeyPolicy,
     timeout: CommandTimeout,
+    /// Test override of the non-interactive absolute deadline; `None` derives
+    /// it from the command timeout.
+    command_deadline: Option<Duration>,
     /// SSH connect handshake budget (TCP connect, banner, auth), distinct from
     /// [`timeout`](Self::timeout), the per-command no-output window. Also sizes
     /// each SFTP session's per-request timeout (see [`sftp`](Self::sftp)): a
@@ -573,6 +576,7 @@ impl SshConnection {
                 ..Shared::default()
             }),
             owns_transport: true,
+            command_deadline: None,
             is_repl: false,
             timeout_prompt: None,
             known_hosts,
@@ -603,6 +607,15 @@ impl SshConnection {
     #[must_use]
     pub fn with_command_timeout(mut self, timeout: CommandTimeout) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Sets the non-interactive absolute deadline apart from the command
+    /// timeout, so a test can reach it without racing the no-output window.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_command_deadline(mut self, deadline: Duration) -> Self {
+        self.command_deadline = Some(deadline);
         self
     }
 
@@ -722,6 +735,7 @@ impl SshConnection {
             connect_timeout: self.connect_timeout,
             shared,
             owns_transport,
+            command_deadline: self.command_deadline,
             is_repl: self.is_repl,
             timeout_prompt: self.timeout_prompt.clone(),
             known_hosts: self.known_hosts.clone(),
@@ -1668,8 +1682,12 @@ impl Connection for SshConnection {
         // Non-interactive runs (headless / `mtui-mcp`) have no user to answer
         // the keep-waiting prompt, and a command trickling output forever never
         // trips the inactivity window — so they alone get an absolute ceiling.
-        let deadline = (!self.is_repl)
-            .then(|| Instant::now() + window.saturating_mul(COMMAND_DEADLINE_FACTOR));
+        let deadline = (!self.is_repl).then(|| {
+            Instant::now()
+                + self
+                    .command_deadline
+                    .unwrap_or_else(|| window.saturating_mul(COMMAND_DEADLINE_FACTOR))
+        });
 
         loop {
             // Checked every iteration, not only on a wait timeout: continuous
@@ -2556,6 +2574,7 @@ mod tests {
             connect_timeout: CommandTimeout::default(),
             shared: Arc::default(),
             owns_transport: true,
+            command_deadline: None,
             is_repl: false,
             timeout_prompt: None,
             known_hosts: None,
@@ -2591,6 +2610,7 @@ mod tests {
             connect_timeout: CommandTimeout::new(Duration::from_millis(200)),
             shared: Arc::default(),
             owns_transport: true,
+            command_deadline: None,
             is_repl: false,
             timeout_prompt: None,
             known_hosts: None,
