@@ -742,11 +742,12 @@ async fn a_last_actor_who_only_prints_like_one_of_two_holders_does_not_pick_them
     );
 }
 
-/// Documents on which [`USER`] holds nothing: [`LOOKALIKE`] holds qam-sle, or
-/// has the open review that would make `USER`'s reopen an assignment.
-fn held_only_by_a_lookalike() -> [String; 2] {
+/// Documents on which [`USER`] holds nothing: [`LOOKALIKE`] holds qam-sle, by
+/// an accept or a reopen, or has the open review that would make `USER`'s
+/// reopen an assignment.
+fn held_only_by_a_lookalike() -> [String; 3] {
     let open = user_review(LOOKALIKE, "new", &[(LOOKALIKE, T_ASSIGNED, ASSIGN)]);
-    [(LOOKALIKE, ACCEPT), (USER, REOPEN)].map(|(who, event)| {
+    [(LOOKALIKE, ACCEPT), (LOOKALIKE, REOPEN), (USER, REOPEN)].map(|(who, event)| {
         group_review("qam-sle", "accepted", &[(who, T_ASSIGNED, event)]) + &open
     })
 }
