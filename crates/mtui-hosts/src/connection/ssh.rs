@@ -2476,10 +2476,18 @@ mod tests {
                 error_message: format!("{hostile}{}", "x".repeat(400)),
                 language_tag: String::new(),
             });
+            let mut err = None;
             let events = crate::target::test_support::capture_events(async {
-                let _ = exclusive_create_err("h", e, "/p");
+                err = Some(exclusive_create_err("h", e, "/p"));
             })
             .await;
+            if code == StatusCode::PermissionDenied {
+                assert!(
+                    matches!(&err, Some(HostError::Sftp { reason, .. })
+                        if *reason == format!("{code}: {hostile}{}", "x".repeat(400))),
+                    "{err:?}"
+                );
+            }
             let shown: String = format!("{code}: a bcdef{}", "x".repeat(400))
                 .chars()
                 .take(300)

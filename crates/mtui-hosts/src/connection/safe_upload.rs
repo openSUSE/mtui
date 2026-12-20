@@ -1853,7 +1853,7 @@ mod tests {
                 "9".repeat(81),
                 format!("\"{}\"…[truncated]", "9".repeat(80)),
             ),
-            ("root".to_owned(), "\"root\"".to_owned()),
+            (" root\n".to_owned(), "\"root\"".to_owned()),
         ] {
             assert_eq!(
                 parse_uid(0, &out),

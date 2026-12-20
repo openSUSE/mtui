@@ -1193,6 +1193,15 @@ async fn sftp_put_then_get_round_trips() {
     assert_eq!(got, b"#!/bin/sh\necho hi\n");
 }
 
+/// The stored reason of an [`HostError::Sftp`](mtui_hosts::HostError::Sftp).
+#[track_caller]
+fn sftp_reason(err: &mtui_hosts::HostError) -> &str {
+    match err {
+        mtui_hosts::HostError::Sftp { reason, .. } => reason,
+        other => panic!("{other:?}"),
+    }
+}
+
 /// The cause, a local OS error or a short read status, comes before the path.
 #[tokio::test]
 async fn a_local_file_error_names_its_cause_before_the_path() {
@@ -1209,35 +1218,39 @@ async fn a_local_file_error_names_its_cause_before_the_path() {
 
     let dir = tempfile::tempdir().expect("tmp");
     let missing = dir.path().join("a".repeat(200)).join("b".repeat(200));
-    let cut = |verb: &str| {
+    let check = |err: &mtui_hosts::HostError, verb: &str, file: &str| {
         let reason = format!(
-            "{verb} failed: No such file or directory (os error 2): {}",
+            "{verb} failed: No such file or directory (os error 2): {}/{file}",
             missing.display()
         );
-        format!(
-            "sftp error on 127.0.0.1: {}…[truncated]",
-            reason.chars().take(300).collect::<String>()
-        )
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "sftp error on 127.0.0.1: {}…[truncated]",
+                reason.chars().take(300).collect::<String>()
+            )
+        );
+        assert_eq!(sftp_reason(err), reason);
     };
 
     let err = conn
         .sftp_put(&missing.join("f"), std::path::Path::new("/r"))
         .await
         .expect_err("no local file");
-    assert_eq!(err.to_string(), cut("read"));
+    check(&err, "read", "f");
 
     let err = conn
         .sftp_get(std::path::Path::new("/f"), &missing.join("f"))
         .await
         .expect_err("no local directory");
-    assert_eq!(err.to_string(), cut("create"));
+    check(&err, "create", "f");
 
     let prefix = format!("{}/", missing.display());
     let err = conn
         .sftp_get_folder(std::path::Path::new("/logs"), std::path::Path::new(&prefix))
         .await
         .expect_err("no local directory");
-    assert_eq!(err.to_string(), cut("create"));
+    check(&err, "create", "out.txt.127.0.0.1");
 
     {
         let mut g = fs.lock().await;
@@ -1316,6 +1329,10 @@ async fn a_long_read_status_text_leaves_the_local_path() {
                 local.display()
             )
         );
+        assert_eq!(
+            sftp_reason(&err),
+            format!("write failed: {shown}: {}", local.display())
+        );
 
         let err = conn
             .sftp_get_folder(std::path::Path::new("/logs"), std::path::Path::new(&prefix))
@@ -1325,10 +1342,15 @@ async fn a_long_read_status_text_leaves_the_local_path() {
             err.to_string(),
             format!("sftp error on 127.0.0.1: write failed: {shown}: {prefix}out.txt.127.0.0.1")
         );
+        assert_eq!(
+            sftp_reason(&err),
+            format!("write failed: {shown}: {prefix}out.txt.127.0.0.1")
+        );
     }
 }
 
-/// The text a server sends with a status, through the read of a product file.
+/// The text a server sends with a status, through the read of a product file and
+/// the opens of `get`; the stored reason keeps it as sent.
 #[tokio::test]
 async fn a_hostile_status_text_is_shown_as_one_bounded_line() {
     // A line break, CSI, OSC, C1 CSI and a bidi override.
@@ -1353,26 +1375,40 @@ async fn a_hostile_status_text_is_shown_as_one_bounded_line() {
         g.open_status
             .insert(addon.clone(), StatusCode::PermissionDenied);
         g.open_message.insert(addon, message.clone());
+        g.dirs
+            .insert("/logs".to_owned(), vec!["out.txt".to_owned()]);
+        for file in ["/f", "/logs/out.txt"] {
+            g.open_status
+                .insert(file.to_owned(), StatusCode::PermissionDenied);
+            g.open_message.insert(file.to_owned(), message.clone());
+        }
     }
     let port = start_server(fs).await;
     let mut conn = connect(port, CommandTimeout::from_secs(5)).await;
 
-    let err = mtui_hosts::target::parse_system(&mut conn)
+    let dir = tempfile::tempdir().expect("tmp");
+    let product = mtui_hosts::target::parse_system(&mut conn)
         .await
         .expect_err("the product file cannot be opened");
+    let file = conn
+        .sftp_get(std::path::Path::new("/f"), &dir.path().join("f"))
+        .await
+        .expect_err("the file cannot be opened");
+    let folder = conn
+        .sftp_get_folder(std::path::Path::new("/logs"), dir.path())
+        .await
+        .expect_err("the folder's file cannot be opened");
 
-    assert_eq!(
-        err.to_string(),
-        format!(
-            "sftp error on 127.0.0.1: Permission denied: a bcdef{}…[truncated]",
-            "x".repeat(274)
-        )
-    );
-    assert!(
-        matches!(&err, mtui_hosts::HostError::Sftp { reason, .. }
-            if *reason == format!("Permission denied: {message}")),
-        "{err:?}"
-    );
+    for err in [product, file, folder] {
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "sftp error on 127.0.0.1: Permission denied: a bcdef{}…[truncated]",
+                "x".repeat(274)
+            )
+        );
+        assert_eq!(sftp_reason(&err), format!("Permission denied: {message}"));
+    }
 }
 
 /// A put to a *fresh* (non-existent) remote path must succeed: opening
