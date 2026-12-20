@@ -5978,8 +5978,38 @@ async fn statistics_read_is_null_when_mtui_refuses_all_of_teregens() {
     }
 }
 
-/// A write whose parts were all refused, or that holds only empty objects,
-/// is refused and leaves an earlier one alone; a list sent empty is stored.
+/// A write with no part to store and none dropped is refused as empty and
+/// leaves an earlier one alone.
+/// Mutations caught: the empty list of dropped parts given as the reason, and
+/// an empty write accepted.
+#[tokio::test]
+async fn statistics_write_refuses_an_empty_value_as_empty() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    serve_statistics(&session, RRID).await;
+    let earlier = json!({"tokens": {"harness": "h"}});
+    let write = |statistics: &Value| json!({ "statistics": statistics });
+    call(&session, "report_statistics_write", write(&earlier)).await;
+
+    let mut wrong = Vec::new();
+    for statistics in [
+        json!({}),
+        json!({"time": {}}),
+        json!({"tokens": {}}),
+        json!({"time": {"wall": {}}, "tokens": {}}),
+        json!({"time": {"by_phase": {}, "host_time": {"h1": {}}}}),
+        json!({"tokens": {"by_phase": {"review": {}}}}),
+    ] {
+        let msg = refusal(&session, "report_statistics_write", write(&statistics)).await;
+        if msg != "`statistics` is empty: nothing in it holds a value" {
+            wrong.push(format!("{statistics}: {msg}"));
+        }
+        assert_eq!(local_statistics(&session, RRID).await, earlier);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A write whose parts were all dropped is refused with their list and leaves
+/// an earlier one alone; a list sent empty is stored.
 /// Mutations caught: an object or a list left with nothing stored, and a list
 /// sent empty refused.
 #[tokio::test]
@@ -5999,13 +6029,13 @@ async fn statistics_write_stores_no_part_left_with_nothing_but_a_list_sent_empty
             json!({"tokens": {"by_tool": [{"tool": "my\u{ad}tool", "calls": 3}]}}),
             json!([{"pointer": "/statistics/tokens/by_tool/0", "reason": TEXT_REFUSAL}]),
         ),
-        (json!({"time": {"wall": {}}, "tokens": {}}), json!([])),
+        (
+            json!({"time": {}, "tokens": {"model": []}}),
+            json!([{"pointer": "/statistics/tokens/model", "reason": "an empty model list"}]),
+        ),
     ] {
         let msg = refusal(&session, "report_statistics_write", write(statistics)).await;
-        assert!(
-            msg.contains(&format!("nothing in `statistics` fits: {dropped}")),
-            "{msg}"
-        );
+        assert_eq!(msg, format!("nothing in `statistics` fits: {dropped}"));
         assert_eq!(local_statistics(&session, RRID).await, earlier);
     }
 
