@@ -1563,10 +1563,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   read; it is cut at 80 characters on its own, so the path still follows it.
   A remote file without a size is refused as `refusing an unbounded read:
   server reported no size for <path>`. `unsafe SFTP entry name from ...`
-  shows the first 300 characters of the name and an upload refusal the first
-  80 of an unexpected `id -u` output, escaped as before, so the shown text
-  can be longer than that. The `upload to ... failed` and `... may or may
-  not have been published` errors are not changed (#1170).
+  shows the first 300 characters of the name, an upload refusal the first
+  80 of an unexpected `id -u` output and `got weird format in lockfile: bad
+  pid ...`, an error no command prints, the first 24 of the pid. They are
+  escaped as before, so the shown text can be longer than that. The `upload
+  to ... failed` and `... may or may not have been published` errors are not
+  changed here; #1173 covers them (#1170).
 - A terminal escape sequence or an invisible character in a URL no longer
   hides its user name and password from the masking where mtui itself logs
   or prints that URL (#1161).

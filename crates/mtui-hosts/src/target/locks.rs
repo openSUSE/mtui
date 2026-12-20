@@ -57,11 +57,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mtui_config::Config;
-use mtui_types::sanitize::{QUOTE_LIMIT, quoted};
+use mtui_types::sanitize::quoted;
 
 use super::lease::{Leasable, LeaseKeeper, LeaseOwner, ReaderTiming, Registration, reader_timing};
 use crate::connection::Connection;
 use crate::error::{HostError, Result};
+
+/// Characters of a bad pid shown: with each escaped ten wide (`\u{10ffff}`),
+/// the reason still fits the cut [`HostError::Sftp`] makes when shown.
+const BAD_PID_LIMIT: usize = 24;
 
 /// A source of wall-clock time and async sleeping, injected so the lock wait-queue
 /// is testable without real delays. [`SystemClock`] is the default; tests substitute
@@ -444,7 +448,7 @@ impl RemoteLock {
             host: String::new(),
             reason: format!(
                 "got weird format in lockfile: bad pid {}",
-                quoted(parts[2], QUOTE_LIMIT)
+                quoted(parts[2], BAD_PID_LIMIT)
             ),
         })?;
         if parts[1].is_empty() {
@@ -3704,17 +3708,30 @@ mod tests {
 
     #[test]
     fn a_bad_pid_is_shown_escaped_and_bounded() {
-        // A line break, CSI, OSC, C1 CSI and a bidi override: 28 characters.
-        let hostile = "a\nb\u{1b}[2Jc\u{1b}]52;c;AAAA\u{7}d\u{9b}31me\u{202e}f";
-        let escaped = r"a\nb\u{1b}[2Jc\u{1b}]52;c;AAAA\u{7}d\u{9b}31me\u{202e}f";
+        // A line break, CSI, OSC, C1 CSI and a bidi override: 19 characters.
+        let hostile = "a\nb\u{1b}[2J\u{1b}]0;t\u{7}\u{9b}31m\u{202e}f";
+        let escaped = r"a\nb\u{1b}[2J\u{1b}]0;t\u{7}\u{9b}31m\u{202e}f";
         for (pid, shown) in [
+            // The widest escape there is, then a bidi control and an ESC.
             (
-                format!("{hostile}{}", "x".repeat(52)),
-                format!("\"{escaped}{}\"", "x".repeat(52)),
+                "\u{10ffff}".repeat(100),
+                format!("\"{}\"…[truncated]", r"\u{10ffff}".repeat(24)),
             ),
             (
-                format!("{hostile}{}", "x".repeat(53)),
-                format!("\"{escaped}{}\"…[truncated]", "x".repeat(52)),
+                "\u{202e}".repeat(100),
+                format!("\"{}\"…[truncated]", r"\u{202e}".repeat(24)),
+            ),
+            (
+                "\u{1b}".repeat(100),
+                format!("\"{}\"…[truncated]", r"\u{1b}".repeat(24)),
+            ),
+            (
+                format!("{hostile}{}", "x".repeat(5)),
+                format!("\"{escaped}{}\"", "x".repeat(5)),
+            ),
+            (
+                format!("{hostile}{}", "x".repeat(6)),
+                format!("\"{escaped}{}\"…[truncated]", "x".repeat(5)),
             ),
             ("12a".to_owned(), "\"12a\"".to_owned()),
         ] {
