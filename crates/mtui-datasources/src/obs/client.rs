@@ -543,6 +543,15 @@ mod tests {
         };
         assert_eq!(summary(300), "x".repeat(300));
         assert_eq!(summary(301), format!("{}…[truncated]", "x".repeat(300)));
+        // Escape sequences do not use up the limit.
+        assert_eq!(
+            error_summary(&format!(
+                "<status><summary>{}{}</summary></status>",
+                "\u{1b}[31m".repeat(500),
+                "x".repeat(300)
+            )),
+            "x".repeat(300)
+        );
     }
 
     #[test]

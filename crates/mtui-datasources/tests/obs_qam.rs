@@ -659,10 +659,13 @@ async fn held_refusals_print_obs_values_as_one_clean_line() {
 
 #[tokio::test]
 async fn held_refusals_cut_each_value_past_the_quote_limit() {
-    for (len, mark) in [(80, ""), (81, "…[truncated]")] {
-        let long = "x".repeat(len);
-        let cut = format!("{}{mark}", "x".repeat(80));
-
+    let full = "x".repeat(80);
+    for (long, cut) in [
+        (full.clone(), full.clone()),
+        ("x".repeat(81), format!("{full}…[truncated]")),
+        // Escape sequences do not use up the limit.
+        (format!("{}{full}", "\u{1b}[31m".repeat(40)), full.clone()),
+    ] {
         let accepted = group_review(&long, "accepted", &[(&long, &long, ACCEPT)]);
         let text = assign_refusal(request_with_id(&long, "review", &accepted), &long).await;
         assert!(
@@ -671,6 +674,8 @@ async fn held_refusals_cut_each_value_past_the_quote_limit() {
             )),
             "{text:?}"
         );
+        // The four above, and the group and the id in the suggested command.
+        assert_eq!(text.matches(&cut).count(), 6, "{text:?}");
 
         let held = group_review("qam-sle", "accepted", &[(&long, T_ASSIGNED, ACCEPT)])
             + &user_review(&long, "new", &[(&long, T_ASSIGNED, ASSIGN)]);
@@ -715,6 +720,162 @@ async fn an_accepted_group_that_only_prints_like_the_asked_one_does_not_refuse_i
         .expect("qam-sle itself is not accepted");
     let q = query_of(&api, wiremock::http::Method::POST, "/request/56789").await;
     assert_eq!(query_val(&q, "by_group"), Some("qam-sle"));
+}
+
+/// [`USER`] with a zero-width space: another login that prints the same.
+const LOOKALIKE: &str = "qam\u{200b}user";
+
+#[tokio::test]
+async fn a_last_actor_who_only_prints_like_one_of_two_holders_does_not_pick_them() {
+    let open =
+        |who, when| commented_user_review(who, "new", when, &reassigned_to("qam-sle", who), &[]);
+    let reviews = group_review(
+        "qam-sle",
+        "accepted",
+        &[("al\u{200b}ice", T_ASSIGNED, ACCEPT)],
+    ) + &open("alice", T_ASSIGNED)
+        + &open("bob", T_REASSIGNED);
+    assert_eq!(
+        assign_refusal(request_xml("review", &reviews), "qam-sle").await,
+        "qam-sle review on request 56789 is accepted and bob has an open review on the \
+         request; refusing to assign (pass --force to override)"
+    );
+}
+
+/// Documents on which [`USER`] holds nothing: [`LOOKALIKE`] holds qam-sle, or
+/// has the open review that would make `USER`'s reopen an assignment.
+fn held_only_by_a_lookalike() -> [String; 2] {
+    let open = user_review(LOOKALIKE, "new", &[(LOOKALIKE, T_ASSIGNED, ASSIGN)]);
+    [(LOOKALIKE, ACCEPT), (USER, REOPEN)].map(|(who, event)| {
+        group_review("qam-sle", "accepted", &[(who, T_ASSIGNED, event)]) + &open
+    })
+}
+
+#[tokio::test]
+async fn unassign_refuses_a_caller_who_only_prints_like_the_holder() {
+    for reviews in held_only_by_a_lookalike() {
+        let api = MockServer::start().await;
+        mount_get_request(&api, request_xml("review", &reviews)).await;
+        mount_post_request(&api, "56789").await;
+        assert_eq!(
+            qam::unassign(&client_for(&api), &rrid(), USER, &[])
+                .await
+                .map_err(|e| e.to_string()),
+            Err(
+                "qamuser holds no review assignment on request 56789; nothing to unassign"
+                    .to_owned()
+            ),
+            "{reviews:?}"
+        );
+        assert_eq!(post_count(&api).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn approve_refuses_a_caller_who_only_prints_like_the_holder() {
+    for reviews in held_only_by_a_lookalike() {
+        let api = MockServer::start().await;
+        let teregen = MockServer::start().await;
+        mount_get_request(&api, request_xml("review", &reviews)).await;
+        mount_document(&teregen, document(Some("PASSED"), None)).await;
+        mount_post_request(&api, "56789").await;
+        assert_eq!(
+            approve_with(&api, &teregen)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(
+                "qamuser is not assigned to request 56789; assign it to yourself before approving"
+                    .to_owned()
+            ),
+            "{reviews:?}"
+        );
+        assert_eq!(post_count(&api).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn an_approval_or_revert_by_a_lookalike_does_not_end_the_callers_assignment() {
+    let approval = group_review("qam-sle", "accepted", &[(USER, T_ASSIGNED, ACCEPT)])
+        + &user_review(LOOKALIKE, "accepted", &[(LOOKALIKE, T_APPROVED, ACCEPT)]);
+    let revert = group_review(
+        "qam-sle",
+        "accepted",
+        &[(USER, T_ASSIGNED, ACCEPT), (LOOKALIKE, T_APPROVED, REOPEN)],
+    );
+    for reviews in [approval, revert] {
+        let api = MockServer::start().await;
+        mount_get_request(&api, request_xml("review", &reviews)).await;
+        mount_post_request(&api, "56789").await;
+        assert_eq!(
+            qam::unassign(&client_for(&api), &rrid(), USER, &[])
+                .await
+                .map_err(|e| e.to_string()),
+            Ok(()),
+            "{reviews:?}"
+        );
+        assert_eq!(posted_groups(&api).await, ["qam-sle"]);
+    }
+}
+
+#[tokio::test]
+async fn unassign_reverts_the_group_as_read() {
+    let api = MockServer::start().await;
+    let reviews = group_review("qam-\u{200b}sle", "accepted", &[(USER, T_ASSIGNED, ACCEPT)]);
+    mount_get_request(&api, request_xml("review", &reviews)).await;
+    mount_post_request(&api, "56789").await;
+    qam::unassign(&client_for(&api), &rrid(), USER, &[])
+        .await
+        .unwrap();
+    assert_eq!(posted_groups(&api).await, ["qam-\u{200b}sle"]);
+}
+
+#[tokio::test]
+async fn auto_infer_refuses_an_open_group_that_only_prints_like_the_callers() {
+    let api = MockServer::start().await;
+    let reports = MockServer::start().await;
+    let reviews = group_review("qam-\u{200b}sle", "new", &[]);
+    mount_get_request(&api, request_xml("review", &reviews)).await;
+    mount_group(&api, MY_GROUPS).await;
+    mount_refused_assign(&api, &reports).await;
+    assert_eq!(
+        assign_groups(&api, &reports, &[], false)
+            .await
+            .map_err(|e| e.to_string()),
+        Err(
+            "cannot auto-infer a single qam group to assign qamuser to (open groups the user is \
+             in: none); pass -g"
+                .to_owned()
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_prior_reviewer_who_only_prints_like_the_caller_does_not_lift_the_decline() {
+    let api = MockServer::start().await;
+    let reports = MockServer::start().await;
+    mount_get_request(&api, request_xml("review", "")).await;
+    mount_log(&reports, "SUMMARY: PASSED\n").await;
+    mount_collection(
+        &api,
+        &format!(
+            "<collection><request id='9'><state name='declined'/>{}{}</request></collection>",
+            group_review("qam-sle", "declined", &[]),
+            user_review(LOOKALIKE, "declined", &[])
+        ),
+    )
+    .await;
+    mount_post_request(&api, "56789").await;
+    assert_eq!(
+        assign_groups(&api, &reports, &["qam-sle"], false)
+            .await
+            .map_err(|e| e.to_string()),
+        Err(
+            "request was previously declined and qamuser was not a prior reviewer; refusing to \
+             assign (a re-review needs the original reviewer)"
+                .to_owned()
+        )
+    );
+    assert_eq!(post_count(&api).await, 0);
 }
 
 #[tokio::test]
@@ -2489,6 +2650,31 @@ async fn count(api: &MockServer, verb: wiremock::http::Method) -> usize {
         .iter()
         .filter(|r| r.method == verb)
         .count()
+}
+
+#[tokio::test]
+async fn a_read_back_does_not_take_a_lookalikes_declined_review_for_the_callers() {
+    let api = unpooled_server().await;
+    let reviews = user_review(LOOKALIKE, "declined", &[]);
+    Mock::given(method("GET"))
+        .and(path(PI_REQUEST))
+        .respond_with(ResponseTemplate::new(200).set_body_string(request_xml("review", &reviews)))
+        .mount(&api)
+        .await;
+    mount_declines(&api, u64::MAX).await;
+    let (wait, _) = recording_wait();
+
+    assert_eq!(
+        decline(&retry_client(&api, RETRY_BUDGET, wait))
+            .await
+            .map_err(|e| e.to_string()),
+        Err(
+            "declining qamuser's review on request 70000 timed out and whether OBS applied it is \
+             unknown (the request shows no review by qamuser); check the request before retrying"
+                .to_owned()
+        )
+    );
+    assert_eq!(count(&api, wiremock::http::Method::POST).await, 1);
 }
 
 /// OBS applied the decline after the client gave up: success, never resent.
