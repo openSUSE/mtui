@@ -1537,6 +1537,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - A pointer TeReGen names when it refuses a document on `commit` as invalid
   stays on one line also when it holds a Unicode line or paragraph separator
   (U+2028, U+2029): each is shown as a space (#1157).
+- `list_history` and `list_sessions` show the text a host sent as clean
+  lines: a carriage return, terminal escape or invisible character in a
+  history row or in the session probe's output is dropped, and a tab or
+  Unicode line separator becomes a space. `list_history` cuts a row's user
+  at 80 characters and its event at 8,192, and counts the rows a host
+  sends beyond the 50 (10 from three hosts on) it was asked for as
+  `(rows not shown: N)`; a row is still skipped when its timestamp as read
+  does not parse. `list_sessions` cuts each line at 300 characters and
+  shows 100 lines, then `(lines not shown: N)`. Ordinary output prints as
+  before (#1169). **MCP note:** no schema change.
 - When a host's SFTP subsystem dies or gets stuck while mtui reads the host's
   products on connect, the retry uses a new subsystem. The retries went back
   to the one that had just failed, so the host could be dropped although SSH

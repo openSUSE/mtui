@@ -16,11 +16,18 @@
 use std::io::{IsTerminal, Write};
 
 use chrono::DateTime;
+use mtui_types::sanitize::{MESSAGE_LIMIT, QUOTE_LIMIT, one_line};
 use mtui_types::{RPMVersion, System, SystemProduct, TargetState};
 use owo_colors::OwoColorize;
 
 /// The longest `show_update_repos --check` reason printed, in characters.
 const REPO_REASON_LIMIT: usize = 2000;
+
+/// The longest `list_history` event printed, in characters: above a row of 300 packages.
+const HISTORY_EVENT_LIMIT: usize = 8192;
+
+/// Lines of a host's session probe `list_sessions` shows.
+const SESSION_LINES: usize = 100;
 
 /// One host and its resolved [`System`], as passed to
 /// [`list_versions`](CommandPromptDisplay::list_versions).
@@ -258,27 +265,36 @@ impl CommandPromptDisplay {
     /// Reverses `lines`, splits each on the first two colons (`when:who:event`,
     /// colons preserved in `event`), skips malformed lines, and formats `when`
     /// (epoch seconds) as `%A, %d.%m.%Y %H:%M` in UTC (see the module doc).
-    pub(crate) fn list_history(&mut self, hostname: &str, system: &System, lines: &[String]) {
+    /// `who` and `event` are each shown as one clean line, cut at
+    /// [`QUOTE_LIMIT`] and [`HISTORY_EVENT_LIMIT`] characters; the rows past the newest
+    /// `limit` are counted, not shown.
+    pub(crate) fn list_history(
+        &mut self,
+        hostname: &str,
+        system: &System,
+        lines: &[String],
+        limit: usize,
+    ) {
         self.println(&format!("history from {hostname} ({system}):"));
-        for line in lines.iter().rev() {
+        let mut rows = lines.iter().rev().filter_map(|line| {
             let mut parts = line.splitn(3, ':');
-            let (Some(when), Some(who), Some(event)) = (parts.next(), parts.next(), parts.next())
-            else {
-                continue;
-            };
-            let Ok(secs) = when.parse::<f64>() else {
-                continue;
-            };
+            let (when, who, event) = (parts.next()?, parts.next()?, parts.next()?);
+            let secs = when.parse::<f64>().ok()?;
             #[allow(clippy::cast_possible_truncation)]
-            let Some(dt) = DateTime::from_timestamp(secs as i64, 0) else {
-                continue;
-            };
+            let dt = DateTime::from_timestamp(secs as i64, 0)?;
+            Some((dt, who, event))
+        });
+        for (dt, who, event) in rows.by_ref().take(limit) {
             self.println(&format!(
                 "{}, {}: {}",
                 dt.format("%A, %d.%m.%Y %H:%M"),
-                who,
-                event
+                one_line(who, Some(QUOTE_LIMIT)),
+                one_line(event, Some(HISTORY_EVENT_LIMIT))
             ));
+        }
+        let more = rows.count();
+        if more > 0 {
+            self.println(&format!("(rows not shown: {more})"));
         }
         self.println("");
     }
@@ -338,10 +354,22 @@ impl CommandPromptDisplay {
         }
     }
 
-    /// Displays the active sessions on a host.
+    /// Displays the active sessions on a host: the first [`SESSION_LINES`]
+    /// lines of the probe's `stdout`, each as one clean line cut at
+    /// [`MESSAGE_LIMIT`] characters, then how many lines were left out.
     pub(crate) fn list_sessions(&mut self, hostname: &str, system: &System, stdout: &str) {
         self.println(&format!("sessions on {hostname} ({system}):"));
-        self.println(stdout);
+        let mut lines = stdout.strip_suffix('\n').unwrap_or(stdout).split('\n');
+        for line in lines.by_ref().take(SESSION_LINES) {
+            self.println(&one_line(line, Some(MESSAGE_LIMIT)));
+        }
+        let more = lines.count();
+        if more > 0 {
+            self.println(&format!("(lines not shown: {more})"));
+        }
+        if stdout.ends_with('\n') {
+            self.println("");
+        }
     }
 
     /// Displays the command timeout for a host.
@@ -672,6 +700,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, Mutex};
 
+    use mtui_types::sanitize::TRUNCATION_MARK;
     use mtui_types::{RPMVersion, System, SystemProduct, TargetState};
 
     use super::*;
@@ -812,13 +841,125 @@ mod tests {
             "1678886400:user:test command".to_owned(),
             "malformed-line".to_owned(),
         ];
-        d.list_history("test_host", &system("SLES"), &lines);
+        d.list_history("test_host", &system("SLES"), &lines, 50);
         let out = rendered(&buf);
         assert!(out.contains("history from test_host"));
         assert!(out.contains("test command"));
         assert!(out.contains("user"));
         // 1678886400 == 2023-03-15 13:20 UTC (Wednesday).
         assert!(out.contains("Wednesday, 15.03.2023 13:20"));
+    }
+
+    /// What `list_history` prints for `lines` with `limit`, below its header.
+    fn history_shown(lines: &[String], limit: usize) -> String {
+        let (mut d, buf) = buffered(ColorMode::Never);
+        d.list_history("h", &system("SLES"), lines, limit);
+        rendered(&buf)
+            .strip_prefix(&format!("history from h ({}):\n", system("SLES")))
+            .expect("the header")
+            .to_owned()
+    }
+
+    const WHEN: &str = "Wednesday, 15.03.2023 13:20";
+
+    #[test]
+    fn list_history_shows_a_hostile_row_as_one_clean_line() {
+        let row = format!(
+            "1678886400:ro\rot\u{1b}[31m\u{202e}\u{2028}a\tb{}:update\u{1b}]52;c;QUJD\u{7}:R\u{9b}2J\u{2028}pkg-a\tpkg-b\u{9d}0;x\u{9c}\r end",
+            "w".repeat(73)
+        );
+        assert_eq!(
+            history_shown(&[row], 50),
+            format!(
+                "{WHEN}, root a b{}{TRUNCATION_MARK}: update:R pkg-a pkg-b end\n\n",
+                "w".repeat(72)
+            )
+        );
+    }
+
+    #[test]
+    fn list_history_prints_ordinary_rows_as_read() {
+        let packages = (0..300)
+            .map(|n| format!("libreoffice-l10n-{n}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let lines = [
+            format!("1678886400:tester:update:SUSE:Maintenance:1:1:{packages}"),
+            "1678886400:tester:connect".to_owned(),
+        ];
+        assert_eq!(
+            history_shown(&lines, 50),
+            format!(
+                "{WHEN}, tester: connect\n{WHEN}, tester: update:SUSE:Maintenance:1:1:{packages}\n\n"
+            )
+        );
+    }
+
+    #[test]
+    fn list_history_cuts_who_and_event_one_past_their_limits() {
+        let row = |who: usize, event: usize| {
+            format!("1678886400:{}:{}", "w".repeat(who), "e".repeat(event))
+        };
+        assert_eq!(
+            history_shown(&[row(QUOTE_LIMIT, HISTORY_EVENT_LIMIT)], 50),
+            format!(
+                "{WHEN}, {}: {}\n\n",
+                "w".repeat(QUOTE_LIMIT),
+                "e".repeat(HISTORY_EVENT_LIMIT)
+            )
+        );
+        assert_eq!(
+            history_shown(&[row(QUOTE_LIMIT + 1, HISTORY_EVENT_LIMIT + 1)], 50),
+            format!(
+                "{WHEN}, {}{TRUNCATION_MARK}: {}{TRUNCATION_MARK}\n\n",
+                "w".repeat(QUOTE_LIMIT),
+                "e".repeat(HISTORY_EVENT_LIMIT)
+            )
+        );
+    }
+
+    #[test]
+    fn the_limits_are_the_numbers_the_changelog_states() {
+        assert_eq!(
+            (
+                QUOTE_LIMIT,
+                HISTORY_EVENT_LIMIT,
+                MESSAGE_LIMIT,
+                SESSION_LINES
+            ),
+            (80, 8192, 300, 100)
+        );
+    }
+
+    #[test]
+    fn list_history_skips_a_timestamp_with_an_invisible_character() {
+        let lines = [
+            "1678886400\u{200b}:user:hidden".to_owned(),
+            "1678886400:user:shown".to_owned(),
+        ];
+        assert_eq!(
+            history_shown(&lines, 50),
+            format!("{WHEN}, user: shown\n\n")
+        );
+    }
+
+    #[test]
+    fn list_history_counts_the_rows_past_its_limit() {
+        let lines = [
+            "1678886400:user:old",
+            "malformed",
+            "1678886400:user:mid",
+            "1678886400:user:new",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            history_shown(&lines, 3),
+            format!("{WHEN}, user: new\n{WHEN}, user: mid\n{WHEN}, user: old\n\n")
+        );
+        assert_eq!(
+            history_shown(&lines, 2),
+            format!("{WHEN}, user: new\n{WHEN}, user: mid\n(rows not shown: 1)\n\n")
+        );
     }
 
     #[test]
@@ -969,6 +1110,56 @@ mod tests {
         let out = rendered(&buf);
         assert!(out.contains("sessions on test_host"));
         assert!(out.contains("test session"));
+    }
+
+    /// What `list_sessions` prints for `stdout`, below its header.
+    fn sessions_shown(stdout: &str) -> String {
+        let (mut d, buf) = buffered(ColorMode::Never);
+        d.list_sessions("h", &system("SLES"), stdout);
+        rendered(&buf)
+            .strip_prefix(&format!("sessions on h ({}):\n", system("SLES")))
+            .expect("the header")
+            .to_owned()
+    }
+
+    #[test]
+    fn list_sessions_shows_hostile_output_as_clean_lines() {
+        let stdout = format!(
+            "10.0.0.1\nev\ril\u{1b}[2J\u{1b}]52;c;QUJD\u{7}\u{9b}31m\u{202e}\u{2028}host\tb\n{}\n",
+            "x".repeat(MESSAGE_LIMIT + 1)
+        );
+        assert_eq!(
+            sessions_shown(&stdout),
+            format!(
+                "10.0.0.1\nevil host b\n{}{TRUNCATION_MARK}\n\n",
+                "x".repeat(MESSAGE_LIMIT)
+            )
+        );
+    }
+
+    #[test]
+    fn list_sessions_prints_ordinary_output_as_read() {
+        let peers = "a.example.org\nb.example.org\n";
+        assert_eq!(sessions_shown(peers), format!("{peers}\n"));
+        assert_eq!(sessions_shown("a.example.org"), "a.example.org\n");
+        assert_eq!(sessions_shown(""), "\n");
+        let longest = format!("{}\n", "x".repeat(MESSAGE_LIMIT));
+        assert_eq!(sessions_shown(&longest), format!("{longest}\n"));
+    }
+
+    #[test]
+    fn list_sessions_counts_the_lines_past_its_limit() {
+        let peers = |n: usize| (0..n).map(|i| format!("peer-{i}\n")).collect::<String>();
+        let full = peers(SESSION_LINES);
+        assert_eq!(sessions_shown(&full), format!("{full}\n"));
+        assert_eq!(
+            sessions_shown(&peers(SESSION_LINES + 2)),
+            format!("{full}(lines not shown: 2)\n\n")
+        );
+        assert_eq!(
+            sessions_shown(peers(SESSION_LINES + 1).trim_end()),
+            format!("{full}(lines not shown: 1)\n")
+        );
     }
 
     #[test]
