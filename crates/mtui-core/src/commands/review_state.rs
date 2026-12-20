@@ -305,38 +305,33 @@ impl ReviewState {
             failed.extend(review.failures.iter().cloned());
             notes.extend(review.notes.iter().cloned());
         }
-        let mut unrouted = false;
         // A cancelled read drops rows, so the targets no longer line up.
-        let mut routes: Option<Vec<Route>> = match routed {
+        let mut routes: Option<Vec<Option<Route>>> = match routed {
             Some(targets) if !cancelled => {
                 let reads: Vec<_> = done
                     .iter()
                     .zip(&targets)
-                    .map(|(review, target)| route_of(&route_ctx, review, target, &given))
+                    .enumerate()
+                    .map(|(i, (review, target))| {
+                        let read = route_of(&route_ctx, review, target, &given);
+                        async move { (i, read.await) }
+                    })
                     .collect();
-                let reads = stream::iter(reads)
-                    .buffered(CONCURRENCY)
-                    .collect::<Vec<_>>();
-                let cancel = session.cancel_token();
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => {
-                        (cancelled, unrouted) = (true, true);
-                        None
-                    }
-                    read = reads => Some(
-                        read.into_iter()
-                            .map(|(route, failures)| {
-                                failed.extend(failures);
-                                route
-                            })
-                            .collect(),
-                    ),
+                let (read, stopped) = until_cancelled(reads, &session.cancel_token()).await;
+                cancelled = stopped;
+                let mut routes: Vec<Option<Route>> = done.iter().map(|_| None).collect();
+                for (i, (route, failures)) in read {
+                    failed.extend(failures);
+                    routes[i] = Some(route);
                 }
+                Some(routes)
             }
             _ => None,
         };
-        let cut = routes.as_deref_mut().map_or(0, within_call_budget);
+        let cut = routes
+            .iter_mut()
+            .map(|routes| within_call_budget(routes.iter_mut().flatten()))
+            .sum::<usize>();
         if cut > 0 {
             notes.push(format!(
                 "a call routes at most {CALL_BINARIES} binaries, so {cut} route(s) count \
@@ -355,7 +350,7 @@ impl ReviewState {
                 .map(|(i, (review, mine))| JsonRow {
                     review,
                     mine: *mine,
-                    route: routes.as_ref().map(|r| &r[i]),
+                    route: routes.as_ref().and_then(|r| r[i].as_ref()),
                 })
                 .collect();
             let doc = serde_json::json!({"rows": rows, "failed": failed, "notes": notes});
@@ -366,7 +361,8 @@ impl ReviewState {
             let routed: Vec<String> = routes
                 .iter()
                 .flat_map(|routes| done.iter().zip(routes))
-                .flat_map(|(review, route)| render_route(&review.update, route))
+                .filter_map(|(review, route)| Some(render_route(&review.update, route.as_ref()?)))
+                .flatten()
                 .collect();
             for line in render_table(&done, &mines, &routed, &failed, &notes) {
                 session.display.println(&line);
@@ -374,13 +370,14 @@ impl ReviewState {
         }
         if cancelled {
             // Every update was read when the cancel came during the routes.
-            let (alone, after) = if unrouted {
-                let stopped = "before the routes were read";
-                (stopped.to_owned(), stopped.to_owned())
-            } else {
-                let read = format!("{} of {total} updates", done.len());
-                (format!("read {read}"), format!("after reading {read}"))
+            let read = match &routes {
+                Some(routes) => format!(
+                    "the routes of {} of {total} updates",
+                    routes.iter().flatten().count()
+                ),
+                None => format!("{} of {total} updates", done.len()),
             };
+            let (alone, after) = (format!("read {read}"), format!("after reading {read}"));
             if failed.is_empty() {
                 return Err(CommandError::Cancelled(alone));
             }

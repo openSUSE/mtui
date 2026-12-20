@@ -186,7 +186,7 @@ fn omit(binaries: &mut Vec<BinaryRoute>, keep: usize, omitted: &mut BTreeMap<Rou
 
 /// Cuts `routes`, in order, to [`CALL_BINARIES`] shown between them; the
 /// number of routes cut.
-pub(crate) fn within_call_budget(routes: &mut [Route]) -> usize {
+pub(crate) fn within_call_budget<'a>(routes: impl IntoIterator<Item = &'a mut Route>) -> usize {
     let mut left = CALL_BINARIES;
     let mut cut = 0;
     for route in routes {
@@ -2009,7 +2009,7 @@ mod tests {
             .unwrap_err();
         assert!(
             matches!(&err, crate::error::CommandError::Other(m) if m == "1 lookup(s) failed, \
-                so the rows above are incomplete; cancelled before the routes were read"),
+                so the rows above are incomplete; cancelled after reading the routes of 1 of 2 updates"),
             "{err:?}"
         );
     }
@@ -2045,8 +2045,143 @@ mod tests {
             matches!(err, crate::error::CommandError::Cancelled(_)),
             "{err}"
         );
-        assert_eq!(err.to_string(), "cancelled: before the routes were read");
+        assert_eq!(
+            err.to_string(),
+            "cancelled: read the routes of 0 of 1 updates"
+        );
         assert!(!buf.contents().contains("route:"), "{}", buf.contents());
+    }
+
+    /// Cancels `token` as the request arrives and never answers in time.
+    struct CancelOnRequest(tokio_util::sync::CancellationToken);
+
+    impl wiremock::Respond for CancelOnRequest {
+        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+            self.0.cancel();
+            ResponseTemplate::new(200).set_delay(Duration::from_secs(60))
+        }
+    }
+
+    /// Five pull requests whose route read is cancelled once the third one's
+    /// route is in hand: #7 (slfo-1.2) is left to the caller's product mocks,
+    /// #8 to #10 (slfo-1.3) fill the other read slots and never answer, so
+    /// #11 (slfo-1.1) starts only when #7's route is done, and its read cancels.
+    async fn cancel_after_the_third_route(server: &MockServer, session: &Session) -> [String; 5] {
+        let hung = ResponseTemplate::new(200).set_delay(Duration::from_secs(60));
+        for (number, base) in [(7, "1.2"), (8, "1.3"), (9, "1.3"), (10, "1.3"), (11, "1.1")] {
+            mount_pull_at(server, number, &format!("slfo-{base}")).await;
+        }
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path_regex("/raw/"))
+            .and(query_param("ref", "16.1"))
+            .respond_with(hung)
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path_regex("/raw/"))
+            .and(query_param("ref", "6.1"))
+            .respond_with(CancelOnRequest(session.cancel_token()))
+            .with_priority(1)
+            .mount(server)
+            .await;
+        [8, 9, 7, 10, 11].map(|n| pull_url(server).replace("/7", &format!("/{n}")))
+    }
+
+    /// A composer failure in hand before a cancel during the route read is
+    /// kept and outranks the cancel; only the finished route is shown.
+    #[tokio::test]
+    async fn a_composer_failure_before_a_cancel_during_the_route_read_outranks_it() {
+        for json in [false, true] {
+            let server = MockServer::start().await;
+            mount_product(&server, "products/SLES", "16.0", &SLES_16_0).await;
+            serve_required(&server, SL_MICRO, &SL_MICRO_6_2).await;
+            raw(SL_MICRO, mtui_types::composer::UNSORTED_PATH)
+                .respond_with(ResponseTemplate::new(503))
+                .mount(&server)
+                .await;
+            let (mut session, buf) = session_for(&server);
+            let urls = cancel_after_the_third_route(&server, &session).await;
+            let mut argv: Vec<&str> = urls.iter().map(String::as_str).collect();
+            argv.extend(["--binary", "crmsh"]);
+            if json {
+                argv.push("--json");
+            }
+            let err = run(&mut session, &argv).await.unwrap_err();
+            assert!(
+                matches!(&err, crate::error::CommandError::Other(m) if m == "1 lookup(s) failed, \
+                    so the rows above are incomplete; cancelled after reading the routes of 1 \
+                    of 5 updates"),
+                "{err:?}"
+            );
+            let failed = "products/SL-Micro#6.2: 000productcompose/unsorted.yml: ";
+            if json {
+                let out = json_out(&buf);
+                let rows = out["rows"].as_array().unwrap();
+                assert_eq!(rows.len(), 5, "{out}");
+                assert_eq!(rows[2]["route"]["status"], "unknown", "{out}");
+                for i in [0, 1, 3, 4] {
+                    assert!(rows[i].get("route").is_none(), "{out}");
+                }
+                let failures = out["failed"].as_array().unwrap();
+                assert_eq!(failures.len(), 1, "{out}");
+                assert_eq!(failures[0]["update"], urls[2], "{out}");
+                assert_eq!(failures[0]["source"], "composer", "{out}");
+                let reason = failures[0]["reason"].as_str().unwrap();
+                assert!(
+                    reason.starts_with(failed) && reason.contains("503"),
+                    "{out}"
+                );
+            } else {
+                let text = buf.contents();
+                let under: Vec<&str> = text
+                    .lines()
+                    .filter(|l| !l.starts_with("composed: ") && !l.starts_with("note: "))
+                    .skip(1 + urls.len())
+                    .collect();
+                assert_eq!(under.len(), 3, "{text}");
+                let route = format!("route: {}: unknown: {failed}", urls[2]);
+                assert!(
+                    under[0].starts_with(&route) && under[0].contains("503"),
+                    "{text}"
+                );
+                assert_eq!(under[1], "could not read:", "{text}");
+                let line = format!("  {}: composer: {failed}", urls[2]);
+                assert!(
+                    under[2].starts_with(&line) && under[2].contains("503"),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    /// A cancel during the route read with no failure reports the cancel,
+    /// and keeps the route that was read.
+    #[tokio::test]
+    async fn a_cancel_during_the_route_read_keeps_the_routes_read() {
+        let server = MockServer::start().await;
+        mount_products(&server).await;
+        let (mut session, buf) = session_for(&server);
+        let urls = cancel_after_the_third_route(&server, &session).await;
+        let mut argv: Vec<&str> = urls.iter().map(String::as_str).collect();
+        argv.extend(["--binary", "crmsh", "--json"]);
+        let err = run(&mut session, &argv).await.unwrap_err();
+        assert!(
+            matches!(err, crate::error::CommandError::Cancelled(_)),
+            "{err}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "cancelled: read the routes of 1 of 5 updates"
+        );
+        let out = json_out(&buf);
+        let rows = out["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 5, "{out}");
+        assert_eq!(rows[2]["route"]["status"], "known", "{out}");
+        assert_eq!(rows[2]["route"]["binaries"][0]["binary"], "crmsh", "{out}");
+        for i in [0, 1, 3, 4] {
+            assert!(rows[i].get("route").is_none(), "{out}");
+        }
+        assert_eq!(out["failed"], json!([]), "{out}");
     }
 
     /// Without --route nor --binary the row carries no route.

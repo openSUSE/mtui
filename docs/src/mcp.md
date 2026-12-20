@@ -937,10 +937,11 @@ and nothing is written there.
     review), `n/a` does not apply. A source that fails is named under the
     table (`gitea`, `obs`, `teregen`, `document`, `composer`) and the call is then a tool
     error carrying the partial table; a cancel prints the rows already read
-    and fails `read N of M updates` (`before the routes were read` when every
-    update was read and only the `route` read was cut short, so the rows
-    carry no route) — unless a lookup had already failed,
-    which the error then names first. An owner the open reviews and the
+    and fails `read N of M updates` (`read the routes of N of M updates` when
+    every update was read and only the `route` read was cut short: a row
+    whose route was read carries it, the others carry none) — unless a
+    lookup of a row or route already read had failed, which the error then
+    names first. An owner the open reviews and the
     review history disagree on is `?` with a `note:`, and `--mine` is then
     `?` too.
   - `--json` prints `{"rows", "failed", "notes"}`; each row's values are
