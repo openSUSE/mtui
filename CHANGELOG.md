@@ -1693,6 +1693,20 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   does not parse. `list_sessions` cuts each line at 300 characters and
   shows 100 lines, then `(lines not shown: N)`. Ordinary output prints as
   before (#1169). **MCP note:** no schema change.
+- `list_metadata` shows each value as one clean line. A line break in a text
+  of the report, such as the category, the packager or the reviewer, added a
+  line that could pass for another field, and a terminal escape reached the
+  terminal. Line feeds and tabs are now spaces, escapes, other control
+  characters and invisible ones are dropped, and a value with nothing
+  printable in it is shown as `?`. The category, rating, packager, reviewer,
+  Slack review, product and test platform are cut at 300 characters; the
+  repository, pull request, build check and test report URLs and the lists of
+  packages, bugs and Jira issues are not cut, and the reason beside
+  `Embargoed` is not either. A user name and password in those URLs are shown
+  as `***`, and a carriage return in them is a space too, so no two parts of
+  a link join into another. `--json` is unchanged, and other ordinary output prints as
+  before (#1228). **MCP note:** no schema
+  change.
 - `list_history` names the disabled hosts it was to list in a last line,
   `skipped disabled: <hosts>`, and prints no header for them. The command
   never reached a disabled host, so it was listed with a header and no rows,

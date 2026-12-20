@@ -2,20 +2,22 @@
 
 use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
-use mtui_datasources::QemDashboardClient;
 use mtui_datasources::qem_dashboard::{Embargo, EmbargoUnknown};
+use mtui_datasources::{QemDashboardClient, sanitize_url};
 use mtui_types::RequestReviewID;
 
 use crate::command::{Command, OneTemplate, Scope};
-use crate::commands::support::{NothingToInstall, json_pin, session_http, unless_cancelled};
+use crate::commands::support::{
+    NothingToInstall, json_pin, one_line, one_line_or_mark, session_http, unless_cancelled,
+};
 use crate::error::{CommandError, CommandResult};
-use crate::review::Composition;
+use crate::review::{Composition, TEXT_LIMIT};
 use crate::session::Session;
 
 /// Lists the patchinfo metadata for the loaded test report: the QEM
 /// Dashboard's embargo state first, then each non-empty `(label, value)` row
 /// from [`show_yourself_data`](mtui_testreport::TestReport), as
-/// `{label:15}: {value}`.
+/// `{label:15}: {value}`, each value one clean line.
 pub struct ListMetadata;
 
 #[async_trait]
@@ -99,8 +101,9 @@ impl Command for ListMetadata {
             };
             session
                 .display
-                .println(&format!("{:15}: {value}", "Embargoed"));
+                .println(&format!("{:15}: {}", "Embargoed", one_line(&value, None)));
             for (label, value) in rows {
+                let value = shown(&label, &value);
                 session.display.println(&format!("{label:15}: {value}"));
             }
         }
@@ -110,6 +113,29 @@ impl Command for ListMetadata {
             ));
         }
         Ok(())
+    }
+}
+
+/// A row's `value` as one clean line, or `?` when nothing printable is left,
+/// with a URL's credentials masked.
+/// Only the rows of one short text are cut: a cut URL does not open, a cut list
+/// hides a package or an issue, and `Composed` comes bounded.
+fn shown(label: &str, value: &str) -> String {
+    let line = match label {
+        "Category" | "Rating" | "Packager" | "Reviewer" | "Slack Review" | "Products"
+        | "Testplatform" => return one_line_or_mark(value, TEXT_LIMIT),
+        // Folded first: `sanitize_url` drops a line break, which can join two
+        // parts into another valid link.
+        "Gitea PR" | "Repository" | "Build checks" | "Testreport" => one_line(
+            &sanitize_url(&value.replace(['\n', '\r', '\t', '\u{2028}', '\u{2029}'], " ")),
+            None,
+        ),
+        _ => one_line(value, None),
+    };
+    if line.trim().is_empty() {
+        "?".to_owned()
+    } else {
+        line
     }
 }
 
@@ -651,6 +677,264 @@ mod tests {
             "{}",
             buf.contents()
         );
+    }
+
+    /// `list_metadata` with `flags` of a loaded update whose base `set` changed.
+    async fn shown_with(
+        flags: &[&str],
+        set: impl FnOnce(&mut mtui_testreport::TestReportBase),
+    ) -> String {
+        let (mut session, buf) = session_with_hosts(RRID, &["h1"], "ok");
+        session.config.qem_dashboard_api = "http://127.0.0.1:9".to_owned();
+        set(session.metadata_mut().base_mut());
+        ListMetadata
+            .call(&mut session, &matches(&ListMetadata, flags))
+            .await
+            .unwrap();
+        buf.contents()
+    }
+
+    /// Fills every row taken from the report's own fields, each text made by
+    /// `text` from a plain one.
+    fn fill(base: &mut mtui_testreport::TestReportBase, text: impl Fn(&str) -> String) {
+        base.category = text("security");
+        base.rating = Some(text("important"));
+        base.packager = text("p@example.com");
+        base.reviewer = text("alice");
+        base.giteapr = Some(text("https://alice:s3cret@src.example.com/pulls/1"));
+        base.repository = text("https://bob:hunter2@download.example.com/repo/");
+        base.slack_review = Some(mtui_testreport::SlackReviewMarker {
+            channel: text("C1"),
+            ts: text("1.2"),
+        });
+        base.bugs = [(text("1200000"), String::new())].into();
+        base.jira = [(text("PED-1"), String::new())].into();
+        base.packages = [(
+            "15".to_owned(),
+            [(text("bash"), "1".to_owned())].into_iter().collect(),
+        )]
+        .into();
+        base.products = vec![text("SLES 15 (x86_64)")];
+        base.testplatforms = vec![text("base=sles")];
+    }
+
+    /// The rows after `Embargoed`, which depends on the system's error text.
+    fn after_embargoed(out: &str) -> &str {
+        let (first, rest) = out.split_once('\n').unwrap();
+        assert!(first.starts_with("Embargoed      : unknown ("), "{out}");
+        rest
+    }
+
+    fn hostile(text: &str) -> String {
+        format!("{text}\u{1b}[2J\nRating\t: \u{202e}forged\u{2028}x")
+    }
+
+    #[tokio::test]
+    async fn every_row_is_one_clean_line_whatever_the_report_holds() {
+        let out = shown_with(&[], |base| fill(base, hostile)).await;
+        let reports = mtui_config::Config::default().reports_url;
+        let tail = "Rating : forged x";
+        assert_eq!(
+            after_embargoed(&out),
+            format!(
+                "Composed       : n/a\n\
+                 Bugs           : 1200000 {tail}\n\
+                 Build checks   : {reports}/{RRID}/build_checks\n\
+                 Category       : security {tail}\n\
+                 Gitea PR       : https://***@src.example.com/pulls/1 {tail}\n\
+                 Jira           : PED-1 {tail}\n\
+                 Packager       : p@example.com {tail}\n\
+                 Packages       : bash {tail}\n\
+                 Products       : SLES 15 (x86_64) {tail}\n\
+                 Rating         : important {tail}\n\
+                 Repository     : https://***@download.example.com/repo/ {tail}\n\
+                 ReviewRequestID: {RRID}\n\
+                 Reviewer       : alice {tail}\n\
+                 Slack Review   : C1 {tail} 1.2 {tail}\n\
+                 Testplatform   : base=sles {tail}\n\
+                 Testreport     : {reports}/{RRID}/log\n"
+            )
+        );
+    }
+
+    /// The report links are built from the configured URLs.
+    #[tokio::test]
+    async fn a_configured_url_is_cleaned_masked_and_not_cut() {
+        let host = format!("carol:pw@reports.example.com/{}", "r".repeat(300));
+        let out = shown_with(&[], |base| {
+            let mut config = mtui_config::Config::default();
+            config.reports_url = hostile(&format!("https://{host}"));
+            let old = std::mem::replace(base, mtui_testreport::TestReportBase::new(config));
+            base.rrid = old.rrid;
+        })
+        .await;
+        let shown = "https://***@reports.example.com/".to_owned() + &"r".repeat(300);
+        let tail = " Rating : forged x";
+        let rows: Vec<&str> = after_embargoed(&out)
+            .lines()
+            .filter(|l| l.starts_with("Build checks") || l.starts_with("Testreport"))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                format!("Build checks   : {shown}{tail}/{RRID}/build_checks"),
+                format!("Testreport     : {shown}{tail}/{RRID}/log"),
+            ],
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn json_keeps_the_values_as_they_came() {
+        for text in [
+            hostile as fn(&str) -> String,
+            |_| "\u{200b}".to_owned(),
+            |t| format!("{t}{}", "x".repeat(301)),
+        ] {
+            let out = shown_with(&["--json"], |base| fill(base, text)).await;
+            let doc: Value = serde_json::from_str(out.trim()).unwrap();
+            for (label, value) in [
+                ("Bugs", text("1200000")),
+                ("Category", text("security")),
+                (
+                    "Gitea PR",
+                    text("https://alice:s3cret@src.example.com/pulls/1"),
+                ),
+                ("Jira", text("PED-1")),
+                ("Packager", text("p@example.com")),
+                ("Packages", text("bash")),
+                ("Products", text("SLES 15 (x86_64)")),
+                ("Rating", text("important")),
+                (
+                    "Repository",
+                    text("https://bob:hunter2@download.example.com/repo/"),
+                ),
+                ("Reviewer", text("alice")),
+                ("Slack Review", format!("{} {}", text("C1"), text("1.2"))),
+                ("Testplatform", text("base=sles")),
+            ] {
+                let row = json!({"label": label, "value": value});
+                assert!(doc["metadata"].as_array().unwrap().contains(&row), "{doc}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_break_in_a_url_is_a_space_not_a_join() {
+        for brk in ["\n", "\r", "\r\n", "\t", "\u{2028}", "\u{2029}"] {
+            for label in ["Gitea PR", "Repository", "Build checks", "Testreport"] {
+                let url = format!("https://src.example.com/pulls/1{brk}2345");
+                assert_eq!(
+                    shown(label, &url),
+                    if brk == "\r\n" {
+                        "https://src.example.com/pulls/1  2345"
+                    } else {
+                        "https://src.example.com/pulls/1 2345"
+                    },
+                    "{label} {brk:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_value_with_nothing_printable_is_marked() {
+        for blank in [
+            "\u{1b}[2J\u{200b}\n".to_owned(),
+            " ".repeat(301),
+            "\n".repeat(301),
+        ] {
+            let out = shown_with(&[], |base| fill(base, |_| blank.clone())).await;
+            assert_eq!(marked(&out), MARKED, "{blank:?}: {out}");
+        }
+    }
+
+    const MARKED: [&str; 12] = [
+        "Bugs",
+        "Category",
+        "Gitea PR",
+        "Jira",
+        "Packager",
+        "Packages",
+        "Products",
+        "Rating",
+        "Repository",
+        "Reviewer",
+        "Slack Review",
+        "Testplatform",
+    ];
+
+    /// The labels of the rows shown as `?`.
+    fn marked(out: &str) -> Vec<&str> {
+        out.lines()
+            .filter_map(|l| l.strip_suffix(": ?"))
+            .map(str::trim_end)
+            .collect()
+    }
+
+    /// A cut URL does not open, and a cut list hides a package or an issue.
+    #[tokio::test]
+    async fn only_single_texts_are_cut() {
+        let long = "x".repeat(301);
+        let out = shown_with(&[], |base| fill(base, |_| long.clone())).await;
+        let cut = format!("{}{}", &long[..300], mtui_types::sanitize::TRUNCATION_MARK);
+        let rows: Vec<(&str, &str)> = out
+            .lines()
+            .filter_map(|l| l.split_once(": "))
+            .filter(|(_, v)| v.starts_with("xx"))
+            .map(|(l, v)| (l.trim_end(), v))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("Bugs", long.as_str()),
+                ("Category", &cut),
+                ("Gitea PR", &long),
+                ("Jira", &long),
+                ("Packager", &cut),
+                ("Packages", &long),
+                ("Products", &cut),
+                ("Rating", &cut),
+                ("Repository", &long),
+                ("Reviewer", &cut),
+                ("Slack Review", &cut),
+                ("Testplatform", &cut),
+            ]
+        );
+        let exact = "y".repeat(300);
+        let out = shown_with(&[], |base| base.category = exact.clone()).await;
+        assert!(
+            out.contains(&format!("Category       : {exact}\n")),
+            "{out}"
+        );
+    }
+
+    /// The reason can name the configured CA bundle, whose path is kept whole.
+    #[tokio::test]
+    async fn the_embargoed_reason_is_one_clean_line() {
+        let dir = format!("/nonexistent/{}", "c".repeat(400));
+        let path = format!("{dir}/ca\u{1b}[2J\nRating: forged");
+        for json in [false, true] {
+            let (mut session, buf) = session_with_hosts(RRID, &["h1"], "ok");
+            session.config.ssl_verify = mtui_config::SslVerify::CaBundle(path.as_str().into());
+            let flags: &[&str] = if json { &["--json"] } else { &[] };
+            ListMetadata
+                .call(&mut session, &matches(&ListMetadata, flags))
+                .await
+                .unwrap();
+            let out = buf.contents();
+            if json {
+                let doc: Value = serde_json::from_str(out.trim()).unwrap();
+                let reason = doc["embargoed_reason"].as_str().unwrap();
+                assert!(reason.contains(&path), "{reason}");
+            } else {
+                let first = out.lines().next().unwrap();
+                assert!(
+                    first.contains(&format!("{dir}/ca Rating: forged: ")) && first.ends_with(')'),
+                    "{out}"
+                );
+            }
+        }
     }
 
     #[test]
