@@ -5713,6 +5713,47 @@ async fn statistics_write_merges_part_by_part_and_names_what_it_dropped() {
     );
 }
 
+/// Mutations caught: a list in an object's place stored by position, one
+/// costing the parts beside it, a null inside a list not named, and an item
+/// named by its place among the items left.
+#[tokio::test]
+async fn statistics_write_names_a_list_in_an_objects_place_and_a_null_in_a_list() {
+    let session = loaded(Some(MAINTENANCE_OBS)).await;
+    serve_statistics(&session, RRID).await;
+
+    let out = call(
+        &session,
+        "report_statistics_write",
+        json!({"statistics": {
+            "time": {"wall": [5], "waits": {"a": 1}},
+            "tokens": {
+                "by_phase": {"refute": [10, 20], "validate": {"input": 1}},
+                "by_tool": [["grep", 3], {"tool": "ok", "calls": null}, {"tool": "x\u{7}"}],
+            },
+        }}),
+    )
+    .await;
+
+    let unreadable = "not a value this model reads";
+    assert_eq!(
+        out["dropped"],
+        json!([
+            {"pointer": "/statistics/time/wall", "reason": unreadable},
+            {"pointer": "/statistics/tokens/by_phase/refute", "reason": unreadable},
+            {"pointer": "/statistics/tokens/by_tool/0", "reason": unreadable},
+            {"pointer": "/statistics/tokens/by_tool/1/calls", "reason": "null is not a value"},
+            {"pointer": "/statistics/tokens/by_tool/2", "reason": TEXT_REFUSAL},
+        ])
+    );
+    assert_eq!(
+        local_statistics(&session, RRID).await,
+        json!({
+            "time": {"waits": {"a": 1.0}},
+            "tokens": {"by_phase": {"validate": {"input": 1}}, "by_tool": [{"tool": "ok"}]},
+        })
+    );
+}
+
 /// Mutations caught: an empty write accepted, and a write without a
 /// document.
 #[tokio::test]
