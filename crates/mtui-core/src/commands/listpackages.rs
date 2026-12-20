@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 use mtui_hosts::PackageQuerier;
+use mtui_types::sanitize::{MESSAGE_LIMIT, QUOTE_LIMIT, one_line};
 
 use super::support::{
     add_hosts_arg, host_completion, minimal_report, select_hosts, with_minimal_report,
@@ -145,7 +146,7 @@ impl Command for ListPackages {
                             (Some(c), Some(w)) => PkgState::Cmp(c.cmp(w)),
                             (Some(_), None) => PkgState::Blank,
                         };
-                        let version = current.map_or_else(String::new, |v| v.to_string());
+                        let version = current.map_or_else(String::new, |v| v.shown());
                         lines.push((pkg.clone(), version, state));
                     }
                     (name, system, lines)
@@ -189,13 +190,17 @@ impl ListPackages {
         let mut products: Vec<&String> = packages.keys().collect();
         products.sort();
         for product in products {
-            session
-                .display
-                .println(&format!("Packages for version {product}:"));
+            session.display.println(&format!(
+                "Packages for version {}:",
+                one_line(product, Some(QUOTE_LIMIT))
+            ));
             let mut names: Vec<&String> = packages[product].keys().collect();
             names.sort();
             for name in names {
-                let version = &packages[product][name];
+                let version = match one_line(&packages[product][name], Some(MESSAGE_LIMIT)) {
+                    line if line.is_empty() => "(unprintable)".to_owned(),
+                    line => line,
+                };
                 session
                     .display
                     .println(&format!("{name:30}: {version:20} "));
@@ -289,6 +294,51 @@ mod tests {
             buf.contents().contains("not installed"),
             "{}",
             buf.contents()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hostile_version_is_one_clean_line_and_is_compared_as_read() {
+        use mtui_types::package::Package;
+        let (mut session, buf) = session_with_hosts(
+            "SUSE:Maintenance:1:1",
+            &["h1"],
+            &format!(
+                "bash 5.1\u{1b}[2J\u{1b}]52;c;AAAA\u{7}-1\u{9b}31m\u{202e}\n\
+                 zsh {}\ncoreutils 8.32-2\n",
+                "9".repeat(301)
+            ),
+        );
+        let t = session.targets_mut().get_mut("h1").unwrap();
+        let system = t.system().to_string();
+        let required = |name: &str, version: &str| {
+            let mut pkg = Package::new(name);
+            pkg.set_required(Some(version)).unwrap();
+            pkg
+        };
+        t.set_packages(vec![
+            required("bash", "5.1-1"),
+            required("coreutils", "8.32-2"),
+        ]);
+        let args = matches(
+            &ListPackages,
+            &["-p", "bash", "-p", "zsh", "-p", "coreutils", "-t", "h1"],
+        );
+        ListPackages.call(&mut session, &args).await.unwrap();
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "packages on h1 ({system}):\n\
+                 {:30}: {:20} too recent\n\
+                 {:30}: {}…[truncated] \n\
+                 {:30}: {:20} updated\n\n",
+                "bash",
+                "5.1-1",
+                "zsh",
+                "9".repeat(300),
+                "coreutils",
+                "8.32-2"
+            )
         );
     }
 
@@ -435,6 +485,64 @@ mod tests {
         assert!(out.contains("Packages for version SLES-15.5:"), "{out}");
         assert!(out.contains("bash"), "{out}");
         assert!(out.contains("5.1-1"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_hostile_wanted_version_is_one_clean_bounded_line() {
+        use std::collections::HashMap;
+        let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        session.metadata_mut().base_mut().packages.insert(
+            "SLES-15.5".to_owned(),
+            HashMap::from([
+                (
+                    "bash".to_owned(),
+                    "5.1\u{1b}]52;c;AAAA\u{7}-1\nforged: line\u{202e}".to_owned(),
+                ),
+                ("vim".to_owned(), "\u{202e}".to_owned()),
+                ("zsh".to_owned(), "9".repeat(301)),
+            ]),
+        );
+        let args = matches(&ListPackages, &["-w"]);
+        ListPackages.call(&mut session, &args).await.unwrap();
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "Packages for version SLES-15.5:\n{:30}: {:20} \n{:30}: {:20} \n\
+                 {:30}: {}…[truncated] \n",
+                "bash",
+                "5.1-1 forged: line",
+                "vim",
+                "(unprintable)",
+                "zsh",
+                "9".repeat(300)
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hostile_wanted_product_is_one_clean_bounded_line() {
+        use std::collections::HashMap;
+        let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        for product in ["15\u{1b}[2J\u{2028}forged".to_owned(), "x".repeat(81)] {
+            session.metadata_mut().base_mut().packages.insert(
+                product,
+                HashMap::from([("bash".to_owned(), "5.1-1".to_owned())]),
+            );
+        }
+        let args = matches(&ListPackages, &["-w"]);
+        ListPackages.call(&mut session, &args).await.unwrap();
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "Packages for version 15 forged:\n{:30}: {:20} \n\
+                 Packages for version {}…[truncated]:\n{:30}: {:20} \n",
+                "bash",
+                "5.1-1",
+                "x".repeat(80),
+                "bash",
+                "5.1-1"
+            )
+        );
     }
 
     #[tokio::test]

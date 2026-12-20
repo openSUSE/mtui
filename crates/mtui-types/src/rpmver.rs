@@ -25,6 +25,7 @@ use std::cmp::Ordering;
 use sandogasa_rpmvercmp::rpmvercmp;
 
 use crate::error::RpmVersionParseError;
+use crate::sanitize::{MESSAGE_LIMIT, one_line};
 
 /// Architecture suffixes that may be appended to a version on SLE 12; each is
 /// stripped (with its leading `.`) wherever it occurs in the raw string.
@@ -78,6 +79,30 @@ impl RPMVersion {
     #[must_use]
     pub fn release(&self) -> &str {
         &self.rel
+    }
+
+    /// The version as one clean line of at most [`MESSAGE_LIMIT`] characters,
+    /// then [`TRUNCATION_MARK`](crate::sanitize::TRUNCATION_MARK) when cut,
+    /// for display, or `(unprintable)` when its version part is empty or
+    /// nothing is left: different versions can read the same, so compare the
+    /// values.
+    #[must_use]
+    pub fn shown(&self) -> String {
+        match one_line(&self.to_string(), Some(MESSAGE_LIMIT)) {
+            line if line.is_empty() || self.ver.is_empty() => "(unprintable)".to_owned(),
+            line => line,
+        }
+    }
+
+    /// Whether [`shown`](Self::shown) is the version as read: not when its
+    /// version part is empty, with a control, invisible format or
+    /// line-breaking character, or when longer than [`MESSAGE_LIMIT`]
+    /// characters, even if it ends in
+    /// [`TRUNCATION_MARK`](crate::sanitize::TRUNCATION_MARK).
+    #[must_use]
+    pub fn prints_as_read(&self) -> bool {
+        let read = self.to_string();
+        read.chars().count() <= MESSAGE_LIMIT && self.shown() == read
     }
 }
 
@@ -209,5 +234,87 @@ mod tests {
         a.hash(&mut ha);
         b.hash(&mut hb);
         assert_eq!(ha.finish(), hb.finish());
+    }
+
+    #[test]
+    fn a_hostile_version_is_shown_as_one_clean_bounded_line() {
+        use crate::fixtures::{hostile_inline, hostile_inline_shown};
+        let v = RPMVersion::parse(&hostile_inline(300)).unwrap();
+        assert_eq!(v.shown(), hostile_inline_shown(300));
+        assert_eq!(v.to_string(), hostile_inline(300));
+        assert!(!v.prints_as_read());
+        for hidden in ["1.0\u{1b}[2J-1", "1.0-1\u{202e}", "1.0\u{9b}31m-1"] {
+            let v = RPMVersion::parse(hidden).unwrap();
+            assert_eq!((v.shown().as_str(), v.prints_as_read()), ("1.0-1", false));
+        }
+        let v = RPMVersion::parse("\u{202e}").unwrap();
+        assert_eq!(
+            (v.shown().as_str(), v.prints_as_read()),
+            ("(unprintable)", false)
+        );
+    }
+
+    #[test]
+    fn a_version_that_ends_in_the_truncation_mark_is_not_read_as_printed() {
+        let read = format!("{}{}", "9".repeat(300), crate::sanitize::TRUNCATION_MARK);
+        let v = RPMVersion::parse(&read).unwrap();
+        assert_eq!((v.shown(), v.prints_as_read()), (read, false));
+    }
+
+    #[test]
+    fn a_line_break_or_a_character_past_the_limit_does_not_print_as_read() {
+        for (read, shown) in [("1.0\u{2028}-1", "1.0 -1"), ("1.0\n-1", "1.0 -1")] {
+            let v = RPMVersion::parse(read).unwrap();
+            assert_eq!((v.shown().as_str(), v.prints_as_read()), (shown, false));
+        }
+        let v = RPMVersion::parse(&"\u{e9}".repeat(301)).unwrap();
+        assert_eq!(
+            (v.shown(), v.prints_as_read()),
+            (
+                format!(
+                    "{}{}",
+                    "\u{e9}".repeat(300),
+                    crate::sanitize::TRUNCATION_MARK
+                ),
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn a_version_with_an_empty_version_part_does_not_print_as_read() {
+        for (read, display) in [
+            ("-0", ""),
+            (".x86_64", ""),
+            ("-1", "-1"),
+            ("-", "-"),
+            (".x86_64-1", "-1"),
+        ] {
+            let v = RPMVersion::parse(read).unwrap();
+            assert_eq!(
+                (
+                    v.to_string().as_str(),
+                    v.shown().as_str(),
+                    v.prints_as_read()
+                ),
+                (display, "(unprintable)", false),
+                "{read:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ordinary_version_is_shown_as_read() {
+        let longest = "9".repeat(300);
+        let longest_multibyte = "\u{e9}".repeat(300);
+        for plain in [
+            "1.2~rc1^git+5_a-150600.4.9.1",
+            "2:1.0-1",
+            longest.as_str(),
+            longest_multibyte.as_str(),
+        ] {
+            let v = RPMVersion::parse(plain).unwrap();
+            assert_eq!((v.shown().as_str(), v.prints_as_read()), (plain, true));
+        }
     }
 }

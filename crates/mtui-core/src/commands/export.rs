@@ -10,6 +10,7 @@ use mtui_testreport::{
 use mtui_types::Workflow;
 use mtui_types::enums::TargetState;
 use mtui_types::package::VersionCheck;
+use mtui_types::sanitize::{QUOTE_LIMIT, one_line_list};
 
 use super::commit::document_check_line;
 use super::openqa_overview::{OverviewOpts, OverviewParams, fetch_overview};
@@ -233,6 +234,26 @@ fn verified_manual_hosts(
             ),
         };
         session.display.println(&line);
+    }
+    for host in &results {
+        let left_out: Vec<String> = host
+            .packages
+            .iter()
+            .filter(|p| {
+                let mut versions = p.before().into_iter().chain(p.after());
+                versions.any(|v| !v.prints_as_read())
+            })
+            .map(|p| p.name.clone())
+            .collect();
+        if !left_out.is_empty() {
+            session.display.println(&format!(
+                "WARNING: {} reported a version with an empty version part, or one with a control \
+                 or invisible format character or over 300 characters, for: {}; each such version \
+                 was left out of the report, so the host's install result is not PASSED",
+                host.hostname,
+                one_line_list(&left_out, QUOTE_LIMIT)
+            ));
+        }
     }
     let scope = if selects_hosts(args) {
         ChecksScope::Selection
@@ -1121,6 +1142,139 @@ mod tests {
                  checked there; its install result was left unverified",
                 "WARNING: no package version data recorded for h3; its install result was \
                  left unverified",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_warns_of_a_version_it_left_out_of_the_document() {
+        let (mut session, buf, _dir, _server) =
+            manual_export_fixture(&["h1", "h2", "h3", "h4", "h5"]).await;
+        record_versions(&mut session, "h1");
+        let pkg = |name: &str, before: &str, after: &str| {
+            let mut pkg = mtui_types::package::Package::new(name);
+            pkg.set_before(Some(before)).unwrap();
+            pkg.set_after(Some(after)).unwrap();
+            pkg
+        };
+        let too_long = "9".repeat(301);
+        let long_name = "n".repeat(81);
+        let mut many = vec![
+            pkg(
+                "evil\u{1b}]52;c;AAAA\u{7}\nWARNING: forged\u{202e}",
+                "1.0\u{1b}[2J-1",
+                "1.0\u{1b}[2J-1",
+            ),
+            pkg(&long_name, "1.0\u{1b}[2J-1", "1.0\u{1b}[2J-1"),
+        ];
+        for i in 0..10 {
+            many.push(pkg(&format!("p{i}"), "1.0\u{1b}[2J-1", "1.0\u{1b}[2J-1"));
+        }
+        for (host, packages) in [
+            ("h4", many),
+            ("h2", vec![pkg("bash", "5.1-1", "5.1-2\u{1b}[2J")]),
+            (
+                "h5",
+                vec![
+                    pkg("ed", ".x86_64", "2.0-1"),
+                    pkg("gawk", "-", "2.0-1"),
+                    pkg("grep", ".x86_64-1", "2.0-1"),
+                    pkg("sed", "-1", "2.0-1"),
+                ],
+            ),
+            (
+                "h3",
+                vec![
+                    pkg("bash", "5.1\u{202e}-1", "5.1-2"),
+                    pkg("vim", "9.0-1", "9.1-1"),
+                    pkg("zsh", "5.8-1", &too_long),
+                ],
+            ),
+        ] {
+            let t = session.targets_mut().get_mut(host).expect("host present");
+            t.set_packages(packages);
+        }
+
+        let args = matches(&Export, &[]);
+        Export.call(&mut session, &args).await.expect("must write");
+
+        let out = buf.contents();
+        let warnings: Vec<&str> = out.lines().filter(|l| l.starts_with("WARNING")).collect();
+        assert_eq!(
+            warnings,
+            [
+                "WARNING: h2 reported a version with an empty version part, or one with a control \
+                 or invisible format character or over 300 characters, for: bash; each such \
+                 version was left out of the report, so the host's install result is not PASSED",
+                "WARNING: h3 reported a version with an empty version part, or one with a control \
+                 or invisible format character or over 300 characters, for: bash, zsh; each such \
+                 version was left out of the report, so the host's install result is not PASSED",
+                &format!(
+                    "WARNING: h4 reported a version with an empty version part, or one with a \
+                     control or invisible format character or over 300 characters, for: evil \
+                     WARNING: forged, {}…[truncated], p0, p1, p2, p3, p4, p5, p6, p7, and 2 more; \
+                     each such version was left out of the report, so the host's install result \
+                     is not PASSED",
+                    "n".repeat(80)
+                ),
+                "WARNING: h5 reported a version with an empty version part, or one with a control \
+                 or invisible format character or over 300 characters, for: ed, gawk, grep, sed; \
+                 each such version was left out of the report, so the host's install result is \
+                 not PASSED",
+            ]
+        );
+        let doc = session.metadata().base().document.clone().unwrap();
+        let rows: Vec<_> = doc
+            .testing
+            .install
+            .unwrap()
+            .checks
+            .into_iter()
+            .map(|c| (c.refhost, c.verdict.0, c.before, c.after))
+            .collect();
+        let versions = |of: &[(&str, &str)]| {
+            of.iter()
+                .map(|(name, v)| ((*name).to_owned(), (*v).to_owned()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        assert_eq!(
+            rows,
+            [
+                (
+                    "h1".to_owned(),
+                    Some(mtui_types::report_document::Verdict::Passed),
+                    versions(&[("bash", "5.1-1")]),
+                    versions(&[("bash", "5.1-2")])
+                ),
+                (
+                    "h2".to_owned(),
+                    None,
+                    versions(&[("bash", "5.1-1")]),
+                    versions(&[])
+                ),
+                (
+                    "h3".to_owned(),
+                    None,
+                    versions(&[("vim", "9.0-1"), ("zsh", "5.8-1")]),
+                    versions(&[("bash", "5.1-2"), ("vim", "9.1-1")])
+                ),
+                (
+                    "h4".to_owned(),
+                    Some(mtui_types::report_document::Verdict::Failed),
+                    versions(&[]),
+                    versions(&[])
+                ),
+                (
+                    "h5".to_owned(),
+                    None,
+                    versions(&[]),
+                    versions(&[
+                        ("ed", "2.0-1"),
+                        ("gawk", "2.0-1"),
+                        ("grep", "2.0-1"),
+                        ("sed", "2.0-1")
+                    ])
+                ),
             ]
         );
     }

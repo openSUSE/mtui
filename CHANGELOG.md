@@ -1809,6 +1809,24 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   as it came. The error does not cut the directory, but MCP `put` still cuts a
   host's whole error at 2000 characters, so a very long directory can push the
   reason past the cut. An ordinary path prints as before (#1187).
+- A package version a host reports, and the version the loaded report requires,
+  is shown as one clean line cut at 300 characters and marked `…[truncated]`
+  in `list_packages` (also with `-w`, whose product headers are cut at 80
+  characters), in the package check's log lines and the version findings of
+  `update`, in the packages `downgrade` logs as not rolled back, and in the
+  required versions `reload_products` names: a terminal
+  escape, other control character or invisible format character in it is
+  dropped, a line break or tab becomes a space, and a version with nothing left
+  is shown as `(unprintable)`, and so, except in the `-w` listing, is a
+  version with an empty version part (`-1`). Versions are still compared as
+  read, so one that only prints like the update's
+  version can read `too recent`. `export` leaves a host's version that holds
+  such a character, is longer than 300 characters, or has an empty version
+  part, out of `testing.install.checks`, prints a `WARNING:` line naming
+  the host and its packages with such a version, and records the host as
+  undecided, or as `FAILED` when a version did not rise, instead of `PASSED`.
+  Ordinary versions print and export as before (#1191). **MCP note:** no
+  schema change.
 - An `sftp error on <host>: ...` message shows its reason as one clean line
   cut at 300 characters. The reason can be the text the host's SFTP server
   sent with a status, and a line break, terminal escape or bidirectional
