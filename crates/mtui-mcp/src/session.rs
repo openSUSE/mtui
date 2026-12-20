@@ -1627,7 +1627,7 @@ impl McpSession {
         record["outcome"] = serde_json::json!(outcome.as_str());
         record["duration_ms"] =
             serde_json::json!(finished.saturating_duration_since(started).as_millis() as u64);
-        record["rrids"] = serde_json::json!(scope.rrids());
+        record["rrids"] = crate::audit::recorded_rrids(scope.rrids());
         record["hosts"] = serde_json::json!(hosts);
         // File first, seq order; warn-only on failure (already answered).
         // Off the worker via `spawn_blocking`: a wedged disk must not stall
@@ -1672,7 +1672,7 @@ impl McpSession {
         let queued = crate::otel::QueuedAudit {
             seq,
             jsonl: line,
-            tool: crate::audit::cap_str(name),
+            tool: record["tool"].as_str().unwrap_or_default().to_owned(),
             // Absent on an intent record: nothing has happened yet to judge.
             outcome: record["outcome"].as_str().unwrap_or_default().to_owned(),
             event: record["event"].as_str().unwrap_or_default().to_owned(),
@@ -7884,6 +7884,47 @@ mod tests {
             "anti-vacuity: the fallback releases it"
         );
         assert!(!still_locked(&mock));
+    }
+
+    /// A terminal record masks an id that does not parse, and keeps one that
+    /// does.
+    #[tokio::test]
+    async fn a_terminal_record_masks_an_id_that_does_not_parse() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audit.jsonl");
+        let mut config = Config::default();
+        config.mcp_audit_log = Some(path.clone());
+        let sess = McpSession::new(config);
+        for id in [
+            "https://alice:s3cret\u{1b}]x/\u{7}@host.example/p",
+            "SUSE:SLFO:1.2:5",
+        ] {
+            sess.audit_terminal(
+                "checkers",
+                "job-1",
+                JobState::Done,
+                crate::audit::AuditOutcome::Ok,
+                &CallScope::Unloaded(id.to_owned()),
+                None,
+                Instant::now(),
+                Instant::now(),
+                0,
+                false,
+            )
+            .await;
+        }
+        let rrids: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .expect("records")
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("json")["rrids"].clone())
+            .collect();
+        assert_eq!(
+            rrids,
+            [
+                serde_json::json!(["https://<words redacted: 1>@host.example/p"]),
+                serde_json::json!(["SUSE:SLFO:1.2:5"]),
+            ]
+        );
     }
 
     /// The post-abort release does not yield to an exclusive call waiting for

@@ -46,10 +46,13 @@ In scope: defects in mtui itself. The security-relevant areas are:
   exported as `mtui_datasources::sanitize_url`) before being logged. For
   free-form text that may hold several URLs — a remote command line or its
   output — use `mtui_types::sanitize_text` where the text is shown, as it also
-  drops what a terminal would act on, and `mtui_types::sanitize_urls_in_text`,
-  which only masks, where it is stored as a record or parsed. The log lines
-  and the timeout prompt of a command, and the headless output of `run` and
-  `show_log`, still carry text that is only masked.
+  drops what a terminal would act on, `mtui_types::mask_urls_in_record`, which
+  writes how many words the mask removed and drops nothing else, where it goes
+  into the audit record,
+  and `mtui_types::sanitize_urls_in_text`, which only masks and can miss a URL
+  with an escape sequence in it, where it is parsed. The stored command log,
+  the log lines and the timeout prompt of a command, and the headless output
+  of `run` and `show_log`, still carry text masked that last way.
 - **The MCP server.** `mtui-mcp --transport http` binds loopback
   (`127.0.0.1`) by default and relies on rmcp's DNS-rebinding guard. It
   exposes mtui commands — including ones that mutate remote hosts — to
