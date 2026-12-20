@@ -432,9 +432,9 @@ pub enum SyncError {
     /// TeReGen's copy is a minimal report nobody uploaded to: a write would
     /// stop TeReGen replacing it with the full report.
     #[error(
-        "skipped: a minimal report with no tester content yet, which an upload stops TeReGen \
-         replacing with the full report; the statistics go with the next `commit` of this \
-         report, do not commit for them alone"
+        "skipped: a minimal report with no tester content yet, which this write would stop \
+         TeReGen replacing with the full report; the statistics go with the next `commit` of \
+         this report, do not commit for them alone"
     )]
     Minimal,
     /// TeReGen's section is not a JSON object, so none of mtui's parts

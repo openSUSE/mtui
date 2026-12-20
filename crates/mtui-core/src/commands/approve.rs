@@ -9,7 +9,7 @@ use mtui_datasources::obs::gates_on_report_document;
 use mtui_datasources::obs::qam::OpenReview;
 use mtui_datasources::teregen::{Decision, DocumentFetch, TeregenV2, VerdictRefusal, verdict_gate};
 use mtui_datasources::{Gitea, GiteaError, HttpClient, Osc, Slack, is_ack_reaction, is_commit_id};
-use mtui_testreport::{HashCheck, collect_artifacts};
+use mtui_testreport::HashCheck;
 use mtui_types::report_document::check::{Finding, FindingSeverity, check};
 use mtui_types::report_document::{ReportDocument, Req, policy};
 use mtui_types::sanitize::sanitize_log;
@@ -21,7 +21,9 @@ use crate::commands::apicall::{
     require_committed_report, require_gitea_verdict_checked, slow_answer_note, teregen_reader,
     teregen_v2_writer,
 };
-use crate::commands::commit::{RecordError, ReviewAction, prepare_reviewer, record_onto_document};
+use crate::commands::commit::{
+    RecordError, ReviewAction, has_artifacts, prepare_reviewer, record_onto_document,
+};
 use crate::commands::open_groups;
 use crate::commands::support::{
     CompletionFlags, completion_flags, if_revision_arg, one_line, print_revision, require_document,
@@ -501,16 +503,6 @@ fn record_error(e: RecordError) -> CommandError {
              teregen, run commit to retry the artifacts, then re-run approve"
         )),
     }
-}
-
-/// Whether the report directory holds an artifact `commit` would upload; one
-/// that cannot be read counts as yes, so the upload reports why.
-fn has_artifacts(session: &Session) -> bool {
-    let base = session.metadata().base();
-    base.report_wd()
-        .ok()
-        .and_then(|wd| collect_artifacts(&wd, &session.config.install_logs).ok())
-        .is_none_or(|collected| !collected.files.is_empty())
 }
 
 /// The current Unix time in seconds; `chrono` is built without its clock.
@@ -1674,10 +1666,10 @@ mod tests {
         use crate::commands::testkit::NoOscrc;
         use crate::commands::testkit::teregen::{
             CancelWhileReading, EchoDocument, decided_document_json, document_json,
-            document_put_body, document_reads, load_minimal_report, minimal_report_json,
-            mount_auth_success, mount_report, set_bare_report_wd, stored, teregen_answering,
-            unknown_verdict_document_json, untouched_minimal_refusal, warnings_only, write_oscrc,
-            writes,
+            document_put_body, document_reads, hold_unsent_edits, load_minimal_report,
+            minimal_report_json, mount_auth_success, mount_report, set_bare_report_wd, stored,
+            teregen_answering, unknown_verdict_document_json, untouched_minimal_refusal,
+            warnings_only, write_oscrc, writes,
         };
 
         const ID: &str = "SUSE:SLFO:1.2:5";
@@ -2629,21 +2621,43 @@ mod tests {
             }
         }
 
-        /// Recording a reviewer or an override onto a minimal report nobody
-        /// wrote to is refused before any request: the upload would stop
-        /// TeReGen replacing it. Mutation caught: either guard removed, which
-        /// uploads.
+        /// Recording a reviewer or an override onto a minimal report with no
+        /// tester content is refused before any request: the upload would stop
+        /// TeReGen replacing it. A pending saved copy is refused as that, and
+        /// uncommitted edits are named. Mutations caught: either guard
+        /// removed, which uploads; the saved-copy check dropped; a dirty
+        /// report taken for an untouched one, or let through.
         #[tokio::test]
         #[serial_test::serial(osc_config_env)]
         async fn an_untouched_minimal_report_takes_no_reviewer_and_no_override() {
-            for (argv, what) in [
-                (vec!["-r", "alice"], "the reviewer"),
-                (vec!["--override", "openQA covers it"], "the override"),
+            for (argv, what, state) in [
+                (vec!["-r", "alice"], "the reviewer", "untouched"),
+                (vec!["-r", "alice"], "the reviewer", "dirty"),
+                (vec!["-r", "alice"], "the reviewer", "pending"),
+                (
+                    vec!["--override", "openQA covers it"],
+                    "the override",
+                    "untouched",
+                ),
+                (
+                    vec!["--override", "openQA covers it"],
+                    "the override",
+                    "dirty",
+                ),
+                (
+                    vec!["--override", "openQA covers it"],
+                    "the override",
+                    "pending",
+                ),
             ] {
                 let gitea = gitea_approving("abc").await;
                 let teregen = teregen_expecting(0).await;
                 let (mut session, _buf, _tmp) = override_session(&gitea, &teregen);
                 load_minimal_report(&mut session, |_| {});
+                let wanted = match state {
+                    "untouched" => untouched_minimal_refusal(ID, "approve", what),
+                    _ => hold_unsent_edits(&mut session, state == "pending", "approve", what),
+                };
                 let dir = tempfile::tempdir().unwrap();
 
                 let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
@@ -2652,15 +2666,11 @@ mod tests {
                     .await
                     .unwrap_err();
 
-                assert_eq!(
-                    err.to_string(),
-                    untouched_minimal_refusal(ID, "approve", what),
-                    "{what}"
-                );
+                assert_eq!(err.to_string(), wanted, "{what}, {state}");
                 assert!(gitea.received_requests().await.unwrap().is_empty());
                 assert!(teregen.received_requests().await.unwrap().is_empty());
                 let doc = session.metadata().base().document.clone().unwrap();
-                assert!(!doc.has_tester_content(), "{what}");
+                assert!(!doc.has_tester_content(), "{what}, {state}");
             }
         }
 

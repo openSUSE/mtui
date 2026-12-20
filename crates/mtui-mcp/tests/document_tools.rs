@@ -6251,9 +6251,9 @@ async fn report_statistics_sync_skips_a_minimal_report_with_no_tester_content() 
         out,
         json!({"results": {
             RRID: "stored",
-            OTHER: "skipped: a minimal report with no tester content yet, which an upload \
-                    stops TeReGen replacing with the full report; the statistics go with the \
-                    next `commit` of this report, do not commit for them alone",
+            OTHER: "skipped: a minimal report with no tester content yet, which this write \
+                    would stop TeReGen replacing with the full report; the statistics go with \
+                    the next `commit` of this report, do not commit for them alone",
         }})
     );
     let requests = server.received_requests().await.unwrap();

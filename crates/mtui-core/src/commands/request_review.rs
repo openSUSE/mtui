@@ -949,9 +949,9 @@ mod tests {
         use super::*;
         use crate::commands::testkit::NoOscrc;
         use crate::commands::testkit::teregen::{
-            EchoDocument, document_put_body, load_minimal_report, minimal_document,
-            mount_auth_success, set_bare_report_wd, store_path, teregen_v2_client,
-            untouched_minimal_refusal, write_oscrc,
+            EchoDocument, document_put_body, hold_unsent_edits, load_minimal_report,
+            minimal_document, mount_auth_success, set_bare_report_wd, store_path,
+            teregen_v2_client, untouched_minimal_refusal, write_oscrc,
         };
 
         const ID: &str = "SUSE:Maintenance:1:2";
@@ -1200,13 +1200,16 @@ mod tests {
 
         /// A minimal report nobody wrote to is refused before Slack hears of
         /// it: recording the marker would upload it. With a verdict written
-        /// locally the request is posted and recorded. Mutations caught: the
-        /// guard removed or placed after the post, or refusing every minimal
-        /// report.
+        /// locally the request is posted and recorded. A pending saved copy
+        /// is refused as that, and uncommitted edits with no tester content
+        /// are named. Mutations caught: the guard removed or placed after the
+        /// post; refusing every minimal report; the saved-copy check dropped;
+        /// a dirty report taken for an untouched one, or let through.
         #[tokio::test]
         #[serial_test::serial(osc_config_env)]
         async fn an_untouched_minimal_report_is_not_posted_or_uploaded() {
-            for touched in [false, true] {
+            for state in ["untouched", "dirty", "pending", "touched"] {
+                let touched = state == "touched";
                 let sent = u64::from(touched);
                 let (mut session, _buf, slack, teregen, _tmp) = world(sent, sent).await;
                 load_minimal_report(&mut session, |doc| {
@@ -1214,6 +1217,13 @@ mod tests {
                         doc["verdict"] = "PASSED".into();
                     }
                 });
+                let (verb, what) = ("request_review", "the request");
+                let wanted = match state {
+                    "dirty" | "pending" => {
+                        hold_unsent_edits(&mut session, state == "pending", verb, what)
+                    }
+                    _ => untouched_minimal_refusal(ID, verb, what),
+                };
                 let dir = tempfile::tempdir().unwrap();
 
                 let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
@@ -1225,10 +1235,7 @@ mod tests {
                     result.unwrap();
                     assert_eq!(session.metadata().base().slack_review, Some(marker()));
                 } else {
-                    assert_eq!(
-                        result.unwrap_err().to_string(),
-                        untouched_minimal_refusal(ID, "request_review", "the request")
-                    );
+                    assert_eq!(result.unwrap_err().to_string(), wanted, "{state}");
                     assert!(slack.received_requests().await.unwrap().is_empty());
                     assert!(teregen.received_requests().await.unwrap().is_empty());
                     assert_eq!(session.metadata().base().slack_review, None);
