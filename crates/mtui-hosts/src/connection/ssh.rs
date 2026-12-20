@@ -399,9 +399,8 @@ struct Live {
     /// instead of one channel+handshake per call. `RusshSftpSession` routes
     /// request/reply by atomically allocated id, so concurrent verbs (e.g.
     /// `sftp_get_folder`'s fan-out) safely share one `Arc` clone each. Cleared
-    /// with the session and by
-    /// [`invalidate_sftp_if_fatal`](SshConnection::invalidate_sftp_if_fatal), so
-    /// the next call re-handshakes rather than reusing a dead session.
+    /// with the session and on a failure judged session-fatal, so the next call
+    /// re-handshakes rather than reusing a dead session.
     sftp: Option<Arc<RusshSftpSession>>,
     /// The login's numeric uid, read once per SSH session for uploads.
     upload_uid: Option<u32>,
@@ -845,11 +844,10 @@ impl SshConnection {
     /// Drops the cached SFTP subsystem so the next [`sftp`](Self::sftp) call
     /// re-handshakes, if `err` is session-fatal.
     ///
-    /// [`HostError::SftpTimeout`] and [`HostError::Transport`] are where a
-    /// non-`Status` russh-sftp error lands (see [`sftp_err_at_for`] /
-    /// [`exclusive_create_err`]) and both mean the shared channel is suspect. A
-    /// `Status`-based error is a normal per-request outcome and leaves the
-    /// session cached.
+    /// This judges the mapped error: only [`HostError::SftpTimeout`] and
+    /// [`HostError::Transport`] count as fatal. [`HostError::Sftp`] leaves the
+    /// session cached, since it carries an ordinary status reply as well as a
+    /// closed subsystem; [`is_session_fatal`] tells those apart on the raw error.
     fn invalidate_sftp_if_fatal(&mut self, err: &HostError) {
         if matches!(
             err,
@@ -859,10 +857,9 @@ impl SshConnection {
         }
     }
 
-    /// Maps a russh-sftp error from an SFTP verb to [`HostError`], also
-    /// invalidating the cached subsystem on a session-fatal error. The three
-    /// `sftp_verb_*` mappers are used by every `sftp_*` verb, unlike
-    /// [`sftp`](Self::sftp)'s own handshake which has nothing cached yet.
+    /// Maps an error from an SFTP verb to [`HostError::Sftp`], which
+    /// [`invalidate_sftp_if_fatal`](Self::invalidate_sftp_if_fatal) never counts
+    /// as fatal, so this mapper never clears the cache.
     fn sftp_verb_err(&mut self, e: impl std::fmt::Display) -> HostError {
         let err = sftp_err_for(&self.hostname, e);
         self.invalidate_sftp_if_fatal(&err);
@@ -871,7 +868,8 @@ impl SshConnection {
 
     /// Like [`sftp_verb_err`](Self::sftp_verb_err), routing
     /// `SSH_FX_NO_SUCH_FILE` to [`HostError::SftpNotFound`] so the host-system
-    /// parser can branch distinctly on "not found".
+    /// parser can branch distinctly on "not found", and a request timeout to
+    /// [`HostError::SftpTimeout`], which drops the cached subsystem.
     fn sftp_verb_err_at(&mut self, e: russh_sftp::client::error::Error, path: &Path) -> HostError {
         let err = sftp_err_at_for(&self.hostname, e, path);
         self.invalidate_sftp_if_fatal(&err);
@@ -1038,7 +1036,8 @@ enum FirstRequestReplay {
 
 /// Whether `e` leaves the SFTP subsystem unusable, as opposed to being one
 /// request's own outcome. A status reply proves the session is alive, and a
-/// `Limited` error rejects the request before it is sent.
+/// `Limited` error rejects the request before it is sent. A status to a read of
+/// an open file arrives as `IO`, so it counts as fatal too.
 fn is_session_fatal(e: &russh_sftp::client::error::Error) -> bool {
     use russh_sftp::client::error::Error as SftpError;
     match e {
@@ -1068,9 +1067,6 @@ fn is_never_sent(e: &russh_sftp::client::error::Error) -> bool {
 }
 
 /// Builds a generic [`HostError::Sftp`] for `host` from a displayable error.
-///
-/// Shared with the batched [`SshSftpSession`] so both paths map SFTP failures
-/// identically.
 fn sftp_err_for(host: &str, e: impl std::fmt::Display) -> HostError {
     HostError::Sftp {
         host: host.to_owned(),
@@ -1601,12 +1597,35 @@ pub(crate) fn validate_sftp_component<'a>(name: &'a str, host: &str) -> Result<&
 /// [`SshConnection::sftp_session`].
 ///
 /// Every read verb runs against the *same* subsystem — no per-op handshake —
-/// and routes failures through the shared
-/// [`sftp_err_for`]/[`sftp_err_at_for`] mappers so the error surface is
-/// identical to the per-op [`Connection`] path.
+/// and routes failures through the shared [`sftp_err_at_for`] mapper so the
+/// error surface is identical to the per-op [`Connection`] path. A session-fatal
+/// failure also drops that subsystem from the cache, so a caller that retries
+/// the batch gets a fresh one.
 struct SshSftpSession {
     sftp: Arc<RusshSftpSession>,
+    shared: Arc<Shared>,
     hostname: String,
+}
+
+impl SshSftpSession {
+    fn verb_err_at(&self, e: russh_sftp::client::error::Error, path: &Path) -> HostError {
+        if is_session_fatal(&e) {
+            let mut live = self
+                .shared
+                .live
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            // Another handle may have cached a fresh subsystem already.
+            if live
+                .sftp
+                .as_ref()
+                .is_some_and(|cached| Arc::ptr_eq(cached, &self.sftp))
+            {
+                live.sftp = None;
+            }
+        }
+        sftp_err_at_for(&self.hostname, e, path)
+    }
 }
 
 #[async_trait]
@@ -1615,7 +1634,7 @@ impl SftpSession for SshSftpSession {
         self.sftp
             .read(path.to_string_lossy().to_string())
             .await
-            .map_err(|e| sftp_err_at_for(&self.hostname, e, path))
+            .map_err(|e| self.verb_err_at(e, path))
     }
 
     async fn listdir(&self, path: &Path) -> Result<Vec<String>> {
@@ -1623,7 +1642,7 @@ impl SftpSession for SshSftpSession {
             .sftp
             .read_dir(path.to_string_lossy().to_string())
             .await
-            .map_err(|e| sftp_err_at_for(&self.hostname, e, path))?;
+            .map_err(|e| self.verb_err_at(e, path))?;
         Ok(dir.map(|e| e.file_name()).collect())
     }
 
@@ -1631,7 +1650,7 @@ impl SftpSession for SshSftpSession {
         self.sftp
             .read_link(path.to_string_lossy().to_string())
             .await
-            .map_err(|e| sftp_err_at_for(&self.hostname, e, path))
+            .map_err(|e| self.verb_err_at(e, path))
     }
 
     async fn close(&self) -> Result<()> {
@@ -2137,6 +2156,7 @@ impl Connection for SshConnection {
         let sftp = self.sftp().await?;
         Ok(Box::new(SshSftpSession {
             sftp,
+            shared: Arc::clone(&self.shared),
             hostname: self.hostname.clone(),
         }))
     }

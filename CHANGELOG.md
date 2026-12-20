@@ -1484,6 +1484,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - A pointer TeReGen names when it refuses a document on `commit` as invalid
   stays on one line also when it holds a Unicode line or paragraph separator
   (U+2028, U+2029): each is shown as a space (#1157).
+- When a host's SFTP subsystem dies or gets stuck while mtui reads the host's
+  products on connect, the retry uses a new subsystem. The retries went back
+  to the one that had just failed, so the host could be dropped although SSH
+  was still up (#1186).
 - A terminal escape sequence or an invisible character in a URL no longer
   hides its user name and password from the masking where mtui itself logs
   or prints that URL (#1161).
