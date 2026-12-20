@@ -1697,6 +1697,24 @@ mod tests {
         assert_eq!(mine("\u{202e}"), (json!("an unknown owner"), json!(false)));
     }
 
+    #[test]
+    fn held_by_compares_the_user_as_read() {
+        let row = |user: &str| LockRow {
+            is_locked: true,
+            locked_by: user.to_owned(),
+            ..LockRow::default()
+        };
+        let mut recs = gather(&store(), &Filters::default());
+        recs[0].lock_holder = Some(row("al\u{200b}ice"));
+        assert!(recs[0].held_by("al\u{200b}ice"));
+        assert!(!recs[0].held_by("alice"));
+
+        recs[0].lock_holder = None;
+        recs[0].pool_holder = Some(row("al\u{200b}ice"));
+        assert!(recs[0].held_by("al\u{200b}ice"));
+        assert!(!recs[0].held_by("alice"));
+    }
+
     #[tokio::test]
     async fn a_claims_rrid_is_shown_whole_up_to_300_characters() {
         use mtui_hosts::{MockConnection, POOL_LOCK_PATH, Target};
