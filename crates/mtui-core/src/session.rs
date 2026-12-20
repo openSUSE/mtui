@@ -7763,7 +7763,7 @@ mod tests {
         let mut expected = vec![
             (
                 inventoried.clone(),
-                "base product unreadable (/etc/products.d/baseproduct is missing or dangling)"
+                "base product unreadable (/etc/products.d/baseproduct is missing, dangling or not a symlink)"
                     .to_owned(),
             ),
             (
@@ -7776,7 +7776,7 @@ mod tests {
         let out = buf.contents();
         assert!(
             out.contains(&format!(
-                "{inventoried}: products differ from refhosts.yml metadata:\n  - dangling /etc/products.d/baseproduct symlink"
+                "{inventoried}: products differ from refhosts.yml metadata:\n  - /etc/products.d/baseproduct is missing, dangling or not a symlink"
             )),
             "{out:?}"
         );

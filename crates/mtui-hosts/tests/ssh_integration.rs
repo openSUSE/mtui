@@ -71,6 +71,8 @@ struct FakeFs {
     /// Paths whose `open` or `opendir` is answered with this status, before any
     /// effect.
     open_status: HashMap<String, StatusCode>,
+    /// Paths whose `readlink` is answered with this status.
+    readlink_status: HashMap<String, StatusCode>,
     /// The message sent with a path's `open_status`, in place of the code's own.
     open_message: HashMap<String, String>,
     /// The message of the failure every `write`, `remove` and `rmdir` gets.
@@ -880,6 +882,9 @@ impl russh_sftp::server::Handler for SftpHandler {
 
     async fn readlink(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
         let fs = self.fs.lock().await;
+        if let Some(code) = fs.readlink_status.get(&path) {
+            return Err((*code).into());
+        }
         match fs.links.get(&path) {
             Some(target) => Ok(Name {
                 id,
@@ -1571,6 +1576,97 @@ async fn a_no_such_file_status_on_the_base_product_file_is_a_dangling_link() {
     assert_eq!(system.get_base().name, "SLES");
     assert_eq!(system.get_base().version, "");
     assert_eq!(system.get_base().arch, "");
+}
+
+/// OpenSSH answers a readlink on a regular file with `SSH_FX_BAD_MESSAGE`.
+#[tokio::test]
+async fn a_bad_message_status_on_the_baseproduct_readlink_is_no_link() {
+    let fs = baseproduct_fs(true).await;
+    {
+        let mut g = fs.lock().await;
+        g.dirs
+            .insert("/etc/products.d".to_owned(), vec!["SLES.prod".to_owned()]);
+        g.readlink_status.insert(
+            "/etc/products.d/baseproduct".to_owned(),
+            StatusCode::BadMessage,
+        );
+    }
+    let port = start_server(fs).await;
+    let mut conn = connect(port, CommandTimeout::from_secs(5)).await;
+
+    let (system, _) = mtui_hosts::target::parse_system(&mut conn)
+        .await
+        .expect("goes on without the link");
+
+    assert_eq!(
+        system,
+        System::new(
+            SystemProduct::new("unknown", "", ""),
+            [SystemProduct::new("SLES", "", "")].into(),
+            true,
+        )
+    );
+    assert!(system.dangling_base);
+}
+
+#[tokio::test]
+async fn any_other_status_on_the_baseproduct_readlink_fails_the_parse() {
+    for (status, shown) in [
+        (StatusCode::PermissionDenied, "Permission denied"),
+        (StatusCode::Failure, "Failure"),
+    ] {
+        let fs = baseproduct_fs(true).await;
+        fs.lock()
+            .await
+            .readlink_status
+            .insert("/etc/products.d/baseproduct".to_owned(), status);
+        let port = start_server(fs).await;
+        let mut conn = connect(port, CommandTimeout::from_secs(5)).await;
+
+        let err = mtui_hosts::target::parse_system(&mut conn)
+            .await
+            .expect_err("the link cannot be read");
+
+        assert!(
+            matches!(&err, mtui_hosts::HostError::Sftp { reason, .. }
+                if reason.starts_with(&format!("/etc/products.d/baseproduct: {shown}"))),
+            "{status:?}: {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_bad_message_status_means_not_a_link_for_a_readlink_only() {
+    let fs = SharedFs::default();
+    {
+        let mut g = fs.lock().await;
+        g.open_status
+            .insert("/p".to_owned(), StatusCode::BadMessage);
+        g.readlink_status
+            .insert("/p".to_owned(), StatusCode::BadMessage);
+    }
+    let port = start_server(fs).await;
+    let mut conn = connect(port, CommandTimeout::from_secs(5)).await;
+    let path = std::path::Path::new("/p");
+
+    let single = conn.sftp_open(path).await.expect_err("refused");
+    let session = conn.sftp_session().await.expect("session");
+    let open = session.open(path).await.expect_err("refused");
+    let listdir = session.listdir(path).await.expect_err("refused");
+    let readlink = session.readlink(path).await.expect_err("refused");
+
+    for err in [single, open, listdir] {
+        assert!(
+            matches!(&err, mtui_hosts::HostError::Sftp { reason, .. }
+                if reason.starts_with("Bad message")),
+            "{err:?}"
+        );
+    }
+    assert!(
+        matches!(&readlink, mtui_hosts::HostError::SftpNotALink { host, path }
+            if host == "127.0.0.1" && path == "/p"),
+        "{readlink:?}"
+    );
 }
 
 #[tokio::test]

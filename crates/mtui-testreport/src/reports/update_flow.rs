@@ -506,8 +506,8 @@ impl std::fmt::Display for HostProductKey {
 /// Why a host has no update-workflow command set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandSetGap {
-    /// `/etc/products.d/baseproduct` is missing or dangling, so the base
-    /// product is not known.
+    /// `/etc/products.d/baseproduct` is missing, dangling or not a symlink, so
+    /// the base product is not known.
     UnreadableBaseProduct,
     /// A base product mtui maps to no release.
     UnrecognisedProduct {
@@ -530,7 +530,7 @@ impl std::fmt::Display for CommandSetGap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnreadableBaseProduct => f.write_str(
-                "base product unreadable (/etc/products.d/baseproduct is missing or dangling)",
+                "base product unreadable (/etc/products.d/baseproduct is missing, dangling or not a symlink)",
             ),
             Self::UnrecognisedProduct { name, version } => {
                 let (name, version) = (product_text(name), product_text(version));
@@ -4550,12 +4550,12 @@ pub(crate) mod tests {
                 // no version.
                 target_with_base(sles(""), true, false),
                 CommandSetGap::UnreadableBaseProduct,
-                "base product unreadable (/etc/products.d/baseproduct is missing or dangling)",
+                "base product unreadable (/etc/products.d/baseproduct is missing, dangling or not a symlink)",
             ),
             (
                 target_with_base(SystemProduct::new("unknown", "", ""), true, false),
                 CommandSetGap::UnreadableBaseProduct,
-                "base product unreadable (/etc/products.d/baseproduct is missing or dangling)",
+                "base product unreadable (/etc/products.d/baseproduct is missing, dangling or not a symlink)",
             ),
             (
                 target_with_base(SystemProduct::new("Leap", "15.6", "x86_64"), false, false),

@@ -71,13 +71,13 @@ impl From<bool> for Transactional {
 /// Parses the system information of a target host over SFTP.
 ///
 /// Returns the [`System`] (base product + addons, with `dangling_base` set when
-/// the baseproduct symlink could not be resolved) and whether the host is a
-/// transactional (read-only-root) system.
+/// `baseproduct` is missing, dangling or not a symlink) and whether the host is
+/// a transactional (read-only-root) system.
 ///
 /// # Errors
-/// Propagates an unexpected SFTP error (anything other than the "not found"
-/// status that drives the SUSE/non-SUSE/dangling branches) or a product-file
-/// XML parse error.
+/// Propagates an unexpected SFTP error (anything other than a `baseproduct`
+/// that is not a symlink, or the "not found" status that drives the
+/// SUSE/non-SUSE/dangling branches) or a product-file XML parse error.
 pub async fn parse_system(conn: &mut dyn Connection) -> Result<(System, Transactional)> {
     // Read every probe through one batched SFTP session: the
     // channel+subsystem handshake is paid once for the
@@ -316,12 +316,12 @@ async fn parse_non_suse(sftp: &dyn SftpSession, hostname: &str) -> Result<(Syste
 ///
 /// The target may be absolute (`/etc/products.d/SLES.prod`) or relative
 /// (`SLES.prod`); both normalize to the basename so the product file is looked
-/// up under `/etc/products.d`. A missing/empty target yields `None` (treated as
-/// a dangling base).
+/// up under `/etc/products.d`. A missing/empty target, or a `baseproduct` that
+/// is not a symlink, yields `None` (treated as a dangling base).
 async fn resolve_basefile(sftp: &dyn SftpSession, hostname: &str) -> Result<Option<String>> {
     let target = match sftp.readlink(Path::new(BASEPRODUCT_LINK)).await {
         Ok(t) => t,
-        Err(HostError::SftpNotFound { .. }) => return Ok(None),
+        Err(HostError::SftpNotFound { .. } | HostError::SftpNotALink { .. }) => return Ok(None),
         Err(e) => return Err(at(hostname, BASEPRODUCT_LINK, e)),
     };
     if target.is_empty() {
@@ -336,6 +336,8 @@ async fn resolve_basefile(sftp: &dyn SftpSession, hostname: &str) -> Result<Opti
 
 #[cfg(test)]
 mod tests {
+    use mtui_types::system::SystemProduct;
+
     use crate::connection::MockConnection;
 
     /// A SLES 15-SP5 host carrying a base product plus **two** addon product
@@ -382,6 +384,32 @@ mod tests {
                 hostile_field_shown("SLES")
             )
         );
+    }
+
+    #[tokio::test]
+    async fn a_baseproduct_that_is_not_a_symlink_is_handled_like_a_missing_one() {
+        let sles = b"<product><name>SLES</name><version>15.5</version></product>";
+        let host = || {
+            MockConnection::new("h1")
+                .with_listing("/etc/products.d", ["SLES.prod", "baseproduct"])
+                .with_file("/etc/products.d/SLES.prod", sles.to_vec())
+        };
+        for mut conn in [host(), host().with_non_link("/etc/products.d/baseproduct")] {
+            let events = crate::target::test_support::capture_events(async {
+                let (system, _) = super::parse_system(&mut conn).await.expect("parse ok");
+                assert!(system.dangling_base);
+                assert_eq!(*system.get_base(), SystemProduct::new("unknown", "", ""));
+                assert_eq!(
+                    *system.get_addons(),
+                    [SystemProduct::new("SLES", "15.5", "")].into()
+                );
+            })
+            .await;
+            assert_eq!(
+                events,
+                " message=/etc/products.d/baseproduct is missing or not a symlink host=h1"
+            );
+        }
     }
 
     /// In the returned error and in each connect log line that carries it.

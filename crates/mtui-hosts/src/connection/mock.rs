@@ -208,6 +208,8 @@ pub struct MockConnection {
     files: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
     /// Canned symlink targets keyed by remote path (for `readlink`).
     links: HashMap<PathBuf, String>,
+    /// See [`with_non_link`](Self::with_non_link).
+    non_links: HashSet<PathBuf>,
     /// See [`with_mtime`](Self::with_mtime). Shared, so a `touch` or a
     /// rename on one clone is seen by every other.
     mtimes: Arc<Mutex<HashMap<PathBuf, u64>>>,
@@ -317,6 +319,7 @@ impl MockConnection {
             listings: HashMap::new(),
             files: Arc::new(Mutex::new(HashMap::new())),
             links: HashMap::new(),
+            non_links: HashSet::new(),
             mtimes: Arc::new(Mutex::new(HashMap::new())),
             host_time: None,
             touch_fails: false,
@@ -745,6 +748,14 @@ impl MockConnection {
         self
     }
 
+    /// Scripts `path` to raise [`HostError::SftpNotALink`] from `readlink`, as
+    /// a regular file does.
+    #[must_use]
+    pub fn with_non_link(mut self, path: impl Into<PathBuf>) -> Self {
+        self.non_links.insert(path.into());
+        self
+    }
+
     /// Scripts the modification time (Unix seconds) `sftp_mtime` reports for
     /// `path`. An existing file without one reports no modification time.
     #[must_use]
@@ -1099,6 +1110,12 @@ impl MockConnection {
         self.record_sftp(MockSftpOp::Readlink(path.to_path_buf()));
         if self.sftp_open_errors.contains(path) {
             return Err(self.permission_denied());
+        }
+        if self.non_links.contains(path) {
+            return Err(HostError::SftpNotALink {
+                host: self.hostname.clone(),
+                path: path.display().to_string(),
+            });
         }
         // An unscripted path is a missing symlink, which the SFTP layer reports
         // as `SftpNotFound` rather than a generic error; `parse_system` relies
@@ -2307,5 +2324,21 @@ mod tests {
         let n = ch.read(&mut buf).await.expect("read 2 drains leftover");
         assert_eq!(&buf[..n], b"def");
         assert_eq!(ch.read(&mut buf).await.expect("eof"), 0);
+    }
+
+    /// A parse handles both alike, so only this tells a scripted non-link from
+    /// a missing one.
+    #[test]
+    fn a_scripted_non_link_is_not_a_missing_link() {
+        let path = Path::new("/etc/products.d/baseproduct");
+        let conn = MockConnection::new("h1");
+        assert!(matches!(
+            conn.readlink(path),
+            Err(HostError::SftpNotFound { .. })
+        ));
+        assert!(matches!(
+            conn.with_non_link(path).readlink(path),
+            Err(HostError::SftpNotALink { .. })
+        ));
     }
 }

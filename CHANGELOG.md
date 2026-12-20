@@ -1630,6 +1630,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   could not be read; that text is no longer shown, and a row with no usable
   id shows `-`. `updates --json` keeps each row's values as they came, and
   ordinary output prints as before (#1214). **MCP note:** no schema change.
+- A host whose `/etc/products.d/baseproduct` is not a symlink, for example
+  after the link was replaced by a copy of the product file, is handled like
+  one without the link: mtui warns that it `is missing or not a symlink` and
+  goes on with the base product `unknown`. The product read failed instead, so
+  a connect dropped the host after its retries and `reload_products` reported
+  it as failed and kept the products it had. While an update is loaded such a
+  host is still not attached, now with the reason `base product unreadable
+  (/etc/products.d/baseproduct is missing, dangling or not a symlink)`; a
+  missing or dangling link gives the same new wording, also in the warning
+  that a host's products differ from `refhosts.yml`. Any other error reading
+  the link still fails the read (#1209).
 - A Unicode line or paragraph separator (U+2028, U+2029) in server text that
   mtui logs with its line breaks written as `\n`, such as the reason TeReGen
   refused a regeneration, is now written as `\u{2028}` or `\u{2029}`: a log

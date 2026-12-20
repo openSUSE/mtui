@@ -4,9 +4,9 @@
 //! is *actually installed* (parsed from `/etc/products.d` into a [`System`]) and
 //! what `refhosts.yml` says should be there (a [`Host`] row). [`compare`] checks
 //! the two for drift — a wrong or wrong-version base product, a wrong
-//! architecture, missing or extra addons, a dangling `baseproduct` symlink — so
-//! that validating an update on the wrong system is surfaced. The check is
-//! advisory: callers warn and keep the host.
+//! architecture, missing or extra addons, a `baseproduct` that is missing,
+//! dangling or not a symlink — so that validating an update on the wrong system
+//! is surfaced. The check is advisory: callers warn and keep the host.
 //!
 //! # Normalization (grounded on real refhosts across SLE 15/16 and SL-Micro)
 //!
@@ -140,7 +140,7 @@ fn named(name: &str, version: Option<&Version>) -> String {
 /// Outcome of comparing detected products against refhosts metadata.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProductDiff {
-    /// `/etc/products.d/baseproduct` is a dangling symlink.
+    /// `/etc/products.d/baseproduct` is missing, dangling or not a symlink.
     dangling_base: bool,
     /// Human-readable base product mismatch, or `None` when the base matches.
     base_mismatch: Option<String>,
@@ -170,7 +170,9 @@ impl ProductDiff {
     pub fn warnings(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         if self.dangling_base {
-            out.push("dangling /etc/products.d/baseproduct symlink".to_owned());
+            out.push(
+                "/etc/products.d/baseproduct is missing, dangling or not a symlink".to_owned(),
+            );
         }
         if let Some(mismatch) = &self.base_mismatch {
             out.push(format!("base product mismatch: {mismatch}"));
@@ -669,7 +671,10 @@ mod tests {
         assert!(!diff.ok());
         assert!(diff.dangling_base);
         assert_eq!(diff.base_mismatch, None);
-        assert!(diff.warnings().iter().any(|w| w.contains("dangling")));
+        assert_eq!(
+            diff.warnings(),
+            ["/etc/products.d/baseproduct is missing, dangling or not a symlink"]
+        );
     }
 
     #[test]
