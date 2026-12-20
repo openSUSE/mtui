@@ -429,6 +429,14 @@ pub enum SyncError {
     /// be sent back.
     #[error("teregen's copy could not be read whole; commit sends the statistics instead")]
     Unreadable,
+    /// TeReGen's copy is a minimal report nobody uploaded to: a write would
+    /// stop TeReGen replacing it with the full report.
+    #[error(
+        "skipped: a minimal report with no tester content yet, which an upload stops TeReGen \
+         replacing with the full report; the statistics go with the next `commit` of this \
+         report, do not commit for them alone"
+    )]
+    Minimal,
     /// TeReGen's section is not a JSON object, so none of mtui's parts
     /// could be written into it.
     #[error("teregen's statistics section could not be read; nothing was written")]
@@ -471,6 +479,9 @@ pub async fn sync_statistics(
     crate::testreport::log_dropped("the merged section", &dropped);
     if merged == server {
         return Ok(None);
+    }
+    if document.install.no_targets.is_some() && !document.has_tester_content() {
+        return Err(SyncError::Minimal);
     }
     let (sent, written) = merged.onto(&server, Statistics::raw_of_document(&raw).as_deref());
     if !written {

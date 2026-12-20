@@ -620,12 +620,16 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
         name: "report_statistics_sync".to_owned(),
         description: "Write each loaded template's statistics (report_statistics_write's, laid \
              over what mtui measured) to TeReGen: every loaded template whose section TeReGen \
-             serves is written on each call, decided reports included. Each is written onto \
+             serves is written on each call when there is something to send, decided reports \
+             included. Each is written onto \
              TeReGen's current copy, so uncommitted document edits are not sent, and parts of \
              the section mtui does not model go back as TeReGen holds them. `results` names \
              each template: `stored`, `nothing to send` (also when TeReGen's copy already \
              holds it, which is not written again), or why it was refused; a refused \
-             template keeps its copy. `not_served` names the templates whose schema was not \
+             template keeps its copy. A minimal report (`install.no_targets`) whose TeReGen \
+             copy holds no tester content is `skipped: ...`: a write stops TeReGen replacing it \
+             with the full report. Its statistics go with the report's next `commit`; do not \
+             `commit` for them alone. `not_served` names the templates whose schema was not \
              confirmed to serve the section; nothing is uploaded for them. A cancel stops the \
              call before the next template; one already being written is finished. Refused when no report is \
              loaded."

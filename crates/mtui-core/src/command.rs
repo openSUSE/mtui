@@ -542,7 +542,7 @@ fn restore_active(session: &mut Session, restore: Option<String>) {
 ///
 /// An empty session resolves to a single empty-RRID entry (the null report), so
 /// `run` takes the single-call path.
-fn resolve_templates<C: Command + ?Sized>(
+pub(crate) fn resolve_templates<C: Command + ?Sized>(
     command: &C,
     scope: Scope,
     session: &Session,

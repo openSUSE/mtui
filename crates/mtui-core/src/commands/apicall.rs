@@ -1701,8 +1701,9 @@ mod tests {
         use crate::commands::testkit::NoOscrc;
         use crate::commands::testkit::teregen::{
             CancelWhileReading, EchoDocument, decided_document_json, document_json, document_reads,
-            mount_auth_success, mount_report, set_bare_report_wd, stored, teregen_answering,
-            unknown_verdict_document_json, write_oscrc, writes,
+            load_minimal_report, mount_auth_success, mount_report, set_bare_report_wd, stored,
+            teregen_answering, unknown_verdict_document_json, untouched_minimal_refusal,
+            write_oscrc, writes,
         };
 
         const ID: &str = "SUSE:SLFO:1.2:5";
@@ -1819,6 +1820,45 @@ mod tests {
             assert_eq!(session.metadata().base().reviewer, "");
             teregen.verify().await;
             assert_eq!(posts(&gitea.received_requests().await.unwrap()), 0);
+        }
+
+        /// `reject --reviewer` on a minimal report nobody wrote to is refused
+        /// before any request; with a verdict written locally the reviewer is
+        /// recorded with it. Mutations caught: the guard removed, which
+        /// uploads, or refusing every minimal report.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn reviewer_is_not_recorded_on_an_untouched_minimal_report() {
+            for touched in [false, true] {
+                let gitea = MockServer::start().await;
+                let teregen = teregen_expecting(u64::from(touched)).await;
+                let dir = tempfile::tempdir().unwrap();
+                let (mut session, _buf, _tmp) = session_with_display(&gitea, &teregen).await;
+                load_minimal_report(&mut session, |doc| {
+                    if touched {
+                        doc["verdict"] = "FAILED".into();
+                        doc["comment"] = "broken".into();
+                    }
+                });
+                let args = matches(&Reject, &["-r", "regression", "--reviewer", "alice"]);
+
+                let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+                let result = Reject.call(&mut session, &args).await;
+
+                if touched {
+                    result.unwrap();
+                    assert_eq!(posts(&gitea.received_requests().await.unwrap()), 1);
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        untouched_minimal_refusal(ID, "reject", "the reviewer")
+                    );
+                    assert!(gitea.received_requests().await.unwrap().is_empty());
+                    assert!(teregen.received_requests().await.unwrap().is_empty());
+                    assert_eq!(session.metadata().base().reviewer, "");
+                }
+                teregen.verify().await;
+            }
         }
 
         /// `--if-revision` naming another document records and rejects

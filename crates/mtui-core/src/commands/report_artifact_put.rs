@@ -13,7 +13,7 @@ use mtui_types::report_document::{IssueKey, ReportDocument};
 use thiserror::Error;
 
 use super::apicall::teregen_v2_writer;
-use super::support::{complete_with_templates, one_line, require_update};
+use super::support::{complete_with_templates, note_minimal_upload, one_line, require_update};
 use crate::command::{Command, OneTemplate, Scope};
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
@@ -624,6 +624,7 @@ async fn put(
     if let Err(e) = std::fs::create_dir_all(wd.join(RESULTS_DIR))
         .and_then(|()| std::fs::rename(&staged.path, &local))
     {
+        note_minimal_upload(session);
         return Err(CommandError::Other(format!(
             "stored on TeReGen at {url}, but the local copy {} was not kept: {e}{}",
             local.display(),
@@ -640,6 +641,7 @@ async fn put(
         "{}: stored as {stored} ({size} bytes, {state})",
         one_line(name, None)
     ));
+    note_minimal_upload(session);
     Ok(())
 }
 
@@ -1168,6 +1170,98 @@ mod tests {
                 std::fs::read(wd.path().join("results").join(STORED)).unwrap(),
                 b"src"
             );
+        }
+    }
+
+    /// An artifact stored on a minimal report stops TeReGen replacing it, so
+    /// one note follows the usual two lines and says how `regenerate` can
+    /// still ask for the full report; it also follows an upload whose local
+    /// copy could not be kept. Mutations caught: the note dropped, printed
+    /// before the URL, its endings swapped, or left out when the copy is lost.
+    #[tokio::test]
+    async fn an_upload_to_a_minimal_report_notes_that_it_stays_minimal() {
+        use crate::commands::testkit::no_targets_session;
+        const ASK: &str = "`regenerate --force` asks for the full report";
+        const DISCARD: &str = "`regenerate --force --discard-authored` asks for the full \
+                               report and discards what this one holds";
+        const EDITED: &str = "TeReGen refuses `regenerate` once its copy holds a verdict, a \
+                              tester or a tester-filed issue";
+        for (case, ending) in [
+            ("untouched", ASK),
+            ("tester", EDITED),
+            ("filed issue", EDITED),
+            ("comment", DISCARD),
+            ("dirty", DISCARD),
+            ("copy lost", ASK),
+        ] {
+            let server = MockServer::start().await;
+            let (_dir, store_file) = store_path();
+            mount_auth_success(&server).await;
+            let (mut s, buf, _conns) = no_targets_session(&[]);
+            let id = s.metadata().id();
+            let base = s.metadata_mut().base_mut();
+            let doc = base.document.as_mut().unwrap();
+            match case {
+                "tester" => {
+                    doc.people.testers = serde_json::from_str(r#"[{"name": "alice"}]"#).unwrap();
+                }
+                "filed issue" => {
+                    let issue = r#"{"title": "t", "new": true, "reproducer": null,
+                                    "status": null, "comment": null}"#;
+                    doc.issues.insert(
+                        "bsc#1".parse().unwrap(),
+                        serde_json::from_str(issue).unwrap(),
+                    );
+                }
+                "comment" => {
+                    doc.comment = mtui_types::report_document::Req(Some("fine".to_owned()));
+                }
+                "dirty" => base.document_dirty = true,
+                _ => {}
+            }
+            Mock::given(method("PUT"))
+                .and(wpath(format!("/reports/{id}/artifacts/{STORED}")))
+                .respond_with(ResponseTemplate::new(201))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let wd = set_bare_report_wd(&mut s);
+            if case == "copy lost" {
+                std::fs::write(wd.path().join("results"), b"in the way").unwrap();
+            }
+            let client = teregen_v2_client(&server, store_file);
+
+            let res = put(
+                &mut s,
+                &client,
+                &Attach {
+                    rrid: &id,
+                    name: NAME,
+                    stored: STORED,
+                    wd: wd.path(),
+                },
+                b"src".to_vec(),
+            )
+            .await;
+
+            assert_eq!(res.is_err(), case == "copy lost", "{case}: {res:?}");
+            let note = format!(
+                "note: {id} is a minimal report that was written to, so TeReGen keeps it and \
+                 will not replace it with the full report when a product composes the update; \
+                 {ending}"
+            );
+            let wanted = if case == "copy lost" {
+                vec![note]
+            } else {
+                vec![
+                    format!("{}/reports/{id}/artifacts/uploads/{STORED}", server.uri()),
+                    format!("{NAME}: stored as {STORED} (3 bytes, new)"),
+                    note,
+                ]
+            };
+            let out = buf.contents();
+            assert_eq!(out.lines().collect::<Vec<_>>(), wanted, "{case}");
+            server.verify().await;
         }
     }
 

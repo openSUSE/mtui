@@ -14,10 +14,11 @@ use super::apicall::teregen_v2_writer;
 use super::mirror::{self, MirrorRead, POLL_INTERVAL, PublishWait, WaitOutcome};
 use super::report_check::{ReportCheckError, local_findings};
 use super::support::{
-    complete_with_templates, if_revision_arg, one_line, pending_edits_guard, require_document,
-    revision_gate, revision_pin, stale_hash_gate,
+    complete_with_templates, if_revision_arg, note_minimal_upload, one_line, pending_edits_guard,
+    require_document, revision_gate, revision_pin, stale_hash_gate, untouched_minimal,
+    untouched_minimal_guard, with_minimal_report,
 };
-use crate::command::{Command, OneTemplate, Scope};
+use crate::command::{Command, OneTemplate, Scope, resolve_templates};
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
 
@@ -104,6 +105,19 @@ impl Command for Commit {
 
         require_document(session)?;
         revision_gate(session, args, "nothing was uploaded")?;
+        let fans_out = resolve_templates(self, self.invocation_scope(args)?, session, args)
+            .is_ok_and(|resolved| resolved.len() > 1);
+        let dirty = session.metadata().base().document_dirty;
+        if fans_out && untouched_minimal(session) && !dirty && !has_artifacts(session) {
+            let line = with_minimal_report(
+                session,
+                "skipped: the loaded copy holds no tester content and there is no artifact to \
+                 upload, and an upload stops TeReGen replacing a minimal report with the full \
+                 one; a `commit` of this template alone uploads it",
+            );
+            session.display.println(&line);
+            return Ok(());
+        }
         let client = teregen_v2_writer(session)?;
         let wait = args.get_flag("wait_published").then(|| PublishWait {
             timeout: Duration::from_secs(
@@ -115,6 +129,15 @@ impl Command for Commit {
         });
         commit_document(session, &client, wait).await
     }
+}
+
+/// Whether `commit` would send an artifact; an unreadable directory counts as one.
+fn has_artifacts(session: &Session) -> bool {
+    let Ok(wd) = session.metadata().base().report_wd() else {
+        return true;
+    };
+    collect_artifacts(&wd, &session.config.install_logs)
+        .map_or(true, |collected| !collected.files.is_empty())
 }
 
 /// The body of [`Commit::call`]: upload the loaded document
@@ -332,6 +355,7 @@ pub(crate) async fn upload_and_report(
         .map_err(|e| CommandError::Other(format!("collecting artifacts failed: {e}")))?;
 
     let base = session.metadata_mut().base_mut();
+    let loaded_etag = base.document_etag.clone();
     let report = upload_current(base, client, collected.files)
         .await
         .map_err(|e| CommandError::Other(format!("uploading to teregen failed: {e}")))?;
@@ -382,6 +406,10 @@ pub(crate) async fn upload_and_report(
     let mirror = client.mirror_status(&doc_id(session)).await;
     for line in mirror::report_lines(&mirror, report.etag.as_deref()) {
         session.display.println(&line);
+    }
+    // An unchanged document keeps its ETag, and TeReGen may still replace it.
+    if total > failed || report.etag != loaded_etag {
+        note_minimal_upload(session);
     }
     Ok(UploadSummary {
         total,
@@ -504,6 +532,7 @@ pub(crate) fn prepare_reviewer(
         )));
     }
     require_document(session)?;
+    untouched_minimal_guard(session, action.verb(), "the reviewer")?;
     Ok(ReviewerRecord {
         name: name.to_owned(),
         action,
@@ -660,6 +689,266 @@ mod tests {
                 .any(|l| l == "report_check: 3 errors, 1 warnings"),
             "{out}"
         );
+    }
+
+    const NOTE: &str = "is a minimal report that was written to, so TeReGen keeps it and will \
+                        not replace it with the full report when a product composes the update; ";
+    const ASK: &str = "`regenerate --force` asks for the full report";
+    const DISCARD: &str = "`regenerate --force --discard-authored` asks for the full report and \
+                           discards what this one holds";
+    const EDITED: &str = "TeReGen refuses `regenerate` once its copy holds a verdict, a tester \
+                          or a tester-filed issue";
+
+    /// After `commit` stored something on a minimal report, one note says
+    /// TeReGen will not replace it, and how `regenerate` can still ask for
+    /// the full report. An unchanged document with no stored artifact stores
+    /// nothing new, and a full report is not a minimal one: no note.
+    /// Mutations caught: the note unconditional, the artifact or the `ETag`
+    /// half of its condition dropped, a failed artifact counted as stored,
+    /// the endings swapped, or the note printed for a report with targets.
+    #[tokio::test]
+    async fn commit_notes_that_a_minimal_report_was_written_to() {
+        use crate::commands::testkit::no_targets_session;
+        for (case, minimal, edit, etag, artifact, ending) in [
+            ("changed", true, "", "\"fresh\"", None, Some(ASK)),
+            (
+                "commented",
+                true,
+                "comment",
+                "\"fresh\"",
+                None,
+                Some(DISCARD),
+            ),
+            ("decided", true, "verdict", "\"fresh\"", None, Some(EDITED)),
+            ("unchanged", true, "", "\"loaded\"", None, None),
+            ("artifact", true, "", "\"loaded\"", Some(201), Some(ASK)),
+            ("failed artifact", true, "", "\"loaded\"", Some(500), None),
+            ("full", false, "verdict", "\"fresh\"", Some(201), None),
+        ] {
+            let server = MockServer::start().await;
+            let (_dir, store_file) = store_path();
+            mount_auth_success(&server).await;
+            let (mut session, buf) = if minimal {
+                let (session, buf, _conns) = no_targets_session(&[]);
+                (session, buf)
+            } else {
+                let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &[], "ok");
+                session.metadata_mut().base_mut().document =
+                    Some(minimal_document("SUSE:Maintenance:1:1"));
+                (session, buf)
+            };
+            let tmp = set_bare_report_wd(&mut session);
+            if artifact.is_some() {
+                std::fs::create_dir_all(tmp.path().join("install_logs")).unwrap();
+                std::fs::write(tmp.path().join("install_logs/h1.log"), b"log").unwrap();
+            }
+            let base = session.metadata_mut().base_mut();
+            base.document_etag = Some("\"loaded\"".to_owned());
+            let doc = base.document.as_mut().unwrap();
+            match edit {
+                "verdict" => {
+                    doc.verdict = Req(Some(mtui_types::report_document::Verdict::Passed));
+                }
+                "comment" => doc.comment = Req(Some("fine".to_owned())),
+                _ => {}
+            }
+            let id = doc.id.clone();
+            Mock::given(method("PUT"))
+                .and(wpath(format!("/reports/{id}")))
+                .respond_with(
+                    ResponseTemplate::new(202)
+                        .set_body_string(serde_json::to_string(doc).unwrap())
+                        .insert_header("etag", etag),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("PUT"))
+                .and(wpath(format!("/reports/{id}/artifacts/h1.log")))
+                .respond_with(ResponseTemplate::new(artifact.unwrap_or(201)))
+                .expect(u64::from(artifact.is_some()))
+                .mount(&server)
+                .await;
+
+            let client = teregen_v2_client(&server, store_file);
+            let res = commit_document(&mut session, &client, None).await;
+
+            assert_eq!(res.is_err(), artifact == Some(500), "{case}: {res:?}");
+            let out = buf.contents();
+            let notes: Vec<&str> = out
+                .lines()
+                .filter(|l| l.starts_with("note: ") && !l.contains("legacy log view"))
+                .collect();
+            let wanted: Vec<String> = ending
+                .map(|ending| format!("note: {id} {NOTE}{ending}"))
+                .into_iter()
+                .collect();
+            assert_eq!(notes, wanted, "{case}: {out}");
+            server.verify().await;
+        }
+    }
+
+    /// A record onto a minimal report (`approve -r`, `request_review`) is an
+    /// upload too: the note comes once, after the upload's own lines.
+    /// Mutations caught: the note left to `commit` alone, or printed twice.
+    #[tokio::test]
+    async fn a_record_onto_a_minimal_report_notes_that_it_was_written_to() {
+        use crate::commands::testkit::no_targets_session;
+        let server = MockServer::start().await;
+        let (_dir, store_file) = store_path();
+        mount_auth_success(&server).await;
+        let (mut session, buf, _conns) = no_targets_session(&[]);
+        let _tmp = set_bare_report_wd(&mut session);
+        let base = session.metadata_mut().base_mut();
+        base.document_etag = Some("\"loaded\"".to_owned());
+        let doc = base.document.as_mut().unwrap();
+        doc.comment = Req(Some("fine".to_owned()));
+        let id = doc.id.clone();
+        Mock::given(method("PUT"))
+            .and(wpath(format!("/reports/{id}")))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .set_body_string(serde_json::to_string(doc).unwrap())
+                    .insert_header("etag", "\"fresh\""),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = teregen_v2_client(&server, store_file);
+        let res = record_onto_document(&mut session, &client, &["people"], false, |_| {}).await;
+
+        assert!(res.is_ok());
+        let out = buf.contents();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "document stored in teregen (etag \"fresh\")");
+        let notes: Vec<usize> = (0..lines.len())
+            .filter(|&at| lines[at].starts_with("note: "))
+            .collect();
+        assert_eq!(notes, [lines.len() - 1], "{out}");
+        assert_eq!(
+            lines[lines.len() - 1],
+            format!("note: {id} {NOTE}{DISCARD}")
+        );
+        server.verify().await;
+    }
+
+    /// `commit --all-templates` leaves a minimal report alone that holds no
+    /// tester content, no uncommitted edit and no artifact, and says why; a
+    /// `commit` of that template alone uploads it. Mutations caught: the skip
+    /// dropped or applied to a single commit, one of its conditions dropped, or
+    /// a report directory that cannot be read taken for one with no artifact.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_fan_out_commit_skips_an_untouched_minimal_report() {
+        use crate::commands::testkit::{fake_report, no_targets_session};
+        const FULL: &str = "SUSE:Maintenance:1:1";
+        for (case, fan_out, edit, skipped) in [
+            ("untouched", true, "", true),
+            ("commented", true, "comment", false),
+            ("dirty", true, "dirty", false),
+            ("artifact", true, "artifact", false),
+            ("no directory", true, "no directory", false),
+            ("bad artifact", true, "bad artifact", false),
+            ("alone", false, "", false),
+        ] {
+            let server = MockServer::start().await;
+            mount_auth_success(&server).await;
+            let (mut session, buf, _conns) = no_targets_session(&[]);
+            session.config.teregen_api_v2 = server.uri();
+            session.config.obs_api_url = server.uri();
+            let dir = tempfile::tempdir().unwrap();
+            let _oscrc = crate::test_support::NoOscrc::set_to(
+                &crate::commands::testkit::teregen::write_oscrc(dir.path(), &server),
+            );
+            let tmp = set_bare_report_wd(&mut session);
+            let base = session.metadata_mut().base_mut();
+            base.document_etag = Some("\"loaded\"".to_owned());
+            match edit {
+                "comment" => {
+                    base.document.as_mut().unwrap().comment = Req(Some("fine".to_owned()));
+                }
+                "dirty" => base.document_dirty = true,
+                "artifact" => {
+                    std::fs::create_dir_all(tmp.path().join("results")).unwrap();
+                    std::fs::write(tmp.path().join("results/h1.log"), b"log").unwrap();
+                }
+                "no directory" => base.path = None,
+                "bad artifact" => {
+                    std::fs::create_dir_all(tmp.path().join("results")).unwrap();
+                    std::fs::write(tmp.path().join("results/not a name"), b"log").unwrap();
+                }
+                _ => {}
+            }
+            let minimal = base.document.clone().unwrap();
+            let id = minimal.id.clone();
+            let mut full = fake_report(FULL, &[], "ok");
+            let full_wd = tempfile::tempdir().unwrap();
+            full.base_mut().document = Some(minimal_document(FULL));
+            full.base_mut().document_etag = Some("\"loaded\"".to_owned());
+            full.base_mut().path = Some(full_wd.path().join("metadata.json"));
+            session.templates.add(full);
+            for (rrid, body) in [
+                (
+                    FULL,
+                    serde_json::to_string(&minimal_document(FULL)).unwrap(),
+                ),
+                (id.as_str(), serde_json::to_string(&minimal).unwrap()),
+            ] {
+                Mock::given(method("PUT"))
+                    .and(wpath(format!("/reports/{rrid}")))
+                    .respond_with(
+                        ResponseTemplate::new(202)
+                            .set_body_string(body)
+                            .insert_header("etag", "\"fresh\""),
+                    )
+                    .mount(&server)
+                    .await;
+            }
+            Mock::given(method("PUT"))
+                .and(wpath(format!("/reports/{id}/artifacts/h1.log")))
+                .respond_with(ResponseTemplate::new(201))
+                .mount(&server)
+                .await;
+
+            let argv: &[&str] = if fan_out {
+                &["--all-templates"]
+            } else {
+                &["-T", &id]
+            };
+            let args = crate::engine::command_parser(&Commit)
+                .try_get_matches_from(argv)
+                .unwrap();
+            let res = Commit.run(&mut session, &args).await;
+
+            let unreadable = matches!(case, "no directory" | "bad artifact");
+            assert_eq!(res.is_err(), unreadable, "{case}: {res:?}");
+            let out = buf.contents();
+            let skips: Vec<&str> = out.lines().filter(|l| l.starts_with("skipped")).collect();
+            let wanted: Vec<String> = skipped
+                .then(|| {
+                    format!(
+                        "skipped: the loaded copy holds no tester content and there is no \
+                         artifact to upload, and an upload stops TeReGen replacing a minimal \
+                         report with the full one; a `commit` of this template alone uploads \
+                         it ({id} is a minimal report: no product composes this update, so \
+                         there is nothing to install)"
+                    )
+                })
+                .into_iter()
+                .collect();
+            assert_eq!(skips, wanted, "{case}: {out}");
+            let requests = server.received_requests().await.unwrap();
+            let puts = |rrid: &str| {
+                let path = format!("/reports/{rrid}");
+                requests
+                    .iter()
+                    .filter(|r| r.method == wiremock::http::Method::PUT && r.url.path() == path)
+                    .count()
+            };
+            assert_eq!(puts(&id), usize::from(!skipped && !unreadable), "{case}");
+            assert_eq!(puts(FULL), usize::from(fan_out), "{case}");
+        }
     }
 
     /// An install log over the artifact cap is uploaded gzipped, under its

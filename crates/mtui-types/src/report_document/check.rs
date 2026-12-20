@@ -528,15 +528,18 @@ pub fn check(doc: &ReportDocument, workflow: Workflow) -> Vec<Finding> {
             );
             owe_text(&mut out, "/testing/install/comment", &install.comment);
         }
-        None if workflow == Workflow::Manual => out.push(Finding::new(
-            FindingCode::MissingSection,
-            "/testing/install",
-            format!(
-                "absent: the manual workflow records its install checks here (export with \
-                 hosts){}",
-                judged_under(workflow)
-            ),
-        )),
+        // A report with nothing to install can record no install check.
+        None if workflow == Workflow::Manual && doc.install.no_targets.is_none() => {
+            out.push(Finding::new(
+                FindingCode::MissingSection,
+                "/testing/install",
+                format!(
+                    "absent: the manual workflow records its install checks here (export with \
+                     hosts){}",
+                    judged_under(workflow)
+                ),
+            ))
+        }
         None => {}
     }
     match &testing.regression {
@@ -1167,6 +1170,28 @@ mod tests {
         );
         assert_eq!(missing(Workflow::Kernel), ["/testing/regression"]);
         assert_eq!(missing(Workflow::Auto), Vec::<String>::new());
+    }
+
+    /// A report with nothing to install owes no install section, and still
+    /// owes the regression one. Mutations caught: the `no_targets` condition
+    /// dropped, or applied to the regression section too.
+    #[test]
+    fn a_minimal_report_owes_no_install_section() {
+        let missing = |raw: &str| -> Vec<String> {
+            findings(&value(raw), Workflow::Manual)
+                .into_iter()
+                .filter(|(c, _)| *c == FindingCode::MissingSection)
+                .map(|(_, p)| p)
+                .collect()
+        };
+        assert_eq!(
+            missing(&crate::fixtures::slfo_minimal()),
+            ["/testing/regression"]
+        );
+        assert_eq!(
+            missing(crate::fixtures::SLFO_GITEA),
+            ["/testing/install", "/testing/regression"]
+        );
     }
 
     #[test]

@@ -26,7 +26,7 @@ use crate::commands::apicall::teregen_v2_writer;
 use crate::commands::commit::{RecordError, record_onto_document};
 use crate::commands::support::{
     if_revision_arg, print_revision, require_document, require_update, revision_gate, revision_pin,
-    stale_hash_gate, template_completion,
+    stale_hash_gate, template_completion, untouched_minimal_guard,
 };
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
@@ -360,6 +360,7 @@ impl Command for RequestReview {
             revision_gate(session, args, "nothing was posted to Slack or uploaded")?;
         let slack = slack_client(session)?;
         let channel = resolve_channel(session, args)?;
+        untouched_minimal_guard(session, "request_review", "the request")?;
 
         // Validate first, so a bad token is reported as such rather than as a
         // confusing failure on the post.
@@ -948,8 +949,9 @@ mod tests {
         use super::*;
         use crate::commands::testkit::NoOscrc;
         use crate::commands::testkit::teregen::{
-            EchoDocument, document_put_body, minimal_document, mount_auth_success,
-            set_bare_report_wd, store_path, teregen_v2_client, write_oscrc,
+            EchoDocument, document_put_body, load_minimal_report, minimal_document,
+            mount_auth_success, set_bare_report_wd, store_path, teregen_v2_client,
+            untouched_minimal_refusal, write_oscrc,
         };
 
         const ID: &str = "SUSE:Maintenance:1:2";
@@ -1194,6 +1196,46 @@ mod tests {
             assert_eq!(session.metadata().base().slack_review, Some(marker()));
             slack.verify().await;
             teregen.verify().await;
+        }
+
+        /// A minimal report nobody wrote to is refused before Slack hears of
+        /// it: recording the marker would upload it. With a verdict written
+        /// locally the request is posted and recorded. Mutations caught: the
+        /// guard removed or placed after the post, or refusing every minimal
+        /// report.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn an_untouched_minimal_report_is_not_posted_or_uploaded() {
+            for touched in [false, true] {
+                let sent = u64::from(touched);
+                let (mut session, _buf, slack, teregen, _tmp) = world(sent, sent).await;
+                load_minimal_report(&mut session, |doc| {
+                    if touched {
+                        doc["verdict"] = "PASSED".into();
+                    }
+                });
+                let dir = tempfile::tempdir().unwrap();
+
+                let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+                let result = RequestReview
+                    .call(&mut session, &matches(&RequestReview, &[]))
+                    .await;
+
+                if touched {
+                    result.unwrap();
+                    assert_eq!(session.metadata().base().slack_review, Some(marker()));
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        untouched_minimal_refusal(ID, "request_review", "the request")
+                    );
+                    assert!(slack.received_requests().await.unwrap().is_empty());
+                    assert!(teregen.received_requests().await.unwrap().is_empty());
+                    assert_eq!(session.metadata().base().slack_review, None);
+                }
+                slack.verify().await;
+                teregen.verify().await;
+            }
         }
 
         /// `--if-revision` naming another document posts and uploads nothing;

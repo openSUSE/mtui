@@ -1030,6 +1030,78 @@ async fn sync_refuses_a_copy_it_cannot_read_whole() {
     assert!(sent_documents(&server).await.is_empty());
 }
 
+/// Sync leaves a minimal copy nobody uploaded to alone, and writes onto one
+/// that holds a verdict and onto a full report. A minimal copy that already
+/// holds the section has nothing to send. Mutations caught: the guard
+/// removed, one of its two conditions dropped, or run before the comparison.
+#[tokio::test]
+async fn sync_skips_a_minimal_copy_with_no_tester_content() {
+    let minimal: serde_json::Value =
+        serde_json::from_str(&mtui_types::fixtures::slfo_minimal()).unwrap();
+    let mut decided = minimal.clone();
+    decided["verdict"] = serde_json::json!("PASSED");
+    let mut held = minimal.clone();
+    held["statistics"] = serde_json::json!({"time": {"wall": {"total": 5}}});
+    let full: serde_json::Value = serde_json::from_str(mtui_types::fixtures::SLFO_GITEA).unwrap();
+    for (name, copy, want) in [
+        ("minimal", minimal, "skipped"),
+        ("held", held, "nothing to send"),
+        ("decided", decided, "stored"),
+        ("full", full, "stored"),
+    ] {
+        let server = MockServer::start().await;
+        let (_dir, store_file) = store_path();
+        mount_auth_success(&server).await;
+        let id = copy["id"].as_str().unwrap().to_owned();
+        Mock::given(method("GET"))
+            .and(path(format!("/reports/{id}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(copy.to_string())
+                    .insert_header("etag", "\"srv\""),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/reports/{id}")))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .set_body_string(copy.to_string())
+                    .insert_header("etag", "\"new\""),
+            )
+            .mount(&server)
+            .await;
+        let local = statistics(serde_json::json!({"time": {"wall": {"total": 5}}}));
+
+        let outcome = sync_statistics(&client(&server, store_file), &id, local).await;
+
+        let puts = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::PUT)
+            .count();
+        if want == "nothing to send" {
+            assert!(matches!(outcome, Ok(None)), "{name}: {outcome:?}");
+            assert_eq!(puts, 0, "{name}");
+        } else if want == "skipped" {
+            let err = outcome.unwrap_err();
+            assert!(matches!(err, SyncError::Minimal), "{name}: {err:?}");
+            assert_eq!(
+                err.to_string(),
+                "skipped: a minimal report with no tester content yet, which an upload stops \
+                 TeReGen replacing with the full report; the statistics go with the next \
+                 `commit` of this report, do not commit for them alone"
+            );
+            assert_eq!(puts, 0, "{name}");
+        } else {
+            assert!(outcome.unwrap().is_some(), "{name}");
+            assert_eq!(puts, 1, "{name}");
+        }
+    }
+}
+
 /// Sync stores nothing over a section that is JSON but not an object.
 /// Mutation caught: `onto`'s flag ignored, which PUTs the server's section
 /// back and reports it stored.
