@@ -1856,8 +1856,11 @@ mod tests {
     /// its config directory, which the parent owns and removes.
     const FORCED_EXIT_CHILD: &str = "MTUI_MCP_FORCED_EXIT_CHILD";
 
+    // Serial: until its exec, a forked child can keep a file lock that a test
+    // of these groups has released.
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(audit_rotation, osc_config_env)]
     fn a_forced_http_exit_ends_the_process_with_the_signal_status() {
         if let Some(dir) = std::env::var_os(FORCED_EXIT_CHILD) {
             return forced_http_exit_child(std::path::Path::new(&dir));

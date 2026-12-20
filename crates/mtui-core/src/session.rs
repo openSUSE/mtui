@@ -5703,18 +5703,24 @@ mod tests {
         drop(listeners);
     }
 
-    /// `n` distinct unused local addresses: bound together to learn free ports,
-    /// then released, so a connect is refused at once. The next `bind(0)` may
-    /// be handed a released port, so take these after the test's listeners.
+    /// `n` distinct local addresses that refuse a connect at once. `bind(0)`
+    /// never hands out a port this low, so no parallel test listens on one.
     fn closed_addrs(n: usize) -> Vec<String> {
-        let held: Vec<std::net::TcpListener> = (0..n)
-            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
-            .collect();
-        held.iter().map(listener_addr).collect()
+        (1..=n).map(|port| format!("127.0.0.1:{port}")).collect()
     }
 
     fn closed_addr() -> String {
         closed_addrs(1).remove(0)
+    }
+
+    #[test]
+    fn closed_addrs_refuse_and_are_never_handed_to_a_listener() {
+        for addr in closed_addrs(16) {
+            let dialled = std::net::TcpStream::connect(&addr).expect_err("nothing listens");
+            assert_eq!(dialled.kind(), std::io::ErrorKind::ConnectionRefused);
+            let addr: std::net::SocketAddr = addr.parse().expect("address");
+            assert!(addr.port() < 1024, "bind(0) can hand out {addr}");
+        }
     }
 
     /// A slot naming one address twice would let the backup walk skip a
@@ -6093,7 +6099,7 @@ mod tests {
 
         let (_refhosts_dir, mut s, arbiter, owner, rrid) = pool_session(1, 0);
         let backup = "h3.example.com";
-        let (dead_a, dead_b) = (closed_addr(), closed_addr());
+        let [dead_a, dead_b] = closed_addrs(2).try_into().expect("two");
         s.inject_mock_connection(backup, product_host(backup, "SLES", "15", "6", false));
         wire_pool(
             &mut s,
@@ -6132,7 +6138,7 @@ mod tests {
 
         let (_refhosts_dir, mut s, arbiter, owner, rrid) = pool_session(1, 0);
         let (shared, spare) = ("h3.example.com", "h4.example.com");
-        let (dead_a, dead_b) = (closed_addr(), closed_addr());
+        let [dead_a, dead_b] = closed_addrs(2).try_into().expect("two");
         s.inject_mock_connection(shared, product_host(shared, "SLES", "15", "6", false));
         s.inject_mock_connection(spare, product_host(spare, "SLES", "15", "6", false));
         wire_pool(
