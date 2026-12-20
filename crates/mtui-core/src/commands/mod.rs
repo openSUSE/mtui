@@ -2385,11 +2385,13 @@ mod session_level_scope_guard {
 
     /// Each flag that parses alone with a dummy value takes `--all-templates` or is a declared pin.
     /// Kills a refusal hand-rolled in `invocation_scope`, and pins the list of pins.
+    /// A pin refuses `--all-templates=false` only where it refuses every selector.
     #[test]
     fn all_templates_is_refused_only_where_a_pin_declares_it() {
-        use crate::command::{accepts_all_templates, resolved_scope};
+        use crate::command::{OneTemplate, accepts_all_templates, resolved_scope};
         let registry = register_all();
         let mut pinned = Vec::new();
+        let mut refuses_false = Vec::new();
         for name in registry.names() {
             let command = registry.get(name).expect("registered");
             if !crate::command::takes_all_templates(command.as_ref()) {
@@ -2425,11 +2427,28 @@ mod session_level_scope_guard {
                     offered,
                     "{name} {argv:?}"
                 );
+                if let Some(pin) = command.one_template(&alone) {
+                    argv[0] = "--all-templates=false".to_owned();
+                    let off = parser
+                        .clone()
+                        .try_get_matches_from(&argv)
+                        .expect("parses with --all-templates=false");
+                    let own = matches!(pin, OneTemplate::Own(_));
+                    assert_eq!(
+                        resolved_scope(command.as_ref(), &off, false).ok(),
+                        (!own).then_some(Scope::Explicit),
+                        "{name} {argv:?}"
+                    );
+                    if own {
+                        refuses_false.push((name, arg.map(|a| a.get_id().as_str().to_owned())));
+                    }
+                }
                 if !offered {
                     pinned.push((name, arg.map(|a| a.get_id().as_str().to_owned())));
                 }
             }
         }
+        assert_eq!(refuses_false, [("checkers", Some("rrid".to_owned()))]);
         pinned.retain(|(name, arg)| *name != "report_artifact_put" || arg.is_none());
         pinned.sort();
         let expected = [

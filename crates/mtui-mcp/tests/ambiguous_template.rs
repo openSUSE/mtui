@@ -76,10 +76,25 @@ async fn the_refusal_offers_only_what_the_call_accepts() {
         ("commit", argv(&[]), &offered),
         ("check_hosts", argv(&["--all-templates=false"]), &offered),
         ("check_hosts", argv(&["--json"]), &named),
+        (
+            "check_hosts",
+            argv(&["--json", "--all-templates=false"]),
+            &named,
+        ),
         ("show_log", argv(&["--timing"]), &named),
+        (
+            "show_log",
+            argv(&["--timing", "--all-templates=false"]),
+            &named,
+        ),
         ("list_metadata", argv(&["--json"]), &named),
         ("report_check", argv(&["--json"]), &named),
         ("show_update_repos", argv(&["--check", "--json"]), &named),
+        (
+            "show_update_repos",
+            argv(&["--check", "--json", "--all-templates=false"]),
+            &named,
+        ),
         (
             "report_artifact_put",
             argv(&["probe.c", "--content", "x"]),

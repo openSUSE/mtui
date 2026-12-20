@@ -56,7 +56,8 @@ pub enum CommandError {
         command: &'static str,
         /// The loaded RRIDs, in registry order.
         loaded: Vec<String>,
-        /// Whether the invocation accepts `--all-templates`, so the text offers it.
+        /// Whether the invocation accepts `--all-templates` (`all_templates` over MCP), so the
+        /// text offers it.
         all_templates: bool,
     },
 
