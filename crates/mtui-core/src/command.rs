@@ -69,8 +69,8 @@ pub(crate) fn takes_all_templates<C: Command + ?Sized>(command: &C) -> bool {
 pub enum OneTemplate {
     /// The command, whatever its arguments, and what it does.
     Command(&'static str),
-    /// The argument with this id, which reports one template.
-    Arg(&'static str),
+    /// The argument with this id, and what it does.
+    Arg(&'static str, &'static str),
     /// The argument with this id, which names its own update: `-T` is refused too.
     Own(&'static str),
 }
@@ -94,8 +94,8 @@ impl OneTemplate {
                 });
             }
             Self::Command(does) => (command.to_owned(), does),
-            Self::Arg(id) if repl => (format!("--{id}"), "reports one template"),
-            Self::Arg(id) => (id.to_owned(), "reports one template"),
+            Self::Arg(id, does) if repl => (format!("--{}", id.replace('_', "-")), does),
+            Self::Arg(id, does) => (id.to_owned(), does),
         };
         (all == Some(true)).then(|| {
             if repl {

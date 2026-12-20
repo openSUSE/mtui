@@ -2769,6 +2769,43 @@ mod tests {
         assert_eq!(session.job_list().len(), 2, "one job per template");
     }
 
+    /// Kills a background `request_review` minting a job that fails on its revision pin.
+    #[tokio::test]
+    async fn a_background_request_review_with_a_revision_is_refused_before_any_job() {
+        let session = McpSession::new(test_config());
+        seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
+        add_second_template(&session).await;
+        let server = McpServer::new(Arc::new(register_all()), session.clone());
+
+        for (all, expected) in [
+            (
+                Some(true),
+                "command failed (exit_code=1): not started: if_revision names one template's \
+                 document; drop all_templates and pick one with template=<RRID>",
+            ),
+            (
+                Some(false),
+                "command failed (exit_code=1): not started: several templates are loaded and \
+                 `request_review` acts on one template; pass template=<RRID>",
+            ),
+            (
+                None,
+                "command failed (exit_code=1): not started: several templates are loaded and \
+                 `request_review` acts on one template; pass template=<RRID>",
+            ),
+        ] {
+            let mut kwargs = json!({"background": true, "if_revision": "r000000000000"});
+            if let Some(all) = all {
+                kwargs["all_templates"] = json!(all);
+            }
+            let response = audited_call(&server, "request_review", kwargs)
+                .await
+                .expect("a refusal is a result");
+            assert_eq!(response_text(&response), expected, "{all:?}");
+        }
+        assert!(session.job_list().is_empty(), "no job minted");
+    }
+
     /// A `session busy` refusal times a holding job from when it took the
     /// gate. Kills timing it from when its request was filed.
     #[tokio::test(start_paused = true)]

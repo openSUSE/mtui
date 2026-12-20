@@ -69,6 +69,9 @@ async fn the_refusal_offers_only_what_the_call_accepts() {
     let registry: Registry = register_all();
     let named = format!("{}; pass template=<RRID>", expected_stem());
     let offered = format!("{named}, or all_templates=true to run it on all 2");
+    let pinned = "if_revision names one template's document; drop all_templates and pick one \
+                  with template=<RRID>"
+        .to_owned();
     let argv = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
 
     for (name, args, expected) in [
@@ -101,6 +104,45 @@ async fn the_refusal_offers_only_what_the_call_accepts() {
             &named,
         ),
         ("regenerate", argv(&[]), &named),
+        ("commit", argv(&["--if-revision", "r0"]), &named),
+        ("approve", argv(&["--if-revision", "r0"]), &named),
+        (
+            "reject",
+            argv(&["-r", "regression", "--if-revision", "r0"]),
+            &named,
+        ),
+        ("request_review", argv(&["--if-revision", "r0"]), &named),
+        ("export", argv(&["--if-revision", "r0"]), &named),
+        (
+            "export",
+            argv(&["--if-revision", "r0", "--all-templates=false"]),
+            &named,
+        ),
+        (
+            "commit",
+            argv(&["--if-revision", "r0", "--all-templates"]),
+            &pinned,
+        ),
+        (
+            "approve",
+            argv(&["--if-revision", "r0", "--all-templates"]),
+            &pinned,
+        ),
+        (
+            "reject",
+            argv(&["-r", "regression", "--if-revision", "r0", "--all-templates"]),
+            &pinned,
+        ),
+        (
+            "request_review",
+            argv(&["--if-revision", "r0", "--all-templates"]),
+            &pinned,
+        ),
+        (
+            "export",
+            argv(&["--if-revision", "r0", "--all-templates"]),
+            &pinned,
+        ),
     ] {
         let err = session
             .run_command(&registry, name, &args)

@@ -378,35 +378,17 @@ pub(crate) fn require_update(
 }
 
 /// The pin of a `--json` that prints one document.
-pub(crate) const JSON_PIN: OneTemplate = OneTemplate::Arg("json");
+pub(crate) const JSON_PIN: OneTemplate = OneTemplate::Arg("json", "reports one template");
 
 /// [`JSON_PIN`] when `--json` is given, for [`Command::one_template`].
 pub(crate) fn json_pin(args: &ArgMatches) -> Option<OneTemplate> {
     args.get_flag("json").then_some(JSON_PIN)
 }
 
-/// The scope of a command given `--if-revision`: a revision names one
-/// template's document, so it never fans out, `--all-templates` is refused
-/// and, with several templates loaded, `-T` picks one.
-///
-/// # Errors
-///
-/// [`CommandError::Other`] for `--if-revision` with `--all-templates`.
-pub(crate) fn single_revision_scope(
-    args: &ArgMatches,
-    scope: crate::command::Scope,
-) -> Result<crate::command::Scope, CommandError> {
-    if args.get_one::<String>("if_revision").is_none() {
-        return Ok(scope);
-    }
-    if args.try_get_one::<bool>("all_templates").ok().flatten() == Some(&true) {
-        return Err(CommandError::Other(
-            "--if-revision names one template's document; drop --all-templates and pick \
-             one with -T"
-                .to_owned(),
-        ));
-    }
-    Ok(crate::command::Scope::Explicit)
+/// The pin of `--if-revision` when given, for [`Command::one_template`].
+pub(crate) fn revision_pin(args: &ArgMatches) -> Option<OneTemplate> {
+    args.get_one::<String>("if_revision")
+        .map(|_| OneTemplate::Arg("if_revision", "names one template's document"))
 }
 
 /// Guards a command body that reads or writes the report document.
@@ -1542,10 +1524,10 @@ mod tests {
 
     /// A revision names one template's document, so `--if-revision` never
     /// fans out in any command that takes it. Mutation caught: a command's
-    /// scope override dropped.
+    /// pin dropped.
     #[test]
     fn if_revision_acts_on_one_template() {
-        use crate::command::Scope;
+        use crate::command::{Scope, resolved_scope};
         use crate::commands::apicall::Reject;
         use crate::commands::approve::Approve;
         use crate::commands::commit::Commit;
@@ -1561,18 +1543,24 @@ mod tests {
         ];
         for (command, base) in commands {
             let name = command.name();
-            let scope = |extra: &[&str]| {
+            let scope_on = |extra: &[&str], repl: bool| {
                 let args = crate::engine::command_parser(command)
                     .try_get_matches_from([base, extra].concat())
                     .expect(name);
-                command.invocation_scope(&args)
+                resolved_scope(command, &args, repl)
             };
+            let scope = |extra: &[&str]| scope_on(extra, true);
+            let refused = ["--if-revision", "r000000000000", "--all-templates"];
             assert_eq!(
-                scope(&["--if-revision", "r000000000000", "--all-templates"])
-                    .expect_err(name)
-                    .to_string(),
+                scope_on(&refused, true).expect_err(name).to_string(),
                 "--if-revision names one template's document; drop --all-templates and pick \
                  one with -T",
+                "{name}"
+            );
+            assert_eq!(
+                scope_on(&refused, false).expect_err(name).to_string(),
+                "if_revision names one template's document; drop all_templates and pick one \
+                 with template=<RRID>",
                 "{name}"
             );
             assert_eq!(

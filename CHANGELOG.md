@@ -913,8 +913,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   is not schema drift, so writes work against either server. Releases before
   this one refuse every write once TeReGen serves the new schema.
 - `commit --if-revision REVISION` is refused with `--all-templates`, also
-  with one template loaded: a revision names one template's document. Drop
-  `--all-templates` and pick the template with `-T` (`template` over MCP).
+  with one template loaded: `--if-revision names one template's document;
+  drop --all-templates and pick one with -T`, and over MCP `if_revision names
+  one template's document; drop all_templates and pick one with
+  template=<RRID>`.
 - MCP: an exclusive call (`unload`, a full reload, `regenerate`, the setters,
   a fan-out) waiting for the session no longer has later calls overtake it:
   a call that arrives while one waits, a background job included, waits for
@@ -1496,20 +1498,26 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   that declares it. `all_templates` is no longer offered to
   `report_artifact_put`, to `check_hosts`, `list_metadata`, `report_check`
   or `show_update_repos` with `json=true`, or to `show_log` with
-  `timing=true`, which act on one template. With `all_templates=true` those
-  arguments are refused with `json reports one template; drop all_templates
-  and pick one with template=<RRID>` (`timing reports …`). In the REPL the
-  same refusals now share one form: `--json reports one template; drop
-  --all-templates and pick one with -T`, `--timing reports one template; …`
-  and `report_artifact_put attaches to one report; …`. `checkers` given
+  `timing=true`, which act on one template; nor is it offered to `commit`,
+  `approve`, `reject`, `request_review` or `export` with `if_revision`. With
+  `all_templates=true` those arguments are refused with `json reports one
+  template; drop all_templates and pick one with template=<RRID>` (`timing
+  reports …`, `if_revision names one template's document; …`). In the REPL
+  the same refusals of `--json`, `--timing` and `report_artifact_put` now
+  share one form, which `--if-revision` already had: `--json reports one
+  template; drop --all-templates and pick one with -T`, `--timing reports
+  one template; …` and `report_artifact_put attaches to one report; …`.
+  `checkers` given
   `rrid` with `template` or `all_templates` answers `rrid names its own
   update; it takes no template or all_templates` over MCP. A background
   `regenerate` with several templates loaded and neither `template` nor
   `rrid`, or naming a `template` that is not loaded, is refused with `not
   started: …` and no job id; so is a background `check_hosts` with
-  `json=true` and `all_templates=true`. **MCP schema note:** `regenerate`'s
-  `rrid` description no longer says it defaults to the loaded template
-  whatever is loaded: with several loaded, `template` must name it (#1146).
+  `json=true` and `all_templates=true`, and a background `request_review`
+  with `if_revision` and `all_templates=true`. **MCP schema note:**
+  `regenerate`'s `rrid` description no longer says it defaults to the loaded
+  template whatever is loaded: with several loaded, `template` must name it
+  (#1146).
 - A host's product name and version are shown as one clean line in `update`,
   `prepare` and `downgrade` errors, in `set_repo`'s per-host result and in the
   reason a connected host is unusable: a line break or terminal escape in the

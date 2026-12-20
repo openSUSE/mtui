@@ -2452,11 +2452,15 @@ mod session_level_scope_guard {
         pinned.retain(|(name, arg)| *name != "report_artifact_put" || arg.is_none());
         pinned.sort();
         let expected = [
+            ("approve", Some("if_revision")),
             ("check_hosts", Some("json")),
             ("checkers", Some("rrid")),
+            ("commit", Some("if_revision")),
+            ("export", Some("if_revision")),
             ("list_metadata", Some("json")),
             ("report_artifact_put", None),
             ("report_check", Some("json")),
+            ("request_review", Some("if_revision")),
             ("show_log", Some("timing")),
         ]
         .map(|(name, arg)| (name, arg.map(str::to_owned)));
