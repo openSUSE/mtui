@@ -19,7 +19,7 @@ use mtui_types::report_document::{
     DocumentError, ReportDocument, Unmodelled, UploadBody, parse_and_log_dropped_keys,
     statistics::Section,
 };
-use mtui_types::sanitize::{sanitize_external, sanitize_log};
+use mtui_types::sanitize::{one_line, sanitize_external, sanitize_log};
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, RANGE};
 use serde::Deserialize;
@@ -953,7 +953,7 @@ fn invalid_pointers(bytes: &[u8]) -> (Vec<String>, usize) {
 /// One 422 pointer as a single printable line of at most [`MAX_POINTER_LEN`]
 /// kept characters, marked where cut.
 fn clean_pointer(pointer: &str) -> String {
-    sanitize_external(pointer, Some(MAX_POINTER_LEN)).replace(['\n', '\t'], " ")
+    one_line(pointer, Some(MAX_POINTER_LEN))
 }
 
 /// The pointers of [`TeregenV2WriteError::Invalid`], each quoted so a comma or

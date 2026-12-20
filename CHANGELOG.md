@@ -14,6 +14,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `statistics` section as `commit` would send it now:
   `report_statistics_write`'s parts laid over what mtui measured, laid over
   TeReGen's copy, or null when mtui has nothing to add and read nothing.
+  A `harness`, a `model` name or a `by_tool` item (its counts too) of
+  TeReGen's holding a character `report_statistics_write` drops a text for
+  is not shown.
   `served` is whether TeReGen's schema was confirmed to serve the section;
   when it was not, `statistics` is what mtui read of TeReGen's copy alone
   and `not_served` says so. **MCP schema note:** a new read-only tool, in
@@ -77,8 +80,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `statistics` section into this session's copy for a loaded template, part
   by part over TeReGen's, dropping and naming each part the schema refuses
   or mtui cannot read (a `null` included), each key mtui does not model,
-  alone and at its own pointer, and each text holding a C0 control other
-  than tab, newline and carriage return, and is refused while TeReGen's
+  alone and at its own pointer, and each text holding a control character
+  other than tab, newline and carriage return, an invisible format character
+  (a bidi control or a zero-width character, say) or a line or paragraph
+  separator (U+2028, U+2029; with a `by_tool` name goes its item), and is
+  refused while TeReGen's
   schema is not confirmed to serve the section; mtui adds
   `waits.session_busy` and per-host `host_time` (prepare counted as install,
   downgrade as cleanup);
@@ -132,7 +138,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   does not model, naming its pointer and the reason: a negative duration,
   say, or a round numbered 0. A part the report schema accepts can be among
   them: a list holding a count written as a float (`2.0`) or too large
-  (`1e30`), or a `harness` holding an escape character. A section that is
+  (`1e30`), or a `harness` holding a character `report_statistics_write`
+  drops a text for. A section that is
   not JSON mtui can read is one warning. `commit` sends such a part back as
   it came, unless a part the client wrote or mtui measured replaces it. A
   key mtui does not model is not malformed: it gets no line at any depth,

@@ -564,6 +564,36 @@ async fn invalid_document_surfaces_pointers_in_order() {
     assert_eq!(omitted, 0);
 }
 
+/// A pointer is one line wherever it is printed. Mutation caught: U+2028 and
+/// U+2029 kept in a pointer.
+#[tokio::test]
+async fn invalid_document_pointer_is_one_line() {
+    let server = MockServer::start().await;
+    let (_dir, store_file) = store_path();
+    mount_auth_success(&server).await;
+    Mock::given(method("PUT"))
+        .and(path(format!("/reports/{RRID}")))
+        .respond_with(ResponseTemplate::new(422).set_body_json(serde_json::json!({
+            "error": "invalid document",
+            "pointers": ["/statistics/time/by_phase/a\u{2028}b\u{2029}c\nd\te"],
+        })))
+        .mount(&server)
+        .await;
+
+    let err = client(&server, store_file)
+        .upload_document(
+            RRID,
+            &minimal_document(RRID),
+            &Precondition::Match("\"x\"".to_owned()),
+        )
+        .await
+        .unwrap_err();
+    let TeregenV2WriteError::Invalid { pointers, .. } = err else {
+        panic!("expected Invalid, got {err:?}");
+    };
+    assert_eq!(pointers, ["/statistics/time/by_phase/a b c d e"]);
+}
+
 /// The rendered list stays within the 2048-byte cap every TeReGen detail has,
 /// with each pointer cut and the rest counted. Mutation caught: dropping the
 /// list budget.

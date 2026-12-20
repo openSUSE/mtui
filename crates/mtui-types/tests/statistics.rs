@@ -748,12 +748,102 @@ fn read_names_values_the_schema_accepts() {
             Dropped {
                 pointer: "/statistics/tokens/harness".to_owned(),
                 kind: DroppedKind::Refused,
-                reason: "holds a C0 control character (U+0000–U+001F) other than tab, newline \
-                         and carriage return"
-                    .to_owned(),
+                reason: TEXT_REFUSAL.to_owned(),
             },
         ]
     );
+}
+
+/// Each free text is refused for DEL, the C1 block, a character of each range
+/// `is_invisible_format` names and either separator, and kept with tab,
+/// newline, carriage return and the visible characters next to the refused
+/// ranges. Mutations caught: only C0 controls, DEL and U+009B refused, only
+/// U+200B and U+202E of the format characters refused, either separator let
+/// through, and tab, newline or carriage return refused.
+#[test]
+fn read_drops_text_holding_a_control_or_an_invisible_format_character() {
+    let tokens = |text: &str| {
+        Statistics::read(json!({"tokens": {
+            "harness": text,
+            "model": [text],
+            "by_tool": [{"tool": text}],
+        }}))
+    };
+    let refused = |pointer: &str| Dropped {
+        pointer: pointer.to_owned(),
+        kind: DroppedKind::Refused,
+        reason: TEXT_REFUSAL.to_owned(),
+    };
+    let all_dropped = [
+        refused("/statistics/tokens/model/0"),
+        Dropped {
+            reason: "an empty model list".to_owned(),
+            ..refused("/statistics/tokens/model")
+        },
+        refused("/statistics/tokens/harness"),
+        refused("/statistics/tokens/by_tool/0"),
+    ];
+    let bad = [
+        // DEL, then the ends and middle of C1 (U+0085 is NEL).
+        '\u{7f}',
+        '\u{80}',
+        '\u{85}',
+        '\u{90}',
+        '\u{9b}',
+        '\u{9d}',
+        '\u{9f}',
+        // Each range of `is_invisible_format`, both ends and inside the wide ones.
+        '\u{ad}',
+        '\u{61c}',
+        '\u{180e}',
+        '\u{200b}',
+        '\u{200d}',
+        '\u{200f}',
+        '\u{202a}',
+        '\u{202e}',
+        '\u{2060}',
+        '\u{2066}',
+        '\u{2067}',
+        '\u{2069}',
+        '\u{206f}',
+        '\u{feff}',
+        '\u{fff9}',
+        '\u{fffb}',
+        '\u{13430}',
+        '\u{1343f}',
+        '\u{1bca0}',
+        '\u{1bca3}',
+        '\u{1d173}',
+        '\u{1d17a}',
+        '\u{e0000}',
+        '\u{e0001}',
+        '\u{e0020}',
+        '\u{e007f}',
+        '\u{2028}',
+        '\u{2029}',
+    ];
+    let kept: Vec<String> = bad
+        .into_iter()
+        .filter(|bad| {
+            let (read, dropped) = tokens(&format!("a{bad}b"));
+            serde_json::to_value(&read).unwrap() != json!({"tokens": {"by_tool": []}})
+                || dropped != all_dropped
+        })
+        .map(|bad| format!("U+{:04X}", u32::from(bad)))
+        .collect();
+    assert_eq!(kept, [""; 0], "not refused in all three texts");
+    for kept in ["a\tb\nc\rd", "~\u{a0}\u{2027}\u{202f}é"] {
+        let (read, dropped) = tokens(kept);
+        assert_eq!(
+            serde_json::to_value(&read).unwrap(),
+            json!({"tokens": {
+                "harness": kept,
+                "model": [kept],
+                "by_tool": [{"tool": kept}],
+            }})
+        );
+        assert_eq!(dropped, []);
+    }
 }
 
 /// An upload writes into the section as it came, so a key the model lacks
@@ -803,17 +893,19 @@ fn read_names_each_null_and_keeps_no_part_of_nulls_alone() {
     );
 }
 
-/// A C0 control other than tab, newline and carriage return is refused in the
-/// free-text fields, as in the document's own text; DEL is not C0 and is kept.
-/// Mutation caught: the control check removed from the text fit, which keeps
-/// every string below.
+/// The reason `fit` gives for a text it drops for a character.
+const TEXT_REFUSAL: &str = "holds a control character other than tab, newline and carriage \
+                            return, an invisible format character, or a line or paragraph separator";
+
+/// Mutation caught: the character check removed from the text fit, which
+/// keeps every string below.
 #[test]
 fn read_drops_text_holding_a_control_character() {
     let (one, dropped_one) = Statistics::read(json!({
         "tokens": {
             "harness": "a\u{1b}[31mb",
             "model": "m\u{7}",
-            "by_tool": [{"tool": "ok\tname"}, {"tool": "x\u{0}y"}, {"tool": "del\u{7f}"}],
+            "by_tool": [{"tool": "ok\tname"}, {"tool": "x\u{0}y"}],
         },
     }));
     let (many, dropped_many) = Statistics::read(json!({
@@ -832,10 +924,9 @@ fn read_drops_text_holding_a_control_character() {
         .flatten()
         .map(|t| t.tool.as_str())
         .collect();
-    assert_eq!(tools, ["ok\tname", "del\u{7f}"]);
+    assert_eq!(tools, ["ok\tname"]);
     assert!(
-        dropped_one.iter().all(|d| d.reason
-            == "holds a C0 control character (U+0000–U+001F) other than tab, newline and carriage return"),
+        dropped_one.iter().all(|d| d.reason == TEXT_REFUSAL),
         "{dropped_one:?}"
     );
     assert_eq!(

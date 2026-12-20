@@ -29,6 +29,7 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
 use super::escape_token;
+use crate::sanitize::is_invisible_format;
 
 /// The `$defs` the `statistics` section brings beside `/properties/statistics`.
 pub const STATISTICS_DEFS: [&str; 6] = [
@@ -245,6 +246,12 @@ pub fn is_valid_host(host: &str) -> bool {
         && host
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Whether `c` is a control a terminal acts on, an invisible format character or a separator.
+fn is_refused_in_text(c: char) -> bool {
+    !matches!(c, '\t' | '\n' | '\r')
+        && (c.is_control() || is_invisible_format(c) || matches!(c, '\u{2028}' | '\u{2029}'))
 }
 
 /// The `statistics` member an upload writes.
@@ -795,11 +802,11 @@ impl Fitter {
         if text.chars().count() > CAP {
             self.drop(at, "longer than 256 characters");
             None
-        } else if text.chars().any(super::control::is_refused) {
+        } else if text.chars().any(is_refused_in_text) {
             self.drop(
                 at,
-                "holds a C0 control character (U+0000–U+001F) other than tab, newline and \
-                 carriage return",
+                "holds a control character other than tab, newline and carriage return, an \
+                 invisible format character, or a line or paragraph separator",
             );
             None
         } else {
