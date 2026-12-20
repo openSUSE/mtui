@@ -1099,6 +1099,8 @@ mod tests {
             SystemProduct::new("SLES\u{200b}", "15-SP5", "x86_64"),
             SystemProduct::new("SLES", "15\u{200b}-SP5", "x86_64"),
             SystemProduct::new("SLES", "15-SP5", "x86_64\u{200b}"),
+            SystemProduct::new("SLES", "\u{200b}", ""),
+            SystemProduct::new("SLES", "", "\u{200b}"),
         ] {
             let products = BTreeSet::from([host]);
             assert_eq!(
