@@ -614,7 +614,7 @@ fn open_review_lines(
             OpenReview::Group(g) if mine.is_some_and(|m| m.contains(g)) => {
                 format!(
                     " (yours: assign -g {}, then approve again)",
-                    one_line(g, Some(60))
+                    one_line(g, None)
                 )
             }
             _ => String::new(),
@@ -4983,6 +4983,19 @@ mod tests {
                 "{lines:?}"
             );
             assert!(!lines[1].contains('\n'), "{lines:?}");
+        }
+
+        /// A shortened name would make the suggested command fail.
+        #[test]
+        fn the_suggested_assign_command_names_the_whole_group() {
+            let rrid = mtui_types::RequestReviewID::parse(ID).unwrap();
+            let long = format!("qam-{}", "x".repeat(200));
+            let mine: BTreeSet<String> = [long.clone()].into();
+            let lines = open_review_lines(&rrid, &[OpenReview::Group(long.clone())], Some(&mine));
+            assert!(
+                lines[1].ends_with(&format!("(yours: assign -g {long}, then approve again)")),
+                "{lines:?}"
+            );
         }
 
         fn after(reviews: &str) -> Mock {

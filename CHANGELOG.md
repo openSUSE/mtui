@@ -440,7 +440,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   of yours still open reads `still open: review by group <group> (yours:
   assign -g <group>, then approve again)`, and the `approve -g` refusal
   names that route: one approval covers every group review assigned to
-  you. Gitea is unchanged. **MCP schema note:** `assign` gains
+  you. The group in the suggested command, and the groups a partly failed
+  `assign` says to run it again for, are named whole however long they are
+  (#1229). Gitea is unchanged. **MCP schema note:** `assign` gains
   `all_groups`.
 
 - `report_check` warns `leftover-mark-after-prepare` when a quoted
