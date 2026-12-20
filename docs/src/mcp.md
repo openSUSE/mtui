@@ -1324,7 +1324,8 @@ and nothing is written there.
   with `add` still fails with `set_repo added no repository to any selected
   host (<hosts>)`, now followed by the reason in brackets; with `remove` it
   succeeds as before, and a host's line reads `this update has no repository
-  to remove` where it read `ok`. A call that
+  to remove` where it read `ok`. With no host to run on, both fail with
+  `No refhosts defined`, followed by the reason in brackets. A call that
   fans out over several templates skips a minimal template that has no host
   like any other host-less one, and its reply does not give the reason.
 - TeReGen replaces a minimal report with the full one once a product

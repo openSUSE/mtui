@@ -1020,6 +1020,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `set_repo added no repository to any selected host (<hosts>)` failure, and
   `-R`, which still refreshes and succeeds, prints `<host>: this update has
   no repository to remove` where it printed `<host>: ok`. Over MCP too.
+- `set_repo -A` and `-R` on a minimal report with no host to run on append the
+  reason in brackets to their `No refhosts defined` error, unless the call
+  fans out over several templates, which skips one without a host. Over MCP
+  too.
 - mtui ships TeReGen's report schema that allows a report with nothing to
   install: `install.no_targets` (a reason and the product repositories
   searched) beside empty `install.targets` and `update.products`. Such a
