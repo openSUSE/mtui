@@ -414,6 +414,43 @@ mod tests {
         assert_eq!(infer(&req), HashSet::new());
     }
 
+    /// Names are compared as read: the group a reopen assigns or gives back,
+    /// the group told from an automation group, and the login of an approval
+    /// OBS served no event for.
+    #[test]
+    fn names_that_only_print_alike_are_kept_apart() {
+        let sle = "qam-\u{200b}sle";
+        let auto = "qam-\u{200b}auto";
+        let accepted = |group| group_review(group, "accepted", &[("alice", T_REASSIGN, ACCEPT)]);
+        let reassigned = [
+            group_review(sle, "accepted", &[("alice", T_REASSIGN, REOPEN)]),
+            user_review("alice", "new", &[("alice", T_PRIOR_ASSIGN, ASSIGN)]),
+        ];
+        let given_back = [group_review(
+            sle,
+            "new",
+            &[
+                ("alice", T_PRIOR_ASSIGN, ACCEPT),
+                ("alice", T_REASSIGN, REOPEN),
+            ],
+        )];
+        let approved_by_another = [
+            accepted("qam-sle"),
+            user_review("al\u{200b}ice", "accepted", &[]),
+        ];
+        for (reviews, held) in [
+            (&reassigned[..], Some(sle)),
+            (&given_back, None),
+            (&[accepted("\u{200b}qam-sle")], None),
+            (&[accepted(auto)], Some(auto)),
+            (&approved_by_another, Some("qam-sle")),
+        ] {
+            let req = parse_request(&request(reviews)).unwrap();
+            let expected: HashSet<_> = held.map(|g| assignment("alice", g)).into_iter().collect();
+            assert_eq!(infer(&req), expected, "{reviews:?}");
+        }
+    }
+
     #[test]
     fn assignments_for_user_filters() {
         let req = parse_request(&request(&[
