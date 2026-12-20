@@ -16,11 +16,11 @@ use serde_json::Value;
 
 use crate::command::{Command, Scope};
 use crate::commands::apicall::{teregen_client, teregen_failure};
-use crate::commands::support::{session_http, unless_cancelled};
+use crate::commands::support::{one_line, one_line_or_mark, session_http, unless_cancelled};
 #[cfg(test)]
 use crate::display::TRUNCATION_MARK;
-use crate::display::sanitize_external;
 use crate::error::{CommandError, CommandResult};
+use crate::review::TEXT_LIMIT;
 use crate::session::Session;
 
 use super::row_budget::{add_window_args, crush, json_envelope, window};
@@ -956,8 +956,7 @@ static FIELDS: &[FieldSpec] = &[
             o.get("assignee")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("unassigned")
-                .to_owned()
+                .map_or_else(|| "unassigned".to_owned(), server_text)
         },
     },
     FieldSpec {
@@ -1096,11 +1095,16 @@ fn available_field_names() -> String {
         .join(", ")
 }
 
+/// Text of a queue row as one clean line, cut where the live cells are.
+fn server_text(text: &str) -> String {
+    one_line_or_mark(text, TEXT_LIMIT)
+}
+
 /// A scalar row key as display text: missing/null → `-`.
 fn scalar_field(obj: &serde_json::Map<String, Value>, key: &str) -> String {
     match obj.get(key) {
         None | Some(Value::Null) => "-".to_owned(),
-        Some(v) => json_scalar(v),
+        Some(v) => server_text(&json_scalar(v)),
     }
 }
 
@@ -1110,10 +1114,11 @@ fn string_list_field(obj: &serde_json::Map<String, Value>, key: &str) -> String 
     let Some(arr) = obj.get(key).and_then(Value::as_array) else {
         return "-".to_owned();
     };
-    let parts: Vec<&str> = arr
+    let parts: Vec<String> = arr
         .iter()
         .filter_map(Value::as_str)
         .filter(|s| !s.is_empty())
+        .map(server_text)
         .collect();
     if parts.is_empty() {
         "-".to_owned()
@@ -1159,11 +1164,12 @@ fn extract_assigned_roles(obj: &serde_json::Map<String, Value>) -> String {
     };
     let mut parts = Vec::new();
     for (group, entries) in map {
+        let group = server_text(group);
         for entry in entries.as_array().into_iter().flatten() {
-            let user = entry.get("user").and_then(Value::as_str).unwrap_or("?");
+            let user = server_text(entry.get("user").and_then(Value::as_str).unwrap_or("?"));
             match entry.get("state").and_then(Value::as_str) {
                 Some("assigned") | None => parts.push(format!("{group}:{user}")),
-                Some(state) => parts.push(format!("{group}:{user}({state})")),
+                Some(state) => parts.push(format!("{group}:{user}({})", server_text(state))),
             }
         }
     }
@@ -1195,10 +1201,11 @@ fn extract_unassigned_roles(obj: &serde_json::Map<String, Value>) -> String {
         .filter(|(_, entries)| entries.as_array().is_some_and(|a| !a.is_empty()))
         .map(|(group, _)| group.as_str())
         .collect();
-    let open: Vec<&str> = groups
+    let open: Vec<String> = groups
         .iter()
         .filter_map(Value::as_str)
         .filter(|g| !assigned.contains(g))
+        .map(server_text)
         .collect();
     if open.is_empty() {
         "-".to_owned()
@@ -1211,7 +1218,7 @@ fn extract_unassigned_roles(obj: &serde_json::Map<String, Value>) -> String {
 /// requested field, in the order requested.
 fn render_fields(u: &Value, specs: &[&'static FieldSpec]) -> String {
     let Some(obj) = u.as_object() else {
-        return format!("  {u}");
+        return format!("  {}", server_text(&u.to_string()));
     };
     specs
         .iter()
@@ -1226,10 +1233,10 @@ fn render_fields(u: &Value, specs: &[&'static FieldSpec]) -> String {
 /// an unreadable comments document) renders `unavailable`; a missing key (an
 /// id-less row) renders `-` like the TeReGen-backed lists, as does an empty
 /// array (looked, found nothing). Every element goes through
-/// [`sanitize_external`]: package names and issue refs are OBS text like
+/// [`one_line`]: package names and issue refs are OBS text like
 /// comments, and a raw ESC/C1 in either would reach the REPL as a live
 /// terminal sequence. Kept separate from [`string_list_field`] so TeReGen
-/// nulls keep their dash and TeReGen text keeps its verbatim rendering.
+/// nulls keep their dash.
 fn obs_string_list_field(obj: &serde_json::Map<String, Value>, key: &str) -> String {
     if obj.get(key).is_some_and(Value::is_null) {
         return "n/a".to_owned();
@@ -1243,8 +1250,8 @@ fn obs_string_list_field(obj: &serde_json::Map<String, Value>, key: &str) -> Str
     let parts: Vec<String> = arr
         .iter()
         .filter_map(Value::as_str)
-        .map(|s| sanitize_external(s, Some(OBS_COMMENT_LIMIT)))
-        .filter(|s| !s.is_empty())
+        .filter(|s| !one_line(s, None).trim().is_empty())
+        .map(|s| one_line(s, Some(OBS_COMMENT_LIMIT)))
         .collect();
     if parts.is_empty() {
         "-".to_owned()
@@ -1255,7 +1262,7 @@ fn obs_string_list_field(obj: &serde_json::Map<String, Value>, key: &str) -> Str
 
 /// Kept characters of each OBS text part (comment `who`/`when`/body, package
 /// and issue strings): comments are the least-trusted text mtui prints (any
-/// OBS user can write one), so each part goes through [`sanitize_external`]
+/// OBS user can write one), so each part goes through [`one_line`]
 /// like a checkers row (`checkers.rs::ROW_LIMIT`), cut to the same width.
 const OBS_COMMENT_LIMIT: usize = 200;
 
@@ -1296,7 +1303,7 @@ const OBS_COMMENTS_PER_ROW: usize = 5;
 /// the REPL as a live terminal sequence, bidi overrides would reorder the
 /// line, and over MCP the text lands in model context.
 fn format_obs_comment(comment: &ObsComment) -> String {
-    let body = sanitize_external(
+    let body = one_line(
         &comment
             .body
             .split_whitespace()
@@ -1304,8 +1311,8 @@ fn format_obs_comment(comment: &ObsComment) -> String {
             .join(" "),
         Some(OBS_COMMENT_LIMIT),
     );
-    let who = sanitize_external(&comment.who, Some(OBS_COMMENT_LIMIT));
-    let when = sanitize_external(&comment.when, Some(OBS_COMMENT_LIMIT));
+    let who = one_line(&comment.who, Some(OBS_COMMENT_LIMIT));
+    let when = one_line(&comment.when, Some(OBS_COMMENT_LIMIT));
     let head = match (who.is_empty(), when.is_empty()) {
         (true, true) => String::new(),
         (false, true) => who,
@@ -1389,10 +1396,17 @@ fn obs_addressable(rrid: &RequestReviewID) -> bool {
 /// `Unassigned Roles`) instead of a dash that would read as "looked, found
 /// nothing". Unknown future kinds fail closed to `non_obs`: never looked up,
 /// rendered `n/a` like SLFO rather than risking an unrelated request's data.
+/// Every row first loses the `obs_*` keys TeReGen sent, so only an OBS read
+/// fills them.
 fn partition_obs_rows(shown: &mut [Value]) -> (Vec<(usize, RequestReviewID)>, Vec<usize>) {
     let mut targets = Vec::new();
     let mut non_obs = Vec::new();
     for (i, row) in shown.iter_mut().enumerate() {
+        if let Some(obj) = row.as_object_mut() {
+            for key in ["obs_package_streams", "obs_issues", "obs_comments"] {
+                obj.remove(key);
+            }
+        }
         let Some(rrid) = row
             .get("id")
             .and_then(Value::as_str)
@@ -1460,18 +1474,17 @@ async fn enrich_shown_with_obs(
 /// Renders one queue row in a fixed-width layout.
 fn render_row(u: &serde_json::Value, want_assignment: bool) -> String {
     let Some(obj) = u.as_object() else {
-        return format!("  {u}");
+        return format!("  {}", server_text(&u.to_string()));
     };
     let field = |k: &str| {
         obj.get(k)
-            .map(json_scalar)
-            .unwrap_or_else(|| "?".to_owned())
+            .map_or_else(|| "?".to_owned(), |v| server_text(&json_scalar(v)))
     };
     // The date part of the ISO timestamp is enough. Stringify first so shape
     // drift shows its raw form rather than vanishing the row.
     let deadline = obj.get("deadline").filter(|v| !is_falsy(v)).map_or_else(
         || "-".to_owned(),
-        |v| json_scalar(v).chars().take(10).collect(),
+        |v| server_text(&json_scalar(v)).chars().take(10).collect(),
     );
 
     let mut row = format!(
@@ -1487,7 +1500,7 @@ fn render_row(u: &serde_json::Value, want_assignment: bool) -> String {
             .get("assignee")
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.is_empty())
-            .unwrap_or("unassigned");
+            .map_or_else(|| "unassigned".to_owned(), server_text);
         row.push_str(&format!(" assignee={assignee}"));
     }
     row
@@ -3405,6 +3418,11 @@ mod tests {
             row("SUSE:PI:42:7"),
             row("not-an-rrid"),
         ];
+        // A row to look up loses the keys it brought too: when the OBS client
+        // cannot be built, nothing overwrites them.
+        for key in ["obs_package_streams", "obs_issues", "obs_comments"] {
+            rows[1][key] = serde_json::json!(["brought"]);
+        }
         let (targets, non_obs) = partition_obs_rows(&mut rows);
         let ids: Vec<u64> = targets.iter().map(|(_, r)| r.review_id).collect();
         assert_eq!(ids, [56789, 7]);
@@ -3416,7 +3434,7 @@ mod tests {
         );
         assert!(rows[0].get("obs_issues").is_some_and(Value::is_null));
         assert!(rows[0].get("obs_comments").is_some_and(Value::is_null));
-        assert!(rows[1].get("obs_package_streams").is_none());
+        assert_eq!(rows[1], row("SUSE:Maintenance:1:56789"));
     }
 
     #[test]
@@ -3616,6 +3634,224 @@ mod tests {
         let o = row.as_object().unwrap();
         assert_eq!(string_list_field(o, "products"), "-");
         assert_eq!(string_list_field(o, "bugs"), "-");
+    }
+
+    // ---------------------------------------------------------- server text
+
+    /// A row whose every field holds a line break, a tab or an escape sequence,
+    /// or is over-long.
+    fn hostile_row() -> serde_json::Value {
+        serde_json::json!({
+            "id": "SUSE:SLFO:1.2:9\n  prio=1",
+            "priority": "4\n2",
+            "rating": "impor\u{1b}[2Jtant\nlow",
+            "category": "secu\nrity",
+            "status": "test\u{1b}[31m\ning",
+            "kind": "SLFO\u{2028}x",
+            "deadline": "\u{1b}[1m2026-08-09\nT10:00:00Z",
+            "assignee": "ali\nce\u{202e}",
+            "assignees": {"qam\n-sle": [
+                {"state": "assigned", "user": "al\u{1b}[2Jice\nroot"},
+                {"state": "re\nview", "user": "bob"},
+            ]},
+            "review_groups": ["qam\n-sle", "qam-open\nqa\u{1b}[2J", "qam-manager"],
+            "title": format!("ti\ntle\u{1b}[2J\t\u{2028}{}", "x".repeat(301)),
+            "url": "/request/707/\nforged",
+            "products": ["SLES\n15", "SLE\u{1b}[2JD"],
+            "srcrpms": ["glibc\tbash"],
+            "bugs": ["bnc#1\nbnc#2", "y".repeat(301)],
+            "creator": "\u{1b}]0;pwned\u{7}mal\nlory",
+        })
+    }
+
+    /// A row whose texts, but for one product, leave nothing printable.
+    fn invisible_row() -> serde_json::Value {
+        serde_json::json!({
+            "id": "\u{200b}", "priority": "\u{1b}[2J", "status": "\n", "kind": "\u{200b}",
+            "deadline": "\u{200b}", "assignee": "\u{200b}",
+            "assignees": {"\u{200b}": [{"state": "\u{200b}", "user": "\u{200b}"}]},
+            "review_groups": ["\u{1b}[2J"],
+            "title": "\u{200b}", "products": ["\u{200b}", "SLES"],
+        })
+    }
+
+    /// What `updates` with `flags` prints for `rows`.
+    async fn shown_for(rows: &serde_json::Value, flags: &[&str]) -> String {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/updates"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"updates": rows})),
+            )
+            .mount(&server)
+            .await;
+        let (mut session, buf) = teregen_session(&server);
+        Updates
+            .call(&mut session, &matches(&Updates, flags))
+            .await
+            .unwrap();
+        buf.contents()
+    }
+
+    #[tokio::test]
+    async fn a_row_is_one_clean_line_whatever_the_server_sent() {
+        let long = serde_json::json!({"id": "i".repeat(301), "assignee": "u".repeat(301)});
+        let rows = serde_json::json!([
+            hostile_row(),
+            invisible_row(),
+            long,
+            "stray\u{2028}\u{202e}row",
+        ]);
+        let expected = format!(
+            "Update queue (4):\n\
+             \x20 prio=4 2   test ing   SLFO x       2026-08-09  SUSE:SLFO:1.2:9   prio=1 assignee=ali ce\n\
+             \x20 prio=?     ?          ?            ?           ? assignee=?\n\
+             \x20 prio=?     ?          ?            -           {}{TRUNCATION_MARK} assignee={}{TRUNCATION_MARK}\n\
+             \x20 \"stray row\"\n",
+            "i".repeat(300),
+            "u".repeat(300),
+        );
+        assert_eq!(shown_for(&rows, &[]).await, expected);
+    }
+
+    #[tokio::test]
+    async fn every_field_is_one_clean_line_whatever_the_server_sent() {
+        let names = [
+            "ReviewRequestID",
+            "Incident Priority",
+            "Rating",
+            "Category",
+            "Status",
+            "Kind",
+            "Deadline",
+            "Assignee",
+            "Assigned Roles",
+            "Unassigned Roles",
+            "Title",
+            "URL",
+            "Products",
+            "SRCRPMs",
+            "Bugs",
+            "Creator",
+        ];
+        let flags: Vec<&str> = names.iter().flat_map(|n| ["-F", n]).collect();
+        let expected = format!(
+            "Update queue (1):\n\
+             \x20 ReviewRequestID: SUSE:SLFO:1.2:9   prio=1\n\
+             \x20 Incident Priority: 4 2\n\
+             \x20 Rating: important low\n\
+             \x20 Category: secu rity\n\
+             \x20 Status: test ing\n\
+             \x20 Kind: SLFO x\n\
+             \x20 Deadline: 2026-08-09 T10:00:00Z\n\
+             \x20 Assignee: ali ce\n\
+             \x20 Assigned Roles: qam -sle:alice root, qam -sle:bob(re view)\n\
+             \x20 Unassigned Roles: qam-open qa, qam-manager\n\
+             \x20 Title: ti tle  {}{TRUNCATION_MARK}\n\
+             \x20 URL: /request/707/ forged\n\
+             \x20 Products: SLES 15, SLED\n\
+             \x20 SRCRPMs: glibc bash\n\
+             \x20 Bugs: bnc#1 bnc#2, {}{TRUNCATION_MARK}\n\
+             \x20 Creator: mal lory\n",
+            "x".repeat(292),
+            "y".repeat(300),
+        );
+        let rows = serde_json::json!([hostile_row()]);
+        assert_eq!(shown_for(&rows, &flags).await, expected);
+    }
+
+    #[tokio::test]
+    async fn a_field_with_nothing_printable_is_marked() {
+        let names = [
+            "Assignee",
+            "Assigned Roles",
+            "Unassigned Roles",
+            "Title",
+            "Products",
+            "Rating",
+        ];
+        let flags: Vec<&str> = names.iter().flat_map(|n| ["-F", n]).collect();
+        let rows = serde_json::json!([invisible_row(), "stray\u{2028}\u{202e}row"]);
+        assert_eq!(
+            shown_for(&rows, &flags).await,
+            "Update queue (2):\n\
+             \x20 Assignee: ?\n\
+             \x20 Assigned Roles: ?:?(?)\n\
+             \x20 Unassigned Roles: ?\n\
+             \x20 Title: ?\n\
+             \x20 Products: ?, SLES\n\
+             \x20 Rating: -\n\
+             \n\
+             \x20 \"stray row\"\n"
+        );
+    }
+
+    /// Two groups that differ only in what the cleaning drops stay two groups.
+    #[test]
+    fn unassigned_roles_compare_the_groups_as_sent() {
+        let row = serde_json::json!({
+            "assignees": {"qam-sle": [{"state": "assigned", "user": "alice"}]},
+            "review_groups": ["qam-sle", "qam-sle\u{200b}"],
+        });
+        assert_eq!(
+            extract_unassigned_roles(row.as_object().unwrap()),
+            "qam-sle"
+        );
+    }
+
+    #[test]
+    fn obs_text_is_one_line() {
+        let row = serde_json::json!({
+            "obs_package_streams": [
+                "glibc\n  Issues: forged", "\n", " ".repeat(201), "p".repeat(201),
+            ],
+        });
+        let cut = |c: &str| format!("{}{TRUNCATION_MARK}", c.repeat(200));
+        assert_eq!(
+            obs_string_list_field(row.as_object().unwrap(), "obs_package_streams"),
+            format!("glibc   Issues: forged, {}", cut("p"))
+        );
+        let comment = format_obs_comment(&ObsComment {
+            who: "mal\nlory".to_owned(),
+            when: "2024\n01".to_owned(),
+            body: "hi\nthere".to_owned(),
+        });
+        assert_eq!(comment, "mal lory (2024 01): hi there");
+        let long = format_obs_comment(&ObsComment {
+            who: "a".repeat(201),
+            when: "t".repeat(201),
+            body: "hi".to_owned(),
+        });
+        assert_eq!(long, format!("{} ({}): hi", cut("a"), cut("t")));
+    }
+
+    /// Only OBS fills the `obs_*` keys: a row nothing was looked up for shows
+    /// `-`, whatever it brought under them.
+    #[tokio::test]
+    async fn obs_keys_a_queue_row_brought_are_not_shown() {
+        let brought = serde_json::json!(["first\n  forged row\u{1b}[2J\u{200b}"]);
+        let row = |id: serde_json::Value| {
+            serde_json::json!({
+                "id": id,
+                "obs_package_streams": brought,
+                "obs_issues": brought,
+                "obs_comments": brought,
+            })
+        };
+        let rows = serde_json::json!([row(Value::Null), row("not-an-rrid".into())]);
+        let flags = ["-F", "Package-Streams", "-F", "Issues", "-F", "Comments"];
+        let block = "\x20 Package-Streams: -\n\x20 Issues: -\n\x20 Comments: -\n";
+        assert_eq!(
+            shown_for(&rows, &flags).await,
+            format!("Update queue (2):\n{block}\n{block}")
+        );
+    }
+
+    #[tokio::test]
+    async fn json_keeps_server_text_as_it_came() {
+        let rows = serde_json::json!([hostile_row(), invisible_row()]);
+        let expected = format!("{}\n", serde_json::to_string_pretty(&rows).unwrap());
+        assert_eq!(shown_for(&rows, &["--json"]).await, expected);
     }
 
     // ------------------------------------------------------------------ json

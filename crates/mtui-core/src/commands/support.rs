@@ -1228,6 +1228,18 @@ pub fn unloaded_rrid(raw: &str) -> Result<mtui_types::RequestReviewID, String> {
 
 pub use mtui_types::sanitize::one_line;
 
+/// [`one_line`] at `limit` for a value shown on its own, or `?` when the value
+/// is not empty but nothing printable is left of it, so it does not read as an
+/// empty one. An empty value stays empty.
+pub(crate) fn one_line_or_mark(text: &str, limit: usize) -> String {
+    // Judged on the whole text: the truncation mark is not the value's own.
+    if !text.is_empty() && one_line(text, None).trim().is_empty() {
+        "?".to_owned()
+    } else {
+        one_line(text, Some(limit))
+    }
+}
+
 /// The `arch-not-in-template` findings of `doc`, one bounded line each.
 pub(crate) fn arch_notes(doc: &mtui_types::report_document::ReportDocument) -> Vec<String> {
     mtui_types::report_document::lint::uncovered_arches(doc)
@@ -1708,6 +1720,16 @@ mod tests {
     use super::*;
     use mtui_hosts::{HostsGroup, MockConnection, Target};
     use mtui_types::enums::TargetState;
+
+    /// The truncation mark is not printable text of the value's own.
+    #[test]
+    fn blank_text_is_marked_whatever_its_length() {
+        for blank in [" ".repeat(3), " ".repeat(4), "\n".repeat(4)] {
+            assert_eq!(one_line_or_mark(&blank, 3), "?", "{blank:?}");
+        }
+        assert_eq!(one_line_or_mark("", 3), "");
+        assert_eq!(one_line_or_mark("   x", 3), "   …[truncated]");
+    }
 
     /// A revision names one template's document, so `--if-revision` never
     /// fans out in the five commands that take it. Mutation caught: a command's

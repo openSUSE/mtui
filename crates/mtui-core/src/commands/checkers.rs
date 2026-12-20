@@ -8,7 +8,8 @@ use mtui_types::RequestKind;
 use crate::command::{Command, OneTemplate, Scope};
 use crate::commands::apicall::{teregen_client, teregen_failure};
 use crate::commands::support::{
-    one_line, require_update, template_completion, unless_cancelled, unloaded_rrid,
+    one_line, one_line_or_mark, require_update, template_completion, unless_cancelled,
+    unloaded_rrid,
 };
 use crate::display::{CommandPromptDisplay, sanitize_external};
 use crate::error::{CommandError, CommandResult};
@@ -98,7 +99,7 @@ fn run_header(rrid: &str, run: &CheckerRun) -> String {
     let label = if run.checker_type.is_empty() {
         "unnamed".to_owned()
     } else {
-        sanitize_external(&run.checker_type, Some(ROW_LIMIT))
+        one_line_or_mark(&run.checker_type, ROW_LIMIT)
     };
     let mut header = format!("Checker results for {rrid} — {label} run");
     if !summary.is_empty() {
@@ -114,9 +115,10 @@ fn run_header(rrid: &str, run: &CheckerRun) -> String {
 /// rest only under `full_output`, since some checks emit long diffs.
 ///
 /// **Every field printed here comes from the TeReGen payload**, so all of them
-/// go through [`sanitize_external`]: status and label included, not just the
-/// output body. `full_output` waives the [`ROW_LIMIT`] cut but never the
-/// filtering — a `--full-output` body is more escape surface, not less.
+/// are filtered: the label, status and check name through [`one_line_or_mark`],
+/// each output line through [`sanitize_external`]. `full_output` waives the
+/// [`ROW_LIMIT`] cut on the output but never the filtering — a `--full-output`
+/// body is more escape surface, not less.
 fn print_run(display: &mut CommandPromptDisplay, rrid: &str, run: &CheckerRun, full_output: bool) {
     let header = run_header(rrid, run);
     display.println(&header);
@@ -124,10 +126,10 @@ fn print_run(display: &mut CommandPromptDisplay, rrid: &str, run: &CheckerRun, f
     for result in &run.results {
         // Classify the *sanitized* status, so the verdict and the text the user
         // reads are decided by the same string.
-        let status = sanitize_external(&result.status, Some(ROW_LIMIT));
+        let status = one_line_or_mark(&result.status, ROW_LIMIT);
         let verdict = Verdict::classify(&status);
         let status = verdict.paint(display, &format!("{status:<10}"));
-        let check_type = sanitize_external(&result.check_type, Some(ROW_LIMIT));
+        let check_type = one_line_or_mark(&result.check_type, ROW_LIMIT);
         let mut row = format!("  {status} {check_type}");
         let body = if verdict == Verdict::Pass {
             ""
@@ -677,6 +679,42 @@ mod tests {
         assert!(!out.contains('\u{9b}'), "{out:?}");
         // The sanitized status still classifies, so the row keeps its color.
         assert!(out.contains(&format!("{YELLOW}WARN")), "{out:?}");
+    }
+
+    /// A line break in a label, status or check name would add a row, and one
+    /// with nothing printable would leave the column blank.
+    #[tokio::test]
+    async fn label_status_and_check_name_are_each_one_line() {
+        let long = "n".repeat(201);
+        let body = serde_json::json!({"checkers": [
+            {
+                "checker_type": "alpha\nbeta\u{1b}[2J",
+                "results": [
+                    {"check_type": "one\n  PASS       forged\u{1b}[2J", "status": "O\nK\u{2028}x"},
+                    {"check_type": long, "status": long},
+                    {"check_type": "\u{200b}", "status": "\u{1b}[2J"},
+                ],
+            },
+            {"checker_type": "\u{200b}"},
+            {"checker_type": long},
+        ]});
+        let (_server, mut session, buf) = session_serving(body).await;
+        Checkers
+            .call(&mut session, &matches(&Checkers, &[]))
+            .await
+            .unwrap();
+        let cut = format!("{}{TRUNCATION_MARK}", "n".repeat(200));
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "Checker results for {RRID} — alpha beta run:\n\
+                 \x20 O K x      one   PASS       forged\n\
+                 \x20 {cut} {cut}\n\
+                 \x20 ?          ?\n\
+                 Checker results for {RRID} — ? run:\n\
+                 Checker results for {RRID} — {cut} run:\n"
+            )
+        );
     }
 
     /// Ordinary whitespace is not a control sequence: a tab-aligned or indented

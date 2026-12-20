@@ -1600,6 +1600,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   none dropped, such as `{}` or `{"time": {}}`, with a text that says it is
   empty. The refusal ended in `fits: []`, which gave no reason. A value whose parts were all dropped is
   refused with their list as before (#1206). **MCP note:** no schema change.
+- `list_bugs`, `updates` and `checkers` show text a server sent as clean
+  lines. A line break in an issue title, in a field or review role of a
+  queue row, or in a checker's run label, status or check name added a line
+  that could pass for another row, and `list_bugs` and `updates` also passed
+  terminal escapes on. Each value is now one line without escapes or
+  invisible characters, cut at 300 characters (200 in `checkers` and in the
+  fields `updates -F` reads from OBS); one of these from TeReGen that is not
+  empty but has nothing printable in it is shown as `?`. `updates -F` also
+  showed, as `Package-Streams`, `Issues` or `Comments`, text a queue row
+  brought itself when its id could not be read, or under `--live` when OBS
+  could not be read; that text is no longer shown, and a row with no usable
+  id shows `-`. `updates --json` keeps each row's values as they came, and
+  ordinary output prints as before (#1214). **MCP note:** no schema change.
 - A Unicode line or paragraph separator (U+2028, U+2029) in server text that
   mtui logs with its line breaks written as `\n`, such as the reason TeReGen
   refused a regeneration, is now written as `\u{2028}` or `\u{2029}`: a log

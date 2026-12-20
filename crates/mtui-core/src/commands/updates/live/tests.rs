@@ -911,6 +911,49 @@ async fn a_failure_before_a_cancel_outranks_it() {
     );
 }
 
+/// Mutations caught: the failed row named without the mark or past the limit,
+/// and the row printed as the server sent it.
+#[tokio::test]
+async fn an_unprintable_or_long_id_is_marked_in_the_row_and_in_its_failure() {
+    let server = MockServer::start().await;
+    let row = json!({"id": "\u{200b}", "priority": 1, "status": "test\ning", "kind": "SLFO"});
+    let long = json!({"id": "i".repeat(301), "priority": 1});
+    mount_queue(&server, json!([row, long])).await;
+    let (mut session, buf) = session_at(&server);
+    let err = run(&mut session, &["--live"])
+        .await
+        .unwrap_err()
+        .to_string();
+    let cut = format!("{}…[truncated]", "i".repeat(300));
+    assert!(
+        err.contains(&format!("failed for 2 shown rows: ?, {cut}; ")),
+        "{err}"
+    );
+    let out = buf.contents();
+    assert!(
+        out.contains("  ?: teregen: the queue row names no RRID to read"),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("  {cut}: teregen: the queue row names no RRID")),
+        "{out}"
+    );
+    assert!(out.contains("prio=1     test ing   SLFO "), "{out}");
+}
+
+#[tokio::test]
+async fn obs_comments_a_queue_row_brought_are_not_shown() {
+    let server = MockServer::start().await;
+    let row = json!({"priority": 1, "obs_comments": ["first\n  forged\u{1b}[2J"]});
+    mount_queue(&server, json!([row])).await;
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live", "-F", "Comments"])
+        .await
+        .unwrap_err();
+    let out = buf.contents();
+    assert!(out.contains("  Comments: -\n"), "{out}");
+}
+
 /// Reads run four at a time, so row 7 (fifth) starts only once OBS row 11
 /// has finished; rows 1..3 never answer. Row 7's arrival cancels: row 11 was
 /// read and is printed, and its `-F` field is not read after the cancel.

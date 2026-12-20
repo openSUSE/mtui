@@ -20,6 +20,8 @@ use mtui_types::sanitize::{MESSAGE_LIMIT, QUOTE_LIMIT, one_line};
 use mtui_types::{RPMVersion, System, SystemProduct, TargetState};
 use owo_colors::OwoColorize;
 
+use crate::commands::support::one_line_or_mark;
+
 /// The longest `show_update_repos --check` reason printed, in characters.
 const REPO_REASON_LIMIT: usize = 2000;
 
@@ -222,7 +224,8 @@ impl CommandPromptDisplay {
     ///
     /// Sorted ids, the `[""]` empty-sentinel ("No bugs…"/"No Jira issues…"), the
     /// `Buglist:` query URL, and per-item `Bug #{id}: {summary}` /
-    /// `Jira #{id}: {summary}` blocks with tracker URLs.
+    /// `Jira #{id}: {summary}` blocks with tracker URLs, each summary one clean
+    /// line cut at [`MESSAGE_LIMIT`] characters.
     pub(crate) fn list_bugs(
         &mut self,
         bugs: &std::collections::BTreeMap<String, String>,
@@ -239,7 +242,7 @@ impl CommandPromptDisplay {
                 joined.join(",")
             ));
             for bug in &ids {
-                let summary = &bugs[*bug];
+                let summary = one_line_or_mark(&bugs[*bug], MESSAGE_LIMIT);
                 self.println("");
                 self.println(&format!("Bug #{bug:5}: {summary}"));
                 self.println(&format!("{url}/show_bug.cgi?id={bug}"));
@@ -252,7 +255,7 @@ impl CommandPromptDisplay {
             self.println("No Jira issues associated with Release Request.");
         } else {
             for issue in &jids {
-                let summary = &jira[*issue];
+                let summary = one_line_or_mark(&jira[*issue], MESSAGE_LIMIT);
                 self.println("");
                 self.println(&format!("Jira #{issue:5}: {summary}"));
                 self.println(&format!("https://jira.suse.com/browse/{issue}"));
@@ -823,6 +826,38 @@ mod tests {
         assert!(out.contains("Jira #ABC-123"));
         assert!(out.contains("https://bugzilla.suse.com/show_bug.cgi?id=123"));
         assert!(out.contains("https://jira.suse.com/browse/ABC-123"));
+    }
+
+    #[test]
+    fn list_bugs_shows_each_title_as_one_clean_line() {
+        let (mut d, buf) = buffered(ColorMode::Never);
+        let titles = |ids: [&str; 4]| -> BTreeMap<String, String> {
+            let texts = [
+                "boom\nBug #999  : forged\u{1b}[2J\u{2028}x".to_owned(),
+                "x".repeat(301),
+                "\u{1b}[2J\u{200b}".to_owned(),
+                String::new(),
+            ];
+            ids.map(str::to_owned).into_iter().zip(texts).collect()
+        };
+        let bugs = titles(["1", "2", "3", "4"]);
+        let jira = titles(["A-1", "A-2", "A-3", "A-4"]);
+        d.list_bugs(&bugs, &jira, "https://bz");
+        let cut = format!("{}{TRUNCATION_MARK}", "x".repeat(300));
+        assert_eq!(
+            rendered(&buf),
+            format!(
+                "Buglist: https://bz/buglist.cgi?bug_id=1,2,3,4\n\
+                 \nBug #1    : boom Bug #999  : forged x\nhttps://bz/show_bug.cgi?id=1\n\
+                 \nBug #2    : {cut}\nhttps://bz/show_bug.cgi?id=2\n\
+                 \nBug #3    : ?\nhttps://bz/show_bug.cgi?id=3\n\
+                 \nBug #4    : \nhttps://bz/show_bug.cgi?id=4\n\
+                 \nJira #A-1  : boom Bug #999  : forged x\nhttps://jira.suse.com/browse/A-1\n\
+                 \nJira #A-2  : {cut}\nhttps://jira.suse.com/browse/A-2\n\
+                 \nJira #A-3  : ?\nhttps://jira.suse.com/browse/A-3\n\
+                 \nJira #A-4  : \nhttps://jira.suse.com/browse/A-4\n"
+            )
+        );
     }
 
     #[test]
