@@ -107,6 +107,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn each_host_lists_its_own_sessions() {
+        use crate::commands::testkit::{host_with_own_system, session_with_targets};
+        use mtui_hosts::MockConnection;
+        use mtui_types::hostlog::CommandLog;
+        let host = |name: &str| {
+            let log = CommandLog::new("", format!("peer-of-{name}\n"), "", 0, 0);
+            host_with_own_system(name, MockConnection::new(name).with_default(log))
+        };
+        let targets = vec![host("h1"), host("h2")];
+        let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", targets);
+        ListSessions
+            .call(&mut session, &matches(&ListSessions, &[]))
+            .await
+            .unwrap();
+        assert_eq!(
+            buf.contents(),
+            ["h1", "h2"]
+                .map(|h| format!("sessions on {h} (sles-{h}-x86_64):\npeer-of-{h}\n\n"))
+                .concat()
+        );
+    }
+
+    #[tokio::test]
     async fn no_hosts_errors() {
         let (mut session, _buf) = crate::commands::testkit::empty_session();
         let args = matches(&ListSessions, &[]);

@@ -114,13 +114,12 @@ impl Command for ListHistory {
 
 #[cfg(test)]
 mod tests {
-    use mtui_hosts::{MockConnection, Target};
-    use mtui_types::enums::TargetState;
+    use mtui_hosts::MockConnection;
     use mtui_types::hostlog::CommandLog;
 
     use super::*;
     use crate::commands::testkit::{
-        empty_session, matches, session_with_hosts, session_with_targets,
+        empty_session, host_with_own_system, matches, session_with_hosts, session_with_targets,
     };
 
     #[test]
@@ -227,42 +226,47 @@ mod tests {
         assert_eq!(listed(&rows(50)).await, format!("{all_50}\n"));
     }
 
-    #[tokio::test]
-    async fn three_hosts_list_ten_rows_each() {
-        let rows = (1..=11)
-            .map(|i| format!("1678886400:user:e{i}\n"))
-            .collect::<String>();
-        let (mut session, buf) =
-            session_with_hosts("SUSE:Maintenance:1:1", &["h1", "h2", "h3"], &rows);
-        ListHistory
-            .call(&mut session, &matches(&ListHistory, &[]))
-            .await
-            .unwrap();
-        let newest_10 = (2..=11)
-            .rev()
-            .map(|i| format!("Wednesday, 15.03.2023 13:20, user: e{i}\n"))
-            .collect::<String>();
-        let expected = ["h1", "h2", "h3"]
-            .iter()
-            .map(|h| {
-                let system = session.targets().get(h).expect("host").system();
-                format!("history from {h} ({system}):\n{newest_10}(rows not shown: 1)\n\n")
-            })
-            .collect::<String>();
-        assert_eq!(buf.contents(), expected);
+    /// A history of `n` rows that name `host`.
+    fn rows_of(host: &str, n: usize) -> String {
+        (1..=n)
+            .map(|i| format!("1678886400:user:{host}-e{i}\n"))
+            .collect()
     }
 
-    /// What `list_history` with `argv` prints for `hosts` answering `stdout`, and
-    /// the commands each host received.
-    async fn asked(hosts: &[&str], argv: &[&str], stdout: &str) -> (String, Vec<Vec<String>>) {
+    /// The listing of `host` with `n` rows of its own and a limit of `limit`.
+    fn listing_of(host: &str, n: usize, limit: usize) -> String {
+        let hidden = n.saturating_sub(limit);
+        let rows = (hidden + 1..=n)
+            .rev()
+            .map(|i| format!("Wednesday, 15.03.2023 13:20, user: {host}-e{i}\n"))
+            .collect::<String>();
+        let notice = match hidden {
+            0 => String::new(),
+            n => format!("(rows not shown: {n})\n"),
+        };
+        format!("history from {host} (sles-{host}-x86_64):\n{rows}{notice}\n")
+    }
+
+    #[tokio::test]
+    async fn three_hosts_list_ten_rows_each() {
+        let lens = [("h1", 11), ("h2", 10), ("h3", 13)];
+        let (out, _) = asked(&lens, &[]).await;
+        assert_eq!(out, lens.map(|(h, n)| listing_of(h, n, 10)).concat());
+    }
+
+    /// What `list_history` with `argv` prints for `hosts`, each answering that many
+    /// rows of its own, and the commands each host received.
+    async fn asked(hosts: &[(&str, usize)], argv: &[&str]) -> (String, Vec<Vec<String>>) {
         let conns: Vec<MockConnection> = hosts
             .iter()
-            .map(|h| MockConnection::new(*h).with_default(CommandLog::new("", stdout, "", 0, 0)))
+            .map(|&(h, n)| {
+                MockConnection::new(h).with_default(CommandLog::new("", rows_of(h, n), "", 0, 0))
+            })
             .collect();
         let targets = hosts
             .iter()
             .zip(&conns)
-            .map(|(h, c)| Target::with_connection(*h, TargetState::Enabled, Box::new(c.clone())))
+            .map(|(&(h, _), c)| host_with_own_system(h, c.clone()))
             .collect();
         let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", targets);
         ListHistory
@@ -282,37 +286,23 @@ mod tests {
             )]
         };
         let events = ["-e", "update", "-e", "install"];
-        let (_, one) = asked(&["h1"], &[], "").await;
+        let one_host = [("h1", 0)];
+        let three_hosts = [("h1", 0), ("h2", 0), ("h3", 0)];
+        let (_, one) = asked(&one_host, &[]).await;
         assert_eq!(one, [tail(50)]);
-        let (_, one) = asked(&["h1"], &events, "").await;
+        let (_, one) = asked(&one_host, &events).await;
         assert_eq!(one, [grep(50)]);
-        let (_, three) = asked(&["h1", "h2", "h3"], &[], "").await;
+        let (_, three) = asked(&three_hosts, &[]).await;
         assert_eq!(three, [tail(10), tail(10), tail(10)]);
-        let (_, three) = asked(&["h1", "h2", "h3"], &events, "").await;
+        let (_, three) = asked(&three_hosts, &events).await;
         assert_eq!(three, [grep(10), grep(10), grep(10)]);
     }
 
     #[tokio::test]
     async fn two_hosts_list_fifty_rows_each() {
-        let rows = (1..=51)
-            .map(|i| format!("1678886400:user:e{i}\n"))
-            .collect::<String>();
-        let (out, received) = asked(&["h1", "h2"], &[], &rows).await;
-        let newest_50 = (2..=51)
-            .rev()
-            .map(|i| format!("Wednesday, 15.03.2023 13:20, user: e{i}\n"))
-            .collect::<String>();
-        let bare = Target::with_connection(
-            "h",
-            TargetState::Enabled,
-            Box::new(MockConnection::new("h")),
-        );
-        let system = bare.system();
-        let expected = ["h1", "h2"]
-            .iter()
-            .map(|h| format!("history from {h} ({system}):\n{newest_50}(rows not shown: 1)\n\n"))
-            .collect::<String>();
-        assert_eq!(out, expected);
+        let lens = [("h1", 51), ("h2", 53)];
+        let (out, received) = asked(&lens, &[]).await;
+        assert_eq!(out, lens.map(|(h, n)| listing_of(h, n, 50)).concat());
         let tail = vec!["tail -n 50 /var/log/mtui.log".to_owned()];
         assert_eq!(received, [tail.clone(), tail]);
     }

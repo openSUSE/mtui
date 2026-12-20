@@ -1110,6 +1110,14 @@ pub(crate) mod testkit {
         Target::with_connection(host, TargetState::Enabled, Box::new(conn))
     }
 
+    /// A host over `conn` whose system names it: `sles-<host>-x86_64`.
+    pub(crate) fn host_with_own_system(host: &str, conn: MockConnection) -> Target {
+        let mut target = Target::with_connection(host, TargetState::Enabled, Box::new(conn));
+        let base = SystemProduct::new("SLES", host, "x86_64");
+        target.set_system(mtui_types::System::new(base, [].into(), false), false);
+        target
+    }
+
     /// How a listing must show [`hostile_host`]'s system.
     pub(crate) fn hostile_system_shown() -> String {
         format!(
