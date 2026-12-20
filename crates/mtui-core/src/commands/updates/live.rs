@@ -16,7 +16,7 @@ use super::{
     obs_unavailable, partition_obs_rows, render_fields, render_row,
 };
 use crate::commands::review_state::{SOURCE_BUDGET, row_cells, until_cancelled};
-use crate::commands::support::one_line;
+use crate::commands::support::{one_line, one_line_or_mark};
 use crate::error::{CommandError, CommandResult};
 use crate::review::{
     COMPOSED_NOTE, Failure, Field, Gate, GateState, GroupReview, Owner, ReadContext, Source,
@@ -322,7 +322,7 @@ fn plan_reads(shown: &[Value], wanted: &[Option<Vec<String>>]) -> Planned {
     let mut targets = Vec::new();
     for (i, row) in shown.iter().enumerate() {
         let id = row.get("id").and_then(Value::as_str);
-        let name = one_line(id.unwrap_or("?"), Some(TEXT_LIMIT));
+        let name = one_line_or_mark(id.unwrap_or("?"), TEXT_LIMIT);
         match id.and_then(|id| RequestReviewID::parse(id).ok()) {
             Some(rrid) => targets.push((i, name, rrid, wanted[i].clone().unwrap_or_default())),
             None => {
