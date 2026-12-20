@@ -1347,6 +1347,28 @@ async fn a_long_read_status_text_leaves_the_local_path() {
             format!("write failed: {shown}: {prefix}out.txt.127.0.0.1")
         );
     }
+
+    // Past the limit of the shown line, the stored reason still has the whole path.
+    let long = dir.path().join("a".repeat(200)).join("b".repeat(200));
+    std::fs::create_dir_all(&long).expect("long directory");
+    let shown = format!("a bcdef{}", "x".repeat(73));
+    let err = conn
+        .sftp_get(std::path::Path::new("/f"), &long.join("f"))
+        .await
+        .expect_err("the remote read fails");
+    assert_eq!(
+        sftp_reason(&err),
+        format!("write failed: {shown}: {}/f", long.display())
+    );
+    let prefix = format!("{}/", long.display());
+    let err = conn
+        .sftp_get_folder(std::path::Path::new("/logs"), std::path::Path::new(&prefix))
+        .await
+        .expect_err("the remote read fails");
+    assert_eq!(
+        sftp_reason(&err),
+        format!("write failed: {shown}: {prefix}out.txt.127.0.0.1")
+    );
 }
 
 /// The text a server sends with a status, through the read of a product file and
