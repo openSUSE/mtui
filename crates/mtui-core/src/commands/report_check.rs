@@ -1637,6 +1637,45 @@ mod tests {
         );
     }
 
+    /// A note falls off the cap before any statistics warning, and those
+    /// before any other warning. Mutation caught: the statistics code sorted
+    /// ahead of the severity, which lists the note in a warning's place.
+    #[test]
+    fn the_cap_drops_notes_then_statistics_warnings() {
+        let doc = parse(MAINTENANCE_OBS);
+        let warning = install_log_finding(&parse(&finished_manual().to_string()), false).unwrap();
+        let malformed = Finding::new(FindingCode::StatisticsMalformed, "/statistics", "why");
+        let mut findings = vec![Finding::new(
+            FindingCode::SlotGapAccepted,
+            "/testing",
+            "why",
+        )];
+        findings.extend(std::iter::repeat_n(malformed, MAX_LISTED));
+        findings.push(warning.clone());
+        let o = outcome(
+            &doc,
+            Source::Local,
+            Workflow::Auto,
+            (None, false),
+            LogBlocks::default(),
+            findings,
+        );
+        let mut want = vec![warning.code];
+        want.extend(std::iter::repeat_n(
+            FindingCode::StatisticsMalformed,
+            MAX_LISTED - 1,
+        ));
+        assert_eq!(o.findings.iter().map(|f| f.code).collect::<Vec<_>>(), want);
+        assert_eq!(
+            o.omitted,
+            Tally {
+                errors: 0,
+                warnings: 1,
+                notes: 1
+            }
+        );
+    }
+
     #[tokio::test]
     async fn a_message_quoting_the_document_is_one_sanitised_line() {
         let mut v = finished_manual();
@@ -5146,13 +5185,16 @@ mod tests {
         }
     }
 
-    /// The statistics warnings are listed after every other warning, so many
-    /// of them cannot push one the tester can act on past the listing.
-    /// Mutation caught: the findings sorted by severity alone.
+    /// The statistics warnings are listed after every other warning and
+    /// before any note, so many of them cannot push one the tester can act
+    /// on past the listing. Mutations caught: the findings sorted by
+    /// severity alone, or by the statistics code before the severity.
     #[tokio::test]
     async fn statistics_warnings_are_listed_after_the_other_warnings() {
-        let doc = finished_manual();
+        let mut doc = finished_manual();
+        doc["testing"]["install"]["comment"] = json!("host-x86-1: ok");
         let (mut s, buf) = session(Some(parse(&doc.to_string())), Workflow::Manual);
+        s.config.lint_accepted_gap_arches = vec!["aarch64".to_owned()];
         let wd = tempfile::tempdir().unwrap();
         std::fs::write(wd.path().join("install_logs"), "not a directory").unwrap();
         s.config.install_logs = "install_logs".into();
@@ -5164,14 +5206,21 @@ mod tests {
         ));
         run(&mut s, &["--json"]).await.unwrap();
         let out = json_out(&buf);
-        let codes: Vec<&str> = out["findings"]
+        let listed: Vec<(&str, &str)> = out["findings"]
             .as_array()
             .unwrap()
             .iter()
-            .filter(|f| f["severity"] == "warning")
-            .map(|f| f["code"].as_str().unwrap())
+            .map(|f| (f["severity"].as_str().unwrap(), f["code"].as_str().unwrap()))
             .collect();
-        assert!(codes.contains(&"no-install-log"), "{out}");
-        assert_eq!(codes.last(), Some(&"statistics-malformed"), "{out}");
+        assert_eq!(
+            listed,
+            [
+                ("warning", "log-unverified"),
+                ("warning", "no-install-log"),
+                ("warning", "statistics-malformed"),
+                ("note", "slot-gap-accepted"),
+            ],
+            "{out}"
+        );
     }
 }

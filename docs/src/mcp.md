@@ -2751,8 +2751,9 @@ TeReGen's copy as loaded or last stored. `statistics` is null when mtui has
 nothing to add and read nothing. It reads this session's state and sends no
 request; a `commit` refused for schema drift sends none of it.
 
-- **Not shown:** parts of TeReGen's section mtui does not model; `commit`
-  still sends them back as they came.
+- **Not shown:** parts of TeReGen's section mtui does not model or cannot
+  read; `commit` still sends them back as they came, unless a part the client
+  wrote or mtui measured replaces one.
 - **Waits:** `time.waits.session_busy` is the value last measured by
   `report_statistics_write`, `report_statistics_sync` or `commit`; the read
   does not measure it again.

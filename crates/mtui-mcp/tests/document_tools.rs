@@ -5724,7 +5724,7 @@ async fn statistics_write_refuses_when_nothing_fits_or_no_document() {
         json!({"statistics": {"tokens": {"zz": 1}}}),
     )
     .await;
-    assert!(msg.contains("nothing in `statistics` fits"), "{msg}");
+    assert!(msg.contains("nothing in `statistics` fits: ["), "{msg}");
     assert_eq!(local_statistics(&session, RRID).await, Value::Null);
     let msg = refusal(
         &session,

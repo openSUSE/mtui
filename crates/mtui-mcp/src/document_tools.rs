@@ -597,8 +597,8 @@ pub fn document_tool_descriptors() -> Vec<ToolDescriptor> {
             "Read the parts mtui reads of the report's `statistics` section as `commit` would \
              send it now: report_statistics_write's parts laid over what mtui measured, laid \
              over TeReGen's copy. `statistics` is null when mtui has nothing to add and read \
-             nothing. Parts of TeReGen's section mtui does not model are sent back but not \
-             shown, and `waits.session_busy` is as last measured by report_statistics_write, \
+             nothing. Parts of TeReGen's section mtui does not model or cannot read are sent \
+             back but not shown, and `waits.session_busy` is as last measured by report_statistics_write, \
              report_statistics_sync or `commit`. The reply is not input for \
              report_statistics_write: write only the parts the client owns, because a \
              written-back `waits` or `host_time` replaces what mtui measures later. A list \
@@ -2054,7 +2054,7 @@ async fn report_statistics_write(
         .collect();
     if written == Statistics::default() {
         return Err(refuse(format!(
-            "nothing in `statistics` fits the report schema: {}",
+            "nothing in `statistics` fits: {}",
             one_line(&Value::from(dropped).to_string(), Some(MESSAGE_LIMIT))
         )));
     }
