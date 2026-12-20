@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
+use mtui_types::sanitize::{MESSAGE_LIMIT, one_line};
 use mtui_types::url_redaction::host_of;
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
@@ -68,7 +69,8 @@ impl ObsAuth for NoAuth {
     }
 }
 
-/// Extract the top-level `<status><summary>` text from an OBS error body.
+/// Extract the top-level `<status><summary>` text from an OBS error body as one
+/// printable line, cut at [`MESSAGE_LIMIT`] characters.
 ///
 /// Best-effort: any parse failure or an absent summary yields an empty string.
 ///
@@ -110,7 +112,7 @@ fn error_summary(body: &str) -> String {
         buf.clear();
     }
 
-    summary.trim().to_owned()
+    one_line(&summary, Some(MESSAGE_LIMIT)).trim().to_owned()
 }
 
 /// The challenge realm a signed request was last accepted under, so later calls
@@ -528,6 +530,26 @@ mod tests {
         assert_eq!(
             error_summary("<status><summary> boom </summary></status>"),
             "boom"
+        );
+    }
+
+    #[test]
+    fn error_summary_is_cut_past_the_message_limit() {
+        let summary = |n: usize| {
+            error_summary(&format!(
+                "<status><summary>{}</summary></status>",
+                "x".repeat(n)
+            ))
+        };
+        assert_eq!(summary(300), "x".repeat(300));
+        assert_eq!(summary(301), format!("{}…[truncated]", "x".repeat(300)));
+    }
+
+    #[test]
+    fn error_summary_empty_when_nothing_printable_is_left() {
+        assert_eq!(
+            error_summary("<status><summary>\u{1b}[31m\u{2028}</summary></status>"),
+            ""
         );
     }
 

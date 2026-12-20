@@ -7,13 +7,13 @@ use std::str::CharIndices;
 /// be mistaken for the whole of what the server sent.
 pub const TRUNCATION_MARK: &str = "…[truncated]";
 
-/// Characters of an id, key, section, template name or path a refusal echoes.
+/// Characters of an id, name, date, key, section or path a refusal echoes.
 pub const QUOTE_LIMIT: usize = 80;
 
 /// Characters of a JSON pointer a refusal echoes.
 pub const POINTER_LIMIT: usize = 200;
 
-/// Characters of a schema message a refusal echoes.
+/// Characters of a schema message or an OBS error summary an error echoes.
 pub const MESSAGE_LIMIT: usize = 300;
 
 /// Entries of a list a refusal names before counting the rest.

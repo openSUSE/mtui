@@ -32,7 +32,9 @@ pub enum ObsError {
         status: u16,
         /// The request URL that produced the error.
         url: String,
-        /// The parsed `<status><summary>` text, or empty when absent/unparseable.
+        /// The `<status><summary>` text as one printable line, cut at
+        /// [`MESSAGE_LIMIT`](mtui_types::sanitize::MESSAGE_LIMIT) characters,
+        /// or empty when absent/unparseable.
         summary: String,
     },
 
