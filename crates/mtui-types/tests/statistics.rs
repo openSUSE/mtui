@@ -906,6 +906,207 @@ fn read_json(section: &Value) -> (Value, Vec<String>) {
     )
 }
 
+/// A value that is no object where one belongs is named alone and what stands
+/// beside it is read; serde would fill a struct from a list by position. A
+/// round keeps the `counts` it requires, empty. Mutations caught: the check
+/// left out, made for lists alone, for structs alone or for maps alone, a key
+/// not escaped, and a refused `counts` removed, which loses every round.
+#[test]
+fn read_names_each_value_that_is_no_object_where_one_belongs() {
+    let round = json!({"kind": "refute", "n": 1, "counts": {"input": 1}});
+    for (section, expected, pointer) in [
+        (
+            json!({"time": {"timeline": ["2026-12-14T08:00:00Z"], "waits": {"a": 1.0}}}),
+            json!({"time": {"waits": {"a": 1.0}}}),
+            "/time/timeline",
+        ),
+        (
+            json!({"time": {"wall": [5], "waits": {"a": 1.0}}}),
+            json!({"time": {"waits": {"a": 1.0}}}),
+            "/time/wall",
+        ),
+        (
+            json!({"time": {"rounds": [["refute", 2], {"kind": "refute", "n": 1}]}}),
+            json!({"time": {"rounds": [{"kind": "refute", "n": 1}]}}),
+            "/time/rounds/0",
+        ),
+        (
+            json!({"time": {"host_time": {"h1": [1], "h2": {"a": 1.0}}}}),
+            json!({"time": {"host_time": {"h2": {"a": 1.0}}}}),
+            "/time/host_time/h1",
+        ),
+        (
+            json!({"time": {"host_time": {"h/1": [1], "h2": {"a": 1.0}}}}),
+            json!({"time": {"host_time": {"h2": {"a": 1.0}}}}),
+            "/time/host_time/h~11",
+        ),
+        (
+            json!({"tokens": {"by_phase": {"refute": [10, 20], "b": {"input": 1}}}}),
+            json!({"tokens": {"by_phase": {"b": {"input": 1}}}}),
+            "/tokens/by_phase/refute",
+        ),
+        (
+            json!({"tokens": {"by_activity": {"a": 7, "b": {"input": 1}}}}),
+            json!({"tokens": {"by_activity": {"b": {"input": 1}}}}),
+            "/tokens/by_activity/a",
+        ),
+        (
+            json!({"tokens": {"rounds": [round, ["refute", 2, {"input": 1}]]}}),
+            json!({"tokens": {"rounds": [round]}}),
+            "/tokens/rounds/1",
+        ),
+        (
+            json!({"tokens": {"rounds": [{"kind": "refute", "n": 2, "counts": [10, 20]}, round]}}),
+            json!({"tokens": {"rounds": [{"kind": "refute", "n": 2, "counts": {}}, round]}}),
+            "/tokens/rounds/0/counts",
+        ),
+        (
+            json!({"tokens": {"by_tool": [["grep", 3], {"tool": "ok"}]}}),
+            json!({"tokens": {"by_tool": [{"tool": "ok"}]}}),
+            "/tokens/by_tool/0",
+        ),
+        (
+            json!({"time": [{"picked_at": "x"}], "tokens": {"harness": "h"}}),
+            json!({"tokens": {"harness": "h"}}),
+            "/time",
+        ),
+        (
+            json!({"time": {"by_phase": [1], "wall": {"total": 2.0}}}),
+            json!({"time": {"wall": {"total": 2.0}}}),
+            "/time/by_phase",
+        ),
+        (json!([{"wall": {"total": 2}}]), json!({}), ""),
+    ] {
+        let (read, dropped) = Statistics::read(section.clone());
+        assert_eq!(serde_json::to_value(&read).unwrap(), expected, "{section}");
+        assert_eq!(
+            dropped,
+            [Dropped {
+                pointer: format!("/statistics{pointer}"),
+                kind: DroppedKind::Refused,
+                reason: "not a value this model reads".to_owned(),
+            }],
+            "{section}"
+        );
+    }
+}
+
+/// A null inside a list is named like any other. Mutations caught: lists not
+/// entered, one left with nothing read as sent empty, and a null `counts`
+/// removed, which loses every round.
+#[test]
+fn read_names_each_null_inside_a_list() {
+    let (read, dropped) = read_json(&json!({
+        "time": {"rounds": [null, {"kind": "refute", "n": 1, "seconds": null}]},
+        "tokens": {
+            "model": ["m", null],
+            "harness": [null],
+            "by_tool": [null],
+            "rounds": [
+                {"kind": "refute", "n": 1, "counts": {"input": null}},
+                {"kind": "refute", "n": 2, "counts": null},
+            ],
+        },
+    }));
+
+    assert_eq!(
+        read,
+        json!({
+            "time": {"rounds": [{"kind": "refute", "n": 1}]},
+            "tokens": {
+                "model": ["m"],
+                "rounds": [
+                    {"kind": "refute", "n": 1, "counts": {}},
+                    {"kind": "refute", "n": 2, "counts": {}},
+                ],
+            },
+        })
+    );
+    assert_eq!(
+        dropped,
+        [
+            "/statistics/time/rounds/0",
+            "/statistics/time/rounds/1/seconds",
+            "/statistics/tokens/by_tool/0",
+            "/statistics/tokens/harness/0",
+            "/statistics/tokens/model/1",
+            "/statistics/tokens/rounds/0/counts/input",
+            "/statistics/tokens/rounds/1/counts",
+        ]
+    );
+}
+
+/// A list holding an item without a value it needs is refused whole, and the
+/// null is named too. Mutations caught: lists not entered, and an item left
+/// with nothing removed as if it had never been sent.
+#[test]
+fn read_refuses_a_list_whose_item_holds_a_null_it_needs() {
+    for (key, list, item, needed) in [
+        (
+            "time",
+            "rounds",
+            json!({"kind": null, "n": null}),
+            &["kind", "n"][..],
+        ),
+        (
+            "time",
+            "rounds",
+            json!({"kind": "refute", "n": null}),
+            &["n"],
+        ),
+        (
+            "tokens",
+            "by_tool",
+            json!({"tool": null, "calls": 1}),
+            &["tool"],
+        ),
+    ] {
+        let fine = match key {
+            "time" => json!({"kind": "refute", "n": 1}),
+            _ => json!({"tool": "ok"}),
+        };
+        let (read, dropped) = read_json(&json!({ key: { list: [item, fine] } }));
+        let at = format!("/statistics/{key}/{list}");
+        let mut expected: Vec<String> = needed.iter().map(|n| format!("{at}/0/{n}")).collect();
+        expected.push(at);
+        assert_eq!((read, dropped), (json!({}), expected));
+    }
+}
+
+/// An item refused after others went is named by its place in the list as it
+/// was sent. Mutation caught: items counted in the list they are left in.
+#[test]
+fn read_names_a_list_item_by_the_place_it_was_sent_in() {
+    let bad_round = json!({"kind": "refute", "n": 0, "counts": {}});
+    let (read, dropped) = read_json(&json!({
+        "time": {"rounds": [["refute", 1], {"kind": "refute", "n": 0}]},
+        "tokens": {
+            "model": [null, "m", "x\u{7}"],
+            "by_tool": [null, {"tool": "ok"}, ["x"], {"tool": "x\u{7}"}],
+            "rounds": [7, bad_round],
+        },
+    }));
+
+    assert_eq!(
+        read,
+        json!({"tokens": {"model": ["m"], "by_tool": [{"tool": "ok"}]}})
+    );
+    assert_eq!(
+        dropped,
+        [
+            "/statistics/time/rounds/0",
+            "/statistics/tokens/by_tool/0",
+            "/statistics/tokens/by_tool/2",
+            "/statistics/tokens/model/0",
+            "/statistics/tokens/rounds/0",
+            "/statistics/time/rounds/1",
+            "/statistics/tokens/model/2",
+            "/statistics/tokens/rounds/1",
+            "/statistics/tokens/by_tool/3",
+        ]
+    );
+}
+
 /// Mutations caught: a list whose items were all refused read as an empty
 /// one, and a list given empty read as none.
 #[test]

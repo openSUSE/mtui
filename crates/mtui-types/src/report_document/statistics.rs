@@ -5,17 +5,19 @@
 //! copy must never fail a load.
 //!
 //! [`Statistics::read`] first sets aside every key the model lacks, at any
-//! depth, naming each as unmodelled, then reads each part of `time` and
-//! `tokens` on its own, so one that fails to deserialise is dropped alone.
+//! depth, naming each as unmodelled, then drops and names every `null` and
+//! every value that is no object where one belongs, then reads each part of
+//! `time` and `tokens` on its own, so one that fails to deserialise is dropped
+//! alone.
 //! Deserialising refuses a part when a round's `n` is not a non-negative
 //! integer, a token count is not one, `attribution` is not `exact` or
 //! `inferred`, a number is not finite, or `model` is neither a string nor a
 //! list of strings. A count that is no `u64` (`2.0`, `1e30`) is refused
 //! though the schema's `integer` accepts it. Any string parses as a name,
-//! timestamp, host key or text, and any finite number as seconds. A `null` is
-//! dropped and named. [`Statistics::fit`] only sees a section that parsed,
-//! and removes from it whatever the schema or mtui's text rule refuses, a
-//! round with `n` of 0 included.
+//! timestamp, host key or text, and any finite number as seconds.
+//! [`Statistics::fit`] only sees a section that parsed, and removes from it
+//! whatever the schema or mtui's text rule refuses, a round with `n` of 0
+//! included.
 //!
 //! What the typed model refuses is only left out of mtui's own reading: an
 //! upload writes mtui's parts into the server's section with
@@ -306,33 +308,6 @@ fn same(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// Removes every `null` member under `value`, naming each, and every object
-/// that held only nulls, which would not read where a value belongs.
-fn drop_nulls(value: &mut Value, at: &mut String, dropped: &mut Vec<Dropped>) {
-    let Value::Object(members) = value else {
-        return;
-    };
-    members.retain(|key, member| {
-        let mark = at.len();
-        at.push('/');
-        at.push_str(&escape_token(key));
-        let keep = if member.is_null() {
-            dropped.push(Dropped {
-                pointer: at.clone(),
-                kind: DroppedKind::Refused,
-                reason: "null is not a value".to_owned(),
-            });
-            false
-        } else {
-            let held = !matches!(member, Value::Object(m) if m.is_empty());
-            drop_nulls(member, at, dropped);
-            !held || !matches!(member, Value::Object(m) if m.is_empty())
-        };
-        at.truncate(mark);
-        keep
-    });
-}
-
 /// The keys the typed model gives each object of the section.
 enum Shape {
     /// A value the model gives no keys to.
@@ -459,6 +434,90 @@ fn strip_unmodelled(value: &mut Value, shape: &Shape, at: &mut String, dropped: 
     }
 }
 
+/// The reason for a value the typed model cannot take.
+const UNREADABLE: &str = "not a value this model reads";
+
+/// The places its kept items were sent in, by the pointer of each list.
+type Places = BTreeMap<String, Vec<usize>>;
+
+/// Removes every `null` under `value` and every value that is no object where
+/// `shape` has one, naming each: serde would fill a struct from a list by
+/// position. `false` when `value` itself is to go: it was refused, or all it
+/// held was dropped and an empty one would be misread. A struct in a struct's
+/// field is emptied instead.
+fn drop_misplaced(
+    value: &mut Value,
+    shape: &Shape,
+    at: &mut String,
+    dropped: &mut Vec<Dropped>,
+    places: &mut Places,
+) -> bool {
+    let object = matches!(shape, Shape::Fields(_) | Shape::Map(_));
+    if value.is_null() || (object && !value.is_object()) {
+        let reason = if value.is_null() {
+            "null is not a value"
+        } else {
+            UNREADABLE
+        };
+        dropped.push(Dropped {
+            pointer: at.clone(),
+            kind: DroppedKind::Refused,
+            reason: reason.to_owned(),
+        });
+        return false;
+    }
+    match value {
+        Value::Object(members) => {
+            let given_empty = members.is_empty();
+            members.retain(|key, member| {
+                let inner = match shape {
+                    Shape::Fields(fields) => {
+                        fields.iter().find(|(name, _)| name == key).map(|f| &f.1)
+                    }
+                    Shape::Map(each) => Some(*each),
+                    _ => None,
+                };
+                let inner = inner.unwrap_or(&LEAF);
+                let mark = at.len();
+                at.push('/');
+                at.push_str(&escape_token(key));
+                let mut keep = drop_misplaced(member, inner, at, dropped, places);
+                at.truncate(mark);
+                if !keep && matches!((shape, inner), (Shape::Fields(_), Shape::Fields(_))) {
+                    // A round without its `counts` would cost the whole list.
+                    *member = json!({});
+                    keep = true;
+                }
+                keep
+            });
+            object || given_empty || !members.is_empty()
+        }
+        Value::Array(items) => {
+            let given_empty = items.is_empty();
+            let each = match shape {
+                Shape::List(each) => *each,
+                _ => &LEAF,
+            };
+            let mut place = 0;
+            let mut kept = Vec::new();
+            items.retain_mut(|item| {
+                let mark = at.len();
+                at.push_str(&format!("/{place}"));
+                let keep = drop_misplaced(item, each, at, dropped, places);
+                at.truncate(mark);
+                if keep {
+                    kept.push(place);
+                }
+                place += 1;
+                keep
+            });
+            places.insert(at.clone(), kept);
+            given_empty || !items.is_empty()
+        }
+        _ => true,
+    }
+}
+
 /// Why a part was left out of a reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DroppedKind {
@@ -486,7 +545,16 @@ impl Statistics {
     /// outside a list that holds nothing is left out, unnamed.
     #[must_use]
     pub fn fit(self) -> (Self, Vec<Dropped>) {
-        let mut fit = Fitter::default();
+        self.fit_sent(Places::new())
+    }
+
+    /// [`fit`](Self::fit), naming an item of a list in `places` by the place
+    /// it was sent in.
+    fn fit_sent(self, places: Places) -> (Self, Vec<Dropped>) {
+        let mut fit = Fitter {
+            places,
+            ..Fitter::default()
+        };
         let fitted = Self {
             time: self
                 .time
@@ -581,42 +649,38 @@ impl Statistics {
     /// The parts of `section` this model reads, less what the schema or
     /// mtui's text rule refuses ([`fit`](Self::fit)). A key the model lacks
     /// is set aside at its own pointer, whatever its depth, without losing
-    /// the keys beside it. Each part of `time` and `tokens` is then read on
-    /// its own, so one that cannot be read is dropped and named without
-    /// losing the rest.
+    /// the keys beside it. A `null` and a value that is no object where one
+    /// belongs are then dropped and named. Each part of `time` and `tokens`
+    /// is then read on its own, so one that cannot be read is dropped and
+    /// named without losing the rest.
     #[must_use]
     pub fn read(mut section: Value) -> (Self, Vec<Dropped>) {
         let mut out = Self::default();
         let mut dropped = Vec::new();
         let mut at = String::from("/statistics");
         strip_unmodelled(&mut section, &SECTION, &mut at, &mut dropped);
-        drop_nulls(&mut section, &mut at, &mut dropped);
-        let mut unreadable = |pointer: String| {
-            dropped.push(Dropped {
-                pointer,
-                kind: DroppedKind::Refused,
-                reason: "not a value this model reads".to_owned(),
-            });
+        let mut places = Places::new();
+        drop_misplaced(&mut section, &SECTION, &mut at, &mut dropped, &mut places);
+        // A value that is no object was named above.
+        let members = |value| match value {
+            Value::Object(members) => members,
+            _ => Map::new(),
         };
-        let Value::Object(section) = section else {
-            unreadable("/statistics".to_owned());
-            return (out, dropped);
-        };
-        for (key, parts) in section {
+        for (key, parts) in members(section) {
             let at = format!("/statistics/{}", escape_token(&key));
-            let Value::Object(parts) = parts else {
-                unreadable(at);
-                continue;
-            };
-            for (part, value) in parts {
+            for (part, value) in members(parts) {
                 let one = json!({ key.clone(): { part.clone(): value } });
                 match serde_json::from_value::<Self>(one) {
                     Ok(read) => out = read.over(out),
-                    Err(_) => unreadable(format!("{at}/{}", escape_token(&part))),
+                    Err(_) => dropped.push(Dropped {
+                        pointer: format!("{at}/{}", escape_token(&part)),
+                        kind: DroppedKind::Refused,
+                        reason: UNREADABLE.to_owned(),
+                    }),
                 }
             }
         }
-        let (fit, mut refused) = out.fit();
+        let (fit, mut refused) = out.fit_sent(places);
         dropped.append(&mut refused);
         (fit, dropped)
     }
@@ -630,6 +694,7 @@ fn held<T: Default + PartialEq>(part: T) -> Option<T> {
 #[derive(Default)]
 struct Fitter {
     dropped: Vec<Dropped>,
+    places: Places,
 }
 
 impl Fitter {
@@ -830,9 +895,11 @@ impl Fitter {
         mut keep: impl FnMut(&mut Self, T, String) -> Option<T>,
     ) -> Option<Vec<T>> {
         let given_empty = items.is_empty();
+        let places = self.places.remove(at);
         let mut out = Vec::new();
         for (i, item) in items.into_iter().enumerate() {
-            let at = format!("{at}/{i}");
+            let place = places.as_ref().map_or(i, |sent| sent[i]);
+            let at = format!("{at}/{place}");
             if out.len() == CAP {
                 self.drop(at, "past the 256-entry cap");
             } else if let Some(item) = keep(self, item, at) {

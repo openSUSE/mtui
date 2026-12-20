@@ -1600,6 +1600,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - A pointer TeReGen names when it refuses a document on `commit` as invalid
   stays on one line also when it holds a Unicode line or paragraph separator
   (U+2028, U+2029): each is shown as a space (#1157).
+- MCP: `report_statistics_write` drops a list, or any other value that is no
+  object, where the report schema asks for an object, and names it in
+  `dropped` at its own pointer; what stands beside it is kept. A list was
+  taken by position, so `{"time": {"wall": [5]}}` was stored as a `total` of
+  5, and a number cost the whole part. A `null` inside a list is dropped and
+  named too, and an item's pointer holds its place in the list as it was
+  sent. A round of `tokens` whose `counts` was dropped is kept with empty
+  `counts`. TeReGen's section is read the same way: `report_check` can show
+  more `statistics-malformed` lines for it, and `commit` still sends such a
+  value back as it came unless a part the client wrote or mtui measured
+  replaces it (#1212). **MCP note:** no schema change.
 - `list_history` and `list_sessions` show the text a host sent as clean
   lines: a carriage return, terminal escape or invisible character in a
   history row or in the session probe's output is dropped, and a tab or

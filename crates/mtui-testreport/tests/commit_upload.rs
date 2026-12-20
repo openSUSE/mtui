@@ -653,6 +653,23 @@ async fn sent_statistics(
     sent_documents(&server).await[0]["statistics"].clone()
 }
 
+/// A list TeReGen holds where an object belongs goes back as it came, and a
+/// written part replaces it even when its values match by position. Mutations
+/// caught: the list read by position, which takes the written `wall` for
+/// unchanged, and the section rebuilt from mtui's reading.
+#[tokio::test]
+async fn a_list_in_an_objects_place_goes_back_as_it_came_until_written() {
+    let section = serde_json::json!({
+        "time": {"wall": [5], "timeline": ["2026-12-14T08:00:00Z"]},
+        "tokens": {"by_phase": {"a": [1, 2]}, "by_tool": [["grep", 3], {"tool": "ok"}, null]},
+    });
+    let written = serde_json::json!({"time": {"wall": {"total": 5}}});
+
+    let mut expected = section.clone();
+    expected["time"]["wall"] = serde_json::json!({"total": 5.0});
+    assert_eq!(sent_statistics(&section, written).await, expected);
+}
+
 /// TeReGen's counts survive a write whose items mtui all refused, and go when
 /// the client sends the lists empty. Mutations caught: a list whose items were
 /// all refused written as an empty one, and a list sent empty not written.

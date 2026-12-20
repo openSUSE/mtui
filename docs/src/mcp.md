@@ -2878,9 +2878,17 @@ edit and is not saved to disk.
 - **Leniency:** a key mtui does not model is dropped alone, at its own
   pointer and whatever its depth, and the keys beside it are read. Each part
   of `time` and `tokens` is then read on its own. A
-  `null`, a part that cannot be read, or one that the report schema would refuse (a bad name, a
+  `null` at any depth, a value that is no object where the report schema asks
+  for one (a list included: it is not read by position), a part that cannot be
+  read, or one that the report schema would refuse (a bad name, a
   negative duration, a timestamp that is not RFC 3339, past a 256-entry cap),
-  is dropped and named in `dropped` as `{pointer, reason}`, as is a text
+  is dropped and named in `dropped` as `{pointer, reason}`, where an item's
+  pointer holds its place in the list as it was sent. A value that is no
+  object where one is asked for goes alone, as does a `null`, unless an item
+  needs it (a round's `kind` or `n`, a `by_tool` item's `tool`): the list then
+  cannot be read. A round of `tokens` whose `counts` was one of the two keeps
+  empty `counts`.
+  Also dropped and named is a text
   (`harness`, a `model` name, a `by_tool` name) holding a control character
   other than tab, newline and carriage return, an invisible format character
   (a bidi control or a zero-width character, say) or a line or paragraph
@@ -2907,8 +2915,8 @@ edit and is not saved to disk.
   other part of it, keys mtui does not model included, goes back as it came.
   A list the client wrote differently from what mtui read of TeReGen's
   replaces that list, so a key mtui does not model inside one of TeReGen's
-  items is not sent back, nor is an item or `model` name mtui left out of
-  that list.
+  items is not sent back, nor is an item, a value in an item or a `model`
+  name mtui left out of that list.
   A section mtui cannot read goes back unchanged without mtui's parts, and
   `commit` says so. A statistics part TeReGen refuses with a 422 is not
   stored: the document is stored with TeReGen's own section and `commit`
@@ -2935,8 +2943,8 @@ request; a `commit` refused for schema drift sends none of it.
   the client owns, because a written-back `waits` or `host_time` replaces
   what mtui measures later, and a list written back with a change replaces
   TeReGen's list, so the keys mtui does not model inside TeReGen's items,
-  and the items and `model` names mtui left out of the list, none of which
-  the reply shows, are not sent back.
+  and the items, values in items and `model` names mtui left out of the
+  list, none of which the reply shows, are not sent back.
 - **Not served:** `served` is false, `statistics` is what mtui read of
   TeReGen's copy alone, and `not_served` says so.
 
