@@ -1481,6 +1481,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   refused a regeneration, is now written as `\u{2028}` or `\u{2029}`: a log
   viewer that breaks the line there showed the rest as a record of its own
   (#1180).
+- A pointer TeReGen names when it refuses a document on `commit` as invalid
+  stays on one line also when it holds a Unicode line or paragraph separator
+  (U+2028, U+2029): each is shown as a space (#1157).
 - A terminal escape sequence or an invisible character in a URL no longer
   hides its user name and password from the masking where mtui itself logs
   or prints that URL (#1161).
