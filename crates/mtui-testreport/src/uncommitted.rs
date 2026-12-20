@@ -1414,17 +1414,23 @@ mod tests {
     /// A copy an earlier run saved on the copy written onto moves its base
     /// only: its document, time and writer stay, and it restores in this run
     /// and in a later one. Mutations caught: the loaded document written over
-    /// the saved edits, the base moved on disk only.
+    /// the saved edits, the base moved on disk only, this process or the
+    /// current time written into it.
     #[test]
     fn a_statistics_write_moves_the_base_of_a_pending_copy_and_keeps_its_edits() {
         let tmp = tempfile::tempdir().unwrap();
-        let before = orphan(tmp.path(), "PASSED");
+        let mut wanted: Value = serde_json::from_slice(&orphan(tmp.path(), "PASSED")).unwrap();
+        wanted["saved_at"] = json!("2026-01-02T03:04:05Z");
+        wanted["writer"] = json!({
+            "pid": std::process::id() + 1, "host": "another-host",
+            "started": "2026-01-02T03:04:05Z",
+        });
+        plant(tmp.path(), wanted.to_string().as_bytes());
         let mut report = report_found(tmp.path(), Some("\"e1\""));
 
         let job = report.base_mut().adopt_synced(&synced("\"e1\"", "\"e2\""));
         job.expect("adopted").expect("a save").run().unwrap();
 
-        let mut wanted: Value = serde_json::from_slice(&before).unwrap();
         wanted["etag"] = json!("\"e2\"");
         assert_eq!(saved_json(tmp.path()), wanted);
         assert_eq!(

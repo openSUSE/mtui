@@ -94,6 +94,17 @@ fn finish_capture() -> Vec<(Sink, String)> {
     SINK.with(|s| s.borrow_mut().take()).unwrap_or_default()
 }
 
+/// Runs `fut` and returns the messages it logs on this thread, taken from the
+/// sink whose level no test moves.
+pub(crate) async fn logged_by<T>(fut: impl Future<Output = T>) -> (T, Vec<String>) {
+    let _ = control();
+    start_capture();
+    let out = fut.await;
+    let lines = finish_capture().into_iter();
+    let logged = lines.filter(|(sink, _)| *sink == Sink::Diag);
+    (out, logged.map(|(_, line)| line).collect())
+}
+
 fn seen(lines: &[(Sink, String)], sink: Sink) -> Vec<&str> {
     lines
         .iter()
