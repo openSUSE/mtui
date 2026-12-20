@@ -742,30 +742,36 @@ async fn a_last_actor_who_only_prints_like_one_of_two_holders_does_not_pick_them
     );
 }
 
-/// Documents on which [`USER`] holds nothing: [`LOOKALIKE`] holds qam-sle, by
-/// an accept or a reopen, or has the open review that would make `USER`'s
-/// reopen an assignment.
-fn held_only_by_a_lookalike() -> [String; 3] {
-    let open = user_review(LOOKALIKE, "new", &[(LOOKALIKE, T_ASSIGNED, ASSIGN)]);
-    [(LOOKALIKE, ACCEPT), (LOOKALIKE, REOPEN), (USER, REOPEN)].map(|(who, event)| {
-        group_review("qam-sle", "accepted", &[(who, T_ASSIGNED, event)]) + &open
+/// Callers with a document on which they hold nothing, as the login that
+/// prints like theirs holds qam-sle, by an accept or a reopen, or has the open
+/// review that would make the caller's own reopen an assignment.
+fn held_only_by_a_lookalike() -> [(&'static str, String); 4] {
+    [
+        (USER, LOOKALIKE, LOOKALIKE, ACCEPT),
+        (USER, LOOKALIKE, LOOKALIKE, REOPEN),
+        (USER, LOOKALIKE, USER, REOPEN),
+        (LOOKALIKE, USER, LOOKALIKE, REOPEN),
+    ]
+    .map(|(caller, assigned, who, event)| {
+        let reviews = group_review("qam-sle", "accepted", &[(who, T_ASSIGNED, event)])
+            + &user_review(assigned, "new", &[(assigned, T_ASSIGNED, ASSIGN)]);
+        (caller, reviews)
     })
 }
 
 #[tokio::test]
 async fn unassign_refuses_a_caller_who_only_prints_like_the_holder() {
-    for reviews in held_only_by_a_lookalike() {
+    for (caller, reviews) in held_only_by_a_lookalike() {
         let api = MockServer::start().await;
         mount_get_request(&api, request_xml("review", &reviews)).await;
         mount_post_request(&api, "56789").await;
         assert_eq!(
-            qam::unassign(&client_for(&api), &rrid(), USER, &[])
+            qam::unassign(&client_for(&api), &rrid(), caller, &[])
                 .await
                 .map_err(|e| e.to_string()),
-            Err(
-                "qamuser holds no review assignment on request 56789; nothing to unassign"
-                    .to_owned()
-            ),
+            Err(format!(
+                "{caller} holds no review assignment on request 56789; nothing to unassign"
+            )),
             "{reviews:?}"
         );
         assert_eq!(post_count(&api).await, 0);
@@ -774,20 +780,19 @@ async fn unassign_refuses_a_caller_who_only_prints_like_the_holder() {
 
 #[tokio::test]
 async fn approve_refuses_a_caller_who_only_prints_like_the_holder() {
-    for reviews in held_only_by_a_lookalike() {
+    for (caller, reviews) in held_only_by_a_lookalike() {
         let api = MockServer::start().await;
         let teregen = MockServer::start().await;
         mount_get_request(&api, request_xml("review", &reviews)).await;
         mount_document(&teregen, document(Some("PASSED"), None)).await;
         mount_post_request(&api, "56789").await;
         assert_eq!(
-            approve_with(&api, &teregen)
+            approve_as(caller, &api, &teregen)
                 .await
                 .map_err(|e| e.to_string()),
-            Err(
-                "qamuser is not assigned to request 56789; assign it to yourself before approving"
-                    .to_owned()
-            ),
+            Err(format!(
+                "{caller} is not assigned to request 56789; assign it to yourself before approving"
+            )),
             "{reviews:?}"
         );
         assert_eq!(post_count(&api).await, 0);
@@ -796,19 +801,25 @@ async fn approve_refuses_a_caller_who_only_prints_like_the_holder() {
 
 #[tokio::test]
 async fn an_approval_or_revert_by_a_lookalike_does_not_end_the_callers_assignment() {
-    let approval = group_review("qam-sle", "accepted", &[(USER, T_ASSIGNED, ACCEPT)])
-        + &user_review(LOOKALIKE, "accepted", &[(LOOKALIKE, T_APPROVED, ACCEPT)]);
+    let approval = |holder, approver| {
+        group_review("qam-sle", "accepted", &[(holder, T_ASSIGNED, ACCEPT)])
+            + &user_review(approver, "accepted", &[(approver, T_APPROVED, ACCEPT)])
+    };
     let revert = group_review(
         "qam-sle",
         "accepted",
         &[(USER, T_ASSIGNED, ACCEPT), (LOOKALIKE, T_APPROVED, REOPEN)],
     );
-    for reviews in [approval, revert] {
+    for (caller, reviews) in [
+        (USER, approval(USER, LOOKALIKE)),
+        (LOOKALIKE, approval(LOOKALIKE, USER)),
+        (USER, revert),
+    ] {
         let api = MockServer::start().await;
         mount_get_request(&api, request_xml("review", &reviews)).await;
         mount_post_request(&api, "56789").await;
         assert_eq!(
-            qam::unassign(&client_for(&api), &rrid(), USER, &[])
+            qam::unassign(&client_for(&api), &rrid(), caller, &[])
                 .await
                 .map_err(|e| e.to_string()),
             Ok(()),
@@ -1507,12 +1518,16 @@ async fn mount_assigned_request(api: &MockServer) {
 }
 
 async fn approve_with(api: &MockServer, teregen: &MockServer) -> Result<(), ObsError> {
+    approve_as(USER, api, teregen).await
+}
+
+async fn approve_as(caller: &str, api: &MockServer, teregen: &MockServer) -> Result<(), ObsError> {
     qam::approve(
         &client_for(api),
         &v2_for(teregen),
         "https://qam.suse.de/reports",
         &rrid(),
-        USER,
+        caller,
         &[],
         None,
     )
