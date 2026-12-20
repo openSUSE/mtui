@@ -3022,7 +3022,10 @@ is not stamped.
   (`report_statistics_sync` still sends them first, as it reads TeReGen's
   copy itself). The 15
   seconds are per template, so with `all_templates` a TeReGen that does not
-  answer delays each later template's decision by that long. An MCP client
+  answer delays each later template's decision by that long. The save to disk
+  of the uncommitted edits after a stored stamp is outside the 15 seconds and
+  does not watch a cancel, so a stalling disk holds the call until it ends or,
+  after a cancel over MCP, is force-aborted. An MCP client
   that cancels its own call gets no reply, so it sees neither line; the REPL
   and a job stopped with `job_cancel` do.
 - **`revision`:** unchanged by the stamp, as statistics are not part of the

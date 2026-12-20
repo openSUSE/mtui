@@ -26,7 +26,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   that cannot be read, a connection error), the line reads `may not have
   been recorded` and ends `; if the next commit of this template is refused
   as changed, reload it`, as an upload already sent is not recalled. The 15
-  seconds are per template under `--all-templates`. Nothing is stamped or
+  seconds are per template under `--all-templates`; the save to disk of
+  uncommitted edits after a stored stamp is outside them and does not watch a
+  cancel. Nothing is stamped or
   printed when no report document is loaded. The document's `revision` is
   unchanged by it. Uncommitted edits saved to disk move to the stored
   copy's `ETag` once the stamp, or `report_statistics_sync`, was stored and

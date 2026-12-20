@@ -6292,6 +6292,56 @@ async fn report_statistics_sync_moves_the_saved_edits_to_the_stored_copy() {
     assert_eq!(saved()["etag"], json!("\"new\""));
 }
 
+/// Saved edits that cannot be moved to the stored copy's `ETag`, here in a
+/// report directory that is not writable, are only logged: the write is
+/// `stored` and adopted, and the saved file stays as it was. Mutations
+/// caught: the failure reported as the template's result, the warning dropped.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(log_level)]
+async fn report_statistics_sync_only_logs_saved_edits_it_cannot_move() {
+    use std::fs::{Permissions, set_permissions};
+    use std::os::unix::fs::PermissionsExt as _;
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    mount_teregen_auth(&server).await;
+    mount_teregen_copy(&server, RRID).await;
+    let session = sync_session(&server, dir.path().join("token.json")).await;
+    let wd = dir.path().join("report");
+    session
+        .session()
+        .lock()
+        .await
+        .with_report_mut(RRID, |r| {
+            let base = r.base_mut();
+            base.path = Some(wd.join("log"));
+            base.mark_document_authored(&["/comment"]).expect("saved");
+        })
+        .unwrap();
+    let file = mtui_testreport::uncommitted::file_in(&wd);
+    let saved = std::fs::read(&file).unwrap();
+    set_permissions(&wd, Permissions::from_mode(0o500)).unwrap();
+    std::fs::write(wd.join("probe"), b"")
+        .expect_err("premise: the directory is not writable (root?)");
+
+    let sync = try_call(&session, "report_statistics_sync", json!({}));
+    let (out, logged) = crate::log_level::logged_by(sync).await;
+
+    // Lets `tempdir` clean up.
+    set_permissions(&wd, Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        out.expect("the tool succeeds"),
+        json!({"results": {RRID: "stored", OTHER: "nothing to send"}})
+    );
+    let warning = "uncommitted document edits not saved";
+    let warned = logged.iter().filter(|line| *line == warning).count();
+    assert_eq!(warned, 1, "{logged:?}");
+    let guard = session.session().lock().await;
+    let etag = guard.with_report(RRID, |r| r.base().document_etag.clone());
+    assert_eq!(etag.unwrap().as_deref(), Some("\"new\""));
+    assert!(std::fs::read(&file).unwrap() == saved);
+}
+
 /// Sync saves after the session mutex is released: while the save is stuck
 /// on the lock file (a FIFO with no reader), the session can be locked.
 /// Mutations caught: the save run inside the session lock, or not at all.

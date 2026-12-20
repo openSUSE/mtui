@@ -36,9 +36,9 @@ impl From<String> for Unstored {
     }
 }
 
-/// Records `at` as the active report's `decided_at` on TeReGen, over any
-/// TeReGen's copy holds, unless the client wrote one in this session, sent or
-/// not.
+/// Records `at` as the active report's `decided_at` on TeReGen, replacing the
+/// one TeReGen's copy holds, unless the client wrote one in this session, sent
+/// or not.
 /// Call it only once the backend has accepted the decision: nothing here is
 /// an error, and a stamp not known to be stored prints one line.
 pub(crate) async fn stamp(session: &mut Session, at: Timestamp) {
@@ -162,7 +162,7 @@ mod tests {
         set_bare_report_wd, write_oscrc,
     };
     use crate::commands::testkit::{
-        Buffer, NoOscrc, empty_session, fake_report, matches, session_with_hosts,
+        Buffer, NoOscrc, empty_session, fake_report, log_capture, matches, session_with_hosts,
     };
     use crate::error::{CommandError, CommandResult};
 
@@ -535,6 +535,18 @@ mod tests {
         serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
     }
 
+    /// Turns that copy into one another process saved at a past time.
+    fn saved_by_another_process(dir: &Path, case: Case) -> Value {
+        let mut saved = saved_copy(dir, case);
+        saved["saved_at"] = json!(EARLIER);
+        saved["writer"] = json!({
+            "pid": std::process::id() + 1, "host": "another-host", "started": EARLIER,
+        });
+        let file = mtui_testreport::uncommitted::file_in(&dir.join(case.id()));
+        std::fs::write(file, saved.to_string()).unwrap();
+        saved
+    }
+
     /// The address of a relay to `teregen` that passes an upload on and then
     /// drops the connection without relaying the answer.
     async fn dropping_uploads(teregen: std::net::SocketAddr) -> String {
@@ -807,7 +819,7 @@ mod tests {
     /// A cancel that lands once the decision is posted leaves it a success
     /// and sends no stamp. Mutations caught: the cancel not watched, which
     /// is reported as possibly stored; the cancel reported as the command's
-    /// failure.
+    /// failure; the session's `ETag` moved though nothing was uploaded.
     #[tokio::test]
     #[serial_test::serial(osc_config_env)]
     async fn a_cancel_after_the_post_keeps_the_decision_and_sends_no_stamp() {
@@ -824,12 +836,15 @@ mod tests {
             let lines = w.lines();
             assert_eq!(not_recorded(&lines), "cancelled", "{case:?}");
             assert!(lines.contains(&case.done()), "{case:?}");
+            let etag = w.base().document_etag.as_deref();
+            assert_eq!(etag, Some("\"srv\""), "{case:?}");
         }
     }
 
     /// A cancel that lands while the upload is on its way cannot recall it,
-    /// so the line says the time may be stored. Mutation caught: the cancel
-    /// reported as a stamp that was not stored.
+    /// so the line says the time may be stored, and the session stays on the
+    /// `ETag` it holds. Mutations caught: the cancel reported as a stamp that
+    /// was not stored, the session's `ETag` moved.
     #[tokio::test]
     #[serial_test::serial(osc_config_env)]
     async fn a_cancel_during_the_upload_says_the_stamp_may_be_stored() {
@@ -846,6 +861,8 @@ mod tests {
             let lines = w.lines();
             assert_eq!(maybe_recorded(&lines), "cancelled", "{case:?}");
             assert!(lines.contains(&case.done()), "{case:?}");
+            let etag = w.base().document_etag.as_deref();
+            assert_eq!(etag, Some("\"srv\""), "{case:?}");
         }
     }
 
@@ -1040,9 +1057,10 @@ mod tests {
 
     /// Edits an earlier session saved and this one neither restored nor
     /// discarded are not overwritten by the stamp: the saved copy keeps them
-    /// and only its `ETag` moves, so a later session restores them.
-    /// Mutations caught: the loaded document saved over the edits, the saved
-    /// copy left on the older `ETag`.
+    /// and the time and process they were saved by, and only its `ETag` moves,
+    /// so a later session restores them. Mutations caught: the loaded document
+    /// saved over the edits, the saved copy left on the older `ETag`, this
+    /// process or the current time written into it.
     #[tokio::test]
     #[serial_test::serial(osc_config_env)]
     async fn a_decision_keeps_the_edits_an_earlier_session_saved() {
@@ -1054,7 +1072,7 @@ mod tests {
             let mut first = loaded_in(dir.path(), &server, case, &[]).await;
             edit(&mut first);
             drop(first);
-            let mut wanted = saved_copy(dir.path(), case);
+            let mut wanted = saved_by_another_process(dir.path(), case);
             let mut second = loaded_in(dir.path(), &server, case, &[]).await;
             assert_eq!(comment(&second).as_deref(), Some("stored on teregen"));
 
@@ -1067,6 +1085,49 @@ mod tests {
             drop(second);
             let later = loaded_in(dir.path(), &server, case, &["--restore-uncommitted"]).await;
             assert_eq!(comment(&later).as_deref(), Some(EDIT), "{case:?}");
+        }
+    }
+
+    /// Saved edits that cannot be moved to the stamp's `ETag`, here in a report
+    /// directory that is not writable, are only logged: the decision succeeds,
+    /// prints no further line and the session is on the stored copy, while the
+    /// saved file stays as it was. Mutations caught: the failure reported as a
+    /// stamp that was not stored, the warning dropped.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn saved_edits_that_cannot_be_moved_are_only_logged() {
+        use std::fs::{Permissions, set_permissions};
+        use std::os::unix::fs::PermissionsExt as _;
+        for case in [Case::ObsApprove, Case::ObsReject] {
+            let mut w = willing(case).await;
+            let dir = tempfile::tempdir().unwrap();
+            w.session.metadata_mut().base_mut().path = Some(dir.path().join("log"));
+            edit(&mut w.session);
+            let file = mtui_testreport::uncommitted::file_in(dir.path());
+            let saved = std::fs::read(&file).unwrap();
+            set_permissions(dir.path(), Permissions::from_mode(0o500)).unwrap();
+            let denied = std::fs::write(dir.path().join("probe"), b"")
+                .expect_err("premise: the directory is not writable (root?)");
+
+            log_capture::start();
+            let decided = w.decide(&[]).await;
+            let logged = log_capture::take();
+
+            // Lets `tempdir` clean up.
+            set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+            decided.unwrap();
+            assert_eq!(w.lines(), case.printed(), "{case:?}");
+            let warned: Vec<String> = logged
+                .into_iter()
+                .filter(|e| e.message.as_deref() == Some("uncommitted document edits not saved"))
+                .filter_map(|e| e.error)
+                .collect();
+            let wanted = format!("writing {}: {denied}", file.display());
+            assert_eq!(warned, [wanted], "{case:?}");
+            let etag = w.base().document_etag.as_deref();
+            assert_eq!(etag, Some("\"fresh\""), "{case:?}");
+            assert!(std::fs::read(&file).unwrap() == saved, "{case:?}");
         }
     }
 
