@@ -319,6 +319,8 @@ fn join_lock_refusals(refusals: &[LockRefusal]) -> String {
 }
 
 /// Why an upload was refused (see [`HostError::UploadRefused`]).
+///
+/// A `dir` is built cleaned but not cut, for display only.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum UploadRefusal {

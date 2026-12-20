@@ -1618,6 +1618,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   where it gives a reason, and the error itself is only in the log.
   `reload_products` reports the host as failed and keeps its previous
   products (#1174).
+- `upload to ... refused on ...` shows the directory it names as clean text:
+  without terminal escapes and other control or invisible characters, and with
+  a space for a line break. With a relative destination that directory starts
+  with the one the host's SFTP server names, and the REPL's `put` printed it
+  as it came. The error does not cut the directory, but MCP `put` still cuts a
+  host's whole error at 2000 characters, so a very long directory can push the
+  reason past the cut. An ordinary path prints as before (#1187).
 - An `sftp error on <host>: ...` message shows its reason as one clean line
   cut at 300 characters. The reason can be the text the host's SFTP server
   sent with a status, and a line break, terminal escape or bidirectional

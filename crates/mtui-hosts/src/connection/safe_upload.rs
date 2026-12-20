@@ -373,25 +373,21 @@ fn check_ancestor(
     uid: u32,
 ) -> std::result::Result<(), UploadRefusal> {
     let (Some(perm), Some(owner)) = (permission_bits(attrs), attrs.uid) else {
-        return Err(UploadRefusal::MissingAttributes {
-            dir: dir.to_owned(),
-        });
+        return Err(UploadRefusal::MissingAttributes { dir: shown(dir) });
     };
     if perm & S_IFMT != S_IFDIR {
-        return Err(UploadRefusal::NotDirectory {
-            dir: dir.to_owned(),
-        });
+        return Err(UploadRefusal::NotDirectory { dir: shown(dir) });
     }
     if owner != 0 && owner != uid {
         return Err(UploadRefusal::ForeignOwner {
-            dir: dir.to_owned(),
+            dir: shown(dir),
             owner,
             uid,
         });
     }
     if perm & OTHERS_WRITE != 0 && perm & STICKY == 0 {
         return Err(UploadRefusal::WritableNotSticky {
-            dir: dir.to_owned(),
+            dir: shown(dir),
             mode: perm & 0o7777,
         });
     }
@@ -601,10 +597,7 @@ async fn verify_stage<O: SftpOps>(ops: &O, dir: &str, uid: u32) -> std::result::
         .await
         .map_err(|e| failed(&format!("inspect staging directory {}", shown(dir)), &e))?;
     let (Some(perm), Some(owner)) = (permission_bits(&attrs), attrs.uid) else {
-        return Err(UploadRefusal::MissingAttributes {
-            dir: dir.to_owned(),
-        }
-        .into());
+        return Err(UploadRefusal::MissingAttributes { dir: shown(dir) }.into());
     };
     if perm & S_IFMT != S_IFDIR || owner != uid || perm & 0o777 != 0o700 {
         return Err(Fail::plain(format!(
@@ -797,6 +790,7 @@ mod tests {
         Dir { mode: u32, uid: u32 },
         File { mode: u32, uid: u32, data: Vec<u8> },
         Link,
+        NoAttrs,
     }
 
     fn status(code: StatusCode) -> SftpError {
@@ -931,6 +925,7 @@ mod tests {
                 Node::Dir { mode, uid } => (DIR, *mode, *uid, 0),
                 Node::File { mode, uid, data } => (REG, *mode, *uid, data.len() as u64),
                 Node::Link => (LNK, 0o777, UID, 0),
+                Node::NoAttrs => return FileAttributes::empty(),
             };
             FileAttributes {
                 permissions: Some(type_bits | mode),
@@ -1554,6 +1549,79 @@ mod tests {
                  publishing rename got no verdict (Timeout); staging {stage} may remain"
             )
         );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_shows_its_directory_cleaned_by_component_and_uncut() {
+        let hostile = fake_with_hostile_start().start;
+        let clean = "/home/a bcdef";
+        let longest = format!("/{}", "x".repeat(MAX_START_DIR - 1));
+        let dir = |mode, uid| Node::Dir { mode, uid };
+        let bare = "has no ownership or mode attributes";
+        for (start, dest, at, shown) in [
+            (&*hostile, "f", &*hostile, clean),
+            (
+                &hostile,
+                "d/f",
+                &format!("{hostile}/d"),
+                &format!("{clean}/d"),
+            ),
+            (&longest, "f", &longest, &longest),
+            ("/home/u", "/srv/é b/f", "/srv/é b", "/srv/é b"),
+        ] {
+            for (node, why) in [
+                (Node::NoAttrs, bare),
+                (Node::Link, "is not a plain directory"),
+                (
+                    dir(0o755, 4242),
+                    "is owned by uid 4242, not root or the upload user (uid 1000)",
+                ),
+                (
+                    dir(0o777, UID),
+                    "is group- or world-writable without the sticky bit (mode 0777)",
+                ),
+            ] {
+                let mut fake = Fake::new();
+                fake.start = start.to_owned();
+                fake.put(start, dir(0o755, UID));
+                fake.put(at, node);
+                let err = upload(&fake, b"NEW", dest).await.unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    format!("upload to {dest} refused on h1: {shown} {why}")
+                );
+            }
+        }
+
+        for (start, shown) in [(&*hostile, clean), (&longest, &longest)] {
+            let mut fake = Fake::new();
+            fake.start = start.to_owned();
+            fake.put(start, dir(0o755, UID));
+            fake.bare_stage_attrs = true;
+            let err = upload(&fake, b"NEW", "f").await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("upload to f refused on h1: {shown}/.mtui-upload-n1 {bare}")
+            );
+            assert_no_stage_left(&fake, start);
+        }
+    }
+
+    #[tokio::test]
+    async fn every_request_uses_a_hostile_start_directory_as_the_server_gave_it() {
+        let fake = fake_with_hostile_start();
+        let target = format!("{}/d/f", fake.start);
+        upload(&fake, b"NEW", "d/f").await.expect("upload");
+        assert_eq!(file_data(&fake, &target), b"NEW");
+        assert_no_stage_left(&fake, "/");
+
+        fake.fail("write", "", status(StatusCode::PermissionDenied));
+        upload(&fake, b"TWO", "d/f").await.unwrap_err();
+        assert_eq!(file_data(&fake, &target), b"NEW");
+        assert_no_stage_left(&fake, "/");
+
+        let ops = fake.ops();
+        assert!(!ops.iter().any(|l| l.contains("/home/a bcdef")), "{ops:?}");
     }
 
     #[tokio::test]
