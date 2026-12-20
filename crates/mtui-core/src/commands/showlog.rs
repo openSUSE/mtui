@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgMatches};
 use serde_json::{Value, json};
 
-use super::support::{add_hosts_arg, complete_fanout, hosts_arg, page_output, select_hosts};
+use super::support::{add_hosts_arg, complete_fanout, hosts_arg, page_host_output, select_hosts};
 use crate::command::{Command, OneTemplate, Scope};
 use crate::display::CommandPromptDisplay;
 use crate::error::{CommandError, CommandResult};
@@ -238,7 +238,7 @@ impl Command for ShowLog {
             );
         }
 
-        page_output(session, &output).await;
+        page_host_output(session, &output).await;
         Ok(())
     }
 }
@@ -1186,6 +1186,34 @@ mod tests {
             out.contains("log from h1") && out.contains("uname -a"),
             "{out}"
         );
+    }
+
+    /// The REPL's pager shows no userinfo of a URL in the log that its filter
+    /// joins.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    #[allow(unsafe_code)]
+    async fn paged_log_is_masked_as_it_is_shown() {
+        unsafe {
+            std::env::set_var("ACCTEST_COLS", "80");
+            std::env::set_var("ACCTEST_ROWS", "40");
+        }
+        let (mut session, buf) = session_scripting(
+            "SUSE:Maintenance:1:1",
+            "h1",
+            "zypper lr -u",
+            "https://alice:s3cret\u{1b}]0;title\u{7}@host.example/p\n",
+        );
+        session.targets_mut().run("zypper lr -u").await;
+        session.is_repl = true;
+        let args = matches(&ShowLog, &["-t", "h1"]);
+        ShowLog.call(&mut session, &args).await.unwrap();
+        unsafe {
+            std::env::remove_var("ACCTEST_COLS");
+            std::env::remove_var("ACCTEST_ROWS");
+        }
+        let out = buf.contents();
+        assert!(out.contains("\nhttps://***@host.example/p\n"), "{out:?}");
     }
 
     /// A template holding `-t h1` only as a retained log still answers a

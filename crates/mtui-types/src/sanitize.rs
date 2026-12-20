@@ -1,5 +1,8 @@
 //! Rendering text mtui did not author safe to print on a terminal.
 
+use std::iter::Peekable;
+use std::str::CharIndices;
+
 /// Appended where [`sanitize_external`] cut its input, so a bounded row cannot
 /// be mistaken for the whole of what the server sent.
 pub const TRUNCATION_MARK: &str = "…[truncated]";
@@ -37,36 +40,44 @@ const LIST_LIMIT: usize = 10;
 pub fn sanitize_external(text: &str, limit: Option<usize>) -> String {
     let limit = limit.unwrap_or(usize::MAX);
     let mut out = String::with_capacity(text.len());
-    let mut kept = 0usize;
-    let mut chars = text.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        let keep = match ch {
-            '\u{1b}' => {
-                skip_escape(&mut chars);
-                false
-            }
-            '\u{9b}' => {
-                skip_csi(&mut chars);
-                false
-            }
-            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => {
-                skip_control_string(&mut chars);
-                false
-            }
-            '\n' | '\t' => true,
-            c => !(c.is_control() || is_invisible_format(c)),
-        };
-        if keep {
-            if kept == limit {
-                out.push_str(TRUNCATION_MARK);
-                break;
-            }
-            out.push(ch);
-            kept += 1;
+    for (kept, (_, ch)) in kept_chars(text).enumerate() {
+        if kept == limit {
+            out.push_str(TRUNCATION_MARK);
+            break;
         }
+        out.push(ch);
     }
     out
+}
+
+/// The characters [`sanitize_external`] keeps, each with its byte offset in
+/// `text`.
+pub(crate) fn kept_chars(text: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    let mut chars = text.char_indices().peekable();
+    std::iter::from_fn(move || {
+        loop {
+            let (at, ch) = chars.next()?;
+            let keep = match ch {
+                '\u{1b}' => {
+                    skip_escape(&mut chars);
+                    false
+                }
+                '\u{9b}' => {
+                    skip_csi(&mut chars);
+                    false
+                }
+                '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => {
+                    skip_control_string(&mut chars);
+                    false
+                }
+                '\n' | '\t' => true,
+                c => !(c.is_control() || is_invisible_format(c)),
+            };
+            if keep {
+                return Some((at, ch));
+            }
+        }
+    })
 }
 
 /// Whether `c` is a format character that renders nothing yet changes what a
@@ -97,13 +108,13 @@ pub fn is_invisible_format(c: char) -> bool {
 }
 
 /// Consumes the rest of an `ESC`-introduced sequence, the `ESC` already taken.
-fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars>) {
-    match chars.next() {
+fn skip_escape(chars: &mut Peekable<CharIndices>) {
+    match chars.next().map(|(_, c)| c) {
         Some('[') => skip_csi(chars),
         Some(']' | 'P' | 'X' | '^' | '_') => skip_control_string(chars),
         // `ESC <intermediates> <final>` (`ESC ( B`); a lone final was just taken.
         Some(c) if is_intermediate(c) => {
-            while chars.peek().is_some_and(|c| is_intermediate(*c)) {
+            while chars.peek().is_some_and(|&(_, c)| is_intermediate(c)) {
                 chars.next();
             }
             chars.next();
@@ -116,16 +127,16 @@ fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars>) {
 ///
 /// A missing final byte leaves the tail in place rather than swallowing text:
 /// without the introducer it is inert.
-fn skip_csi(chars: &mut std::iter::Peekable<std::str::Chars>) {
+fn skip_csi(chars: &mut Peekable<CharIndices>) {
     while chars
         .peek()
-        .is_some_and(|c| ('\u{20}'..='\u{3f}').contains(c))
+        .is_some_and(|(_, c)| ('\u{20}'..='\u{3f}').contains(c))
     {
         chars.next();
     }
     if chars
         .peek()
-        .is_some_and(|c| ('\u{40}'..='\u{7e}').contains(c))
+        .is_some_and(|(_, c)| ('\u{40}'..='\u{7e}').contains(c))
     {
         chars.next();
     }
@@ -135,12 +146,12 @@ fn skip_csi(chars: &mut std::iter::Peekable<std::str::Chars>) {
 ///
 /// An unterminated one eats the remainder, exactly as the terminal would — this
 /// is what keeps an OSC 52 clipboard write from reaching it.
-fn skip_control_string(chars: &mut std::iter::Peekable<std::str::Chars>) {
-    while let Some(c) = chars.next() {
+fn skip_control_string(chars: &mut Peekable<CharIndices>) {
+    while let Some((_, c)) = chars.next() {
         match c {
             '\u{7}' | '\u{9c}' => return,
             '\u{1b}' => {
-                if chars.peek() == Some(&'\\') {
+                if chars.peek().is_some_and(|&(_, c)| c == '\\') {
                     chars.next();
                 }
                 return;

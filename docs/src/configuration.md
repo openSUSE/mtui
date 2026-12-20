@@ -386,7 +386,10 @@ oscrc.
   command — log lines, the timeout prompt, errors, and the command and output
   kept in the per-host log that `showlog` and `export` print — masks the userinfo
   to `***`, including a URL a remote tool echoes back in its output. A password
-  that appears without a `scheme://…@` URL around it is not recognised.
+  that appears without a `scheme://…@` URL around it is not recognised. The
+  stored log keeps the host's bytes: a terminal escape sequence between a
+  password and its `@` hides the URL from that masking. The REPL's pager drops
+  such sequences and masks the URL as it is then shown.
 - Every command a host runs is kept with its output on disk, in
   `command_logs/<RRID>.jsonl` under the data directory, for 90 days after the
   file's last write, and only `scheme://user:pass@` URL userinfo is masked in it.

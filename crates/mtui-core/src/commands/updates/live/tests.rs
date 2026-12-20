@@ -2373,29 +2373,37 @@ fn an_untracked_failure_reason_with_an_at_sign_is_kept() {
     assert_eq!(failed.reason.as_deref(), Some(reason));
 }
 
-/// The reason is masked as given and again once the filter has joined a URL,
-/// both before the cut.
+/// The reason shows no userinfo of a URL that the filter joins, whose `@` it
+/// drops or whose separator it takes, and is masked before the cut.
 #[test]
-fn an_untracked_failure_reason_is_masked_before_and_after_the_filter() {
-    let mut failed = untracked::Untracked::not_read(Queue::Slfo, "");
-    failed.fail("GET https://alice:s3cret\u{1b}]x/\u{7}@host.example/p failed");
-    assert_eq!(
-        failed.reason.as_deref(),
-        Some("GET https://***@host.example/p failed")
-    );
-    // Filtered first, the CSI would take the separator and hide the URL.
-    failed.fail("GET https\u{9b}://alice:s3cret@host.example/p failed");
-    assert_eq!(
-        failed.reason.as_deref(),
-        Some("GET httpshost.example/p failed")
-    );
-    failed.fail(&format!(
+fn an_untracked_failure_reason_is_masked_as_it_is_shown() {
+    let reason = |text: &str| {
+        let mut failed = untracked::Untracked::not_read(Queue::Slfo, "");
+        failed.fail(text);
+        failed.reason.unwrap()
+    };
+    let long = format!(
         "GET https://alice:{}\u{1b}]x/\u{7}@host.example/p",
         "s".repeat(2 * TEXT_LIMIT)
-    ));
+    );
+    let given = [
+        "GET https://alice:s3cret\u{1b}]x/\u{7}@host.example/p\nfailed",
+        "GET https://alice:s3cret\u{9b}@host.example/p\nfailed",
+        "GET https://alice:s3cret\u{1b}[/@host.example/p\nfailed",
+        "GET https://alice:s3cret\u{9b}/@host.example/p\nfailed",
+        "GET https\u{9b}://alice:s3cret@host.example/p failed",
+        &long,
+    ];
     assert_eq!(
-        failed.reason.as_deref(),
-        Some("GET https://***@host.example/p")
+        given.map(reason),
+        [
+            "GET https://***@host.example/p failed",
+            "GET https://***@host.example/p failed",
+            "GET https://***@host.example/p failed",
+            "GET https://***@host.example/p failed",
+            "GET https***@host.example/p failed",
+            "GET https://***@host.example/p",
+        ]
     );
 }
 

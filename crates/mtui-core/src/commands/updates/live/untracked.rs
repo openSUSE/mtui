@@ -14,7 +14,7 @@ use std::time::Duration;
 use mtui_config::Config;
 use mtui_datasources::gitea::{DEFAULT_GROUP, OpenPull, open_pulls_page};
 use mtui_datasources::{HttpClient, TeReGen, UpdatesQuery, sanitize_url};
-use mtui_types::url_redaction::sanitize_urls_in_text;
+use mtui_types::url_redaction::sanitize_text;
 use mtui_types::{RequestKind, RequestReviewID};
 use serde::Serialize;
 use serde_json::Value;
@@ -175,9 +175,8 @@ impl Untracked {
 
     pub(super) fn fail(&mut self, reason: &str) {
         self.status = Status::Failed;
-        // Masked as given and again after the filter, which can join a URL; then cut.
-        let shown = sanitize_urls_in_text(&one_line(&sanitize_urls_in_text(reason), None));
-        self.reason = Some(one_line(&shown, Some(TEXT_LIMIT)));
+        // Masked and filtered in one step, then cut.
+        self.reason = Some(one_line(&sanitize_text(reason), Some(TEXT_LIMIT)));
     }
 
     /// The one line the text listing prints for it, a partial list said so
