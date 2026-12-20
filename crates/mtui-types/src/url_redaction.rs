@@ -105,7 +105,8 @@ fn rest_after_at(s: &str) -> Option<&str> {
 ///
 /// For free-form text — a shell command line, command output, an error message
 /// — that may carry any number of URLs. Everything outside the masked
-/// userinfo, quoting and punctuation included, is returned byte for byte.
+/// userinfo, quoting and punctuation included, is returned byte for byte. It
+/// filters nothing, so use [`sanitize_text`] for text to show on a terminal.
 ///
 /// The authority ends at whitespace, control characters, `/ ? #`, a `"`
 /// closing a JSON string (followed by `, : } ]`), or the scheme of the next
@@ -505,6 +506,8 @@ mod tests {
             "curl https://host?to=user@example",
             "curl https://host#user@example",
             "https://host user@example https://h2",
+            "https://host.example\u{a0}admin@example.com",
+            "https://host.example\u{2028}admin@example.com",
         ] {
             assert_eq!(sanitize_urls_in_text(t), t);
         }
@@ -743,6 +746,14 @@ mod tests {
             (
                 "https://host.example\tadmin@example.com\r",
                 "https://host.example\tadmin@example.com",
+            ),
+            (
+                "https://host.example\u{a0}admin@example.com\u{7}",
+                "https://host.example\u{a0}admin@example.com",
+            ),
+            (
+                "https://host.example\u{2028}admin@example.com\u{7}",
+                "https://host.example\u{2028}admin@example.com",
             ),
             (
                 "https://host.example/users/me@example.com\u{7}",
