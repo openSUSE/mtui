@@ -20,21 +20,38 @@ use crate::sanitize::sanitize_external;
 /// safe logging/diagnostics.
 ///
 /// Configured datasource URLs may legitimately embed credentials
-/// (`scheme://user:pass@host/…`); those must never reach the log stream. Only
-/// the authority's userinfo is touched, so scheme, host, port, path and query
-/// keep a log line useful. On any unexpected shape it fails closed, stripping an
-/// entire `…@` authority prefix rather than risk echoing a credential.
+/// (`scheme://user:pass@host/…`); those must never reach the log stream. With
+/// nothing to drop, only the authority's userinfo is touched, so scheme, host,
+/// port, path and query keep a log line useful. On any unexpected shape it fails
+/// closed, stripping an entire `…@` authority prefix rather than risk echoing a
+/// credential.
 ///
-/// The URL can come from a document or a server, so the result also drops what
-/// [`sanitize_external`] drops, and `\n` and `\t` too: a URL parser discards
-/// them, so the line shows the URL that was requested and stays one line.
+/// The URL can come from a document or a server, so the result holds no control
+/// or invisible format character, `\n` and `\t` included: it stays one line.
+///
+/// Where something is dropped and the input holds an `@`, nothing that stands
+/// before the last `@` is returned but a plain scheme at the very start, and
+/// what follows it is filtered on its own.
 #[must_use]
 pub fn sanitize_url(url: &str) -> String {
-    sanitize_external(&mask_userinfo(url), None).replace(['\n', '\t'], "")
+    let shown = |text: &str| sanitize_external(text, None).replace(['\n', '\t'], "");
+    let out = shown(url);
+    if out == url {
+        return mask_userinfo(url);
+    }
+    let Some((_, after)) = url.rsplit_once('@') else {
+        return out;
+    };
+    let scheme = url
+        .find("://")
+        .filter(|&sep| url[..sep].chars().all(is_scheme_char))
+        .map_or(0, |sep| sep + "://".len());
+    format!("{}***@{}", &url[..scheme], shown(after))
 }
 
-/// [`sanitize_url`]'s userinfo masking alone, leaving every other byte as is:
-/// for a record of what ran or was sent, which must not be filtered.
+/// The userinfo masking of a URL on the bytes as given, leaving
+/// every other byte as is: for a record of what ran or was sent, which must
+/// not be filtered.
 #[must_use]
 pub fn mask_userinfo(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
@@ -84,7 +101,7 @@ fn rest_after_at(s: &str) -> Option<&str> {
 }
 
 /// Return `text` with the userinfo of every embedded `scheme://` URL masked, as
-/// [`sanitize_url`] does for a single URL.
+/// [`mask_userinfo`] does for a single URL.
 ///
 /// For free-form text — a shell command line, command output, an error message
 /// — that may carry any number of URLs. Everything outside the masked
@@ -228,11 +245,137 @@ mod tests {
             sanitize_url("alice:s3cret@host\u{202e}.example/x"),
             "***@host.example/x"
         );
-        // Invisible format characters go too; the userinfo is masked before.
+        // Invisible format characters go too.
         assert_eq!(
             sanitize_url("https://u\u{200b}:p@host\u{200d}.example/a\u{e0041}b"),
             "https://***@host.example/ab"
         );
+    }
+
+    /// A `/`, `?` or `#` inside a dropped sequence does not hide the userinfo.
+    #[test]
+    fn sanitize_url_masks_userinfo_a_dropped_sequence_hid() {
+        for hidden in [
+            "\u{1b}]x/\u{7}",
+            "\u{9d}?\u{9c}",
+            "\u{90}#\u{1b}\\",
+            "\u{1b}[/m",
+        ] {
+            assert_eq!(
+                sanitize_url(&format!("https://alice:s3cret{hidden}@host.example/p?q#f")),
+                "https://***@host.example/p?q#f",
+                "{hidden:?}"
+            );
+        }
+    }
+
+    /// Once something is dropped, nothing before the last `@` is returned.
+    #[test]
+    fn sanitize_url_returns_nothing_before_the_last_at_sign_once_it_drops() {
+        // An `@` and a `/` inside a dropped sequence, in front of the userinfo.
+        assert_eq!(
+            sanitize_url("https://\u{1b}]@/\u{7}alice:s3cret@host.example/p"),
+            "https://***@host.example/p"
+        );
+        // The `@` that ends the userinfo is itself dropped.
+        assert_eq!(
+            sanitize_url("https://alice:s3cret\u{1b}]/@\u{7}host.example/p"),
+            "https://***@host.example/p"
+        );
+        // Text of several bytes a character on both sides.
+        assert_eq!(
+            sanitize_url("https://ålice:påss\u{7}@høst.example/ü"),
+            "https://***@høst.example/ü"
+        );
+        // The price: an `@` in the path counts as well.
+        assert_eq!(
+            sanitize_url("https://host.example/users/me@example.com\n"),
+            "https://***@example.com"
+        );
+    }
+
+    /// The scheme is kept then only if it is plain and starts the input.
+    #[test]
+    fn sanitize_url_keeps_only_a_plain_leading_scheme_once_it_drops() {
+        for url in [
+            "https:\u{1b}]://x/\u{7}//alice:s3cret@host.example/p",
+            "alice:s3cret\u{7}://x@host.example/p",
+            "a:b://x@host.example/p\n",
+        ] {
+            assert_eq!(sanitize_url(url), "***@host.example/p", "{url:?}");
+        }
+    }
+
+    /// Any two of these at any two places up to just past the `@`: no
+    /// character of the userinfo is returned, no control or invisible one.
+    #[test]
+    fn sanitize_url_returns_no_userinfo_whatever_is_dropped() {
+        const PIECES: [&str; 17] = [
+            "\u{7}",
+            "\u{9c}",
+            "\r",
+            "\n",
+            "\t",
+            "\u{200b}",
+            "\u{202e}",
+            "\u{1b}]",
+            "\u{9d}",
+            "\u{1b}[",
+            "\u{9b}",
+            "\u{1b}[31m",
+            "\u{9d}/\u{9c}",
+            "\u{9d}?\u{7}",
+            "\u{90}#\u{9c}",
+            "\u{9b}/m",
+            "\u{1b}]@/\u{7}",
+        ];
+        for base in ["https://UUU:WWW@host.example/p", "UUU:WWW@host.example/p"] {
+            let last = base.find('@').unwrap() + 2;
+            for (i, j) in (0..=last).flat_map(|i| (i..=last).map(move |j| (i, j))) {
+                for (a, b) in PIECES
+                    .iter()
+                    .flat_map(|a| PIECES.iter().map(move |b| (a, b)))
+                {
+                    let url = format!("{}{a}{}{b}{}", &base[..i], &base[i..j], &base[j..]);
+                    let out = sanitize_url(&url);
+                    assert!(
+                        !out.contains(|c: char| {
+                            matches!(c, 'U' | 'W')
+                                || c.is_control()
+                                || crate::sanitize::is_invisible_format(c)
+                        }),
+                        "{url:?} -> {out:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// With nothing to drop the result is the mask alone.
+    #[test]
+    fn sanitize_url_of_plain_text_is_the_mask_alone() {
+        for url in [
+            "https://alice:s3cret@host.example:8080/a/b?c=d#e",
+            "https://token@host.example",
+            "https://a@b@host.example/x@y",
+            "https://host.example:8080/a/b?c=d#e",
+            "https://host.example/users/me@example.com",
+            "https://host.example?to=me@example.com",
+            "ssh://git@host.example/repo.git",
+            "alice:s3cret@host.example/x",
+            "a@b://host.example/x",
+            "a@b://alice:s3cret@host.example/x",
+            "x://a://b@c/d",
+            "żółw://ålice:påss@høst.example/ü",
+            "https://@host.example",
+            "https://alice@",
+            "://alice@host.example",
+            "host.example/x",
+            "@",
+            "",
+        ] {
+            assert_eq!(sanitize_url(url), mask_userinfo(url), "{url:?}");
+        }
     }
 
     #[test]

@@ -1424,6 +1424,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- A terminal escape sequence or an invisible character in a URL no longer
+  hides its user name and password from the masking where mtui itself logs
+  or prints that URL. A URL that such a sequence split in the reason of a
+  failed untracked list in `updates --live` is masked too, unless the
+  sequence takes the `@` with it (#1161).
 - A host's product name and version are shown as one clean line in `update`,
   `prepare` and `downgrade` errors, in `set_repo`'s per-host result and in the
   reason a connected host is unusable: a line break or terminal escape in the

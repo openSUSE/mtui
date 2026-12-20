@@ -175,7 +175,9 @@ impl Untracked {
 
     pub(super) fn fail(&mut self, reason: &str) {
         self.status = Status::Failed;
-        self.reason = Some(one_line(&sanitize_urls_in_text(reason), Some(TEXT_LIMIT)));
+        // Masked as given and again after the filter, which can join a URL; then cut.
+        let shown = sanitize_urls_in_text(&one_line(&sanitize_urls_in_text(reason), None));
+        self.reason = Some(one_line(&shown, Some(TEXT_LIMIT)));
     }
 
     /// The one line the text listing prints for it, a partial list said so
