@@ -62,6 +62,7 @@ pub async fn seed_session(
         if let Some(line) = mtui_core::commands::saved_edits_notice(session, &rrid) {
             session.display.println(&line);
         }
+        mtui_core::commands::support::note_minimal_report(session);
     }
 
     for sut in &args.sut {
@@ -192,6 +193,69 @@ mod tests {
             out.contains("uncommitted edits from 2026-12-09T10:00:00Z by pid 7 on h")
                 && out.contains("found (1 section: verdict)"),
             "{out}"
+        );
+    }
+
+    /// A startup load of a minimal report says what it is, as `load_template`
+    /// does.
+    #[tokio::test]
+    async fn a_minimal_report_loaded_at_startup_is_noted() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        const RRID: &str = "SUSE:SLFO:1.2:7819";
+        let server = MockServer::start().await;
+        let doc =
+            mtui_types::fixtures::slfo_minimal().replace("https://src.suse.de", &server.uri());
+        let commit =
+            serde_json::from_str::<serde_json::Value>(&doc).unwrap()["update"]["origin"]["commit"]
+                .clone();
+        Mock::given(method("GET"))
+            .and(path(format!("/reports/{RRID}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(doc)
+                    .insert_header("etag", "\"fx\""),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/schema"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(mtui_types::report_document::SCHEMA_JSON),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/products/SLFO/pulls/7819"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"head": {"sha": commit}})),
+            )
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = register_all();
+        let (mut session, buf) = session_with_buffer();
+        session.config.teregen_api_v2 = server.uri();
+        session.config.gitea_url = server.uri();
+        session.config.gitea_token = "tok".to_owned();
+        session.config.template_dir = tmp.path().to_path_buf();
+        let mut a = args();
+        a.auto_review_id = Some(RRID.parse().unwrap());
+
+        let flow = seed_session(&registry, &mut session, &a).await;
+
+        assert_eq!(flow, ControlFlow::Continue(()));
+        assert_eq!(
+            String::from_utf8(buf.lock().unwrap().clone()).unwrap(),
+            format!(
+                "note: {RRID} is a minimal report: no product composes this update, so there \
+                 is nothing to install; TeReGen searched \
+                 https://download.suse.de/ibs/SUSE:/SLFO:/1.2:/PullRequest:/7819:/SLES/product/repo \
+                 and replaces this report with the full one if a product composes the update, \
+                 unless something was uploaded to it\n"
+            )
         );
     }
 

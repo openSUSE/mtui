@@ -487,8 +487,11 @@ async fn reload(session: &mut Session, rrid: &str, kernel_hint: bool) -> Command
 
     // `false`: reloading a template TeReGen just regenerated, not one it refused.
     match session.load_update(&update, false, kind, false).await {
-        Ok(_) => {
-            note_minimal_report(session);
+        Ok(loaded) => {
+            // An empty id is a failed load: the session keeps the copy loaded before.
+            if !loaded.is_empty() {
+                note_minimal_report(session);
+            }
             Ok(())
         }
         Err(LoadStopped::Cancelled(e)) => Err(CommandError::Cancelled(format!(
@@ -1118,6 +1121,33 @@ mod tests {
                  and replaces this report with the full one if a product composes the update, \
                  unless something was uploaded to it\n"
             )
+        );
+    }
+
+    /// A reload that loads nothing leaves the old copy active and says nothing
+    /// about it.
+    #[tokio::test]
+    async fn a_failed_reload_of_a_minimal_report_prints_no_note() {
+        let rrid = "SUSE:SLFO:1.2:7819";
+        let server = MockServer::start().await;
+        mount_success(&server, rrid).await;
+        let (mut session, buf, _conns) = crate::commands::testkit::no_targets_session(&[]);
+        let tmp = tempfile::tempdir().unwrap();
+        session.config = config_for(&server);
+        session.config.template_dir = tmp.path().to_path_buf();
+
+        Regenerate
+            .call(&mut session, &matches(&Regenerate, &[]))
+            .await
+            .unwrap();
+
+        assert!(
+            crate::commands::support::minimal_report(&session).is_some(),
+            "the minimal copy stays active"
+        );
+        assert_eq!(
+            buf.contents(),
+            format!("Template for {rrid} regenerated — reloading\n")
         );
     }
 

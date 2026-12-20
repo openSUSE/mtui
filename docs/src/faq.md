@@ -225,15 +225,17 @@ determined, reported as `missing preparer: <host> (<product version>,
 transactional-update.conf but root mode unknown)`.
 
 A report with nothing to install is the other cause. TeReGen serves such a
-minimal report for an update no product composes: it has no install targets,
-products or test platforms, and `load_template` says so in a `note:` line
-that names the repositories TeReGen searched. On it `prepare`, `update` and
+minimal report for an update no product composes: it has no install targets
+or products, and no test platform unless it names one. `load_template` says
+so in a `note:` line that names the repositories TeReGen searched, as does
+the `mtui -a`/`-k` startup load. On it `prepare`, `update` and
 `downgrade` refuse with `<RRID> is a minimal report: no product composes this
 update, so there is nothing to install; <command> ran nothing on any host`.
-`add_host` without `-t` refuses too, as there is no test platform to pick a
-host for, and leaves the workflow as it was; `add_host -t <host>` still
-attaches a host. `export`, `list_packages`, `list_versions`,
-`show_update_repos` and `coverage` add the same reason to what they print.
+`add_host` without `-t` refuses too unless the report names a test platform
+to pick a host for, and leaves the workflow as it was; `add_host -t <host>`
+still attaches a host. `export`, `list_packages`, `list_versions`,
+`show_update_repos` and `coverage` give the same reason when they have
+nothing to export, list or check.
 
 A refusal reading `<verb> refused: … review of <RRID> …` means you do not hold
 the update's review: nobody holds it, another user does, or who holds it

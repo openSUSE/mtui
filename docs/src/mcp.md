@@ -1199,17 +1199,17 @@ and nothing is written there.
   `prepare`'s success does not see a false positive on a metadata-empty report.
   `downgrade` fails the same way on a report naming no package versions.
 - A minimal report (TeReGen's `install.no_targets`: no product composes the
-  update, so it has no install targets, products or test platforms) loads,
-  and `load_template` adds a `note:` line naming the repositories TeReGen
-  searched, also when it only activates an unchanged copy, as does
-  `regenerate`'s reload. `prepare`, `update` and `downgrade` then fail with `<RRID> is a
-  minimal report: no product composes this update, so there is nothing to
-  install; <tool> ran nothing on any host`, and send no host a command.
-  `add_host` without `target` fails before it switches the workflow, unless
-  the report names a test platform, and `add_host` with `target` still
-  attaches the host. `export` on a manual
-  template with no host and no openQA results stays a skip and gives this
-  reason; `list_packages` without `package` fails with it, and with
+  update, so it has no install targets or products, and no test platform
+  unless it names one) loads, and `load_template` adds a `note:` line naming
+  the repositories TeReGen searched, also when it only activates an unchanged
+  copy, as does `regenerate`'s reload when it loaded the report. `prepare`,
+  `update` and `downgrade` then fail with `<RRID> is a minimal report: no
+  product composes this update, so there is nothing to install; <tool> ran
+  nothing on any host`, and send no host a command. `add_host` without
+  `target` fails before it switches the workflow, unless the report names a
+  test platform, and `add_host` with `target` still attaches the host.
+  `export` on a manual template with no host and no openQA results stays a
+  skip and gives this reason; `list_packages` without `package` fails with it, and with
   `wanted`, like `list_versions`, `show_update_repos` (with `check` too) and
   `coverage`, appends it in brackets to its usual line or error. A call that
   fans out over several templates skips a minimal template that has no host

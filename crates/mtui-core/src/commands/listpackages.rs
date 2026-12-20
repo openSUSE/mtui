@@ -488,4 +488,21 @@ mod tests {
             "No wanted package versions in the loaded report. (SUSE:SLFO:1.2:7819 is a minimal report: no product composes this update, so there is nothing to install)\n"
         );
     }
+
+    #[tokio::test]
+    async fn a_minimal_report_still_queries_a_package_named_with_p() {
+        let (mut session, buf, conns) = crate::commands::testkit::no_targets_session(&["h1"]);
+        ListPackages
+            .call(&mut session, &matches(&ListPackages, &["-p", "foo"]))
+            .await
+            .unwrap();
+        assert_eq!(conns[0].events().len(), 1, "{:?}", conns[0].events());
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "packages on h1 (unknown--):\n{:30}: {:20} not installed\n\n",
+                "foo", ""
+            )
+        );
+    }
 }

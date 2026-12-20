@@ -809,11 +809,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Commands say when the loaded report is a minimal one, which TeReGen serves
   for an update no product composes (`install.no_targets`). `load_template`
   adds a `note:` line naming the repositories TeReGen searched, also when it
-  only activates an unchanged copy, and so does `regenerate`'s reload. `prepare`,
+  only activates an unchanged copy, and so do `regenerate`'s reload when it
+  loaded the report and the `mtui -a`/`-k` startup load. `prepare`,
   `update` and `downgrade` refuse with `<RRID> is a minimal report: no
   product composes this update, so there is nothing to install; <command>
-  ran nothing on any host` in place of the advice to check `list_packages
-  -w`. `add_host` without `-t` on a report that also names no test platform
+  ran nothing on any host`, the first two in place of the advice to check
+  `list_packages -w`. `add_host` without `-t` on a report that also names no test platform
   refuses before it switches the workflow to manual, where it used to switch
   and print `no reference hosts resolved/connected`; `add_host -t` is
   unchanged. `export` on a manual

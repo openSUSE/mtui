@@ -336,6 +336,8 @@ mod tests {
     #[tokio::test]
     async fn a_minimal_report_is_refused_and_its_host_gets_no_command() {
         let (mut session, buf, conns) = crate::commands::testkit::no_targets_session(&["h1"]);
+        // Unheld: a hold read placed before the refusal would fail first.
+        session.hold_assumed = false;
         let args = matches(&Update, &[]);
         let err = Update.call(&mut session, &args).await.unwrap_err();
         assert_eq!(
