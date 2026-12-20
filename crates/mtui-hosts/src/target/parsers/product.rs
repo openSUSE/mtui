@@ -9,6 +9,7 @@
 //! in `fuzz/` can drive them with arbitrary bytes — the content is
 //! host-controlled, so it is exactly the input a fuzzer should own.
 
+use mtui_types::sanitize::{MESSAGE_LIMIT, one_line};
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
 
@@ -134,7 +135,11 @@ fn collect_fields(bytes: &[u8]) -> Result<std::collections::HashMap<String, Stri
 fn xml_err(e: &impl std::fmt::Display) -> HostError {
     HostError::Sftp {
         host: String::new(),
-        reason: format!("product XML parse error: {e}"),
+        // quick-xml quotes the file's own text, an end tag for one.
+        reason: one_line(
+            &format!("product XML parse error: {e}"),
+            Some(MESSAGE_LIMIT),
+        ),
     }
 }
 
@@ -164,6 +169,15 @@ mod tests {
     <version>6.0</version>
     <arch>x86_64</arch>
 </product>"#;
+
+    /// An end tag that clears the screen, writes the clipboard, forges a line
+    /// and runs to 3,000 characters.
+    fn hostile_tag() -> String {
+        format!(
+            "x\u{1b}[2J\u{1b}]52;c;AAAA\u{7}\nh9: ok\u{202e}{}",
+            "y".repeat(3000)
+        )
+    }
 
     #[test]
     fn basic_product_appends_sp_suffix() {
@@ -201,6 +215,21 @@ mod tests {
         // Mismatched end tag — quick-xml rejects this even at EOF.
         let err = parse_product(b"<product><name>x</wrong></product>").expect_err("should fail");
         assert!(matches!(err, HostError::Sftp { .. }));
+    }
+
+    #[test]
+    fn a_parse_error_shows_a_hostile_end_tag_as_one_bounded_line() {
+        let xml = format!("<product><name>x</name></{}>", hostile_tag());
+        let err = parse_product(xml.as_bytes()).expect_err("should fail");
+        let shown = "product XML parse error: ill-formed document: \
+                     expected `</product>`, but `</x h9: ok";
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "sftp error on : {shown}{}…[truncated]",
+                "y".repeat(MESSAGE_LIMIT - shown.len())
+            )
+        );
     }
 
     #[test]

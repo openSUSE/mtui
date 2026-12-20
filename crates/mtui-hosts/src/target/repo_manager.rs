@@ -1091,6 +1091,23 @@ mod tests {
         );
     }
 
+    /// Mutation caught: matching on the cleaned rendering instead of the fields.
+    #[test]
+    fn a_product_differing_only_by_a_stripped_character_matches_no_repository() {
+        let repos = BTreeMap::from([(product("SLES", "15-SP5"), "http://r/".to_owned())]);
+        for host in [
+            SystemProduct::new("SLES\u{200b}", "15-SP5", "x86_64"),
+            SystemProduct::new("SLES", "15\u{200b}-SP5", "x86_64"),
+            SystemProduct::new("SLES", "15-SP5", "x86_64\u{200b}"),
+        ] {
+            let products = BTreeSet::from([host]);
+            assert_eq!(
+                RepoOutcome::reach(&repos, &products),
+                Err(RepoOutcome::NoMatch { products })
+            );
+        }
+    }
+
     #[test]
     fn a_no_match_shows_hostile_products_as_one_line() {
         let outcome = RepoOutcome::NoMatch {

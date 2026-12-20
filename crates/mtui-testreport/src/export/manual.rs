@@ -21,11 +21,9 @@ use crate::update_workflow::is_dry_run;
 pub struct ManualHost {
     /// The reference-host hostname.
     pub hostname: String,
-    /// The system/product type string (e.g. `sles12sp5-x86_64`).
-    pub system: String,
-    /// The host's base product, version and architecture — structured,
-    /// unlike [`system`](Self::system): the `(product, version, arch)` triple
-    /// `testing.install.checks[].target` joins against `install.targets[]`
+    /// The host's base product, version and architecture: the `(product,
+    /// version, arch)` triple `testing.install.checks[].target` joins against
+    /// `install.targets[]`
     /// on (Phase 4 authoring, `authoring::manual`).
     pub product: SystemProduct,
     /// The host's packages with before/after versions.
@@ -131,7 +129,6 @@ mod tests {
     fn host(packages: Vec<Package>) -> ManualHost {
         ManualHost {
             hostname: "h1".into(),
-            system: "system1".into(),
             product: SystemProduct::new("system1", "1", "x86_64"),
             packages,
             hostlog: HostLog::new(),

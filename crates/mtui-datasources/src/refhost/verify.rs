@@ -448,6 +448,31 @@ mod tests {
         );
     }
 
+    /// Mutation caught: comparing the cleaned text instead of the parsed field.
+    #[test]
+    fn a_field_differing_only_by_a_stripped_character_still_mismatches() {
+        let sys = system(
+            ("sles\u{200b}", "15\u{200b}.5", "x86_64\u{200b}"),
+            &[
+                ("sdk", "15\u{200b}.5", "x86_64"),
+                ("qa\u{200b}", "15.5", "x86_64"),
+            ],
+            false,
+        );
+        let h = host("x86_64", ("sles", 15, num(5)), &[("sdk", 15, num(5))]);
+
+        assert_eq!(
+            compare(&sys, &h).warnings(),
+            vec![
+                "base product mismatch: name \"sles\" != \"sles\" (metadata); \
+                 version \"15.5\" != \"15.5\" (metadata); \
+                 arch \"x86_64\" != \"x86_64\" (metadata)",
+                "addons installed but not in metadata: qa 15.5",
+                "addons with version mismatch: sdk (installed 15.5 != metadata 15.5)",
+            ]
+        );
+    }
+
     #[test]
     fn sle16_exact_match_no_warnings() {
         let sys = system(("SLES", "16.0", "x86_64"), &[], false);

@@ -20524,7 +20524,6 @@ pub(crate) mod tests {
                     pkg.set_required(required).unwrap();
                     let host = ManualHost {
                         hostname: "h1".into(),
-                        system: "sles".into(),
                         product: SystemProduct::new("SLES", "15.5", "x86_64"),
                         packages: vec![pkg.clone()],
                         hostlog: HostLog::new(),

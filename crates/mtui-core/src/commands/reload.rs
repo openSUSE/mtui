@@ -214,6 +214,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_malformed_product_file_is_reported_as_one_bounded_line() {
+        let prod = format!(
+            "<product><name>x</name></x\u{1b}[2J\u{1b}]52;c;AAAA\u{7}\nh9: ok\u{202e}{}>",
+            "y".repeat(3000)
+        );
+        let conn = MockConnection::new("h1")
+            .with_listing("/etc/products.d", ["SLES.prod"])
+            .with_link("/etc/products.d/baseproduct", "SLES.prod")
+            .with_file("/etc/products.d/SLES.prod", prod.into_bytes());
+        let target = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+        let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &[], "ok");
+        session.targets_mut().add(target);
+
+        let args = matches(&ReloadProducts, &["-t", "h1"]);
+        let result = ReloadProducts.call(&mut session, &args).await;
+
+        assert!(result.is_err(), "{result:?}");
+        let shown = "product XML parse error: ill-formed document: \
+                     expected `</product>`, but `</x h9: ok";
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "h1: reload failed (sftp error on : {shown}{}…[truncated])\n",
+                "y".repeat(300 - shown.len())
+            )
+        );
+    }
+
+    #[tokio::test]
     async fn reloads_system_over_live_connection() {
         let prod = br#"<product><name>SLES</name><baseversion>15</baseversion><patchlevel>5</patchlevel><arch>x86_64</arch></product>"#;
         let conn = MockConnection::new("h1")

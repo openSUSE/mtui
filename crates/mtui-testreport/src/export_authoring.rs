@@ -117,7 +117,6 @@ mod tests {
         pkg.set_after(Some("1-2")).unwrap();
         let host = ManualHost {
             hostname: "h1".to_owned(),
-            system: "sles-15.5-x86_64".to_owned(),
             product: SystemProduct::new("SLES", "15.5", "x86_64"),
             packages: vec![pkg],
             hostlog: HostLog::new(),
