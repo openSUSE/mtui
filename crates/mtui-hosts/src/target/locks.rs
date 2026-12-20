@@ -57,6 +57,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mtui_config::Config;
+use mtui_types::sanitize::{QUOTE_LIMIT, quoted};
 
 use super::lease::{Leasable, LeaseKeeper, LeaseOwner, ReaderTiming, Registration, reader_timing};
 use crate::connection::Connection;
@@ -441,7 +442,10 @@ impl RemoteLock {
         }
         let pid = parts[2].parse::<u32>().map_err(|_| HostError::Sftp {
             host: String::new(),
-            reason: format!("got weird format in lockfile: bad pid {:?}", parts[2]),
+            reason: format!(
+                "got weird format in lockfile: bad pid {}",
+                quoted(parts[2], QUOTE_LIMIT)
+            ),
         })?;
         if parts[1].is_empty() {
             return Err(HostError::Sftp {
@@ -3695,6 +3699,32 @@ mod tests {
         match mtime {
             Some(m) => conn.with_mtime(path, m),
             None => conn,
+        }
+    }
+
+    #[test]
+    fn a_bad_pid_is_shown_escaped_and_bounded() {
+        // A line break, CSI, OSC, C1 CSI and a bidi override: 28 characters.
+        let hostile = "a\nb\u{1b}[2Jc\u{1b}]52;c;AAAA\u{7}d\u{9b}31me\u{202e}f";
+        let escaped = r"a\nb\u{1b}[2Jc\u{1b}]52;c;AAAA\u{7}d\u{9b}31me\u{202e}f";
+        for (pid, shown) in [
+            (
+                format!("{hostile}{}", "x".repeat(52)),
+                format!("\"{escaped}{}\"", "x".repeat(52)),
+            ),
+            (
+                format!("{hostile}{}", "x".repeat(53)),
+                format!("\"{escaped}{}\"…[truncated]", "x".repeat(52)),
+            ),
+            ("12a".to_owned(), "\"12a\"".to_owned()),
+        ] {
+            let err = RemoteLock::from_lockfile(&format!("1700000000:alice:{pid}")).unwrap_err();
+            let reason = format!("got weird format in lockfile: bad pid {shown}");
+            let shown = err.to_string();
+            let HostError::Sftp { reason: kept, .. } = err else {
+                panic!("{err:?}");
+            };
+            assert_eq!((shown, kept), (format!("sftp error on : {reason}"), reason));
         }
     }
 

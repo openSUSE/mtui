@@ -38,6 +38,7 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use mtui_types::hostlog::CommandLog;
+use mtui_types::sanitize::{MESSAGE_LIMIT, QUOTE_LIMIT, one_line};
 use mtui_types::url_redaction::sanitize_urls_in_text;
 use russh::client::{self, Handle};
 use russh::keys::agent::AgentIdentity;
@@ -1137,7 +1138,8 @@ fn exclusive_create_err(
         match status.status_code {
             StatusCode::Failure => {
                 tracing::debug!(
-                    host = %hostname, path = %path_str, error = %e,
+                    host = %hostname, path = %path_str,
+                    error = %one_line(&e.to_string(), Some(MESSAGE_LIMIT)),
                     "exclusive sftp create did not win the race"
                 );
                 return HostError::AlreadyExists {
@@ -1154,7 +1156,8 @@ fn exclusive_create_err(
             _ => {}
         }
         tracing::debug!(
-            host = %hostname, path = %path_str, error = %e,
+            host = %hostname, path = %path_str,
+            error = %one_line(&e.to_string(), Some(MESSAGE_LIMIT)),
             "exclusive sftp create failed (not contention)"
         );
         return HostError::Sftp {
@@ -1905,7 +1908,7 @@ impl Connection for SshConnection {
     async fn sftp_put(&mut self, local: &Path, remote: &Path) -> Result<()> {
         let data = tokio::fs::read(local).await.map_err(|e| HostError::Sftp {
             host: self.hostname.clone(),
-            reason: format!("read {}: {e}", local.display()),
+            reason: format!("read failed: {e}: {}", local.display()),
         })?;
         self.sftp_put_bytes(&data, remote).await
     }
@@ -1943,13 +1946,18 @@ impl Connection for SshConnection {
             .await
             .map_err(|e| HostError::Sftp {
                 host: self.hostname.clone(),
-                reason: format!("create {}: {e}", local.display()),
+                reason: format!("create failed: {e}: {}", local.display()),
             })?;
         tokio::io::copy(&mut src, &mut dst)
             .await
             .map_err(|e| HostError::Sftp {
                 host: self.hostname.clone(),
-                reason: format!("write {}: {e}", local.display()),
+                // `e` can be the text the server sent with a read status.
+                reason: format!(
+                    "write failed: {}: {}",
+                    one_line(&e.to_string(), Some(QUOTE_LIMIT)),
+                    local.display()
+                ),
             })?;
         Ok(())
     }
@@ -2005,13 +2013,16 @@ impl Connection for SshConnection {
                             .await
                             .map_err(|e| HostError::Sftp {
                                 host: host.clone(),
-                                reason: format!("create {target}: {e}"),
+                                reason: format!("create failed: {e}: {target}"),
                             })?;
                     tokio::io::copy(&mut src, &mut dst)
                         .await
                         .map_err(|e| HostError::Sftp {
                             host: host.clone(),
-                            reason: format!("write {target}: {e}"),
+                            reason: format!(
+                                "write failed: {}: {target}",
+                                one_line(&e.to_string(), Some(QUOTE_LIMIT))
+                            ),
                         })?;
                     Ok(())
                 }
@@ -2074,7 +2085,7 @@ impl Connection for SshConnection {
                     sftp_err_for(
                         &self.hostname,
                         format!(
-                            "server reported no size for {}; refusing an unbounded read",
+                            "refusing an unbounded read: server reported no size for {}",
                             path.display()
                         ),
                     )
@@ -2442,6 +2453,42 @@ mod tests {
         let err =
             exclusive_create_err("h", sftp_status(StatusCode::Failure), "/var/lock/mtui.lock");
         assert!(matches!(err, HostError::AlreadyExists { .. }));
+    }
+
+    #[tokio::test]
+    async fn exclusive_create_logs_a_status_as_one_bounded_line() {
+        use russh_sftp::protocol::StatusCode;
+        // A line break, CSI, OSC, C1 CSI and a bidi override: `a bcdef` when shown.
+        let hostile = "a\nb\u{1b}[2Jc\u{1b}]52;c;AAAA\u{7}d\u{9b}31me\u{202e}f";
+        for (code, message) in [
+            (
+                StatusCode::Failure,
+                "exclusive sftp create did not win the race",
+            ),
+            (
+                StatusCode::PermissionDenied,
+                "exclusive sftp create failed (not contention)",
+            ),
+        ] {
+            let e = russh_sftp::client::error::Error::Status(russh_sftp::protocol::Status {
+                id: 0,
+                status_code: code,
+                error_message: format!("{hostile}{}", "x".repeat(400)),
+                language_tag: String::new(),
+            });
+            let events = crate::target::test_support::capture_events(async {
+                let _ = exclusive_create_err("h", e, "/p");
+            })
+            .await;
+            let shown: String = format!("{code}: a bcdef{}", "x".repeat(400))
+                .chars()
+                .take(300)
+                .collect();
+            assert_eq!(
+                events,
+                format!(" message={message} host=h path=/p error={shown}…[truncated]")
+            );
+        }
     }
 
     #[test]
@@ -3212,6 +3259,34 @@ mod tests {
             assert!(
                 matches!(err, HostError::UnsafeSftpName { .. }),
                 "expected {name:?} rejected as UnsafeSftpName, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unsafe_entry_name_is_shown_escaped_and_bounded() {
+        // A line break, CSI, OSC, C1 CSI and a bidi override: 28 characters.
+        let hostile = "a\nb\u{1b}[2Jc\u{1b}]52;c;AAAA\u{7}d\u{9b}31me\u{202e}f";
+        let escaped = r"a\nb\u{1b}[2Jc\u{1b}]52;c;AAAA\u{7}d\u{9b}31me\u{202e}f";
+        for (name, shown) in [
+            (
+                format!("{hostile}{}", "x".repeat(272)),
+                format!("\"{escaped}{}\"", "x".repeat(272)),
+            ),
+            (
+                format!("{hostile}{}", "x".repeat(273)),
+                format!("\"{escaped}{}\"…[truncated]", "x".repeat(272)),
+            ),
+            ("a/b".to_owned(), "\"a/b\"".to_owned()),
+        ] {
+            let err = validate_sftp_component(&name, "h1").unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("unsafe SFTP entry name from h1: {shown}")
+            );
+            assert!(
+                matches!(&err, HostError::UnsafeSftpName { name: kept, .. } if *kept == name),
+                "{err:?}"
             );
         }
     }

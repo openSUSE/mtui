@@ -21,6 +21,7 @@ use russh_sftp::protocol::{
     Data, ExtendedReply, File, FileAttributes, Handle, Name, OpenFlags, Packet, SftpHandle, Status,
     StatusCode, Version,
 };
+use russh_sftp::server::StatusReply;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
@@ -62,11 +63,15 @@ struct FakeFs {
     read_bytes: usize,
     /// Paths whose `read` requests fail with a generic status.
     failing_reads: std::collections::HashSet<String>,
+    /// The message sent with a path's failing read, in place of the code's own.
+    read_message: HashMap<String, String>,
     /// Number of `open` requests received per path, across every subsystem.
     open_counts: HashMap<String, usize>,
     /// Paths whose `open` or `opendir` is answered with this status, before any
     /// effect.
     open_status: HashMap<String, StatusCode>,
+    /// The message sent with a path's `open_status`, in place of the code's own.
+    open_message: HashMap<String, String>,
     /// Queued holds per path, one consumed per `open`: it applies its effects,
     /// then withholds its reply.
     open_holds: HashMap<String, std::collections::VecDeque<OpenHold>>,
@@ -450,10 +455,10 @@ fn handle_key(handle: &SftpHandle) -> String {
 }
 
 impl russh_sftp::server::Handler for SftpHandler {
-    type Error = StatusCode;
+    type Error = StatusReply;
 
     fn unimplemented(&self) -> Self::Error {
-        StatusCode::OpUnsupported
+        StatusCode::OpUnsupported.into()
     }
 
     async fn init(
@@ -513,15 +518,18 @@ impl russh_sftp::server::Handler for SftpHandler {
         let hold = {
             let mut fs = self.fs.lock().await;
             if let Some(code) = fs.open_status.get(&filename) {
-                return Err(*code);
+                return Err(match fs.open_message.get(&filename) {
+                    Some(message) => code.with_message(message),
+                    None => (*code).into(),
+                });
             }
             if !pflags.contains(OpenFlags::CREATE) && !fs.files.contains_key(&filename) {
-                return Err(StatusCode::NoSuchFile);
+                return Err(StatusCode::NoSuchFile.into());
             }
             // O_EXCL against an existing file fails as a real sshd would — what
             // the lock protocol relies on.
             if pflags.contains(OpenFlags::EXCLUDE) && fs.files.contains_key(&filename) {
-                return Err(StatusCode::Failure);
+                return Err(StatusCode::Failure.into());
             }
             // A create materialises the file so a later exclusive create sees it
             // and a read observes the write; TRUNCATE resets existing contents.
@@ -577,12 +585,15 @@ impl russh_sftp::server::Handler for SftpHandler {
         let mut fs = self.fs.lock().await;
         fs.reads.push((offset, len));
         if fs.failing_reads.contains(&handle) {
-            return Err(StatusCode::Failure);
+            return Err(match fs.read_message.get(&handle) {
+                Some(message) => StatusCode::Failure.with_message(message),
+                None => StatusCode::Failure.into(),
+            });
         }
         let contents = fs.files.get(&handle).cloned().unwrap_or_default();
         let start = offset as usize;
         if start >= contents.len() {
-            return Err(StatusCode::Eof);
+            return Err(StatusCode::Eof.into());
         }
         let end = (start + len as usize).min(contents.len());
         fs.read_bytes += end - start;
@@ -618,7 +629,7 @@ impl russh_sftp::server::Handler for SftpHandler {
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
         if let Some(code) = self.fs.lock().await.open_status.get(&path) {
-            return Err(*code);
+            return Err((*code).into());
         }
         self.listed.insert(path.clone(), false);
         Ok(Handle {
@@ -630,13 +641,13 @@ impl russh_sftp::server::Handler for SftpHandler {
     async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
         let handle = handle_key(&handle);
         if *self.listed.get(&handle).unwrap_or(&true) {
-            return Err(StatusCode::Eof);
+            return Err(StatusCode::Eof.into());
         }
         self.listed.insert(handle.clone(), true);
         let fs = self.fs.lock().await;
         let entries = fs.dirs.get(&handle).cloned().unwrap_or_default();
         if entries.is_empty() {
-            return Err(StatusCode::Eof);
+            return Err(StatusCode::Eof.into());
         }
         Ok(Name {
             id,
@@ -740,7 +751,7 @@ impl russh_sftp::server::Handler for SftpHandler {
                 },
             })
         } else {
-            Err(StatusCode::NoSuchFile)
+            Err(StatusCode::NoSuchFile.into())
         }
     }
 
@@ -755,7 +766,7 @@ impl russh_sftp::server::Handler for SftpHandler {
         } else if fs.files.contains_key(&path) {
             0o100_000 | fs.modes.get(&path).copied().unwrap_or(0o644)
         } else {
-            return Err(StatusCode::NoSuchFile);
+            return Err(StatusCode::NoSuchFile.into());
         };
         Ok(russh_sftp::protocol::Attrs {
             id,
@@ -794,7 +805,7 @@ impl russh_sftp::server::Handler for SftpHandler {
     async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
         match self.fs.lock().await.files.remove(&filename) {
             Some(_) => Ok(Self::ok(id)),
-            None => Err(StatusCode::NoSuchFile),
+            None => Err(StatusCode::NoSuchFile.into()),
         }
     }
 
@@ -810,7 +821,7 @@ impl russh_sftp::server::Handler for SftpHandler {
                 id,
                 files: vec![File::dummy(target.clone())],
             }),
-            None => Err(StatusCode::NoSuchFile),
+            None => Err(StatusCode::NoSuchFile.into()),
         }
     }
 }
@@ -1180,6 +1191,188 @@ async fn sftp_put_then_get_round_trips() {
 
     let got = tokio::fs::read(&local_dst).await.expect("read back");
     assert_eq!(got, b"#!/bin/sh\necho hi\n");
+}
+
+/// The cause, a local OS error or a short read status, comes before the path.
+#[tokio::test]
+async fn a_local_file_error_names_its_cause_before_the_path() {
+    let fs = SharedFs::default();
+    {
+        let mut g = fs.lock().await;
+        g.files.insert("/f".to_owned(), b"data".to_vec());
+        g.dirs
+            .insert("/logs".to_owned(), vec!["out.txt".to_owned()]);
+        g.files.insert("/logs/out.txt".to_owned(), b"data".to_vec());
+    }
+    let port = start_server(fs.clone()).await;
+    let mut conn = connect(port, CommandTimeout::from_secs(5)).await;
+
+    let dir = tempfile::tempdir().expect("tmp");
+    let missing = dir.path().join("a".repeat(200)).join("b".repeat(200));
+    let cut = |verb: &str| {
+        let reason = format!(
+            "{verb} failed: No such file or directory (os error 2): {}",
+            missing.display()
+        );
+        format!(
+            "sftp error on 127.0.0.1: {}…[truncated]",
+            reason.chars().take(300).collect::<String>()
+        )
+    };
+
+    let err = conn
+        .sftp_put(&missing.join("f"), std::path::Path::new("/r"))
+        .await
+        .expect_err("no local file");
+    assert_eq!(err.to_string(), cut("read"));
+
+    let err = conn
+        .sftp_get(std::path::Path::new("/f"), &missing.join("f"))
+        .await
+        .expect_err("no local directory");
+    assert_eq!(err.to_string(), cut("create"));
+
+    let prefix = format!("{}/", missing.display());
+    let err = conn
+        .sftp_get_folder(std::path::Path::new("/logs"), std::path::Path::new(&prefix))
+        .await
+        .expect_err("no local directory");
+    assert_eq!(err.to_string(), cut("create"));
+
+    {
+        let mut g = fs.lock().await;
+        g.failing_reads.insert("/f".to_owned());
+        g.failing_reads.insert("/logs/out.txt".to_owned());
+    }
+    let local = dir.path().join("f");
+    let err = conn
+        .sftp_get(std::path::Path::new("/f"), &local)
+        .await
+        .expect_err("the remote read fails");
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "sftp error on 127.0.0.1: write failed: Failure: {}",
+            local.display()
+        )
+    );
+
+    let prefix = format!("{}/", dir.path().display());
+    let err = conn
+        .sftp_get_folder(std::path::Path::new("/logs"), std::path::Path::new(&prefix))
+        .await
+        .expect_err("the remote read fails");
+    assert_eq!(
+        err.to_string(),
+        format!("sftp error on 127.0.0.1: write failed: Failure: {prefix}out.txt.127.0.0.1")
+    );
+}
+
+/// A failing read's status text is the cause of `write failed`: it is cut on
+/// its own at 80 characters, so the local path after it stays.
+#[tokio::test]
+async fn a_long_read_status_text_leaves_the_local_path() {
+    // A line break, CSI, OSC, C1 CSI and a bidi override: `a bcdef` when shown.
+    let hostile = "a\nb\u{1b}[2Jc\u{1b}]52;c;AAAA\u{7}d\u{9b}31me\u{202e}f";
+    let fs = SharedFs::default();
+    {
+        let mut g = fs.lock().await;
+        g.files.insert("/f".to_owned(), b"data".to_vec());
+        g.dirs
+            .insert("/logs".to_owned(), vec!["out.txt".to_owned()]);
+        g.files.insert("/logs/out.txt".to_owned(), b"data".to_vec());
+        g.failing_reads.insert("/f".to_owned());
+        g.failing_reads.insert("/logs/out.txt".to_owned());
+    }
+    let port = start_server(fs.clone()).await;
+    let mut conn = connect(port, CommandTimeout::from_secs(5)).await;
+    let dir = tempfile::tempdir().expect("tmp");
+    let local = dir.path().join("f");
+    let prefix = format!("{}/", dir.path().display());
+
+    for (message, shown) in [
+        (
+            format!("{hostile}{}", "x".repeat(400)),
+            format!("a bcdef{}…[truncated]", "x".repeat(73)),
+        ),
+        (
+            format!("{hostile}{}", "x".repeat(73)),
+            format!("a bcdef{}", "x".repeat(73)),
+        ),
+    ] {
+        {
+            let mut g = fs.lock().await;
+            g.read_message.insert("/f".to_owned(), message.clone());
+            g.read_message.insert("/logs/out.txt".to_owned(), message);
+        }
+        let err = conn
+            .sftp_get(std::path::Path::new("/f"), &local)
+            .await
+            .expect_err("the remote read fails");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "sftp error on 127.0.0.1: write failed: {shown}: {}",
+                local.display()
+            )
+        );
+
+        let err = conn
+            .sftp_get_folder(std::path::Path::new("/logs"), std::path::Path::new(&prefix))
+            .await
+            .expect_err("the remote read fails");
+        assert_eq!(
+            err.to_string(),
+            format!("sftp error on 127.0.0.1: write failed: {shown}: {prefix}out.txt.127.0.0.1")
+        );
+    }
+}
+
+/// The text a server sends with a status, through the read of a product file.
+#[tokio::test]
+async fn a_hostile_status_text_is_shown_as_one_bounded_line() {
+    // A line break, CSI, OSC, C1 CSI and a bidi override.
+    let hostile = "a\nb\u{1b}[2Jc\u{1b}]52;c;AAAA\u{7}d\u{9b}31me\u{202e}f";
+    let message = format!("{hostile}{}", "x".repeat(400));
+    let fs = SharedFs::default();
+    {
+        let mut g = fs.lock().await;
+        let addon = "/etc/products.d/sle-ha.prod".to_owned();
+        g.dirs.insert(
+            "/etc/products.d".to_owned(),
+            vec!["SLES.prod".to_owned(), "sle-ha.prod".to_owned()],
+        );
+        g.links.insert(
+            "/etc/products.d/baseproduct".to_owned(),
+            "SLES.prod".to_owned(),
+        );
+        g.files.insert(
+            "/etc/products.d/SLES.prod".to_owned(),
+            b"<product><name>SLES</name></product>".to_vec(),
+        );
+        g.open_status
+            .insert(addon.clone(), StatusCode::PermissionDenied);
+        g.open_message.insert(addon, message.clone());
+    }
+    let port = start_server(fs).await;
+    let mut conn = connect(port, CommandTimeout::from_secs(5)).await;
+
+    let err = mtui_hosts::target::parse_system(&mut conn)
+        .await
+        .expect_err("the product file cannot be opened");
+
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "sftp error on 127.0.0.1: Permission denied: a bcdef{}…[truncated]",
+            "x".repeat(274)
+        )
+    );
+    assert!(
+        matches!(&err, mtui_hosts::HostError::Sftp { reason, .. }
+            if *reason == format!("Permission denied: {message}")),
+        "{err:?}"
+    );
 }
 
 /// A put to a *fresh* (non-existent) remote path must succeed: opening
@@ -1634,9 +1827,9 @@ async fn sftp_read_capped_without_size_attr_fails_before_reading() {
         .await
         .expect_err("a budgeted read needs a size");
 
-    assert!(
-        matches!(err, mtui_hosts::HostError::Sftp { .. }),
-        "expected Sftp, got {err:?}"
+    assert_eq!(
+        err.to_string(),
+        "sftp error on 127.0.0.1: refusing an unbounded read: server reported no size for /f"
     );
     assert!(
         fs.lock().await.reads.is_empty(),

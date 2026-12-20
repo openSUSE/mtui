@@ -1508,7 +1508,10 @@ impl Connection for MockConnection {
             Some(None) => {
                 return Err(HostError::Sftp {
                     host: self.hostname.clone(),
-                    reason: format!("server reported no size for {}", path.display()),
+                    reason: format!(
+                        "refusing an unbounded read: server reported no size for {}",
+                        path.display()
+                    ),
                 });
             }
             None => contents.len() as u64,
@@ -1935,7 +1938,10 @@ mod tests {
             .sftp_read_capped(Path::new("/f"), 4)
             .await
             .expect_err("a budgeted read needs a size");
-        assert!(matches!(err, HostError::Sftp { .. }), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "sftp error on h1: refusing an unbounded read: server reported no size for /f"
+        );
         // Unlimited reads never consult the attribute.
         let got = conn.sftp_read_capped(Path::new("/f"), 0).await.expect("ok");
         assert_eq!(got.bytes, b"abcde");
