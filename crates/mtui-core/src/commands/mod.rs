@@ -59,6 +59,7 @@ mod check_hosts;
 mod checkout;
 mod commit;
 mod coverage;
+mod decided_at;
 mod listbugs;
 mod listhistory;
 mod listhosts;
