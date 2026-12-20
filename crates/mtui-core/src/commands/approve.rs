@@ -22,7 +22,8 @@ use crate::commands::apicall::{
     teregen_v2_writer,
 };
 use crate::commands::commit::{
-    RecordError, ReviewAction, has_artifacts, prepare_reviewer, record_onto_document,
+    RecordError, ReviewAction, ReviewerRecord, has_artifacts, prepare_reviewer,
+    record_onto_document,
 };
 use crate::commands::decided_at;
 use crate::commands::open_groups;
@@ -219,29 +220,8 @@ impl Command for Approve {
         // On Gitea the live hash verdict above replaces the stale flag
         // recorded at load time.
         let live_verdict = matches!(backend, Backend::Gitea(..));
-        let recorded = async {
-            if let Some(reviewer) = reviewer {
-                reviewer.record(session, live_verdict).await?;
-                require_committed_report(session, &rrid, "approve")?;
-            }
-            Ok(match override_ {
-                Some(o) => match o.record(session, &rrid, live_verdict).await? {
-                    OverrideOutcome::Recorded => {
-                        if session.cancel_requested() {
-                            return Err(CommandError::Cancelled(
-                                "approve stopped after recording the override: the reason is \
-                                 stored on teregen, but no approval was posted"
-                                    .to_owned(),
-                            ));
-                        }
-                        None
-                    }
-                    OverrideOutcome::NothingOwed => Some(o.workflow),
-                },
-                None => approve_content_check(session),
-            })
-        }
-        .await;
+        let recorded =
+            prepare_approval_report(session, &rrid, reviewer, override_, live_verdict).await;
         // Before a failed record or post returns: the record may have moved it.
         if revision_given {
             print_revision(session);
@@ -301,6 +281,39 @@ impl Command for Approve {
         decided_at::stamp(session, decided).await;
         Ok(())
     }
+}
+
+/// The report writes an approval needs, once the backend pre-flight has
+/// passed: the reviewer, then the override. Returns the workflow the post's
+/// content check must still run under, `None` once an override has recorded
+/// over it.
+async fn prepare_approval_report(
+    session: &mut Session,
+    rrid: &RequestReviewID,
+    reviewer: Option<ReviewerRecord>,
+    override_: Option<Override>,
+    live_verdict: bool,
+) -> Result<Option<Workflow>, CommandError> {
+    if let Some(reviewer) = reviewer {
+        reviewer.record(session, live_verdict).await?;
+        require_committed_report(session, rrid, "approve")?;
+    }
+    Ok(match override_ {
+        Some(o) => match o.record(session, rrid, live_verdict).await? {
+            OverrideOutcome::Recorded => {
+                if session.cancel_requested() {
+                    return Err(CommandError::Cancelled(
+                        "approve stopped after recording the override: the reason is \
+                         stored on teregen, but no approval was posted"
+                            .to_owned(),
+                    ));
+                }
+                None
+            }
+            OverrideOutcome::NothingOwed => Some(o.workflow),
+        },
+        None => approve_content_check(session),
+    })
 }
 
 /// The most findings an override line names.
