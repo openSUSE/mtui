@@ -1589,6 +1589,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   refused a regeneration, is now written as `\u{2028}` or `\u{2029}`: a log
   viewer that breaks the line there showed the rest as a record of its own
   (#1180).
+- When `export` refuses because no selected host has recorded package versions,
+  it names apart the disabled hosts that track packages of the update and gives
+  the `set_host_state -t <host> enabled` command to run before `update`. It told
+  the user to run `update` for them too, which leaves a disabled host out and
+  fails with `No refhosts defined` when no selected host is enabled (#1213).
 - A pointer TeReGen names when it refuses a document on `commit` as invalid
   stays on one line also when it holds a Unicode line or paragraph separator
   (U+2028, U+2029): each is shown as a space (#1157).
