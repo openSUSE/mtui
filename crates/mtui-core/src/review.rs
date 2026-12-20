@@ -19,7 +19,7 @@ use mtui_types::report_document::{ComposedOn, DocWorkflow, ReportDocument};
 use mtui_types::{RequestKind, RequestReviewID};
 use serde::Serialize;
 
-use crate::commands::support::{arch_notes, one_line};
+use crate::commands::support::{NothingToInstall, arch_notes, one_line};
 
 /// Cap on a reason or value taken from a server.
 pub(crate) const TEXT_LIMIT: usize = 300;
@@ -380,6 +380,9 @@ pub struct UpdateReview {
     pub template: Template,
     /// Which products compose each binary.
     pub composition: Composition,
+    /// The `install.no_targets` of a document that matches the update.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nothing_to_install: Option<NothingToInstall>,
     /// The sources that could not be read (not serialised with the row: a
     /// listing carries them once, beside its rows).
     #[serde(skip)]
@@ -402,9 +405,15 @@ impl UpdateReview {
             base: Field::Unknown,
             template: Template::Unknown,
             composition: Composition::unknown("not read"),
+            nothing_to_install: None,
             failures: Vec::new(),
             notes: Vec::new(),
         }
+    }
+
+    /// Whether [`COMPOSED_NOTE`] applies: a minimal report has no binary to hide.
+    pub(crate) fn may_hide_binaries(&self) -> bool {
+        matches!(self.composition, Composition::Known { .. }) && self.nothing_to_install.is_none()
     }
 
     pub(crate) fn fail(&mut self, source: Source, reason: &str) {
@@ -614,6 +623,7 @@ pub async fn read_update(
                         out.workflow = Field::Known(Workflow::Gitea);
                         note_arches(&mut out, &doc);
                         out.composition = Composition::of(&doc);
+                        out.nothing_to_install = NothingToInstall::beside(&doc, &out.composition);
                         match pull_of(&doc, &rrid) {
                             Ok(api) => {
                                 let pulls = read_pulls(ctx, &api, groups).await;
@@ -676,6 +686,7 @@ pub async fn read_update(
                     && let Some(reason) = unmatched(&commit)
                 {
                     out.composition = Composition::unknown(reason);
+                    out.nothing_to_install = None;
                 }
                 out.template = template_of(&mut out, status, commit);
             } else {

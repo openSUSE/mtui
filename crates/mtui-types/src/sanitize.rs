@@ -199,20 +199,25 @@ pub fn quoted(text: &str, limit: usize) -> String {
     }
 }
 
-/// `items` as one comma-separated line, each through [`one_line`] at `limit`:
-/// the first ten, then how many more there were.
+/// The first ten `items`, each through [`one_line`] at `limit`, then how many
+/// more there were.
 #[must_use]
-pub fn one_line_list(items: &[String], limit: usize) -> String {
-    let mut out = items
+pub fn one_line_items(items: &[String], limit: usize) -> Vec<String> {
+    let mut out: Vec<String> = items
         .iter()
         .take(LIST_LIMIT)
         .map(|item| one_line(item, Some(limit)))
-        .collect::<Vec<_>>()
-        .join(", ");
+        .collect();
     if items.len() > LIST_LIMIT {
-        out.push_str(&format!(", and {} more", items.len() - LIST_LIMIT));
+        out.push(format!("and {} more", items.len() - LIST_LIMIT));
     }
     out
+}
+
+/// [`one_line_items`] as one comma-separated line.
+#[must_use]
+pub fn one_line_list(items: &[String], limit: usize) -> String {
+    one_line_items(items, limit).join(", ")
 }
 
 /// An ECMA-48 intermediate byte (0x20–0x2F).

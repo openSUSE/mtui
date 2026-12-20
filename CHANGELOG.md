@@ -76,6 +76,21 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   not cut a row's `composition`. The codestream-to-products table is the new `[composer] products` option.
   **MCP schema note:** `review_state` gains the `route` and `binary`
   properties.
+- `review_state`, `updates --live` and `list_metadata` show that a report is
+  a minimal one (`install.no_targets` and no install target): where they
+  named the composing products they print `none (minimal report with nothing
+  to install: no product composes this update)`, or `TeReGen gave the reason
+  "<reason>"` for another reason, in place of `no install targets in the
+  document`; `review_state` and `list_metadata` add `; TeReGen searched
+  <repositories>` inside the brackets when any is named. `--json` gains the key
+  `nothing_to_install: {"reason", "searched"}` for such a report only: on
+  the row in `review_state`, at the top level in `list_metadata`, and under
+  the row's `live.review` in `updates --live`, there without `searched`; no
+  `status` value changes. Rows of minimal reports alone get no `note:` about
+  binaries no product composes. A document that is not at the pull request
+  head, or a template loaded stale, stays `unknown` and gets no key. **MCP
+  schema note:** the descriptions of `review_state`'s and `list_metadata`'s
+  `json` and of `updates`' `live` name the key.
 - MCP: `report_statistics_write` merges a client's parts of the report's
   `statistics` section into this session's copy for a loaded template, part
   by part over TeReGen's, dropping and naming each part the schema refuses
@@ -910,9 +925,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   without `-p` gives the reason in place of `TestReport not loaded`;
   `list_packages -w`, `list_versions`, `show_update_repos` (with `--check`
   too) and `coverage` append it in brackets to their line or error. Over MCP
-  too. A host command's fan-out over several templates skips a minimal
-  template that has no host like any other host-less one, without giving the
-  reason.
+  too. A fan-out over several templates skips a minimal template that has no
+  host like any other host-less one, without giving the reason.
 - mtui uploads to a minimal report (`install.no_targets`) only when the
   tester asked. Once a product composes the update, TeReGen replaces a
   minimal report with the full one, but only until an upload changes it.
@@ -965,6 +979,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   report under the manual workflow, as there is nothing to install;
   `/testing/regression` stays owed. With `[report] approve_check` on,
   `approve` of a finished minimal report needs no `--override`.
+- `set_repo` on a minimal report: `-A` appends the reason in brackets to its
+  `set_repo added no repository to any selected host (<hosts>)` failure, and
+  `-R`, which still refreshes and succeeds, prints `<host>: this update has
+  no repository to remove` where it printed `<host>: ok`. Over MCP too.
 - mtui ships TeReGen's report schema that allows a report with nothing to
   install: `install.no_targets` (a reason and the product repositories
   searched) beside empty `install.targets` and `update.products`. Such a

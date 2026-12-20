@@ -962,12 +962,23 @@ and nothing is written there.
     update's. The text adds one `composed: <update>: <products>` line per row
     (`SLES-SAP 16.0 only` for one product, `(not every binary on each)` when
     the binaries' products differ; `no install targets in the document` when
-    it lists none) and, when any row's composition is known, one `note:` line
+    it lists none) and, when any row's composition is known and not a minimal
+    report's, one `note:` line
     saying that only the binaries some product composes are named. The text
     summary ignores architectures; the JSON has them. Product, version,
     architecture and binary name are sanitised like the row's other text.
     The document counts only when its `update.origin.commit`
     is the pull request head, whatever TeReGen's template status says.
+    When that document is a minimal report (`install.no_targets` and no
+    install target), the
+    row's `composition` stays `known` with empty `groups`, and that row
+    alone also has `nothing_to_install: {"reason", "searched"}`: TeReGen's
+    reason and the repositories it searched, userinfo masked in both, at most
+    ten and then `and <n> more`. Its line is `composed: <update>: none (minimal
+    report with nothing to install: no product composes this update; TeReGen
+    searched <repositories>)`, with `TeReGen gave the reason "<reason>"` for
+    another reason and no `; TeReGen searched …` when none is named. The row
+    costs no request more than a full one.
     Without a document, with one TeReGen flags stale or generated from
     another commit, or when the commit or the head cannot be read, it is
     `{"status": "unknown", "reason"}` (`composed: <update>: unknown:
@@ -1087,7 +1098,11 @@ and nothing is written there.
     again): `unknown (<reason>)` without a document or when the load
     proceeded on a stale one, `n/a` for a maintenance or PI update;
     `--json` carries it as the first `metadata` row. A known value ends
-    `(built set unknown: binaries no product composes are not shown)`.
+    `(built set unknown: binaries no product composes are not shown)`,
+    except for a minimal report not loaded stale: that is `none (minimal
+    report with nothing to install: …)` as `review_state` words it, and
+    `--json` then also has `review_state`'s `nothing_to_install: {"reason",
+    "searched"}`.
   - `list_metadata` puts `Embargoed` first and reads the dashboard once per
     template; a failed read shows `unknown (<reason>)` and the call still
     succeeds. `list_metadata --json` prints `{"rrid", "embargoed",
@@ -1145,8 +1160,13 @@ and nothing is written there.
   `gate`, `since`, `created`, `template` and `composed` (`review_state`'s
   composition summary) as the row shows them (unknown is `null`) and the
   typed read under `review`, whose `composition` keeps its `status` (and
-  `reason`) but not its `groups`: ask `review_state` for those. When any
-  row's composition is known, `notes` (a `note:` line in the text) says that
+  `reason`) but not its `groups`: ask `review_state` for those. For a
+  minimal report at the pull request head `composed` is `none (minimal
+  report with nothing to install: no product composes this update)`, or
+  `TeReGen gave the reason "<reason>"` there, and `review` has
+  `review_state`'s `nothing_to_install` without its `searched`: ask
+  `review_state` for those too. When any row's composition is known and not
+  a minimal report's, `notes` (a `note:` line in the text) says that
   only the binaries some product composes are named. It fails the same way. Without
   `live` the tool's output and cost are unchanged. The tool is still
   advertised `read_only: false`; `live` adds only reads.
@@ -1292,10 +1312,13 @@ and nothing is written there.
   `export` on a manual template with no host and no openQA results stays a
   skip and gives this reason; `list_packages` without `package` fails with it, and with
   `wanted`, like `list_versions`, `show_update_repos` (with `check` too) and
-  `coverage`, appends it in brackets to its usual line or error. A host
-  command that fans out over several templates skips a minimal template that
-  has no host like any other host-less one, and its reply does not give the
-  reason.
+  `coverage`, appends it in brackets to its usual line or error. `set_repo`
+  with `add` still fails with `set_repo added no repository to any selected
+  host (<hosts>)`, now followed by the reason in brackets; with `remove` it
+  succeeds as before, and a host's line reads `this update has no repository
+  to remove` where it read `ok`. A call that
+  fans out over several templates skips a minimal template that has no host
+  like any other host-less one, and its reply does not give the reason.
 - TeReGen replaces a minimal report with the full one once a product
   composes the update, but only until an upload changes it, so mtui
   uploads to a minimal report only when the tester asked. While the

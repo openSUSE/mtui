@@ -200,7 +200,11 @@ impl Command for Updates {
                      and list the open pull requests of [gitea] pulls_repo and of [gitea] \
                      kernel_pulls_repo that are not in TeReGen's testing list. Each row gains \
                      a composed cell, the products composing an SLFO update's binaries as \
-                     review_state summarises them",
+                     review_state summarises them; a row whose document at the pull request \
+                     head carries install.no_targets and no install target reads none there \
+                     and, with --json, has \
+                     nothing_to_install {reason} in its live.review (review_state adds \
+                     searched)",
                 ),
         )
         .group(

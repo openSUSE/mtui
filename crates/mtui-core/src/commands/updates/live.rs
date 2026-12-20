@@ -19,8 +19,8 @@ use crate::commands::review_state::{SOURCE_BUDGET, row_cells, until_cancelled};
 use crate::commands::support::one_line;
 use crate::error::{CommandError, CommandResult};
 use crate::review::{
-    COMPOSED_NOTE, Composition, Failure, Field, Gate, GateState, GroupReview, Owner, ReadContext,
-    Source, TEXT_LIMIT, Target, UpdateReview, Workflow, read_update,
+    COMPOSED_NOTE, Failure, Field, Gate, GateState, GroupReview, Owner, ReadContext, Source,
+    TEXT_LIMIT, Target, UpdateReview, Workflow, read_update,
 };
 use crate::session::Session;
 
@@ -498,7 +498,10 @@ fn live_cells(review: &UpdateReview) -> [String; 6] {
         std::mem::take(&mut cells[3]),
         std::mem::take(&mut cells[4]),
         std::mem::take(&mut cells[7]),
-        review.composition.to_string(),
+        review.nothing_to_install.as_ref().map_or_else(
+            || review.composition.to_string(),
+            |nothing| nothing.composed(false),
+        ),
     ]
 }
 
@@ -533,12 +536,17 @@ fn with_live(entry: Entry) -> Value {
         failures: &entry.review.failures,
     })
     .expect("serialising a live read is infallible");
-    // The `composed` cell summarises them; every row's groups would fill the output cap.
-    if let Some(composition) = live
-        .pointer_mut("/review/composition")
-        .and_then(Value::as_object_mut)
-    {
-        composition.remove("groups");
+    // Left to `review_state`: every row's lists would fill the output cap.
+    for (object, list) in [
+        ("composition", "groups"),
+        ("nothing_to_install", "searched"),
+    ] {
+        if let Some(object) = live
+            .pointer_mut(&format!("/review/{object}"))
+            .and_then(Value::as_object_mut)
+        {
+            object.remove(list);
+        }
     }
     let mut row = entry.row;
     match row.as_object_mut() {
@@ -1142,7 +1150,7 @@ pub(super) async fn finish(session: &mut Session, listing: Listing<'_>) -> Comma
     if classified
         .entries
         .iter()
-        .any(|e| matches!(e.review.composition, Composition::Known { .. }))
+        .any(|e| e.review.may_hide_binaries())
     {
         notes.push(COMPOSED_NOTE.to_owned());
     }

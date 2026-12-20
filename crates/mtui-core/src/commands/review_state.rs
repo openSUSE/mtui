@@ -78,7 +78,11 @@ impl Command for ReviewState {
              slfo-kernel-<codestream> (slfo-kernel-1.0 for SUSE:SLFO_Kernel:1.0:<n>), or \
              the row fails. Under the table, each SLFO row has a line \
              \"composed: <update>: <products>\" naming the products whose install targets in \
-             the published document list its binaries, or \"unknown: <reason>\" when no \
+             the published document list its binaries, \"none (minimal report with nothing \
+             to install: <reason>)\", the reason followed by \"; TeReGen searched \
+             <repositories>\" if the document names any, when that document is at the pull request \
+             head and carries install.no_targets and no install target, or \
+             \"unknown: <reason>\" when no \
              document at the pull request head could be read; a binary no product composes is \
              not shown, because the built set is not served. \
              --route keeps the product-composer files of a product branch for the \
@@ -149,7 +153,9 @@ impl Command for ReviewState {
                     "print {\"rows\": [...], \"failed\": [...], \"notes\": [...]} instead of the \
                      table; still fails when a lookup failed. Each row's composition groups \
                      an SLFO update's binaries by the products (product, version, archs) \
-                     composing them",
+                     composing them. A row whose document at the pull request head carries \
+                     install.no_targets and no install target also has nothing_to_install \
+                     {reason, searched}",
                 ),
         )
     }
@@ -547,13 +553,17 @@ fn render_table(
             Composition::Unknown { reason } => {
                 out.push(format!("composed: {}: unknown: {reason}", review.update));
             }
-            known => out.push(format!("composed: {}: {known}", review.update)),
+            known => out.push(format!(
+                "composed: {}: {}",
+                review.update,
+                review
+                    .nothing_to_install
+                    .as_ref()
+                    .map_or_else(|| known.to_string(), |nothing| nothing.composed(true))
+            )),
         }
     }
-    if reviews
-        .iter()
-        .any(|r| matches!(r.composition, Composition::Known { .. }))
-    {
+    if reviews.iter().any(UpdateReview::may_hide_binaries) {
         out.push(format!("note: {COMPOSED_NOTE}"));
     }
     out.extend(routed.iter().cloned());
@@ -961,6 +971,200 @@ mod tests {
             json!({"status": "known", "value": HEAD})
         );
         assert_eq!(out["failed"], json!([]));
+    }
+
+    const MINIMAL: &str = "SUSE:SLFO:1.2:8";
+    const SEARCHED: &str =
+        "https://download.suse.de/ibs/SUSE:/SLFO:/1.2:/PullRequest:/7819:/SLES/product/repo";
+
+    /// Pull request 8 at `HEAD` with a current template, and `document` (given
+    /// its API URL) as [`MINIMAL`]'s.
+    async fn mount_minimal(server: &MockServer, document: impl Fn(&str) -> String) {
+        let pr = "/api/v1/repos/products/SLFO/pulls/8";
+        get(
+            server,
+            pr,
+            ok(
+                json!({"state": "open", "created_at": ts(1), "head": {"sha": HEAD},
+                      "base": {"ref": "slfo-1.2"}}),
+            ),
+        )
+        .await;
+        get(server, &format!("{pr}/reviews"), ok(json!([]))).await;
+        get(
+            server,
+            "/api/v1/repos/products/SLFO/issues/8/comments",
+            ok(json!([])),
+        )
+        .await;
+        mount_template(server, MINIMAL).await;
+        get(
+            server,
+            &format!("/v2/reports/{MINIMAL}"),
+            ResponseTemplate::new(200).set_body_string(document(&format!("{}{pr}", server.uri()))),
+        )
+        .await;
+    }
+
+    fn minimal_at(commit: &str) -> impl Fn(&str) -> String {
+        move |api| crate::commands::testkit::teregen::minimal_document_json(MINIMAL, api, commit)
+    }
+
+    /// A full and a minimal report side by side: only the minimal row says
+    /// so, and the document is read for it once.
+    #[tokio::test]
+    async fn a_minimal_report_reads_as_none_beside_a_full_one() {
+        let server = MockServer::start().await;
+        mount_template(&server, SLFO).await;
+        mount_slfo_document(&server, 7, HEAD).await;
+        mount_pull(&server, owed_review(), json!([])).await;
+        mount_minimal(&server, minimal_at(HEAD)).await;
+
+        let (mut session, buf) = session_for(&server);
+        run(&mut session, &[SLFO, MINIMAL]).await.unwrap();
+        let text = buf.contents();
+        let tail: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(
+            tail,
+            [
+                format!(
+                    "SUSE:SLFO:1.2:7  -      owed  {}  {}  0123456789ab  slfo-1.2  current",
+                    ts(3),
+                    ts(1)
+                ),
+                format!(
+                    "SUSE:SLFO:1.2:8  -      -     -                          {}  0123456789ab  \
+                     slfo-1.2  current",
+                    ts(1)
+                ),
+                "composed: SUSE:SLFO:1.2:7: n v only".to_owned(),
+                format!(
+                    "composed: SUSE:SLFO:1.2:8: none (minimal report with nothing to install: \
+                     no product composes this update; TeReGen searched {SEARCHED})"
+                ),
+                format!("note: {COMPOSED_NOTE}"),
+            ],
+            "{text}"
+        );
+        let mut of_minimal: Vec<String> = requests(&server)
+            .await
+            .into_iter()
+            .map(|(_, path)| path)
+            .filter(|path| path.contains("1.2:8") || path.contains("/8"))
+            .collect();
+        of_minimal.sort();
+        assert_eq!(
+            of_minimal,
+            [
+                "/api/v1/repos/products/SLFO/issues/8/comments",
+                "/api/v1/repos/products/SLFO/pulls/8",
+                "/api/v1/repos/products/SLFO/pulls/8/reviews",
+                "/reports/SUSE:SLFO:1.2:8/status",
+                "/v2/reports/SUSE:SLFO:1.2:8",
+            ]
+        );
+
+        let (mut session, buf) = session_for(&server);
+        run(&mut session, &[SLFO, MINIMAL, "--json"]).await.unwrap();
+        let out = json_out(&buf);
+        assert_eq!(out["rows"][0].get("nothing_to_install"), None, "{out}");
+        let row = &out["rows"][1];
+        assert_eq!(
+            row["nothing_to_install"],
+            json!({"reason": "not_composed", "searched": [SEARCHED]})
+        );
+        assert_eq!(
+            row["composition"],
+            json!({"status": "known", "groups": [], "not_composed": {"status": "unknown"}})
+        );
+        assert_eq!(row["template"], json!({"status": "current"}));
+        assert_eq!(out["failed"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_hostile_minimal_report_stays_one_bounded_line() {
+        use crate::commands::testkit::teregen::{hostile_no_targets, hostile_no_targets_cleaned};
+        let server = MockServer::start().await;
+        mount_minimal(&server, |api| hostile_no_targets(&minimal_at(HEAD)(api))).await;
+        let (reason, searched) = hostile_no_targets_cleaned();
+
+        let (mut session, buf) = session_for(&server);
+        run(&mut session, &[MINIMAL]).await.unwrap();
+        let text = buf.contents();
+        assert_eq!(
+            text.lines().nth(2),
+            Some(
+                format!(
+                    "composed: SUSE:SLFO:1.2:8: none (minimal report with nothing to install: \
+                     TeReGen gave the reason \"{reason}\"; TeReGen searched {})",
+                    searched.join(", ")
+                )
+                .as_str()
+            ),
+            "{text:?}"
+        );
+        // No note either: a minimal report has no binary to hide.
+        assert_eq!(text.lines().count(), 3, "{text:?}");
+
+        let (mut session, buf) = session_for(&server);
+        run(&mut session, &[MINIMAL, "--json"]).await.unwrap();
+        assert_eq!(
+            json_out(&buf)["rows"][0]["nothing_to_install"],
+            json!({"reason": reason, "searched": searched})
+        );
+    }
+
+    /// A document with `no_targets` and a target is shown by its composition.
+    #[tokio::test]
+    async fn no_targets_beside_a_target_changes_nothing() {
+        use crate::commands::testkit::teregen::{no_targets_beside_targets, trento_document_json};
+        let server = MockServer::start().await;
+        mount_minimal(&server, |api| {
+            no_targets_beside_targets(&trento_document_json(MINIMAL, api, HEAD))
+        })
+        .await;
+
+        let (mut session, buf) = session_for(&server);
+        run(&mut session, &[MINIMAL]).await.unwrap();
+        let text = buf.contents();
+        assert_eq!(
+            text.lines().skip(2).take(2).collect::<Vec<_>>(),
+            [
+                "composed: SUSE:SLFO:1.2:8: SLES-SAP 16.0 only".to_owned(),
+                format!("note: {COMPOSED_NOTE}"),
+            ],
+            "{text}"
+        );
+
+        let (mut session, buf) = session_for(&server);
+        run(&mut session, &[MINIMAL, "--json"]).await.unwrap();
+        let out = json_out(&buf);
+        assert_eq!(out["rows"][0].get("nothing_to_install"), None, "{out}");
+        let groups = out["rows"][0]["composition"]["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 1, "{out}");
+    }
+
+    /// A minimal document of another commit says nothing of the update.
+    #[tokio::test]
+    async fn a_minimal_report_on_another_commit_is_unknown() {
+        let server = MockServer::start().await;
+        mount_minimal(&server, minimal_at("feedface")).await;
+        let (mut session, buf) = session_for(&server);
+        run(&mut session, &[MINIMAL]).await.unwrap();
+        assert_eq!(
+            buf.contents().lines().nth(2),
+            Some(
+                "composed: SUSE:SLFO:1.2:8: unknown: the published document was generated from \
+                 another commit than the pull request head"
+            )
+        );
+
+        let (mut session, buf) = session_for(&server);
+        run(&mut session, &[MINIMAL, "--json"]).await.unwrap();
+        let out = json_out(&buf);
+        assert_eq!(out["rows"][0]["template"], json!({"status": "stale"}));
+        assert_eq!(out["rows"][0]["composition"]["status"], "unknown");
+        assert_eq!(out["rows"][0].get("nothing_to_install"), None, "{out}");
     }
 
     #[tokio::test]
@@ -1582,6 +1786,7 @@ mod tests {
             base: Field::NotApplicable,
             template: crate::review::Template::Unknown,
             composition: Composition::NotApplicable,
+            nothing_to_install: None,
             failures: Vec::new(),
             notes: Vec::new(),
         };

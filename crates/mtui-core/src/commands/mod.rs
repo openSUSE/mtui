@@ -494,6 +494,58 @@ pub(crate) mod testkit {
             doc.to_string()
         }
 
+        /// [`slfo_minimal`](mtui_types::fixtures::slfo_minimal) recast as
+        /// [`trento_document_json`] recasts its document.
+        pub(crate) fn minimal_document_json(id: &str, api: &str, commit: &str) -> String {
+            let mut doc: serde_json::Value =
+                serde_json::from_str(&mtui_types::fixtures::slfo_minimal()).expect("JSON");
+            doc["id"] = serde_json::json!(id);
+            doc["update"]["origin"] = serde_json::json!({"api": api, "commit": commit});
+            doc.to_string()
+        }
+
+        /// `doc`, install targets and all, with an `install.no_targets` beside them.
+        pub(crate) fn no_targets_beside_targets(doc: &str) -> String {
+            let mut doc: serde_json::Value = serde_json::from_str(doc).expect("document is JSON");
+            doc["install"]["no_targets"] =
+                serde_json::json!({"reason": "not_composed", "searched": ["http://x/s"]});
+            doc.to_string()
+        }
+
+        /// `doc` with an `install.no_targets` whose reason and twelve searched
+        /// URLs carry line breaks, escape sequences, userinfo and overlong text.
+        pub(crate) fn hostile_no_targets(doc: &str) -> String {
+            let mut doc: serde_json::Value = serde_json::from_str(doc).expect("document is JSON");
+            let mut searched: Vec<String> = (0..12)
+                .map(|i| format!("https://user:secret@host{i}.invalid/a\nb\u{1b}]52;c;x\u{7}"))
+                .collect();
+            searched[1] = format!("https://long.invalid/{}", "p".repeat(500));
+            searched[2] = searched[2].replace("user", "us\u{1b}[?25ler");
+            doc["install"]["no_targets"] = serde_json::json!({
+                "reason": format!(
+                    "zz\n\u{1b}[2Jforged\r\u{9b}1m https://us\u{1b}[0mer:secret@host.invalid/x {}",
+                    "r".repeat(200)
+                ),
+                "searched": searched,
+            });
+            doc.to_string()
+        }
+
+        /// The reason and the searched entries [`hostile_no_targets`] must
+        /// print as.
+        pub(crate) fn hostile_no_targets_cleaned() -> (String, Vec<String>) {
+            let mut searched: Vec<String> = (0..10)
+                .map(|i| format!("https://***@host{i}.invalid/ab"))
+                .collect();
+            searched[1] = format!("https://long.invalid/{}…[truncated]", "p".repeat(179));
+            searched.push("and 2 more".to_owned());
+            let reason = "zz forged https://***@host.invalid/x ";
+            (
+                format!("{reason}{}…[truncated]", "r".repeat(80 - reason.len())),
+                searched,
+            )
+        }
+
         /// A product carrying ESC, an OSC 52 clipboard write, BEL and U+202E.
         pub(crate) const HOSTILE_PRODUCT: &str = "SLES\u{1b}]52;c;ZXZpbA==\u{7}\u{202e}X";
         /// A version carrying U+009B (CSI) and U+2028.
