@@ -38,7 +38,7 @@ pub use hostgroup::{HostsGroup, LockOutcome, LostHold, LostHoldKind, LostHoldPro
 pub use locks::{
     Clock, ContendedSurface, LeaseState, LockKind, LockOwner, LockRow, OpLockHolders,
     POOL_LOCK_PATH, RemoteLock, SystemClock, TARGET_LOCK_PATH, TargetLock, contended_lock_reason,
-    sibling_holder_name,
+    shown_lock_comment, shown_lock_user, sibling_holder_name,
 };
 pub use operation::{
     Check, CheckArgs, CheckFailure, Doer, HostOutput, HostPlan, Operation, OperationGroup,
@@ -3123,6 +3123,25 @@ mod tests {
         assert_eq!(
             t.pool_claim_rrid().await.expect("read ok"),
             Some(String::new())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hostile_lock_found_at_connect_is_logged_as_one_clean_line() {
+        use crate::target::test_support::capture_events;
+        use mtui_types::fixtures::{hostile_inline, hostile_inline_shown};
+        let now = SystemClock.now_unix();
+        let line = format!("{now}:{}:4242:{}", hostile_inline(80), hostile_inline(300));
+        let conn = MockConnection::new("h1").with_file(TARGET_LOCK_PATH, line.into_bytes());
+        let mut t = enabled_with(conn);
+        let events = capture_events(check_stale_lock(t.lock.as_mut(), "h1")).await;
+        assert_eq!(
+            events,
+            format!(
+                " message=h1 is locked by {} ({}).",
+                hostile_inline_shown(80),
+                hostile_inline_shown(300)
+            )
         );
     }
 

@@ -672,7 +672,8 @@ mutex.
 `list_refhosts --mine` lists the refhosts whose lock or claim your user holds,
 with each lease's state, without attaching anything. `unlock --expired`
 removes your user's expired leases on the `-t` hosts, or on every refhost, and
-prints each line it removed.
+prints each line it removed as clean text, with a comment longer than 300
+characters cut.
 
 By default, `lock`/`unlock` act on the whole active template's hosts; pass
 `-t <host>` (repeatable) to scope either to a subset. Plain `unlock` releases
@@ -692,10 +693,19 @@ not be probed), or `unknown` (the probe never completed for it), followed by
 who holds it: `since <time> by <user> : <comment>` for the operation lock and
 `pool <RRID> since <time> by <user>` for the pool claim. `--json` carries the
 raw probe state in `lock` (`free`, `locked`, `unreachable` or `unknown`) and
-adds a `pool` key (the claiming RRID, or `null` when unclaimed),
+adds a `pool` key (the RRID the claim names, or `null` when unclaimed),
 `lock_holder` (`user`, `since`, `comment`) and `pool_holder` (`user`,
 `since`); each holder is `null` when nothing is held or the lock file is
 invalid. `pool` and `locked+pool` are table-only labels.
+
+`user`, `comment` and `pool` are text for display, in `--json` too: terminal
+escapes and invisible characters are dropped, `user` is cut at 80 characters
+and the other two at 300, and a `user` that this leaves blank reads
+`an unknown owner`. A `comment` or `pool` left blank is `""` in `--json`; a
+`pool` of `""` is still a claim, only `null` is unclaimed. Two different values
+in the lock files can therefore read the same, so do not compare these fields
+to decide who owns a lock; a holder's `mine` compares the user as read from
+the host.
 
 The whole probe is bounded by `[connection] probe_timeout` (default 30 s), and
 each host gets a single connect attempt. A host not read in time is reported

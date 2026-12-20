@@ -34,6 +34,7 @@ use mtui_types::system::System;
 use mtui_types::url_redaction::sanitize_urls_in_text;
 
 use super::actions::{self, BoxTargetFut, Command, boxed};
+use super::locks::{shown_lock_comment, shown_lock_user};
 use super::operation::{
     HostCommandMap, HostPlan, OperationGroup, PlanProvider, RebootFailure, RebootFailureCause,
 };
@@ -148,8 +149,9 @@ impl LostHold {
     /// could not be read, so no wipe is claimed).
     #[must_use]
     pub fn describe(&self) -> String {
+        let comment = shown_lock_comment(&self.comment);
         if self.proof == LostHoldProof::Unproven {
-            if self.comment.is_empty() && self.kind == LostHoldKind::OperationLock {
+            if comment.is_empty() && self.kind == LostHoldKind::OperationLock {
                 return format!(
                     "{}: re-take of the operation lock failed; {}",
                     self.host, self.reason
@@ -159,11 +161,11 @@ impl LostHold {
                 "{}: re-take of the {} ({}) failed; {}",
                 self.host,
                 self.kind.as_str(),
-                self.comment,
+                comment,
                 self.reason
             );
         }
-        if self.comment.is_empty() && self.kind == LostHoldKind::OperationLock {
+        if comment.is_empty() && self.kind == LostHoldKind::OperationLock {
             return format!(
                 "{}: reboot cleared the operation lock; {}",
                 self.host, self.reason
@@ -173,7 +175,7 @@ impl LostHold {
             "{}: reboot cleared the {} ({}); {}",
             self.host,
             self.kind.as_str(),
-            self.comment,
+            comment,
             self.reason
         )
     }
@@ -1228,6 +1230,7 @@ impl HostsGroup {
                         Some(refusal(format!("lock state unreadable: {e}")))
                     }
                     Ok(Some(LockOwner { by, since, .. })) => {
+                        let by = shown_lock_user(&by);
                         tracing::warn!(host = %host, since = %since, by = %by, "host is locked; skipping");
                         Some(refusal(format!("held by {by} since {since}")))
                     }
@@ -1380,7 +1383,11 @@ impl HostsGroup {
                                 if owner.by.is_empty() {
                                     "pool claim held by another template".to_owned()
                                 } else {
-                                    format!("pool claim held by {} since {}", owner.by, owner.since)
+                                    format!(
+                                        "pool claim held by {} since {}",
+                                        shown_lock_user(&owner.by),
+                                        owner.since
+                                    )
                                 },
                                 LostHoldProof::Proven,
                             );
@@ -2946,6 +2953,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_lost_hold_shows_a_hostile_comment_as_one_clean_bounded_line() {
+        use mtui_types::fixtures::{hostile_inline, hostile_inline_shown};
+        let shown = |proof, comment: &str| {
+            LostHold {
+                host: "h1".to_owned(),
+                kind: LostHoldKind::OperationLock,
+                comment: comment.to_owned(),
+                reason: "why".to_owned(),
+                proof,
+            }
+            .describe()
+        };
+        let comment = hostile_inline_shown(300);
+        assert_eq!(
+            shown(LostHoldProof::Unproven, &hostile_inline(300)),
+            format!("h1: re-take of the operation lock ({comment}) failed; why")
+        );
+        assert_eq!(
+            shown(LostHoldProof::Unproven, "\u{202e}"),
+            "h1: re-take of the operation lock failed; why"
+        );
+        assert_eq!(
+            shown(LostHoldProof::Proven, &hostile_inline(300)),
+            format!("h1: reboot cleared the operation lock ({comment}); why")
+        );
+        assert_eq!(
+            shown(LostHoldProof::Proven, "\u{202e}"),
+            "h1: reboot cleared the operation lock; why"
+        );
+    }
+
     /// `describe` on a comment-less operation lock prints just "operation
     /// lock": the update's own `lock("")` carries no comment, and a bare
     /// noun with empty parens would misname it.
@@ -3056,6 +3095,45 @@ mod tests {
         );
         // The confirmed loss drops the in-memory record.
         assert_eq!(g.get("h1").unwrap().held_comment(LockKind::Pool), None);
+    }
+
+    #[tokio::test]
+    async fn a_pool_claim_lost_to_a_hostile_owner_names_it_as_one_clean_bounded_line() {
+        use mtui_types::fixtures::{hostile_inline, hostile_inline_shown};
+        let path = std::path::Path::new(crate::target::POOL_LOCK_PATH);
+        let m1 = rebooted_mock("h1");
+        let mut h1 = m1.clone();
+        let mut target = Target::with_connection("h1", TargetState::Enabled, Box::new(m1));
+        target.set_rrid("SUSE:Maintenance:1:2");
+        let mine = "mtui pool SUSE:Maintenance:1:2 [bob]";
+        assert!(target.pool_claim(mine).await.expect("pool_claim"));
+        let mut g = HostsGroup::new(vec![target], false);
+        h1.sftp_remove(path).await.expect("wipe");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        let foreign = format!(
+            "{now}:{}:4242:mtui pool SUSE:Maintenance:9:9 [carol]",
+            hostile_inline(80)
+        );
+        h1.sftp_write(path, foreign.as_bytes(), false)
+            .await
+            .expect("foreign claim");
+
+        let all = BTreeSet::from(["h1".to_owned()]);
+        let report = g.reboot_selected("systemctl reboot", "", &all).await;
+        let since = crate::RemoteLock::from_lockfile(&foreign)
+            .unwrap()
+            .display_time();
+        let lost: Vec<String> = report.lost_holds.iter().map(LostHold::describe).collect();
+        assert_eq!(
+            lost,
+            [format!(
+                "h1: reboot cleared the pool claim ({mine}); pool claim held by {} since {since}",
+                hostile_inline_shown(80)
+            )]
+        );
     }
 
     /// A corrupt pool line is reported like a transport failure, keeping its
@@ -4228,6 +4306,46 @@ mod tests {
             ]
         );
         assert!(!g.get_mut("h3").unwrap().is_locked().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn update_lock_names_a_hostile_owner_as_one_clean_bounded_line() {
+        use crate::target::test_support::capture_events;
+        use mtui_types::fixtures::{hostile_inline, hostile_inline_shown};
+        let line = format!("1700000000:{}:4242", hostile_inline(80));
+        let conn = MockConnection::new("h1").with_file(TARGET_LOCK_PATH, line.into_bytes());
+        let mut g = HostsGroup::new(
+            vec![Target::with_connection(
+                "h1",
+                TargetState::Enabled,
+                Box::new(conn),
+            )],
+            false,
+        );
+        let mut refused = String::new();
+        let events = capture_events(async {
+            refused = g.update_lock(None).await.unwrap_err().to_string();
+        })
+        .await;
+        let user = hostile_inline_shown(80);
+        assert_eq!(
+            refused,
+            format!("Hosts locked: h1: held by {user} since Tuesday, 14.11.2023 22:13 UTC")
+        );
+        let logged: Vec<&str> = events.lines().filter(|l| l.contains("host=h1")).collect();
+        assert_eq!(
+            logged,
+            [
+                format!(
+                    " message=host is locked; skipping host=h1 since=Tuesday, 14.11.2023 22:13 \
+                     UTC by={user}"
+                ),
+                format!(
+                    " message=unlock: operation lock held by another owner, ignoring host=h1 \
+                     msg=h1 is locked by {user}."
+                ),
+            ]
+        );
     }
 
     #[tokio::test]

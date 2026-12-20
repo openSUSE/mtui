@@ -34,6 +34,6 @@ pub use target::{
     RebootFailureCause, RebootReport, RemoteLock, RepoFailure, RepoManager, RepoOp, RepoOutcome,
     SetRepo, Sink, SpinnerGuard, Suspend, SystemClock, TARGET_LOCK_PATH, Target, TargetLock,
     TestRepos, Transactional, TtySpinner, contended_lock_reason, get_arbiter, parse_system,
-    set_test_sink, sibling_holder_name, spinner, suspend,
+    set_test_sink, shown_lock_comment, shown_lock_user, sibling_holder_name, spinner, suspend,
 };
 pub use target::{history, lease};

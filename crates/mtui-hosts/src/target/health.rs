@@ -1391,6 +1391,26 @@ mod tests {
     }
 
     #[test]
+    fn a_hostile_lock_holder_is_named_as_one_clean_bounded_line() {
+        use mtui_types::fixtures::{hostile_inline, hostile_inline_shown};
+        let row = LockRow {
+            is_locked: true,
+            locked_by: hostile_inline(80),
+            time: "then".to_owned(),
+            ..LockRow::default()
+        };
+        assert_eq!(
+            lock_holder(&row, "bob").map(|g| g.detail()),
+            Some(format!(
+                "not run: the operation lock is held by {} since then; if no other mtui is \
+                 claiming it, `unlock --force` removes it, or `[lock] stale_age` reaps it; \
+                 meanwhile a zypper probe could make its transaction exit 7",
+                hostile_inline_shown(80)
+            ))
+        );
+    }
+
+    #[test]
     fn the_lock_holder_is_named_unless_the_lock_is_this_sessions_own() {
         let row = |is_mine: bool, sibling: Option<&str>| LockRow {
             is_locked: true,

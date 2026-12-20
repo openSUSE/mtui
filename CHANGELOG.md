@@ -1693,6 +1693,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   error repeats in its note on the reject reason. In the error of a failed
   TeReGen lookup in `checkers` and `updates`, a line break or tab becomes a
   space too (#1176).
+- The user and comment in a host's lock file are shown as one clean line each,
+  the user cut at 80 characters and the comment at 300: in `list_locks`, in
+  `list_refhosts --free`, in the messages and log lines that say who holds a
+  host's operation lock or pool claim, and in the line `unlock --expired`
+  removed. `list_versions` shows the package names and versions a host
+  reports the same way, each cut at 300 characters. A terminal escape,
+  carriage return or invisible character is dropped, and a tab or Unicode
+  line separator becomes a space. White space around a lock's user or comment
+  is dropped; a user that this leaves empty reads `an unknown owner`, and such
+  a comment is left out. Who owns a lock and how versions sort are still
+  decided by the text as read, and lock files are written as before.
+  A `lock -c` comment has no length limit, so one longer than 300 characters
+  now prints cut (#1177).
+  **MCP note:** no schema change; in `list_refhosts --free --json`, `user`,
+  `comment` and `pool` carry the shown text, so do not compare them to decide
+  who owns a lock; `mine` still compares the user as read.
 - A terminal escape sequence or an invisible character in a URL no longer
   hides its user name and password from the masking where mtui itself logs
   or prints that URL (#1161).

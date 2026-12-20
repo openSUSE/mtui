@@ -197,6 +197,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hostile_names_and_versions_are_listed_as_clean_lines_grouped_and_sorted_as_read() {
+        let (mut session, buf) = session_with_hosts(
+            "SUSE:Maintenance:1:1",
+            &["h1"],
+            "bash 5.1\u{1b}[2J\u{1b}]52;c;AAAA\u{7}-1\u{9b}31m\u{202e}\nba\u{202e}sh 5.2-1\n\
+             zsh 1.5-1\nzsh 1\u{1b}[9m.0-1\n",
+        );
+        let args = matches(&ListVersions, &["-p", "bash", "-t", "h1"]);
+        ListVersions.call(&mut session, &args).await.unwrap();
+        assert_eq!(
+            buf.contents(),
+            "bash:\n-> 5.1-1\n\nbash:\n-> 5.2-1\n\nzsh:\n-> 1.0-1\n  -> 1.5-1\n\n"
+        );
+    }
+
+    #[tokio::test]
     async fn empty_groups_prints_none_line() {
         // Queried, but no parseable `name version` line, so no groups are built.
         let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok\n");
