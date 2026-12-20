@@ -2373,6 +2373,32 @@ fn an_untracked_failure_reason_with_an_at_sign_is_kept() {
     assert_eq!(failed.reason.as_deref(), Some(reason));
 }
 
+/// The reason is masked as given and again once the filter has joined a URL,
+/// both before the cut.
+#[test]
+fn an_untracked_failure_reason_is_masked_before_and_after_the_filter() {
+    let mut failed = untracked::Untracked::not_read(Queue::Slfo, "");
+    failed.fail("GET https://alice:s3cret\u{1b}]x/\u{7}@host.example/p failed");
+    assert_eq!(
+        failed.reason.as_deref(),
+        Some("GET https://***@host.example/p failed")
+    );
+    // Filtered first, the CSI would take the separator and hide the URL.
+    failed.fail("GET https\u{9b}://alice:s3cret@host.example/p failed");
+    assert_eq!(
+        failed.reason.as_deref(),
+        Some("GET httpshost.example/p failed")
+    );
+    failed.fail(&format!(
+        "GET https://alice:{}\u{1b}]x/\u{7}@host.example/p",
+        "s".repeat(2 * TEXT_LIMIT)
+    ));
+    assert_eq!(
+        failed.reason.as_deref(),
+        Some("GET https://***@host.example/p")
+    );
+}
+
 /// A pull request closed on an earlier page shifts the later ones back, so one
 /// open pull request is never listed while the count drops to match: the
 /// count changing between pages makes the list partial.
