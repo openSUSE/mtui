@@ -125,6 +125,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   head, or a template loaded stale, stays `unknown` and gets no key. **MCP
   schema note:** the descriptions of `review_state`'s and `list_metadata`'s
   `json` and of `updates`' `live` name the key.
+- `review_state --route` without `--binary` reads no composer file for a row
+  with `nothing_to_install` and a `current` template, and its line is `route:
+  <update>: none (minimal report with nothing to install: <reason>)`, with the
+  row's reason. With `--json` the row's `route` keeps its keys, with
+  `products_read` and `binaries` empty. The report document is no longer
+  fetched a second time for such a row, and composer files that cannot be read
+  no longer make the call fail for it. An SLFO_Kernel update, or a codestream
+  without composer data, stays `n/a`.
 - MCP: `report_statistics_write` merges a client's parts of the report's
   `statistics` section into this session's copy for a loaded template, part
   by part over TeReGen's, dropping and naming each part the schema refuses

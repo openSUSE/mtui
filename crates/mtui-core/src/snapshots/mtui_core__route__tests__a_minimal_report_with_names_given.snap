@@ -1,0 +1,137 @@
+---
+source: crates/mtui-core/src/route.rs
+expression: "shown.join(\"\\n\")"
+---
+UPDATE           OWNER  GATE  SINCE  CREATED                    HEAD          BASE      TEMPLATE
+SUSE:SLFO:1.2:7  -      -     -      2026-01-01T00:00:00+00:00  0123456789ab  slfo-1.2  current
+composed: SUSE:SLFO:1.2:7: none (minimal report with nothing to install: no product composes this update; TeReGen searched https://download.example.com/ibs/SUSE:/SLFO:/1.2:/PullRequest:/7819:/SLES/product/repo)
+route: SUSE:SLFO:1.2:7 (codestream 1.2: SLES 16.0, SL-Micro 6.2; binaries given, not checked against the update):
+  nope: not found (in no composer file read; binary names differ from source names: check the name)
+  crmsh: composed: SLES 16.0 composed on SLES-16.0-Full, SLES-HA-16.0, SLES-SAP-16.0 (group ha)
+
+/api/v1/repos/products/SL-Micro/raw/000package-groups/groups.yml
+/api/v1/repos/products/SL-Micro/raw/000productcompose/default.productcompose
+/api/v1/repos/products/SL-Micro/raw/000productcompose/unsorted.yml
+/api/v1/repos/products/SL-Micro/raw/PackageHub/PackageHub.productcompose
+/api/v1/repos/products/SLES/raw/000package-groups/groups.yml
+/api/v1/repos/products/SLES/raw/000productcompose/default.productcompose
+/api/v1/repos/products/SLES/raw/000productcompose/unsorted.yml
+/api/v1/repos/products/SLES/raw/PackageHub/PackageHub.productcompose
+/api/v1/repos/products/SLFO/issues/7/comments
+/api/v1/repos/products/SLFO/pulls/7
+/api/v1/repos/products/SLFO/pulls/7/reviews
+/reports/SUSE:SLFO:1.2:7/status
+/v2/reports/SUSE:SLFO:1.2:7
+{
+  "failed": [],
+  "notes": [],
+  "rows": [
+    {
+      "base": {
+        "status": "known",
+        "value": "slfo-1.2"
+      },
+      "composition": {
+        "groups": [],
+        "not_composed": {
+          "status": "unknown"
+        },
+        "status": "known"
+      },
+      "created": {
+        "status": "known",
+        "value": "2026-01-01T00:00:00+00:00"
+      },
+      "head": {
+        "status": "known",
+        "value": "0123456789abcdef0123456789abcdef01234567"
+      },
+      "nothing_to_install": {
+        "reason": "not_composed",
+        "searched": [
+          "https://download.example.com/ibs/SUSE:/SLFO:/1.2:/PullRequest:/7819:/SLES/product/repo"
+        ]
+      },
+      "reviews": {
+        "status": "known",
+        "value": [
+          {
+            "automated": false,
+            "gate": {
+              "status": "none"
+            },
+            "group": "qam-sle",
+            "owner": {
+              "status": "none"
+            },
+            "since": {
+              "status": "none"
+            }
+          }
+        ]
+      },
+      "route": {
+        "binaries": [
+          {
+            "binary": "nope",
+            "class": "not_found",
+            "products": []
+          },
+          {
+            "binary": "crmsh",
+            "class": "composed",
+            "products": [
+              {
+                "class": "composed",
+                "groups": [
+                  "ha"
+                ],
+                "media": [
+                  "SLES-16.0-Full",
+                  "SLES-HA-16.0",
+                  "SLES-SAP-16.0"
+                ],
+                "product": "products/SLES#16.0"
+              }
+            ]
+          }
+        ],
+        "codestream": "1.2",
+        "from": "given",
+        "products_read": [
+          "products/SLES#16.0",
+          "products/SL-Micro#6.2"
+        ],
+        "status": "known"
+      },
+      "state": {
+        "status": "not_applicable"
+      },
+      "state_since": {
+        "status": "not_applicable"
+      },
+      "template": {
+        "status": "current"
+      },
+      "update": "SUSE:SLFO:1.2:7",
+      "workflow": {
+        "status": "known",
+        "value": "gitea"
+      }
+    }
+  ]
+}
+
+/api/v1/repos/products/SL-Micro/raw/000package-groups/groups.yml
+/api/v1/repos/products/SL-Micro/raw/000productcompose/default.productcompose
+/api/v1/repos/products/SL-Micro/raw/000productcompose/unsorted.yml
+/api/v1/repos/products/SL-Micro/raw/PackageHub/PackageHub.productcompose
+/api/v1/repos/products/SLES/raw/000package-groups/groups.yml
+/api/v1/repos/products/SLES/raw/000productcompose/default.productcompose
+/api/v1/repos/products/SLES/raw/000productcompose/unsorted.yml
+/api/v1/repos/products/SLES/raw/PackageHub/PackageHub.productcompose
+/api/v1/repos/products/SLFO/issues/7/comments
+/api/v1/repos/products/SLFO/pulls/7
+/api/v1/repos/products/SLFO/pulls/7/reviews
+/reports/SUSE:SLFO:1.2:7/status
+/v2/reports/SUSE:SLFO:1.2:7

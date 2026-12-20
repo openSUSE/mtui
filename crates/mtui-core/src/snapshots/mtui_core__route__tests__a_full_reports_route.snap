@@ -1,0 +1,21 @@
+---
+source: crates/mtui-core/src/route.rs
+expression: "format!(\"{}\\n{}\", &text[text.find(\"route: \").unwrap()..],\nrequested(&server).await.join(\"\\n\"))"
+---
+route: SUSE:SLFO:1.2:7 (codestream 1.2: SLES 16.0, SL-Micro 6.2; binaries from the published document):
+  crmsh: composed: SLES 16.0 composed on SLES-16.0-Full, SLES-HA-16.0, SLES-SAP-16.0 (group ha); SL-Micro 6.2 unsorted
+
+/api/v1/repos/products/SL-Micro/raw/000package-groups/groups.yml
+/api/v1/repos/products/SL-Micro/raw/000productcompose/default.productcompose
+/api/v1/repos/products/SL-Micro/raw/000productcompose/unsorted.yml
+/api/v1/repos/products/SL-Micro/raw/PackageHub/PackageHub.productcompose
+/api/v1/repos/products/SLES/raw/000package-groups/groups.yml
+/api/v1/repos/products/SLES/raw/000productcompose/default.productcompose
+/api/v1/repos/products/SLES/raw/000productcompose/unsorted.yml
+/api/v1/repos/products/SLES/raw/PackageHub/PackageHub.productcompose
+/api/v1/repos/products/SLFO/issues/7/comments
+/api/v1/repos/products/SLFO/pulls/7
+/api/v1/repos/products/SLFO/pulls/7/reviews
+/reports/SUSE:SLFO:1.2:7/status
+/v2/reports/SUSE:SLFO:1.2:7
+/v2/reports/SUSE:SLFO:1.2:7

@@ -1015,7 +1015,12 @@ and nothing is written there.
     document's `install.targets` while the template is `current`; otherwise
     the route is `unknown` with the reason, as for a bare pull request URL
     without `binary`. Maintenance, PI, SLFO_Kernel and a codestream without
-    data (`1.0`) are `n/a`. Once read, the files of a product branch are
+    data (`1.0`) are `n/a`. Without `binary`, no composer file is read for a
+    row with `nothing_to_install` whose template is `current` and whose
+    codestream has data: its line is
+    `route: <update>: none (minimal report with nothing to install: <reason>)`,
+    and its JSON `route` is `known`, `from` the `document`, with empty
+    `products_read` and `binaries`. Once read, the files of a product branch are
     kept for the session, so a later change to them is seen only by a new
     session. A failed read (auth, timeout, 5xx, a 404 for `groups.yml` or
     `default.productcompose`) makes the route `unknown`, is named under the
@@ -1041,7 +1046,8 @@ and nothing is written there.
     `route` the composer files', so the two can differ for one binary.
     `products_read` names every product of the codestream, and a
     `known` route has read them all, so a product absent from a binary's
-    `products` was read and does not hold it. The `route` value is bounded
+    `products` was read and does not hold it. Where `products_read` is empty,
+    as above, no composer file was read. The `route` value is bounded
     per update and per call; the row's `composition` lists every composed
     binary of the document. A route shows at most 20 binaries, the weakest
     class first (`not_found`, `unsorted`, `listed_not_composed`,
