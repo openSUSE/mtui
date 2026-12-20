@@ -57,8 +57,9 @@ use mtui_config::Config;
 use mtui_types::enums::TargetState;
 use mtui_types::hostlog::{CommandLog, HostLog, Upload};
 use mtui_types::package::{Package, VersionCheck};
+use mtui_types::sanitize::one_line;
 use mtui_types::system::{System, SystemProduct};
-use mtui_types::url_redaction::sanitize_urls_in_text;
+use mtui_types::url_redaction::{sanitize_text, sanitize_urls_in_text};
 
 #[cfg(feature = "shell")]
 use crate::connection::ShellChannel;
@@ -1303,8 +1304,9 @@ impl Target {
     /// exit-code sentinel, never propagated.
     async fn execute(&mut self, command: &str) -> CommandLog {
         // The command may embed repository credentials: it runs as
-        // given, but only this masked copy is logged or stored.
-        let shown = sanitize_urls_in_text(command);
+        // given, but only masked copies are stored and logged.
+        let stored = sanitize_urls_in_text(command);
+        let shown = one_line(&sanitize_text(command), None);
         let dispatched = tokio::time::Instant::now();
         // Whole seconds since dispatch, like the SSH path's runtime.
         let waited = || i64::try_from(dispatched.elapsed().as_secs()).unwrap_or(i64::MAX);
@@ -1317,17 +1319,17 @@ impl Target {
                     tracing::error!(
                         host = %self.hostname, command = %shown, "command timed out"
                     );
-                    CommandLog::new(shown, "", "", -1, waited())
+                    CommandLog::new(stored, "", "", -1, waited())
                         .with_flags(false, true)
                         .with_started(stamped)
                 }
                 Err(e) => {
                     tracing::error!(
                         host = %self.hostname, command = %shown,
-                        error = %sanitize_urls_in_text(&e.to_string()),
+                        error = %one_line(&sanitize_text(&e.to_string()), None),
                         "failed to run command"
                     );
-                    CommandLog::new(shown, "", "", -1, waited()).with_started(stamped)
+                    CommandLog::new(stored, "", "", -1, waited()).with_started(stamped)
                 }
             },
             None => {
@@ -1335,7 +1337,7 @@ impl Target {
                     host = %self.hostname, command = %shown,
                     "run on unconnected target"
                 );
-                CommandLog::new(shown, "", "", -1, 0).with_started(stamped)
+                CommandLog::new(stored, "", "", -1, 0).with_started(stamped)
             }
         }
     }
@@ -1923,6 +1925,62 @@ mod tests {
             assert_masked("tracing events", &events);
             assert_masked("stored command", t.lastin());
             assert_eq!(t.lastexit(), Some(-1));
+        }
+
+        #[tokio::test]
+        async fn failed_command_is_logged_and_stored_masked() {
+            let cmd = format!("zypper rr {URL}");
+            let mut t = enabled_with(MockConnection::new("h1").with_run_error(cmd.clone()));
+
+            let events = capture_events(async { t.run(&cmd).await }).await;
+
+            assert!(
+                events.contains("failed to run command"),
+                "the event was not captured; the secrecy assertions would be vacuous"
+            );
+            assert_masked("tracing events", &events);
+            assert_masked("stored command", t.lastin());
+            assert!(t.lastin().starts_with("zypper rr https://***@repo.example"));
+            assert_eq!(t.lastexit(), Some(-1));
+        }
+
+        /// The stored text feeds quotes and exports, so only the log lines are cleaned.
+        #[tokio::test]
+        async fn a_hostile_command_is_logged_as_one_clean_line_and_stored_as_given() {
+            const HOSTILE: &str =
+                "a\nb\u{1b}[2Jc\u{202e}d\te https://alice:s3cret\u{1b}[m@h.example/r";
+            const SHOWN: &str = "a bcd e https://***@h.example/r";
+            // Longer than any limit: package lists are long, and the log line is not cut.
+            let tail = " pkg".repeat(mtui_types::sanitize::MESSAGE_LIMIT);
+            let (command, shown) = (format!("{HOSTILE}{tail}"), format!("{SHOWN}{tail}"));
+            let host = "host=test-host.example.com";
+            // The error names the mock's host, so a hostile one makes the error hostile.
+            let mock = || MockConnection::new(HOSTILE);
+            let reason = HostError::Transport {
+                host: SHOWN.to_owned(),
+                reason: "mock transport error".to_owned(),
+            };
+            for (mut t, last) in [
+                (
+                    enabled_with(mock().with_timeout(command.clone())),
+                    format!(" message=command timed out {host} command={shown}"),
+                ),
+                (
+                    enabled_with(mock().with_run_error(command.clone())),
+                    format!(" message=failed to run command {host} command={shown} error={reason}"),
+                ),
+                (
+                    Target::new(&cfg(), "test-host.example.com", TargetState::Enabled),
+                    format!(" message=run on unconnected target {host} command={shown}"),
+                ),
+            ] {
+                let events = capture_events(async { t.run(&command).await }).await;
+                assert_eq!(
+                    events,
+                    format!(" message=running {host} command={shown}\n{last}")
+                );
+                assert_eq!(t.lastin(), command);
+            }
         }
 
         #[tokio::test]

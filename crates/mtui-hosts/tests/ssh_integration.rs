@@ -4550,6 +4550,102 @@ async fn run_truncation_warning_masks_the_command_credentials() {
     assert_no_credentials("log command", &log.command);
 }
 
+/// A line break, CSI, OSC 52, U+202E, a tab, and userinfo a CSI hides from the plain mask.
+const HOSTILE_ARGS: &str = "a\nb\u{1b}[2Jc\u{1b}]52;c;AAAA\u{7}d\u{202e}e\tf \
+     https://audituser:MTUI_SECRET_CANARY\u{1b}[m@repo.example/r g";
+/// [`HOSTILE_ARGS`] as one clean line.
+const HOSTILE_ARGS_SHOWN: &str = "a bcde f https://***@repo.example/r g";
+
+/// Package-list arguments longer than any limit: a command is shown whole.
+fn long_tail() -> String {
+    " pkg".repeat(mtui_types::sanitize::MESSAGE_LIMIT)
+}
+
+#[tokio::test]
+async fn timeout_question_and_error_show_the_command_as_one_clean_line() {
+    let port = start_server(SharedFs::default()).await;
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&asked);
+    let window = CommandTimeout::new(Duration::from_millis(300));
+    let mut conn = connect_with_command_timeout(port, window)
+        .await
+        .with_timeout_prompt(Arc::new(move |text: String| {
+            sink.lock().expect("asked lock").push(text);
+            Box::pin(async { Ok("n".to_owned()) })
+        }));
+    let tail = long_tail();
+    let command = format!("sleep-forever {HOSTILE_ARGS}{tail}");
+
+    let err = conn.run(&command).await.expect_err("answered no");
+
+    assert_eq!(
+        *asked.lock().expect("asked lock"),
+        [format!(
+            "command 'sleep-forever {HOSTILE_ARGS_SHOWN}{tail}' timed out on 127.0.0.1; \
+             keep waiting? [Y/n] "
+        )]
+    );
+    assert_eq!(
+        err.to_string(),
+        format!("command timed out: \"sleep-forever {HOSTILE_ARGS_SHOWN}{tail}\"")
+    );
+    assert!(
+        server_received(&command),
+        "the host still got the command as given"
+    );
+}
+
+#[tokio::test]
+async fn run_log_lines_show_the_command_as_one_clean_line() {
+    use crate::repository_redaction::capture_events;
+
+    for (verb, message, quote) in [
+        ("sleep-forever", "command timed out with no output", "\""),
+        ("trickle-async", "command exceeded absolute deadline", ""),
+        (
+            "partial-stderr-then-silent",
+            "SSH session lost mid-command",
+            "",
+        ),
+        ("flood-stdout", "command output exceeded capture caps", ""),
+    ] {
+        let tail = long_tail();
+        let command = format!("{verb} {HOSTILE_ARGS}{tail}");
+        let port = start_server(SharedFs::default()).await;
+        let mut stored = None;
+        let events = capture_events(|| async {
+            if verb == "partial-stderr-then-silent" {
+                stored = Some(run_on_a_dying_link(&command).await);
+                return;
+            }
+            let window = match verb {
+                "sleep-forever" => Duration::from_millis(300),
+                _ => Duration::from_secs(30),
+            };
+            let mut conn = connect_with_command_timeout(port, CommandTimeout::new(window)).await;
+            if verb == "trickle-async" {
+                conn = conn.with_command_deadline(Duration::from_millis(500));
+            }
+            stored = conn.run(&command).await.ok();
+        })
+        .await;
+
+        let field = format!(" command={quote}{verb} {HOSTILE_ARGS_SHOWN}{tail}{quote}");
+        assert!(
+            events
+                .lines()
+                .any(|l| l.contains(message) && l.contains(&field)),
+            "{verb}: {events:?}"
+        );
+        let runs_to_its_end = matches!(verb, "partial-stderr-then-silent" | "flood-stdout");
+        assert_eq!(
+            stored.map(|log| log.command),
+            runs_to_its_end.then_some(command),
+            "the stored text keeps its characters"
+        );
+    }
+}
+
 #[tokio::test]
 async fn target_over_ssh_stores_timeout_and_output_masked() {
     use crate::repository_redaction::{URL, assert_no_credentials};

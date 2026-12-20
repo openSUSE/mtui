@@ -955,7 +955,10 @@ impl McpServer {
             {
                 tracing::warn!(
                     seq,
-                    tool = %crate::audit::cap_str(name),
+                    tool = %mtui_types::sanitize::one_line(
+                        &mtui_types::sanitize_text(name),
+                        Some(crate::audit::MAX_AUDIT_STRING_LEN),
+                    ),
                     error = %err,
                     "audit log: outcome record lost"
                 );
@@ -2099,6 +2102,7 @@ mod tests {
     /// I/O path between the intent record and the outcome one — with no test
     /// hook in production code.
     struct SinkBreaker {
+        name: &'static str,
         path: std::path::PathBuf,
         moved: std::path::PathBuf,
     }
@@ -2106,7 +2110,7 @@ mod tests {
     #[async_trait::async_trait]
     impl mtui_core::Command for SinkBreaker {
         fn name(&self) -> &'static str {
-            "sink_breaker"
+            self.name
         }
         fn scope(&self) -> mtui_core::Scope {
             mtui_core::Scope::Fanout
@@ -2131,6 +2135,7 @@ mod tests {
         config.mcp_audit_log = Some(path.clone());
         let mut registry = register_all();
         registry.register(Arc::new(SinkBreaker {
+            name: "sink_breaker",
             path: path.clone(),
             moved: moved.clone(),
         }));
@@ -2178,6 +2183,38 @@ mod tests {
             !line.contains(dir_path),
             "the warning carries no path: {line}"
         );
+    }
+
+    /// The warning's `tool` is one clean, masked and bounded line.
+    #[tokio::test]
+    async fn audit_lost_warning_cleans_the_tool_name() {
+        let cap = crate::audit::MAX_AUDIT_STRING_LEN;
+        let hostile = "a\nb\u{1b}[2Jc\u{202e}d https://alice:s3cret\u{1b}[m@h.example/ ";
+        let shown = "a bcd https://***@h.example/ ";
+        let long: &'static str = format!("{hostile}{}", "x".repeat(cap)).leak();
+        let long_shown = format!("{shown}{}…[truncated]", "x".repeat(cap - shown.len()));
+        for (name, want) in [(hostile, shown.to_owned()), (long, long_shown)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("audit.jsonl");
+            let mut config = test_config();
+            config.mcp_audit_log = Some(path.clone());
+            let mut registry = register_all();
+            registry.register(Arc::new(SinkBreaker {
+                name,
+                path,
+                moved: dir.path().join("audit.moved.jsonl"),
+            }));
+            let server = McpServer::new(Arc::new(registry), McpSession::new(config));
+
+            let (_, logs) = capture_logs(audited_call(&server, name, json!({}))).await;
+
+            let (_, tool) = logs
+                .split_once("audit log: outcome record lost seq=")
+                .and_then(|(_, rest)| rest.split_once(" tool="))
+                .unwrap_or_else(|| panic!("no warning: {logs:?}"));
+            let (tool, _) = tool.split_once(" error=").expect("an error field");
+            assert_eq!(tool, want);
+        }
     }
 
     #[tokio::test]

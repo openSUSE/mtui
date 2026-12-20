@@ -39,7 +39,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use mtui_types::hostlog::CommandLog;
 use mtui_types::sanitize::{MESSAGE_LIMIT, QUOTE_LIMIT, one_line};
-use mtui_types::url_redaction::sanitize_urls_in_text;
+use mtui_types::url_redaction::sanitize_text;
 use russh::client::{self, Handle};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::AgentClient;
@@ -642,7 +642,7 @@ impl SshConnection {
     /// to keep waiting. Builder-style so the composition root can wire it after
     /// `connect` without widening the object-safe [`Connection`] trait.
     #[must_use]
-    pub(crate) fn with_timeout_prompt(mut self, prompt: TimeoutPrompt) -> Self {
+    pub fn with_timeout_prompt(mut self, prompt: TimeoutPrompt) -> Self {
         self.is_repl = true;
         self.timeout_prompt = Some(prompt);
         self
@@ -1710,9 +1710,9 @@ impl Connection for SshConnection {
     async fn run(&mut self, command: &str) -> Result<CommandLog> {
         let started = Instant::now();
         let dispatched = std::time::SystemTime::now();
-        // `command` is executed as given; every log, prompt, error and stored
-        // log below carries this copy with URL credentials masked.
-        let shown = sanitize_urls_in_text(command);
+        // `command` is executed as given; every log line, prompt and error
+        // below carries this copy, safe to print and not cut.
+        let shown = one_line(&sanitize_text(command), None);
 
         let mut channel = self.open_channel_retrying().await?;
 
