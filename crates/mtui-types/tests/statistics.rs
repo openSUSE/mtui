@@ -431,7 +431,7 @@ fn boundaries_match_the_schema() {
         ..Statistics::default()
     };
     assert!(validate(&past).is_err());
-    assert_eq!(past.fit().0.tokens.unwrap().model, None);
+    assert_eq!(past.fit().0, Statistics::default());
 
     assert!(Seconds(0.0).is_valid());
     assert!(name(&"a".repeat(CAP)).is_valid());
@@ -733,7 +733,7 @@ fn read_names_values_the_schema_accepts() {
 
     let (read, dropped) = Statistics::read(section);
 
-    assert_eq!(serde_json::to_value(&read).unwrap(), json!({"tokens": {}}));
+    assert_eq!(read, Statistics::default());
     let unreadable = |pointer: &str| Dropped {
         pointer: pointer.to_owned(),
         kind: DroppedKind::Refused,
@@ -826,8 +826,7 @@ fn read_drops_text_holding_a_control_or_an_invisible_format_character() {
         .into_iter()
         .filter(|bad| {
             let (read, dropped) = tokens(&format!("a{bad}b"));
-            serde_json::to_value(&read).unwrap() != json!({"tokens": {"by_tool": []}})
-                || dropped != all_dropped
+            read != Statistics::default() || dropped != all_dropped
         })
         .map(|bad| format!("U+{:04X}", u32::from(bad)))
         .collect();
@@ -877,19 +876,121 @@ fn onto_sends_back_each_unmodelled_key_as_it_came() {
 }
 
 /// A null is no value: it is named, and a part holding only nulls is not
-/// read as an empty one. Mutation caught: nulls passed to the typed read,
-/// which stores `{"time": {}}` for an all-null write.
+/// read. Mutations caught: nulls passed to the typed read, which does not
+/// name `wall`, and the object of a null kept, which names `harness` itself.
 #[test]
 fn read_names_each_null_and_keeps_no_part_of_nulls_alone() {
     let (read, dropped) = Statistics::read(json!({
         "time": {"wall": null, "waits": {"a": null}},
+        "tokens": {"harness": {"x": null}},
     }));
 
     assert_eq!(read, Statistics::default());
     let pointers: Vec<&str> = dropped.iter().map(|d| d.pointer.as_str()).collect();
     assert_eq!(
         pointers,
-        ["/statistics/time/waits/a", "/statistics/time/wall"]
+        [
+            "/statistics/time/waits/a",
+            "/statistics/time/wall",
+            "/statistics/tokens/harness/x",
+        ]
+    );
+}
+
+/// What `read` makes of `section`, as JSON, and the pointers it names.
+fn read_json(section: &Value) -> (Value, Vec<String>) {
+    let (read, dropped) = Statistics::read(section.clone());
+    (
+        serde_json::to_value(&read).unwrap(),
+        dropped.into_iter().map(|d| d.pointer).collect(),
+    )
+}
+
+/// Mutations caught: a list whose items were all refused read as an empty
+/// one, and a list given empty read as none.
+#[test]
+fn read_keeps_a_list_given_empty_but_not_one_whose_items_were_all_refused() {
+    for (part, item) in [
+        ("/statistics/time/rounds", json!({"kind": "refute", "n": 0})),
+        (
+            "/statistics/tokens/rounds",
+            json!({"kind": "refute", "n": 0, "counts": {"input": 1}}),
+        ),
+        (
+            "/statistics/tokens/by_tool",
+            json!({"tool": "my\u{ad}tool", "calls": 3}),
+        ),
+    ] {
+        let keys: Vec<&str> = part.split('/').skip(2).collect();
+        let section = |list: Value| json!({ keys[0]: { keys[1]: list } });
+        assert_eq!(
+            read_json(&section(json!([item, item]))),
+            (json!({}), vec![format!("{part}/0"), format!("{part}/1")]),
+            "{part}"
+        );
+        assert_eq!(
+            read_json(&section(json!([]))),
+            (section(json!([])), vec![]),
+            "{part}"
+        );
+    }
+}
+
+/// An object left with nothing is not read, at any depth, whether its values
+/// were refused or it came empty; one that came empty is named only where the
+/// schema takes no object. Mutations caught, per object: it read as a part
+/// holding nothing; an empty object dropped before the typed read.
+#[test]
+fn read_keeps_no_object_that_holds_nothing() {
+    for (section, named) in [
+        (json!({"time": {}, "tokens": {}}), None),
+        (json!({"time": {"timeline": {}}}), None),
+        (
+            json!({"time": {"timeline": {"picked_at": "x"}}}),
+            Some("/picked_at"),
+        ),
+        (json!({"time": {"wall": {}}}), None),
+        (json!({"time": {"wall": {"total": -1}}}), Some("/total")),
+        (json!({"time": {"by_phase": {}}}), None),
+        (json!({"time": {"by_phase": {"Bad": 1}}}), Some("/Bad")),
+        (json!({"time": {"by_activity": {"Bad": 1}}}), Some("/Bad")),
+        (json!({"time": {"waits": {"a": -1}}}), Some("/a")),
+        (json!({"time": {"host_time": {"h": {}}}}), None),
+        (
+            json!({"time": {"host_time": {"h": {"a": -1}}}}),
+            Some("/h/a"),
+        ),
+        (json!({"tokens": {"harness": "a\u{1b}"}}), Some("/harness")),
+        (json!({"tokens": {"harness": {}}}), Some("/harness")),
+        (json!({"tokens": {"by_phase": {"a": {}}}}), None),
+        (
+            json!({"tokens": {"by_phase": {"a": {"zz": 1}}}}),
+            Some("/a/zz"),
+        ),
+        (
+            json!({"tokens": {"by_activity": {"Bad": {"input": 1}}}}),
+            Some("/Bad"),
+        ),
+    ] {
+        let (read, dropped) = read_json(&section);
+        assert_eq!(read, json!({}), "{section}");
+        assert_eq!(dropped.len(), usize::from(named.is_some()), "{section}");
+        assert!(
+            dropped.iter().all(|d| d.ends_with(named.unwrap())),
+            "{section}: {dropped:?}"
+        );
+    }
+    let beside = json!({
+        "time": {"by_phase": {"a": 1.0}, "wall": {"active": 0.0}},
+        "tokens": {"rounds": [{"kind": "refute", "n": 1, "counts": {}}]},
+    });
+    let mut section = beside.clone();
+    section["time"]["waits"] = json!({});
+    section["time"]["by_phase"]["Bad"] = json!(1);
+    section["tokens"]["by_phase"] = json!({"a": {}});
+    assert_eq!(
+        read_json(&section),
+        (beside, vec!["/statistics/time/by_phase/Bad".to_owned()])
     );
 }
 

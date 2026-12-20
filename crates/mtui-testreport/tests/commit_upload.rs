@@ -631,6 +631,83 @@ async fn a_written_list_replaces_teregens_with_the_items_mtui_refused() {
     assert_eq!(sent_documents(&server).await[0]["statistics"], expected);
 }
 
+/// The `statistics` a commit sends once a client wrote `written` over a copy
+/// of TeReGen's holding `section`.
+async fn sent_statistics(
+    section: &serde_json::Value,
+    written: serde_json::Value,
+) -> serde_json::Value {
+    let server = MockServer::start().await;
+    let (_dir, store_file) = store_path();
+    mount_auth_success(&server).await;
+    mount_document_put(&server).await;
+    let mut base = base_with_statistics(Some(section.clone()));
+    base.statistics_served = true;
+    base.statistics_local = Some(Statistics::read(written).0);
+
+    let report = upload_current(&mut base, &client(&server, store_file), vec![])
+        .await
+        .unwrap();
+
+    assert_eq!(report.statistics, StatisticsOutcome::Sent);
+    sent_documents(&server).await[0]["statistics"].clone()
+}
+
+/// TeReGen's counts survive a write whose items mtui all refused, and go when
+/// the client sends the lists empty. Mutations caught: a list whose items were
+/// all refused written as an empty one, and a list sent empty not written.
+#[tokio::test]
+async fn only_a_list_sent_empty_empties_teregens() {
+    let section = serde_json::json!({
+        "time": {"rounds": [{"kind": "refute", "n": 1, "seconds": 5}]},
+        "tokens": {
+            "rounds": [{"kind": "refute", "n": 1, "counts": {"input": 1}}],
+            "by_tool": [{"tool": "ok", "calls": 5}],
+        },
+    });
+    let refused = serde_json::json!({
+        "time": {"rounds": [{"kind": "refute", "n": 0, "seconds": 9}]},
+        "tokens": {
+            "attribution": "exact",
+            "rounds": [{"kind": "Bad", "n": 1, "counts": {"input": 9}}],
+            "by_tool": [{"tool": "my\u{ad}tool", "calls": 3}],
+        },
+    });
+    let mut expected = section.clone();
+    expected["tokens"]["attribution"] = serde_json::json!("exact");
+    assert_eq!(sent_statistics(&section, refused).await, expected);
+
+    let empty = serde_json::json!({
+        "time": {"rounds": []},
+        "tokens": {"rounds": [], "by_tool": []},
+    });
+    assert_eq!(sent_statistics(&section, empty.clone()).await, empty);
+}
+
+/// Parts of TeReGen's that mtui reads nothing of go back as they came beside
+/// a written one; a list the client sends empty still replaces its own.
+/// Mutations caught: the section rebuilt from mtui's reading, and a list
+/// whose items were all refused read as an empty one, which the empty list
+/// sent equals.
+#[tokio::test]
+async fn teregens_parts_left_with_nothing_go_back_unless_written() {
+    let section = serde_json::json!({
+        "time": {"wall": {}, "by_phase": {"Bad": 1}, "rounds": [{"kind": "refute", "n": 0}]},
+        "tokens": {"by_tool": [{"tool": "t\u{ad}", "calls": 1}, {"tool": "u\u{9b}"}]},
+    });
+    assert_eq!(base_with_statistics(Some(section.clone())).statistics, None);
+
+    let mut expected = section.clone();
+    expected["tokens"]["attribution"] = serde_json::json!("exact");
+    let written = serde_json::json!({"tokens": {"attribution": "exact"}});
+    assert_eq!(sent_statistics(&section, written).await, expected);
+
+    let mut expected = section.clone();
+    expected["tokens"]["by_tool"] = serde_json::json!([]);
+    let written = serde_json::json!({"tokens": {"by_tool": []}});
+    assert_eq!(sent_statistics(&section, written).await, expected);
+}
+
 /// A key mtui does not model goes back as it came at every depth, the value
 /// beside it read and written. Mutations caught: an object holding a written
 /// value replaced whole (`wall.paused`), the section rebuilt from mtui's

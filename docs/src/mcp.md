@@ -1598,8 +1598,8 @@ and nothing is written there.
   its section, while any other unknown key, which `commit` grafts back as
   TeReGen served it, is not checked) and `statistics-malformed` (one per
   part of the `statistics` section mtui leaves out of what it reads, other
-  than a key it does not model, with its pointer and the reason, or one for
-  a section that is not JSON mtui can read; a part the report schema accepts
+  than a key it does not model or an empty object the schema accepts, with
+  its pointer and the reason, or one for a section that is not JSON mtui can read; a part the report schema accepts
   can be among them, such as a list holding a count written as a float
   (`2.0`) or too large (`1e30`), or a `harness` holding a character
   `report_statistics_write` drops a text for;
@@ -2849,9 +2849,11 @@ edit and is not saved to disk.
   (`harness`, a `model` name, a `by_tool` name) holding a control character
   other than tab, newline and carriage return, an invisible format character
   (a bidi control or a zero-width character, say) or a line or paragraph
-  separator (U+2028, U+2029). With a `by_tool` name goes its item, and the
-  list is written without it, even when that leaves it empty. The call is
-  refused only when nothing fits.
+  separator (U+2028, U+2029). With a `by_tool` name goes its item. A
+  `rounds` or `by_tool` list whose items were all dropped is not written; one
+  sent empty is. An object the schema accepts, outside a list, counts as
+  nothing when it holds nothing, and the call is refused only when nothing
+  fits.
 - **What mtui adds:** `time.waits.session_busy`, the seconds this session's
   calls on the template queued for their locks (from `call_log`), and
   `time.host_time`, each host's logged seconds per step: `install` (prepare,
@@ -2888,9 +2890,9 @@ request; a `commit` refused for schema drift sends none of it.
 
 - **Not shown:** parts of TeReGen's section mtui does not model or cannot
   read, and a `harness`, a `model` name or a `by_tool` item (its counts too)
-  holding a character `report_statistics_write` drops a text for; `commit`
-  still sends them back as they came, unless a part the client wrote or mtui
-  measured replaces one.
+  holding a character `report_statistics_write` drops a text for, and,
+  outside a list, an empty object; `commit` still sends them back
+  as they came, unless a part the client wrote or mtui measured replaces one.
 - **Waits:** `time.waits.session_busy` is the value last measured by
   `report_statistics_write`, `report_statistics_sync` or `commit`; the read
   does not measure it again.
