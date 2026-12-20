@@ -295,7 +295,8 @@ pub(super) async fn negotiate(
             }
             Err(e) => tracing::warn!(
                 host = %host,
-                "could not read the advertised SFTP limits ({e}); writing {DEFAULT_CHUNK}-byte chunks"
+                "could not read the advertised SFTP limits ({}); writing {DEFAULT_CHUNK}-byte chunks",
+                cause(&e)
             ),
         }
     }
@@ -732,7 +733,11 @@ async fn run<O: SftpOps>(
     match ops.posix_rename(&staged.payload, &target).await {
         Ok(()) => {
             if let Err(e) = ops.rmdir(&staged.dir).await {
-                tracing::warn!(dir = %staged.dir, "uploaded, but the empty staging directory remains: {e}");
+                tracing::warn!(
+                    dir = %shown(&staged.dir),
+                    "uploaded, but the empty staging directory remains: {}",
+                    cause(&e)
+                );
             }
             Ok(())
         }
@@ -1549,6 +1554,43 @@ mod tests {
                  publishing rename got no verdict (Timeout); staging {stage} may remain"
             )
         );
+    }
+
+    #[tokio::test]
+    async fn the_leftover_stage_warning_bounds_the_error_and_shows_the_directory_whole() {
+        // The longest start directory, ending in an OSC it never closes.
+        let hostile = |fill: &str| format!("/home/{HOSTILE}\u{2028}{fill}\u{1b}]0;");
+        let fill = "d".repeat(MAX_START_DIR - hostile("").len());
+        let mut texts = status_texts(StatusCode::Failure);
+        texts.push(("a\u{2028}b".to_owned(), "Failure: a b".to_owned()));
+        for (start, shown) in [
+            ("/home/u".to_owned(), "/home/u".to_owned()),
+            (hostile(&fill), format!("/home/a bcdef {fill}")),
+        ] {
+            for (text, cause) in &texts {
+                let mut fake = Fake::new();
+                fake.start = start.clone();
+                let dir = Node::Dir {
+                    mode: 0o755,
+                    uid: UID,
+                };
+                fake.put(&start, dir);
+                fake.fail("rmdir", "", status_with(StatusCode::Failure, text));
+
+                let events = crate::target::test_support::capture_events(async {
+                    upload(&fake, b"NEW", "f").await.expect("upload");
+                })
+                .await;
+
+                assert_eq!(
+                    events,
+                    format!(
+                        " message=uploaded, but the empty staging directory remains: {cause} \
+                         dir={shown}/.mtui-upload-n1"
+                    )
+                );
+            }
+        }
     }
 
     #[tokio::test]

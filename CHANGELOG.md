@@ -1618,6 +1618,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   where it gives a reason, and the error itself is only in the log.
   `reload_products` reports the host as failed and keeps its previous
   products (#1174).
+- The upload warnings `could not read the advertised SFTP limits (...)` and
+  `uploaded, but the empty staging directory remains: ...` show the SFTP
+  server's error as one clean line cut at 80 characters. A line break or
+  bidirectional control in it reached the log as it came, with no limit on the
+  length. The second warning's `dir` is cleaned the same way but not cut; with
+  a relative destination it starts with the directory the server names, and a
+  terminal escape in it reached the log too. An ordinary error of up to 80
+  characters logs as before (#1192).
 - `upload to ... refused on ...` shows the directory it names as clean text:
   without terminal escapes and other control or invisible characters, and with
   a space for a line break. With a relative destination that directory starts

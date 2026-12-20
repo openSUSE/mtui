@@ -96,6 +96,8 @@ struct FakeFs {
     max_write_len: Option<u64>,
     /// Advertises `limits@openssh.com` with this `max-packet-length`.
     max_packet_len: Option<u64>,
+    /// Advertises `limits@openssh.com` and fails the request with this message.
+    limits_message: Option<String>,
     /// Payload length of every `write` request, in arrival order.
     write_lens: Vec<usize>,
 }
@@ -484,7 +486,8 @@ impl russh_sftp::server::Handler for SftpHandler {
                 .extensions
                 .insert("posix-rename@openssh.com".to_owned(), "1".to_owned());
         }
-        if fs.max_write_len.is_some() || fs.max_packet_len.is_some() {
+        if fs.max_write_len.is_some() || fs.max_packet_len.is_some() || fs.limits_message.is_some()
+        {
             version
                 .extensions
                 .insert("limits@openssh.com".to_owned(), "1".to_owned());
@@ -706,6 +709,9 @@ impl russh_sftp::server::Handler for SftpHandler {
     ) -> Result<Packet, Self::Error> {
         if request == "limits@openssh.com" {
             let fs = self.fs.lock().await;
+            if let Some(message) = &fs.limits_message {
+                return Err(StatusCode::Failure.with_message(message));
+            }
             if fs.max_write_len.is_none() && fs.max_packet_len.is_none() {
                 return Err(self.unimplemented());
             }
@@ -1735,6 +1741,52 @@ async fn sftp_put_respects_a_small_max_packet_length() {
         "{:?}",
         state.write_lens.iter().max()
     );
+}
+
+#[tokio::test]
+async fn sftp_put_warns_of_unreadable_limits_in_one_bounded_line_and_uploads() {
+    use crate::repository_redaction::capture_events;
+
+    // A line break, CSI, OSC, C1 CSI, a bidi override and U+2028.
+    let hostile = "a\nb\u{1b}[2Jc\u{1b}]52;c;AAAA\u{7}d\u{9b}31me\u{202e}f\u{2028}g";
+    for (message, cause) in [
+        (
+            format!("{hostile}{}", "x".repeat(400)),
+            format!("Failure: a bcdef g{}…[truncated]", "x".repeat(62)),
+        ),
+        (
+            "No space left on device".to_owned(),
+            "Failure: No space left on device".to_owned(),
+        ),
+    ] {
+        let fs = SharedFs::default();
+        fs.lock().await.limits_message = Some(message);
+        let port = start_server(fs.clone()).await;
+        let mut conn = connect(port, CommandTimeout::from_secs(5)).await;
+
+        let events = capture_events(|| async {
+            conn.sftp_put_bytes(b"NEW", std::path::Path::new("/pub/upload.bin"))
+                .await
+                .expect("put without the limits");
+        })
+        .await;
+
+        assert_eq!(
+            events,
+            format!(
+                "WARN message=could not read the advertised SFTP limits ({cause}); \
+                 writing 32768-byte chunks host=127.0.0.1"
+            )
+        );
+        assert_eq!(
+            fs.lock()
+                .await
+                .files
+                .get("/pub/upload.bin")
+                .map(Vec::as_slice),
+            Some(b"NEW".as_slice())
+        );
+    }
 }
 
 #[tokio::test]
