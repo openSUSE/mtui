@@ -471,6 +471,14 @@ mod tests {
                 "addons with version mismatch: sdk (installed 15.5 != metadata 15.5)",
             ]
         );
+
+        let sys = system(("sles", "15.5", "\u{200b}"), &[], false);
+        let h = host("x86_64", ("sles", 15, num(5)), &[]);
+        assert_eq!(
+            compare(&sys, &h).warnings(),
+            vec!["base product mismatch: arch \"\" != \"x86_64\" (metadata)"],
+            "an arch that only shows as empty is compared"
+        );
     }
 
     #[test]
