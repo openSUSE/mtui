@@ -26,10 +26,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   that cannot be read, a connection error), the line reads `may not have
   been recorded` and ends `; if the next commit of this template is refused
   as changed, reload it`, as an upload already sent is not recalled. The 15
-  seconds are per template under `--all-templates`. The document's
-  `revision` is unchanged by it. **MCP schema note:** no parameter changes;
-  the `approve` and `reject` tool descriptions name the upload and the
-  `note:` line.
+  seconds are per template under `--all-templates`. Nothing is stamped or
+  printed when no report document is loaded. The document's `revision` is
+  unchanged by it. Uncommitted edits saved to disk move to the stored
+  copy's `ETag` once the stamp, or `report_statistics_sync`, was stored and
+  answered on the copy the session holds and the saved edits were made on,
+  so they still restore after a restart; after another client's change they
+  stay, and the conflict is still reported. After an upload whose answer
+  was lost they stay on the older `ETag` as well, so if it was stored they
+  do not restore after a restart. **MCP schema note:** no parameter changes; the `approve` and
+  `reject` tool descriptions name the upload, when nothing is stored and
+  the `note:` line.
 - MCP: `report_statistics_read` returns the parts mtui reads of the report's
   `statistics` section as `commit` would send it now:
   `report_statistics_write`'s parts laid over what mtui measured, laid over

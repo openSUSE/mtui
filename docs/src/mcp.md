@@ -2944,8 +2944,13 @@ when there is something to send: what mtui measured with
 `report_statistics_write`'s parts laid over it. Each is
 written onto TeReGen's current copy under that copy's `ETag`, so uncommitted
 document edits are not sent, and parts of the section mtui does not model go
-back as TeReGen holds them; when the loaded copy was the current one, the
-next `commit` writes against the stored copy. `results` maps each template to
+back as TeReGen holds them; when the write was stored and answered and the
+loaded copy was the current one, the next `commit` writes against the stored
+copy, and the saved copy of uncommitted edits moves to its `ETag` (one an
+earlier run saved only if it was made on that copy; a failed save is only
+logged). After a write whose answer was lost the saved edits stay on the
+older `ETag`, so if it was stored they do not restore after a restart.
+`results` maps each template to
 `stored`, `nothing to send` (nothing measured or written, or TeReGen's copy
 already holds it, which is not written again so its `ETag` stays), or why it
 was refused (schema drift, a busy
@@ -2985,14 +2990,22 @@ is not stamped.
 - **What is sent:** one more upload, as `report_statistics_sync` makes it:
   TeReGen's current copy with only `decided_at` set, under that copy's
   `ETag`; the other keys of its `timeline`, modelled or not, go back as they
-  came. Uncommitted edits and statistics not yet sent stay in the session.
+  came. An explicit `null` on a key mtui's model omits is not sent back,
+  as in every upload of the document. Uncommitted edits and statistics not
+  yet sent stay in the session. Once the stamp was stored and answered on
+  the copy the session holds, the saved copy of uncommitted edits moves to
+  the stored copy's `ETag` and still restores after a restart (one an
+  earlier run saved only if it was made on that copy; a failed save is only
+  logged and prints no line); after another client's change it stays, and
+  `commit` or a restore still reports the conflict.
   With `all_templates` each template is stamped after its own decision.
 - **Best effort:** the decision is already posted, so the stamp never fails
   the call. A stamp that is stored prints nothing. One that is not (schema
   drift, a refused upload, a cancel that landed before the stamp started)
   prints one last line, `note: decided_at <time> was not recorded in the
   report's statistics: <cause>`, with the time to write by hand. While the
-  section is not served nothing is sent and nothing printed.
+  section is not served, or when no report document is loaded, nothing is
+  sent and nothing printed.
 - **Given up, not recalled:** the stamp is given up after 15 seconds without
   an answer, or when a cancel lands during it, and it can fail in a way that
   does not show the upload was refused: an unexpected status, an answer that
@@ -3000,10 +3013,14 @@ is not stamped.
   stored, so the line then reads `note: decided_at <time> may not have been
   recorded in the report's statistics: <cause>; if the next commit of this
   template is refused as changed, reload it`: if it was stored, the session
-  still holds the older `ETag`. A reload drops statistics written with
-  `report_statistics_write` and not yet sent (`report_statistics_sync` still
-  sends them first, as it reads TeReGen's copy itself), and with uncommitted
-  edits it needs `discard_authored`. The 15
+  and the saved copy of uncommitted edits still hold the older `ETag`. With
+  uncommitted edits the reload needs `discard_authored`, which deletes them,
+  so read them first and write them again after it: in the same session they
+  are the loaded document (`source: "local"`); after a restart they do not
+  restore and are read with `source: "uncommitted"`. A reload also drops
+  statistics written with `report_statistics_write` and not yet sent
+  (`report_statistics_sync` still sends them first, as it reads TeReGen's
+  copy itself). The 15
   seconds are per template, so with `all_templates` a TeReGen that does not
   answer delays each later template's decision by that long. An MCP client
   that cancels its own call gets no reply, so it sees neither line; the REPL

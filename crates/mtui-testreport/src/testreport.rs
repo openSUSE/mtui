@@ -305,15 +305,21 @@ impl TestReportBase {
     }
 
     /// Adopts `synced` when it was written onto the copy this report holds,
-    /// so the next `commit` writes against the stored one; `false` otherwise.
-    pub fn adopt_synced(&mut self, synced: &crate::commit_upload::Synced) -> bool {
+    /// so the next `commit` writes against the stored one; `None` otherwise.
+    /// The inner value is the save that keeps uncommitted edits restorable
+    /// (`rebase_saved`), to run off the caller's locks.
+    #[must_use = "run the returned save"]
+    pub fn adopt_synced(
+        &mut self,
+        synced: &crate::commit_upload::Synced,
+    ) -> Option<Option<crate::uncommitted::SaveJob>> {
         if self.document_etag.as_deref() != Some(synced.based_on.as_str()) {
-            return false;
+            return None;
         }
         self.document_etag.clone_from(&synced.etag);
         (self.statistics, self.statistics_dropped) = document_statistics(&synced.raw);
         self.statistics_raw = Statistics::raw_of_document(&synced.raw);
-        true
+        Some(self.rebase_saved(&synced.based_on))
     }
 
     /// [`statistics_over`](Self::statistics_over) the server copy.
@@ -1862,7 +1868,7 @@ mod tests {
                 raw,
             };
             let (adopted, events) = capture_events(|| base.adopt_synced(&synced));
-            assert!(adopted);
+            assert!(adopted.is_some());
             assert_eq!(events, logged);
         }
     }

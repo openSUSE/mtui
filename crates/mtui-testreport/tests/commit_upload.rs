@@ -1279,10 +1279,10 @@ async fn sync_writes_the_section_onto_the_current_copy_only() {
         serde_json::json!({"time": {"wall": {"total": 5.0, "active": 3}}})
     );
     let mut stale = base_with_document("\"old\"");
-    assert!(!stale.adopt_synced(&synced));
+    assert!(stale.adopt_synced(&synced).is_none());
     assert_eq!(stale.document_etag.as_deref(), Some("\"old\""));
     let mut loaded = base_with_document("\"srv\"");
-    assert!(loaded.adopt_synced(&synced));
+    assert!(matches!(loaded.adopt_synced(&synced), Some(None)));
     assert_eq!(loaded.document_etag.as_deref(), Some("\"new\""));
     assert!(loaded.statistics.is_some());
 }
@@ -1332,9 +1332,9 @@ async fn the_dropped_statistics_parts_follow_the_adopted_copy() {
         raw: readable.clone(),
     };
     base.adopt_unmodelled(&malformed);
-    assert!(!base.adopt_synced(&synced("\"other\"")));
+    assert!(base.adopt_synced(&synced("\"other\"")).is_none());
     assert_eq!(dropped(&base), total);
-    assert!(base.adopt_synced(&synced("\"srv\"")));
+    assert!(base.adopt_synced(&synced("\"srv\"")).is_some());
     assert_eq!(dropped(&base), []);
 
     let server = MockServer::start().await;

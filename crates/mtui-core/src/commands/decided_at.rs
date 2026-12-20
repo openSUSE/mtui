@@ -125,20 +125,28 @@ async fn try_stamp(
             ) => maybe(e.to_string()),
             e => e.to_string().into(),
         })?;
-    if let Some(synced) = synced {
-        session.metadata_mut().base_mut().adopt_synced(&synced);
+    let adopted = synced.and_then(|s| session.metadata_mut().base_mut().adopt_synced(&s));
+    if let Some(job) = adopted.flatten()
+        && let Err(e) = tokio::task::spawn_blocking(move || job.run())
+            .await
+            .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+    {
+        tracing::warn!(error = %e, "uncommitted document edits not saved");
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::str::FromStr;
+    use std::sync::{Arc, Mutex};
 
-    use mtui_datasources::assign_marker;
+    use mtui_datasources::{MAX_API_BODY, assign_marker};
     use mtui_testreport::TestReportBase;
     use mtui_types::UpdateSource;
-    use mtui_types::report_document::{ReportDocument, Verdict};
+    use mtui_types::report_document::{ReportDocument, Req, Verdict};
+    use mtui_types::sanitize::TRUNCATION_MARK;
     use serde_json::{Value, json};
     use tokio_util::sync::CancellationToken;
     use wiremock::matchers::{method, path, path_regex};
@@ -146,12 +154,16 @@ mod tests {
 
     use super::*;
     use crate::command::Command;
+    use crate::commands::LoadTemplate;
     use crate::commands::apicall::Reject;
     use crate::commands::approve::Approve;
     use crate::commands::testkit::teregen::{
-        CancelWhileReading, EchoDocument, decided_document_json, mount_auth_success, write_oscrc,
+        CancelWhileReading, EchoDocument, decided_document_json, mount_auth_success, mount_schema,
+        set_bare_report_wd, write_oscrc,
     };
-    use crate::commands::testkit::{Buffer, NoOscrc, fake_report, matches, session_with_hosts};
+    use crate::commands::testkit::{
+        Buffer, NoOscrc, empty_session, fake_report, matches, session_with_hosts,
+    };
     use crate::error::{CommandError, CommandResult};
 
     const PI: &str = "SUSE:PI:1.1:70000";
@@ -376,17 +388,18 @@ mod tests {
         world(case, served(&copy(case)), EchoDocument, case.accepted()).await
     }
 
+    async fn decide(case: Case, session: &mut Session, extra: &[&str]) -> CommandResult {
+        if case.approve() {
+            Approve.call(session, &matches(&Approve, extra)).await
+        } else {
+            let argv = [&["-r", "regression"], extra].concat();
+            Reject.call(session, &matches(&Reject, &argv)).await
+        }
+    }
+
     impl World {
         async fn decide(&mut self, extra: &[&str]) -> CommandResult {
-            if self.case.approve() {
-                let args = matches(&Approve, extra);
-                Approve.call(&mut self.session, &args).await
-            } else {
-                let argv = [&["-r", "regression"], extra].concat();
-                Reject
-                    .call(&mut self.session, &matches(&Reject, &argv))
-                    .await
-            }
+            decide(self.case, &mut self.session, extra).await
         }
 
         fn base(&self) -> &TestReportBase {
@@ -415,6 +428,146 @@ mod tests {
             let requests = self.teregen.received_requests().await.unwrap();
             requests.iter().filter_map(sent).collect()
         }
+    }
+
+    /// TeReGen's copy of one report: a read serves it, and an upload against
+    /// its `ETag` replaces it under the next one.
+    #[derive(Clone)]
+    struct Stored(Arc<Mutex<(Value, u32)>>);
+
+    impl Stored {
+        fn new(copy: Value) -> Self {
+            Self(Arc::new(Mutex::new((copy, 0))))
+        }
+
+        fn copy(&self) -> Value {
+            self.0.lock().unwrap().0.clone()
+        }
+
+        fn etag(&self) -> String {
+            format!("\"v{}\"", self.0.lock().unwrap().1)
+        }
+
+        /// Another client's upload of the document with `comment`.
+        fn change_comment(&self, comment: &str) {
+            let mut held = self.0.lock().unwrap();
+            held.0["comment"] = json!(comment);
+            held.1 += 1;
+        }
+    }
+
+    impl Respond for Stored {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let mut held = self.0.lock().unwrap();
+            let etag = format!("\"v{}\"", held.1);
+            let (status, etag) = if request.method.as_str() == "GET" {
+                (200, etag)
+            } else if request
+                .headers
+                .get("if-match")
+                .and_then(|v| v.to_str().ok())
+                == Some(&etag)
+            {
+                held.0 = serde_json::from_slice(&request.body).unwrap();
+                held.1 += 1;
+                (202, format!("\"v{}\"", held.1))
+            } else {
+                return ResponseTemplate::new(412)
+                    .set_body_json(json!({"error": "precondition failed"}));
+            };
+            ResponseTemplate::new(status)
+                .set_body_string(held.0.to_string())
+                .insert_header("etag", etag.as_str())
+        }
+    }
+
+    /// A TeReGen holding `case`'s report in `stored`, and the OBS that accepts
+    /// its decision, for sessions whose templates live in a directory.
+    async fn serving(case: Case, stored: &Stored) -> MockServer {
+        let server = MockServer::start().await;
+        mount_auth_success(&server).await;
+        mount_schema(&server).await;
+        mount_teregen(&server, case.id(), stored.clone(), stored.clone()).await;
+        mount_obs(&server, case.id(), case.accepted()).await;
+        server
+    }
+
+    /// A session loading `case`'s template from `server` into `dir`, and how
+    /// the load ended.
+    async fn load_in(
+        dir: &Path,
+        server: &MockServer,
+        case: Case,
+        flag: &[&str],
+    ) -> (Session, CommandResult) {
+        let (mut session, _out) = empty_session();
+        session.config.template_dir = dir.to_path_buf();
+        session.config.teregen_api_v2 = server.uri();
+        session.config.obs_api_url = server.uri();
+        let args = matches(&LoadTemplate, &[&["-k", case.id()], flag].concat());
+        let loaded = LoadTemplate.call(&mut session, &args).await;
+        (session, loaded)
+    }
+
+    async fn loaded_in(dir: &Path, server: &MockServer, case: Case, flag: &[&str]) -> Session {
+        let (session, loaded) = load_in(dir, server, case, flag).await;
+        loaded.unwrap();
+        session
+    }
+
+    const EDIT: &str = "an unsaved edit";
+
+    /// Writes [`EDIT`] as the comment and saves it, as an authored write does.
+    fn edit(session: &mut Session) {
+        let base = session.metadata_mut().base_mut();
+        base.document.as_mut().unwrap().comment = Req(Some(EDIT.to_owned()));
+        base.mark_document_authored(&["/comment"]).expect("saved");
+    }
+
+    fn comment(session: &Session) -> Option<String> {
+        let document = session.metadata().base().document.as_ref().unwrap();
+        document.comment.as_deref().map(str::to_owned)
+    }
+
+    /// The saved copy of `case`'s uncommitted edits under `dir`.
+    fn saved_copy(dir: &Path, case: Case) -> Value {
+        let file = mtui_testreport::uncommitted::file_in(&dir.join(case.id()));
+        serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
+    }
+
+    /// The address of a relay to `teregen` that passes an upload on and then
+    /// drops the connection without relaying the answer.
+    async fn dropping_uploads(teregen: std::net::SocketAddr) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut server = tokio::net::TcpStream::connect(teregen).await.unwrap();
+                    let (mut sent, mut answer) = ([0; 65536], [0; 65536]);
+                    let mut upload = false;
+                    loop {
+                        tokio::select! {
+                            n = client.read(&mut sent) => {
+                                let n = n.unwrap_or(0);
+                                upload |= sent.starts_with(b"PUT ");
+                                if n == 0 || server.write_all(&sent[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                            n = server.read(&mut answer) => {
+                                let n = n.unwrap_or(0);
+                                if n == 0 || upload || client.write_all(&answer[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        address
     }
 
     async fn uploads(server: &MockServer) -> Vec<Request> {
@@ -793,8 +946,8 @@ mod tests {
 
     /// A failure that does not prove the upload was refused or never sent
     /// says the time may be stored: an unmodelled status, a `202` whose body
-    /// cannot be read. Mutation caught: such a failure reported as a stamp
-    /// that was not stored.
+    /// cannot be read or is too large. Mutation caught: such a failure
+    /// reported as a stamp that was not stored.
     #[tokio::test]
     #[serial_test::serial(osc_config_env)]
     async fn an_upload_that_may_have_been_stored_says_so() {
@@ -814,6 +967,11 @@ mod tests {
                 ResponseTemplate::new(202).set_body_string("stored, then cut"),
                 "the server's response failed to parse: /: expected value at line 1 column 1",
             ),
+            (
+                Case::GiteaApprove,
+                ResponseTemplate::new(202).set_body_bytes(vec![b' '; MAX_API_BODY + 1]),
+                "response body exceeds the 16777216-byte limit",
+            ),
         ];
         for (case, put, cause) in rows {
             let mut w = world(case, served(&copy(case)), put, case.accepted()).await;
@@ -829,9 +987,10 @@ mod tests {
         }
     }
 
-    /// An upload TeReGen does not answer is given up within the budget, and
-    /// the line says it may be stored. Mutations caught: the wait unbounded,
-    /// which stores the stamp late; the timeout reported as not stored.
+    /// An upload TeReGen does not answer is given up within the budget, 15
+    /// seconds for a decision, and the line says it may be stored. Mutations
+    /// caught: the wait unbounded, which stores the stamp late; the timeout
+    /// reported as not stored; another budget than the documented one.
     #[tokio::test]
     #[serial_test::serial(osc_config_env)]
     async fn an_unanswered_upload_is_given_up_within_the_budget() {
@@ -839,6 +998,7 @@ mod tests {
         let slow = ResponseTemplate::new(202).set_delay(Duration::from_secs(8));
         let mut w = world(case, served(&copy(case)), slow, case.accepted()).await;
         let started = std::time::Instant::now();
+        assert_eq!(BUDGET, Duration::from_secs(15));
 
         stamp_within(&mut w.session, now(), Duration::from_secs(1)).await;
 
@@ -847,6 +1007,278 @@ mod tests {
         let said = maybe_recorded(&lines);
         assert_eq!(said, "TeReGen did not answer within 1s");
         assert_eq!(w.base().document_etag.as_deref(), Some("\"srv\""));
+    }
+
+    /// A decision on a PI report with uncommitted edits stamps it, and the
+    /// saved copy follows the stamp's `ETag`: a later session restores the
+    /// edits. Mutation caught: the saved copy left on the `ETag` TeReGen no
+    /// longer holds.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_decision_on_a_dirty_report_leaves_its_saved_edits_restorable() {
+        for case in [Case::ObsApprove, Case::ObsReject] {
+            let dir = tempfile::tempdir().unwrap();
+            let stored = Stored::new(copy(case));
+            let server = serving(case, &stored).await;
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &server));
+            let mut first = loaded_in(dir.path(), &server, case, &[]).await;
+            edit(&mut first);
+
+            decide(case, &mut first, &[]).await.unwrap();
+
+            assert_eq!(stored.etag(), "\"v1\"", "{case:?}");
+            let base = first.metadata().base();
+            assert_eq!(base.document_etag, Some(stored.etag()), "{case:?}");
+            let saved = saved_copy(dir.path(), case);
+            assert_eq!(saved["etag"], json!(stored.etag()), "{case:?}");
+            assert_eq!(saved["document"]["comment"], json!(EDIT), "{case:?}");
+            drop(first);
+            let later = loaded_in(dir.path(), &server, case, &["--restore-uncommitted"]).await;
+            assert_eq!(comment(&later).as_deref(), Some(EDIT), "{case:?}");
+        }
+    }
+
+    /// Edits an earlier session saved and this one neither restored nor
+    /// discarded are not overwritten by the stamp: the saved copy keeps them
+    /// and only its `ETag` moves, so a later session restores them.
+    /// Mutations caught: the loaded document saved over the edits, the saved
+    /// copy left on the older `ETag`.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_decision_keeps_the_edits_an_earlier_session_saved() {
+        for case in [Case::ObsApprove, Case::ObsReject] {
+            let dir = tempfile::tempdir().unwrap();
+            let stored = Stored::new(copy(case));
+            let server = serving(case, &stored).await;
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &server));
+            let mut first = loaded_in(dir.path(), &server, case, &[]).await;
+            edit(&mut first);
+            drop(first);
+            let mut wanted = saved_copy(dir.path(), case);
+            let mut second = loaded_in(dir.path(), &server, case, &[]).await;
+            assert_eq!(comment(&second).as_deref(), Some("stored on teregen"));
+
+            decide(case, &mut second, &[]).await.unwrap();
+
+            assert_eq!(stored.etag(), "\"v1\"", "{case:?}");
+            wanted["etag"] = json!("\"v1\"");
+            assert_eq!(saved_copy(dir.path(), case), wanted, "{case:?}");
+            assert_eq!(wanted["document"]["comment"], json!(EDIT), "{case:?}");
+            drop(second);
+            let later = loaded_in(dir.path(), &server, case, &["--restore-uncommitted"]).await;
+            assert_eq!(comment(&later).as_deref(), Some(EDIT), "{case:?}");
+        }
+    }
+
+    /// When another client changed the document since the edits were made,
+    /// the stamp is written onto that copy and the saved edits stay on the
+    /// older `ETag`: the session's next write and a later restore both still
+    /// meet the conflict. Mutation caught: the saved copy and the session
+    /// moved to the stamp's `ETag` whatever copy it was written onto.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_decision_after_another_clients_change_keeps_the_conflict() {
+        for case in [Case::ObsApprove, Case::ObsReject] {
+            let dir = tempfile::tempdir().unwrap();
+            let stored = Stored::new(copy(case));
+            let server = serving(case, &stored).await;
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &server));
+            let mut first = loaded_in(dir.path(), &server, case, &[]).await;
+            edit(&mut first);
+            let saved = saved_copy(dir.path(), case);
+            stored.change_comment("changed by another client");
+
+            decide(case, &mut first, &[]).await.unwrap();
+
+            assert_eq!(stored.etag(), "\"v2\"", "{case:?}");
+            let at = &stored.copy()["statistics"]["time"]["timeline"]["decided_at"];
+            assert!(at.is_string(), "{case:?}");
+            let base = first.metadata().base();
+            assert_eq!(base.document_etag.as_deref(), Some("\"v0\""), "{case:?}");
+            assert_eq!(saved_copy(dir.path(), case), saved, "{case:?}");
+            assert_eq!(saved["etag"], json!("\"v0\""), "{case:?}");
+            let client = teregen_v2_writer(&first).unwrap();
+            let commit = crate::commands::commit::upload_and_report(&mut first, &client).await;
+            let refused = commit.err().map(|e| e.to_string());
+            let changed = "uploading to teregen failed: the report changed under you; reload \
+                           before writing again";
+            assert_eq!(refused.as_deref(), Some(changed), "{case:?}");
+            drop(first);
+            let flag = ["--restore-uncommitted"];
+            let (_later, restored) = load_in(dir.path(), &server, case, &flag).await;
+            let err = restored.unwrap_err().to_string();
+            let refused = format!("loaded {}, but not restored: ", case.id());
+            assert!(err.starts_with(&refused), "{case:?}: {err}");
+            assert!(
+                err.contains("the server's has changed since"),
+                "{case:?}: {err}"
+            );
+        }
+    }
+
+    /// A decision that first records onto the document (`approve -r`,
+    /// `reject --reviewer`, `approve --override`) is stamped onto the copy
+    /// the record stored, and the session ends on the stamp's `ETag`.
+    /// Mutation caught: the stamp skipped after a record.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_decision_that_records_first_is_stamped_on_the_recorded_copy() {
+        let rows: [(Case, &[&str]); 4] = [
+            (Case::ObsApprove, &["-r", "bob"]),
+            (Case::GiteaApprove, &["-r", "bob"]),
+            (Case::ObsReject, &["--reviewer", "bob"]),
+            (Case::GiteaApprove, &["--override", "known and accepted"]),
+        ];
+        for (case, extra) in rows {
+            let stored = Stored::new(copy(case));
+            let mut w = world(case, stored.clone(), stored.clone(), case.accepted()).await;
+            let overriding = extra[0] == "--override";
+            w.session.config.report_approve_check = overriding;
+            w.session.config.report_approve_override_mcp = overriding;
+            w.session.metadata_mut().base_mut().document_etag = Some(stored.etag());
+            let _wd = set_bare_report_wd(&mut w.session);
+
+            w.decide(extra).await.unwrap();
+
+            let sent = uploads(&w.teregen).await;
+            let onto: Vec<&str> = sent
+                .iter()
+                .map(|upload| upload.headers["if-match"].to_str().unwrap())
+                .collect();
+            assert_eq!(onto, ["\"v0\"", "\"v1\""], "{case:?} {extra:?}");
+            assert_eq!(w.base().document_etag, Some("\"v2\"".to_owned()));
+            let first: Value = serde_json::from_slice(&sent[0].body).unwrap();
+            let mut wanted = first.clone();
+            wanted["statistics"]["time"]["timeline"] =
+                json!({"decided_at": decided_at_of(&sent[1])});
+            assert_eq!(stored.copy(), wanted, "{case:?} {extra:?}");
+            assert_ne!(first, copy(case), "{case:?} {extra:?}");
+            assert!(w.lines().contains(&case.done()), "{case:?} {extra:?}");
+        }
+    }
+
+    /// A connection that drops once the upload was sent leaves no answer, so
+    /// the line says the time may be stored. Mutation caught: a transport
+    /// failure of the upload reported as a stamp that was not stored.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn an_upload_whose_connection_drops_may_have_been_stored() {
+        for case in [Case::ObsReject, Case::GiteaApprove] {
+            let mut w = willing(case).await;
+            w.session.config.teregen_api_v2 = dropping_uploads(*w.teregen.address()).await;
+
+            w.decide(&[]).await.unwrap();
+
+            assert_eq!(uploads(&w.teregen).await.len(), 1, "{case:?}");
+            let lines = w.lines();
+            assert_eq!(
+                maybe_recorded(&lines),
+                "error sending request: connection closed before message completed",
+                "{case:?}"
+            );
+            assert!(lines.contains(&case.done()), "{case:?}");
+            assert_eq!(w.base().document_etag.as_deref(), Some("\"srv\""));
+        }
+    }
+
+    /// When that happens on a PI report with uncommitted edits, the session and
+    /// the saved copy stay on the older `ETag`, though TeReGen stored the
+    /// stamp. Mutations caught: the session's `ETag` moved, the saved copy
+    /// rewritten or deleted.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn an_upload_whose_connection_drops_leaves_the_saved_edits_alone() {
+        for case in [Case::ObsApprove, Case::ObsReject] {
+            let dir = tempfile::tempdir().unwrap();
+            let stored = Stored::new(copy(case));
+            let server = serving(case, &stored).await;
+            let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &server));
+            let mut session = loaded_in(dir.path(), &server, case, &[]).await;
+            edit(&mut session);
+            let file = mtui_testreport::uncommitted::file_in(&dir.path().join(case.id()));
+            let saved = std::fs::read(&file).unwrap();
+            session.config.teregen_api_v2 = dropping_uploads(*server.address()).await;
+
+            decide(case, &mut session, &[]).await.unwrap();
+
+            assert_eq!(stored.etag(), "\"v1\"", "{case:?}");
+            let base = session.metadata().base();
+            assert_eq!(base.document_etag.as_deref(), Some("\"v0\""), "{case:?}");
+            assert!(std::fs::read(&file).ok() == Some(saved), "{case:?}");
+        }
+    }
+
+    /// The cause is printed as one line of at most 500 characters, whatever
+    /// it carries. Mutations caught: the cause printed as it came, or
+    /// uncapped.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn the_cause_is_printed_as_one_bounded_line() {
+        let case = Case::ObsApprove;
+        let mut w = willing(case).await;
+        let long = "x".repeat(600);
+        w.session.metadata_mut().base_mut().schema_drift = Some(format!("a\nb\u{1b}[31m{long}"));
+
+        w.decide(&[]).await.unwrap();
+
+        let whole = format!("teregen's report schema differs from this mtui's (a b{long})");
+        let kept: String = whole.chars().take(500).collect();
+        let lines = w.lines();
+        assert_eq!(lines.len(), case.printed().len() + 1, "{lines:?}");
+        assert_eq!(not_recorded(&lines), format!("{kept}{TRUNCATION_MARK}"));
+    }
+
+    /// The time is taken once the backend has answered, not when it was
+    /// asked: the second named ends later than the post's delay. Mutation
+    /// caught: the time taken before the post, in `reject` or on either
+    /// backend in `approve`.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn the_time_is_taken_once_the_backend_has_answered() {
+        let mut worlds = Vec::new();
+        let mut oscrc = String::new();
+        for case in CASES {
+            let slow = case.accepted().set_delay(Duration::from_millis(1200));
+            let mut w = world(case, served(&copy(case)), EchoDocument, slow).await;
+            oscrc += &std::fs::read_to_string(w._dir.path().join("oscrc")).unwrap();
+            drop(w.oscrc.take());
+            worlds.push(w);
+        }
+        // One oscrc for all four, which decide at once to wait only once.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("oscrc"), oscrc).unwrap();
+        let _oscrc = NoOscrc::set_to(&dir.path().join("oscrc"));
+        let before = chrono::DateTime::<chrono::Utc>::from(SystemTime::now()).timestamp_millis();
+
+        let decided = worlds.iter_mut().map(|w| w.decide(&[]));
+        let results = futures::future::join_all(decided).await;
+
+        for (w, result) in worlds.iter().zip(results) {
+            result.unwrap();
+            let sent = uploads(&w.teregen).await;
+            assert_eq!(sent.len(), 1, "{:?}", w.case);
+            let at = decided_at_of(&sent[0]);
+            let ends = (utc_seconds(&at) + 1) * 1000;
+            assert!(ends > before + 1100, "{:?} {at} {before}", w.case);
+        }
+    }
+
+    /// Without a report document there is nothing to stamp: nothing is sent
+    /// and nothing more printed. Mutation caught: the missing document
+    /// reported as a stamp that was not stored.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_report_without_a_document_is_not_stamped() {
+        for case in [Case::ObsApprove, Case::ObsReject] {
+            let mut w = willing(case).await;
+            w.session.metadata_mut().base_mut().document = None;
+
+            w.decide(&[]).await.unwrap();
+
+            assert_eq!(w.posts().await, 1, "{case:?}");
+            assert_eq!(w.stamp_requests().await, [""; 0], "{case:?}");
+            assert_eq!(w.lines(), case.printed(), "{case:?}");
+        }
     }
 
     /// With `--all-templates` each template's copy gets its own stamp.
