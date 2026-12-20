@@ -226,7 +226,12 @@ fn assign_partial(taken: &[String], failed: &str, pending: &[String], source: &O
     let retry: Vec<&str> = std::iter::once(failed)
         .chain(pending.iter().map(String::as_str))
         .collect();
-    let retry = group_names(&retry);
+    // Cut, a name would be no group to assign.
+    let retry = retry
+        .iter()
+        .map(|g| one_line(g, None))
+        .collect::<Vec<_>>()
+        .join(", ");
     let failed = group_names(&[failed]);
     format!(
         "assigned {taken} but assigning {failed} failed: {source}; {taken} stay assigned — \
@@ -449,5 +454,22 @@ mod tests {
         let inner_msg = inner.to_string();
         let e = ObsError::from(inner);
         assert_eq!(e.to_string(), inner_msg);
+    }
+
+    /// Mutations caught: the retry list cut at any display limit, or only
+    /// its first pending group kept.
+    #[test]
+    fn a_partial_assign_names_whole_groups_to_retry() {
+        let [failed, first, second] = ["f", "p", "q"].map(|c| format!("qam-{}", c.repeat(600)));
+        let text = assign_partial(
+            &["qam-sle".to_owned()],
+            &failed,
+            &[first.clone(), second.clone()],
+            &ObsError::Op("x".to_owned()),
+        );
+        assert!(
+            text.contains(&format!("re-run assign for {failed}, {first}, {second} (")),
+            "{text}"
+        );
     }
 }
