@@ -498,11 +498,25 @@ fn live_cells(review: &UpdateReview) -> [String; 6] {
         std::mem::take(&mut cells[3]),
         std::mem::take(&mut cells[4]),
         std::mem::take(&mut cells[7]),
-        review.nothing_to_install.as_ref().map_or_else(
-            || review.composition.to_string(),
-            |nothing| nothing.composed(false),
+        not_composed_count(
+            review,
+            review.nothing_to_install.as_ref().map_or_else(
+                || review.composition.to_string(),
+                |nothing| nothing.composed(false),
+            ),
         ),
     ]
+}
+
+/// `composed`, then how many built binaries no product composes, when the
+/// report says.
+fn not_composed_count(review: &UpdateReview, composed: String) -> String {
+    match review.composition.not_composed().map(<[String]>::len) {
+        None => composed,
+        Some(0) => format!("{composed} (every built binary composed)"),
+        Some(1) => format!("{composed} (1 built binary not composed)"),
+        Some(n) => format!("{composed} ({n} built binaries not composed)"),
+    }
 }
 
 /// A cell for `--json`: unknown is null and nothing is `none`, never `?`/`-`.
@@ -536,6 +550,13 @@ fn with_live(entry: Entry) -> Value {
         failures: &entry.review.failures,
     })
     .expect("serialising a live read is infallible");
+    if let Some(not_composed) = live
+        .pointer_mut("/review/composition/not_composed")
+        .and_then(Value::as_object_mut)
+        && let Some(Value::Array(names)) = not_composed.remove("value")
+    {
+        not_composed.insert("count".to_owned(), names.len().into());
+    }
     // Left to `review_state`: every row's lists would fill the output cap.
     for (object, list) in [
         ("composition", "groups"),

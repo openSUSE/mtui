@@ -513,6 +513,17 @@ pub(crate) mod testkit {
             doc.to_string()
         }
 
+        /// `doc` with an `install.not_composed` naming `names`, each built once.
+        pub(crate) fn with_not_composed(doc: &str, names: &[&str]) -> String {
+            let mut doc: serde_json::Value = serde_json::from_str(doc).expect("document is JSON");
+            doc["install"]["not_composed"] = names
+                .iter()
+                .map(|n| ((*n).to_owned(), serde_json::json!(["1-1.1.x86_64"])))
+                .collect::<serde_json::Map<_, _>>()
+                .into();
+            doc.to_string()
+        }
+
         /// `doc` with an `install.no_targets` whose reason and twelve searched
         /// URLs carry line breaks, escape sequences, userinfo and overlong text.
         pub(crate) fn hostile_no_targets(doc: &str) -> String {

@@ -5,6 +5,7 @@ use clap::{Arg, ArgAction, ArgMatches};
 use mtui_datasources::qem_dashboard::{Embargo, EmbargoUnknown};
 use mtui_datasources::{QemDashboardClient, sanitize_url};
 use mtui_types::RequestReviewID;
+use mtui_types::sanitize::{QUOTE_LIMIT, one_line_list};
 
 use crate::command::{Command, OneTemplate, Scope};
 use crate::commands::support::{
@@ -165,9 +166,30 @@ fn composed(session: &Session) -> (String, Option<NothingToInstall>) {
         known @ Composition::Known { .. } => {
             let doc = base.document.as_ref();
             if let Some(nothing) = doc.and_then(NothingToInstall::beside) {
-                return (nothing.composed(true), Some(nothing));
+                let text = match known.not_composed() {
+                    None => nothing.composed(true),
+                    Some([]) => {
+                        format!(
+                            "{} (every built binary is composed)",
+                            nothing.composed(true)
+                        )
+                    }
+                    Some(names) => format!(
+                        "{} (not composed: {})",
+                        nothing.composed(true),
+                        one_line_list(names, QUOTE_LIMIT)
+                    ),
+                };
+                return (text, Some(nothing));
             }
-            format!("{known} ({BUILT_SET_UNKNOWN})")
+            match known.not_composed() {
+                None => format!("{known} ({BUILT_SET_UNKNOWN})"),
+                Some([]) => format!("{known} (every built binary is composed)"),
+                Some(names) => format!(
+                    "{known} (not composed: {})",
+                    one_line_list(names, QUOTE_LIMIT)
+                ),
+            }
         }
         Composition::NotApplicable => Composition::NotApplicable.to_string(),
     };
@@ -427,6 +449,58 @@ mod tests {
         assert_eq!(
             json_of(&doc, false).await["nothing_to_install"],
             json!({"reason": "not_composed", "searched": []})
+        );
+    }
+
+    /// The suffix says what the document says of the built set; a stale
+    /// template shows none of its names.
+    #[tokio::test]
+    async fn the_composed_row_names_what_no_product_composes() {
+        use crate::commands::testkit::teregen::with_not_composed;
+        let full = mtui_types::fixtures::SLFO_GITEA;
+        let minimal = mtui_types::fixtures::slfo_minimal();
+        let eleven: Vec<String> = (0..11).map(|i| format!("bin{i:02}")).collect();
+        let refs: Vec<&str> = eleven.iter().map(String::as_str).collect();
+        let cases = [
+            (
+                with_not_composed(full, &refs),
+                format!(
+                    "SLES-SAP 16.0 only (not composed: {}, and 1 more)",
+                    eleven[..10].join(", ")
+                ),
+            ),
+            (
+                with_not_composed(full, &["b", "a\u{1b}[2J\nx"]),
+                "SLES-SAP 16.0 only (not composed: a x, b)".to_owned(),
+            ),
+            (
+                with_not_composed(full, &[]),
+                "SLES-SAP 16.0 only (every built binary is composed)".to_owned(),
+            ),
+            (
+                with_not_composed(&minimal, &["a"]),
+                format!("{MINIMAL_COMPOSED} (not composed: a)"),
+            ),
+            (
+                with_not_composed(&minimal, &[]),
+                format!("{MINIMAL_COMPOSED} (every built binary is composed)"),
+            ),
+            (minimal.clone(), MINIMAL_COMPOSED.to_owned()),
+        ];
+        for (doc, value) in cases {
+            assert_eq!(
+                composed_row(&doc, false).await,
+                format!("Composed       : {value}")
+            );
+            assert_eq!(json_of(&doc, false).await["metadata"][0]["value"], value);
+            let stale = composed_row(&doc, true).await;
+            assert!(stale.starts_with("Composed       : unknown ("), "{stale}");
+        }
+        // A listed name that cleans to nothing is still a listed name.
+        let unprintable = composed_row(&with_not_composed(full, &["\u{1b}[2J"]), false).await;
+        assert!(
+            unprintable.starts_with("Composed       : SLES-SAP 16.0 only (not composed:"),
+            "{unprintable}"
         );
     }
 

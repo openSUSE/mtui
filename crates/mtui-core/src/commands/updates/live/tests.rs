@@ -2764,8 +2764,8 @@ async fn an_unset_kernel_queue_leaves_the_text_listing_unchanged() {
          <gitea>/products/SLFO/pulls/12 owner=- gate=owed \
          since=2026-01-03T00:00:00+00:00 created=2026-01-01T00:00:00+00:00 template=n/a \
          composed=?\n\
-         note: composed names only the binaries some product composes; binaries no product \
-         composes are not shown, because the built set is unknown\n"
+         note: composed names only the binaries some product composes; where the report has \
+         no install.not_composed it does not say which built binaries no product composes\n"
     );
     assert!(paths(&server).await.iter().all(|p| p != KERNEL_PULLS));
 }
@@ -3192,6 +3192,132 @@ async fn no_targets_beside_a_target_changes_nothing() {
     assert_eq!(live["review"].get("nothing_to_install"), None, "{live}");
     let notes = doc["notes"].as_array().unwrap();
     assert_eq!(notes.last(), Some(&json!(crate::review::COMPOSED_NOTE)));
+}
+
+/// The cell counts the binaries no product composes and the JSON carries
+/// the count, not the names; a known count drops the note.
+#[tokio::test]
+async fn names_no_product_composes_are_counted_not_listed() {
+    use crate::commands::testkit::teregen::{trento_document_json, with_not_composed};
+    let server = MockServer::start().await;
+    mount_queue(&server, json!([slfo_row(7), slfo_row(8)])).await;
+    mount_slfo_with(&server, 7, |rrid, api| {
+        with_not_composed(&trento_document_json(rrid, api, HEAD), &["a", "b", "c"])
+    })
+    .await;
+    mount_slfo_with(&server, 8, |rrid, api| {
+        with_not_composed(&trento_document_json(rrid, api, HEAD), &[])
+    })
+    .await;
+
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live"]).await.unwrap();
+    let out = buf.contents();
+    assert!(
+        out.lines()
+            .any(|l| l.ends_with(" composed=SLES-SAP 16.0 only (3 built binaries not composed)")),
+        "{out:?}"
+    );
+    assert!(
+        out.lines()
+            .any(|l| l.ends_with(" composed=SLES-SAP 16.0 only (every built binary composed)")),
+        "{out:?}"
+    );
+    assert!(!out.contains(crate::review::COMPOSED_NOTE), "{out:?}");
+
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live", "--json"]).await.unwrap();
+    let doc: Value = serde_json::from_str(&buf.contents()).unwrap();
+    let (three, none) = (&doc["rows"][0]["live"], &doc["rows"][1]["live"]);
+    assert_eq!(
+        three["composed"],
+        "SLES-SAP 16.0 only (3 built binaries not composed)"
+    );
+    assert_eq!(
+        three["review"]["composition"],
+        json!({"status": "known", "not_composed": {"status": "known", "count": 3}})
+    );
+    assert_eq!(
+        none["review"]["composition"],
+        json!({"status": "known", "not_composed": {"status": "known", "count": 0}})
+    );
+    assert!(
+        !doc["notes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(crate::review::COMPOSED_NOTE)),
+        "{doc}"
+    );
+}
+
+/// A row whose report lists none and one whose report does not say read
+/// apart, and a single name and a minimal report's names are counted too.
+#[tokio::test]
+async fn known_empty_unknown_and_minimal_rows_read_apart() {
+    use crate::commands::testkit::teregen::{trento_document_json, with_not_composed};
+    let server = MockServer::start().await;
+    mount_queue(
+        &server,
+        json!([slfo_row(7), slfo_row(8), slfo_row(9), slfo_row(10)]),
+    )
+    .await;
+    mount_slfo_with(&server, 7, |rrid, api| {
+        with_not_composed(&trento_document_json(rrid, api, HEAD), &[])
+    })
+    .await;
+    mount_slfo_with(&server, 8, |rrid, api| {
+        trento_document_json(rrid, api, HEAD)
+    })
+    .await;
+    mount_slfo_with(&server, 9, |rrid, api| {
+        with_not_composed(&trento_document_json(rrid, api, HEAD), &["a"])
+    })
+    .await;
+    mount_slfo_with(&server, 10, |rrid, api| {
+        with_not_composed(&minimal_document(rrid, api), &["a", "b"])
+    })
+    .await;
+    const MINIMAL: &str =
+        "none (minimal report with nothing to install: no product composes this update)";
+    let cells = [
+        (
+            7,
+            "SLES-SAP 16.0 only (every built binary composed)".to_owned(),
+        ),
+        (8, "SLES-SAP 16.0 only".to_owned()),
+        (
+            9,
+            "SLES-SAP 16.0 only (1 built binary not composed)".to_owned(),
+        ),
+        (10, format!("{MINIMAL} (2 built binaries not composed)")),
+    ];
+
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live"]).await.unwrap();
+    let out = buf.contents();
+    for (n, cell) in &cells {
+        let line = out.lines().find(|l| l.contains(&format!("{} ", slfo(*n))));
+        assert!(
+            line.is_some_and(|l| l.ends_with(&format!(" composed={cell}"))),
+            "{out:?}"
+        );
+    }
+    assert!(
+        out.lines()
+            .any(|l| l == format!("note: {}", crate::review::COMPOSED_NOTE)),
+        "{out:?}"
+    );
+
+    let (mut session, buf) = session_at(&server);
+    run(&mut session, &["--live", "--json"]).await.unwrap();
+    let doc: Value = serde_json::from_str(&buf.contents()).unwrap();
+    for (row, (_, cell)) in cells.iter().enumerate() {
+        assert_eq!(doc["rows"][row]["live"]["composed"], json!(cell), "{doc}");
+    }
+    assert_eq!(
+        doc["rows"][3]["live"]["review"]["composition"]["not_composed"],
+        json!({"status": "known", "count": 2})
+    );
 }
 
 /// The cell names the failure's code; the lists are left to `review_state`.
