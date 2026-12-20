@@ -675,9 +675,9 @@ pub(crate) mod testkit {
             )
         }
 
-        /// Leaves the loaded minimal report with edits no `commit` sent, as a
+        /// Leaves the loaded report with edits no `commit` sent, as a
         /// pending saved copy or as a dirty document, and gives the refusal
-        /// of recording `what` onto it.
+        /// of recording `what` onto it; without `pending`, a minimal report's.
         pub(crate) fn hold_unsent_edits(
             session: &mut Session,
             pending: bool,

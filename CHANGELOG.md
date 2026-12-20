@@ -1600,6 +1600,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   none dropped, such as `{}` or `{"time": {}}`, with a text that says it is
   empty. The refusal ended in `fits: []`, which gave no reason. A value whose parts were all dropped is
   refused with their list as before (#1206). **MCP note:** no schema change.
+- `request_review` refuses before anything is posted to Slack while edits an
+  earlier run saved wait to be restored or discarded, with the text that
+  names `load_template --restore-uncommitted` and `--discard-authored`. It
+  posted the message, warned that recording it failed and succeeded, so
+  `approve` did not see the request and a re-run posted a second message.
+  Only a minimal report with no tester content was refused before the post
+  (#1211). **MCP note:** no schema change; the call now fails.
 - `list_bugs`, `updates` and `checkers` show text a server sent as clean
   lines. A line break in an issue title, in a field or review role of a
   queue row, or in a checker's run label, status or check name added a line

@@ -25,8 +25,8 @@ use crate::command::{Command, OneTemplate, Scope};
 use crate::commands::apicall::teregen_v2_writer;
 use crate::commands::commit::{RecordError, record_onto_document};
 use crate::commands::support::{
-    if_revision_arg, print_revision, require_document, require_update, revision_gate, revision_pin,
-    stale_hash_gate, template_completion, untouched_minimal_guard,
+    if_revision_arg, pending_edits_guard, print_revision, require_document, require_update,
+    revision_gate, revision_pin, stale_hash_gate, template_completion, untouched_minimal_guard,
 };
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
@@ -361,6 +361,8 @@ impl Command for RequestReview {
         let slack = slack_client(session)?;
         let channel = resolve_channel(session, args)?;
         untouched_minimal_guard(session, "request_review", "the request")?;
+        // The record refuses these too, but only once the message is out.
+        pending_edits_guard(session, &rrid.to_string())?;
 
         // Validate first, so a bad token is reported as such rather than as a
         // confusing failure on the post.
@@ -947,12 +949,13 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         use super::*;
-        use crate::commands::testkit::NoOscrc;
         use crate::commands::testkit::teregen::{
             EchoDocument, document_put_body, hold_unsent_edits, load_minimal_report,
             minimal_document, mount_auth_success, set_bare_report_wd, store_path,
             teregen_v2_client, untouched_minimal_refusal, write_oscrc,
         };
+        use crate::commands::testkit::{NoOscrc, fake_report};
+        use crate::session::Activation;
 
         const ID: &str = "SUSE:Maintenance:1:2";
 
@@ -1243,6 +1246,97 @@ mod tests {
                 slack.verify().await;
                 teregen.verify().await;
             }
+        }
+
+        /// While a saved copy of earlier edits is pending, a full report and a
+        /// minimal one with tester content are refused before Slack hears of
+        /// it; a report that is only dirty is posted and its marker uploaded.
+        /// Mutations caught: the guard removed, placed after the post, or
+        /// refusing every dirty report.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn pending_saved_edits_are_not_posted_or_uploaded() {
+            for (minimal, pending) in [(false, true), (true, true), (false, false), (true, false)] {
+                let case = format!("minimal: {minimal}, pending: {pending}");
+                let calls = u64::from(!pending);
+                let (mut session, _buf, slack, teregen, _tmp) = world(calls, calls).await;
+                if minimal {
+                    load_minimal_report(&mut session, |doc| doc["verdict"] = "PASSED".into());
+                }
+                let wanted =
+                    hold_unsent_edits(&mut session, pending, "request_review", "the request");
+                let dir = tempfile::tempdir().unwrap();
+
+                let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+                let result = RequestReview
+                    .call(&mut session, &matches(&RequestReview, &[]))
+                    .await;
+
+                let recorded = session.metadata().base().slack_review.clone();
+                if pending {
+                    let sent = slack.received_requests().await.unwrap();
+                    assert!(sent.is_empty(), "{case}: {sent:?}");
+                    assert_eq!(result.unwrap_err().to_string(), wanted, "{case}");
+                    assert!(teregen.received_requests().await.unwrap().is_empty());
+                    assert_eq!(recorded, None, "{case}");
+                } else {
+                    result.unwrap();
+                    assert_eq!(recorded, Some(marker()), "{case}");
+                }
+                slack.verify().await;
+                teregen.verify().await;
+            }
+        }
+
+        /// With two templates loaded, the active one's saved edits count,
+        /// whichever was loaded first. Mutation caught: the guard asking about
+        /// the first or the last loaded template.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn the_active_templates_pending_edits_refuse_beside_another() {
+            const OTHER: &str = "SUSE:Maintenance:2:2";
+            for holder in [ID, OTHER] {
+                let (mut session, _buf, slack, teregen, _tmp) = world(0, 0).await;
+                session.templates.add(fake_report(OTHER, &["h2"], "ok"));
+                assert_eq!(session.templates.rrids(), [ID, OTHER]);
+                assert!(matches!(session.activate(holder), Activation::Active));
+                let base = session.metadata_mut().base_mut();
+                base.document = Some(minimal_document(holder));
+                base.document_etag = Some("\"e1\"".to_owned());
+                let wanted = hold_unsent_edits(&mut session, true, "request_review", "the request");
+                assert!(wanted.starts_with(holder), "{wanted}");
+                let dir = tempfile::tempdir().unwrap();
+
+                let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &teregen));
+                let err = RequestReview
+                    .call(&mut session, &matches(&RequestReview, &[]))
+                    .await
+                    .unwrap_err();
+
+                assert_eq!(err.to_string(), wanted);
+                for server in [&slack, &teregen] {
+                    let sent = server.received_requests().await.unwrap();
+                    assert!(sent.is_empty(), "{holder}: {sent:?}");
+                }
+            }
+        }
+
+        /// Mutation caught: the record relying on the check made before the
+        /// post.
+        #[tokio::test]
+        async fn recording_the_marker_refuses_pending_saved_edits() {
+            let (mut session, _buf, _slack, teregen, _tmp) = world(0, 0).await;
+            let wanted = hold_unsent_edits(&mut session, true, "request_review", "the request");
+            let (_store, store_file) = store_path();
+            let client = teregen_v2_client(&teregen, store_file);
+
+            let err = record_marker_document(&mut session, &client, &marker(), false)
+                .await
+                .unwrap_err();
+
+            assert_eq!(err.to_string(), wanted);
+            assert_eq!(session.metadata().base().slack_review, None);
+            teregen.verify().await;
         }
 
         /// `--if-revision` naming another document posts and uploads nothing;
