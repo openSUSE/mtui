@@ -10730,7 +10730,8 @@ mod tests {
     }
 
     /// Mutations caught: a writer's hold dropped by a `load_template` that
-    /// only reactivates, or kept across one that replaces the loaded copy.
+    /// only reactivates or that is refused for the uncommitted edits, or kept
+    /// across one that replaces the loaded copy.
     #[tokio::test]
     #[serial_test::serial(osc_config_env)]
     async fn a_writers_hold_lasts_until_load_template_replaces_the_copy() {
@@ -10745,6 +10746,17 @@ mod tests {
             .await
             .expect("the reload is not refused");
         assert!(out.contains(&format!("activated {RRID_B}")), "{out}");
+        let msg = write_verdict(&sess, "FAILED", serde_json::json!({})).await;
+        assert!(
+            msg.unwrap_err()
+                .starts_with(&format!("template {RRID_B} is held by writer `agent-a`")),
+        );
+
+        let mut argv = load_argv(RRID_B);
+        argv.push("--restore-uncommitted".to_owned());
+        let refused = sess.run_command(&registry, "load_template", &argv).await;
+        let why = refused.expect_err("the edits are not committed").stderr;
+        assert!(why.contains("pass --discard-authored"), "{why}");
         let msg = write_verdict(&sess, "FAILED", serde_json::json!({})).await;
         assert!(
             msg.unwrap_err()

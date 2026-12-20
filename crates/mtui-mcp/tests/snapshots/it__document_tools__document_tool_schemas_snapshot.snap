@@ -84,6 +84,9 @@ expression: pretty
         },
         "takeover": {
           "description": "With `writer`: the holder's tag to replace; refused when a third writer holds the template, ignored when nobody does.",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9._:@-]+$",
           "type": "string"
         },
         "template": {
@@ -106,6 +109,9 @@ expression: pretty
         },
         "writer": {
           "description": "Tag naming this client as the template's writer, 1 to 64 ASCII letters, digits or `._:@-`: from then on a write with another tag, or none, is refused.",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9._:@-]+$",
           "type": "string"
         }
       },
@@ -137,6 +143,9 @@ expression: pretty
         },
         "takeover": {
           "description": "With `writer`: the holder's tag to replace; refused when a third writer holds the template, ignored when nobody does.",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9._:@-]+$",
           "type": "string"
         },
         "template": {
@@ -145,6 +154,9 @@ expression: pretty
         },
         "writer": {
           "description": "Tag naming this client as the template's writer, 1 to 64 ASCII letters, digits or `._:@-`: from then on a write with another tag, or none, is refused.",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9._:@-]+$",
           "type": "string"
         }
       },
@@ -171,6 +183,9 @@ expression: pretty
         },
         "takeover": {
           "description": "With `writer`: the holder's tag to replace; refused when a third writer holds the template, ignored when nobody does.",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9._:@-]+$",
           "type": "string"
         },
         "template": {
@@ -190,6 +205,9 @@ expression: pretty
         },
         "writer": {
           "description": "Tag naming this client as the template's writer, 1 to 64 ASCII letters, digits or `._:@-`: from then on a write with another tag, or none, is refused.",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9._:@-]+$",
           "type": "string"
         }
       },
@@ -283,6 +301,9 @@ expression: pretty
         },
         "takeover": {
           "description": "With `writer`: the holder's tag to replace; refused when a third writer holds the template, ignored when nobody does.",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9._:@-]+$",
           "type": "string"
         },
         "template": {
@@ -291,6 +312,9 @@ expression: pretty
         },
         "writer": {
           "description": "Tag naming this client as the template's writer, 1 to 64 ASCII letters, digits or `._:@-`: from then on a write with another tag, or none, is refused.",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9._:@-]+$",
           "type": "string"
         }
       },
@@ -346,6 +370,9 @@ expression: pretty
         },
         "takeover": {
           "description": "With `writer`: the holder's tag to replace; refused when a third writer holds the template, ignored when nobody does.",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9._:@-]+$",
           "type": "string"
         },
         "template": {
@@ -358,6 +385,9 @@ expression: pretty
         },
         "writer": {
           "description": "Tag naming this client as the template's writer, 1 to 64 ASCII letters, digits or `._:@-`: from then on a write with another tag, or none, is refused.",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9._:@-]+$",
           "type": "string"
         }
       },
@@ -389,6 +419,9 @@ expression: pretty
         },
         "takeover": {
           "description": "With `writer`: the holder's tag to replace; refused when a third writer holds the template, ignored when nobody does.",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9._:@-]+$",
           "type": "string"
         },
         "template": {
@@ -401,6 +434,9 @@ expression: pretty
         },
         "writer": {
           "description": "Tag naming this client as the template's writer, 1 to 64 ASCII letters, digits or `._:@-`: from then on a write with another tag, or none, is refused.",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9._:@-]+$",
           "type": "string"
         }
       },
@@ -428,6 +464,9 @@ expression: pretty
         },
         "takeover": {
           "description": "With `writer`: the holder's tag to replace; refused when a third writer holds the template, ignored when nobody does.",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9._:@-]+$",
           "type": "string"
         },
         "template": {
@@ -436,6 +475,9 @@ expression: pretty
         },
         "writer": {
           "description": "Tag naming this client as the template's writer, 1 to 64 ASCII letters, digits or `._:@-`: from then on a write with another tag, or none, is refused.",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9._:@-]+$",
           "type": "string"
         }
       },

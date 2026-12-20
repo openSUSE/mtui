@@ -6593,8 +6593,9 @@ async fn each_session_has_its_own_writers() {
 }
 
 /// Mutations caught: the length bound off by one or dropped; a tag holding
-/// whitespace, a control character, a quote or a non-ASCII letter accepted;
-/// the refused tag echoed; `takeover` left unchecked.
+/// whitespace, a C0 or C1 control character, an escape sequence, DEL, a
+/// quote, a line separator or a non-ASCII letter accepted; the refused tag
+/// echoed; `takeover` left unchecked.
 #[tokio::test]
 async fn a_bad_tag_is_refused_and_never_echoed() {
     let session = loaded(Some(MAINTENANCE_OBS)).await;
@@ -6606,9 +6607,15 @@ async fn a_bad_tag_is_refused_and_never_echoed() {
         "a b",
         "a\nb",
         "a\u{7}",
+        "a\u{1b}",
+        "a\u{1b}[31m",
+        "a\u{0}",
+        "a\u{7f}",
         "a`b",
         "a\"b",
         "é",
+        "a\u{9b}",
+        "a\u{2028}",
         "a\u{202e}b",
         &long,
     ] {
@@ -6645,7 +6652,7 @@ async fn a_bad_tag_is_refused_and_never_echoed() {
 
 /// Mutations caught: a write tool without the properties, or one that skips
 /// the holder check; the statistics tools gated by a tag that names the
-/// document's writer.
+/// document's writer, or taking a `writer` they do not advertise.
 #[tokio::test]
 async fn every_write_tool_is_held_by_the_writer_tag() {
     for d in document_tool_descriptors().iter().filter(|d| !d.read_only) {
@@ -6686,6 +6693,18 @@ async fn every_write_tool_is_held_by_the_writer_tag() {
     serve_statistics(&session, RRID).await;
     let untagged = json!({"statistics": {"time": {"wall": {"total": 5}}}});
     call(&session, "report_statistics_write", untagged).await;
+    assert_eq!(
+        local_statistics(&session, RRID).await["time"]["wall"]["total"],
+        5.0
+    );
+    let tagged = json!({"statistics": {"time": {"wall": {"total": 7}}}, "writer": "agent-a"});
+    for (tool, kwargs) in [
+        ("report_statistics_write", tagged),
+        ("report_statistics_sync", json!({"writer": "agent-a"})),
+    ] {
+        let msg = refusal(&session, tool, kwargs).await;
+        assert_eq!(msg, "unknown argument(s): writer", "{tool}");
+    }
     assert_eq!(
         local_statistics(&session, RRID).await["time"]["wall"]["total"],
         5.0

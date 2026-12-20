@@ -84,6 +84,9 @@ mtui-config.workspace = true
 mtui-hosts.workspace = true
 mtui-testreport.workspace = true
 mtui-types.workspace = true
+# Reads the writer tag's schema `pattern` against its validator; already in
+# the tree via `mtui-core`.
+regex.workspace = true
 serde_json.workspace = true
 # Serialises the `$RUST_LOG` mutations in the `startup_filter` tests: the whole
 # crate's tests share one process, so the env var is a process-global.
