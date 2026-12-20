@@ -268,7 +268,8 @@ pub enum HostError {
     /// An upload failed with a definite outcome: the destination was not
     /// replaced.
     ///
-    /// `reason` also names any staging debris that could not be cleaned up.
+    /// `reason` is built as one clean line: each SFTP error in it is cut at
+    /// [`QUOTE_LIMIT`] characters, the staging left behind is cleaned but not cut.
     #[error("upload to {path} failed on {host}: {reason}")]
     UploadFailed {
         /// The host the upload targeted.
@@ -290,7 +291,8 @@ pub enum HostError {
         host: String,
         /// The destination the caller asked for.
         path: String,
-        /// The transport failure that hid the outcome.
+        /// The transport failure that hid the outcome, as one clean line cut at
+        /// [`QUOTE_LIMIT`] characters, and the staging that may remain.
         reason: String,
     },
 }
