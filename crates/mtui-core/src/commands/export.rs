@@ -8,6 +8,7 @@ use mtui_testreport::{
     AutoExport, ChecksScope, DenyOverwrite, ExportContext, KernelExport, ManualExport, ManualHost,
 };
 use mtui_types::Workflow;
+use mtui_types::enums::TargetState;
 use mtui_types::package::VersionCheck;
 
 use super::commit::document_check_line;
@@ -208,7 +209,14 @@ fn verified_manual_hosts(
     // *Every* selected host unverified leaves no verdict to write: refuse before
     // any write. A partially verified fleet still writes with the warning below.
     if !unverified.is_empty() && unverified.len() == results.len() && !allow_unverified {
-        return Err(CommandError::Other(unverified_refusal(&unverified)));
+        let disabled = |name: &str| {
+            let target = session.targets().get(name);
+            target.is_some_and(|t| t.state() == TargetState::Disabled)
+        };
+        return Err(CommandError::Other(unverified_refusal(
+            &unverified,
+            disabled,
+        )));
     }
     // A host with no recorded package data keeps the scaffold's unverified
     // lines; say so where the operator/MCP client sees it, not only in the log.
@@ -235,8 +243,12 @@ fn verified_manual_hosts(
 }
 
 /// The refusal for a selection with no verifiable host. Only a host whose
-/// tracked packages went unchecked is sent back to `update`.
-fn unverified_refusal(unverified: &[(&ManualHost, Unverified)]) -> String {
+/// tracked packages went unchecked is sent back to `update`, a `disabled` one
+/// with the command that enables it, as `update` leaves it out until then.
+fn unverified_refusal(
+    unverified: &[(&ManualHost, Unverified)],
+    disabled: impl Fn(&str) -> bool,
+) -> String {
     const OPT_OUT: &str = "pass --allow-unverified to write the unverified scaffold";
     let names = |kind: Unverified| -> Vec<&str> {
         unverified
@@ -245,27 +257,55 @@ fn unverified_refusal(unverified: &[(&ManualHost, Unverified)]) -> String {
             .map(|(h, _)| h.hostname.as_str())
             .collect()
     };
-    let (untracked, unchecked) = (names(Unverified::Untracked), names(Unverified::Unchecked));
-    match (untracked.is_empty(), unchecked.is_empty()) {
-        (true, _) => format!(
+    let untracked = names(Unverified::Untracked);
+    let (disabled, unchecked): (Vec<&str>, Vec<&str>) = names(Unverified::Unchecked)
+        .into_iter()
+        .partition(|name| disabled(name));
+    if untracked.is_empty() && disabled.is_empty() {
+        return format!(
             "no package version data recorded for any selected host ({}); run `update` in \
              this session before exporting, or {OPT_OUT}",
             unchecked.join(", ")
-        ),
-        (false, true) => format!(
+        );
+    }
+    if unchecked.is_empty() && disabled.is_empty() {
+        return format!(
             "no package of this update is tracked for any selected host ({}), so there is \
              nothing to verify and `update` would not change that; add a host carrying a \
              product the update ships packages for, if any, or {OPT_OUT}",
             untracked.join(", ")
-        ),
-        (false, false) => format!(
-            "no selected host has package version data to verify: no package of this \
-             update is tracked for {}, and no package version data is recorded for {} \
-             (run `update` in this session before exporting); {OPT_OUT}",
-            untracked.join(", "),
-            unchecked.join(", ")
-        ),
+        );
     }
+    let mut reasons = Vec::new();
+    if !untracked.is_empty() {
+        reasons.push(format!(
+            "no package of this update is tracked for {}",
+            untracked.join(", ")
+        ));
+    }
+    if !unchecked.is_empty() {
+        reasons.push(format!(
+            "no package version data is recorded for {} (run `update` in this session \
+             before exporting)",
+            unchecked.join(", ")
+        ));
+    }
+    if !disabled.is_empty() {
+        reasons.push(format!(
+            "no package version data is recorded for {}, which `update` leaves out while \
+             disabled (run `set_host_state -t {} enabled`, then `update` in this session \
+             before exporting)",
+            disabled.join(", "),
+            disabled.join(" -t ")
+        ));
+    }
+    let last = reasons.pop().expect("a host of some kind is unverified");
+    let reasons = if reasons.is_empty() {
+        last
+    } else {
+        format!("{}, and {last}", reasons.join(", "))
+    };
+    format!("no selected host has package version data to verify: {reasons}; {OPT_OUT}")
 }
 
 /// Whether the report holds openQA data a host-less export can write: install
@@ -898,6 +938,135 @@ mod tests {
              write the unverified scaffold"
         );
         assert_eq!(session.metadata().base().document, before);
+    }
+
+    /// Runs a refused export over hosts that each track an unchecked package,
+    /// except `untracked`, with `disabled` ones disabled; returns the refusal.
+    async fn refusal_with_disabled(
+        hosts: &[&str],
+        disabled: &[&str],
+        untracked: &[&str],
+        argv: &[&str],
+    ) -> String {
+        let (mut session, buf, dir, server) = manual_export_fixture(hosts).await;
+        session.config.teregen_api_v2 = server.uri();
+        for t in session.targets_mut().targets_mut() {
+            let name = t.hostname().to_owned();
+            if !untracked.contains(&name.as_str()) {
+                t.set_packages(vec![mtui_types::package::Package::new("bash")]);
+            }
+            if disabled.contains(&name.as_str()) {
+                t.set_state(TargetState::Disabled);
+            }
+        }
+        let before = session.metadata().base().document.clone();
+
+        let args = matches(&Export, argv);
+        let err = Export.call(&mut session, &args).await.unwrap_err();
+
+        let base = session.metadata().base();
+        assert_eq!(base.document, before, "no partial write");
+        assert!(!base.document_dirty);
+        assert_eq!(buf.contents(), "");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+        let CommandError::Other(msg) = err else {
+            panic!("expected Other");
+        };
+        msg
+    }
+
+    #[tokio::test]
+    async fn manual_refusal_says_to_enable_disabled_hosts_before_update() {
+        assert_eq!(
+            refusal_with_disabled(&["h1", "h2"], &["h1", "h2"], &[], &[]).await,
+            "no selected host has package version data to verify: no package version data \
+             is recorded for h1, h2, which `update` leaves out while disabled (run \
+             `set_host_state -t h1 -t h2 enabled`, then `update` in this session before \
+             exporting); pass --allow-unverified to write the unverified scaffold"
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_refusal_names_disabled_hosts_apart_from_enabled_ones() {
+        assert_eq!(
+            refusal_with_disabled(&["h1", "h2"], &["h2"], &[], &[]).await,
+            "no selected host has package version data to verify: no package version data \
+             is recorded for h1 (run `update` in this session before exporting), and no \
+             package version data is recorded for h2, which `update` leaves out while \
+             disabled (run `set_host_state -t h2 enabled`, then `update` in this session \
+             before exporting); pass --allow-unverified to write the unverified scaffold"
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_refusal_names_untracked_enabled_and_disabled_hosts_apart() {
+        assert_eq!(
+            refusal_with_disabled(&["h1", "h2", "h3"], &["h3"], &["h1"], &[]).await,
+            "no selected host has package version data to verify: no package of this \
+             update is tracked for h1, no package version data is recorded for h2 (run \
+             `update` in this session before exporting), and no package version data is \
+             recorded for h3, which `update` leaves out while disabled (run \
+             `set_host_state -t h3 enabled`, then `update` in this session before \
+             exporting); pass --allow-unverified to write the unverified scaffold"
+        );
+    }
+
+    /// Enabling a host that tracks nothing would not help, so it is named as
+    /// untracked only.
+    #[tokio::test]
+    async fn manual_refusal_does_not_say_to_enable_an_untracked_host() {
+        assert_eq!(
+            refusal_with_disabled(&["h1", "h2"], &["h1", "h2"], &["h1"], &[]).await,
+            "no selected host has package version data to verify: no package of this \
+             update is tracked for h1, and no package version data is recorded for h2, \
+             which `update` leaves out while disabled (run `set_host_state -t h2 \
+             enabled`, then `update` in this session before exporting); pass \
+             --allow-unverified to write the unverified scaffold"
+        );
+        assert_eq!(
+            refusal_with_disabled(&["h1"], &["h1"], &["h1"], &[]).await,
+            "no package of this update is tracked for any selected host (h1), so there is \
+             nothing to verify and `update` would not change that; add a host carrying a \
+             product the update ships packages for, if any, or pass --allow-unverified to \
+             write the unverified scaffold"
+        );
+    }
+
+    /// A disabled host outside the `-t` selection is not named.
+    #[tokio::test]
+    async fn manual_refusal_leaves_out_a_disabled_host_not_selected() {
+        assert_eq!(
+            refusal_with_disabled(&["h1", "h2"], &["h2"], &[], &["-t", "h1"]).await,
+            "no package version data recorded for any selected host (h1); run `update` in \
+             this session before exporting, or pass --allow-unverified to write the \
+             unverified scaffold"
+        );
+    }
+
+    /// The command the refusal gives parses and enables just the hosts it names.
+    #[tokio::test]
+    async fn the_enable_command_of_the_refusal_enables_the_named_hosts() {
+        let (mut session, _buf) =
+            session_with_hosts("SUSE:Maintenance:1:1", &["h1", "h2", "h3"], "ok");
+        for t in session.targets_mut().targets_mut() {
+            t.set_state(TargetState::Disabled);
+        }
+        let msg = refusal_with_disabled(&["h1", "h2"], &["h1", "h2"], &[], &[]).await;
+        let line = msg
+            .split('`')
+            .find_map(|part| part.strip_prefix("set_host_state "))
+            .expect("the refusal gives the command");
+        let argv: Vec<&str> = line.split(' ').collect();
+
+        let cmd = crate::commands::HostState;
+        cmd.call(&mut session, &matches(&cmd, &argv)).await.unwrap();
+
+        let state = |name: &str| session.targets().get(name).unwrap().state();
+        assert_eq!(state("h1"), TargetState::Enabled);
+        assert_eq!(state("h2"), TargetState::Enabled);
+        assert_eq!(state("h3"), TargetState::Disabled);
     }
 
     /// #526: the predicate is **every** selected host, not **any**. One verified

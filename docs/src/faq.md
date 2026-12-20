@@ -159,7 +159,9 @@ packing again changes nothing.
 
 A `Manual` export must run from the session that ran `update`: the before/after
 package versions exist only in that process, so from any other session `export`
-refuses rather than write a report with no verdict. It also refuses when no
+refuses rather than write a report with no verdict. `update` leaves a disabled
+host out, so for one that tracks packages of the update the refusal gives the
+`set_host_state` command that enables it first. `export` also refuses when no
 package of the update is tracked for any selected host, for example because
 the update ships packages for none of the products installed there; running
 `update` does not change what a host tracks, but once the missing product is
