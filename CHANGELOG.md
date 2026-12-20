@@ -1842,6 +1842,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   undecided, or as `FAILED` when a version did not rise, instead of `PASSED`.
   Ordinary versions print and export as before (#1191). **MCP note:** no
   schema change.
+- `report_check` no longer says the update added a package that a
+  `testing.install.checks` row which is not `PASSED` has in `after` but not in
+  `before`, unless a `PASSED` row of the host has it so too: `export` also
+  leaves a version it could not record out of such a row. For such a package
+  `leftover-unchecked` asks no proof that it is gone, and
+  `rollback-incomplete` names it only when it is shown at or above the version
+  in `after` and, unless another row shows that the update raised it, says
+  that the row has no earlier version. For a host that quotes a rollback and a
+  cleanup, `rollback-unshown` now names the packages that such a row has in
+  `before`, no row of the host has in `after` and no `PASSED` row of the host
+  has in `before`, as their rollback is not judged. `PASSED` rows are judged as
+  before (#1202). **MCP note:** no schema change.
 - An `sftp error on <host>: ...` message shows its reason as one clean line
   cut at 300 characters. The reason can be the text the host's SFTP server
   sent with a status, and a line break, terminal escape or bidirectional

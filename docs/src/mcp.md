@@ -1572,21 +1572,26 @@ and nothing is written there.
   whose slot a sibling then served. `add_host` prints the same line
   for a refused host whose reason no unserved-slot line gives.
 - `export` emits one `WARNING:` line per host whose install-result block it
-  left unverified in the report: `WARNING: no package of this update is tracked
-  for <host>...` when the host tracks none (for example, the update ships
-  packages for none of its products), and `WARNING: no package version data
-  recorded for <host>...` when the host's tracked packages were never checked
-  (no `update` ran in this session). `WARNING: <host> reported a version with
-  an empty version part, or one with a control or invisible format character
-  or over 300 characters, for: <packages>...` names the packages with such a
-  version before or after the update: that version is left out of the host's
-  row, so there a package missing from `before` or `after` may be installed,
-  and the row's verdict is `FAILED` when a version did not rise and undecided
-  otherwise. `report_check` takes a package missing from `before` as added by
-  the update, so it can ask for proof that the package is gone
-  (`leftover-unchecked`) or report a correct rollback of it as
-  `rollback-incomplete`, and it does not ask for the rollback of a package
-  missing from `after`.
+  left unverified in the report: `WARNING: no package of this update is
+  tracked for <host>...` when the host tracks none (for example, the update
+  ships packages for none of its products), and `WARNING: no package version
+  data recorded for <host>...` when the host's tracked packages were never
+  checked (no `update` ran in this session). `WARNING: <host> reported a
+  version with an empty version part, or one with a control or invisible
+  format character or over 300 characters, for: <packages>...` names the
+  packages with such a version before or after the update: that version is
+  left out of the host's row, so there a package missing from `before` or
+  `after` may be installed, and the row's verdict is `FAILED` when a version
+  did not rise and undecided otherwise. `report_check` takes a package missing
+  from `before` as added by the update only in a `PASSED` row, also one whose
+  verdict a tester set to `PASSED`, as the row no longer shows that a version
+  was not recorded; in any other row, unless a `PASSED` row of the host has it
+  so too, it asks for no proof that the package is gone and judges its
+  rollback by the version in `after`. A package missing from `after` in such a
+  row is named by `rollback-unshown` as not judged, on a host that quotes a
+  rollback and a cleanup and when no other row of the host has it in `after`
+  and no `PASSED` row of the host has it in `before`. One missing from both is
+  not named.
 - `export` names the `testing.install.checks` rows it did not rewrite. With
   `-t` it rewrites the selected hosts' rows only and keeps every other row,
   including that of a host no longer connected:
@@ -1878,16 +1883,25 @@ and nothing is written there.
   or, with that query format, `<name> <version>-<release>`; or any block
   `leftover-unchecked` reads as showing the package gone, such as `package
   <name> is not installed`. `rollback-unshown` names each package no such
-  block answers for. Blocks are ordered by start time and then entry
-  number. Unstamped blocks precede stamped blocks and are ordered by entry
-  number. `rollback-incomplete` names each package such a
-  block shows installed at or above the lowest version the host's rows installed,
-  or installed at all when no row of the host records it before; a package
-  that was installed before and is shown not installed is not judged, and a
+  block answers for and, in a finding of its own, each package in the
+  `before` of a row that is not `PASSED`, in no row's `after` and in no
+  `PASSED` row's `before`: its rollback is not judged. Blocks are ordered by
+  start time and then entry number. Unstamped blocks precede stamped blocks
+  and are ordered by entry number. `rollback-incomplete` names each package
+  such a block shows installed at or above the lowest version the host's rows
+  installed, or installed at all when a `PASSED` row has it in `after` and no
+  row of the host records it before; a package that was installed before and is shown not installed is not judged, and a
   version below the update's need not be the `before` one, since `downgrade`
   goes back to the highest released version. A multiversion package such as
   the kernel, whose update stays installed beside the old one, is one too,
-  as `downgrade` itself reports it. Any other query, such as `rpm -qa |
+  as `downgrade` itself reports it. A package in the `after` and not
+  the `before` of a row that is not `PASSED` is also reported when the update
+  did not change it and the rollback left it at that version, or when the row
+  was exported after a `downgrade` and holds the version it left: the row
+  cannot show either, and another row with the same version before and after
+  does not settle it, since an update run again on the host gives such a row.
+  Unless another row shows that the update raised the package, the finding says
+  that the row has no earlier version. Any other query, such as `rpm -qa |
   grep`, `zypper info` or `rpm -qi`, shows no version. The
   command class of a block is read from its `$` line only, never its output,
   each command between unquoted `;`, `|` and `&` and the script of `sh -c`
@@ -2053,9 +2067,9 @@ and nothing is written there.
   `reason`, `due to`, `caused by`, `known issue` or a `bsc#`, `boo#`,
   `bnc#`, `bug#` or `poo#` id that is a non-zero number),
   `leftover-unchecked` (a host with an install check row that quotes a
-  package removal, any cleanup but `zypper rr`, where a package in one of
-  the host's rows' `after` and not that row's `before`, one the update
-  added, is not shown gone by a block of that host after its last removal:
+  package removal, any cleanup but `zypper rr`, where a package in the
+  `after` and not the `before` of one of the host's `PASSED` rows, one the
+  update added, is not shown gone by a block of that host after its last removal:
   an `rpm` command, such as `rpm -q`, not redirecting its stdout, naming
   it, or it with an architecture suffix such as `.x86_64`, or with
   `-<version>` or

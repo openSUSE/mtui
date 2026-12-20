@@ -151,7 +151,8 @@ pub struct InstallCheck {
     pub refhost: String,
     pub verdict: Req<Verdict>,
     /// Versions installed before, keyed by package name; a missing package
-    /// was not installed.
+    /// was not installed or, in a row that is not `PASSED`, may have no
+    /// recorded version.
     pub before: BTreeMap<String, String>,
     /// Versions installed after, same convention.
     pub after: BTreeMap<String, String>,
