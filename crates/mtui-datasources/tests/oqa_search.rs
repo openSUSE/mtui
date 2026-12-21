@@ -1640,6 +1640,50 @@ async fn build_check_urls_carry_no_credential() {
     );
 }
 
+/// The `/` and `\` a URL parser skips after `http://` hide no credential
+/// from the shown URL.
+#[tokio::test]
+async fn build_check_urls_carry_no_credential_past_leading_slashes() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(BUILD_CHECKS_PATH))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(r#"<a href="bash.x86_64.log">x</a>"#),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{BUILD_CHECKS_PATH}/bash.x86_64.log")))
+        .respond_with(ResponseTemplate::new(200).set_body_string(LOG_SHORT))
+        .mount(&server)
+        .await;
+
+    for credentials in ["http:///alice:password@", "http://\\/alice:password@"] {
+        let url_qam = server.uri().replace("http://", credentials);
+        let out = build_checks(
+            &client(),
+            "Maintenance",
+            "12358",
+            199773,
+            &["bash".to_string()],
+            &url_qam,
+            None,
+            4,
+        )
+        .await;
+
+        assert_eq!(out.len(), 1, "{credentials:?}");
+        assert!(!out[0].matches.is_empty(), "{credentials:?}: log not read");
+        assert_eq!(
+            out[0].url,
+            format!(
+                "{}{BUILD_CHECKS_PATH}/bash.x86_64.log",
+                server.uri().replace("http://", "http://***@")
+            )
+        );
+    }
+}
+
 /// The version label is the Dashboard's text; it must not start a log record.
 #[tokio::test]
 async fn unknown_version_warns_on_one_sanitized_line() {

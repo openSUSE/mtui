@@ -1540,6 +1540,33 @@ mod tests {
         );
     }
 
+    /// A URL parser skips the `/` and `\` after `https://` and reads the
+    /// userinfo behind them.
+    #[test]
+    fn masking_a_url_covers_userinfo_past_leading_slashes() {
+        for (raw, want) in [
+            (
+                "curl https:///user:password@host/p",
+                "curl https://***@host/p",
+            ),
+            (
+                "curl https://\\/user:password@host/p",
+                "curl https://***@host/p",
+            ),
+            ("curl https\u{7}:///user:password@host/p", "curl ***@host/p"),
+            (
+                "curl ht\u{200B}tps:///user:password@host/p",
+                "curl ***@host/p",
+            ),
+            (
+                "curl https:\x1b[:m///user:password@host/p",
+                "curl https:\x1b[:m//<words redacted: 1>@host/p",
+            ),
+        ] {
+            assert_eq!(mask_secrets(raw), want, "{raw:?}");
+        }
+    }
+
     /// Commands with a credentialed URL that escape sequences, invisible
     /// characters or another URL obscure, each with the record of it.
     const OBSCURED: [(&str, &str); 13] = [

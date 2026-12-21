@@ -1646,6 +1646,21 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- A credential in a URL with a `/` or `\` right after `scheme://`, such as
+  `https:///user:password@host/p`, which a URL parser still reads as the
+  userinfo, is no longer shown in clear in the test report's build-check log
+  URL, the MCP audit record, host command logs, the stored host log or the
+  REPL's paging: all after the scheme up to the last `@` of the authority
+  that parser reads is masked. This holds too where an escape sequence or
+  invisible character in the scheme, or right after its `://`, hides that
+  shape from mtui but not from a terminal, and everywhere but in host
+  command logs and the stored host log where one splits the `://` itself
+  or stands between the last leading `/` and the userinfo. The build-check
+  log URL is also masked where a tab splits the `//` of any scheme a URL
+  parser reads credentials of, such as `foo:/<tab>/user:password@host/`.
+  In free text a URL still ends at whitespace, so one with a tab or newline
+  in it, such as `HTTP://<tab>/user:password@host/p`, is not masked there
+  (#1244).
 - The REPL's question `command '…' timed out on <host>; keep waiting?` and the
   log lines written while a command runs on a host show the command as one
   clean line: terminal escapes, invisible characters, carriage returns and
