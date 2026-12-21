@@ -923,7 +923,7 @@ Options:
           add a mine column: whether the owner is your oscrc login for [obs] api_url or, with a [gitea] token, its Gitea login
 
       --route
-          add where each binary of an SLFO update ships, by the product-composer files of its codestream's products ([composer] products): composed (on which media, on at least one architecture), listed in groups.yml but not composed, unsorted, PackageHub, or not found (binary names differ from source names: never read it as not shipped); n/a for other updates. The binaries are --binary's, else the published document's while the template is current. Files once read are kept for the session; a failed read is tried again by the next call
+          add where each binary of an SLFO update ships, by the product-composer files of its codestream's products ([composer] products): composed (on which media, on at least one architecture), listed in groups.yml but not composed, unsorted, PackageHub, or not found (binary names differ from source names: never read it as not shipped); n/a for other updates. The binaries are --binary's, else the published document's install targets and install.not_composed while the template is current. Files once read are kept for the session; a failed read is tried again by the next call
 
       --binary <NAME>
           a binary (RPM) name to route instead of the document's, for every SLFO update named, not checked against the update; repeatable; implies --route

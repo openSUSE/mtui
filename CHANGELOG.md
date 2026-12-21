@@ -26,6 +26,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   "known", "value": [<binary>…]}` for a report that lists them, every name
   included;
   `updates --live --json` gives it a `count` instead of the names (#958).
+- `review_state --route` routes the built binaries the report document
+  lists in `install.not_composed` beside its install targets', so a binary
+  no product composes is shown with where the composer files put it, and
+  a minimal report that lists any reads the composer files for them instead
+  of printing `none` (#958).
 - `review_state` and `updates --live` show TeReGen's code for the failed
   generation job of a missing template: the template cell reads `missing
   (<code>): <error>`, and `--json` gives the `template` object a `code`

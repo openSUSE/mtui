@@ -1040,12 +1040,14 @@ and nothing is written there.
     over its products. `not_found` never means "not shipped": binary names
     differ from source names. The names are `binary`'s, which are not
     checked against the update, else the published
-    document's `install.targets` while the template is `current`; otherwise
+    document's `install.targets` and `install.not_composed` while the
+    template is `current`; otherwise
     the route is `unknown` with the reason, as for a bare pull request URL
     without `binary`. Maintenance, PI, SLFO_Kernel and a codestream without
     data (`1.0`) are `n/a`. Without `binary`, no composer file is read for a
-    row with `nothing_to_install` whose template is `current` and whose
-    codestream has data: its line is
+    row with `nothing_to_install` whose template is `current`, whose
+    codestream has data and whose `install.not_composed` is absent or empty:
+    its line is
     `route: <update>: none (minimal report with nothing to install: <reason>)`,
     and its JSON `route` is `known`, `from` the `document`, with empty
     `products_read` and `binaries`. Once read, the files of a product branch are
@@ -1071,8 +1073,9 @@ and nothing is written there.
     "groups", "media"}]}]}`). The text prints the rows, then the `composed:`
     lines and their note, then the `no_qa_rpms:` lines, then the `route:`
     lines, then `could not read:`, then the other notes. `composition` is the
-    report document's view and `route` the composer files', so the two can
-    differ for one binary.
+    report document's view and `route` the composer files' at the branch
+    head, so the two can differ for one binary: one that `not_composed`
+    lists may route as `composed`.
     `products_read` names every product of the codestream, and a
     `known` route has read them all, so a product absent from a binary's
     `products` was read and does not hold it. Where `products_read` is empty,
