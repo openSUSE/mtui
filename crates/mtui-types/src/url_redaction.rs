@@ -23,17 +23,19 @@ use crate::sanitize::{kept_chars, sanitize_external};
 ///
 /// Configured datasource URLs may legitimately embed credentials
 /// (`scheme://user:pass@host/…`); those must never reach the log stream. With
-/// nothing to drop, only the authority's userinfo is touched, so scheme, host,
-/// port, path and query keep a log line useful. On any unexpected shape it fails
+/// nothing to drop and an authority a URL parser reads the same way, only the
+/// authority's userinfo is touched, so scheme, host, port, path and query keep
+/// a log line useful. On any unexpected shape it fails
 /// closed, stripping an entire `…@` authority prefix rather than risk echoing a
 /// credential.
 ///
 /// The URL can come from a document or a server, so the result holds no control
 /// or invisible format character, `\n` and `\t` included: it stays one line.
 ///
-/// Where something is dropped, userinfo ends at the last `@` before the first
-/// `/`, `?` or `#` after a plain scheme at the very start, if the text between
-/// them is not empty and all printable ASCII but `\`. Otherwise (a parser may
+/// Where something is dropped, or a URL parser reads another authority than
+/// [`mask_userinfo`], userinfo ends at the last `@` before the first `/`, `?`
+/// or `#` after a plain scheme at the very start, if the text between them is
+/// not empty and all printable ASCII but `\`. Otherwise (a parser may
 /// skip or strip what stands there, and an escape sequence may hide that
 /// character) it ends at the last `@` of the input. Without an `@` there, the
 /// input is returned filtered. Otherwise nothing before that `@` is returned
@@ -45,7 +47,7 @@ use crate::sanitize::{kept_chars, sanitize_external};
 pub fn sanitize_url(url: &str) -> String {
     let shown = |text: &str| sanitize_external(text, None).replace(['\n', '\t'], "");
     let out = shown(url);
-    if out == url {
+    if out == url && !misreads_authority(url) {
         return mask_userinfo(url);
     }
     let scheme = url
@@ -283,6 +285,27 @@ fn scheme_start_of(text: &str, sep: usize) -> usize {
         .take_while(|&(_, c)| is_scheme_char(c))
         .last()
         .map_or(sep, |(i, _)| i)
+}
+
+/// Whether a URL parser (WHATWG, as reqwest's) reads another authority than
+/// [`mask_userinfo`]: a special scheme needs no `//`, skips any `/` and `\`
+/// after its `:` and ends its authority at `\` too, and any scheme ends at
+/// its first `:`.
+fn misreads_authority(url: &str) -> bool {
+    let start = url.len() - url.trim_start_matches(|c: char| c <= ' ').len();
+    let Some(colon) = url[start..].find(':').map(|i| start + i) else {
+        return false;
+    };
+    let scheme = &url[start..colon];
+    let special = ["http", "https", "ws", "wss", "ftp"]
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s));
+    let Some(sep) = url.find("://") else {
+        return special;
+    };
+    let rest = &url[sep + "://".len()..];
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    sep != colon || (special && (rest.starts_with('/') || authority.contains('\\')))
 }
 
 /// Whether `b` is printable ASCII a URL parser neither skips nor reads as `/`.
@@ -584,7 +607,8 @@ mod tests {
         }
     }
 
-    /// With nothing to drop the result is the mask alone.
+    /// With nothing to drop and an authority a URL parser reads the same way,
+    /// the result is the mask alone.
     #[test]
     fn sanitize_url_of_plain_text_is_the_mask_alone() {
         for url in [
@@ -599,6 +623,9 @@ mod tests {
             "a@b://host.example/x",
             "a@b://alice:s3cret@host.example/x",
             "x://a://b@c/d",
+            " https://alice:s3cret@host.example/x",
+            "https://høst.example/a\\b@evil.example",
+            "foo://alice\\x@host.example/p",
             "żółw://ålice:påss@høst.example/ü",
             "https://@host.example",
             "https://alice@",
@@ -608,6 +635,28 @@ mod tests {
             "",
         ] {
             assert_eq!(sanitize_url(url), mask_userinfo(url), "{url:?}");
+        }
+    }
+
+    /// With nothing to drop, where a URL parser reads another authority than
+    /// the mask, no host is shown: a special scheme needs no `//`, skips any
+    /// `/` and `\` after it and ends its authority at `\` too.
+    #[test]
+    fn sanitize_url_shows_no_host_a_parser_reads_elsewhere() {
+        for (url, want) in [
+            ("https:attacker.example/x@good.example", "***"),
+            ("https://attacker.example\\x@good.example", "https://***"),
+            ("HTTPS:attacker.example?x@good.example", "***"),
+            (" wss:/attacker.example#x@good.example", "***"),
+            ("https:\\\\attacker.example/x@good.example", "***"),
+            ("https:///alice:s3cret@host.example/p", "https://***"),
+            ("http://\\/alice:s3cret@host.example/p", "http://***"),
+            ("foo:bar://x@good.example", "***"),
+            ("https:alice:s3cret@host.example/x", "***@host.example/x"),
+            ("ftp:attacker.example/x@good.example", "***"),
+            ("ws://attacker.example\\x@good.example", "ws://***"),
+        ] {
+            assert_eq!(sanitize_url(url), want, "{url:?}");
         }
     }
 
