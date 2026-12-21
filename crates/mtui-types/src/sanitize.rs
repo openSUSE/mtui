@@ -1,8 +1,5 @@
 //! Rendering text mtui did not author safe to print on a terminal.
 
-use std::iter::Peekable;
-use std::str::CharIndices;
-
 /// Appended where [`sanitize_external`] cut its input, so a bounded row cannot
 /// be mistaken for the whole of what the server sent.
 pub const TRUNCATION_MARK: &str = "…[truncated]";
@@ -53,31 +50,84 @@ pub fn sanitize_external(text: &str, limit: Option<usize>) -> String {
 /// The characters [`sanitize_external`] keeps, each with its byte offset in
 /// `text`.
 pub(crate) fn kept_chars(text: &str) -> impl Iterator<Item = (usize, char)> + '_ {
-    let mut chars = text.char_indices().peekable();
-    std::iter::from_fn(move || {
-        loop {
-            let (at, ch) = chars.next()?;
-            let keep = match ch {
-                '\u{1b}' => {
-                    skip_escape(&mut chars);
-                    false
-                }
-                '\u{9b}' => {
-                    skip_csi(&mut chars);
-                    false
-                }
-                '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => {
-                    skip_control_string(&mut chars);
-                    false
-                }
-                '\n' | '\t' => true,
-                c => !(c.is_control() || is_invisible_format(c)),
-            };
-            if keep {
-                return Some((at, ch));
-            }
-        }
+    shown_chars(text).filter_map(|(at, ch, shown)| shown.then_some((at, ch)))
+}
+
+/// Every character of `text` with its byte offset and whether
+/// [`sanitize_external`] keeps it. It never reads ahead, so a caller that stops
+/// early pays only for what it took.
+pub(crate) fn shown_chars(text: &str) -> impl Iterator<Item = (usize, char, bool)> + '_ {
+    let mut within = Sequence::None;
+    text.char_indices().map(move |(at, ch)| {
+        #[cfg(test)]
+        steps::add(1);
+        let keep;
+        (within, keep) = within.read(ch);
+        (at, ch, keep)
     })
+}
+
+/// How many characters the scans of a text read, so that a test can bound them.
+#[cfg(test)]
+pub(crate) mod steps {
+    use std::cell::Cell;
+
+    thread_local!(static STEPS: Cell<usize> = const { Cell::new(0) });
+
+    pub(crate) fn add(n: usize) {
+        STEPS.set(STEPS.get() + n);
+    }
+
+    /// The result of `f` and the steps it took.
+    pub(crate) fn of<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let before = STEPS.get();
+        let out = f();
+        (out, STEPS.get() - before)
+    }
+}
+
+/// The terminal sequence the next character is part of.
+#[derive(Clone, Copy, Default)]
+pub(crate) enum Sequence {
+    #[default]
+    None,
+    /// Right after an `ESC`.
+    Escape,
+    /// `ESC <intermediates> <final>` (`ESC ( B`), up to the final.
+    Intermediates,
+    /// A CSI's parameter and intermediate bytes, up to its final byte. Without
+    /// one the tail stays: it is inert without the introducer.
+    Csi,
+    /// An OSC/DCS/SOS/PM/APC payload, up to `BEL`, `ST` or end of input. An
+    /// unterminated one takes the remainder, exactly as the terminal would:
+    /// this is what keeps an OSC 52 clipboard write from reaching it.
+    ControlString,
+    /// Right after an `ESC` in such a payload, which ends it, as `ESC \` does.
+    StringEscape,
+}
+
+impl Sequence {
+    /// The sequence after `c`, and whether [`sanitize_external`] keeps `c`.
+    pub(crate) fn read(self, c: char) -> (Self, bool) {
+        let next = match (self, c) {
+            (Self::Escape, '[') => Self::Csi,
+            (Self::Escape, ']' | 'P' | 'X' | '^' | '_') => Self::ControlString,
+            (Self::Escape | Self::Intermediates, '\u{20}'..='\u{2f}') => Self::Intermediates,
+            (Self::Escape | Self::Intermediates, _) => Self::None,
+            (Self::Csi, '\u{20}'..='\u{3f}') => Self::Csi,
+            (Self::Csi, '\u{40}'..='\u{7e}') => Self::None,
+            (Self::ControlString, '\u{7}' | '\u{9c}') => Self::None,
+            (Self::ControlString, '\u{1b}') => Self::StringEscape,
+            (Self::ControlString, _) => Self::ControlString,
+            (Self::StringEscape, '\\') => Self::None,
+            (_, '\u{1b}') => Self::Escape,
+            (_, '\u{9b}') => Self::Csi,
+            (_, '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}') => Self::ControlString,
+            (_, '\n' | '\t') => return (Self::None, true),
+            (_, c) => return (Self::None, !(c.is_control() || is_invisible_format(c))),
+        };
+        (next, false)
+    }
 }
 
 /// Whether `c` is a format character that renders nothing yet changes what a
@@ -105,60 +155,6 @@ pub fn is_invisible_format(c: char) -> bool {
             | '\u{1d173}'..='\u{1d17a}'
             | '\u{e0000}'..='\u{e007f}'
     )
-}
-
-/// Consumes the rest of an `ESC`-introduced sequence, the `ESC` already taken.
-fn skip_escape(chars: &mut Peekable<CharIndices>) {
-    match chars.next().map(|(_, c)| c) {
-        Some('[') => skip_csi(chars),
-        Some(']' | 'P' | 'X' | '^' | '_') => skip_control_string(chars),
-        // `ESC <intermediates> <final>` (`ESC ( B`); a lone final was just taken.
-        Some(c) if is_intermediate(c) => {
-            while chars.peek().is_some_and(|&(_, c)| is_intermediate(c)) {
-                chars.next();
-            }
-            chars.next();
-        }
-        _ => {}
-    }
-}
-
-/// Consumes a CSI's parameter/intermediate bytes and its final byte.
-///
-/// A missing final byte leaves the tail in place rather than swallowing text:
-/// without the introducer it is inert.
-fn skip_csi(chars: &mut Peekable<CharIndices>) {
-    while chars
-        .peek()
-        .is_some_and(|(_, c)| ('\u{20}'..='\u{3f}').contains(c))
-    {
-        chars.next();
-    }
-    if chars
-        .peek()
-        .is_some_and(|(_, c)| ('\u{40}'..='\u{7e}').contains(c))
-    {
-        chars.next();
-    }
-}
-
-/// Consumes an OSC/DCS/SOS/PM/APC payload up to `BEL`, `ST` or end of input.
-///
-/// An unterminated one eats the remainder, exactly as the terminal would — this
-/// is what keeps an OSC 52 clipboard write from reaching it.
-fn skip_control_string(chars: &mut Peekable<CharIndices>) {
-    while let Some((_, c)) = chars.next() {
-        match c {
-            '\u{7}' | '\u{9c}' => return,
-            '\u{1b}' => {
-                if chars.peek().is_some_and(|&(_, c)| c == '\\') {
-                    chars.next();
-                }
-                return;
-            }
-            _ => {}
-        }
-    }
 }
 
 /// [`sanitize_external`] for a log record, which must stay one line: a line
@@ -229,11 +225,6 @@ pub fn one_line_list(items: &[String], limit: usize) -> String {
     join_omitted(&shown, omitted)
 }
 
-/// An ECMA-48 intermediate byte (0x20–0x2F).
-fn is_intermediate(c: char) -> bool {
-    ('\u{20}'..='\u{2f}').contains(&c)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,6 +266,42 @@ mod tests {
         assert_eq!(clean("a\r\u{7}\u{8}\u{b}\u{c}\u{7f}\0b"), "ab");
         // Bidi override — reorders the rendered line without any control byte.
         assert_eq!(clean("a\u{202e}b\u{2069}"), "ab");
+    }
+
+    /// Every control string introducer with every terminator.
+    #[test]
+    fn sanitize_external_drops_each_control_string_to_its_end() {
+        for start in [
+            "\u{90}", "\u{98}", "\u{9d}", "\u{9e}", "\u{9f}", "\u{1b}]", "\u{1b}P", "\u{1b}X",
+            "\u{1b}^", "\u{1b}_",
+        ] {
+            for end in ["\u{7}", "\u{9c}", "\u{1b}\\"] {
+                assert_eq!(
+                    clean(&format!("a{start}x{end}b")),
+                    "ab",
+                    "{start:?} {end:?}"
+                );
+            }
+        }
+    }
+
+    /// The first and last byte of each range an escape sequence or a CSI may
+    /// hold, and where it ends.
+    #[test]
+    fn sanitize_external_ends_a_sequence_at_its_final_byte() {
+        for (text, want) in [
+            ("a\u{1b}( /Bc", "ac"),
+            ("a\u{1b}/ Bc", "ac"),
+            // `0` is a final byte here.
+            ("a\u{1b}(0c", "ac"),
+            // The second `ESC` is the final byte of the first.
+            ("a\u{1b}\u{1b}[mc", "a[mc"),
+            ("a\u{1b}[ ?mc", "ac"),
+            ("a\u{1b}[@c", "ac"),
+            ("a\u{1b}[3~c", "ac"),
+        ] {
+            assert_eq!(clean(text), want, "{text:?}");
+        }
     }
 
     /// Each range of [`is_invisible_format`] with the code points just outside

@@ -1646,6 +1646,20 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- A URL password is no longer kept in clear in the test report's build-check
+  log URL, host command logs or the stored host log where a terminal escape
+  sequence in its user name or password, or right after `scheme://`, holds a
+  `/`, `?` or `#`, such as `https://user:pa<ESC>[?mss@host/`: a terminal hides
+  that sequence and shows `https://user:pass@host/`, and it is now masked as
+  `https://***@host/`. A host command log also masks a URL with any other
+  control character or escape sequence before its `@`, but a NUL or any
+  whitespace (carriage return, form feed and Unicode spaces included) still
+  ends the URL there, also inside such a sequence, and so does a `"` that
+  closes a JSON string before colour codes. Only hidden whitespace right after
+  the `://` does not, where a `/` or `\` is shown next, or where a hidden one
+  follows it and the word shown next holds an `@`. A special scheme such as
+  `https` right after an escape sequence is now found with an extra `/` after
+  its `://` too (#1248).
 - A credential in a URL with a `/` or `\` right after `scheme://`, such as
   `https:///user:password@host/p`, which a URL parser still reads as the
   userinfo, is no longer shown in clear in the test report's build-check log
@@ -1654,10 +1668,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   that parser reads is masked. This holds too where an escape sequence or
   invisible character in the scheme, or right after its `://`, hides that
   shape from mtui but not from a terminal, and everywhere but in host
-  command logs and the stored host log where one splits the `://` itself
-  or stands between the last leading `/` and the userinfo. The build-check
-  log URL is also masked where a tab splits the `//` of any scheme a URL
-  parser reads credentials of, such as `foo:/<tab>/user:password@host/`.
+  command logs and the stored host log where one splits the `://` itself.
+  The build-check log URL is also masked where a tab splits the `//` of any
+  scheme a URL parser reads credentials of, such as
+  `foo:/<tab>/user:password@host/`.
   In free text a URL still ends at whitespace, so one with a tab or newline
   in it, such as `HTTP://<tab>/user:password@host/p`, is not masked there
   (#1244).

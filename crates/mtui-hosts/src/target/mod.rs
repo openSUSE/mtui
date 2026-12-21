@@ -1944,9 +1944,10 @@ mod tests {
             assert_eq!(t.lastexit(), Some(-1));
         }
 
-        /// The stored text feeds quotes and exports, so only the log lines are cleaned.
+        /// The stored text feeds quotes and exports, so only the log lines are
+        /// cleaned; it still masks the userinfo a terminal shows.
         #[tokio::test]
-        async fn a_hostile_command_is_logged_as_one_clean_line_and_stored_as_given() {
+        async fn a_hostile_command_is_logged_as_one_clean_line_and_stored_masked() {
             const HOSTILE: &str =
                 "a\nb\u{1b}[2Jc\u{202e}d\te https://alice:s3cret\u{1b}[m@h.example/r";
             const SHOWN: &str = "a bcd e https://***@h.example/r";
@@ -1979,7 +1980,7 @@ mod tests {
                     events,
                     format!(" message=running {host} command={shown}\n{last}")
                 );
-                assert_eq!(t.lastin(), command);
+                assert_eq!(t.lastin(), command.replace("alice:s3cret\u{1b}[m", "***"));
             }
         }
 
