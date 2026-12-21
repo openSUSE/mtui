@@ -1337,6 +1337,84 @@ mod tests {
         assert!(loss.describe().contains("h1"));
     }
 
+    #[tokio::test]
+    async fn run_carries_every_lost_hold_as_the_group_reported_it() {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let doer = || Doer::new("in $packages", "systemctl reboot");
+        let plans = vec![
+            plan_with_recording_check("h1", true, doer(), sink.clone()),
+            plan_with_recording_check("h2", true, doer(), sink),
+        ];
+        let losses = vec![
+            LostHold {
+                host: "h1".to_owned(),
+                kind: LostHoldKind::OperationLock,
+                comment: "operator hold".to_owned(),
+                reason: "held by alice since Tuesday".to_owned(),
+                proof: LostHoldProof::Proven,
+            },
+            LostHold {
+                host: "h2".to_owned(),
+                kind: LostHoldKind::OperationLock,
+                comment: "operator hold".to_owned(),
+                reason: "open failed; the host may be unlocked".to_owned(),
+                proof: LostHoldProof::Unproven,
+            },
+            LostHold {
+                host: "h2".to_owned(),
+                kind: LostHoldKind::PoolClaim,
+                comment: "mtui pool SUSE:Maintenance:1:2 [bob]".to_owned(),
+                reason: "pool claim held by carol since Tuesday".to_owned(),
+                proof: LostHoldProof::Proven,
+            },
+        ];
+        let mut group = MockGroup::new(Ok(plans)).with_lost_holds(losses.clone());
+
+        let report = Operation::install(strs(&["pkg-a"]))
+            .run(&mut group)
+            .await
+            .expect("lost holds never fail the run");
+
+        assert_eq!(report.lost_holds, losses);
+        assert!(report.reboot_failures.is_empty());
+        assert!(report.check_failures.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_lost_hold_and_a_reboot_failure_on_different_hosts_are_reported_apart() {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let doer = || Doer::new("in $packages", "systemctl reboot");
+        let plans = vec![
+            plan_with_recording_check("h1", true, doer(), sink.clone()),
+            plan_with_recording_check("h2", true, doer(), sink),
+        ];
+        let loss = LostHold {
+            host: "h1".to_owned(),
+            kind: LostHoldKind::PoolClaim,
+            comment: "mtui pool SUSE:Maintenance:1:2 [bob]".to_owned(),
+            reason: "pool claim held by carol since Tuesday".to_owned(),
+            proof: LostHoldProof::Proven,
+        };
+        let failure = RebootFailure {
+            host: "h2".to_owned(),
+            cause: RebootFailureCause::Unreachable,
+            reason: "failed to reconnect to h2".to_owned(),
+        };
+        let mut group = MockGroup::new(Ok(plans))
+            .with_lost_holds(vec![loss.clone()])
+            .with_reboot_failures(vec![failure.clone()]);
+
+        let report = Operation::install(strs(&["pkg-a"]))
+            .run(&mut group)
+            .await
+            .expect("the run started; both verdicts ride the report");
+
+        assert_eq!(report.lost_holds, [loss]);
+        assert_eq!(report.reboot_failures, [failure]);
+        assert!(report.unlock_failures.is_empty());
+        assert_eq!(group.events().last(), Some(&Event::Unlock));
+    }
+
     // --- run(): a failed check excludes its host from the reboot map --------
 
     #[tokio::test]
