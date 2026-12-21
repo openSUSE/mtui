@@ -1860,6 +1860,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   the last `@` of the URL ends userinfo, and where a `/`, `?`, `#` or `\`,
   even one an escape sequence hides, stands between the scheme and that
   `@`, only its plain scheme, if any, and `***` are shown (#1238).
+- A URL without control or invisible characters is no longer shown with
+  a host it is not fetched from. This covers an `http`, `https`, `ws`,
+  `wss` or `ftp` URL with no `//` after its scheme, with an extra `/` after
+  its `//`, or with a `\` in its authority, and any URL whose first `:`
+  does not start its `://`. Such a URL is masked as one holding such a
+  character is: where a `/`, `?`, `#` or `\` stands before the `@` that
+  ends its userinfo, only its plain scheme, if any, and `***` are shown.
+  `https:///user:password@host/` no longer shows its user name and
+  password (#1239).
 - A line of host output that `run` or `show_log` pages in the REPL, and the
   reason of a failed untracked list in `updates --live`, no longer show the
   user name and password of a URL that a terminal escape sequence, or a
