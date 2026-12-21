@@ -3480,7 +3480,9 @@ Everything else is **masked**, not trusted. Every string a client sends, at any
 nesting — `run` and `comment` argv, argument names and an id that does not
 parse included — runs through a token scanner that
 strips URL userinfo (and only that: every other byte of a URL is kept, since
-the record is of what ran) and
+the record is of what ran, except where a URL parser reads a different
+authority, such as `https:///user:pass@host`; then all but a plain scheme
+is masked up to the last `@` of that authority) and
 replaces the value of a secret-named flag or key: `--password secret`,
 `DB_PASSWORD=…`, `x-api-key: …`, `Authorization: Bearer …`,
 `Authorization: token …` and `'{"password":"…"}'` all record `<redacted>`,
