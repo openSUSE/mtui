@@ -1750,6 +1750,11 @@ mod tests {
         /// [`gitea_approving`]'s mocks on `server`, the LGTM POST answering
         /// `post`.
         async fn gitea_approving_mounts(server: &MockServer, head: &str, post: u16) {
+            gitea_assigned_mounts(server, "tester", head, post).await;
+        }
+
+        /// [`gitea_approving_mounts`] with the PR assigned to `user`.
+        async fn gitea_assigned_mounts(server: &MockServer, user: &str, head: &str, post: u16) {
             use mtui_datasources::assign_marker;
             use wiremock::matchers::path_regex;
 
@@ -1758,7 +1763,7 @@ mod tests {
                 .respond_with(
                     ResponseTemplate::new(200).set_body_json(serde_json::json!([{
                         "id": 1,
-                        "body": assign_marker("tester", "qam-sle"),
+                        "body": assign_marker(user, "qam-sle"),
                         "updated_at": "2026-01-01T00:00:00Z"
                     }])),
                 )
@@ -1797,6 +1802,32 @@ mod tests {
             Approve.call(&mut session, &args).await.unwrap();
 
             assert_eq!(approvals(&gitea).await, 1);
+        }
+
+        /// `--user` names whose assignment the decision is for; the post must
+        /// act as them too, with and without a pinned head. Mutation caught:
+        /// either post taking `None` for the user.
+        #[tokio::test]
+        async fn the_user_named_by_user_reaches_the_post() {
+            type Verdict = fn() -> HashCheck;
+            let cases: [(Verdict, &[&str]); 2] =
+                [(|| HashCheck::Ok, &[]), (mismatch, &["--accept-head", NEW])];
+            for (verdict, head_args) in cases {
+                // Without `--user` the PR is not the token user's, so nothing posts.
+                for (user, posts) in [(None, 0), (Some("bob"), 1)] {
+                    let gitea = MockServer::start().await;
+                    gitea_assigned_mounts(&gitea, "bob", NEW, 201).await;
+                    let teregen = teregen_expecting(0).await;
+                    let (mut session, _tmp) = gitea_session(verdict(), &gitea.uri(), &teregen);
+                    let mut argv = head_args.to_vec();
+                    argv.extend(user.iter().flat_map(|u| ["--user", u]));
+
+                    let res = Approve.call(&mut session, &matches(&Approve, &argv)).await;
+
+                    assert_eq!(res.is_ok(), user.is_some(), "{argv:?}: {res:?}");
+                    assert_eq!(approvals(&gitea).await, posts, "{argv:?}");
+                }
+            }
         }
 
         #[tokio::test]
@@ -5283,6 +5314,46 @@ mod tests {
                 !verbs[accept..].iter().any(|v| v == "GET"),
                 "no read after the failed accept: {verbs:?}"
             );
+        }
+
+        /// The approval changed the reviews the stored read saw, so it goes
+        /// whether or not the re-read worked. Mutation caught: the snapshot
+        /// left in place, or dropped only when the re-read succeeds.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn an_approval_drops_the_stored_review_read() {
+            use mtui_datasources::obs::gate::{RequestGate, ReviewOverview};
+
+            for re_read in [after(""), read().respond_with(ResponseTemplate::new(503))] {
+                let server = obs(re_read, 200).await;
+                let (mut session, _buf) = session_with_hosts(ID, &["h1"], "ok");
+                session.config.obs_api_url = server.uri();
+                let dir = tempfile::tempdir().unwrap();
+                let _oscrc = NoOscrc::set_to(&write_oscrc(dir.path(), &server));
+                open_groups::store(
+                    &mut session,
+                    Some(ReviewOverview {
+                        user: "alice".to_owned(),
+                        gate: RequestGate {
+                            state: "review".to_owned(),
+                            state_since: None,
+                            created: None,
+                            source_project: None,
+                            groups: Vec::new(),
+                        },
+                        open: Vec::new(),
+                        member_of: None,
+                    }),
+                );
+                assert!(session.metadata().base().review_snapshot.is_some());
+
+                Approve
+                    .call(&mut session, &matches(&Approve, &[]))
+                    .await
+                    .unwrap();
+
+                assert!(session.metadata().base().review_snapshot.is_none());
+            }
         }
 
         #[tokio::test]
