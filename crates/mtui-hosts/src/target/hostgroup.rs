@@ -4140,6 +4140,8 @@ mod tests {
     const OP_HOLD: &str = "operator hold";
     const POOL_RRID: &str = "SUSE:Maintenance:1:2";
     const POOL_COMMENT: &str = "mtui pool SUSE:Maintenance:1:2 [bob]";
+    const ALICE_OP_LINE: &str = "1700000000:alice:4242:busy";
+    const CORRUPT_LINE: &str = "not-a-lock-line";
 
     /// A target as it stands before a reboot: the operation lock taken with
     /// `op` and the pool claim with `pool`, where given.
@@ -4166,6 +4168,37 @@ mod tests {
             .sftp_remove(Path::new(path))
             .await
             .expect("wipe");
+    }
+
+    /// Another owner's line, written over `path` while the host was down.
+    async fn plant(conn: &MockConnection, path: &str, line: &str) {
+        conn.clone()
+            .sftp_write(Path::new(path), line.as_bytes(), false)
+            .await
+            .expect("plant");
+    }
+
+    /// Another template's pool claim, fresh so the stale reap leaves it alone.
+    fn carol_pool_line() -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        format!("{now}:carol:4242:mtui pool SUSE:Maintenance:9:9 [carol]")
+    }
+
+    /// A modification time old enough for a corrupt lock line to count as
+    /// settled at once, and far younger than the stale age that reaps it.
+    fn a_minute_ago() -> u64 {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        now - 60
+    }
+
+    fn line(text: &str) -> Option<Vec<u8>> {
+        Some(text.as_bytes().to_vec())
     }
 
     /// The comment of the lock line at `path`; `None` without a file.
@@ -4204,6 +4237,18 @@ mod tests {
             pool,
             "{host}: pool record"
         );
+    }
+
+    /// `(host, kind, proof)` per reported loss, grouped by host with each host's
+    /// own order kept (the fan-out finishes hosts in any order).
+    fn lost(report: &RebootReport) -> Vec<(&str, LostHoldKind, LostHoldProof)> {
+        let mut losses: Vec<_> = report
+            .lost_holds
+            .iter()
+            .map(|l| (l.host.as_str(), l.kind, l.proof))
+            .collect();
+        losses.sort_by_key(|(host, ..)| *host);
+        losses
     }
 
     fn hosts(names: &[&str]) -> BTreeSet<String> {
@@ -4313,6 +4358,366 @@ mod tests {
         assert!(report.lost_holds.is_empty(), "{:?}", report.lost_holds);
         assert_files(&m1, Some(OP_HOLD), Some(POOL_COMMENT));
         assert_records(&g, "h1", Some(OP_HOLD), Some(POOL_COMMENT));
+    }
+
+    #[tokio::test]
+    async fn an_operation_lock_lost_to_a_foreign_owner_leaves_the_pool_claim_restored() {
+        let m1 = rebooted_mock("h1");
+        let mut g = HostsGroup::new(
+            vec![holding(&m1, "h1", Some(OP_HOLD), Some(POOL_COMMENT)).await],
+            false,
+        );
+        wipe(&m1, TARGET_LOCK_PATH).await;
+        wipe(&m1, POOL_LOCK_PATH).await;
+        plant(&m1, TARGET_LOCK_PATH, ALICE_OP_LINE).await;
+
+        let report = reboot_named(&mut g, &["h1"]).await;
+
+        assert!(
+            report.outcomes["h1"].is_ok(),
+            "a lost hold is not a failure"
+        );
+        assert_eq!(
+            lost(&report),
+            [("h1", LostHoldKind::OperationLock, LostHoldProof::Proven)]
+        );
+        assert_eq!(report.lost_holds[0].comment, OP_HOLD);
+        assert!(report.lost_holds[0].reason.contains("alice"));
+        assert_eq!(
+            m1.file_contents(TARGET_LOCK_PATH),
+            line(ALICE_OP_LINE),
+            "the foreign line is untouched"
+        );
+        assert_eq!(
+            comment_at(&m1, POOL_LOCK_PATH).as_deref(),
+            Some(POOL_COMMENT)
+        );
+        assert_records(&g, "h1", None, Some(POOL_COMMENT));
+    }
+
+    #[tokio::test]
+    async fn a_pool_claim_lost_to_a_foreign_owner_leaves_the_operation_lock_restored() {
+        let m1 = rebooted_mock("h1");
+        let mut g = HostsGroup::new(
+            vec![holding(&m1, "h1", Some(OP_HOLD), Some(POOL_COMMENT)).await],
+            false,
+        );
+        let carol = carol_pool_line();
+        wipe(&m1, TARGET_LOCK_PATH).await;
+        wipe(&m1, POOL_LOCK_PATH).await;
+        plant(&m1, POOL_LOCK_PATH, &carol).await;
+
+        let report = reboot_named(&mut g, &["h1"]).await;
+
+        assert!(
+            report.outcomes["h1"].is_ok(),
+            "a lost hold is not a failure"
+        );
+        assert_eq!(
+            lost(&report),
+            [("h1", LostHoldKind::PoolClaim, LostHoldProof::Proven)]
+        );
+        assert_eq!(report.lost_holds[0].comment, POOL_COMMENT);
+        assert!(report.lost_holds[0].reason.contains("carol"));
+        assert_eq!(
+            m1.file_contents(POOL_LOCK_PATH),
+            line(&carol),
+            "the foreign claim is untouched"
+        );
+        assert_eq!(comment_at(&m1, TARGET_LOCK_PATH).as_deref(), Some(OP_HOLD));
+        assert_records(&g, "h1", Some(OP_HOLD), None);
+    }
+
+    /// Both holds go to other owners: the operation lock is reported first, each
+    /// foreign line survives byte for byte, and neither record outlives its hold,
+    /// so a later release never reaches for either line.
+    #[tokio::test]
+    async fn both_holds_lost_to_foreign_owners_are_reported_operation_first() {
+        let m1 = rebooted_mock("h1");
+        let mut g = HostsGroup::new(
+            vec![holding(&m1, "h1", Some(OP_HOLD), Some(POOL_COMMENT)).await],
+            false,
+        );
+        let carol = carol_pool_line();
+        wipe(&m1, TARGET_LOCK_PATH).await;
+        wipe(&m1, POOL_LOCK_PATH).await;
+        plant(&m1, TARGET_LOCK_PATH, ALICE_OP_LINE).await;
+        plant(&m1, POOL_LOCK_PATH, &carol).await;
+
+        let report = reboot_named(&mut g, &["h1"]).await;
+
+        assert!(
+            report.outcomes["h1"].is_ok(),
+            "a lost hold is not a failure"
+        );
+        assert_eq!(
+            lost(&report),
+            [
+                ("h1", LostHoldKind::OperationLock, LostHoldProof::Proven),
+                ("h1", LostHoldKind::PoolClaim, LostHoldProof::Proven),
+            ]
+        );
+        assert_records(&g, "h1", None, None);
+
+        let names = hosts(&["h1"]);
+        let unlock = g.unlock_taken(&names).await;
+        assert!(
+            matches!(unlock["h1"], LockOutcome::Skipped(_)),
+            "no operation record left to release: {:?}",
+            unlock["h1"]
+        );
+        let collected = std::sync::Mutex::new(BTreeMap::new());
+        g.pool_unlock_collecting(false, &names, &collected).await;
+        let pool_unlock = collected.into_inner().unwrap();
+        assert!(
+            matches!(pool_unlock["h1"], LockOutcome::Contended(_)),
+            "the foreign claim is contended, not released: {:?}",
+            pool_unlock["h1"]
+        );
+        assert_eq!(m1.file_contents(TARGET_LOCK_PATH), line(ALICE_OP_LINE));
+        assert_eq!(m1.file_contents(POOL_LOCK_PATH), line(&carol));
+    }
+
+    /// An operation re-take that cannot read the host proves nothing: the record
+    /// stays and the unreadable line is not touched, while the pool claim, a
+    /// separate file, is still restored.
+    #[tokio::test]
+    async fn an_unproven_operation_loss_leaves_its_line_and_still_restores_the_pool_claim() {
+        let m1 = rebooted_mock("h1").with_open_error(TARGET_LOCK_PATH);
+        let mut g = HostsGroup::new(
+            vec![holding(&m1, "h1", Some(OP_HOLD), Some(POOL_COMMENT)).await],
+            false,
+        );
+        wipe(&m1, TARGET_LOCK_PATH).await;
+        wipe(&m1, POOL_LOCK_PATH).await;
+        plant(&m1, TARGET_LOCK_PATH, ALICE_OP_LINE).await;
+
+        let report = reboot_named(&mut g, &["h1"]).await;
+
+        assert!(
+            report.outcomes["h1"].is_ok(),
+            "a lost hold is not a failure"
+        );
+        assert_eq!(
+            lost(&report),
+            [("h1", LostHoldKind::OperationLock, LostHoldProof::Unproven)]
+        );
+        assert!(
+            report.lost_holds[0]
+                .reason
+                .ends_with("; the host may be unlocked"),
+            "{}",
+            report.lost_holds[0].reason
+        );
+        assert_eq!(
+            m1.file_contents(TARGET_LOCK_PATH),
+            line(ALICE_OP_LINE),
+            "an unreadable line is never overwritten"
+        );
+        assert_eq!(
+            comment_at(&m1, POOL_LOCK_PATH).as_deref(),
+            Some(POOL_COMMENT)
+        );
+        assert_records(&g, "h1", Some(OP_HOLD), Some(POOL_COMMENT));
+    }
+
+    /// A corrupt pool line is unproven too; the operation lock taken before it is
+    /// already restored and stays so.
+    #[tokio::test]
+    async fn an_unproven_pool_loss_leaves_its_line_and_keeps_the_restored_operation_lock() {
+        let m1 = rebooted_mock("h1").with_mtime(POOL_LOCK_PATH, a_minute_ago());
+        let mut g = HostsGroup::new(
+            vec![holding(&m1, "h1", Some(OP_HOLD), Some(POOL_COMMENT)).await],
+            false,
+        );
+        wipe(&m1, TARGET_LOCK_PATH).await;
+        wipe(&m1, POOL_LOCK_PATH).await;
+        plant(&m1, POOL_LOCK_PATH, CORRUPT_LINE).await;
+
+        let report = reboot_named(&mut g, &["h1"]).await;
+
+        assert!(
+            report.outcomes["h1"].is_ok(),
+            "a lost hold is not a failure"
+        );
+        assert_eq!(
+            lost(&report),
+            [("h1", LostHoldKind::PoolClaim, LostHoldProof::Unproven)]
+        );
+        assert!(
+            report.lost_holds[0].reason.contains("invalid"),
+            "{}",
+            report.lost_holds[0].reason
+        );
+        assert_eq!(
+            m1.file_contents(POOL_LOCK_PATH),
+            line(CORRUPT_LINE),
+            "a corrupt line is never overwritten"
+        );
+        assert_eq!(comment_at(&m1, TARGET_LOCK_PATH).as_deref(), Some(OP_HOLD));
+        assert_records(&g, "h1", Some(OP_HOLD), Some(POOL_COMMENT));
+    }
+
+    /// Both re-takes fail without proof, one on a corrupt operation line, too
+    /// young to reap, and one on a stale foreign claim whose reap fails: both are
+    /// reported in order, both records stay, and neither line is overwritten.
+    #[tokio::test]
+    async fn two_unproven_losses_keep_both_records_and_both_lines() {
+        let m1 = rebooted_mock("h1")
+            .with_mtime(TARGET_LOCK_PATH, a_minute_ago())
+            .failing_sftp_remove();
+        let mut g = HostsGroup::new(
+            vec![holding(&m1, "h1", Some(OP_HOLD), Some(POOL_COMMENT)).await],
+            false,
+        );
+        let stale = "0:carol:4242:mtui pool SUSE:Maintenance:9:9 [carol]";
+        plant(&m1, TARGET_LOCK_PATH, CORRUPT_LINE).await;
+        plant(&m1, POOL_LOCK_PATH, stale).await;
+
+        let report = reboot_named(&mut g, &["h1"]).await;
+
+        assert!(
+            report.outcomes["h1"].is_ok(),
+            "a lost hold is not a failure"
+        );
+        assert_eq!(
+            lost(&report),
+            [
+                ("h1", LostHoldKind::OperationLock, LostHoldProof::Unproven),
+                ("h1", LostHoldKind::PoolClaim, LostHoldProof::Unproven),
+            ]
+        );
+        assert!(
+            report.lost_holds[0].reason.contains("invalid"),
+            "the operation side refuses the corrupt line: {}",
+            report.lost_holds[0].reason
+        );
+        assert!(
+            report.lost_holds[1].reason.contains("sftp error on h1"),
+            "the pool side fails removing the stale claim: {}",
+            report.lost_holds[1].reason
+        );
+        assert_eq!(m1.file_contents(TARGET_LOCK_PATH), line(CORRUPT_LINE));
+        assert_eq!(m1.file_contents(POOL_LOCK_PATH), line(stale));
+        assert_records(&g, "h1", Some(OP_HOLD), Some(POOL_COMMENT));
+    }
+
+    /// Losing a hold and failing the reboot are separate verdicts. Over four hosts:
+    /// lost-and-rebooted (h1), unreachable (h2), reboot that never happened whose
+    /// hold was also taken (h3), and clean (h4).
+    #[tokio::test]
+    async fn a_lost_hold_and_a_failed_reboot_are_reported_apart() {
+        let m1 = rebooted_mock("h1");
+        let m2 = rebooted_mock("h2").failing_reconnect();
+        let m3 = reboot_mock("h3", "id-3");
+        let m4 = rebooted_mock("h4");
+        let mut g = HostsGroup::new(
+            vec![
+                holding(&m1, "h1", Some(OP_HOLD), None).await,
+                holding(&m2, "h2", Some(OP_HOLD), None).await,
+                holding(&m3, "h3", Some(OP_HOLD), None).await,
+                holding(&m4, "h4", Some(OP_HOLD), None).await,
+            ],
+            false,
+        );
+        for conn in [&m1, &m2, &m3, &m4] {
+            wipe(conn, TARGET_LOCK_PATH).await;
+        }
+        plant(&m1, TARGET_LOCK_PATH, ALICE_OP_LINE).await;
+        plant(&m3, TARGET_LOCK_PATH, ALICE_OP_LINE).await;
+
+        let report = reboot_named(&mut g, &["h1", "h2", "h3", "h4"]).await;
+
+        let failed: Vec<_> = report
+            .failures()
+            .into_iter()
+            .map(|f| (f.host, f.cause))
+            .collect();
+        assert_eq!(
+            failed,
+            [
+                ("h2".to_owned(), RebootFailureCause::Unreachable),
+                ("h3".to_owned(), RebootFailureCause::NotRebooted),
+            ]
+        );
+        assert_eq!(
+            lost(&report),
+            [
+                ("h1", LostHoldKind::OperationLock, LostHoldProof::Proven),
+                ("h3", LostHoldKind::OperationLock, LostHoldProof::Proven),
+            ]
+        );
+        for conn in [&m1, &m3] {
+            assert_eq!(conn.file_contents(TARGET_LOCK_PATH), line(ALICE_OP_LINE));
+        }
+        assert_files(&m2, None, None);
+        assert_files(&m4, Some(OP_HOLD), None);
+        assert_records(&g, "h1", None, None);
+        assert_records(&g, "h2", Some(OP_HOLD), None);
+        assert_records(&g, "h3", None, None);
+        assert_records(&g, "h4", Some(OP_HOLD), None);
+    }
+
+    /// Foreign claims taken while hosts were down, each host a different mix,
+    /// recovered in one concurrent fan-out: every foreign line survives untouched
+    /// and every other hold is restored.
+    #[tokio::test]
+    async fn one_fan_out_preserves_each_hosts_different_foreign_claims() {
+        let carol = carol_pool_line();
+        let mix = [
+            ("h1", true, false),
+            ("h2", false, true),
+            ("h3", true, true),
+            ("h4", false, false),
+        ];
+        let conns: Vec<MockConnection> = mix.iter().map(|(h, ..)| rebooted_mock(h)).collect();
+        let mut targets = Vec::new();
+        for (conn, (host, foreign_op, foreign_pool)) in conns.iter().zip(mix) {
+            targets.push(holding(conn, host, Some(OP_HOLD), Some(POOL_COMMENT)).await);
+            wipe(conn, TARGET_LOCK_PATH).await;
+            wipe(conn, POOL_LOCK_PATH).await;
+            if foreign_op {
+                plant(conn, TARGET_LOCK_PATH, ALICE_OP_LINE).await;
+            }
+            if foreign_pool {
+                plant(conn, POOL_LOCK_PATH, &carol).await;
+            }
+        }
+        let mut g = HostsGroup::new(targets, false);
+
+        let report = reboot_named(&mut g, &["h1", "h2", "h3", "h4"]).await;
+
+        assert!(report.outcomes.values().all(Result::is_ok));
+        assert_eq!(
+            lost(&report),
+            [
+                ("h1", LostHoldKind::OperationLock, LostHoldProof::Proven),
+                ("h2", LostHoldKind::PoolClaim, LostHoldProof::Proven),
+                ("h3", LostHoldKind::OperationLock, LostHoldProof::Proven),
+                ("h3", LostHoldKind::PoolClaim, LostHoldProof::Proven),
+            ]
+        );
+        for (conn, (host, foreign_op, foreign_pool)) in conns.iter().zip(mix) {
+            if foreign_op {
+                assert_eq!(conn.file_contents(TARGET_LOCK_PATH), line(ALICE_OP_LINE));
+            } else {
+                assert_eq!(comment_at(conn, TARGET_LOCK_PATH).as_deref(), Some(OP_HOLD));
+            }
+            if foreign_pool {
+                assert_eq!(conn.file_contents(POOL_LOCK_PATH), line(&carol));
+            } else {
+                assert_eq!(
+                    comment_at(conn, POOL_LOCK_PATH).as_deref(),
+                    Some(POOL_COMMENT)
+                );
+            }
+            assert_records(
+                &g,
+                host,
+                (!foreign_op).then_some(OP_HOLD),
+                (!foreign_pool).then_some(POOL_COMMENT),
+            );
+        }
     }
 
     // --- update_lock / lock / unlock fan-out --------------------------------
