@@ -1826,7 +1826,7 @@ mod tests {
     use super::*;
     use crate::connection::Connection;
     use crate::connection::MockConnection;
-    use crate::target::TARGET_LOCK_PATH;
+    use crate::target::{POOL_LOCK_PATH, TARGET_LOCK_PATH};
 
     fn echo(hostname: &str) -> MockConnection {
         MockConnection::new(hostname).with_default(CommandLog::new("", "ok", "", 0, 0))
@@ -4133,6 +4133,186 @@ mod tests {
         // back is the one case the rollback must NOT be run for.
         assert_eq!(failures[0].cause, RebootFailureCause::Unreachable);
         assert!(!failures[0].cause.host_still_reachable());
+    }
+
+    // --- reboot hold recovery: the operation lock and the pool claim ---------
+
+    const OP_HOLD: &str = "operator hold";
+    const POOL_RRID: &str = "SUSE:Maintenance:1:2";
+    const POOL_COMMENT: &str = "mtui pool SUSE:Maintenance:1:2 [bob]";
+
+    /// A target as it stands before a reboot: the operation lock taken with
+    /// `op` and the pool claim with `pool`, where given.
+    async fn holding(
+        conn: &MockConnection,
+        host: &str,
+        op: Option<&str>,
+        pool: Option<&str>,
+    ) -> Target {
+        let mut t = Target::with_connection(host, TargetState::Enabled, Box::new(conn.clone()));
+        if let Some(comment) = op {
+            t.lock(comment).await.expect("lock");
+        }
+        if let Some(comment) = pool {
+            t.set_rrid(POOL_RRID);
+            assert!(t.pool_claim(comment).await.expect("claim"), "claim won");
+        }
+        t
+    }
+
+    /// What the reboot does to `/var/lock` (tmpfs); the mock filesystem survives it.
+    async fn wipe(conn: &MockConnection, path: &str) {
+        conn.clone()
+            .sftp_remove(Path::new(path))
+            .await
+            .expect("wipe");
+    }
+
+    /// The comment of the lock line at `path`; `None` without a file.
+    fn comment_at(conn: &MockConnection, path: &str) -> Option<String> {
+        let text = String::from_utf8(conn.file_contents(path)?).expect("utf-8 lock line");
+        Some(text.splitn(4, ':').nth(3).unwrap_or_default().to_owned())
+    }
+
+    /// Both remote lock files by comment: operation lock, then pool claim.
+    #[track_caller]
+    fn assert_files(conn: &MockConnection, op: Option<&str>, pool: Option<&str>) {
+        let host = conn.hostname();
+        assert_eq!(
+            comment_at(conn, TARGET_LOCK_PATH).as_deref(),
+            op,
+            "{host}: operation lock file"
+        );
+        assert_eq!(
+            comment_at(conn, POOL_LOCK_PATH).as_deref(),
+            pool,
+            "{host}: pool claim file"
+        );
+    }
+
+    /// The session's own records for `host`: operation lock, then pool claim.
+    #[track_caller]
+    fn assert_records(g: &HostsGroup, host: &str, op: Option<&str>, pool: Option<&str>) {
+        let t = g.get(host).unwrap();
+        assert_eq!(
+            t.held_comment(LockKind::Op).as_deref(),
+            op,
+            "{host}: operation record"
+        );
+        assert_eq!(
+            t.held_comment(LockKind::Pool).as_deref(),
+            pool,
+            "{host}: pool record"
+        );
+    }
+
+    fn hosts(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|n| (*n).to_owned()).collect()
+    }
+
+    fn reboot_map(names: &[&str]) -> BTreeMap<String, String> {
+        names
+            .iter()
+            .map(|n| ((*n).to_owned(), "transactional-update --reboot".to_owned()))
+            .collect()
+    }
+
+    async fn reboot_named(g: &mut HostsGroup, names: &[&str]) -> RebootReport {
+        g.reboot_selected("systemctl reboot", "", &hosts(names))
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_reboot_of_a_host_holding_nothing_creates_no_reservation() {
+        let m1 = rebooted_mock("h1");
+        let mut g = HostsGroup::new(vec![holding(&m1, "h1", None, None).await], false);
+
+        let report = reboot_named(&mut g, &["h1"]).await;
+
+        assert!(report.outcomes["h1"].is_ok());
+        assert!(report.lost_holds.is_empty(), "{:?}", report.lost_holds);
+        assert_files(&m1, None, None);
+        assert_records(&g, "h1", None, None);
+    }
+
+    #[tokio::test]
+    async fn a_transactional_reboot_of_a_host_holding_nothing_creates_no_reservation() {
+        let m1 = rebooted_mock("h1");
+        let mut g = HostsGroup::new(vec![holding(&m1, "h1", None, None).await], false);
+
+        let report = g.reboot_transactional(&reboot_map(&["h1"])).await;
+
+        assert!(report.outcomes["h1"].is_ok());
+        assert!(report.lost_holds.is_empty(), "{:?}", report.lost_holds);
+        assert_files(&m1, None, None);
+        assert_records(&g, "h1", None, None);
+    }
+
+    #[tokio::test]
+    async fn reboot_restores_only_the_operation_lock_it_held() {
+        let m1 = rebooted_mock("h1");
+        let mut g = HostsGroup::new(vec![holding(&m1, "h1", Some(OP_HOLD), None).await], false);
+        wipe(&m1, TARGET_LOCK_PATH).await;
+
+        let report = reboot_named(&mut g, &["h1"]).await;
+
+        assert!(report.outcomes["h1"].is_ok());
+        assert!(report.lost_holds.is_empty(), "{:?}", report.lost_holds);
+        assert_files(&m1, Some(OP_HOLD), None);
+        assert_records(&g, "h1", Some(OP_HOLD), None);
+    }
+
+    #[tokio::test]
+    async fn reboot_restores_only_the_pool_claim_it_held() {
+        let m1 = rebooted_mock("h1");
+        let mut g = HostsGroup::new(
+            vec![holding(&m1, "h1", None, Some(POOL_COMMENT)).await],
+            false,
+        );
+        wipe(&m1, POOL_LOCK_PATH).await;
+
+        let report = reboot_named(&mut g, &["h1"]).await;
+
+        assert!(report.outcomes["h1"].is_ok());
+        assert!(report.lost_holds.is_empty(), "{:?}", report.lost_holds);
+        assert_files(&m1, None, Some(POOL_COMMENT));
+        assert_records(&g, "h1", None, Some(POOL_COMMENT));
+    }
+
+    #[tokio::test]
+    async fn reboot_restores_both_holds_it_held_each_under_its_own_comment() {
+        let m1 = rebooted_mock("h1");
+        let mut g = HostsGroup::new(
+            vec![holding(&m1, "h1", Some(OP_HOLD), Some(POOL_COMMENT)).await],
+            false,
+        );
+        wipe(&m1, TARGET_LOCK_PATH).await;
+        wipe(&m1, POOL_LOCK_PATH).await;
+
+        let report = reboot_named(&mut g, &["h1"]).await;
+
+        assert!(report.outcomes["h1"].is_ok());
+        assert!(report.lost_holds.is_empty(), "{:?}", report.lost_holds);
+        assert_files(&m1, Some(OP_HOLD), Some(POOL_COMMENT));
+        assert_records(&g, "h1", Some(OP_HOLD), Some(POOL_COMMENT));
+    }
+
+    #[tokio::test]
+    async fn reboot_transactional_restores_both_holds_it_held() {
+        let m1 = rebooted_mock("h1");
+        let mut g = HostsGroup::new(
+            vec![holding(&m1, "h1", Some(OP_HOLD), Some(POOL_COMMENT)).await],
+            false,
+        );
+        wipe(&m1, TARGET_LOCK_PATH).await;
+        wipe(&m1, POOL_LOCK_PATH).await;
+
+        let report = g.reboot_transactional(&reboot_map(&["h1"])).await;
+
+        assert!(report.outcomes["h1"].is_ok());
+        assert!(report.lost_holds.is_empty(), "{:?}", report.lost_holds);
+        assert_files(&m1, Some(OP_HOLD), Some(POOL_COMMENT));
+        assert_records(&g, "h1", Some(OP_HOLD), Some(POOL_COMMENT));
     }
 
     // --- update_lock / lock / unlock fan-out --------------------------------
