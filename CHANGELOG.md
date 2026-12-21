@@ -1807,6 +1807,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - A terminal escape sequence or an invisible character in a URL no longer
   hides its user name and password from the masking where mtui itself logs
   or prints that URL (#1161).
+- A URL from a document or a server that holds a control or invisible
+  character is no longer shown with the text after an `@` in its path,
+  query or fragment as its host, for example in `show_update_repos`,
+  `openqa_overview`, `openqa_jobs` and a failed repository removal. Where the text between a
+  plain scheme at its start and its first `/`, `?` or `#` is not empty and
+  all printable ASCII but `\`, only an `@` in that text ends userinfo, and
+  a URL with no `@` there is shown filtered with its own host. Otherwise
+  the last `@` of the URL ends userinfo, and where a `/`, `?`, `#` or `\`,
+  even one an escape sequence hides, stands between the scheme and that
+  `@`, only its plain scheme, if any, and `***` are shown (#1238).
 - A line of host output that `run` or `show_log` pages in the REPL, and the
   reason of a failed untracked list in `updates --live`, no longer show the
   user name and password of a URL that a terminal escape sequence, or a
