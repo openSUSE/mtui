@@ -104,44 +104,88 @@ pub fn sanitize_url(url: &str) -> String {
 /// A `/`, `?` or `#` that [`sanitize_external`] drops ends no authority, as a
 /// terminal shows the userinfo around it: `https://user:pa<ESC>[?mss@host/`
 /// becomes `https://***@host/`.
+///
+/// A parser ends a special scheme's authority at a `\` too, but a shell may
+/// unquote that. So where one stands before the `@`, past those right after the
+/// `://` of a scheme other than `file`, all up to the `@` is masked and the
+/// host after it as well, without the `@`: `https://a\b@host/p` becomes
+/// `https://***/p`. The host ends at a quote, a `,`, `*` or `@`, whitespace or
+/// a shell metacharacter, so one in quotes, as in `https://a\b@"host"/p`, is
+/// still shown, and so is what follows a `$(` in it. One in an escape sequence
+/// other than a colour code ends it too, as a shell still splits there. A name
+/// such as `https` stays where a `://` follows, as another URL may start there,
+/// and that URL keeps its host unless it has such a `\` too. What an escape
+/// sequence drops is no part of the host: `host` stays in
+/// `https://a\b@<ESC>]0;t<BEL>host/p`.
+///
+/// A special scheme needs no `//`, and an `@` past its authority is not masked:
+/// `https:host/a@b`. Where that authority is no plain host with at most a
+/// numeric port, as in `https:user:pass/a@host/p`, all up to the last `@` and
+/// the host after it is. A parser rejects some plain ones too, such as
+/// `user.1`, but `https:user.1/a@host/p` is left as it is.
 #[must_use]
 pub fn mask_userinfo(url: &str) -> String {
-    mask_userinfo_by(url, shown_delimiter)
+    mask_userinfo_by(url, "", shown_delimiter)
 }
 
-/// [`mask_userinfo`] with an authority that ends at the first `/`, `?` or `#`
-/// of the bytes, also one in an escape sequence: for a caller that masks the
-/// userinfo such a sequence hides on its own, and marks it as hidden, as
-/// [`mask_urls_in_record`] does.
+/// [`mask_userinfo`], but where `url` holds a `://` an authority ends at the
+/// first `/`, `?` or `#` of the bytes, also one in an escape sequence: for a
+/// caller that masks the userinfo such a sequence hides on its own, and marks
+/// it as hidden, as [`mask_urls_in_record`] does. That caller's text goes on
+/// with `next`.
 #[must_use]
-pub fn mask_userinfo_as_given(url: &str) -> String {
-    mask_userinfo_by(url, given_delimiter)
+pub fn mask_userinfo_as_given(url: &str, next: &str) -> String {
+    mask_userinfo_by(url, next, given_delimiter)
 }
 
-/// [`mask_userinfo`] with `delimiter` finding the end of an authority.
-fn mask_userinfo_by(url: &str, delimiter: fn(&str) -> usize) -> String {
+/// [`mask_userinfo`] of a `url` before `next`, with `delimiter` finding the
+/// end of an authority.
+///
+/// What is masked does not depend on which hosts are hidden: the text is read
+/// on from the `@`, and a host is only left out of the result.
+fn mask_userinfo_by(url: &str, next: &str, delimiter: fn(&str) -> usize) -> String {
     let Some(mut sep) = separator(url) else {
+        // A parser reads an authority after a special scheme without a `//`.
+        if let Some((_, true, rest)) = parsed_authority(url) {
+            let userinfo = mask_to_last_at(url, shown_delimiter);
+            if let Some((keep, at, hide)) = userinfo
+                && let after = &url[at + 1..]
+                && (!after.contains('@') || is_host_and_port(after))
+            {
+                return url[..keep].to_owned() + &marked(hide, after, next);
+            }
+            let mut lead = url[..url.len() - rest.len()].chars();
+            if userinfo.is_none() && lead.all(|c| c.is_ascii_graphic()) && is_host_and_port(rest) {
+                return url.to_owned();
+            }
+        }
         // No scheme separator: fail closed on any `@`.
         return match rest_after_at(url) {
-            Some(after) => format!("***@{after}"),
+            Some(after) => marked(misreads_authority(url, None), after, next),
             None => url.to_owned(),
         };
     };
     let mut out = String::with_capacity(url.len());
     let mut url = url;
+    // Whether the text at the start of `url` is a host to hide, once masked.
+    let mut hidden = None;
+    let mut push = |hidden: Option<bool>, text: &str, next: &str| match hidden {
+        Some(hide) => out.push_str(&marked(hide, text, next)),
+        None => out.push_str(text),
+    };
     // A loop: a client's URL may hold any number of userinfo in turn.
     while misreads_authority(url, Some(sep))
-        && let Some((keep, at)) = mask_to_last_at(url, delimiter)
+        && let Some((keep, at, hide)) = mask_to_last_at(url, delimiter)
     {
-        out.push_str(&url[..keep]);
-        out.push_str("***@");
+        push(hidden, &url[..keep], "");
+        hidden = Some(hide);
         url = &url[at + 1..];
         match sep.checked_sub(at + 1) {
-            Some(next) => sep = next,
+            Some(at) => sep = at,
             None => match separator(url) {
-                Some(next) => sep = next,
+                Some(at) => sep = at,
                 None => {
-                    out.push_str(url);
+                    push(hidden, url, next);
                     return out;
                 }
             },
@@ -158,10 +202,19 @@ fn mask_userinfo_by(url: &str, delimiter: fn(&str) -> usize) -> String {
         }
         _ => delimiter(rest),
     };
-    let (authority, tail) = rest.split_at(end);
-    match authority.rsplit_once('@') {
-        Some((_userinfo, hostport)) => out.push_str(&format!("{scheme}://***@{hostport}{tail}")),
-        None => out.push_str(url),
+    match rest[..end].rfind('@') {
+        Some(at) => {
+            let scheme_end = SchemeEnd::of(&url[..sep]);
+            // A parser skips the leading ones, and a `/` ends the text before.
+            let userinfo = match scheme_end.start(is_special_scheme) {
+                Some(_) => rest[..at].trim_start_matches('\\'),
+                None => &rest[..at],
+            };
+            let hide = userinfo.contains('\\') && scheme_end.start(is_special).is_some();
+            let masked = marked(hide, &rest[at + 1..], next);
+            push(hidden, &format!("{scheme}://{masked}"), next);
+        }
+        None => push(hidden, url, next),
     }
     out
 }
@@ -192,27 +245,16 @@ pub fn is_loopback(host: &str) -> bool {
 }
 
 /// For [`mask_userinfo`] of a URL whose authority a parser reads elsewhere,
-/// how much of it to keep before the `***` and the index of the `@` after it,
-/// or `None` where that parser reads no userinfo: a scheme that is not special
-/// has an authority only after a `//`, tab and newlines removed.
+/// how much of it to keep before the mark, the index of the `@` and whether to
+/// hide the host after it, or `None` where that parser reads no userinfo.
 ///
-/// Only a plain scheme is kept before the `***`: one holding any other
+/// Only a plain scheme is kept before the mark: one holding any other
 /// character, tab and newlines included, is masked with the rest.
-fn mask_to_last_at(url: &str, delimiter: fn(&str) -> usize) -> Option<(usize, usize)> {
+fn mask_to_last_at(url: &str, delimiter: fn(&str) -> usize) -> Option<(usize, usize, bool)> {
     let start = url.len() - url.trim_start_matches(|c: char| c <= ' ').len();
-    let (colon, scheme) = scheme_colon(url)?;
-    let rest = &url[colon + 1..];
-    let rest = if is_special_scheme(&scheme) {
-        skip_shown(rest, &['/', '\\', '\t', '\n'])
-    } else if scheme.eq_ignore_ascii_case("file") {
-        return None;
-    } else {
-        let rest = skip_shown(rest, &['\t', '\n']).strip_prefix('/')?;
-        skip_shown(rest, &['\t', '\n']).strip_prefix('/')?
-    };
-    // A parser's authority also ends at `\`, but a shell may unquote that.
+    let (colon, special, rest) = parsed_authority(url)?;
     let authority = &rest[..delimiter(rest)];
-    let at = authority.rfind('@').map(|i| url.len() - rest.len() + i)?;
+    let at = authority.rfind('@')?;
     let keep = if colon > start && url[start..colon].chars().all(is_scheme_char) {
         colon
             + if url[colon..].starts_with("://") {
@@ -223,7 +265,171 @@ fn mask_to_last_at(url: &str, delimiter: fn(&str) -> usize) -> Option<(usize, us
     } else {
         0
     };
-    Some((keep, at))
+    // A parser's authority also ends at `\`, but a shell may unquote that: mask
+    // up to the `@` for the one, and the host after it for the other.
+    let hide = special && authority[..at].contains('\\');
+    Some((keep, url.len() - rest.len() + at, hide))
+}
+
+/// The `:` of the scheme a parser reads `url` to start with, whether that
+/// scheme is special, and the text from its authority on: past any `/` and
+/// `\` after a special scheme, only after a `//` for another, tab and
+/// newlines removed. `None` where there is none, as for `file`.
+fn parsed_authority(url: &str) -> Option<(usize, bool, &str)> {
+    let (colon, scheme) = scheme_colon(url)?;
+    let rest = &url[colon + 1..];
+    if is_special_scheme(&scheme) {
+        let rest = skip_shown(rest, &['/', '\\', '\t', '\n']);
+        return Some((colon, true, rest));
+    }
+    if scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    let rest = skip_shown(rest, &['\t', '\n']).strip_prefix('/')?;
+    let rest = skip_shown(rest, &['\t', '\n']).strip_prefix('/')?;
+    Some((colon, false, rest))
+}
+
+/// The mark for a masked userinfo, then `text` from after its `@`, without
+/// the host there if `hide` is set. `next` is the text after `text`.
+fn marked(hide: bool, text: &str, next: &str) -> String {
+    match hide {
+        true => format!("***{}", without_host(text, next)),
+        false => format!("***@{text}"),
+    }
+}
+
+/// `text`, from after a userinfo's `@`, without its host and port. A quote,
+/// whitespace or what splits a word in a shell ends them, as a command may
+/// follow. That is so in an escape sequence too, but for a colour code, as many
+/// a host has one.
+///
+/// Another mask may read the result, so all that one reads of what stands
+/// before a URL's userinfo stays: every dropped character, each `://`,
+/// whichever of its characters are dropped, and a special scheme before one,
+/// also one that ends in `next`, the text after `text`: without its `https`, the
+/// `/` in `https:///user:pass@host` would end the authority. To take linear
+/// time, `next` is read up to its second `://` only, so with two dropped ones
+/// right after it such a name stays: a `:///user:pass@host` may still follow.
+/// So it does before a dropped `:///` or `://\`, and with a dropped `://`, an `@`
+/// and another `://` after it: a mask up to an `@` can take the start or the end
+/// of the escape sequence, and join the name to what is masked by it.
+fn without_host(text: &str, next: &str) -> String {
+    // Up to where a second `://` ends, whatever stands between its characters.
+    let read = "://://".chars().fold(0, |at, c| {
+        at + next[at..].find(c).map_or(next.len() - at, |i| i + 1)
+    });
+    #[cfg(test)]
+    steps::add(read);
+    let s = &format!("{text}{}", &next[..read]);
+    let mut host: Vec<usize> = Vec::new();
+    // Each `:` and `\` shown after it, of the host only if more of it follows.
+    let mut open = Vec::new();
+    // How much of a `://` was just read.
+    let mut separator = 0;
+    // The scheme before the `:` shown last, and the one before what is dropped,
+    // while nothing else is shown past them: a later `//` or `://` may belong
+    // to it.
+    let (mut before_colon, mut before_dropped) = (None, None);
+    // The latter at the last `://`, and at the last one with an `@` after it: the
+    // mask up to that may take what ends the sequence.
+    let (mut joined, mut masked) = (None, None);
+    let mut scheme = SchemeEnd::default();
+    let (mut end, mut sequence, mut colour_end) = (text.len(), Sequence::None, 0);
+    for (at, c, shown) in shown_chars(s) {
+        // A character that breaks off a sequence is shown, and still ends it. One
+        // past an `ESC` starts one, where that is read in another sequence.
+        let of_sequence = !matches!(sequence, Sequence::None) || s[..at].ends_with('\u{1b}');
+        (sequence, _) = sequence.read(c);
+        separator = match c {
+            ':' if shown || separator != 2 => 1,
+            '/' if separator > 0 => separator + 1,
+            _ if shown => 0,
+            _ => separator,
+        };
+        if c == '\u{1b}' {
+            colour_end = at + colour_code_len(&s[at..]);
+        }
+        let splits = c.is_whitespace() || "\0\"'`;&|<>()".contains(c);
+        if (splits && (shown || at >= colour_end)) || (shown && "/?#@,*".contains(c)) {
+            end = at;
+        }
+        let ends = |any| scheme.start_of(is_special, any).map(|start| (start, at));
+        if c == '@' {
+            masked = joined;
+        } else if matches!(c, '/' | '\\') && s[..at].ends_with("://") {
+            // The lead of a userinfo that only the scheme shown before gives it.
+            keep(&mut host, before_dropped);
+        }
+        match c {
+            ':' if shown => {
+                // Also within a word, which a later mask may read otherwise.
+                let any = s[at..].starts_with("://");
+                before_colon = ends(any).or(before_dropped);
+            }
+            // One right after what is dropped belongs to the scheme before that.
+            ':' if scheme.readings[0].is_empty() => before_colon = before_colon.or(before_dropped),
+            '/' | '\\' | '\t' | '\n' if shown => before_dropped = None,
+            _ if shown => (before_colon, before_dropped) = (None, None),
+            _ => before_dropped = before_dropped.or_else(|| ends(false)),
+        }
+        scheme.read(at, c, shown);
+        if separator == 3 && c == '/' {
+            keep(&mut host, before_colon);
+            keep(&mut host, masked);
+            open.clear();
+            joined = before_dropped;
+        } else if shown && at < end {
+            if matches!(c, ':' | '\\') {
+                open.extend((!of_sequence).then_some(at));
+            } else {
+                host.append(&mut open);
+                host.extend((!of_sequence).then_some(at));
+            }
+        }
+    }
+    if read < next.len() {
+        keep(&mut host, before_dropped);
+        keep(&mut host, masked);
+    }
+    let (mut out, mut from) = (String::with_capacity(text.len()), 0);
+    for at in host {
+        out.push_str(&text[from..at]);
+        from = at + text[at..].chars().next().map_or(0, char::len_utf8);
+    }
+    out + &text[from..]
+}
+
+/// Takes the indices of the scheme that stands at `scheme` out of the sorted
+/// `host`.
+fn keep(host: &mut Vec<usize>, scheme: Option<(usize, usize)>) {
+    if let Some((start, end)) = scheme {
+        let [start, end] = [start, end].map(|to| host.partition_point(|&at| at < to));
+        host.drain(start..end);
+    }
+}
+
+/// Where the `m` of the colour code at the start of `s` is, or 0. One with no
+/// number last is none: a shell runs what the `m` starts, as in `<ESC>[;mkfs`.
+fn colour_code_len(s: &str) -> usize {
+    let is_parameter = |c: char| c.is_ascii_digit() || matches!(c, ';' | ':');
+    let end = s.strip_prefix("\u{1b}[").map_or(0, |rest| {
+        s.len() - rest.trim_start_matches(is_parameter).len()
+    });
+    #[cfg(test)]
+    steps::add(end);
+    let is_colour = s[..end].ends_with(|c: char| c.is_ascii_digit()) && s[end..].starts_with('m');
+    if is_colour { end } else { 0 }
+}
+
+/// Whether `rest`, the text a parser reads an authority from, starts with a
+/// plain host and at most a numeric port.
+fn is_host_and_port(rest: &str) -> bool {
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or(rest);
+    let (host, port) = authority.split_once(':').unwrap_or((authority, ""));
+    let is_plain = |c: char| c.is_alphanumeric() || matches!(c, '-' | '.' | '_');
+    let is_port = port.is_empty() || (port.parse::<u16>().is_ok() && !port.starts_with('+'));
+    !host.is_empty() && host.chars().all(is_plain) && is_port
 }
 
 /// `s` from its first character [`sanitize_external`] keeps that is not in
@@ -388,8 +594,9 @@ fn rest_after_at(s: &str) -> Option<&str> {
 ///
 /// For free-form text — a shell command line, command output, an error message
 /// — that may carry any number of URLs. Everything outside the masked
-/// userinfo, quoting and punctuation included, is returned byte for byte. It
-/// filters nothing, so use [`sanitize_text`] for text to show on a terminal.
+/// userinfo, and the host that [`mask_userinfo`] hides with it, is returned
+/// byte for byte, quoting and punctuation included. It filters nothing, so use
+/// [`sanitize_text`] for text to show on a terminal.
 ///
 /// Past the `/` and `\` a URL parser may skip after `://`, the authority ends
 /// at whitespace or a NUL, whether [`sanitize_external`] drops it or not, at
@@ -415,6 +622,8 @@ fn mask_urls_in_text(text: &str, mut lead_to: usize) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     let mut end_to = 0;
+    // Where in `out` a host to hide starts that `rest` may go on.
+    let mut hidden = None;
     let (mut chars, mut scheme) = (shown_chars(text).peekable(), SchemeEnd::default());
     while let Some(sep) = separator(rest) {
         let word_start = scheme_start_of(rest, sep);
@@ -429,17 +638,21 @@ fn mask_urls_in_text(text: &str, mut lead_to: usize) -> String {
         end_to = end_to.max(start + ahead.read.get());
         let mut end = authority_start + len;
         let sep_at = start - "://".len();
-        while let Some((_, c, shown)) = chars.next_if(|&(at, ..)| at < sep_at) {
-            scheme.read(c, shown);
+        while let Some((at, c, shown)) = chars.next_if(|&(at, ..)| at < sep_at) {
+            scheme.read(at, c, shown);
         }
         let mask_to = |end: usize| {
-            let masked = mask_userinfo(&rest[word_start..end]);
+            let (word, next) = (&rest[word_start..end], &rest[end..]);
             // A dropped character may end the word before the scheme, or be of it.
-            if masked == rest[word_start..end] && scheme.is_special() {
-                let special = mask_userinfo(&format!("https{}", &rest[sep..end]));
-                return (sep, special["https".len()..].to_owned());
+            let mut masked = mask_userinfo_by(word, next, shown_delimiter);
+            let mut start = word_start;
+            if masked == word && scheme.start(is_special_scheme).is_some() {
+                let url = format!("https{}", &rest[sep..end]);
+                masked = mask_userinfo_by(&url, next, shown_delimiter);
+                masked.drain(.."https".len());
+                start = sep;
             }
-            (word_start, masked)
+            (start, masked)
         };
         let (mut scheme_start, mut masked) = mask_to(end);
         if let Some((cut, at_shown)) = cut
@@ -448,16 +661,34 @@ fn mask_urls_in_text(text: &str, mut lead_to: usize) -> String {
             end = authority_start + cut;
             (scheme_start, masked) = mask_to(end);
         }
-        out.push_str(&rest[..scheme_start]);
+        // The next URL may start within the host, its scheme part of that.
+        let hides_next = rest[..end].contains('@')
+            && masked
+                .split_once("***")
+                .is_some_and(|(_, after)| !after.starts_with('@') && !after.contains("***"));
         if authority[..lead].contains("://") {
-            out.push_str(&mask_urls_in_text(&masked, masked.len()));
-        } else {
-            out.push_str(&masked);
+            masked = mask_urls_in_text(&masked, masked.len());
+        }
+        out.push_str(&rest[..scheme_start]);
+        out.push_str(&masked);
+        if hides_next {
+            hide_host(&mut out, hidden, &rest[end..]);
+            hidden = Some(out.rfind("***").map_or(out.len(), |mark| mark + 3));
         }
         rest = &rest[end..];
     }
     out.push_str(rest);
+    hide_host(&mut out, hidden, "");
     out
+}
+
+/// Takes the host that starts at `from`, if any, out of `out`, the text before
+/// `next`.
+fn hide_host(out: &mut String, from: Option<usize>, next: &str) {
+    if let Some(from) = from {
+        let text = out.split_off(from);
+        out.push_str(&without_host(&text, next));
+    }
 }
 
 /// Free `text` for display: what [`sanitize_external`] drops is dropped and
@@ -465,12 +696,17 @@ fn mask_urls_in_text(text: &str, mut lead_to: usize) -> String {
 ///
 /// With nothing to drop this is [`sanitize_urls_in_text`]. Otherwise a span
 /// starts after every `://` outside an open span, whether its three characters
-/// are shown or dropped, as long as nothing shown stands between them. It runs to the
-/// first character that is shown and ends an authority (whitespace or
-/// `/ ? #`), but for a `/` while all it shows after a special scheme's `://`
-/// is `/` and `\`; the scheme is the one shown, or its end after a dropped
+/// are shown or dropped, as long as nothing shown stands between them. It runs
+/// to the first character that is shown and ends an authority (whitespace or
+/// `/ ? #`), but for a `/` while all it shows after a special scheme's `://` is
+/// `/` and `\`; the scheme is the one shown, or its end after a dropped
 /// character. Where a span holds an `@`, shown or dropped, `***@` stands for
-/// the span up to its last `@`.
+/// the span up to its last `@`, or `***` for the host after it too where
+/// [`mask_userinfo`] hides that. A `***` such a mask left counts as an `@`, and
+/// one that starts a span and has no `@` right after it as a `\` too, if
+/// whitespace or `/ ? #` that is not shown stands before the last `@`. The host
+/// is read as shown, so a command joined to it past a dropped separator goes
+/// with it.
 #[must_use]
 pub fn sanitize_text(text: &str) -> String {
     if kept_chars(text).map(|(_, c)| c.len_utf8()).sum::<usize>() == text.len() {
@@ -483,8 +719,9 @@ pub fn sanitize_text(text: &str) -> String {
 /// masked, and what that function drops is kept outside them.
 ///
 /// A span can hold commands, so `<words redacted: N>@` stands for it, with the
-/// number of words removed. Only a `***` that was there before stays as it is:
-/// mask plain URLs first where those are to read `***@`.
+/// number of words removed, without the `@` where the host after it goes too.
+/// Only a `***` that was there before stays as it is: mask plain URLs first
+/// where those are to read `***@`.
 ///
 /// As in [`sanitize_urls_in_text`], a `"` closing a JSON string ends a span,
 /// but not where a dropped character breaks the `://`, or whitespace or
@@ -513,11 +750,16 @@ struct Span {
     lead: bool,
     /// Where the first dropped whitespace or `/ ? #` is.
     dropped_delimiter: Option<usize>,
+    /// Whether a parser ends the authority at a `\`, and where the first is.
+    special: bool,
+    backslash: Option<usize>,
 }
 
 impl Span {
-    /// Writes `stand_in` once, for all up to the last `@` that counts.
-    fn close(self, text: &str, out: &mut String, stand_in: &impl Fn(&str) -> String) {
+    /// Writes `stand_in` once, for all up to the last `@` that counts, and for
+    /// the host after it where a parser ends the authority at a `\` before it.
+    /// The span ends at index `to` of `text`.
+    fn close(self, text: &str, to: usize, out: &mut String, stand_in: &impl Fn(&str) -> String) {
         let (from, start) = self.start;
         let hidden = |at: usize| {
             !text[..from].ends_with("://") || self.dropped_delimiter.is_some_and(|i| i < at)
@@ -529,7 +771,20 @@ impl Span {
             last = json_at;
         }
         if let Some((at, end)) = last {
-            out.replace_range(start..end, &stand_in(&text[from..at]));
+            let mut tail = out.split_off(end);
+            // A mask that hid the host there took the `\` too. It wrote no `@`,
+            // and read up to a `/`, `?`, `#` or whitespace.
+            let hid = self.dropped_delimiter.is_some_and(|i| i < at)
+                && matches!(text[from..].strip_prefix("***"), Some(rest) if !rest.starts_with('@'));
+            if self.special
+                && (hid || self.backslash.is_some_and(|i| i < at))
+                && let Some(host) = tail.strip_prefix('@')
+            {
+                tail = without_host(host, &text[to..]);
+            }
+            out.truncate(start);
+            out.push_str(&stand_in(&text[from..at]));
+            out.push_str(&tail);
         }
     }
 }
@@ -543,14 +798,14 @@ fn mask_spans(text: &str, keep_dropped: bool, stand_in: impl Fn(&str) -> String)
     // Whether a `:`, and a `:/`, was just read, dropped characters aside.
     let (mut colon, mut slash) = (false, false);
     // Whether a special scheme's `:` is shown last but for `/`, `\`, tab and
-    // newlines.
-    let (mut scheme, mut special) = (SchemeEnd::default(), false);
+    // newlines, and the same with `file` as one.
+    let (mut scheme, mut special, mut or_file) = (SchemeEnd::default(), false, false);
     for (at, c) in text.char_indices() {
         let shown = kept.next_if(|&(k, _)| k == at).is_some();
         if let Some(open) =
             span.take_if(|open| shown && ends_authority(c) && !(open.lead && c == '/'))
         {
-            open.close(text, &mut out, &stand_in);
+            open.close(text, at, &mut out, &stand_in);
         }
         if let Some(open) = &mut span {
             if c == '@' {
@@ -566,20 +821,33 @@ fn mask_spans(text: &str, keep_dropped: bool, stand_in: impl Fn(&str) -> String)
                 }
                 open.quote = c == '"';
             }
+            if c == '\\' && !open.lead {
+                open.backslash.get_or_insert(at);
+            }
         }
         // The `@` of a span stays, also where it is dropped.
         if shown || keep_dropped || (c == '@' && span.is_some()) {
             out.push(c);
         }
+        // Another mask may have taken the `@` after it, with a hidden host.
+        if c == '*'
+            && let Some(open) = &mut span
+            && text[..=at].ends_with("***")
+        {
+            open.last_at = Some((at + 1, out.len()));
+        }
         let starts = slash && c == '/';
         if shown {
-            special = match c {
-                ':' => scheme.is_special(),
-                '/' | '\\' | '\t' | '\n' => special,
-                _ => false,
+            (special, or_file) = match c {
+                ':' => (
+                    scheme.start(is_special_scheme).is_some(),
+                    scheme.start(is_special).is_some(),
+                ),
+                '/' | '\\' | '\t' | '\n' => (special, or_file),
+                _ => (false, false),
             };
         }
-        scheme.read(c, shown);
+        scheme.read(at, c, shown);
         (colon, slash) = (
             c == ':' || (!shown && colon),
             (colon && c == '/') || (!shown && slash),
@@ -592,11 +860,18 @@ fn mask_spans(text: &str, keep_dropped: bool, stand_in: impl Fn(&str) -> String)
                 quote: false,
                 lead: special,
                 dropped_delimiter: None,
+                // Read past dropped characters, or where its `:` is dropped
+                // too, from the bytes.
+                special: or_file
+                    || text[..=at].strip_suffix("://").is_some_and(|s| {
+                        is_special(&s[s.trim_end_matches(is_scheme_char).len()..])
+                    }),
+                backslash: None,
             });
         }
     }
     if let Some(open) = span {
-        open.close(text, &mut out, &stand_in);
+        open.close(text, text.len(), &mut out, &stand_in);
     }
     out
 }
@@ -622,9 +897,9 @@ fn scheme_start_of(text: &str, sep: usize) -> usize {
 #[derive(Default)]
 struct SchemeEnd {
     /// The last five characters at most, as no special scheme is longer, each
-    /// with whether a scheme may start there: at the start of the word or
-    /// after a dropped character.
-    readings: [Vec<(char, bool)>; 2],
+    /// with its index and whether a scheme may start there: at the start of the
+    /// word or after a dropped character.
+    readings: [Vec<(usize, char, bool)>; 2],
     /// Read anew from each `ESC`: [`sanitize_external`] keeps what follows one
     /// that ends a control string, which can be a sequence of its own.
     sequence: Sequence,
@@ -632,7 +907,14 @@ struct SchemeEnd {
 }
 
 impl SchemeEnd {
-    fn read(&mut self, c: char, shown: bool) {
+    /// The end of `text`.
+    fn of(text: &str) -> Self {
+        let mut end = Self::default();
+        shown_chars(text).for_each(|(at, c, shown)| end.read(at, c, shown));
+        end
+    }
+
+    fn read(&mut self, at: usize, c: char, shown: bool) {
         if c == '\u{1b}' {
             self.sequence = Sequence::None;
         }
@@ -645,7 +927,7 @@ impl SchemeEnd {
                 if end.len() == 5 {
                     end.remove(0);
                 }
-                end.push((c, starts));
+                end.push((at, c, starts));
             } else if reads {
                 end.clear();
             }
@@ -653,12 +935,18 @@ impl SchemeEnd {
         self.after_dropped = dropped;
     }
 
-    /// Whether a scheme that [`is_special_scheme`] ends here.
-    fn is_special(&self) -> bool {
-        self.readings.iter().any(|end| {
-            (0..end.len()).any(|i| {
-                let scheme = || end[i..].iter().map(|&(c, _)| c).collect::<String>();
-                end[i].1 && is_special_scheme(&scheme())
+    /// Where the scheme that ends here and for which `special` holds starts.
+    fn start(&self, special: fn(&str) -> bool) -> Option<usize> {
+        self.start_of(special, false)
+    }
+
+    /// [`SchemeEnd::start`], or with `any` also within a word. The one as given
+    /// goes first: it starts no earlier than the one as shown.
+    fn start_of(&self, special: fn(&str) -> bool, any: bool) -> Option<usize> {
+        self.readings.iter().find_map(|end| {
+            (0..end.len()).find_map(|i| {
+                let scheme = || end[i..].iter().map(|&(_, c, _)| c).collect::<String>();
+                ((any || end[i].2) && special(&scheme())).then_some(end[i].0)
             })
         })
     }
@@ -1270,6 +1558,837 @@ mod tests {
         }
     }
 
+    /// Checks what each masker of text makes of `url` in a command line:
+    /// `want`, and `<words redacted: 1>` for `***` in a record.
+    fn assert_text_maskers(url: &str, want: &str) {
+        let (text, want) = (format!("curl {url} -o f"), format!("curl {want} -o f"));
+        assert_eq!(sanitize_urls_in_text(&text), want, "{text:?}");
+        assert_eq!(sanitize_text(&text), want, "{text:?}");
+        assert_eq!(sanitize_text(&format!("\u{7}{text}")), want, "{text:?}");
+        assert_eq!(
+            mask_urls_in_record(&text),
+            want.replace("***", "<words redacted: 1>"),
+            "{text:?}"
+        );
+    }
+
+    /// A parser ends a special scheme's authority at a `\` and a shell may
+    /// unquote it, so neither the text before the `@` nor the host after it
+    /// is shown. A `\` that a parser skips or reads as userinfo hides no host.
+    #[test]
+    fn maskers_show_no_host_past_a_backslash() {
+        for (url, want) in [
+            ("https://attacker.example\\x@good.example", "https://***"),
+            (
+                "https://attacker.example\\x@good.example/p?q",
+                "https://***/p?q",
+            ),
+            ("https:///attacker.example\\x@good.example", "https://***"),
+            ("FILE://attacker.example\\x@good.example/p", "FILE://***/p"),
+            (
+                "URL=wss://attacker.example\\x@good.example",
+                "URL=wss://***",
+            ),
+            ("https://\\/user:password@host/p", "https://***@host/p"),
+            ("https://user:password@host\\p", "https://***@host\\p"),
+            (
+                "ssh://domain\\user@host.example/p",
+                "ssh://***@host.example/p",
+            ),
+        ] {
+            assert_eq!(mask_userinfo(url), want, "{url:?}");
+            assert_text_maskers(url, want);
+        }
+        assert_eq!(
+            mask_userinfo("https:a\\b@good.example/?r=x://user:password@host"),
+            "https:***/?r=x://***@host"
+        );
+        assert_eq!(
+            mask_userinfo("foo:/\t/domain\\user@host/?r=x://y"),
+            "foo:***@host/?r=x://y"
+        );
+        // The target of a hyperlink, all of it dropped.
+        for scheme in ["https", "file"] {
+            assert_eq!(
+                mask_urls_in_record(&format!(
+                    "\x1b]8;;{scheme}://attacker.example\\x@good.example\u{7} t"
+                )),
+                format!("\x1b]8;;{scheme}://<words redacted: 1>\u{7} t")
+            );
+        }
+    }
+
+    /// Only the host goes with the userinfo: a quote or a command after it in
+    /// the same word stays in the record.
+    #[test]
+    fn maskers_keep_what_follows_a_hidden_host() {
+        for (url, want) in [
+            ("'https://a\\b@good.example:80'", "'https://***'"),
+            ("https://a\\b@good.example;reboot", "https://***;reboot"),
+            ("https://a\\b@good.example?q", "https://***?q"),
+            ("https://a\\b@good.example#f", "https://***#f"),
+            ("https://a\\b@good.example,x", "https://***,x"),
+            ("https://a\\b@[::1]\u{200b}", "https://***\u{200b}"),
+        ] {
+            assert_eq!(mask_userinfo(url), want, "{url:?}");
+            assert_eq!(sanitize_urls_in_text(url), want, "{url:?}");
+            assert_eq!(
+                mask_urls_in_record(url),
+                want.replace("***", "<words redacted: 1>"),
+                "{url:?}"
+            );
+        }
+        assert_eq!(
+            mask_userinfo("https:a\\b@good.example;reboot"),
+            "https:***;reboot"
+        );
+        assert_eq!(mask_userinfo("file:a\\b@good.example;reboot"), "***;reboot");
+    }
+
+    /// Hiding the host stops at a JSON string's close, also in JSON that is a
+    /// string itself.
+    #[test]
+    fn maskers_keep_a_json_record_past_a_hidden_host() {
+        for (text, want) in [
+            (
+                "{\"u\":\"https://attacker.example\\x@good.example\",\"e\":\"a@b\"}",
+                "{\"u\":\"https://***\",\"e\":\"a@b\"}",
+            ),
+            (
+                "{\\\"u\\\":\\\"https://a\\\\b@good.example\\\",\\\"e\\\":1}",
+                "{\\\"u\\\":\\\"https://***\\\",\\\"e\\\":1}",
+            ),
+        ] {
+            assert_eq!(sanitize_urls_in_text(text), want, "{text:?}");
+            assert_eq!(
+                mask_urls_in_record(text),
+                want.replace("***", "<words redacted: 1>"),
+                "{text:?}"
+            );
+        }
+    }
+
+    /// The host goes whole, whatever a shell or a parser takes in one, and what
+    /// a terminal hides in it stays.
+    #[test]
+    fn maskers_hide_all_of_a_host() {
+        for host in [
+            "$HOST.example",
+            "${HOST}.example",
+            "go_o-d%41+x.example:80",
+            "good\u{3002}example",
+            "\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}.example",
+            "good\\.example",
+            "good.ws",
+            "ftp",
+        ] {
+            assert_text_maskers(&format!("https://a\\b@{host}/p"), "https://***/p");
+            assert_eq!(
+                mask_userinfo(&format!("https:a\\b@{host}/p")),
+                "https:***/p"
+            );
+        }
+        for (url, want) in [
+            (
+                "https://a\\b@\u{1b}[31mgood.example\u{1b}[0m/p",
+                "https://***\u{1b}[31m\u{1b}[0m/p",
+            ),
+            (
+                "https://a\\b@go\u{1b}]8:x://y\u{7}od.example/p",
+                "https://***\u{1b}]8:x://y\u{7}/p",
+            ),
+            // A `://` stays with a special scheme before it, however broken.
+            (
+                "https://a\\b@go:\u{1b}]//t\u{7}od.example/p",
+                "https://***:\u{1b}]//t\u{7}/p",
+            ),
+            (
+                "https://a\\b@https:\u{1b}]//t\u{7}od.example/p",
+                "https://***https:\u{1b}]//t\u{7}/p",
+            ),
+            // The `]` ends the sequence before it.
+            (
+                "https://a\\b@go\u{1b}]t\u{1b}]od.example/p",
+                "https://***\u{1b}]t\u{1b}]/p",
+            ),
+            // The `é` breaks off the one before it.
+            (
+                "https://a\\b@go\u{1b}[\u{e9}od.example/p",
+                "https://***\u{1b}[\u{e9}/p",
+            ),
+            // A `$(` may hold a command.
+            ("https://a\\b@$(reboot)", "https://***(reboot)"),
+        ] {
+            assert_eq!(mask_userinfo(url), want, "{url:?}");
+            assert_eq!(sanitize_urls_in_text(url), want, "{url:?}");
+            assert_eq!(
+                mask_urls_in_record(url),
+                want.replace("***", "<words redacted: 1>"),
+                "{url:?}"
+            );
+        }
+    }
+
+    /// A shell splits inside an escape sequence too, so what may be a command
+    /// there or after it stays. A colour code ends no host.
+    #[test]
+    fn a_hidden_host_ends_where_a_shell_splits_an_escape_sequence() {
+        let mut kept: Vec<String> = ";&|<>()`'\" "
+            .chars()
+            .map(|c| format!("\u{1b}]{c}x\u{7}reboot"))
+            .collect();
+        kept.extend(
+            [
+                "\u{1b};reboot",
+                "\u{1b}[;\\reboot now",
+                "\u{1b}&systemctl${IFS}stop${IFS}sshd",
+                // A shell reads `mkfs` here, or a sequence is open before it.
+                "\u{1b}[;mkfs.ext4 /dev/vdb",
+                "\u{1b}[0;mkfs.ext4 /dev/vdb",
+                "\u{1b}]x\u{1b}[;31mreboot",
+                "\u{1b}[1;31 mreboot",
+                "\u{1b}[1;31Kreboot",
+                "\u{1b}]8;;x://y\u{7}od.example/p",
+            ]
+            .map(str::to_owned),
+        );
+        for (host, kept) in kept.iter().map(|kept| ("h", kept.as_str())).chain([
+            ("\u{1b}[1;31mgood.example", "/p"),
+            ("\u{1b}[;4:3;31mgood.example", ";reboot"),
+        ]) {
+            let url = format!("curl https://a\\b@{host}{kept}");
+            let hidden = host.replace("good.example", "").replace('h', "");
+            let want = format!("curl https://***{hidden}{kept}");
+            assert_eq!(mask_userinfo(&url), want);
+            assert_eq!(sanitize_urls_in_text(&url), want);
+            assert_eq!(
+                mask_urls_in_record(&url),
+                want.replace("***", "<words redacted: 1>")
+            );
+        }
+        assert_eq!(
+            mask_urls_in_record(
+                "curl https:\u{200b}//a\\b@h\u{1b}]; systemctl stop sshd; \u{1b}\\reboot"
+            ),
+            "curl https:\u{200b}//<words redacted: 1>\u{1b}]; systemctl stop sshd; \u{1b}\\reboot"
+        );
+    }
+
+    /// The character that ends a span and the one after it stay, also where an
+    /// `ESC` before them would take them with it.
+    #[test]
+    fn a_record_keeps_what_ends_a_span_past_a_hidden_host() {
+        for kept in ["\u{200b}\u{1b}?\u{e9}", "\u{1b}?\u{e9}", "\u{1b}?q"] {
+            assert_eq!(
+                mask_urls_in_record(&format!("https:\u{200b}//a\\b\u{1b}]@h{kept}")),
+                format!("https:\u{200b}//<words redacted: 1>{kept}")
+            );
+        }
+    }
+
+    /// A line and an entry of a NUL-separated list end at a character that is
+    /// dropped too.
+    #[test]
+    fn a_hidden_host_ends_at_a_nul_and_a_dropped_line_break() {
+        for end in ["\0", "\r", "\u{b}", "\u{85}"] {
+            let url = format!("https://a\\b@good.example{end}reboot");
+            let want = format!("https://***{end}reboot");
+            assert_eq!(mask_userinfo(&url), want);
+            assert_eq!(sanitize_urls_in_text(&url), want);
+            assert_eq!(
+                mask_urls_in_record(&url),
+                want.replace("***", "<words redacted: 1>")
+            );
+        }
+    }
+
+    /// Where the hidden host runs into the next URL, that one's `://` and a
+    /// special scheme stay, so its password is masked by the same mask or a
+    /// later one.
+    #[test]
+    fn maskers_mask_a_url_glued_to_a_hidden_host() {
+        for (url, want) in [
+            ("https://a\\b@h://u:PW@x", "https://***://***@x"),
+            ("https:///a\\b@h://u:PW@x", "https://***://***@x"),
+            (
+                "https://a\\b@https:///u:PW@x/p",
+                "https://***https://***@x/p",
+            ),
+        ] {
+            assert_eq!(mask_userinfo(url), want, "{url:?}");
+            assert_eq!(mask_userinfo_as_given(url, ""), want, "{url:?}");
+            assert_eq!(sanitize_urls_in_text(url), want, "{url:?}");
+            assert_eq!(
+                mask_urls_in_record(url),
+                want.replace("***", "<words redacted: 1>"),
+                "{url:?}"
+            );
+        }
+        let url = "https://D\\u:pw@mirror:https://u:PW@x/p";
+        for mask in [mask_userinfo, sanitize_urls_in_text] {
+            assert_eq!(mask(url), "https://***https://***@x/p");
+        }
+        assert_text_maskers(
+            "https://a\\b@good.examplehttps://u:PW@x/p",
+            "https://***https://***@x/p",
+        );
+        for (text, want) in [
+            (
+                "https://a\\b@good.example\u{7}https:///u:PW@x/p",
+                "https://***\u{7}https://***@x/p",
+            ),
+            (
+                "file://a\\b@good.example://c\\d@h://u:PW@x/p",
+                "file://***://***@h://***@x/p",
+            ),
+        ] {
+            assert_eq!(sanitize_urls_in_text(text), want, "{text:?}");
+        }
+        for (url, want) in [
+            ("https:a\\b@h://u:PW@x", "https:***://***@x"),
+            (
+                "https:a\\b@h:/\t/u:PW@x/?r=x://y",
+                "https:***:***@x/?r=x://y",
+            ),
+        ] {
+            assert_eq!(mask_userinfo(url), want, "{url:?}");
+        }
+        // A password only the second mask finds.
+        for url in [
+            "https:https://\u{1b}]@@\\wsBADu:PW@https://u:PW@",
+            "https://a\\b@https:\u{200b}///u:PW@x",
+            "https://a\\b@x\u{1b}[https:///u:PW@x",
+            "https://a\\b@https\u{1b}]/\u{7}:///u:PW@x",
+            "https:a\\b@h\u{1b}]https://\u{1b}]/\u{7}ost;u:PW@x",
+            "https://a\\b@h:\u{1b}]//u:PW@x\u{7}ost",
+            "https://a\\b@https:\u{1b}]//\u{7}/u:PW@x",
+            "https://a\\b@\u{1b}['https:////\0httpsu:PW@x",
+            "\u{1b}]https://a\\b@h\u{1b}\u{1b}]\u{200b}?u:PW@x",
+            "\u{1b}]https://a\\b@h\u{1b}\u{1b}\\\u{1b}\u{1b}]\u{1b}]/u:PW@x",
+        ] {
+            for first in [
+                |url: &str| mask_userinfo_as_given(url, ""),
+                sanitize_urls_in_text,
+            ] {
+                for second in [sanitize_urls_in_text, sanitize_text, mask_urls_in_record] {
+                    let (before, masked) = (second(url), second(&first(url)));
+                    assert!(
+                        !masked.contains("PW") || before.contains("PW"),
+                        "{url:?} {masked:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A host named like a special scheme goes as any other where no `://`
+    /// follows it, whatever is dropped after it or stands before it.
+    #[test]
+    fn maskers_hide_a_host_named_like_a_scheme() {
+        for name in ["http", "https", "ws", "wss", "ftp", "file", "FTP"] {
+            for (host, left) in [
+                ("", ""),
+                ("\u{7}", "\u{7}"),
+                (":", ":"),
+                (":/p", ":/p"),
+                (":x/://y", "/://y"),
+                ("/://y", "/://y"),
+                ("\u{7}/://y", "\u{7}/://y"),
+                ("\u{7}\\://y", "\u{7}\\://y"),
+                (" x://y", " x://y"),
+                (":/\u{200b}x://y", ":/\u{200b}x://y"),
+                // A `://` of another scheme, which nothing joins to the name.
+                ("\u{1b}]ws://x", "\u{1b}]ws://x"),
+                ("\u{1b}]x://y", "\u{1b}]x://y"),
+                ("\u{1b}]8;;https://t\u{7}", "\u{1b}]8;;https://t\u{7}"),
+                (
+                    "\u{1b}]8;;https://t\u{7} https://ok",
+                    "\u{1b}]8;;https://t\u{7} https://ok",
+                ),
+                (
+                    "\u{1b}]8:https://t/p\u{7}.example/p",
+                    "\u{1b}]8:https://t/p\u{7}/p",
+                ),
+                (":x\u{1b}]://", "\u{1b}]://"),
+                (":x//y", "//y"),
+                (":/:/p", ":/:/p"),
+                ("::///p", "::///p"),
+                (":\\//x", ":\\//x"),
+                (":\\///x", ":\\///x"),
+            ] {
+                for before in ["", "good\u{200b}", "good\u{1b}]x\u{7}"] {
+                    let url = format!("https://a\\b@{before}{name}{host}");
+                    let want = format!("https://***{}{left}", before.replace("good", ""));
+                    assert_eq!(mask_userinfo(&url), want, "{url:?}");
+                    assert_eq!(mask_userinfo_as_given(&url, ""), want, "{url:?}");
+                    assert_eq!(sanitize_urls_in_text(&url), want, "{url:?}");
+                    assert_eq!(
+                        mask_urls_in_record(&url),
+                        want.replace("***", "<words redacted: 1>"),
+                        "{url:?}"
+                    );
+                    assert_eq!(
+                        sanitize_text(&url),
+                        sanitize_external(&want, None),
+                        "{url:?}"
+                    );
+                }
+            }
+            assert_eq!(mask_userinfo(&format!("https:a\\b@{name}")), "https:***");
+        }
+        for (host, left) in [
+            // Read as given, the second `w` starts the scheme.
+            ("w\u{1b}ws://x", "\u{1b}ws://x"),
+            // The end of a word is a scheme before a whole `://` only.
+            ("evilws:\u{200b}//x", ":\u{200b}//x"),
+            ("evilws\u{1b}]://x", "\u{1b}]://x"),
+            ("ws\u{1b}]x://y://z", "\u{1b}]x://y://z"),
+        ] {
+            assert_eq!(
+                mask_userinfo(&format!("https://a\\b@{host}")),
+                format!("https://***{left}")
+            );
+        }
+    }
+
+    /// Such a name goes before a userinfo that is masked already.
+    #[test]
+    fn mask_userinfo_hides_a_host_named_like_a_scheme_before_a_mask() {
+        for url in [
+            "https:a\\b@https:/\t/u:PW@x/?r=x://y",
+            "https:a\\b@https:/\u{200b}/u:PW@x/?r=x://y",
+        ] {
+            assert_eq!(mask_userinfo(url), "https:***:***@x/?r=x://y");
+        }
+        // The text that follows is past the second mark, not the first.
+        assert_eq!(
+            mask_userinfo_as_given("ws:a\\@http:/@://", "\u{1b}]://"),
+            "ws:***:***@://"
+        );
+    }
+
+    /// A mask before this one took the `\` with a hidden host, so its `***`
+    /// stands for one, but not where another URL's `***` may have been sent.
+    #[test]
+    fn maskers_hide_a_host_past_a_mask_that_hid_one() {
+        for (text, want) in [
+            (
+                "https://***\u{1b}]//u:PW@good\u{7}/p",
+                "https://<words redacted: 1>\u{7}/p",
+            ),
+            (
+                "https://***\u{1b}]0;t u:PW@good\u{7};reboot",
+                "https://<words redacted: 2>\u{7};reboot",
+            ),
+            (
+                "https://***@h\u{1b}]//u:PW@good\u{7}/p",
+                "https://<words redacted: 1>@good\u{7}/p",
+            ),
+            (
+                "https://***:***@good\u{1b}]0;a b\u{7}/p",
+                "https://<words redacted: 1>@good\u{1b}]0;a b\u{7}/p",
+            ),
+            (
+                "https://u:***\u{1b}]0;a b\u{7}@good/p",
+                "https://<words redacted: 2>@good/p",
+            ),
+            (
+                "ssh://***\u{1b}]//u:PW@good\u{7}/p",
+                "ssh://<words redacted: 1>@good\u{7}/p",
+            ),
+            ("https://***@good/p", "https://***@good/p"),
+        ] {
+            assert_eq!(mask_urls_in_record(text), want, "{text:?}");
+        }
+    }
+
+    /// Such a name stays before a `://`, also a broken one and one past what is
+    /// dropped: without it, a second mask ends the authority at the `/` before
+    /// the password.
+    #[test]
+    fn maskers_keep_the_scheme_a_second_mask_needs() {
+        let one: fn(&str) -> String = str::to_owned;
+        for (first, second, url, want) in [
+            (
+                sanitize_urls_in_text as fn(&str) -> String,
+                sanitize_text as fn(&str) -> String,
+                "https://a\\b@https:/\u{200b}//u:PW@x",
+                "https://***https://***@x",
+            ),
+            (
+                sanitize_urls_in_text,
+                sanitize_text,
+                "https://a\\b@https:/\u{1b}]:\u{7}/u:PW@x",
+                "https://***https://***@x",
+            ),
+            (
+                sanitize_urls_in_text,
+                sanitize_text,
+                "x\u{7}https:///a\\b@https:\u{200b}///u:PW@x",
+                "xhttps://***https://***@x",
+            ),
+            // The `://` may start with a dropped `:` past the one shown.
+            (
+                sanitize_urls_in_text,
+                sanitize_text,
+                "https://a\\b@https:\u{1b}:///u:PW@x",
+                "https://***https://***@x",
+            ),
+            (
+                |url| mask_userinfo_as_given(url, ""),
+                mask_urls_in_record,
+                "https://a\\b@h\u{200b}wss\u{1b}[:/x:///u:PW@x",
+                "https://***\u{200b}wss\u{1b}[:/x://<words redacted: 1>@x",
+            ),
+            (
+                one,
+                mask_urls_in_record,
+                "https://a\\b@https:\t\u{1b}:///u:PW@x",
+                "https://<words redacted: 1>https:\t\u{1b}://<words redacted: 1>@x",
+            ),
+            (
+                one,
+                mask_urls_in_record,
+                "https://a\\b@https:\n\u{1b}:///u:PW@x",
+                "https://<words redacted: 1>https:\n\u{1b}://<words redacted: 1>@x",
+            ),
+            (
+                sanitize_urls_in_text,
+                sanitize_text,
+                "https://a\\b@https:\\\u{1b}:///u:PW@x",
+                "https://***https:\\//***@x",
+            ),
+            // The name goes on past the end of the host.
+            (
+                sanitize_urls_in_text,
+                sanitize_text,
+                "https://a\\b@ws\rs:////u:PW@x",
+                "https://***wss://***@x",
+            ),
+            // What is dropped after the name holds URLs of its own.
+            (
+                mask_urls_in_record,
+                mask_urls_in_record,
+                "https://a\\b@https:\u{1b}]8;;https://t\u{7}\\/u:PW@x",
+                "https://<words redacted: 1>https:\u{1b}]8;;https://<words redacted: 1>@x",
+            ),
+            (
+                sanitize_urls_in_text,
+                sanitize_text,
+                "https://a\\b@https\u{1b}]8;;https://t\u{7}:///u:PW@x",
+                "https://***https://***@x",
+            ),
+            (
+                sanitize_urls_in_text,
+                sanitize_text,
+                "https://a\\b@https\u{1b}]x://y://\u{7}:///u:PW@x",
+                "https://***https://***@x",
+            ),
+            // The first mask takes the end of the sequence with a userinfo.
+            (
+                sanitize_urls_in_text,
+                sanitize_urls_in_text,
+                "https://a\\b@ftp\0\u{1b}]8;;https://t\u{7}a\\b@:////u:PW@x",
+                "https://***ftp\0\u{1b}]8;;https://***://***@x",
+            ),
+            // The first mask takes the start of the sequence around the name.
+            (
+                sanitize_urls_in_text,
+                sanitize_urls_in_text,
+                "https://a\\b@\u{9d}a\\b@ftp\u{1b}] h:///u:PW@x",
+                "https://***ftp\u{1b}] h://***@x",
+            ),
+            (
+                sanitize_urls_in_text,
+                sanitize_urls_in_text,
+                "https://a\\b@\u{9d}a\\b@ftp\u{1b}] h://\\/u:PW@x",
+                "https://***ftp\u{1b}] h://***@x",
+            ),
+            // The `h` is of a sequence only where none is open before the URL.
+            (
+                sanitize_urls_in_text,
+                sanitize_urls_in_text,
+                "\u{1b}]8;;https://a\\b@\u{1b}a\\b@\u{1b}[https\u{1b}:///u:PW@x",
+                "\u{1b}]8;;https://***\u{1b}[https\u{1b}://***@x",
+            ),
+            (
+                sanitize_urls_in_text,
+                mask_urls_in_record,
+                "\u{1b}]https://a\\b@https\u{1b}https:a\\b@\u{1b}https\u{1b}\\:///u:PW@x",
+                "\u{1b}]https://***\u{1b}https\u{1b}\\://<words redacted: 1>@x",
+            ),
+            (
+                sanitize_urls_in_text,
+                sanitize_urls_in_text,
+                "\u{1b}]8;;https://a\\b@\u{7}@shttpsftp:///u:PW@x",
+                "\u{1b}]8;;https://***ftp://***@x",
+            ),
+        ] {
+            assert_eq!(second(&first(url)), want, "{url:?}");
+        }
+        for (url, next, want) in [
+            // Each way to the end of `url`.
+            ("https:a\\b@https", ":///u:PW@x", "https:***https"),
+            ("file:a\\b@https", ":///u:PW@x", "***https"),
+            ("https://a\\b@https", ":///u:PW@x", "https://***https"),
+            (
+                "x\u{7}https://a\\b@https",
+                ":///u:PW@x",
+                "x\u{7}https://***https",
+            ),
+            (
+                "https://a\\b@https\u{1b}]x://y",
+                " \u{7}:///u:PW@x",
+                "https://***https\u{1b}]x://y",
+            ),
+            (
+                "https://a\\b@https\u{1b}]https://c\\d@z",
+                " \u{7}:///u:PW@x",
+                "https://***https\u{1b}]https://***",
+            ),
+            // `next` is read up to its second `://` only.
+            (
+                "https://a\\b@https\u{1b}]x",
+                " y://z:// \u{7};",
+                "https://***https\u{1b}]x",
+            ),
+            (
+                "https://a\\b@https\u{1b}]x",
+                " y://z \u{7};w://",
+                "https://***\u{1b}]x",
+            ),
+            (
+                "https://a\\b@https:\u{1b}]x",
+                " y:z:/\u{7}/u:PW@x",
+                "https://***https:\u{1b}]x",
+            ),
+            (
+                "https://a\\b@https\u{1b}]x",
+                " y://z:/w \u{7};",
+                "https://***\u{1b}]x",
+            ),
+            // What is dropped after the name may hold a scheme of its own.
+            (
+                "https://a\\b@https\u{1b}]ws;",
+                "://y",
+                "https://***https\u{1b}]ws;",
+            ),
+            (
+                "https://a\\b@https:\u{1b}]ws\u{7}",
+                "\u{1b}://y",
+                "https://***https:\u{1b}]ws\u{7}",
+            ),
+            (
+                "https://a\\b@evilhttps\u{1b}]ws\u{7}",
+                "://y",
+                "https://***https\u{1b}]ws\u{7}",
+            ),
+            (
+                "https://a\\b@https\u{1b}]x://y",
+                ";://z",
+                "https://***https\u{1b}]x://y",
+            ),
+            // An `@` stays: another mask reads up to that.
+            (
+                "https://a\\b@h\u{1b}]x://y/\u{7}z@w",
+                "",
+                "https://***\u{1b}]x://y/\u{7}@w",
+            ),
+            // Only the name stays, not what is shown past the `://`.
+            (
+                "https://a\\b@ftp\u{1b}]x://\u{7}evil",
+                "@y://z",
+                "https://***ftp\u{1b}]x://\u{7}",
+            ),
+            (
+                "https://a\\b@ftp\u{1b}]x://\u{7}evil",
+                "\u{1b}]@\u{7}y://z",
+                "https://***ftp\u{1b}]x://\u{7}",
+            ),
+            (
+                "https://a\\b@ftp\u{1b}]x://\u{7}evil",
+                "@y://z://;",
+                "https://***ftp\u{1b}]x://\u{7}",
+            ),
+            (
+                "https://a\\b@ftp\u{1b}]x://\u{7}evil",
+                "@y:1/p/q:2/r/s",
+                "https://***ftp\u{1b}]x://\u{7}",
+            ),
+            (
+                "https://a\\b@ftp\u{1b}]x://\u{7}evil",
+                "@y",
+                "https://***\u{1b}]x://\u{7}",
+            ),
+            (
+                "https://a\\b@ftp\u{1b}]x://\u{7}]ws\u{1b}]y://\u{7}",
+                "@z://",
+                "https://***\u{1b}]x://\u{7}ws\u{1b}]y://\u{7}",
+            ),
+            (
+                "https://a\\b@ftp\u{1b}]x://\u{7}evil",
+                ";y://z",
+                "https://***\u{1b}]x://\u{7}",
+            ),
+        ] {
+            assert_eq!(mask_userinfo_as_given(url, next), want, "{url:?} {next:?}");
+        }
+    }
+
+    /// A host that goes on past a URL in an escape sequence goes whole.
+    #[test]
+    fn text_hides_a_host_on_both_sides_of_a_hidden_url() {
+        for (host, left) in [
+            ("go\u{1b}]8:x://y/p\u{7}od/p", "\u{1b}]8:x://y/p\u{7}/p"),
+            ("ws\u{1b}]8:x://y/p\u{7}.evil", "\u{1b}]8:x://y/p\u{7}"),
+            ("h\\\u{1b}]8:x://y\u{7}ost;x", "\\\u{1b}]8:x://y\u{7};x"),
+            ("h:\u{1b}]8:x://y\u{7}80/p", ":\u{1b}]8:x://y\u{7}/p"),
+        ] {
+            let url = format!("https://a\\b@{host}");
+            assert_eq!(sanitize_urls_in_text(&url), format!("https://***{left}"));
+        }
+        for (text, want) in [
+            (
+                "https://a\\b@h:evil\u{7}https://c\\d@x",
+                "https://***\u{7}https://***",
+            ),
+            (
+                "https://a\\b@go\u{1b}]8:x://u:PW@y/z\u{7}od/p",
+                "https://***\u{1b}]8:x://***@y/z\u{7}/p",
+            ),
+            (
+                "https://a\\b@ftp\u{1b}]8:https://PW@y/z\u{7}/p",
+                "https://***\u{1b}]8:https://***@y/z\u{7}/p",
+            ),
+            // A mark of the input hides no host.
+            ("https://***good.example://x", "https://***good.example://x"),
+            ("https://u:PW@h***good://x", "https://***@h***good://x"),
+            ("https://a\\b@h***good://x", "https://******good://x"),
+        ] {
+            assert_eq!(sanitize_urls_in_text(text), want, "{text:?}");
+        }
+    }
+
+    /// The mark of a hidden host has no `@`, and still counts as one where an
+    /// earlier URL's span runs over it.
+    #[test]
+    fn mask_spans_read_a_mark_without_an_at_sign() {
+        for (text, shown, record) in [
+            (
+                "ssh://u:PW\u{1b}] https://a\\b@h",
+                "ssh://***",
+                "ssh://<words redacted: 2>",
+            ),
+            (
+                "ssh://u:PW\u{1b}]https://a\\b@h/p",
+                "ssh://***",
+                "ssh://<words redacted: 1>/p",
+            ),
+        ] {
+            let masked = sanitize_urls_in_text(text);
+            assert_eq!(sanitize_text(&masked), shown, "{text:?}");
+            assert_eq!(mask_urls_in_record(&masked), record, "{text:?}");
+        }
+        for text in ["https://***;reboot", "https:\u{200b}//a**b/p"] {
+            assert_eq!(mask_urls_in_record(text), text);
+        }
+    }
+
+    /// `file` ends its authority at a `\` as well, whatever is dropped in its
+    /// scheme or after it.
+    #[test]
+    fn maskers_show_no_host_past_a_backslash_in_a_broken_scheme() {
+        for (text, want) in [
+            ("file\u{200b}://a\\b@good.example/p", "file://***/p"),
+            ("fi\u{200b}le://a\\b@good.example/p", "file://***/p"),
+            ("file:\u{200b}//a\\b@good.example/p", "file://***/p"),
+            ("https\u{200b}://a\\b@good.example/p", "https://***/p"),
+            ("x\u{7}https://a\\b@good.example/p", "xhttps://***/p"),
+            (
+                "s\u{200b}sh://a\\b@good.example/p",
+                "ssh://***@good.example/p",
+            ),
+        ] {
+            assert_eq!(sanitize_text(text), want, "{text:?}");
+            let record = mask_urls_in_record(text);
+            assert_eq!(
+                sanitize_external(&record, None),
+                want.replace("***", "<words redacted: 1>"),
+                "{text:?}"
+            );
+        }
+        for (text, want) in [
+            ("x\u{7}https://a\\b@good.example/p", "x\u{7}https://***/p"),
+            ("x\u{7}file://\\a@good.example/p", "x\u{7}file://***/p"),
+            (
+                "x\u{7}https://\\a@good.example/p",
+                "x\u{7}https://***@good.example/p",
+            ),
+        ] {
+            assert_eq!(sanitize_urls_in_text(text), want, "{text:?}");
+            assert_eq!(mask_userinfo_as_given(text, ""), want, "{text:?}");
+        }
+    }
+
+    /// Without a `//`, a special scheme's authority is the one a parser
+    /// reads: its userinfo is masked, and an `@` past it is none.
+    #[test]
+    fn mask_userinfo_reads_a_special_scheme_without_slashes() {
+        for (url, want) in [
+            (
+                "https:attacker.example/x@good.example",
+                "https:attacker.example/x@good.example",
+            ),
+            (
+                "HTTP:/attacker.example?x@good.example",
+                "HTTP:/attacker.example?x@good.example",
+            ),
+            ("https:user:password@host/p", "https:***@host/p"),
+            ("https:user:password@host/p@q", "https:***@host/p@q"),
+            ("ftp:/token@host#f", "ftp:***@host#f"),
+            ("https:user:pa\u{1b}[?mss@host/p", "https:***@host/p"),
+            ("https:attacker.example\\x@good.example/p", "https:***/p"),
+            (
+                "https:attacker.example:80/x@good.example",
+                "https:attacker.example:80/x@good.example",
+            ),
+            // A parser rejects the authority: fail closed.
+            ("https:user:PW/x@host/p", "***/p"),
+            ("https:user:PW\\y/x@host/p", "***/p"),
+            ("https:user:123456/x@host/p", "***/p"),
+            ("https:user:+80/x@host/p", "***/p"),
+            ("https:us|er/x@host/p", "***/p"),
+            ("https:\0PW/x@host/p", "***/p"),
+            ("https::PW/x@host/p", "***/p"),
+            ("https:user:pw@/PW@host/p", "***/p"),
+            ("https:user:pw@ho|st/PW@host/p", "***/p"),
+            ("https:evil\\user:PW@[::1]/p@q", "***"),
+            ("https:evil:80\\user:PW@$HOST?p@q/r", "***/r"),
+            // The authority ends at the `\`: what follows is a path.
+            (
+                "https:user:password@host\\path/x@y",
+                "https:***@host\\path/x@y",
+            ),
+            ("https:host\\path/x@y", "https:host\\path/x@y"),
+            ("https:a-b_c.example#x@y", "https:a-b_c.example#x@y"),
+            ("https:høst.example/x@y", "https:høst.example/x@y"),
+            ("https:evil:PW:80/x@y", "***"),
+            ("foo:/\t/user:password@host/p", "***@host/p"),
+            // An `@` before the authority, or no special scheme: fail closed.
+            ("https:/\u{1b}]u:p@h\u{7}/a", "***\u{7}/a"),
+            ("file:\\\\attacker.example\\x@good.example/p", "***/p"),
+            ("foo:user:password@host/p", "***@host/p"),
+            ("user:password@host/p", "***@host/p"),
+            ("foo:/\t/host/p@q", "***@q"),
+        ] {
+            assert_eq!(mask_userinfo(url), want, "{url:?}");
+        }
+        assert_text_maskers(
+            "https:attacker.example/x@good.example",
+            "https:attacker.example/x@good.example",
+        );
+    }
+
     /// A parser skips `/`, `\`, tab and newlines after a special scheme's `:`
     /// and reads the userinfo behind them, so the mask takes all up to the
     /// last `@`.
@@ -1279,6 +2398,7 @@ mod tests {
             ("https:///user:password@host/p", "https://***@host/p"),
             ("https://\\/user:password@host/p", "https://***@host/p"),
             ("HTTP://\t/user:password@host/p", "HTTP://***@host/p"),
+            ("HTTP://\n/user:password@host/p", "HTTP://***@host/p"),
             ("w\nss:///user:password@host/p", "***@host/p"),
             (
                 "https:user:password@host/p?r=x://y",
@@ -1304,6 +2424,10 @@ mod tests {
             ),
             (
                 "foo:\t//user:password@host/?u=x://y",
+                "foo:***@host/?u=x://y",
+            ),
+            (
+                "foo:\n/\n/user:password@host/?u=x://y",
                 "foo:***@host/?u=x://y",
             ),
             (
@@ -1442,6 +2566,16 @@ mod tests {
             ("https://h\"", "\x1b[0m", ":\"a@b\""),
             ("https://", "h\"\x1b[0m", ":\"a@b\""),
             ("", "\"https://h\"\x1b[0m:", "\"a@b\""),
+            // Hidden hosts, glued to the next URL or before an open sequence.
+            ("", "https://a\\b@h", "://u:p@h"),
+            ("", "a\\b@h://", "u:p@h"),
+            ("https:", "a\\b@https:///", "u:p@h"),
+            ("", "https://a\\b@h\x1b]/", ""),
+            ("", "https:a\\b@h\x1b[/", "x://y"),
+            ("https://a\\b@", "h:\u{200b}", "//u:p@h"),
+            ("https://a\\b@", "https\u{9d}://\u{7}", "u:p@h"),
+            ("ssh://h\u{9d}", "https://***", ""),
+            ("https://a\\b@h", "\x1b[1", ";mx"),
         ]
         .map(|(head, repeated, tail)| (head, repeated.to_owned(), tail))
         .into();
@@ -1627,10 +2761,8 @@ mod tests {
             ),
             ("https://u:p\u{9d}#\u{9c}w@host/", "https://***@host/"),
             ("https:///user:pa\u{1b}[?mss@host/", "https://***@host/"),
-            (
-                "file://user:pa\u{1b}\\\u{1b}[?mss@host/",
-                "file://***@host/",
-            ),
+            // The hidden `\` hides the host too.
+            ("file://user:pa\u{1b}\\\u{1b}[?mss@host/", "file://***/"),
             (
                 "jar:https://user:pa\u{1b}[?mss@host/",
                 "jar:https://***@host/",
@@ -1705,8 +2837,10 @@ mod tests {
             ),
             ("https:///user:password@host/p", "https://***@host/p"),
             ("https://u:p\u{1b}[m@host/", "https://***@host/"),
+            // Without a `://`, no other mask would find the hidden part.
+            ("https:user:pa\u{1b}[?mss@host/", "https:***@host/"),
         ] {
-            assert_eq!(mask_userinfo_as_given(url), want, "{url:?}");
+            assert_eq!(mask_userinfo_as_given(url, ""), want, "{url:?}");
         }
     }
 
@@ -1877,7 +3011,7 @@ mod tests {
         let url = "https://h.example#a@b";
         assert_eq!(mask_userinfo(url), url);
         for url in [url, "https:///u:p\u{1b}[?m@h/", "https://u:p\u{1b}[#m@h/"] {
-            assert_eq!(mask_userinfo_as_given(url), url, "{url:?}");
+            assert_eq!(mask_userinfo_as_given(url, ""), url, "{url:?}");
         }
     }
 
@@ -1976,7 +3110,8 @@ mod tests {
         assert_eq!(got, vec!["zypper ar https://***@host/repo x"; 5]);
         assert_eq!(
             sanitize_urls_in_text("'https://u:it'\\''s@h/r'"),
-            "'https://***@h/r'"
+            "'https://***/r'",
+            "the `\\` hides the host too"
         );
     }
 

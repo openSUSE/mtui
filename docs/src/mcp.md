@@ -3493,10 +3493,16 @@ payload key is ever an indexed OTLP attribute.
 Everything else is **masked**, not trusted. Every string a client sends, at any
 nesting — `run` and `comment` argv, argument names and an id that does not
 parse included — runs through a token scanner that
-strips URL userinfo (and only that: every other byte of a URL is kept, since
-the record is of what ran, except where a URL parser reads a different
-authority, such as `https:///user:pass@host`; then all but a plain scheme
-is masked up to the last `@` of that authority) and
+strips the userinfo of `scheme://` URLs (and only that: every other byte of a
+URL is kept, since the record is of what ran, except where a URL parser reads a
+different authority, such as `https:///user:pass@host`; then all but a plain
+scheme is masked up to the last `@` of that authority; where a `\`, but for
+those right after the `://` of a scheme other than `file`, stands before that
+`@` in an `http://`, `https://`, `ws://`, `wss://`, `ftp://` or `file://` URL,
+the host after it is removed too, as a parser and a shell read different hosts
+there; a URL without `//`, such as `https:user:pass@host`, is looked for only at
+the start of a word that holds a `://`, or right after userinfo masked there)
+and
 replaces the value of a secret-named flag or key: `--password secret`,
 `DB_PASSWORD=…`, `x-api-key: …`, `Authorization: Bearer …`,
 `Authorization: token …` and `'{"password":"…"}'` all record `<redacted>`,
@@ -3512,11 +3518,24 @@ terminal escape sequence, or by a control or invisible character that mtui
 drops for display, and one that is not the first in its word. **It can remove
 commands that ran.** It removes everything from the `://` to the last `@`
 before the next whitespace, `/`, `?` or `#` that is shown, and nothing inside
-an escape sequence is shown, while a shell still splits there. So it never
+an escape sequence is shown, while a shell still splits there. A `***` counts
+as an `@`, so `https://x***y/` records `https://<words redacted: 1>y/`. It never
 writes a plain `***@`, but how many words it removed:
-`curl https://<words redacted: 4>@b` can stand for one URL or for a URL and
-the commands after it. A client can bring that about on purpose, so take such a
-mark as a gap in the record. Escape sequences elsewhere are recorded as sent. A `"`
+`curl https://<words redacted: 4>@b` can stand for one URL or for a URL and the
+commands after it. A client can bring that about on purpose, so take such a
+mark as a gap in the record. With a `\` before the `@`, as above, each mask
+removes the host too and writes no `@`, but nothing from the first quote, `,`,
+`@`, whitespace or character on at which a shell splits; a `*` ends the host
+too, but can go with it. An escape sequence in the URL or right before it, or
+whitespace right before its `://`, can leave the host or part of it. A `***`
+right after the `://`, with no `@` right after it, counts as such a `\` if
+whitespace, `/`, `?` or `#` that is not shown stands before the last `@`, also
+where a client sent it. A host named like one of these schemes stays where a
+`://` follows it, or can follow it past an escape sequence, and the URL that
+starts there keeps its own host, unless it has such a `\` too or an escape
+sequence stands in it or right before its `://`. Only the `;` of a colour code ends no host, so of a
+program named `31mx` after one, `31m` is left. Arguments joined to the host by
+`${IFS}` can go with it. Escape sequences elsewhere are recorded as sent. A `"`
 followed by `,`, `:`, `}` or `]` ends a URL too, as in compact JSON, unless a
 dropped character breaks its `://`, or whitespace, `/`, `?` or `#` that is not
 shown stands before its last `@`; a colour code has none of these. What is shown

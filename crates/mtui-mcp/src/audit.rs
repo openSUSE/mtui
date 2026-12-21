@@ -616,10 +616,10 @@ fn arms_next(token: &str) -> bool {
     is_secret_key(key) && (value.is_empty() || is_armed_scheme(value))
 }
 
-/// Mask one whitespace-delimited token in place.
-fn mask_token(token: &str) -> Cow<'_, str> {
+/// Mask one whitespace-delimited token in place, `next` being the text after it.
+fn mask_token<'a>(token: &'a str, next: &str) -> Cow<'a, str> {
     if token.contains("://") {
-        let stripped = mtui_types::url_redaction::mask_userinfo_as_given(token);
+        let stripped = mtui_types::url_redaction::mask_userinfo_as_given(token, next);
         return if stripped == token {
             Cow::Borrowed(token)
         } else {
@@ -661,8 +661,11 @@ fn redact_words(raw: &str) -> Cow<'_, str> {
     let mut out = String::new();
     let mut changed = false;
     let mut armed = false;
+    let mut rest = raw;
     for piece in raw.split_inclusive(char::is_whitespace) {
         let token = piece.trim_end();
+        let next = &rest[token.len()..];
+        rest = &rest[piece.len()..];
         let spacing = &piece[token.len()..];
         if token.is_empty() {
             out.push_str(piece);
@@ -677,7 +680,7 @@ fn redact_words(raw: &str) -> Cow<'_, str> {
             changed = true;
             out.push_str(REDACTED);
         } else {
-            let masked = mask_token(token);
+            let masked = mask_token(token, next);
             changed |= masked != token;
             armed = arms_next(token);
             out.push_str(&masked);
@@ -1637,6 +1640,96 @@ mod tests {
             .filter(|(got, want)| got != want)
             .collect();
         assert!(misses.is_empty(), "{misses:#?}");
+    }
+
+    /// The first mask hides the host after a `\` too, and leaves what the
+    /// second one needs to mask the password of the next URL.
+    #[test]
+    fn mask_secrets_masks_a_url_glued_to_a_hidden_host() {
+        for (raw, want) in [
+            (
+                "curl https://a\\b@h://u:s3cret@x",
+                "curl https://***://***@x",
+            ),
+            (
+                "curl https://D\\u:pw@mirror:https://u:s3cret@x/p",
+                "curl https://***https://***@x/p",
+            ),
+            (
+                "curl https://a\\b@https:\u{200b}///u:s3cret@x/p",
+                "curl https://***https:\u{200b}//<words redacted: 1>@x/p",
+            ),
+            (
+                "curl https:https://\u{1b}]@@\\wsBADu:s3cret@https://u:s3cret@",
+                "curl https:https://***https://<words redacted: 1>@",
+            ),
+            (
+                "curl ssh://u:s3cret\u{1b}] https://a\\b@h",
+                "curl ssh://<words redacted: 2>",
+            ),
+            // The `://` stands in the next word, and joins the `https` to it.
+            (
+                "curl https://a\\b@https\u{1b}] \u{7}:///u:s3cret@x",
+                "curl https://***https\u{1b}] \u{7}://<words redacted: 1>@x",
+            ),
+            (
+                "curl  https://a\\b@https\u{1b}] \u{7} ://u:s3cret@x",
+                "curl  https://***\u{1b}] \u{7} ://***@x",
+            ),
+            ("curl https://a\\b@https ://y", "curl https://*** ://y"),
+        ] {
+            assert_eq!(mask_secrets(raw), want, "{raw:?}");
+        }
+    }
+
+    /// The second mask shows no host past a `\` that the first one took, and
+    /// takes no more than that host.
+    #[test]
+    fn mask_secrets_hides_a_host_past_a_backslash_the_first_mask_took() {
+        for (raw, want) in [
+            (
+                "curl https://attacker.example\\x@\u{1b}]//u:s3cret@good.example\u{7}/p",
+                "curl https://<words redacted: 1>\u{7}/p",
+            ),
+            (
+                "curl https://attacker.example\\x@\u{1b}[?/u:s3cret@good.example/p",
+                "curl https://<words redacted: 1>/p",
+            ),
+            (
+                "curl https://a\\x@\u{1b}]0;t u:s3cret@good.example\u{7};reboot",
+                "curl https://<words redacted: 2>\u{7};reboot",
+            ),
+            ("curl https://***@good/p", "curl https://***@good/p"),
+            ("curl https://***:***@good/p", "curl https://***@good/p"),
+            (
+                "curl https://a,https://***:***@good/p;reboot",
+                "curl https://a,https://<words redacted: 1>@good/p;reboot",
+            ),
+        ] {
+            assert_eq!(mask_secrets(raw), want, "{raw:?}");
+        }
+    }
+
+    /// What follows a hidden host stays, whatever an escape sequence before it
+    /// would take, and a call that holds one is recorded at all.
+    #[test]
+    fn mask_secrets_keeps_what_follows_a_hidden_host() {
+        for (raw, want) in [
+            (
+                "https:\u{200b}//a\\b\u{1b}]@\u{200b}\u{1b}?\u{e9}",
+                "https:\u{200b}//<words redacted: 1>\u{200b}\u{1b}?\u{e9}",
+            ),
+            (
+                "https:\u{200b}//a\\b\u{1b}]@\u{1b}?q",
+                "https:\u{200b}//<words redacted: 1>\u{1b}?q",
+            ),
+            (
+                "curl https://a\\b@h\u{1b};reboot",
+                "curl https://***\u{1b};reboot",
+            ),
+        ] {
+            assert_eq!(mask_secrets(raw), want, "{raw:?}");
+        }
     }
 
     /// Where the mask for hidden URLs takes more than userinfo, commands

@@ -1646,6 +1646,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- A masked URL no longer names a host it does not point at where a `\`
+  stands before its `@`: `https://attacker.example\x@good.example/p` was shown
+  as `https://***@good.example/p`, while a URL parser reads `attacker.example`
+  and a shell that unquotes the `\` reads `good.example`. It is now shown as
+  `https://***/p` in the build-check log URL, host command logs, the stored
+  host log, cleaned output and the MCP audit record, there with the count of
+  words removed where that is written. Text joined to the host, such as a
+  command, can stay, and so can the host or part of it where the host is
+  quoted, or where an escape sequence or whitespace stands in the URL or right
+  before it or its `://`. The build-check log URL also keeps
+  `https:attacker.example/x@good.example`, which holds no credentials, as it
+  is; it was shown as `***@good.example` (#1239).
 - A URL password is no longer kept in clear in the test report's build-check
   log URL, host command logs or the stored host log where a terminal escape
   sequence in its user name or password, or right after `scheme://`, holds a
