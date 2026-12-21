@@ -138,7 +138,8 @@ impl Command for ReviewState {
                      composed, unsorted, PackageHub, \
                      or not found (binary names differ from source names: never read it as not \
                      shipped); n/a for other updates. The binaries are --binary's, else the \
-                     published document's while the template is current. Files once \
+                     published document's install targets and install.not_composed while the \
+                     template is current. Files once \
                      read are kept for the session; a failed read is tried again by the \
                      next call",
                 ),

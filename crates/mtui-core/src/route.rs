@@ -62,7 +62,8 @@ pub(crate) type CallReads = Cells<Result<Arc<ProductIndex>, String>>;
 pub enum Binaries {
     /// `--binary`.
     Given,
-    /// The published document's `install.targets`.
+    /// The published document's `install.targets` and
+    /// `install.not_composed`.
     Document,
 }
 
@@ -239,8 +240,9 @@ fn codestream(review: &UpdateReview, target: &Target) -> Result<String, Route> {
 
 /// Where `review`'s binaries ship, and the sources that could not be read.
 /// The names are `given`, or else the published document's when the
-/// template is current; a current document with nothing to install names
-/// none, and without `given` no request is sent for it.
+/// template is current; a current document with nothing to install and no
+/// `install.not_composed` name names none, and without `given` no request is
+/// sent for it.
 pub(crate) async fn route_of(
     ctx: &RouteContext,
     review: &UpdateReview,
@@ -265,6 +267,10 @@ pub(crate) async fn route_of(
     };
     if given.is_empty()
         && review.nothing_to_install.is_some()
+        && review
+            .composition
+            .not_composed()
+            .is_none_or(<[String]>::is_empty)
         && matches!(review.template, Template::Current)
     {
         return (
@@ -371,7 +377,8 @@ pub(crate) async fn route_of(
     )
 }
 
-/// The binary names of the published document's `install.targets`.
+/// The binary names of the published document's `install.targets` and
+/// `install.not_composed`.
 async fn document_binaries(
     ctx: &RouteContext,
     rrid: &RequestReviewID,
@@ -383,6 +390,13 @@ async fn document_binaries(
             .targets
             .iter()
             .flat_map(|t| t.binaries.keys().cloned())
+            .chain(
+                document
+                    .install
+                    .not_composed
+                    .into_iter()
+                    .flat_map(BTreeMap::into_keys),
+            )
             .collect()),
         Ok(Ok(DocumentFetch::NotModified)) => {
             Err("TeReGen answered 304 to an unconditional read".to_owned())
@@ -803,7 +817,7 @@ mod tests {
         for (commit, template) in [(HEAD, "current"), ("feedface", "stale")] {
             let server = MockServer::start().await;
             mount_pull(&server, "slfo-1.2").await;
-            mount_document(&server, commit, &["crmsh"]).await;
+            mount_not_composed(&server, commit, &["crmsh"], &["python-falcon-doc"]).await;
             mount_products(&server).await;
             let (mut session, buf) = session_for(&server);
             run(&mut session, &[SLFO, "--binary", "openssl-3", "--json"])
@@ -821,6 +835,94 @@ mod tests {
                 .collect();
             assert_eq!(named, ["openssl-3"], "{template}");
         }
+    }
+
+    /// The template, and the published document generated from `commit`,
+    /// naming `targets` and listing `not_composed` in `install.not_composed`.
+    async fn mount_not_composed(
+        server: &MockServer,
+        commit: &str,
+        targets: &[&str],
+        not_composed: &[&str],
+    ) {
+        use crate::commands::testkit::teregen::with_not_composed;
+        mount_status(server).await;
+        get(
+            server,
+            &format!("/v2/reports/{SLFO}"),
+            ResponseTemplate::new(200).set_body_string(with_not_composed(
+                &document(server, commit, targets),
+                not_composed,
+            )),
+        )
+        .await;
+    }
+
+    /// The binaries the document lists as composed by no product are routed
+    /// beside its targets', the weakest class first.
+    #[tokio::test]
+    async fn the_documents_not_composed_binaries_are_routed() {
+        let server = MockServer::start().await;
+        mount_pull(&server, "slfo-1.2").await;
+        mount_not_composed(
+            &server,
+            HEAD,
+            &["crmsh"],
+            &["python-falcon-doc", "tree-sitter-ruby"],
+        )
+        .await;
+        mount_products(&server).await;
+        let (mut session, buf) = session_for(&server);
+        run(&mut session, &[SLFO, "--route", "--json"])
+            .await
+            .unwrap();
+        let route = &json_out(&buf)["rows"][0]["route"];
+        assert_eq!(route["from"], "document");
+        let classes: Vec<(&str, &str)> = route["binaries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| (b["binary"].as_str().unwrap(), b["class"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            classes,
+            [
+                ("tree-sitter-ruby", "unsorted"),
+                ("python-falcon-doc", "listed_not_composed"),
+                ("crmsh", "composed"),
+            ]
+        );
+    }
+
+    /// A binary no product composes is shown when composed ones fill the
+    /// route, whatever its name.
+    #[tokio::test]
+    async fn a_not_composed_binary_survives_the_cut() {
+        let composed: Vec<String> = (0..25).map(|n| format!("lib-{n:02}")).collect();
+        let (mut groups, compose) = on_four_media(&composed);
+        groups += "sles_extra: [zz-listed]\n";
+        let server = MockServer::start().await;
+        mount_pull(&server, "slfo-1.2").await;
+        let targets: Vec<&str> = composed.iter().map(String::as_str).collect();
+        mount_not_composed(&server, HEAD, &targets, &["zz-listed"]).await;
+        mount_product(
+            &server,
+            "products/SLES",
+            "16.0",
+            &compose_only(&groups, &compose),
+        )
+        .await;
+        let (mut session, buf) = session_for(&server);
+        session
+            .config
+            .composer_products
+            .insert("1.2".to_owned(), products(&["products/SLES#16.0"]));
+        run(&mut session, &[SLFO, "--route", "--json"])
+            .await
+            .unwrap();
+        let route = &json_out(&buf)["rows"][0]["route"];
+        assert_eq!(route["binaries"][0]["binary"], "zz-listed", "{route}");
+        assert_eq!(route["binaries_omitted"], json!({"composed": 6}));
     }
 
     /// A stale document's binaries may not be the head's: unknown, and no
@@ -1596,18 +1698,45 @@ mod tests {
         text.lines().filter(|l| l.starts_with("route: ")).collect()
     }
 
-    /// The route of a minimal report costs no request over the plain row.
+    /// The route of a minimal report listing no binary as not composed, or
+    /// not saying, costs no request over the plain row.
     #[tokio::test]
     async fn a_minimal_reports_route_sends_no_request() {
-        let mut paths = Vec::new();
-        for asked in [&[SLFO][..], &[SLFO, "--route"]] {
-            let server = MockServer::start().await;
-            mount_minimal(&server, str::to_owned).await;
-            let (mut session, _buf) = session_for(&server);
-            run(&mut session, asked).await.unwrap();
-            paths.push(requested(&server).await);
+        let none_listed: Edit =
+            |doc| crate::commands::testkit::teregen::with_not_composed(doc, &[]);
+        for edit in [str::to_owned as Edit, none_listed] {
+            let mut paths = Vec::new();
+            for asked in [&[SLFO][..], &[SLFO, "--route"]] {
+                let server = MockServer::start().await;
+                mount_minimal(&server, edit).await;
+                let (mut session, _buf) = session_for(&server);
+                run(&mut session, asked).await.unwrap();
+                paths.push(requested(&server).await);
+            }
+            assert_eq!(paths[1], paths[0]);
         }
-        assert_eq!(paths[1], paths[0]);
+    }
+
+    /// A minimal report's not composed binaries are routed, by the composer
+    /// files.
+    #[tokio::test]
+    async fn a_minimal_reports_not_composed_binaries_are_routed() {
+        let server = MockServer::start().await;
+        mount_minimal(&server, |doc| {
+            crate::commands::testkit::teregen::with_not_composed(doc, &["python-falcon-doc"])
+        })
+        .await;
+        let (mut session, buf) = session_for(&server);
+        run(&mut session, &[SLFO, "--route"]).await.unwrap();
+        let text = buf.contents();
+        assert!(
+            text.contains(&format!(
+                "route: {SLFO} (codestream 1.2: SLES 16.0, SL-Micro 6.2; binaries from the \
+                 published document):\n  python-falcon-doc: listed, not composed: SLES 16.0 \
+                 listed, not composed (group sles_common)\n"
+            )),
+            "{text}"
+        );
     }
 
     /// The line gives the row's reason without the repositories searched,
