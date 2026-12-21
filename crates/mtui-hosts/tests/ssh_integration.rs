@@ -4550,7 +4550,7 @@ async fn run_truncation_warning_masks_the_command_credentials() {
     assert_no_credentials("log command", &log.command);
 }
 
-/// A line break, CSI, OSC 52, U+202E, a tab, and userinfo a CSI hides from the plain mask.
+/// A line break, CSI, OSC 52, U+202E, a tab, and userinfo that ends in a CSI.
 const HOSTILE_ARGS: &str = "a\nb\u{1b}[2Jc\u{1b}]52;c;AAAA\u{7}d\u{202e}e\tf \
      https://audituser:MTUI_SECRET_CANARY\u{1b}[m@repo.example/r g";
 /// [`HOSTILE_ARGS`] as one clean line.
@@ -4640,8 +4640,8 @@ async fn run_log_lines_show_the_command_as_one_clean_line() {
         let runs_to_its_end = matches!(verb, "partial-stderr-then-silent" | "flood-stdout");
         assert_eq!(
             stored.map(|log| log.command),
-            runs_to_its_end.then_some(command),
-            "the stored text keeps its characters"
+            runs_to_its_end.then(|| command.replace("audituser:MTUI_SECRET_CANARY\u{1b}[m", "***")),
+            "the stored text keeps its characters but the userinfo"
         );
     }
 }

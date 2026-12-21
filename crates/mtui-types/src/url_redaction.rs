@@ -16,7 +16,11 @@
 //! (and, for [`sanitize_url`], a bare `…@…` string) is masked. A password
 //! printed without a URL, or carried in a path or query, is not recognised.
 
-use crate::sanitize::{kept_chars, sanitize_external};
+use std::cell::Cell;
+
+#[cfg(test)]
+use crate::sanitize::steps;
+use crate::sanitize::{Sequence, kept_chars, sanitize_external, shown_chars};
 
 /// Return `url` with any userinfo (`user[:password]@`) replaced by `***`, for
 /// safe logging/diagnostics.
@@ -96,9 +100,27 @@ pub fn sanitize_url(url: &str) -> String {
 /// the authority that parser reads is masked. That parser removes tab and
 /// newlines first, and the scheme is read as shown, without what
 /// [`sanitize_external`] drops.
+///
+/// A `/`, `?` or `#` that [`sanitize_external`] drops ends no authority, as a
+/// terminal shows the userinfo around it: `https://user:pa<ESC>[?mss@host/`
+/// becomes `https://***@host/`.
 #[must_use]
 pub fn mask_userinfo(url: &str) -> String {
-    let Some(mut sep) = url.find("://") else {
+    mask_userinfo_by(url, shown_delimiter)
+}
+
+/// [`mask_userinfo`] with an authority that ends at the first `/`, `?` or `#`
+/// of the bytes, also one in an escape sequence: for a caller that masks the
+/// userinfo such a sequence hides on its own, and marks it as hidden, as
+/// [`mask_urls_in_record`] does.
+#[must_use]
+pub fn mask_userinfo_as_given(url: &str) -> String {
+    mask_userinfo_by(url, given_delimiter)
+}
+
+/// [`mask_userinfo`] with `delimiter` finding the end of an authority.
+fn mask_userinfo_by(url: &str, delimiter: fn(&str) -> usize) -> String {
+    let Some(mut sep) = separator(url) else {
         // No scheme separator: fail closed on any `@`.
         return match rest_after_at(url) {
             Some(after) => format!("***@{after}"),
@@ -109,14 +131,14 @@ pub fn mask_userinfo(url: &str) -> String {
     let mut url = url;
     // A loop: a client's URL may hold any number of userinfo in turn.
     while misreads_authority(url, Some(sep))
-        && let Some((keep, at)) = mask_to_last_at(url)
+        && let Some((keep, at)) = mask_to_last_at(url, delimiter)
     {
         out.push_str(&url[..keep]);
         out.push_str("***@");
         url = &url[at + 1..];
         match sep.checked_sub(at + 1) {
             Some(next) => sep = next,
-            None => match url.find("://") {
+            None => match separator(url) {
                 Some(next) => sep = next,
                 None => {
                     out.push_str(url);
@@ -126,8 +148,16 @@ pub fn mask_userinfo(url: &str) -> String {
         }
     }
     let (scheme, rest) = (&url[..sep], &url[sep + "://".len()..]);
-    // The authority ends at the first path/query/fragment delimiter.
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    // A parser found no userinfo past `/` or `\`: only bytes up to the first
+    // `/`, `?` or `#` as given can be one, as in a hyperlink right after `://`.
+    let end = match scheme_colon(url) {
+        Some((colon, scheme))
+            if colon == sep && is_special_scheme(&scheme) && misreads_authority(url, Some(sep)) =>
+        {
+            given_delimiter(rest)
+        }
+        _ => delimiter(rest),
+    };
     let (authority, tail) = rest.split_at(end);
     match authority.rsplit_once('@') {
         Some((_userinfo, hostport)) => out.push_str(&format!("{scheme}://***@{hostport}{tail}")),
@@ -168,7 +198,7 @@ pub fn is_loopback(host: &str) -> bool {
 ///
 /// Only a plain scheme is kept before the `***`: one holding any other
 /// character, tab and newlines included, is masked with the rest.
-fn mask_to_last_at(url: &str) -> Option<(usize, usize)> {
+fn mask_to_last_at(url: &str, delimiter: fn(&str) -> usize) -> Option<(usize, usize)> {
     let start = url.len() - url.trim_start_matches(|c: char| c <= ' ').len();
     let (colon, scheme) = scheme_colon(url)?;
     let rest = &url[colon + 1..];
@@ -181,7 +211,7 @@ fn mask_to_last_at(url: &str) -> Option<(usize, usize)> {
         skip_shown(rest, &['\t', '\n']).strip_prefix('/')?
     };
     // A parser's authority also ends at `\`, but a shell may unquote that.
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = &rest[..delimiter(rest)];
     let at = authority.rfind('@').map(|i| url.len() - rest.len() + i)?;
     let keep = if colon > start && url[start..colon].chars().all(is_scheme_char) {
         colon
@@ -204,6 +234,150 @@ fn skip_shown<'a>(s: &'a str, skipped: &[char]) -> &'a str {
         .map_or("", |(at, _)| &s[at..])
 }
 
+/// Where the first `://` of `s` stands.
+fn separator(s: &str) -> Option<usize> {
+    let at = s.find("://");
+    #[cfg(test)]
+    steps::add(at.unwrap_or(s.len()));
+    at
+}
+
+/// Where the first `/`, `?` or `#` of `s` stands, or `s.len()`.
+fn given_delimiter(s: &str) -> usize {
+    let at = s.find(['/', '?', '#']).unwrap_or(s.len());
+    #[cfg(test)]
+    steps::add(at);
+    at
+}
+
+/// Where the first `/`, `?` or `#` of `s` that [`sanitize_external`] keeps
+/// stands, or `s.len()`: one in an escape sequence ends no authority.
+fn shown_delimiter(s: &str) -> usize {
+    kept_chars(s)
+        .find(|&(_, c)| matches!(c, '/' | '?' | '#'))
+        .map_or(s.len(), |(at, _)| at)
+}
+
+/// What follows the `://` of a URL in text, for one kind of scan: the one for
+/// its lead or the one for its end.
+///
+/// This keeps a text of many URLs from being read again for each. A scan that
+/// starts past all of its kind before it reads as far as it needs, and `read`
+/// tells the next ones how far. One that starts before that is `bounded`: it
+/// ends at the next `://`, where the scan for the next URL starts.
+struct Ahead<'a> {
+    text: &'a str,
+    bounded: bool,
+    read: Cell<usize>,
+}
+
+impl<'a> Ahead<'a> {
+    fn new(text: &'a str, bounded: bool) -> Self {
+        let read = Cell::new(0);
+        Self {
+            text,
+            bounded,
+            read,
+        }
+    }
+
+    /// The [`shown_chars`] of the text, each counted as read.
+    fn chars(&self) -> impl Iterator<Item = (usize, char, bool)> + '_ {
+        shown_chars(self.text)
+            .inspect(|&(at, c, _)| self.read.set(self.read.get().max(at + c.len_utf8())))
+    }
+
+    fn has_separator(&self, at: usize) -> bool {
+        self.text[at..].starts_with("://")
+    }
+}
+
+/// Where the URL authority at the start of `ahead` ends in text, its first
+/// `lead` bytes skipped: at whitespace or a NUL, shown or not, as no word goes
+/// on past one, at another shown character that [`ends_authority`], at a `"`
+/// closing a JSON string or at the scheme of the next URL.
+///
+/// Such a `"` or a `://` that is dropped only may end it: the first one is
+/// returned as a cut, with whether an `@` is shown after it. Without one, the
+/// scheme of the next URL may be joined to what is shown before the cut.
+fn text_authority_end(ahead: &Ahead, lead: usize) -> (usize, Option<(usize, bool)>) {
+    let text = ahead.text;
+    let mut dropped_from = lead;
+    let mut cut = None;
+    // The `"` shown last, and whether a control character follows it, as in
+    // coloured JSON. Only invisible ones after it may be of a password.
+    let mut quote = None;
+    for (at, c, shown) in ahead.chars().skip_while(|&(at, ..)| at < lead) {
+        if shown {
+            dropped_from = at + c.len_utf8();
+            if let Some((quote_at, control)) = quote.take()
+                && matches!(c, ',' | ':' | '}' | ']')
+                && (control || quote_at + 1 == at)
+            {
+                return (quote_at, cut);
+            }
+            if c == '"' {
+                quote = Some((at, false));
+            }
+        } else if let Some((_, control)) = &mut quote {
+            *control |= c.is_control();
+        }
+        if c.is_whitespace() || c == '\0' || (shown && ends_authority(c)) {
+            return (at, cut);
+        }
+        let separator = ahead.has_separator(at);
+        let end = if separator && shown {
+            scheme_start_of(text, at)
+        } else if separator {
+            dropped_from
+        } else if c == '"' && !shown && text[at + 1..].starts_with([',', ':', '}', ']']) {
+            at
+        } else {
+            if let (true, '@', Some((_, at_shown))) = (shown, c, &mut cut) {
+                *at_shown = true;
+            }
+            continue;
+        };
+        let end = end.max(lead);
+        if shown || (separator && ahead.bounded) {
+            return (end, cut);
+        }
+        cut.get_or_insert((end, false));
+    }
+    (text.len(), cut)
+}
+
+/// How many bytes of `ahead` a URL parser may skip, up to the last `/` or `\`.
+/// Past whitespace in a dropped sequence only a shown one counts, which a
+/// terminal joins to the `://`, or a dropped one if the first word shown holds
+/// an `@`. If `ahead` is bounded, only a shown one counts at all.
+fn text_lead(ahead: &Ahead) -> usize {
+    let (mut lead, mut blank, mut dropped_slash) = (0, false, false);
+    for (at, c, shown) in ahead.chars() {
+        let slash = matches!(c, '/' | '\\');
+        if shown && !slash {
+            let word_has_at = || {
+                let (end, _) = text_authority_end(ahead, at);
+                ahead.text[at..end].contains('@')
+            };
+            return if dropped_slash && word_has_at() {
+                at
+            } else {
+                lead
+            };
+        }
+        if c == '\0' || (ahead.bounded && ahead.has_separator(at)) {
+            return lead;
+        }
+        blank |= c.is_whitespace();
+        if slash && (shown || !(blank || ahead.bounded)) {
+            lead = at + 1;
+        }
+        dropped_slash |= slash && !shown && blank;
+    }
+    lead
+}
+
 /// If `s` contains an `@`, return the slice after the last one; else `None`.
 fn rest_after_at(s: &str) -> Option<&str> {
     s.rsplit_once('@').map(|(_, after)| after)
@@ -218,56 +392,65 @@ fn rest_after_at(s: &str) -> Option<&str> {
 /// filters nothing, so use [`sanitize_text`] for text to show on a terminal.
 ///
 /// Past the `/` and `\` a URL parser may skip after `://`, the authority ends
-/// at whitespace, control characters, `/ ? #`, a `"`
-/// closing a JSON string (followed by `, : } ]`), or the scheme of the next
-/// URL. Shell metacharacters do not end it, because userinfo may hold them,
-/// so an `@` later in the same word is read as userinfo and masked
-/// fail-closed: `https://host;echo@x` becomes `https://***@x`. A URL among
-/// the dropped characters before that authority is masked as well.
+/// at whitespace or a NUL, whether [`sanitize_external`] drops it or not, at
+/// `/ ? #` that it keeps, a `"` closing a JSON string (followed by `, : } ]`,
+/// control characters and escape sequences between them aside), or the scheme
+/// of the next URL, but for a dropped one of these two with an `@` shown after
+/// it (in a URL that is dropped itself, one may still end it).
+/// Dropped whitespace right after the `://` does not end it where a `/` or `\`
+/// is shown next, or where a dropped one follows it and the word shown next
+/// holds an `@`.
+/// Shell metacharacters do not end it, because userinfo may hold them, so an
+/// `@` later in the same word is read as userinfo and masked fail-closed:
+/// `https://host;echo@x` becomes `https://***@x`. A URL among the dropped
+/// characters before that authority is masked as well.
 #[must_use]
 pub fn sanitize_urls_in_text(text: &str) -> String {
-    mask_urls_in_text(text, true)
+    mask_urls_in_text(text, 0)
 }
 
-/// [`sanitize_urls_in_text`], or with `past_lead` unset, one whose authority
-/// ends at a dropped character right after `://` and its `/` and `\` as well.
-fn mask_urls_in_text(text: &str, past_lead: bool) -> String {
+/// [`sanitize_urls_in_text`] of a text whose first `lead_to` bytes were read
+/// for the lead of a URL before.
+fn mask_urls_in_text(text: &str, mut lead_to: usize) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(sep) = rest.find("://") {
-        let scheme_start = scheme_start_of(rest, sep);
+    let mut end_to = 0;
+    let (mut chars, mut scheme) = (shown_chars(text).peekable(), SchemeEnd::default());
+    while let Some(sep) = separator(rest) {
+        let word_start = scheme_start_of(rest, sep);
         let authority_start = sep + "://".len();
         let authority = &rest[authority_start..];
-        let lead = match past_lead {
-            true => authority[..authority.len() - skip_shown(authority, &['/', '\\']).len()]
-                .rfind(['/', '\\'])
-                .map_or(0, |i| i + 1),
-            false => authority.len() - authority.trim_start_matches(['/', '\\']).len(),
+        let start = text.len() - authority.len();
+        let ahead = Ahead::new(authority, start < lead_to);
+        let lead = text_lead(&ahead);
+        lead_to = lead_to.max(start + ahead.read.get());
+        let ahead = Ahead::new(authority, start < end_to);
+        let (len, cut) = text_authority_end(&ahead, lead);
+        end_to = end_to.max(start + ahead.read.get());
+        let mut end = authority_start + len;
+        let sep_at = start - "://".len();
+        while let Some((_, c, shown)) = chars.next_if(|&(at, ..)| at < sep_at) {
+            scheme.read(c, shown);
+        }
+        let mask_to = |end: usize| {
+            let masked = mask_userinfo(&rest[word_start..end]);
+            // A dropped character may end the word before the scheme, or be of it.
+            if masked == rest[word_start..end] && scheme.is_special() {
+                let special = mask_userinfo(&format!("https{}", &rest[sep..end]));
+                return (sep, special["https".len()..].to_owned());
+            }
+            (word_start, masked)
         };
-        let mut len = lead
-            + authority[lead..]
-                .find(ends_authority)
-                .unwrap_or(authority.len() - lead);
-        // A `"` among the dropped characters before `lead` closes no string.
-        if let Some(i) = authority[lead..len]
-            .match_indices('"')
-            .map(|(i, _)| lead + i)
-            .find(|&i| authority[i + 1..len].starts_with([',', ':', '}', ']']))
+        let (mut scheme_start, mut masked) = mask_to(end);
+        if let Some((cut, at_shown)) = cut
+            && (!at_shown || masked.ends_with(&authority[cut..len]))
         {
-            len = i;
+            end = authority_start + cut;
+            (scheme_start, masked) = mask_to(end);
         }
-        if let Some(next) = authority[lead..]
-            .find("://")
-            .map(|i| lead + i)
-            .filter(|&i| i < len)
-        {
-            len = scheme_start_of(authority, next);
-        }
-        let end = authority_start + len;
         out.push_str(&rest[..scheme_start]);
-        let masked = mask_userinfo(&rest[scheme_start..end]);
         if authority[..lead].contains("://") {
-            out.push_str(&mask_urls_in_text(&masked, false));
+            out.push_str(&mask_urls_in_text(&masked, masked.len()));
         } else {
             out.push_str(&masked);
         }
@@ -285,9 +468,9 @@ fn mask_urls_in_text(text: &str, past_lead: bool) -> String {
 /// are shown or dropped, as long as nothing shown stands between them. It runs to the
 /// first character that is shown and ends an authority (whitespace or
 /// `/ ? #`), but for a `/` while all it shows after a special scheme's `://`
-/// is `/` and `\`; the scheme is the one shown. Where a span
-/// holds an `@`, shown or dropped, `***@` stands for the span up to its last
-/// `@`.
+/// is `/` and `\`; the scheme is the one shown, or its end after a dropped
+/// character. Where a span holds an `@`, shown or dropped, `***@` stands for
+/// the span up to its last `@`.
 #[must_use]
 pub fn sanitize_text(text: &str) -> String {
     if kept_chars(text).map(|(_, c)| c.len_utf8()).sum::<usize>() == text.len() {
@@ -359,9 +542,9 @@ fn mask_spans(text: &str, keep_dropped: bool, stand_in: impl Fn(&str) -> String)
     let mut span: Option<Span> = None;
     // Whether a `:`, and a `:/`, was just read, dropped characters aside.
     let (mut colon, mut slash) = (false, false);
-    // The first six characters of the scheme shown last, and whether a special
-    // scheme's `:` is shown last but for `/`, `\`, tab and newlines.
-    let (mut scheme, mut special) = (String::new(), false);
+    // Whether a special scheme's `:` is shown last but for `/`, `\`, tab and
+    // newlines.
+    let (mut scheme, mut special) = (SchemeEnd::default(), false);
     for (at, c) in text.char_indices() {
         let shown = kept.next_if(|&(k, _)| k == at).is_some();
         if let Some(open) =
@@ -391,19 +574,12 @@ fn mask_spans(text: &str, keep_dropped: bool, stand_in: impl Fn(&str) -> String)
         let starts = slash && c == '/';
         if shown {
             special = match c {
-                ':' => is_special_scheme(&scheme),
+                ':' => scheme.is_special(),
                 '/' | '\\' | '\t' | '\n' => special,
                 _ => false,
             };
-            if is_scheme_char(c) {
-                // No special scheme is longer than five characters.
-                if scheme.len() < 6 {
-                    scheme.push(c);
-                }
-            } else {
-                scheme.clear();
-            }
         }
+        scheme.read(c, shown);
         (colon, slash) = (
             c == ':' || (!shown && colon),
             (colon && c == '/') || (!shown && slash),
@@ -440,6 +616,54 @@ fn scheme_start_of(text: &str, sep: usize) -> usize {
     }
 }
 
+/// The end of the scheme before a `:`, read as given and as shown: a terminal
+/// joins the word before a dropped character to it, and a sequence may take its
+/// first letter.
+#[derive(Default)]
+struct SchemeEnd {
+    /// The last five characters at most, as no special scheme is longer, each
+    /// with whether a scheme may start there: at the start of the word or
+    /// after a dropped character.
+    readings: [Vec<(char, bool)>; 2],
+    /// Read anew from each `ESC`: [`sanitize_external`] keeps what follows one
+    /// that ends a control string, which can be a sequence of its own.
+    sequence: Sequence,
+    after_dropped: bool,
+}
+
+impl SchemeEnd {
+    fn read(&mut self, c: char, shown: bool) {
+        if c == '\u{1b}' {
+            self.sequence = Sequence::None;
+        }
+        let kept;
+        (self.sequence, kept) = self.sequence.read(c);
+        let dropped = !(shown && kept);
+        for (end, reads) in self.readings.iter_mut().zip([true, shown]) {
+            if reads && is_scheme_char(c) {
+                let starts = end.is_empty() || self.after_dropped;
+                if end.len() == 5 {
+                    end.remove(0);
+                }
+                end.push((c, starts));
+            } else if reads {
+                end.clear();
+            }
+        }
+        self.after_dropped = dropped;
+    }
+
+    /// Whether a scheme that [`is_special_scheme`] ends here.
+    fn is_special(&self) -> bool {
+        self.readings.iter().any(|end| {
+            (0..end.len()).any(|i| {
+                let scheme = || end[i..].iter().map(|&(c, _)| c).collect::<String>();
+                end[i].1 && is_special_scheme(&scheme())
+            })
+        })
+    }
+}
+
 /// Whether a URL parser (WHATWG, as reqwest's) reads another authority than
 /// [`mask_userinfo`]: a special scheme needs no `//` and ends its authority
 /// at `\` too, one but `file` skips any `/` and `\` after its `:`, any
@@ -457,7 +681,7 @@ fn misreads_authority(url: &str, sep: Option<usize>) -> bool {
         return true;
     }
     let rest = &url[sep + "://".len()..];
-    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let authority = &rest[..given_delimiter(rest)];
     let file = scheme.eq_ignore_ascii_case("file");
     let rest_start = skip_shown(rest, &['\t', '\n']);
     special && ((!file && rest_start.starts_with(['/', '\\'])) || authority.contains('\\'))
@@ -1143,50 +1367,113 @@ mod tests {
         }
     }
 
-    /// A client sends the text, so a megabyte of userinfo masked one after
-    /// another, or of escape sequences each holding a `",` and a `://`, takes
-    /// neither stack nor time in proportion to its count.
+    /// A client sends the text, so userinfo masked one after another, or escape
+    /// sequences each holding a `",` and a `://`, take no stack in proportion
+    /// to their count.
     #[test]
-    fn maskers_take_a_long_chain_of_userinfo_in_linear_time() {
-        let n = 175_000;
-        let chain = format!("{}y://z", "a:/\u{7}/@".repeat(n));
-        let escapes = format!("h://{}z", "\x1b]\",a://\u{7}".repeat(n / 2));
-        let input = escapes.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
+    fn maskers_take_a_long_chain_of_userinfo_on_a_small_stack() {
+        let n = 4_000;
         std::thread::Builder::new()
             .stack_size(256 * 1024)
             .spawn(move || {
+                let chain = format!("{}y://z", "a:/\u{7}/@".repeat(n));
                 let record = format!("curl {chain}");
-                let got = [
+                assert_eq!(
                     mask_userinfo(&chain),
-                    sanitize_url(&chain),
-                    sanitize_urls_in_text(&record),
+                    format!("{}y://z", "a:***@".repeat(n))
+                );
+                assert_eq!(sanitize_url(&chain), "***");
+                assert_eq!(sanitize_urls_in_text(&record), record);
+                assert_eq!(
                     sanitize_text(&record),
+                    format!("curl {}y://z", "a://***@".repeat(n))
+                );
+                assert_eq!(
                     mask_urls_in_record(&record),
-                ];
-                let escaped = [
-                    mask_userinfo(&input),
-                    sanitize_url(&input),
-                    sanitize_urls_in_text(&input),
-                    sanitize_text(&input),
-                    mask_urls_in_record(&input),
-                ];
-                tx.send((got, escaped)).unwrap();
+                    format!("curl {}y://z", "a:/\u{7}/<words redacted: 0>@".repeat(n))
+                );
+                let escapes = format!("h://{}z", "\x1b]\",a://\u{7}".repeat(n));
+                assert_eq!(MASKERS.map(|mask| mask(&escapes)), {
+                    let e = escapes.as_str();
+                    [e, "h://***", e, "h://z", e]
+                });
             })
+            .unwrap()
+            .join()
             .unwrap();
-        let (got, escaped) = rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("the maskers finish");
-        let e = escapes.as_str();
-        assert_eq!(escaped, [e, "h://***", e, "h://z", e]);
-        assert_eq!(got[0], format!("{}y://z", "a:***@".repeat(n)));
-        assert_eq!(got[1], "***");
-        assert_eq!(got[2], format!("curl {}y://z", "a:/\u{7}/@".repeat(n)));
-        assert_eq!(got[3], format!("curl {}y://z", "a://***@".repeat(n)));
-        assert_eq!(
-            got[4],
-            format!("curl {}y://z", "a:/\u{7}/<words redacted: 0>@".repeat(n))
-        );
+    }
+
+    const MASKERS: [fn(&str) -> String; 5] = [
+        mask_userinfo,
+        sanitize_url,
+        sanitize_urls_in_text,
+        sanitize_text,
+        mask_urls_in_record,
+    ];
+
+    /// No part of a text is read again for each URL in it, whatever it leaves
+    /// open: the text comes from a host or a client. The steps are counted, so
+    /// a slow machine does not matter.
+    #[test]
+    fn maskers_read_a_text_a_fixed_number_of_times() {
+        let mut shapes: Vec<(&str, String, &str)> = [
+            ("", "a:/\u{7}/@", "y://z"),
+            ("h://", "\x1b]\",a://\u{7}", "z"),
+            ("h://", "x\x1b]a://\u{7}", ""),
+            // A shown `://` past the hidden ones, joined to the `h` before them.
+            ("a://", "h\u{9d}b://", "h\u{7}x://z"),
+            ("a://", "h\u{9d}b://", "h\u{7} @"),
+            ("a://", "h\u{9b}://", "h@z"),
+            // One scheme in another.
+            ("", "a://", ""),
+            ("", "https://", "u:p@h"),
+            ("a://\u{9d}", "b://", "\u{7}/u:p@h"),
+            ("a://\u{9d} ", "b://", "\u{7}/u:p@h"),
+            ("", "https://\u{9d}\\", ""),
+            ("a://", "https://\u{9d}x?\",", "h\u{7}x://z"),
+            // A word shown past a dropped blank and `/`.
+            ("", "a://\u{9d} /\u{7}", "x"),
+            ("", "a://\u{9d} /\u{7}\u{9d}", "x"),
+            ("a://\u{9d}", "b://\u{9d} /", "\u{7}x"),
+            // A word joined to the scheme after it, and a `"` to a `:`.
+            ("", "word\x1b[0mhttps://", "/u:p@h"),
+            ("", "x\x1b[0mhttps:///", ""),
+            ("word", "\x1b[0m", "https:///u:p@h"),
+            ("https://h\"", "\x1b[0m", ":\"a@b\""),
+            ("https://", "h\"\x1b[0m", ":\"a@b\""),
+            ("", "\"https://h\"\x1b[0m:", "\"a@b\""),
+        ]
+        .map(|(head, repeated, tail)| (head, repeated.to_owned(), tail))
+        .into();
+        for start in [
+            "\u{90}", "\u{98}", "\u{9d}", "\u{9e}", "\u{9f}", "\x1b]", "\x1bP", "\x1bX", "\x1b^",
+            "\x1b_",
+        ] {
+            for repeated in [
+                format!("a://x{start} "),
+                format!("a://{start} "),
+                format!("x{start}a://"),
+            ] {
+                let text = repeated.repeat(100);
+                assert_eq!(sanitize_urls_in_text(&text), text);
+                shapes.push(("", repeated, ""));
+            }
+        }
+        // Patterns of these pieces came to 30 steps a byte at most.
+        const LIMIT: usize = 40;
+        for (head, repeated, tail) in shapes {
+            for len in [2_000, 8_000] {
+                let text = format!("{head}{}{tail}", repeated.repeat(len / repeated.len()));
+                for (i, mask) in MASKERS.iter().enumerate() {
+                    let (_, steps) = steps::of(|| mask(&text));
+                    assert!(
+                        steps <= LIMIT * text.len(),
+                        "{steps} steps for {} bytes: {head:?} {repeated:?} {tail:?}, masker {i}",
+                        text.len()
+                    );
+                }
+            }
+        }
     }
 
     /// A hyperlink target with a `/` right after its `://` is masked as well.
@@ -1198,6 +1485,7 @@ mod tests {
                 "curl https://\x1b]8;;ftp:///u:p@x\u{7}/a",
                 "curl https://\x1b]8;;ftp://***@x\u{7}/a",
             ),
+            ("foo://\x1b]ftp://\u{7}\r/u:p@h/", "foo://\x1b]ftp://***@h/"),
         ] {
             assert_eq!(sanitize_urls_in_text(text), want, "{text:?}");
         }
@@ -1323,12 +1611,334 @@ mod tests {
         );
     }
 
-    /// A dropped character after `://` with no `/` or `\` behind it ends the
-    /// authority, as it did.
+    /// A `/`, `?` or `#` inside an escape sequence is not shown, so it does
+    /// not end the authority whose userinfo a terminal shows around it.
     #[test]
-    fn text_keeps_a_dropped_character_past_leading_slashes() {
-        for text in ["curl https://\x1b[1m@host/p", "curl foo://\x1b[:m@\th"] {
+    fn maskers_read_past_a_delimiter_an_escape_sequence_hides() {
+        for (url, want) in [
+            (
+                "https://user:\u{1b}]8;;/x\u{7}password@host/",
+                "https://***@host/",
+            ),
+            ("https://user:pa\u{1b}[?mss@host/", "https://***@host/"),
+            (
+                "https://\u{1b}[?25luser:password@host/",
+                "https://***@host/",
+            ),
+            ("https://u:p\u{9d}#\u{9c}w@host/", "https://***@host/"),
+            ("https:///user:pa\u{1b}[?mss@host/", "https://***@host/"),
+            (
+                "file://user:pa\u{1b}\\\u{1b}[?mss@host/",
+                "file://***@host/",
+            ),
+            (
+                "jar:https://user:pa\u{1b}[?mss@host/",
+                "jar:https://***@host/",
+            ),
+            (
+                "https://user:pa\u{1b}]8;;a://b\u{7}ss@host/",
+                "https://***@host/",
+            ),
+            (
+                "https://user:pa\u{1b}]\",\u{7}ss@host/",
+                "https://***@host/",
+            ),
+            (
+                "https://\u{1b}]8;;a://b/c?d\u{7}user:password@host/",
+                "https://***@host/",
+            ),
+            ("https://host\u{1b}[?25l/p@x", "https://host\u{1b}[?25l/p@x"),
+        ] {
+            assert_eq!(mask_userinfo(url), want, "{url:?}");
+            let text = format!("curl {url} -o f");
+            assert_eq!(
+                sanitize_urls_in_text(&text),
+                format!("curl {want} -o f"),
+                "{text:?}"
+            );
+        }
+        // A tab ends a URL in text, so this one is masked as a single URL only.
+        assert_eq!(
+            mask_userinfo("foo:/\t/user:pa\u{1b}[?mss@host/?u=x://y"),
+            "foo:***@host/?u=x://y"
+        );
+    }
+
+    /// A hyperlink in an authority starts a URL of its own, masked as one.
+    #[test]
+    fn text_masks_a_hyperlink_target_inside_an_authority() {
+        for (text, want) in [
+            (
+                "curl file://x\x1b]8;;https:///u:p@x\u{7}/a",
+                "curl file://x\x1b]8;;https://***@x\u{7}/a",
+            ),
+            (
+                "curl https://x\x1b]8;;ftp://u:p@y\u{7}/a",
+                "curl https://x\x1b]8;;ftp://***@y\u{7}/a",
+            ),
+            (
+                "curl https://u:p@h\x1b]8;;ftp://v:q@y\u{7}/a",
+                "curl https://***@h\x1b]8;;ftp://***@y\u{7}/a",
+            ),
+            // The outer URL has no authority to mask, so its path hides none.
+            (
+                "curl foo:///x\x1b]8;;ftp://u:p@y\u{7}z@h/a",
+                "curl foo:///x\x1b]8;;ftp://***@h/a",
+            ),
+            (
+                "{\"a\":\"https://h\x1b]x\",\"b\":\"c@d\"}",
+                "{\"a\":\"https://h\x1b]x\",\"b\":\"c@d\"}",
+            ),
+        ] {
+            assert_eq!(sanitize_urls_in_text(text), want, "{text:?}");
+        }
+    }
+
+    /// The bytes as given end the authority, also at a delimiter that a
+    /// caller masking hidden userinfo on its own will mark.
+    #[test]
+    fn mask_userinfo_as_given_ends_at_a_hidden_delimiter() {
+        for (url, want) in [
+            (
+                "https://user:pa\u{1b}[?mss@host/",
+                "https://user:pa\u{1b}[?mss@host/",
+            ),
+            ("https:///user:password@host/p", "https://***@host/p"),
+            ("https://u:p\u{1b}[m@host/", "https://***@host/"),
+        ] {
+            assert_eq!(mask_userinfo_as_given(url), want, "{url:?}");
+        }
+    }
+
+    /// A dropped character after `://` does not end the authority, but
+    /// whitespace does, shown or not, as a shell splits the word there.
+    #[test]
+    fn text_ends_a_url_at_whitespace_an_escape_sequence_holds() {
+        for (text, want) in [
+            ("curl https://\x1b[1m@host/p", "curl https://***@host/p"),
+            ("curl foo://\x1b[:m@\th", "curl foo://***@\th"),
+            (
+                "curl https://x\x1b]0;a b\u{7}@host/p",
+                "curl https://x\x1b]0;a b\u{7}@host/p",
+            ),
+        ] {
+            assert_eq!(sanitize_urls_in_text(text), want, "{text:?}");
+        }
+    }
+
+    /// Whitespace a sequence right after `://` holds ends the URL there too,
+    /// so the lines after it stay, unless a `/` is shown after the sequence: a
+    /// terminal joins that to the `://`.
+    #[test]
+    fn text_ends_a_url_at_whitespace_a_leading_sequence_holds() {
+        for text in [
+            "https://\x1b]x\nline one\n/usr/bin\nroot@h done\n/end\n",
+            "https://\x1b]x\nline one\n/usr/bin\nroot@h done\n/end\n\u{7}z",
+            "https://\u{9d}x\n/usr/bin\nroot@h done\n/end\n",
+        ] {
             assert_eq!(sanitize_urls_in_text(text), text, "{text:?}");
+        }
+        for (text, want) in [
+            ("https://\x1b]0;a b\u{7}/u:p@h/x", "https://***@h/x"),
+            ("https://\x1b]0;a: /b\u{7}u:p@h/x", "https://***@h/x"),
+            // The last dropped character, which ends the sequence, is a `\`.
+            ("https://\x1b]0;a b\x1b\\u:p@h/x", "https://***@h/x"),
+            (
+                "https://\x1b]x\ny@z\n/b\u{7}h/x",
+                "https://\x1b]x\ny@z\n/b\u{7}h/x",
+            ),
+            // A URL further on in the open string is masked as one.
+            (
+                "https://\x1b]x ftp://\u{200b}/u:p@h/x",
+                "https://\x1b]x ftp://***@h/x",
+            ),
+            (
+                "https://\x1b]x ftp:///u:p@h\ty@z",
+                "https://\x1b]x ftp://***@h\ty@z",
+            ),
+        ] {
+            assert_eq!(sanitize_urls_in_text(text), want, "{text:?}");
+        }
+    }
+
+    /// A special scheme right after a dropped character is read on its own, not
+    /// joined to the word before.
+    #[test]
+    fn text_masks_a_special_scheme_after_a_dropped_character() {
+        for (text, want) in [
+            (
+                "https://x\u{9c}ftp:///u:p@h/",
+                "https://x\u{9c}ftp://***@h/",
+            ),
+            ("curl\0https:///u:p@h/\0-v", "curl\0https://***@h/\0-v"),
+            // The letters a sequence ends with are not of the scheme.
+            (
+                "https://host\x1b[0mhttps:///u:p@h2/p",
+                "https://host\x1b[0mhttps://***@h2/p",
+            ),
+            (
+                "word\x1b[0m\x1b(Bftp://\\u:p@h/",
+                "word\x1b[0m\x1b(Bftp://***@h/",
+            ),
+            (
+                "\x1b]8;;a://b/c\u{7}\x1b[31mhttps:///u:p@h/p",
+                "\x1b]8;;a://b/c\u{7}\x1b[31mhttps://***@h/p",
+            ),
+            (
+                "word\x1b[0mhtt\x1b[1mps:///u:p@h/",
+                "word\x1b[0mhtt\x1b[1mps://***@h/",
+            ),
+            (
+                "ht\x1b]8;;a://b/c\u{7}tps:///u:p@h/",
+                "ht\x1b]8;;a://b/c\u{7}tps://***@h/",
+            ),
+            // An `ESC` ends an open string and starts a colour code.
+            (
+                "https://x\x1b]0;t\x1b[0mhttps:///u:p@h/",
+                "https://x\x1b]0;t\x1b[0mhttps://***@h/",
+            ),
+            (
+                "https://x\x1b]0;t\x1b(Bhttps:///u:p@h/",
+                "https://x\x1b]0;t\x1b(Bhttps://***@h/",
+            ),
+            // What may end the authority is hidden in the userinfo.
+            (
+                "word\x1b[0mhttps:///u:p\x1b]\",\u{7}w@h/",
+                "word\x1b[0mhttps://***@h/",
+            ),
+            (
+                "word\x1b[0mhttps:///u:p\x1b]8;;a://b\u{7}w@h/",
+                "word\x1b[0mhttps://***@h/",
+            ),
+            // As given, where a sequence takes the first letter or all of it.
+            ("a\x1b[https:///u:p@h/", "a\x1b[https://***@h/"),
+            ("http\x1bPws:///u:p@h/", "http\x1bPws://***@h/"),
+            // A parser reads these as given: no special scheme, or a path.
+            ("wordhttps:///u:p@h/", "wordhttps:///u:p@h/"),
+            ("a\x1b[0mxhttps:///u:p@h/", "a\x1b[0mxhttps:///u:p@h/"),
+            ("a\x1b[0mfile:///u:p@h/", "a\x1b[0mfile:///u:p@h/"),
+        ] {
+            assert_eq!(sanitize_urls_in_text(text), want, "{text:?}");
+        }
+    }
+
+    /// A colour code between a `"` and the `,` or `:` after it does not keep
+    /// that `"` from closing a JSON string. An invisible character alone does:
+    /// it can be of a password.
+    #[test]
+    fn text_keeps_coloured_compact_json() {
+        for text in [
+            "{\"a\":\"https://h2\"\x1b[0m\x1b[1;39m:\x1b[0;32m\"a@b\"\x1b[0m}",
+            "[\"https://h2\"\x1b[0m\x1b[1;39m,\x1b[0;32m\"a@b\"\x1b[0m]",
+            "{\"a\":\"https://h2\"\x1b[1;39m}\x1b[0m@x",
+            "[\"https://h2\"\x1b[1;39m]\x1b[0m@x",
+        ] {
+            assert_eq!(sanitize_urls_in_text(text), text);
+        }
+        for (text, want) in [
+            (
+                "{\"https://u:p@h\"\x1b[0m:\x1b[0;32m\"a@b\"}",
+                "{\"https://***@h\"\x1b[0m:\x1b[0;32m\"a@b\"}",
+            ),
+            ("https://u:p\"\u{200b},w@h/", "https://***@h/"),
+            ("https://u:p\"\x1b[0mx,w@h/", "https://***@h/"),
+        ] {
+            assert_eq!(sanitize_urls_in_text(text), want, "{text:?}");
+        }
+    }
+
+    /// No argument or environment entry holds a NUL, so what follows one is
+    /// not part of the URL.
+    #[test]
+    fn text_ends_a_url_at_a_nul() {
+        for (text, want) in [
+            (
+                "P=http://proxy:3128\0USER=root\0MAIL=root@x\0",
+                "P=http://proxy:3128\0USER=root\0MAIL=root@x\0",
+            ),
+            (
+                "P=http://u:p@proxy:3128\0MAIL=root@x\0",
+                "P=http://***@proxy:3128\0MAIL=root@x\0",
+            ),
+            (
+                "P=http://\0/bin\0MAIL=root@x",
+                "P=http://\0/bin\0MAIL=root@x",
+            ),
+            ("P=http://\0/root@x", "P=http://\0/root@x"),
+            ("P=http://x\x1b]a\0b\u{7}@h", "P=http://x\x1b]a\0b\u{7}@h"),
+        ] {
+            assert_eq!(sanitize_urls_in_text(text), want, "{text:?}");
+        }
+    }
+
+    /// A `#` ends the authority, also one that only the given bytes hold.
+    #[test]
+    fn mask_userinfo_ends_an_authority_at_a_fragment() {
+        let url = "https://h.example#a@b";
+        assert_eq!(mask_userinfo(url), url);
+        for url in [url, "https:///u:p\u{1b}[?m@h/", "https://u:p\u{1b}[#m@h/"] {
+            assert_eq!(mask_userinfo_as_given(url), url, "{url:?}");
+        }
+    }
+
+    /// Which `/` a sequence right after `://` holds or joins to it starts the
+    /// authority.
+    #[test]
+    fn text_finds_the_authority_past_a_leading_sequence() {
+        for (text, want) in [
+            // Hidden slashes before any whitespace do.
+            ("https://\u{1b}[://@h/", "https://***@h/"),
+            // Whitespace ends the URL without a hidden `/` after it.
+            (
+                "https://\u{1b}]0;/a b\u{7}@h/",
+                "https://\u{1b}]0;/a b\u{7}@h/",
+            ),
+            (
+                "https://\u{1b}]0;a b\u{7}@h/",
+                "https://\u{1b}]0;a b\u{7}@h/",
+            ),
+            (
+                "https://\u{1b}]0;a b\u{7}/\u{1b}]0;a b\u{7}@h/",
+                "https://\u{1b}]0;a b\u{7}/\u{1b}]0;a b\u{7}@h/",
+            ),
+            // The first word shown ends at its own `/`, or is another scheme.
+            (
+                "https://\u{1b}]x\ny@z\n/b\u{7}h/x a@b",
+                "https://\u{1b}]x\ny@z\n/b\u{7}h/x a@b",
+            ),
+            (
+                "https://\u{1b}] /@\u{7}\u{1b}[m://x",
+                "https://\u{1b}] /@\u{7}\u{1b}[m://x",
+            ),
+            // The second reading, of a hidden URL, skips no hidden slash.
+            (
+                "https://\u{1b}]/@\u{200b}/://\u{7}/x",
+                "https://\u{1b}]/@\u{200b}/://\u{7}/x",
+            ),
+        ] {
+            assert_eq!(sanitize_urls_in_text(text), want, "{text:?}");
+        }
+    }
+
+    /// The part before a hidden URL ends after the last character shown.
+    #[test]
+    fn text_cuts_an_authority_before_a_hidden_url() {
+        for (text, want) in [
+            (
+                "https://é\u{1b}]8;;ftp://x\u{7}/",
+                "https://é\u{1b}]8;;ftp://x\u{7}/",
+            ),
+            (
+                "https://\u{1b}]0;a @b\u{7}/\u{1b}]8;;ftp://x\u{7}h/p",
+                "https://***@b\u{7}/\u{1b}]8;;ftp://x\u{7}h/p",
+            ),
+            // An `@` in the path is not one of the authority.
+            (
+                "https://u:p@h\u{1b}]8;;a://b@c\u{7}/x@y",
+                "https://***@h\u{1b}]8;;a://***@c\u{7}/x@y",
+            ),
+        ] {
+            assert_eq!(sanitize_urls_in_text(text), want, "{text:?}");
         }
     }
 
@@ -1858,6 +2468,11 @@ mod tests {
                 "https:\x1b[:m///user:password@host/p",
                 "https://***@host/p",
                 "https:\x1b[:m//<words redacted: 1>@host/p",
+            ),
+            (
+                "word\x1b[0mftp:///user:password@host/p",
+                "wordftp://***@host/p",
+                "word\x1b[0mftp://<words redacted: 1>@host/p",
             ),
         ] {
             assert_eq!(sanitize_text(text), shown, "{text:?}");

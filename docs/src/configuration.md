@@ -390,9 +390,15 @@ oscrc.
   lines written while a command runs and the timeout prompt show the command
   as one line: escape sequences, invisible and other control characters are
   dropped before the masking, and a line feed, tab or Unicode line separator
-  becomes a space. The stored log keeps the host's control characters: one
-  between a password and its `@`, alone or in a terminal escape sequence, hides
-  the URL from that masking. The REPL's pager drops them and masks the URL as it is then shown,
+  becomes a space. The stored log keeps the host's control characters and
+  masks the userinfo a terminal shows around them, but does not find a URL whose
+  `://` one of them splits. A NUL or any whitespace (carriage return, form feed
+  and Unicode spaces included) ends the URL, also inside a terminal escape
+  sequence: a password that holds one is not masked there. One exception is
+  whitespace a terminal does not show, right after the `://`: it does not end
+  the URL where a `/` or `\` is shown next, or where a hidden one follows it and
+  the word shown next holds an `@`. The REPL's pager drops the
+  escape sequences and control characters and masks the URL as it is then shown,
   each line on its own: a password that a line break separates from its `@` is
   not masked.
 - Every command a host runs is kept with its output on disk, in

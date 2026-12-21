@@ -540,7 +540,7 @@ mod tests {
         use mtui_types::enums::TargetState;
         use mtui_types::hostlog::CommandLog;
 
-        let given = "see https://alice:s3cret\u{9b}@host.example/p";
+        let given = "see https://alice:s3cret\u{9b}@host.example/p\u{7}";
         let record = r#"{"a":"https://host","email":"a@b.c"}"#;
         let shown = |is_repl: bool| async move {
             let conn = MockConnection::new("h1").with_default(CommandLog::new(
@@ -572,7 +572,11 @@ mod tests {
             "{repl:?}"
         );
         assert!(repl.contains(&format!("\n{record}\n")), "{repl:?}");
-        assert!(headless.contains(&format!("\n{given}\n")), "{headless:?}");
+        // Headless output is the stored record, unfiltered but masked.
+        assert!(
+            headless.contains("\nsee https://***@host.example/p\u{7}\n"),
+            "{headless:?}"
+        );
     }
 
     #[tokio::test]

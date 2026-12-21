@@ -619,7 +619,7 @@ fn arms_next(token: &str) -> bool {
 /// Mask one whitespace-delimited token in place.
 fn mask_token(token: &str) -> Cow<'_, str> {
     if token.contains("://") {
-        let stripped = mtui_types::url_redaction::mask_userinfo(token);
+        let stripped = mtui_types::url_redaction::mask_userinfo_as_given(token);
         return if stripped == token {
             Cow::Borrowed(token)
         } else {
