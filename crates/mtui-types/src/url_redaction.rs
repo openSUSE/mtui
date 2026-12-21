@@ -43,6 +43,22 @@ use crate::sanitize::{kept_chars, sanitize_external};
 /// `?`, `#` or `\` of the input, shown or dropped, stands before that `@` and
 /// after the plain scheme, if any: the text after the `@` may then be no host
 /// the URL points at, and only the scheme and `***` are returned.
+///
+/// Only the scheme and `***` are also returned where the text as shown may
+/// name another host than a URL parser reads. The scheme and authority are
+/// found as a WHATWG parser finds them on the input: past leading C0 controls
+/// and spaces, with tabs and newlines removed, the scheme runs to the first
+/// `:`. For a special scheme (`http`, `https`, `ws`, `wss`, `ftp`) the
+/// authority starts past every `/` and `\` after it, and for `file` only
+/// after exactly two of them (`file:///p` has an empty one); either ends at
+/// the next `/`, `?`, `#` or `\`. For another scheme it starts only after
+/// `//` and ends at the next `/`, `?` or `#`. That is so where a character
+/// of the scheme, its `:` or the slashes after it is dropped, where a `/`,
+/// `?`, `#` or `\` is dropped up to the end of the authority, or where the
+/// shown text, read the same way, has another authority. Where the input has
+/// no authority so found, that of the shown text is checked, and where that
+/// has none either, the authority runs from the first shown `://` (or the
+/// start) to the next shown `/`, `?`, `#` or `\`.
 #[must_use]
 pub fn sanitize_url(url: &str) -> String {
     let shown = |text: &str| sanitize_external(text, None).replace(['\n', '\t'], "");
@@ -54,6 +70,9 @@ pub fn sanitize_url(url: &str) -> String {
         .find("://")
         .filter(|&sep| sep > 0 && url[..sep].chars().all(is_scheme_char))
         .map_or(0, |sep| sep + "://".len());
+    if drops_a_delimiter_in_the_authority(url) {
+        return format!("{}***", &url[..scheme]);
+    }
     let authority_end = url[scheme..]
         .find(['/', '?', '#'])
         .map(|end| scheme + end)
@@ -288,24 +307,117 @@ fn scheme_start_of(text: &str, sep: usize) -> usize {
 }
 
 /// Whether a URL parser (WHATWG, as reqwest's) reads another authority than
-/// [`mask_userinfo`]: a special scheme needs no `//`, skips any `/` and `\`
-/// after its `:` and ends its authority at `\` too, and any scheme ends at
-/// its first `:`.
+/// [`mask_userinfo`]: a special scheme needs no `//` and ends its authority
+/// at `\` too, one but `file` skips any `/` and `\` after its `:`, and any
+/// scheme ends at its first `:`.
 fn misreads_authority(url: &str) -> bool {
     let start = url.len() - url.trim_start_matches(|c: char| c <= ' ').len();
     let Some(colon) = url[start..].find(':').map(|i| start + i) else {
         return false;
     };
     let scheme = &url[start..colon];
-    let special = ["http", "https", "ws", "wss", "ftp"]
-        .iter()
-        .any(|s| scheme.eq_ignore_ascii_case(s));
+    let special = is_special(scheme);
     let Some(sep) = url.find("://") else {
         return special;
     };
     let rest = &url[sep + "://".len()..];
     let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
-    sep != colon || (special && (rest.starts_with('/') || authority.contains('\\')))
+    let file = scheme.eq_ignore_ascii_case("file");
+    sep != colon || (special && ((!file && rest.starts_with('/')) || authority.contains('\\')))
+}
+
+/// Whether the authority shown may not be the one a parser reads, as
+/// [`sanitize_url`] describes.
+fn drops_a_delimiter_in_the_authority(url: &str) -> bool {
+    let is_delimiter = |c: char| matches!(c, '/' | '?' | '#' | '\\');
+    // A parser removes every tab and newline before it reads the input.
+    let read: Vec<_> = url
+        .char_indices()
+        .filter(|&(_, c)| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let kept: Vec<_> = kept_chars(url)
+        .filter(|&(_, c)| !matches!(c, '\n' | '\t'))
+        .collect();
+    let shown = |at: usize| kept.binary_search_by_key(&at, |&(k, _)| k).is_ok();
+    let as_shown = |span: Option<(usize, usize)>| {
+        span.map(|(start, end)| {
+            let next = |at: usize| kept.partition_point(|&(k, _)| k < at);
+            (next(start), next(end))
+        })
+    };
+    let input = authority(&read, url.len());
+    let output = authority(&kept, url.len());
+    if let (Some((_, a)), Some((_, b))) = (input, output)
+        && as_shown(a) != as_shown(b)
+    {
+        return true;
+    }
+    if let Some((from, Some((start, _)))) = input
+        && read
+            .iter()
+            .any(|&(at, _)| (from..start).contains(&at) && !shown(at))
+    {
+        return true;
+    }
+    let window = |parsed: Option<(usize, Option<(usize, usize)>)>| {
+        parsed.and_then(|(from, span)| span.map(|(_, end)| (from, end)))
+    };
+    let (from, end) = window(input).or(window(output)).unwrap_or_else(|| {
+        let from = kept
+            .windows(3)
+            .position(|w| [w[0].1, w[1].1, w[2].1] == [':', '/', '/'])
+            .map_or(0, |i| kept[i + 2].0 + 1);
+        let end = kept
+            .iter()
+            .find(|&&(at, c)| at >= from && is_delimiter(c))
+            .map_or(url.len(), |&(at, _)| at);
+        (from, end)
+    });
+    url.char_indices()
+        .any(|(at, c)| (from..=end).contains(&at) && is_delimiter(c) && !shown(at))
+}
+
+/// Where a URL parser reads the scheme of `chars` (characters with their
+/// offsets in a text of `len` bytes) to start, and its authority's span, if
+/// any; `None` where it reads no scheme.
+fn authority(chars: &[(usize, char)], len: usize) -> Option<(usize, Option<(usize, usize)>)> {
+    let chars = &chars[chars.iter().take_while(|&&(_, c)| c <= ' ').count()..];
+    let colon = chars.iter().position(|&(_, c)| !is_scheme_char(c))?;
+    if chars[colon].1 != ':' || !chars.first()?.1.is_ascii_alphabetic() {
+        return None;
+    }
+    let scheme: String = chars[..colon].iter().map(|&(_, c)| c).collect();
+    let special = is_special(&scheme);
+    let rest = &chars[colon + 1..];
+    let file = scheme.eq_ignore_ascii_case("file");
+    let start = if file {
+        // A `file` host follows exactly two `/` or `\`; the path, anything else.
+        let [(_, '/' | '\\'), (_, '/' | '\\'), ..] = rest else {
+            return Some((chars[0].0, None));
+        };
+        2
+    } else if special {
+        rest.iter()
+            .take_while(|&&(_, c)| matches!(c, '/' | '\\'))
+            .count()
+    } else if rest.iter().take(2).filter(|&&(_, c)| c == '/').count() == 2 {
+        2
+    } else {
+        return Some((chars[0].0, None));
+    };
+    let end = rest[start..]
+        .iter()
+        .position(|&(_, c)| matches!(c, '/' | '?' | '#') || (special && c == '\\'))
+        .map_or(rest.len(), |n| start + n);
+    let at = |i: usize| rest.get(i).map_or(len, |&(at, _)| at);
+    Some((chars[0].0, Some((at(start), at(end)))))
+}
+
+/// Whether a URL parser reads `scheme` as special.
+fn is_special(scheme: &str) -> bool {
+    ["http", "https", "ws", "wss", "ftp", "file"]
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s))
 }
 
 /// Whether `b` is printable ASCII a URL parser neither skips nor reads as `/`.
@@ -528,6 +640,104 @@ mod tests {
         }
     }
 
+    /// A `/`, `?`, `#` or `\` that a dropped sequence holds ends the authority
+    /// a parser reads, so the text joined across it is no host to show.
+    #[test]
+    fn sanitize_url_shows_no_host_joined_across_a_dropped_delimiter() {
+        for (url, want) in [
+            ("https://go\u{1b}]/\u{7}od.example/p", "https://***"),
+            ("https://u@go\u{1b}]/\u{7}od.example", "https://***"),
+            ("foo://UUU@\u{9d}/\u{9c}host.example", "foo://***"),
+            ("https://go\u{9d}?\u{9c}od.example/p", "https://***"),
+            ("https://go\u{90}#\u{9c}od.example", "https://***"),
+            ("https://go\u{9b}\\od.example", "https://***"),
+            // A parser strips the leading control: the host is still `go`.
+            ("\u{7}https://go\u{1b}]/\u{7}od.example/p", "***"),
+            ("https:/\t/go\u{1b}]/\u{7}od.example/p", "***"),
+            // A parser skips every `/` and `\` after a special scheme's `:`.
+            ("https:/go\u{1b}]/\u{7}od.example/p", "***"),
+            ("https:///go\u{1b}]/\u{7}od.example/p", "https://***"),
+            ("https:\\go\u{1b}]/\u{7}od.example", "***"),
+            ("https://\\go\u{1b}]/\u{7}od.example", "https://***"),
+            ("HTTPS:/go\u{1b}]/\u{7}od.example", "***"),
+            ("http:/go\u{1b}]/\u{7}od.example", "***"),
+            ("ws:/go\u{1b}]/\u{7}od.example", "***"),
+            ("wss:/go\u{1b}]/\u{7}od.example", "***"),
+            // A parser strips a leading space too.
+            (" https:/go\u{1b}]/\u{7}od.example/p", "***"),
+            (" https:///go\u{1b}]/\u{7}od.example/p", "***"),
+            (" https:\\go\u{1b}]/\u{7}od.example", "***"),
+            ("  \u{7} HTTPS:/go\u{1b}]/\u{7}od.example", "***"),
+            ("ftp:///go\u{9d}?\u{9c}od.example", "ftp://***"),
+            ("file:\\\\go\u{1b}]/\u{7}od.example", "***"),
+            ("https:/\u{1b}]/\u{7}/good.example/p", "***"),
+            // A parser strips a leading `ESC`, which as shown takes a letter.
+            ("\u{1b}https:/go\u{1b}]/\u{7}od.example/p", "***"),
+            ("\u{1b} https:/go\u{1b}]/\u{7}od.example/p", "***"),
+            ("\u{1b}https:\\go\u{1b}]/\u{7}od.example", "***"),
+            ("\u{1b}wss:/go\u{1b}]/\u{7}od.example", "***"),
+            ("\u{1b}xhttps:/go\u{1b}]/\u{7}od.example", "***"),
+            ("\u{1b}hfoo://host.example/p", "***"),
+            // A parser ends the host at the dropped `?`.
+            ("https://good.example\u{9d}?\u{9c}/p", "https://***"),
+            // A parser reads no scheme here; the shown text is read instead.
+            ("ht\u{7}tps:/go\u{1b}]/\u{7}od.example", "***"),
+            // The host a parser reads is the dropped control.
+            ("https:/\u{7}/good.example/p", "***"),
+            ("foo:/\u{7}/good.example/p", "***"),
+            // A parser ends a special scheme's host at `\`, and no other's.
+            (
+                "https://host.example\\a\u{1b}]/\u{7}b",
+                "https://host.example\\ab",
+            ),
+            ("foo://host.example\\a\u{1b}]/\u{7}b", "foo://***"),
+            // A scheme starts with a letter and ends at `:`: a parser reads
+            // none here.
+            ("\u{1b}1foo://host.example/p", "foo://host.example/p"),
+            ("ht\u{7}tps://host.example/p", "https://host.example/p"),
+            // The authority ends at `?` and `#` too.
+            (
+                "https://host.example?a\u{1b}]/\u{7}b",
+                "https://host.example?ab",
+            ),
+            (
+                "https://host.example#a\u{1b}]/\u{7}b",
+                "https://host.example#ab",
+            ),
+            // A parser removes a tab or newline, as the filter does.
+            ("https:/\t/host.example/p\u{7}", "https://host.example/p"),
+            ("https:/\n/host.example/p\u{7}", "https://host.example/p"),
+            ("https:/\r/host.example/p", "https://host.example/p"),
+            // Only `//` right after a non-special scheme's `:` opens an
+            // authority, so the joined text here is in the path.
+            ("foo:///go\u{1b}]/\u{7}od.example", "foo:///good.example"),
+            ("foo:/go\u{1b}]/\u{7}od.example", "foo:/good.example"),
+            // Past the first shown `/`, or with no delimiter in it, a dropped
+            // sequence joins no host.
+            (
+                "https://host.example/a\u{1b}]/\u{7}b",
+                "https://host.example/ab",
+            ),
+            (
+                "https://\u{1b}[1mhost\u{1b}[0m.example/p",
+                "https://host.example/p",
+            ),
+            // With no scheme read in either text, the authority is taken from
+            // the first shown `://` to the first shown delimiter.
+            ("1foo://go\u{1b}]/\u{7}od.example/p", "1foo://***"),
+            (
+                "1foo\u{1b}]/\u{7}://host.example/p",
+                "1foo://host.example/p",
+            ),
+            (
+                "1foo://host.example/a\u{1b}]/\u{7}b",
+                "1foo://host.example/ab",
+            ),
+        ] {
+            assert_eq!(sanitize_url(url), want, "{url:?}");
+        }
+    }
+
     /// A parser skips `/`, `\`, tab and newlines after a special scheme's
     /// `:`, so an authority that is empty or not printable ASCII ends no
     /// userinfo at its first `/`.
@@ -655,6 +865,26 @@ mod tests {
             ("https:alice:s3cret@host.example/x", "***@host.example/x"),
             ("ftp:attacker.example/x@good.example", "***"),
             ("ws://attacker.example\\x@good.example", "ws://***"),
+        ] {
+            assert_eq!(sanitize_url(url), want, "{url:?}");
+        }
+    }
+
+    /// `file` is a special scheme too: a parser ends its host at `\`, but
+    /// reads one only after exactly two `/` or `\`, so `file:///` is no
+    /// misread.
+    #[test]
+    fn sanitize_url_reads_file_as_a_special_scheme() {
+        for (url, want) in [
+            ("file://attacker.example\\x@good.example", "file://***"),
+            ("FILE:attacker.example/x@good.example", "***"),
+            ("file:///p", "file:///p"),
+            ("file:///home/u/a@b.txt", "file:///home/u/a@b.txt"),
+            ("file://host/p", "file://host/p"),
+            ("file://localhost/etc/x", "file://localhost/etc/x"),
+            ("file:///go\u{1b}]/\u{7}od.example", "file:///good.example"),
+            ("file:/go\u{1b}]/\u{7}od.example", "file:/good.example"),
+            ("file://go\u{1b}]/\u{7}od.example", "file://***"),
         ] {
             assert_eq!(sanitize_url(url), want, "{url:?}");
         }

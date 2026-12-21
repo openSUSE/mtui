@@ -1652,6 +1652,20 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   failed` lines are unchanged. MCP: the tool name in the
   `audit log: outcome record lost` warning is cleaned and masked the same way,
   and one cut at 1,024 characters now ends in `…[truncated]` (#1227).
+- A URL from a document or a server is no longer shown with a host it does
+  not have where a terminal escape sequence holds the `/`, `?`, `#` or `\`
+  that ends its authority: `https://go<ESC>]/<BEL>od.example/p` was shown as
+  `https://good.example/p`. The scheme and authority are now found as a URL
+  parser finds them in the input, past leading controls and spaces, so a
+  sequence that takes a scheme letter with it no longer changes them. Where
+  one of these characters, or a character of the scheme, its `:` or the
+  slashes after it, is dropped up to the end of the authority, or the text
+  as shown reads another authority, only the URL's plain scheme, if any,
+  and `***` are shown. A `file` URL is now read as a URL parser reads it:
+  its authority follows exactly two `/` or `\` and ends at `\` too, so one
+  with no `//` after its scheme or a `\` in its authority is masked as an
+  `https` one is, while `file:///path` has an empty authority and is shown
+  as before (#1241).
 - MCP: `report_statistics_write` refuses a value with no part to store and
   none dropped, such as `{}` or `{"time": {}}`, with a text that says it is
   empty. The refusal ended in `fits: []`, which gave no reason. A value whose parts were all dropped is
