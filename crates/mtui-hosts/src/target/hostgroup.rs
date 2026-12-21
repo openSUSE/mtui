@@ -4602,6 +4602,65 @@ mod tests {
         assert_records(&g, "h1", Some(OP_HOLD), Some(POOL_COMMENT));
     }
 
+    /// A host that never reconnects is not recovered, whatever it held, and its
+    /// neighbour in the same fan-out still is.
+    #[tokio::test]
+    async fn a_host_that_never_reconnects_keeps_its_holds_untouched_beside_a_recovered_one() {
+        let (m1, m2) = (rebooted_mock("h1").failing_reconnect(), rebooted_mock("h2"));
+        let mut g = HostsGroup::new(
+            vec![
+                holding(&m1, "h1", Some(OP_HOLD), Some(POOL_COMMENT)).await,
+                holding(&m2, "h2", Some(OP_HOLD), Some(POOL_COMMENT)).await,
+            ],
+            false,
+        );
+        for conn in [&m1, &m2] {
+            wipe(conn, TARGET_LOCK_PATH).await;
+            wipe(conn, POOL_LOCK_PATH).await;
+        }
+        let before = m1.sftp_ops();
+
+        let report = reboot_named(&mut g, &["h1", "h2"]).await;
+
+        assert!(matches!(
+            report.outcomes["h1"],
+            Err(HostError::ReconnectFailed { .. })
+        ));
+        assert!(report.outcomes["h2"].is_ok());
+        assert!(
+            report.lost_holds.is_empty(),
+            "nothing was attempted on h1: {:?}",
+            report.lost_holds
+        );
+        assert_files(&m1, None, None);
+        assert_eq!(m1.sftp_ops(), before, "no SFTP operation on the lost host");
+        assert_records(&g, "h1", Some(OP_HOLD), Some(POOL_COMMENT));
+        assert_files(&m2, Some(OP_HOLD), Some(POOL_COMMENT));
+        assert_records(&g, "h2", Some(OP_HOLD), Some(POOL_COMMENT));
+    }
+
+    #[tokio::test]
+    async fn a_transactional_host_that_never_reconnects_keeps_its_holds_untouched() {
+        let m1 = rebooted_mock("h1").failing_reconnect();
+        let mut g = HostsGroup::new(
+            vec![holding(&m1, "h1", Some(OP_HOLD), Some(POOL_COMMENT)).await],
+            false,
+        );
+        wipe(&m1, TARGET_LOCK_PATH).await;
+        wipe(&m1, POOL_LOCK_PATH).await;
+        let before = m1.sftp_ops();
+
+        let report = g.reboot_transactional(&reboot_map(&["h1"])).await;
+
+        let failures = report.failures();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].cause, RebootFailureCause::Unreachable);
+        assert!(report.lost_holds.is_empty(), "{:?}", report.lost_holds);
+        assert_files(&m1, None, None);
+        assert_eq!(m1.sftp_ops(), before, "no SFTP operation on the lost host");
+        assert_records(&g, "h1", Some(OP_HOLD), Some(POOL_COMMENT));
+    }
+
     /// Losing a hold and failing the reboot are separate verdicts. Over four hosts:
     /// lost-and-rebooted (h1), unreachable (h2), reboot that never happened whose
     /// hold was also taken (h3), and clean (h4).
@@ -4718,6 +4777,101 @@ mod tests {
                 (!foreign_pool).then_some(POOL_COMMENT),
             );
         }
+    }
+
+    /// A host outside the selection is not rebooted, relocked or recovered, even
+    /// though it holds both locks and a relock comment is given; the relock still
+    /// reaches the selected host that held nothing.
+    #[tokio::test]
+    async fn reboot_selected_leaves_a_non_selected_host_and_its_holds_untouched() {
+        let [m1, m2, m3, m4] = ["h1", "h2", "h3", "h4"].map(rebooted_mock);
+        let mut g = HostsGroup::new(
+            vec![
+                holding(&m1, "h1", Some(OP_HOLD), Some(POOL_COMMENT)).await,
+                holding(&m2, "h2", Some(OP_HOLD), Some(POOL_COMMENT)).await,
+                holding(&m3, "h3", None, None).await,
+                holding(&m4, "h4", None, None).await,
+            ],
+            false,
+        );
+        wipe(&m1, TARGET_LOCK_PATH).await;
+        wipe(&m1, POOL_LOCK_PATH).await;
+        let seen = |c: &MockConnection| {
+            (
+                c.sftp_ops(),
+                c.commands(),
+                c.file_contents(TARGET_LOCK_PATH),
+                c.file_contents(POOL_LOCK_PATH),
+            )
+        };
+        let (before2, before3) = (seen(&m2), seen(&m3));
+
+        let report = g
+            .reboot_selected("systemctl reboot", "PI testing", &hosts(&["h1", "h4"]))
+            .await;
+
+        assert_eq!(
+            report
+                .outcomes
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["h1", "h4"]
+        );
+        assert!(report.lost_holds.is_empty(), "{:?}", report.lost_holds);
+        assert_files(&m1, Some(OP_HOLD), Some(POOL_COMMENT));
+        assert_files(&m4, Some("PI testing"), None);
+        assert_eq!(seen(&m2), before2, "h2 was not selected");
+        assert_records(&g, "h2", Some(OP_HOLD), Some(POOL_COMMENT));
+        assert_eq!(seen(&m3), before3, "h3 was not selected");
+        assert_eq!(m2.reconnect_count() + m3.reconnect_count(), 0);
+    }
+
+    /// The transactional selection skips a disabled host in every phase, the hold
+    /// recovery included, and a host outside the reboot map is left alone too.
+    #[tokio::test]
+    async fn a_transactional_reboot_leaves_a_disabled_and_an_unlisted_hosts_holds_untouched() {
+        let [m1, m2, m3] = ["h1", "h2", "h3"].map(rebooted_mock);
+        let mut disabled = holding(&m2, "h2", Some(OP_HOLD), Some(POOL_COMMENT)).await;
+        disabled.set_state(TargetState::Disabled);
+        let mut g = HostsGroup::new(
+            vec![
+                holding(&m1, "h1", Some(OP_HOLD), Some(POOL_COMMENT)).await,
+                disabled,
+                holding(&m3, "h3", Some(OP_HOLD), Some(POOL_COMMENT)).await,
+            ],
+            false,
+        );
+        wipe(&m1, TARGET_LOCK_PATH).await;
+        wipe(&m1, POOL_LOCK_PATH).await;
+        let seen = |c: &MockConnection| {
+            (
+                c.sftp_ops(),
+                c.commands(),
+                c.file_contents(TARGET_LOCK_PATH),
+                c.file_contents(POOL_LOCK_PATH),
+            )
+        };
+        let (before2, before3) = (seen(&m2), seen(&m3));
+
+        let report = g.reboot_transactional(&reboot_map(&["h1", "h2"])).await;
+
+        assert_eq!(
+            report
+                .outcomes
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["h1"]
+        );
+        assert!(report.failures().is_empty(), "{:?}", report.failures());
+        assert!(report.lost_holds.is_empty(), "{:?}", report.lost_holds);
+        assert_files(&m1, Some(OP_HOLD), Some(POOL_COMMENT));
+        assert_eq!(seen(&m2), before2, "h2 is disabled");
+        assert_eq!(seen(&m3), before3, "h3 is not in the reboot map");
+        assert_records(&g, "h2", Some(OP_HOLD), Some(POOL_COMMENT));
+        assert_records(&g, "h3", Some(OP_HOLD), Some(POOL_COMMENT));
+        assert_eq!(m2.reconnect_count() + m3.reconnect_count(), 0);
     }
 
     // --- update_lock / lock / unlock fan-out --------------------------------
