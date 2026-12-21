@@ -11,6 +11,7 @@ use mtui_datasources::teregen::{Decision, DocumentFetch, TeregenV2, VerdictRefus
 use mtui_datasources::{Gitea, GiteaError, HttpClient, Osc, Slack, is_ack_reaction, is_commit_id};
 use mtui_testreport::HashCheck;
 use mtui_types::report_document::check::{Finding, FindingSeverity, check};
+use mtui_types::report_document::statistics::Timestamp;
 use mtui_types::report_document::{ReportDocument, Req, policy};
 use mtui_types::sanitize::sanitize_log;
 use mtui_types::{RequestReviewID, Workflow};
@@ -228,52 +229,15 @@ impl Command for Approve {
         }
         let content_check = recorded?;
 
-        let (decided, lines) = match backend {
-            Backend::Gitea(gitea, head) => {
-                require_gitea_verdict_checked(session, &rrid, Decision::Approve, content_check)
-                    .await?;
-                let approved = match head.as_deref() {
-                    Some(head) => gitea.approve_if_head(user.as_deref(), head).await,
-                    None => gitea.approve(user.as_deref()).await,
-                };
-                approved.map_err(|e| {
-                    let hint = match e {
-                        GiteaError::HeadMoved { .. } => {
-                            "; review the new head, then re-run approve"
-                        }
-                        _ => "",
-                    };
-                    CommandError::Other(format!("gitea approve failed: {e}{hint}"))
-                })?;
-                (decided_at::now(), vec![format!("approved {rrid}")])
-            }
-            Backend::Obs(osc) => {
-                tracing::info!("Approving request {}", rrid.review_id);
-                let change = osc
-                    .approve(&groups, content_check)
-                    .await
-                    .map_err(|e| obs_failure("approve", e))?;
-                let decided = decided_at::now();
-                // The approval has happened: a failed read must not turn it into a failure.
-                let mut lines: Vec<String> =
-                    slow_answer_note(change, "accept").into_iter().collect();
-                let budget = open_groups::LOAD_REVIEW_BUDGET;
-                let read = match tokio::time::timeout(budget, osc.open_overview()).await {
-                    Ok(Ok(o)) => Ok(open_review_lines(&rrid, &o.open, o.member_of.as_ref())),
-                    Ok(Err(e)) => Err(e.to_string()),
-                    Err(_) => Err(format!("OBS did not answer within {budget:?}")),
-                };
-                // The approval changed the reviews the last read saw.
-                open_groups::store(session, None);
-                lines.extend(read.unwrap_or_else(|cause| {
-                    vec![format!(
-                        "approved {rrid}; could not re-read its reviews ({}), check them",
-                        one_line(&cause, Some(500))
-                    )]
-                }));
-                (decided, lines)
-            }
-        };
+        let (decided, lines) = publish_approval(
+            session,
+            &rrid,
+            backend,
+            user.as_deref(),
+            &groups,
+            content_check,
+        )
+        .await?;
 
         for line in lines {
             session.display.println(&line);
@@ -313,6 +277,60 @@ async fn prepare_approval_report(
             OverrideOutcome::NothingOwed => Some(o.workflow),
         },
         None => approve_content_check(session),
+    })
+}
+
+/// Posts the approval to the backend. Returns the time the backend accepted
+/// it and the lines to print; recording that time is the caller's.
+async fn publish_approval(
+    session: &mut Session,
+    rrid: &RequestReviewID,
+    backend: Backend,
+    user: Option<&str>,
+    groups: &[String],
+    content_check: Option<Workflow>,
+) -> Result<(Timestamp, Vec<String>), CommandError> {
+    Ok(match backend {
+        Backend::Gitea(gitea, head) => {
+            require_gitea_verdict_checked(session, rrid, Decision::Approve, content_check).await?;
+            let approved = match head.as_deref() {
+                Some(head) => gitea.approve_if_head(user, head).await,
+                None => gitea.approve(user).await,
+            };
+            approved.map_err(|e| {
+                let hint = match e {
+                    GiteaError::HeadMoved { .. } => "; review the new head, then re-run approve",
+                    _ => "",
+                };
+                CommandError::Other(format!("gitea approve failed: {e}{hint}"))
+            })?;
+            (decided_at::now(), vec![format!("approved {rrid}")])
+        }
+        Backend::Obs(osc) => {
+            tracing::info!("Approving request {}", rrid.review_id);
+            let change = osc
+                .approve(groups, content_check)
+                .await
+                .map_err(|e| obs_failure("approve", e))?;
+            let decided = decided_at::now();
+            // The approval has happened: a failed read must not turn it into a failure.
+            let mut lines: Vec<String> = slow_answer_note(change, "accept").into_iter().collect();
+            let budget = open_groups::LOAD_REVIEW_BUDGET;
+            let read = match tokio::time::timeout(budget, osc.open_overview()).await {
+                Ok(Ok(o)) => Ok(open_review_lines(rrid, &o.open, o.member_of.as_ref())),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(_) => Err(format!("OBS did not answer within {budget:?}")),
+            };
+            // The approval changed the reviews the last read saw.
+            open_groups::store(session, None);
+            lines.extend(read.unwrap_or_else(|cause| {
+                vec![format!(
+                    "approved {rrid}; could not re-read its reviews ({}), check them",
+                    one_line(&cause, Some(500))
+                )]
+            }));
+            (decided, lines)
+        }
     })
 }
 
