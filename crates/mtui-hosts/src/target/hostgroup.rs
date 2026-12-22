@@ -207,6 +207,38 @@ fn record_hold_loss(
     lost.lock().unwrap().push(loss);
 }
 
+/// Re-takes the operation lock a reboot may have wiped: success restores it, a
+/// foreign owner is a proven loss, any other failure an unproven one.
+async fn reapply_operation_hold(
+    t: &mut Target,
+    lost: &std::sync::Mutex<Vec<LostHold>>,
+    comment: &str,
+) {
+    match t.lock(comment).await {
+        Ok(()) => {}
+        Err(HostError::TargetLocked(reason)) => {
+            record_hold_loss(
+                t,
+                lost,
+                LostHoldKind::OperationLock,
+                comment.to_owned(),
+                reason,
+                LostHoldProof::Proven,
+            );
+        }
+        Err(e) => {
+            record_hold_loss(
+                t,
+                lost,
+                LostHoldKind::OperationLock,
+                comment.to_owned(),
+                format!("{e}; the host may be unlocked"),
+                LostHoldProof::Unproven,
+            );
+        }
+    }
+}
+
 /// What a reboot fan-out took with it: the per-host outcomes plus the holds
 /// the reboot wiped that could not be re-taken.
 #[derive(Debug, Default)]
@@ -1346,29 +1378,7 @@ impl HostsGroup {
                     return;
                 };
                 if let Some(comment) = op {
-                    match t.lock(comment).await {
-                        Ok(()) => {}
-                        Err(HostError::TargetLocked(reason)) => {
-                            record_hold_loss(
-                                t,
-                                lost,
-                                LostHoldKind::OperationLock,
-                                comment.clone(),
-                                reason,
-                                LostHoldProof::Proven,
-                            );
-                        }
-                        Err(e) => {
-                            record_hold_loss(
-                                t,
-                                lost,
-                                LostHoldKind::OperationLock,
-                                comment.clone(),
-                                format!("{e}; the host may be unlocked"),
-                                LostHoldProof::Unproven,
-                            );
-                        }
-                    }
+                    reapply_operation_hold(t, lost, comment).await;
                 }
                 if let Some(comment) = pool {
                     match t.pool_claim(comment).await {
