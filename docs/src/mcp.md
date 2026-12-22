@@ -3519,8 +3519,14 @@ drops for display, and one that is not the first in its word. **It can remove
 commands that ran.** It removes everything from the `://` to the last `@`
 before the next whitespace, `/`, `?` or `#` that is shown, and nothing inside
 an escape sequence is shown, while a shell still splits there. A `***` counts
-as an `@`, so `https://x***y/` records `https://<words redacted: 1>y/`. It never
-writes a plain `***@`, but how many words it removed:
+as an `@`, so `https://x***y/` records `https://<words redacted: 1>y/`. The
+scanner can take the `://` too, as with a colour code right before the URL. So
+the second mask also reads on from a `***` outside what it reads from a `://`,
+such as one in a path, up to the next `://` at most. It removes that `***` and
+the text up to the last `@`, and the host after that too if no `@` stands right
+after the `***`, but only if whitespace, `/`, `?` or `#` that is not shown
+stands between the two, also where a client sent the `***`. It never writes a
+plain `***@`, but how many words it removed:
 `curl https://<words redacted: 4>@b` can stand for one URL or for a URL and the
 commands after it. A client can bring that about on purpose, so take such a
 mark as a gap in the record. With a `\` before the `@`, as above, each mask

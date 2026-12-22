@@ -1646,6 +1646,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- The MCP audit record no longer keeps the password in, for example,
+  `<ESC>[31mhttps://a\x@<ESC>[?/user:password@host/p`, where a colour code or
+  an invisible character stands right before a URL or in its scheme, and a
+  `/`, `?`, `#` or whitespace that is not shown stands before a later `@`. The
+  first of the two masks took the `://` with it, so the second one found no
+  URL. It now reads on from a `***` too, also from one that a client sent, and
+  where such a hidden character stands between it and a later `@` or `***`,
+  writes the count of words removed in its place. A password can still stay
+  where the first mask took the start or the end of an escape sequence
+  (#1254).
 - A masked URL no longer names a host it does not point at where a `\`
   stands before its `@`: `https://attacker.example\x@good.example/p` was shown
   as `https://***@good.example/p`, while a URL parser reads `attacker.example`

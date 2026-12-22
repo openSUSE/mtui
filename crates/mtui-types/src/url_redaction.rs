@@ -723,6 +723,10 @@ pub fn sanitize_text(text: &str) -> String {
 /// Only a `***` that was there before stays as it is: mask plain URLs first
 /// where those are to read `***@`.
 ///
+/// Such a mask can take the `://` too, so a span also starts at a `***` outside
+/// one, up to the next `://` at most. It is masked, `***` included, only where
+/// whitespace or `/ ? #` that is not shown stands before its last `@`.
+///
 /// As in [`sanitize_urls_in_text`], a `"` closing a JSON string ends a span,
 /// but not where a dropped character breaks the `://`, or whitespace or
 /// `/ ? #` that is not shown stands before the last `@`: there it can be part of
@@ -741,6 +745,8 @@ pub fn mask_urls_in_record(text: &str) -> String {
 /// into the result.
 struct Span {
     start: (usize, usize),
+    /// Whether it starts at a `***`, not after a `://`.
+    mark: bool,
     last_at: Option<(usize, usize)>,
     /// `last_at` as it was where a JSON string closed.
     json_at: Option<Option<(usize, usize)>>,
@@ -761,26 +767,30 @@ impl Span {
     /// The span ends at index `to` of `text`.
     fn close(self, text: &str, to: usize, out: &mut String, stand_in: &impl Fn(&str) -> String) {
         let (from, start) = self.start;
-        let hidden = |at: usize| {
-            !text[..from].ends_with("://") || self.dropped_delimiter.is_some_and(|i| i < at)
-        };
+        let past_delimiter = |at: usize| self.dropped_delimiter.is_some_and(|i| i < at);
+        let hidden = |at: usize| !text[..from].ends_with("://") || past_delimiter(at);
         let mut last = self.last_at;
         if let (Some((at, _)), Some(json_at)) = (last, self.json_at)
             && !hidden(at)
         {
             last = json_at;
         }
-        if let Some((at, end)) = last {
+        if let Some((at, end)) = last.filter(|&(at, _)| !self.mark || past_delimiter(at)) {
             let mut tail = out.split_off(end);
             // A mask that hid the host there took the `\` too. It wrote no `@`,
             // and read up to a `/`, `?`, `#` or whitespace.
-            let hid = self.dropped_delimiter.is_some_and(|i| i < at)
+            let hid = past_delimiter(at)
                 && matches!(text[from..].strip_prefix("***"), Some(rest) if !rest.starts_with('@'));
             if self.special
                 && (hid || self.backslash.is_some_and(|i| i < at))
                 && let Some(host) = tail.strip_prefix('@')
             {
-                tail = without_host(host, &text[to..]);
+                // No text past the next mark is read for each one before it.
+                let next = match self.mark {
+                    true => text[to..].split("***").next().unwrap_or(""),
+                    false => &text[to..],
+                };
+                tail = without_host(host, next);
             }
             out.truncate(start);
             out.push_str(&stand_in(&text[from..at]));
@@ -830,11 +840,25 @@ fn mask_spans(text: &str, keep_dropped: bool, stand_in: impl Fn(&str) -> String)
             out.push(c);
         }
         // Another mask may have taken the `@` after it, with a hidden host.
-        if c == '*'
-            && let Some(open) = &mut span
-            && text[..=at].ends_with("***")
-        {
-            open.last_at = Some((at + 1, out.len()));
+        if c == '*' && text[..=at].ends_with("***") {
+            match &mut span {
+                Some(open) => open.last_at = Some((at + 1, out.len())),
+                // It may have taken the `://` too.
+                None if keep_dropped => {
+                    span = Some(Span {
+                        start: (at - 2, out.len() - 3),
+                        mark: true,
+                        last_at: None,
+                        json_at: None,
+                        quote: false,
+                        lead: false,
+                        dropped_delimiter: None,
+                        special: true,
+                        backslash: None,
+                    });
+                }
+                None => {}
+            }
         }
         let starts = slash && c == '/';
         if shown {
@@ -852,9 +876,13 @@ fn mask_spans(text: &str, keep_dropped: bool, stand_in: impl Fn(&str) -> String)
             c == ':' || (!shown && colon),
             (colon && c == '/') || (!shown && slash),
         );
+        if starts && let Some(open) = span.take_if(|open| open.mark) {
+            open.close(text, at + 1, &mut out, &stand_in);
+        }
         if starts && span.is_none() {
             span = Some(Span {
                 start: (at + c.len_utf8(), out.len()),
+                mark: false,
                 last_at: None,
                 json_at: None,
                 quote: false,
@@ -2595,6 +2623,8 @@ mod tests {
         }
         // Patterns of these pieces came to 30 steps a byte at most.
         const LIMIT: usize = 40;
+        shapes.push(("", "***\r@h ".to_owned(), ""));
+        shapes.push(("", "***\r@h\u{9d}/".to_owned(), ""));
         for (head, repeated, tail) in shapes {
             for len in [2_000, 8_000] {
                 let text = format!("{head}{}{tail}", repeated.repeat(len / repeated.len()));
@@ -3507,6 +3537,46 @@ mod tests {
         ] {
             assert_eq!(mask_urls_in_record(text), want, "{text:?}");
         }
+    }
+
+    /// A mask before this one can take the `://` with what it masks, so a `***`
+    /// starts a span too, masked only where a dropped delimiter stands before its
+    /// last `@`.
+    #[test]
+    fn mask_urls_in_record_reads_on_from_a_mark() {
+        for (text, want) in [
+            // With the host, as a mark without an `@` hid one.
+            ("***\x1b]//u:pw@good\u{7}/p", "<words redacted: 1>\u{7}/p"),
+            ("https:***\ru:pw@good/p", "https:<words redacted: 2>/p"),
+            (
+                "***@\x1b]//u:pw@good\u{7}/p",
+                "<words redacted: 1>@good\u{7}/p",
+            ),
+            ("***@\ra\\b@good/p", "<words redacted: 2>/p"),
+            // Up to the next `://`, which starts a span of its own.
+            (
+                "***\ra@h\x1b]https://\u{7}u:pw@x",
+                "<words redacted: 2>\x1b]https://<words redacted: 1>@x",
+            ),
+            (
+                "***@https:\x1b]//\u{7}\\/u:pw@x/p",
+                "***@https:\x1b]//<words redacted: 1>@x/p",
+            ),
+            // The name before a `://` past the host is no host.
+            (
+                "***\r@https:///u:pw@x",
+                "<words redacted: 1>https://<words redacted: 1>@x",
+            ),
+            ("***note***;a@b", "***note***;a@b"),
+            ("***note@h\r;reboot", "***note@h\r;reboot"),
+            ("***note***\r;reboot", "***note***\r;reboot"),
+            ("***/a\rnote@h", "***/a\rnote@h"),
+            ("**\rnote@h", "**\rnote@h"),
+        ] {
+            assert_eq!(mask_urls_in_record(text), want, "{text:?}");
+        }
+        // It is free text as well.
+        assert_eq!(sanitize_text("***\rnote@h"), "***note@h");
     }
 
     /// A line ending or a colour code in compact JSON does not make the mask take
