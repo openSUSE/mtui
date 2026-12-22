@@ -1710,6 +1710,55 @@ mod tests {
         }
     }
 
+    /// Where a parser reads another authority, a dropped character before the
+    /// `://`, or in it, makes the first mask take the `://` too. The second one
+    /// still finds the userinfo a sequence hides.
+    #[test]
+    fn mask_secrets_masks_hidden_userinfo_past_a_url_that_lost_its_scheme() {
+        for (raw, want) in [
+            (
+                "https://a\\x@\u{1b}]//u:s3cret@good\u{7}/p",
+                "https://<words redacted: 1>\u{7}/p",
+            ),
+            (
+                "\u{1b}[31mhttps://a\\x@\u{1b}]//u:s3cret@good\u{7}/p",
+                "<words redacted: 1>\u{7}/p",
+            ),
+            (
+                "\u{200b}https://a\\x@\u{1b}]//u:s3cret@good\u{7}/p",
+                "<words redacted: 1>\u{7}/p",
+            ),
+            (
+                "https\u{200b}://a\\x@\u{1b}]//u:s3cret@good\u{7}/p",
+                "<words redacted: 1>\u{7}/p",
+            ),
+            (
+                "\u{1b}[31mhttps://a\\x@\u{1b}[?/u:s3cret@good/p",
+                "<words redacted: 1>/p",
+            ),
+            (
+                "\u{1b}[31mhttps:///u:s3cret@\u{1b}]//u:s3cret@good\u{7}/p",
+                "<words redacted: 1>@good\u{7}/p",
+            ),
+            // The first mask leaves the `https:` only.
+            (
+                "https:\u{200b}//a\\x@\u{1b}]//u:s3cret@good\u{7}/p?x://y",
+                "https:<words redacted: 1>\u{7}/p?x://y",
+            ),
+            // The rest of the userinfo stands in the next word.
+            (
+                "curl \u{200b}https://a\\x@\u{1b}] u:s3cret@good\u{7}/p; reboot",
+                "curl <words redacted: 2>\u{7}/p; reboot",
+            ),
+            (
+                "curl \u{1b}[31mhttps://a\\x@good/p; ssh root@h",
+                "curl ***/p; ssh root@h",
+            ),
+        ] {
+            assert_eq!(mask_secrets(raw), want, "{raw:?}");
+        }
+    }
+
     /// What follows a hidden host stays, whatever an escape sequence before it
     /// would take, and a call that holds one is recorded at all.
     #[test]
