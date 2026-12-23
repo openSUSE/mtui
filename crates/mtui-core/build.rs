@@ -22,18 +22,19 @@ use std::path::Path;
 use std::process::Command;
 
 fn main() {
-    // A packaged crate carries `.cargo_vcs_info.json` beside its manifest,
-    // and `../../.git/HEAD` points outside the package there — emitting it
-    // would rerun this script on every build. Skip both there.
+    // A packaged crate carries `.cargo_vcs_info.json` beside its manifest and
+    // has no checkout of its own.
     let packaged = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(".cargo_vcs_info.json")
         .is_file();
-    if !packaged {
-        // Re-run when the checked-out commit or branch changes. This catches
-        // commits and branch switches; uncommitted edits made *after* a cached build
-        // won't flip the `-dirty` flag until something else forces a rerun — a
-        // standard build-script limitation we accept rather than watch the whole tree.
-        println!("cargo:rerun-if-changed=../../.git/HEAD");
+    if !packaged && git_toplevel_is_workspace_root() {
+        // Re-run when the checked-out commit or branch changes. Uncommitted edits
+        // made *after* a cached build won't flip the `-dirty` flag until something
+        // else forces a rerun — a standard build-script limitation we accept rather
+        // than watch the whole tree.
+        for path in git_ref_files() {
+            println!("cargo:rerun-if-changed={path}");
+        }
     }
 
     let version = env!("CARGO_PKG_VERSION");
@@ -71,6 +72,33 @@ fn git_toplevel_is_workspace_root() -> bool {
         return false;
     };
     toplevel == root
+}
+
+/// The files of this checkout that a branch switch or a commit changes, asked of
+/// git, as they are not under `.git/` in a linked worktree.
+///
+/// A switch rewrites HEAD, a commit on a branch only the reflog and the file of
+/// the branch. With reftable HEAD is a stub, and both change the tables: those
+/// of the worktree, which hold its HEAD, and those of the repository. Only files
+/// that exist: watching a missing one reruns this script on every build.
+fn git_ref_files() -> Vec<String> {
+    let git = |args: &[&str]| {
+        let out = Command::new("git").args(args).output().ok()?;
+        let text = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+        (out.status.success() && !text.is_empty()).then_some(text)
+    };
+    let tables = "reftable/tables.list";
+    let mut files: Vec<String> = ["HEAD", "logs/HEAD", tables]
+        .map(str::to_owned)
+        .into_iter()
+        .chain(git(&["symbolic-ref", "-q", "HEAD"]))
+        .filter_map(|name| git(&["rev-parse", "--git-path", &name]))
+        .chain(git(&["rev-parse", "--git-common-dir"]).map(|dir| format!("{dir}/{tables}")))
+        .filter(|path| Path::new(path).is_file())
+        .collect();
+    files.sort();
+    files.dedup();
+    files
 }
 
 /// Returns a human-readable git ref for the build: `git describe` output when a
