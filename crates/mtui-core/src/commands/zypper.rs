@@ -247,10 +247,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn uninstall_unknown_host_errors() {
-        let (mut session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
-        let args = matches(&Uninstall, &["-t", "ghost", "pkg"]);
-        let err = Uninstall.call(&mut session, &args).await.unwrap_err();
-        assert!(matches!(err, CommandError::Other(_)));
+    async fn uninstall_unknown_host_errors_and_keeps_every_host() {
+        for hosts in ["ghost", "h1,ghost"] {
+            let (mut session, _buf) =
+                session_with_hosts("SUSE:Maintenance:1:1", &["h1", "h2"], "ok");
+            let mut argv: Vec<&str> = hosts.split(',').flat_map(|h| ["-t", h]).collect();
+            argv.push("pkg");
+            let args = matches(&Uninstall, &argv);
+            let err = Uninstall.call(&mut session, &args).await.unwrap_err();
+            assert!(
+                matches!(&err, CommandError::Other(m) if m.contains("ghost")),
+                "{hosts}: {err:?}"
+            );
+            assert_eq!(session.targets().names(), vec!["h1", "h2"], "{hosts}");
+        }
     }
 }
