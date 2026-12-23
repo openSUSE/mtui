@@ -1179,6 +1179,16 @@ pub(crate) fn per_host(command: &str, hosts: &[String]) -> mtui_hosts::Command {
     )
 }
 
+/// The `hosts` whose last command ended without an exit code (timeout, lost
+/// link, killed), so whatever output it has may be cut short.
+pub(crate) fn unanswered(group: &HostsGroup, hosts: &[String]) -> Vec<String> {
+    hosts
+        .iter()
+        .filter(|h| group.get(h).is_some_and(|t| t.lastexit() == Some(-1)))
+        .cloned()
+        .collect()
+}
+
 /// Pages `output` through the session's display: the REPL drives
 /// [`page_interactive`](crate::display::page_interactive) through the session's
 /// [`Prompter`](mtui_hosts::Prompter); headless callers take

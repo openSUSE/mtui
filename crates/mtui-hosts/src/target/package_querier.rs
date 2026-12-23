@@ -69,6 +69,7 @@ impl<'a> PackageQuerier<'a> {
         self.target.run(&cmd).await;
 
         let output = self.target.lastout().to_owned();
+        let cut_short = self.target.lastexit() == Some(-1);
         let mut pkgs: HashMap<String, Option<RPMVersion>> = HashMap::new();
         for line in output.lines() {
             if let Some(name) = not_installed_name(line) {
@@ -76,8 +77,14 @@ impl<'a> PackageQuerier<'a> {
                 continue;
             }
             let mut parts = line.split_whitespace();
-            let (Some(name), Some(ver)) = (parts.next(), parts.next()) else {
-                continue;
+            let (name, ver) = match (parts.next(), parts.next()) {
+                (Some(name), Some(ver)) => (name, ver),
+                // dpkg-query lists a known but absent package with an empty version.
+                (Some(name), None) if is_ubuntu && !cut_short => {
+                    pkgs.entry(name.to_owned()).or_insert(None);
+                    continue;
+                }
+                _ => continue,
             };
             let new_ver = match RPMVersion::parse(ver) {
                 Ok(v) => v,
@@ -228,5 +235,37 @@ mod tests {
         let mut q = PackageQuerier::new(&mut t);
         let map = q.versions(&["foo".to_owned()]).await;
         assert_eq!(map["foo"], None);
+    }
+
+    #[tokio::test]
+    async fn dpkg_name_without_a_version_is_not_installed_unless_cut_short() {
+        for (base, exit, expected) in [
+            ("ubuntu", 0, Some(None)),
+            ("ubuntu", 1, Some(None)),
+            ("ubuntu", -1, None),
+            ("SLES", 0, None),
+        ] {
+            let mock = MockConnection::new("h1").with_default(CommandLog::new(
+                "",
+                "bash 5.1-6\nbash \nfoo \n",
+                "",
+                exit,
+                0,
+            ));
+            let mut t = Target::with_connection("h1", TargetState::Enabled, Box::new(mock));
+            t.set_system(
+                mtui_types::system::System::new(
+                    mtui_types::system::SystemProduct::new(base, "22.04", "x86_64"),
+                    Default::default(),
+                    false,
+                ),
+                false,
+            );
+            let map = PackageQuerier::new(&mut t)
+                .versions(&["bash".to_owned(), "foo".to_owned()])
+                .await;
+            assert_eq!(map.get("foo").cloned(), expected, "{base} exit {exit}");
+            assert!(map["bash"].is_some(), "{base} exit {exit}");
+        }
     }
 }

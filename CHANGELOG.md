@@ -1785,6 +1785,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `approve` did not see the request and a re-run posted a second message.
   Only a minimal report with no tester content was refused before the post
   (#1211). **MCP note:** no schema change; the call now fails.
+- `list_packages` no longer prints `not installed` for a package it got no
+  usable answer for, such as after a lost link, a timeout, a query that failed
+  without naming the package, a name given with its version (`bash-5.1`), or a
+  version mtui cannot read: its state is now `not checked`. A host whose
+  command ended without an exit code is also named in a
+  `no complete answer from: <hosts>` line, since its output may be cut short.
+  `list_versions` and `list_history` name such hosts the same way. Without any
+  output from a host, `list_versions` left it out, and printed
+  `No matching package versions found.` even if no host had answered, and
+  `list_history` listed it like a host without history. The three commands
+  still succeed (#1275).
 - `list_bugs`, `updates` and `checkers` show text a server sent as clean
   lines. A line break in an issue title, in a field or review role of a
   queue row, or in a checker's run label, status or check name added a line
