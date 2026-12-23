@@ -47,7 +47,7 @@ pub use revision::{RevisionError, RevisionMismatch, document_revision};
 pub use support::{SystemInfo, atomic_write_file, detect_system};
 pub use testreport::{
     HashCheck, HostPackages, ReportOpenQA, ReviewSnapshot, SlackReviewMarker, TestReport,
-    TestReportBase, read_document_statistics,
+    TestReportBase, Unattached, UnattachedHosts, read_document_statistics,
 };
 pub use uncommitted::{
     DiscardError, Discarded, PendingEdits, RestoreError, Restored, SaveError, SaveJob, SavedEdits,

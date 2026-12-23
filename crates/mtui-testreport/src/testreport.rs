@@ -19,7 +19,7 @@ use mtui_datasources::obs::gate::ReviewOverview;
 use mtui_datasources::openqa::kernel::KernelOpenQA;
 use mtui_datasources::oqa_search::results::OpenQAOverviewResult;
 use mtui_datasources::qem_dashboard::dashboard_openqa::DashboardAutoOpenQA;
-use mtui_hosts::{HostArbiter, HostsGroup, Owner, SetRepo};
+use mtui_hosts::{HostArbiter, HostsGroup, Owner, SetRepo, Target};
 use mtui_types::package::Package;
 use mtui_types::report_document::statistics::{
     Dropped, DroppedKind, Name, Seconds, Statistics, Time,
@@ -74,6 +74,9 @@ pub struct TestReportBase {
     /// The [`slot_candidates`](Self::slot_candidates) key each pool host was
     /// drawn for, so a host that matches two slots stays with the one it serves.
     pub pool_slots: HashMap<String, String>,
+    /// Hosts whose attach ended before they joined [`targets`](Self::targets)
+    /// but after a remote lock may have been written.
+    pub unattached: UnattachedHosts,
     /// Set when a load asked for autoconnect; the actual connect is deferred
     /// until after the host arbiter is wired.
     pub autoconnect_pending: bool,
@@ -226,6 +229,7 @@ impl TestReportBase {
             pool_claims: HashSet::new(),
             slot_candidates: HashMap::new(),
             pool_slots: HashMap::new(),
+            unattached: UnattachedHosts::default(),
             autoconnect_pending: false,
             load_error: None,
             stale_hash_warning: None,
@@ -270,6 +274,54 @@ impl TestReportBase {
             statistics_local: None,
             statistics_waits: BTreeMap::new(),
         }
+    }
+
+    /// Takes the hosts of [`unattached`](Self::unattached) this report may
+    /// release now. One that is attached after all is dropped; one another
+    /// session holds in-process for the same RRID stays listed, as the host's
+    /// lockfile cannot tell the two apart and that session may yet let it go.
+    ///
+    /// Each is claimed in-process, so no such session can take it while it is
+    /// being released; the caller frees the claims afterwards.
+    #[must_use]
+    pub fn take_unattached(&self) -> Vec<Unattached> {
+        let mut hosts = self.unattached.take();
+        hosts.retain(|u| !self.targets.contains(u.target.hostname()));
+        let (ours, others) = hosts.into_iter().partition(|u| {
+            let host = u.target.hostname();
+            match (self.arbiter, self.owner.as_ref()) {
+                (Some(arbiter), Some(owner)) => {
+                    arbiter.try_acquire(host, owner) || !self.held_by_another_session(host)
+                }
+                _ => true,
+            }
+        });
+        self.unattached.list().extend::<Vec<_>>(others);
+        ours
+    }
+
+    /// Whether another session of this process holds `host` for the same RRID.
+    fn held_by_another_session(&self, host: &str) -> bool {
+        match (self.arbiter, self.owner.as_ref()) {
+            (Some(arbiter), Some(owner)) => arbiter
+                .owner_of(host)
+                .is_some_and(|now| now != *owner && now.1 == owner.1),
+            _ => false,
+        }
+    }
+
+    /// What this session left on the report's hosts, those of
+    /// [`unattached`](Self::unattached) included.
+    #[must_use]
+    pub fn leftovers(&self) -> BTreeMap<String, mtui_hosts::HostLeftovers> {
+        let mut left = self.unattached.leftovers();
+        for (host, left) in &mut left {
+            if left.pool_claim.is_some() && self.held_by_another_session(host) {
+                left.pool_claim = Some(mtui_hosts::CloseRelease::TakenOver);
+            }
+        }
+        left.extend(self.targets.leftovers());
+        left
     }
 
     /// Keeps the server copy `document` was parsed from beside it, so its
@@ -431,6 +483,140 @@ pub struct ReviewSnapshot {
     pub at: Instant,
 }
 
+/// A connected host that never joined its report's group, with the remote
+/// locks its attach may have written.
+pub struct Unattached {
+    /// The connected host.
+    pub target: Target,
+    /// Whether the attach was taking the remote pool claim.
+    pub pool: bool,
+}
+
+impl Unattached {
+    /// Releases the host's remote locks and disconnects it. Returns whether
+    /// this session holds none of them any more.
+    pub async fn release(&mut self) -> bool {
+        self.target.abandon(self.pool).await
+    }
+}
+
+/// A shared list of [`Unattached`] hosts: an attach dropped mid-await can only
+/// reach the report through a handle of its own.
+#[derive(Clone, Default)]
+pub struct UnattachedHosts(Arc<std::sync::Mutex<Vec<Unattached>>>);
+
+impl UnattachedHosts {
+    fn list(&self) -> std::sync::MutexGuard<'_, Vec<Unattached>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Adds `host`.
+    pub fn push(&self, host: Unattached) {
+        self.list().push(host);
+    }
+
+    /// Whether the entry of `host` has the host's operation lock on record and
+    /// no other target of this process took it since.
+    #[must_use]
+    pub fn holds_operation_lock(&self, host: &str) -> bool {
+        self.list().iter().any(|u| {
+            u.target.hostname() == host
+                && u.target.holds_operation_lock()
+                && u.target.sibling_operation_holder().is_none()
+        })
+    }
+
+    /// Gives every host up, whatever it still holds.
+    pub fn clear(&self) {
+        self.list().clear();
+    }
+
+    /// Takes `host` out, for a new connection that answers for its locks.
+    pub fn remove(&self, host: &str) -> Option<Unattached> {
+        let mut list = self.list();
+        let at = list.iter().position(|u| u.target.hostname() == host)?;
+        Some(list.remove(at))
+    }
+
+    /// The hosts' names, sorted.
+    #[must_use]
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .list()
+            .iter()
+            .map(|u| u.target.hostname().to_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn leftovers(&self) -> BTreeMap<String, mtui_hosts::HostLeftovers> {
+        self.list()
+            .iter()
+            .map(|u| (u.target.hostname().to_owned(), u.target.leftovers()))
+            .filter(|(_, left)| !left.is_empty())
+            .collect()
+    }
+
+    fn take(&self) -> Vec<Unattached> {
+        std::mem::take(&mut *self.list())
+    }
+}
+
+/// The unattached hosts a teardown is releasing. Dropped, finished or not, it
+/// frees their in-process claims and lists the ones not released again.
+struct Releasing {
+    /// Each host and whether it is released.
+    hosts: Vec<(Unattached, bool)>,
+    kept: UnattachedHosts,
+    claims: Option<(&'static HostArbiter, Owner)>,
+}
+
+impl Releasing {
+    fn new(base: &TestReportBase) -> Self {
+        Self {
+            hosts: base
+                .take_unattached()
+                .into_iter()
+                .map(|host| (host, false))
+                .collect(),
+            kept: base.unattached.clone(),
+            claims: base.arbiter.zip(base.owner.clone()),
+        }
+    }
+
+    async fn release(&mut self, budget: std::time::Duration) {
+        futures::future::join_all(self.hosts.iter_mut().map(|(host, released)| async move {
+            *released = tokio::time::timeout(budget, host.release())
+                .await
+                .unwrap_or(false);
+        }))
+        .await;
+    }
+
+    fn unreleased(&self) -> impl Iterator<Item = String> + '_ {
+        self.hosts
+            .iter()
+            .filter(|(_, released)| !released)
+            .map(|(host, _)| host.target.hostname().to_owned())
+    }
+}
+
+impl Drop for Releasing {
+    fn drop(&mut self) {
+        for (host, released) in self.hosts.drain(..) {
+            if let Some((arbiter, owner)) = &self.claims {
+                arbiter.release(host.target.hostname(), owner);
+            }
+            if !released {
+                self.kept.push(host);
+            }
+        }
+    }
+}
+
 /// The packages connected hosts are seeded with, chosen at ingest by
 /// document kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -524,7 +710,8 @@ pub trait TestReport {
     /// [`TestReportBase::update_repos`].
     fn update_repos_parser(&self) -> HashMap<SystemProduct, String>;
 
-    /// Drops this report's arbiter ownership and removes its remote pool locks.
+    /// Drops this report's arbiter ownership and removes its remote pool locks,
+    /// and every lock on a host that never attached.
     ///
     /// Best-effort
     /// [`HostsGroup::pool_unlock_collecting`](mtui_hosts::HostsGroup::pool_unlock_collecting)
@@ -535,12 +722,19 @@ pub trait TestReport {
     ///
     /// The remote releases fan out concurrently under `budget`, so a host that
     /// stops answering costs at most `budget` and never holds up the others.
-    /// The in-process state is cleared regardless. Returns the claimed hosts
-    /// whose release had not finished when the budget ran out, sorted.
+    /// The in-process state is cleared regardless. Returns, sorted, the claimed
+    /// hosts whose release had not finished when the budget ran out and the
+    /// unattached ones that could not be released, failed or not finished.
     ///
-    /// Idempotent, and a no-op when pool selection was never used.
+    /// The hosts of [`TestReportBase::unattached`] are released and disconnected
+    /// here, under the same budget, and never join the group: the caller may
+    /// close that with a boot action. One not released stays listed, also when
+    /// this call is dropped.
+    ///
+    /// Idempotent, and a no-op with no pool claims and no unattached hosts.
     async fn release_pool_claims(&mut self, budget: std::time::Duration) -> Vec<String> {
         let base = self.base_mut();
+        let mut waiting = Releasing::new(base);
         let claims: BTreeSet<String> = base
             .pool_claims
             .iter()
@@ -548,17 +742,20 @@ pub trait TestReport {
             .cloned()
             .collect();
         let collected = std::sync::Mutex::new(std::collections::BTreeMap::new());
-        let _ = tokio::time::timeout(
+        let unlock = tokio::time::timeout(
             budget,
             base.targets
                 .pool_unlock_collecting(false, &claims, &collected),
-        )
-        .await;
+        );
+        let _ = tokio::join!(unlock, waiting.release(budget));
         let finished = collected.into_inner().unwrap_or_else(|e| e.into_inner());
-        let unfinished = claims
+        let mut unfinished: Vec<String> = claims
             .into_iter()
             .filter(|host| !finished.contains_key(host))
             .collect();
+        unfinished.extend(waiting.unreleased());
+        unfinished.sort();
+        drop(waiting);
         base.pool_claims.clear();
         base.slot_candidates.clear();
         base.pool_slots.clear();
@@ -1510,6 +1707,278 @@ mod tests {
         assert_eq!(r.giteacohash(), Some("deadbeef"));
         assert_eq!(r.update_source(), UpdateSource::Git);
         assert_eq!(r.workflow(), Workflow::Kernel);
+    }
+
+    /// A claim whose write was cut before it was recorded is released as this
+    /// report's, and only when the attach was taking one.
+    #[tokio::test]
+    async fn an_unattached_host_releases_a_claim_it_never_recorded() {
+        for (pool, teardown) in [(true, false), (false, false), (true, true), (false, true)] {
+            let rrid = "SUSE:Maintenance:1:1";
+            let config = Config::default();
+            let line = format!(
+                "{}:{}:{}:mtui pool {rrid} [{rrid}]",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+                config.session_user,
+                std::process::id()
+            );
+            let conn = mtui_hosts::MockConnection::new("h1")
+                .with_file(mtui_hosts::POOL_LOCK_PATH, line.into_bytes());
+            let mut target = Target::with_connection_and_config(
+                &config,
+                "h1",
+                mtui_types::enums::TargetState::Enabled,
+                Box::new(conn.clone()),
+            );
+            target.set_rrid(rrid);
+
+            let mut host = Unattached { target, pool };
+            if teardown {
+                let mut r = MetaReport {
+                    base: TestReportBase::new(config),
+                };
+                r.base_mut().unattached.push(host);
+                r.release_pool_claims(Duration::from_secs(5)).await;
+                r.base_mut().targets.close(None).await;
+            } else {
+                assert!(host.release().await);
+            }
+
+            let left = conn.file_contents(mtui_hosts::POOL_LOCK_PATH).is_some();
+            assert_eq!(left, !pool, "teardown: {teardown}");
+            assert!(conn.is_closed());
+        }
+    }
+
+    /// Another process of this user claimed the host for the same update: with
+    /// no write of ours on record, only the pid or the lease tells its line
+    /// from ours.
+    #[tokio::test]
+    async fn an_unattached_host_leaves_a_claim_another_process_wrote() {
+        let rrid = "SUSE:Maintenance:1:1";
+        let config = Config::default();
+        let me = std::process::id();
+        for (pid, lease) in [(me + 1, ""), (me, " lease=another1")] {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let user = &config.session_user;
+            let line = format!("{now}:{user}:{pid}:mtui pool {rrid} [{rrid}]{lease}");
+            let conn = mtui_hosts::MockConnection::new("h1")
+                .with_file(mtui_hosts::POOL_LOCK_PATH, line.into_bytes());
+            let mut target = Target::with_connection_and_config(
+                &config,
+                "h1",
+                mtui_types::enums::TargetState::Enabled,
+                Box::new(conn.clone()),
+            );
+            target.set_rrid(rrid);
+
+            assert!(Unattached { target, pool: true }.release().await);
+
+            assert!(
+                conn.file_contents(mtui_hosts::POOL_LOCK_PATH).is_some(),
+                "deleted {pid}{lease}"
+            );
+        }
+    }
+
+    /// A claim taken over from an earlier process of this user is on record, so
+    /// it is released although its line names that process.
+    #[tokio::test]
+    async fn an_unattached_host_releases_a_claim_it_adopted() {
+        let rrid = "SUSE:Maintenance:1:1";
+        let config = Config::default();
+        let (user, pid) = (&config.session_user, std::process::id() + 1);
+        let line = format!("9999999999:{user}:{pid}:mtui pool {rrid} [{rrid}]");
+        // Inactive, so `close` alone would skip the claim.
+        let conn = mtui_hosts::MockConnection::new("h1")
+            .inactive()
+            .with_file(mtui_hosts::POOL_LOCK_PATH, line.into_bytes());
+        let mut target = Target::with_connection_and_config(
+            &config,
+            "h1",
+            mtui_types::enums::TargetState::Enabled,
+            Box::new(conn.clone()),
+        );
+        target.set_rrid(rrid);
+        assert!(target.pool_claim("mtui pool x").await.unwrap(), "adopted");
+
+        assert!(Unattached { target, pool: true }.release().await);
+
+        assert_eq!(conn.file_contents(mtui_hosts::POOL_LOCK_PATH), None);
+    }
+
+    /// A lock that is not ours, or no lock line at all, leaves nothing to retry.
+    #[tokio::test]
+    async fn an_unattached_host_is_done_with_a_lock_that_is_not_its_own() {
+        let foreign = "9999999999:otheruser:99";
+        for (path, line) in [
+            (mtui_hosts::TARGET_LOCK_PATH, foreign),
+            (mtui_hosts::TARGET_LOCK_PATH, "garbage"),
+            (mtui_hosts::TARGET_LOCK_PATH, ""),
+            (mtui_hosts::POOL_LOCK_PATH, ""),
+            (mtui_hosts::POOL_LOCK_PATH, foreign),
+            (mtui_hosts::POOL_LOCK_PATH, "garbage"),
+        ] {
+            let conn = mtui_hosts::MockConnection::new("h1").with_file(path, line);
+            let target = Target::with_connection(
+                "h1",
+                mtui_types::enums::TargetState::Enabled,
+                Box::new(conn.clone()),
+            );
+
+            assert!(
+                Unattached { target, pool: true }.release().await,
+                "{path} {line}"
+            );
+
+            assert!(conn.file_contents(path).is_some(), "{path} {line}");
+        }
+    }
+
+    /// A first failed release disconnected the host; the next one still has to
+    /// reach its operation lock.
+    #[tokio::test]
+    async fn an_unattached_host_already_disconnected_still_gives_up_its_operation_lock() {
+        for teardown in [false, true] {
+            let conn = mtui_hosts::MockConnection::new("h1").inactive();
+            let mut target = Target::with_connection(
+                "h1",
+                mtui_types::enums::TargetState::Enabled,
+                Box::new(conn.clone()),
+            );
+            target.lock("testing of x").await.unwrap();
+            assert!(conn.file_contents(mtui_hosts::TARGET_LOCK_PATH).is_some());
+            let mut host = Unattached {
+                target,
+                pool: false,
+            };
+
+            if teardown {
+                let mut r = MetaReport {
+                    base: TestReportBase::new(config()),
+                };
+                r.base_mut().unattached.push(host);
+                let left = r.release_pool_claims(Duration::from_secs(5)).await;
+                assert_eq!(left, Vec::<String>::new());
+            } else {
+                assert!(host.release().await);
+            }
+
+            assert_eq!(conn.file_contents(mtui_hosts::TARGET_LOCK_PATH), None);
+        }
+    }
+
+    /// A host that hangs costs the teardown its budget once and is named.
+    #[tokio::test(start_paused = true)]
+    async fn a_teardown_names_an_unattached_host_that_does_not_answer() {
+        let conn = mtui_hosts::MockConnection::new("h1").with_blocking_sftp_remove(Arc::default());
+        let mut target = Target::with_connection(
+            "h1",
+            mtui_types::enums::TargetState::Enabled,
+            Box::new(conn),
+        );
+        target.lock("").await.unwrap();
+        let mut r = MetaReport {
+            base: TestReportBase::new(config()),
+        };
+        r.base_mut().unattached.push(Unattached {
+            target,
+            pool: false,
+        });
+        let started = tokio::time::Instant::now();
+
+        let left = r.release_pool_claims(Duration::from_secs(5)).await;
+
+        assert_eq!(left, ["h1"]);
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+    }
+
+    /// Hosts of both kinds come back in one sorted list.
+    #[tokio::test(start_paused = true)]
+    async fn a_teardown_names_attached_and_unattached_hosts_in_order() {
+        let hung = |name: &str| {
+            let conn =
+                mtui_hosts::MockConnection::new(name).with_blocking_sftp_remove(Arc::default());
+            let state = mtui_types::enums::TargetState::Enabled;
+            Target::with_connection(name, state, Box::new(conn))
+        };
+        let mut attached = hung("h2");
+        assert!(attached.pool_claim("mtui pool r [r]").await.unwrap());
+        let mut r = MetaReport {
+            base: TestReportBase::new(config()),
+        };
+        r.base_mut().pool_claims.insert("h2".to_owned());
+        r.base_mut().targets.add(attached);
+        for name in ["h3", "h1"] {
+            let mut target = hung(name);
+            target.lock("").await.unwrap();
+            let pool = false;
+            r.base_mut().unattached.push(Unattached { target, pool });
+        }
+
+        let left = r.release_pool_claims(Duration::from_secs(5)).await;
+
+        assert_eq!(left, ["h1", "h2", "h3"]);
+        assert_eq!(r.base().unattached.names(), ["h1", "h3"]);
+    }
+
+    #[test]
+    fn an_unattached_host_that_holds_nothing_left_nothing() {
+        let base = TestReportBase::new(config());
+        let conn = Box::new(mtui_hosts::MockConnection::new("h1"));
+        let state = mtui_types::enums::TargetState::Enabled;
+        let target = Target::with_connection("h1", state, conn);
+        base.unattached.push(Unattached { target, pool: true });
+        assert!(base.leftovers().is_empty());
+    }
+
+    /// `unload` cancelled while a host hangs leaves the template loaded: the
+    /// host is still its to release, and free for the next draw.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_teardown_gives_back_the_hosts_it_did_not_release() {
+        let arbiter: &'static HostArbiter = Box::leak(Box::new(HostArbiter::new()));
+        let mut r = MetaReport {
+            base: TestReportBase::new(config()),
+        };
+        r.base_mut().arbiter = Some(arbiter);
+        r.base_mut().owner = Some(("reg-1".to_owned(), "SUSE:Maintenance:1:1".to_owned()));
+        let hung = mtui_hosts::MockConnection::new("h1").with_blocking_sftp_remove(Arc::default());
+        for conn in [hung, mtui_hosts::MockConnection::new("h2")] {
+            let name = mtui_hosts::Connection::hostname(&conn).to_owned();
+            let state = mtui_types::enums::TargetState::Enabled;
+            let mut target = Target::with_connection(name, state, Box::new(conn));
+            target.lock("").await.unwrap();
+            let pool = false;
+            r.base_mut().unattached.push(Unattached { target, pool });
+        }
+
+        let teardown = r.release_pool_claims(Duration::from_secs(45));
+        tokio::time::timeout(Duration::from_secs(1), teardown)
+            .await
+            .expect_err("fixture: h1 hangs");
+
+        assert_eq!(r.base().unattached.names(), ["h1"]);
+        assert_eq!(arbiter.owner_of("h1"), None);
+        assert_eq!(arbiter.owner_of("h2"), None);
+    }
+
+    #[tokio::test]
+    async fn an_unattached_host_that_keeps_its_claim_says_so() {
+        let conn = mtui_hosts::MockConnection::new("h1").failing_sftp_remove();
+        let mut target = Target::with_connection(
+            "h1",
+            mtui_types::enums::TargetState::Enabled,
+            Box::new(conn),
+        );
+        assert!(target.pool_claim("mtui pool r [r]").await.unwrap());
+
+        assert!(!Unattached { target, pool: true }.release().await);
     }
 
     #[tokio::test]

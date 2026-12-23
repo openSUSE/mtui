@@ -495,9 +495,9 @@ async fn reload(session: &mut Session, rrid: &str, kernel_hint: bool) -> Command
             }
             Ok(())
         }
-        Err(LoadStopped::Cancelled(e)) => Err(CommandError::Cancelled(format!(
-            "regenerated {rrid}, but reloading it: {e}"
-        ))),
+        Err(stopped @ (LoadStopped::Cancelled(_) | LoadStopped::Connecting(_))) => Err(
+            CommandError::Cancelled(format!("regenerated {rrid}, but reloading it: {stopped}")),
+        ),
         Err(LoadStopped::Closed(rrid)) => Err(load_closed(session, rrid)),
         Err(LoadStopped::Busy(rrid)) => {
             session.display.println(&format!(

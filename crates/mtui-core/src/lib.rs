@@ -16,6 +16,7 @@
 //! * [`entrypoint`] — the process [`ExitStatus`] contract.
 
 pub mod args;
+mod attaching;
 pub mod command;
 pub mod commands;
 pub mod display;

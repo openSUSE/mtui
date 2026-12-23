@@ -1792,18 +1792,42 @@ impl<C: Clock> TargetLock<C> {
             return Ok(false);
         }
         Ok(match &self.ownership {
-            // A lease names its process; a bare PID can repeat across containers.
-            Ownership::Pid => match self.lock.lease_instance() {
-                Some(instance) => self
-                    .lease
-                    .as_ref()
-                    .is_some_and(|k| k.instance() == instance),
-                None => self.lock.pid == self.i_am_pid,
-            },
+            Ownership::Pid => self.names_this_process(),
             Ownership::Pool { rrid, .. } => {
                 rrid.is_empty() || pool_rrid_of(&self.lock.comment) == *rrid
             }
         })
+    }
+
+    /// Whether the loaded line names this process, whoever its user is. A lease
+    /// names its process; a bare PID can repeat across containers.
+    fn names_this_process(&self) -> bool {
+        match self.lock.lease_instance() {
+            Some(instance) => self
+                .lease
+                .as_ref()
+                .is_some_and(|k| k.instance() == instance),
+            None => self.lock.pid == self.i_am_pid,
+        }
+    }
+
+    /// [`unlock`](Self::unlock) for a claim that may have been written without
+    /// being recorded: with nothing on record, only a line of this process is
+    /// removed, as another process claims for the same RRID under the same user.
+    ///
+    /// # Errors
+    /// As [`unlock`](Self::unlock).
+    pub(crate) async fn unlock_written(&mut self) -> Result<()> {
+        if self.held.is_none() {
+            self.load().await?;
+            if self.invalid {
+                return Err(self.invalid_error().await?);
+            }
+            if !self.names_this_process() {
+                return Ok(());
+            }
+        }
+        self.unlock(false).await
     }
 
     /// Read-only view of the currently-loaded lock.

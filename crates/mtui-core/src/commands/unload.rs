@@ -164,7 +164,7 @@ fn summary(rrid: &str, removed: &RemoveReport) -> String {
         || !removed.stragglers.is_empty()
     {
         msg.push_str(&format!(
-            " ({} pool-claim release unfinished, {} failed, {} still disconnecting)",
+            " ({} lock release unfinished, {} failed, {} still disconnecting)",
             removed.release_unfinished.len(),
             removed.failed.len(),
             removed.stragglers.len()
@@ -186,7 +186,7 @@ mod tests {
         };
         assert_eq!(
             summary("SUSE:Maintenance:1:1", &removed),
-            "unloaded SUSE:Maintenance:1:1 (1 pool-claim release unfinished, 0 failed, 0 still disconnecting)"
+            "unloaded SUSE:Maintenance:1:1 (1 lock release unfinished, 0 failed, 0 still disconnecting)"
         );
         assert_eq!(
             summary("SUSE:Maintenance:1:1", &RemoveReport::default()),
@@ -202,7 +202,7 @@ mod tests {
         };
         assert_eq!(
             summary("SUSE:Maintenance:1:1", &removed),
-            "unloaded SUSE:Maintenance:1:1 (0 pool-claim release unfinished, 1 failed, 0 still disconnecting)"
+            "unloaded SUSE:Maintenance:1:1 (0 lock release unfinished, 1 failed, 0 still disconnecting)"
         );
     }
 
@@ -219,7 +219,7 @@ mod tests {
         };
         assert_eq!(
             summary("SUSE:Maintenance:1:1", &removed),
-            "unloaded SUSE:Maintenance:1:1 (1 pool-claim release unfinished, 2 failed, 3 still disconnecting)"
+            "unloaded SUSE:Maintenance:1:1 (1 lock release unfinished, 2 failed, 3 still disconnecting)"
         );
     }
 

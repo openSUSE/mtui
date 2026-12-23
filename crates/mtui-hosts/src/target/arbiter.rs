@@ -180,6 +180,16 @@ impl<C: Clock> HostArbiter<C> {
         self.owners().get(host).cloned()
     }
 
+    /// Every host `owner` holds, in no particular order.
+    #[must_use]
+    pub fn held_by(&self, owner: &Owner) -> Vec<String> {
+        self.owners()
+            .iter()
+            .filter(|(_, o)| *o == owner)
+            .map(|(h, _)| h.clone())
+            .collect()
+    }
+
     /// Release `host` if held by `owner`, waking any waiters.
     pub fn release(&self, host: &str, owner: &Owner) {
         let mut owners = self.owners();
@@ -241,6 +251,14 @@ mod tests {
 
     fn fake_arb() -> HostArbiter<FakeClock> {
         HostArbiter::with_clock(FakeClock::new(1_700_000_000))
+    }
+
+    #[test]
+    fn held_by_names_only_the_owners_hosts() {
+        let arb = fake_arb();
+        assert!(arb.try_acquire("h1", &owner_a()));
+        assert!(arb.try_acquire("h2", &owner_b()));
+        assert_eq!(arb.held_by(&owner_a()), ["h1"]);
     }
 
     #[test]

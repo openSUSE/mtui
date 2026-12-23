@@ -57,7 +57,7 @@ fn remove_close_timeout() -> Duration {
 /// Best-effort diagnostics to log; removal always completes regardless.
 #[derive(Debug, Default)]
 pub struct RemoveReport {
-    /// Hosts whose pool-claim release had not finished when its budget expired.
+    /// Hosts whose lock release failed or did not finish in its budget.
     pub(crate) release_unfinished: Vec<String>,
     /// Hosts that failed to disconnect, as `(hostname, error)` pairs.
     pub(crate) failed: Vec<(String, String)>,
@@ -204,11 +204,13 @@ impl TemplateRegistry {
                     .package_diff_since_connect(timeout)
                     .await;
             }
-            // Before disconnecting; a no-op without pooling.
+            // Before disconnecting; a no-op with no pool claims and no unattached hosts.
             result.release_unfinished = report.release_pool_claims(timeout).await;
             let secs = timeout.as_secs();
             for host in &result.release_unfinished {
-                tracing::warn!("pool-claim release on {host} unfinished after {secs} seconds");
+                tracing::warn!(
+                    "remote lock release on {host} did not succeed within {secs} seconds"
+                );
             }
             // So a straggler can still be named per host.
             let hosts = report.base_mut().targets.names();
@@ -223,7 +225,7 @@ impl TemplateRegistry {
                 }
                 Err(_) => result.stragglers = hosts,
             }
-            result.leftovers = report.base().targets.leftovers();
+            result.leftovers = report.base().leftovers();
         }
         self.entries.shift_remove(rrid);
         if self.active.as_deref() == Some(rrid) {
@@ -552,6 +554,26 @@ pub(crate) mod tests {
         assert_eq!(removed.release_unfinished, vec!["hung".to_owned()]);
         assert!(good.is_closed(), "good: still closed");
         CLOSE_TIMEOUT_MS.store(u64::MAX, Ordering::SeqCst);
+    }
+
+    /// `unload` prints these: a lock left on a host that never attached too.
+    #[tokio::test]
+    async fn remove_names_a_lock_left_on_an_unattached_host() {
+        let _guard = CLOSE_TIMEOUT_LOCK.lock().await;
+        let mut target = target_with("h1", MockConnection::failing_sftp_remove);
+        target.lock("").await.expect("locked");
+        let mut base = mtui_testreport::TestReportBase::new(Config::default());
+        base.rrid = "SUSE:Maintenance:1:1".parse().ok();
+        base.unattached.push(mtui_testreport::Unattached {
+            target,
+            pool: false,
+        });
+        let mut reg = registry();
+        reg.add(fake_report_from_base(base));
+
+        let removed = reg.remove("SUSE:Maintenance:1:1").await.expect("not busy");
+
+        assert_eq!(removed.leftovers.keys().collect::<Vec<_>>(), ["h1"]);
     }
 
     /// An entry another holder keeps locked past the budget is refused as

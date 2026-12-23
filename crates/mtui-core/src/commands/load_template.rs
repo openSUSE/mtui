@@ -296,16 +296,19 @@ impl LoadTemplate {
             .load_update_reported(&update, true, kind, force_continue)
             .await;
         if released
+            && !matches!(&outcome, Err(LoadStopped::Connecting(_)))
             && !matches!(&outcome, Ok((loaded, _)) if !loaded.is_empty())
             && let Some(handle) = handle
         {
             handle.off_thread(DiskHandle::retake).await;
         }
-        let (loaded, reason) = outcome.map_err(|e| match e {
-            LoadStopped::Cancelled(e) => load_cancelled(&update, e),
-            LoadStopped::Busy(rrid) => CommandError::TemplateBusy(rrid),
-            LoadStopped::Closed(rrid) => load_closed(session, rrid),
-        })?;
+        let (loaded, reason, stopped) = match outcome {
+            Ok((loaded, reason)) => (loaded, reason, false),
+            Err(LoadStopped::Connecting(rrid)) => (rrid, None, true),
+            Err(LoadStopped::Cancelled(e)) => return Err(load_cancelled(&update, e)),
+            Err(LoadStopped::Busy(rrid)) => return Err(CommandError::TemplateBusy(rrid)),
+            Err(LoadStopped::Closed(rrid)) => return Err(load_closed(session, rrid)),
+        };
         if loaded.is_empty() {
             return Err(CommandError::Other(match reason {
                 Some(why) => format!("could not load template for {update}: {why}"),
@@ -343,9 +346,13 @@ impl LoadTemplate {
             session.display.println(&format!("note: {line}"));
         }
         note_minimal_report(session);
-        session
-            .display
-            .println(&format!("loaded {loaded} ({connected} hosts connected)"));
+        let summary = format!("loaded {loaded} ({connected} hosts connected)");
+        if stopped {
+            return Err(CommandError::Cancelled(format!(
+                "{summary}, stopped before every reference host was connected"
+            )));
+        }
+        session.display.println(&summary);
         Ok(())
     }
 }
