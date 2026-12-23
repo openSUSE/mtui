@@ -47,6 +47,9 @@ const FLOOD_BYTES: usize = MAX_STREAM_BYTES + 512 * 1024;
 
 #[derive(Default)]
 struct FakeFs {
+    /// Drops every new TCP connection before the handshake, as a host that is
+    /// down would.
+    down: bool,
     /// path -> file contents
     files: HashMap<String, Vec<u8>>,
     /// directory path -> child names
@@ -965,7 +968,7 @@ async fn spawn_server(
     let accepted = session_count.clone();
     tokio::spawn(async move {
         let mut server = TestServer {
-            fs,
+            fs: fs.clone(),
             delay: server_delay,
             subsystem_count: server_count,
             exec_log,
@@ -975,6 +978,9 @@ async fn spawn_server(
                 break;
             };
             accepted.fetch_add(1, Ordering::SeqCst);
+            if fs.lock().await.down {
+                continue;
+            }
             let handler = server.new_client(Some(addr));
             let cfg = config.clone();
             tokio::spawn(async move {
@@ -2720,6 +2726,95 @@ async fn a_fire_and_forget_parks_the_session_until_the_owner_redials() {
         .expect("clone rides the new session");
     assert_eq!(log.stdout, "hello\n");
     assert_eq!(sessions.load(Ordering::SeqCst), 2);
+}
+
+async fn assert_redials(clone: &mut Box<dyn Connection>) {
+    let log = clone
+        .run("echo hello")
+        .await
+        .expect("the clone redials the host that is back");
+    assert_eq!(log.stdout, "hello\n");
+}
+
+#[tokio::test]
+async fn a_clone_redials_after_a_plain_close() {
+    let (mut main, mut clone, _sessions, _subsystems) = connection_with_a_clone().await;
+
+    main.close().await.expect("close");
+
+    assert_redials(&mut clone).await;
+}
+
+#[tokio::test]
+async fn a_clone_redials_after_the_owner_gave_up_on_a_reboot() {
+    let fs = SharedFs::default();
+    let port = start_server(fs.clone()).await;
+    let mut main = connect(port, CommandTimeout::from_secs(5)).await;
+    let mut clone = main.clone_box();
+
+    main.fire_and_forget("true").await.expect("dispatch");
+    fs.lock().await.down = true;
+    tokio::time::pause();
+    main.reconnect(0, true)
+        .await
+        .expect_err("the host is still down");
+    tokio::time::resume();
+    fs.lock().await.down = false;
+
+    assert_redials(&mut clone).await;
+}
+
+#[tokio::test]
+async fn a_clone_redials_after_the_owners_reconnect_was_dropped() {
+    let (mut main, mut clone, _sessions, _subsystems) = connection_with_a_clone().await;
+
+    main.fire_and_forget("true").await.expect("dispatch");
+    assert!(main.reconnect(0, true).now_or_never().is_none());
+
+    assert_redials(&mut clone).await;
+}
+
+#[tokio::test]
+async fn a_clone_redials_when_the_owner_never_starts_its_reconnect() {
+    let (mut main, mut clone, sessions, _subsystems) = connection_with_a_clone().await;
+
+    main.fire_and_forget("true").await.expect("dispatch");
+    main.close()
+        .await
+        .expect("a close keeps the session parked");
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(4)).await;
+    clone
+        .run("echo hello")
+        .await
+        .expect_err("the owner may still be about to redial");
+    assert_eq!(sessions.load(Ordering::SeqCst), 1, "nothing was dialled");
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::resume();
+
+    assert_redials(&mut clone).await;
+}
+
+#[tokio::test]
+async fn a_clone_waits_for_the_owners_reconnect_instead_of_dialling() {
+    let (mut main, mut clone, sessions, _subsystems) = connection_with_a_clone().await;
+
+    main.fire_and_forget("true").await.expect("dispatch");
+    tokio::time::pause();
+    let mut owner = main.reconnect(0, true);
+    let mut rider = clone.run("echo hello");
+    assert!(owner.as_mut().now_or_never().is_none());
+    assert!(rider.as_mut().now_or_never().is_none());
+    tokio::time::advance(Duration::from_secs(9)).await;
+    assert!(rider.as_mut().now_or_never().is_none());
+    assert_eq!(sessions.load(Ordering::SeqCst), 1, "nothing was dialled");
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+
+    let (redialled, log) = tokio::join!(owner, rider);
+    redialled.expect("owner redials");
+    assert_eq!(log.expect("clone rides it").stdout, "hello\n");
+    assert_eq!(sessions.load(Ordering::SeqCst), 2, "one redial, not two");
 }
 
 #[tokio::test]

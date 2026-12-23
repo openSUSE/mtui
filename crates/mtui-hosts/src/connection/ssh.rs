@@ -454,10 +454,11 @@ struct Live {
     sftp: Option<Arc<RusshSftpSession>>,
     /// The login's numeric uid, read once per SSH session for uploads.
     upload_uid: Option<u32>,
-    /// Set when the owner ended the session on purpose, so a reboot is under
-    /// way: other handles fail fast instead of redialling a host that is going
-    /// down, and the owner's next successful reconnect clears it.
-    parked: bool,
+    /// While this lies ahead, other handles fail fast instead of redialling a
+    /// host that is going down. A reboot dispatch sets it and the owner's
+    /// reconnect clears it as it starts, `Shared::redial` holding the others back
+    /// from there; the limit covers an owner cancelled before that.
+    parked_until: Option<tokio::time::Instant>,
 }
 
 /// One russh-backed SSH/SFTP connection to a single host.
@@ -796,7 +797,8 @@ impl SshConnection {
 
     /// Fails a non-owning handle's redial while the owner has the session parked.
     fn refuse_while_parked(&self) -> Result<()> {
-        if !self.owns_transport && self.live().parked {
+        let parked_until = self.live().parked_until;
+        if !self.owns_transport && parked_until.is_some_and(|t| tokio::time::Instant::now() < t) {
             return Err(HostError::ReconnectFailed {
                 host: self.hostname.clone(),
             });
@@ -805,12 +807,16 @@ impl SshConnection {
     }
 
     /// Ends the shared SSH session for every handle riding it; `park` also
-    /// keeps the other handles from redialling it (see [`Live::parked`]).
+    /// keeps the other handles from redialling it (see [`Live::parked_until`]).
     async fn teardown(&self, park: bool) {
         let old = {
             let mut live = self.live();
             let old = std::mem::take(&mut *live);
-            live.parked = old.parked || park;
+            live.parked_until = if park {
+                tokio::time::Instant::now().checked_add(self.connect_timeout.as_duration())
+            } else {
+                old.parked_until
+            };
             old
         };
         if let Some(handle) = old.handle {
@@ -1869,6 +1875,7 @@ impl Connection for SshConnection {
             live.handle = None;
             live.sftp = None;
             live.upload_uid = None;
+            live.parked_until = None;
         }
         // The pre-sleep is gated on `backoff`: non-reboot callers pass
         // `(0, false)` and must fail fast on a dead link mid-command, so
@@ -1894,9 +1901,7 @@ impl Connection for SshConnection {
         .await;
         match dialed {
             Ok(handle) => {
-                let mut live = self.live();
-                live.handle = Some(Arc::new(handle));
-                live.parked = false;
+                self.live().handle = Some(Arc::new(handle));
                 Ok(())
             }
             Err(last_err) => {
