@@ -97,8 +97,9 @@ convenience.
   `tests/*.rs`. `mtui-core`, `mtui-config` and `xtask` are the exceptions:
   their integration tests are per-file.
 - Mock, don't hit the network/hosts: HTTP via `wiremock`, SSH via a
-  `MockConnection`, subprocesses via a stub on `PATH`. Gate real hosts/containers behind `#[ignore]` + an env flag; those
-  tests run locally only.
+  `MockConnection`, subprocesses via a stub on `PATH` (or named by `$EDITOR`
+  for `edit`). Gate real hosts/containers behind `#[ignore]` + an env flag;
+  those tests run locally only.
 - Snapshot text contracts (report document goldens, MCP schemas,
   lock-file format) with `insta`.
 - New/changed code needs >=80% patch coverage.

@@ -47,8 +47,8 @@ When more than one template is loaded, a command has one of three scopes:
 Scope a single call three ways:
 
 - **`-T <RRID>` / `--template <RRID>`** — act on one loaded template only.
-- **`--all-templates`** — force fan-out explicitly, on any scope. Mutually
-  exclusive with `-T`.
+- **`--all-templates`** — force fan-out explicitly, on any command that
+  takes it (`report_artifact_put` refuses it). Mutually exclusive with `-T`.
 - **`--all-templates=false`** — suppress fan-out on a Fanout command, narrowing
   it to the same single-template resolution an Explicit command uses by
   default.

@@ -174,7 +174,7 @@ a new host connects once and is remembered across sessions.
 
 A passphrase-protected key needs the agent — mtui tries `SSH_AUTH_SOCK` first,
 then identity files, and never prompts for a passphrase. Forward yours with two
-extra flags on any example below:
+extra flags on the example below:
 
 ```sh
 -v "$SSH_AUTH_SOCK:/ssh-agent.sock:ro" -e SSH_AUTH_SOCK=/ssh-agent.sock
@@ -185,13 +185,15 @@ reaching the socket can use every loaded key, so forward an agent holding only
 the keys mtui needs.
 
 Run the container as an MCP server (`mtui-mcp`); run the interactive `mtui` REPL
-on the host, not in the container.
+on the host, not in the container: the image installs no editor for
+`edit FILENAME`.
 
 `$HOME` is `/home/mtui`, and the default `template_dir` (`.`) resolves under it,
 so back it with a writable volume — that same volume makes the container
 read-only-rootfs friendly (add `--read-only`).
 
-Serve the MCP tools over HTTP (one process, many isolated clients):
+Serve the MCP tools over HTTP (one process, many isolated clients). Leave out
+the `mtui.toml` mount if you have no config file:
 
 ```sh
 podman run -d --name mtui-mcp -p 127.0.0.1:8000:8000 \
