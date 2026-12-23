@@ -713,6 +713,33 @@ pub type LogLevelSink = Box<dyn FnMut(LogLevel) + Send>;
 /// the message and `true` for error-class toasts (a `stock_dialog-error` icon).
 pub type NotifySink = Box<dyn FnMut(&str, bool) + Send>;
 
+/// The active report's hosts, split into the `-t` selection and the rest by
+/// [`Session::split_targets`].
+///
+/// Dropping it merges both halves back into the report. That is the only way
+/// back, because a forced abort or a panic can end a command before its last line.
+pub(crate) struct SplitTargets<'s> {
+    session: &'s mut Session,
+    selected: HostsGroup,
+    remainder: HostsGroup,
+}
+
+impl SplitTargets<'_> {
+    /// The session, whose report holds no host meanwhile, and the selection.
+    pub(crate) fn parts(&mut self) -> (&mut Session, &mut HostsGroup) {
+        (self.session, &mut self.selected)
+    }
+}
+
+impl Drop for SplitTargets<'_> {
+    fn drop(&mut self) {
+        let empty = || HostsGroup::new(Vec::new(), false);
+        let mut targets = std::mem::replace(&mut self.selected, empty());
+        targets.merge(std::mem::replace(&mut self.remainder, empty()));
+        self.session.restore_targets(targets);
+    }
+}
+
 impl Session {
     /// Builds a session for `config` on stdout; `is_repl` is `true` for the
     /// REPL, `false` for MCP.
@@ -1430,9 +1457,8 @@ impl Session {
     /// and the unselected remainder.
     ///
     /// A `Target` owns its connection, so a child group cannot borrow into the
-    /// parent's; both halves come back and
-    /// [`restore_split_targets`](Self::restore_split_targets) merges the
-    /// remainder in afterwards.
+    /// parent's; the returned [`SplitTargets`] merges both halves back when it
+    /// drops.
     ///
     /// `hosts` is the parsed `-t` value: `None` (also `-t all`) selects every
     /// enabled host; `Some` names exactly those. `enabled` gates selection as for
@@ -1447,7 +1473,7 @@ impl Session {
         &mut self,
         hosts: Option<&[String]>,
         enabled: bool,
-    ) -> mtui_hosts::Result<(HostsGroup, HostsGroup)> {
+    ) -> mtui_hosts::Result<SplitTargets<'_>> {
         // `select_split` consumes the group, so a refusal there would drop every host.
         if let Some(host) = hosts
             .into_iter()
@@ -1456,20 +1482,12 @@ impl Session {
         {
             return Err(mtui_hosts::HostError::NotConnected { host: host.clone() });
         }
-        self.take_targets().select_split(hosts, enabled)
-    }
-
-    /// Merges the untouched `remainder` back into the operated `selected` group
-    /// and restores it as the active report's targets.
-    ///
-    /// The counterpart to [`split_targets`](Self::split_targets).
-    pub(crate) fn restore_split_targets(
-        &mut self,
-        mut selected: HostsGroup,
-        remainder: HostsGroup,
-    ) {
-        selected.merge(remainder);
-        self.restore_targets(selected);
+        let (selected, remainder) = self.take_targets().select_split(hosts, enabled)?;
+        Ok(SplitTargets {
+            session: self,
+            selected,
+            remainder,
+        })
     }
 
     /// Names of removed hosts with a retained log under `rrid`, sorted.
@@ -4327,9 +4345,17 @@ mod tests {
         );
         s.restore_targets(taken);
 
-        let (selected, remainder) = s.split_targets(None, true).expect("split");
-        assert!(selected.is_repl(), "split selected half must be is_repl");
-        assert!(remainder.is_repl(), "split remainder half must be is_repl");
+        let split = s.split_targets(None, true).expect("split");
+        assert!(
+            split.selected.is_repl(),
+            "split selected half must be is_repl"
+        );
+        assert!(
+            split.remainder.is_repl(),
+            "split remainder half must be is_repl"
+        );
+        drop(split);
+        assert!(s.targets().is_repl(), "the restored group must be is_repl");
     }
 
     /// A mock-backed, already-connected [`Target`]: the seam the connect loop

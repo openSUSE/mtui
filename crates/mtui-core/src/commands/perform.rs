@@ -2,18 +2,17 @@
 //!
 //! `install`, `uninstall`, `prepare`, `downgrade` and `update` share one shape:
 //! resolve the `-t` host selection, then drive one of the active report's
-//! `perform_*` flows over the selected [`HostsGroup`].
+//! `perform_*` flows over the selected [`HostsGroup`](mtui_hosts::HostsGroup).
 //!
 //! Those flows take `&self` (the report) **and** `&mut HostsGroup` at once while
 //! the group lives inside the report, so the body splits the group out
 //! ([`Session::split_targets`](crate::Session::split_targets)), drives the op
-//! over the subset, and recombines it with the untouched remainder
-//! ([`Session::restore_split_targets`](crate::Session::restore_split_targets))
-//! so a `-t` subset never drops the unselected hosts. The op is an enum rather
-//! than a borrowing async closure to keep the future `Send`.
+//! over the subset, and lets the split recombine it with the untouched
+//! remainder on drop, so neither a `-t` subset nor an aborted run loses hosts.
+//! The op is an enum rather than a borrowing async closure to keep the future
+//! `Send`.
 
 use clap::{Arg, ArgAction, ArgMatches};
-use mtui_hosts::HostsGroup;
 use mtui_testreport::Diagnostic;
 
 use mtui_testreport::UpdateError;
@@ -174,11 +173,10 @@ fn map_flow_error(e: &UpdateError) -> CommandError {
     CommandError::Other(e.to_string())
 }
 
-/// Resolves the `-t` selection and drives `op` over it, restoring the group.
+/// Resolves the `-t` selection and drives `op` over it.
 ///
 /// A `-t` subset runs over only the selected hosts, the remainder split out by
-/// [`Session::split_targets`](crate::Session::split_targets) and merged back by
-/// [`Session::restore_split_targets`](crate::Session::restore_split_targets).
+/// [`Session::split_targets`](crate::Session::split_targets) until this returns.
 /// With no `-t` the remainder is empty and selection is lossless.
 ///
 /// # Errors
@@ -209,13 +207,11 @@ pub(super) async fn drive(
         }
         _ => None,
     };
-    let (mut selected, remainder): (HostsGroup, HostsGroup) =
-        match session.split_targets(names, true) {
-            Ok(split) => split,
-            Err(e) => return Err(CommandError::Other(e.to_string())),
-        };
+    let mut split = session
+        .split_targets(names, true)
+        .map_err(|e| CommandError::Other(e.to_string()))?;
+    let (session, selected) = split.parts();
     if selected.is_empty() {
-        session.restore_split_targets(selected, remainder);
         return Err(CommandError::NoRefhostsDefined);
     }
 
@@ -232,13 +228,13 @@ pub(super) async fn drive(
         PerformOp::Install(pkgs) => (
             "install",
             report
-                .perform_install(&mut selected, pkgs, allow_removal, &mut diagnostics)
+                .perform_install(selected, pkgs, allow_removal, &mut diagnostics)
                 .await,
         ),
         PerformOp::Uninstall(pkgs) => (
             "uninstall",
             report
-                .perform_uninstall(&mut selected, pkgs, allow_removal, &mut diagnostics)
+                .perform_uninstall(selected, pkgs, allow_removal, &mut diagnostics)
                 .await,
         ),
         PerformOp::Prepare {
@@ -250,7 +246,7 @@ pub(super) async fn drive(
             "prepare",
             report
                 .perform_prepare(
-                    &mut selected,
+                    selected,
                     packages,
                     *force,
                     *testing,
@@ -263,19 +259,16 @@ pub(super) async fn drive(
         PerformOp::Downgrade(pkgs) => (
             "downgrade",
             report
-                .perform_downgrade(&mut selected, pkgs, allow_removal, &mut diagnostics)
+                .perform_downgrade(selected, pkgs, allow_removal, &mut diagnostics)
                 .await,
         ),
         PerformOp::Update {
             noprepare,
             newpackage,
         } => {
-            // `update` alone surfaces a failure verdict, so restore the split
-            // *before* returning or a failed update strands the unselected
-            // hosts.
             let update_result = report
                 .perform_update(
-                    &mut selected,
+                    selected,
                     mtui_testreport::UpdateOptions {
                         noprepare: *noprepare,
                         newpackage: *newpackage,
@@ -284,7 +277,6 @@ pub(super) async fn drive(
                     &mut diagnostics,
                 )
                 .await;
-            session.restore_split_targets(selected, remainder);
             // Verdict before the unbounded diagnostics: `SharedBuf` keeps the
             // head, so a trailing line is what `max_output_bytes` eats.
             if let Some(hosts) = confirmed_hosts(&update_result, &hosts_label) {
@@ -298,7 +290,6 @@ pub(super) async fn drive(
         }
     };
 
-    session.restore_split_targets(selected, remainder);
     if let Some(hosts) = confirmed_hosts(&outcome, &hosts_label) {
         confirm(session, verb, &hosts, &diagnostics);
     }

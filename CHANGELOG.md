@@ -1646,6 +1646,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- An `update`, `prepare`, `downgrade`, `install`, `uninstall`, `set_repo` or
+  `remove_host` that is aborted mid-operation, by a `job_cancel` or a
+  cancelled call past its grace, a panic or a server shutdown, no longer
+  detaches the hosts of its template. They were gone from `list_hosts`, the
+  operation locks and pool claims stayed on them, and the reply named no lock.
+  The hosts now stay in the template, and their operation locks are released
+  and named as for an aborted `run`; pool claims are kept, except that a
+  shutdown releases them too. A cancelled `remove_host` can leave a host it
+  was disconnecting listed, by then without its pool claim; run it again
+  (#1268).
 - `update`, `prepare`, `downgrade`, `install`, `uninstall` and `set_repo` with
   a `-t` host that is not connected no longer detach every host of the
   template. The command was refused, but the hosts were gone from
