@@ -353,9 +353,8 @@ fn distro_package_names_stay_split() {
 /// `mtui-core` stamps `git describe` into `--version` at build time (and
 /// `mtui-mcp` reuses the stamp). Built from a crates.io tarball unpacked inside
 /// an unrelated git checkout (a dotfiles `$HOME`), the lookup would stamp that repository's
-/// SHA — and `rerun-if-changed=../../.git/HEAD` points outside the package,
-/// rerunning the script on every build. The build script therefore skips the
-/// git lookup when `.cargo_vcs_info.json` sits beside the manifest (cargo
+/// SHA, and watching that repository's HEAD would be no better. The build
+/// script therefore skips both when `.cargo_vcs_info.json` sits beside the manifest (cargo
 /// adds it to every packaged crate) and when git's toplevel is not the
 /// workspace root.
 ///
@@ -380,7 +379,7 @@ fn build_scripts_ignore_foreign_git_repos() {
     // tarball with the marker stripped): the toplevel check must silence it.
     let out = foreign.build_scratch(krate, "ws-bare", false);
     foreign.assert_unstamped(krate, &out);
-    foreign.assert_watches_git_head(krate, &foreign.build_directives("ws-bare"));
+    foreign.assert_no_rerun_directive(krate, &foreign.build_directives("ws-bare"));
     // Packaged crate at the foreign checkout's own toplevel: git's
     // toplevel equals the build root, so only the marker can silence the
     // lookup — disable it and this case stamps the foreign SHA.
@@ -402,7 +401,67 @@ fn build_scripts_stamp_their_own_checkout() {
         out.contains(&home.short),
         "{krate}: own checkout no longer stamps (got {out:?})"
     );
-    home.assert_watches_git_head(krate, &home.build_directives(""));
+    home.assert_watches(krate, "", &["HEAD", "logs/HEAD", "refs/heads/own"]);
+    home.assert_a_commit_restamps(krate, "");
+}
+
+/// Without a reflog a commit on a branch changes only the file of the branch,
+/// and the missing reflog must not be watched.
+#[test]
+fn build_scripts_follow_a_commit_without_a_reflog() {
+    let krate = "mtui-core";
+    let home = FakeHome::new();
+    git(&home.root, &["config", "core.logAllRefUpdates", "false"]);
+    std::fs::remove_dir_all(home.root.join(".git/logs")).expect("drop the reflogs");
+    home.build_scratch(krate, "", false);
+    home.assert_watches(krate, "", &["HEAD", "refs/heads/own"]);
+    home.assert_a_commit_restamps(krate, "");
+}
+
+/// In a reftable repository `HEAD` is a stub that never changes: the refs are in
+/// the tables of the repository, and HEAD in those of the worktree.
+#[test]
+fn build_scripts_follow_a_commit_in_a_reftable_checkout() {
+    let krate = "mtui-core";
+    let Some(home) = FakeHome::with_ref_format("reftable") else {
+        eprintln!("skipped: this git has no reftable");
+        return;
+    };
+    home.build_scratch(krate, "", false);
+    home.assert_watches(krate, "", &["HEAD", "reftable/tables.list"]);
+    home.assert_a_commit_restamps(krate, "");
+
+    git(&home.root, &["worktree", "add", "-q", "-b", "wt", "wt"]);
+    home.build_scratch(krate, "wt", false);
+    home.assert_watches(
+        krate,
+        "wt",
+        &["HEAD", "reftable/tables.list", "../../reftable/tables.list"],
+    );
+    home.assert_a_commit_restamps(krate, "wt");
+    git(
+        &home.root.join("wt"),
+        &["switch", "-q", "--detach", "own~1"],
+    );
+    let out = home.rebuild_scratch(krate, "wt");
+    let sha = home.short_sha("wt");
+    assert!(out.contains(&sha), "{krate}: a switch left {out:?}");
+}
+
+/// In a linked worktree `.git` is a file, so HEAD is elsewhere: a watch on a
+/// path that does not exist reruns the script on every build.
+#[test]
+fn build_scripts_watch_the_head_of_a_linked_worktree() {
+    let krate = "mtui-core";
+    let home = FakeHome::new();
+    git(&home.root, &["worktree", "add", "-q", "-b", "wt", "wt"]);
+    let out = home.build_scratch(krate, "wt", false);
+    assert!(
+        out.contains(&home.short),
+        "{krate}: worktree no longer stamps (got {out:?})"
+    );
+    home.assert_watches(krate, "wt", &["HEAD", "logs/HEAD", "../../refs/heads/wt"]);
+    home.assert_a_commit_restamps(krate, "wt");
 }
 
 /// A git repository with one commit, standing in for a foreign dotfiles
@@ -416,34 +475,47 @@ struct FakeHome {
 
 impl FakeHome {
     fn new() -> Self {
+        Self::with_ref_format("files").expect("the default format")
+    }
+
+    /// `None` where git does not know `format`.
+    fn with_ref_format(format: &str) -> Option<Self> {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path().to_owned();
         std::fs::create_dir_all(&root).expect("mkdir fake home");
-        git(&root, &["init", "-q"]);
+        // An older git knows neither the option nor another format.
+        let option = format!("--ref-format={format}");
+        if format == "files" {
+            git(&root, &["init", "-q", "-b", "own"]);
+        } else if !try_git(&root, &["init", "-q", "-b", "own", &option]) {
+            return None;
+        }
         std::fs::write(root.join("marker"), "foreign dotfiles repo").expect("marker");
         git(&root, &["add", "marker"]);
-        git(
-            &root,
-            &[
-                "-c",
-                "user.name=guard",
-                "-c",
-                "user.email=guard@example.com",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-qm",
-                "foreign",
-            ],
-        );
+        commit(&root, "foreign");
         let full = git_out(&root, &["rev-parse", "HEAD"]);
         let short = git_out(&root, &["rev-parse", "--short=12", "HEAD"]);
-        Self {
+        Some(Self {
             _tmp: tmp,
             root,
             full,
             short,
-        }
+        })
+    }
+
+    fn short_sha(&self, ws: &str) -> String {
+        git_out(&self.root.join(ws), &["rev-parse", "--short=12", "HEAD"])
+    }
+
+    /// Commit on the branch checked out in `ws`, build again, and expect the
+    /// new commit in the stamp.
+    fn assert_a_commit_restamps(&self, krate: &str, ws: &str) {
+        commit(&self.root.join(ws), "own");
+        let out = self.rebuild_scratch(krate, ws);
+        assert!(
+            out.contains(&self.short_sha(ws)),
+            "{krate}: a commit left the old ref in the stamp (got {out:?})"
+        );
     }
 
     /// Copy the repo's real `crates/<krate>/build.rs` into a scratch crate at
@@ -471,6 +543,13 @@ impl FakeHome {
         // `build.rs` each time: start from a clean target dir so the
         // `build_directives` lookup below finds exactly one script output.
         let _ = std::fs::remove_dir_all(member.join("target"));
+        self.rebuild_scratch(krate, ws)
+    }
+
+    /// Build the scratch crate of [`build_scratch`](Self::build_scratch) as it
+    /// is, on top of its earlier build.
+    fn rebuild_scratch(&self, krate: &str, ws: &str) -> String {
+        let member = self.root.join(ws).join("crates").join("pkg");
         let out = std::process::Command::new(env!("CARGO"))
             .args(["build", "--offline"])
             .current_dir(&member)
@@ -555,23 +634,32 @@ impl FakeHome {
         directives
     }
 
-    /// A packaged build must not watch `../../.git/HEAD`: beside the manifest
-    /// that path points outside the package, rerunning the script on every
-    /// build — the marker's second job, alongside silencing the lookup.
+    /// A packaged build, or one inside a foreign checkout, has no HEAD of its
+    /// own to watch, and a path that does not exist reruns the script on every
+    /// build.
     fn assert_no_rerun_directive(&self, krate: &str, directives: &str) {
         assert!(
             !directives.contains("rerun-if-changed"),
-            "{krate}: packaged build still watches a foreign path: {directives:?}"
+            "{krate}: build watches a HEAD that is not its own: {directives:?}"
         );
     }
 
-    /// The unpackaged build watches the checkout's HEAD for the `-dirty`
-    /// suffix: this is the directive the marker skips above.
-    fn assert_watches_git_head(&self, krate: &str, directives: &str) {
-        assert!(
-            directives.contains("cargo:rerun-if-changed=../../.git/HEAD"),
-            "{krate}: unpackaged build lost its HEAD watch: {directives:?}"
-        );
+    /// The build in `ws` watches exactly `files`, named from the git directory of
+    /// that checkout, and all of them exist.
+    fn assert_watches(&self, krate: &str, ws: &str, files: &[&str]) {
+        let checkout = self.root.join(ws);
+        let git_dir = checkout.join(git_out(&checkout, &["rev-parse", "--git-dir"]));
+        let expected: std::collections::BTreeSet<Option<PathBuf>> = files
+            .iter()
+            .map(|f| Some(git_dir.join(f).canonicalize().expect("git wrote it")))
+            .collect();
+        let directives = self.build_directives(ws);
+        let watched: std::collections::BTreeSet<Option<PathBuf>> = directives
+            .lines()
+            .filter_map(|l| l.strip_prefix("cargo:rerun-if-changed="))
+            .map(|p| checkout.join("crates/pkg").join(p).canonicalize().ok())
+            .collect();
+        assert_eq!(watched, expected, "{krate}: {directives:?}");
     }
 }
 
@@ -585,6 +673,36 @@ fn is_build_script_stdout(path: &Path) -> bool {
             .is_some_and(|d| d == "run"),
         _ => false,
     }
+}
+
+fn commit(dir: &Path, message: &str) {
+    git(
+        dir,
+        &[
+            "-c",
+            "user.name=guard",
+            "-c",
+            "user.email=guard@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            message,
+        ],
+    );
+}
+
+fn try_git(dir: &Path, args: &[&str]) -> bool {
+    std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("running git")
+        .status
+        .success()
 }
 
 fn git(dir: &Path, args: &[&str]) {

@@ -1829,6 +1829,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   refused a regeneration, is now written as `\u{2028}` or `\u{2029}`: a log
   viewer that breaks the line there showed the rest as a record of its own
   (#1180).
+- `--version` of a build from a git checkout names the new commit after a
+  commit on the checked-out branch. It kept the one from before until the next
+  branch switch or clean build.
 - When `export` refuses because no selected host has recorded package versions,
   it names apart the disabled hosts that track packages of the update and gives
   the `set_host_state -t <host> enabled` command to run before `update`. It told
