@@ -232,6 +232,9 @@ pub struct McpCommandError {
     pub stderr: String,
     /// Non-zero exit code: `2` for parse/usage errors, `1` otherwise.
     pub exit_code: i32,
+    /// The command stopped on a cancel, or the shutdown kept it from starting;
+    /// a real failure outranks both.
+    pub(crate) cancelled: bool,
 }
 
 impl std::fmt::Display for McpCommandError {
@@ -291,7 +294,8 @@ pub enum JobState {
     Done,
     /// The command failed; `Job::error`/`Job::exit_code` carry the envelope.
     Failed,
-    /// The job was cancelled via [`McpSession::job_cancel`].
+    /// The job stopped on a cancel or was aborted, by
+    /// [`McpSession::job_cancel`] or the server's shutdown.
     Cancelled,
 }
 
@@ -309,6 +313,11 @@ impl std::fmt::Display for JobState {
 
 /// A job [`McpSession::stop_job`] stopped.
 struct Stopped {
+    /// [`JobState::Done`] when the command finished within the grace,
+    /// [`JobState::Failed`] when it failed in it, else [`JobState::Cancelled`].
+    state: JobState,
+    panicked: bool,
+    refused: bool,
     command: String,
     /// The scope its terminal record names.
     ran: CallScope,
@@ -319,6 +328,18 @@ struct Stopped {
     queued_ms: u64,
     /// The grace elapsed and the worker was aborted.
     forced: bool,
+}
+
+impl Stopped {
+    /// The outcome its terminal record carries, `cancelled` for a job that was.
+    fn outcome(&self, cancelled: crate::audit::AuditOutcome) -> crate::audit::AuditOutcome {
+        match self.state {
+            JobState::Done => crate::audit::AuditOutcome::Ok,
+            JobState::Failed if self.panicked => crate::audit::AuditOutcome::Panic,
+            JobState::Failed => crate::audit::AuditOutcome::Error,
+            JobState::Running | JobState::Cancelled => cancelled,
+        }
+    }
 }
 
 /// The template scope a call resolved to: what its audit record names and what
@@ -397,14 +418,18 @@ struct Job {
     /// The `McpCommandError` stderr when `state == Failed`.
     error: Option<String>,
     exit_code: Option<i32>,
+    /// The failure was a panic.
+    panicked: bool,
+    /// The failure was a busy refusal: the command never ran.
+    refused: bool,
     /// Aborted by [`McpSession::job_cancel`] when the cooperative grace elapses.
     handle: Option<JoinHandle<()>>,
     /// Installed on the session this job's dispatch runs on;
     /// [`McpSession::job_cancel`] fires it *first* so a body observing the seam
-    /// can stop cooperatively before the hard abort.
+    /// can stop cooperatively before the hard abort. Fired under the record
+    /// mutex, so on a `Running` job it also marks the cancel as claimed.
     cancel: CancellationToken,
-    /// Completion latch, fired under the record mutex by the two statements that
-    /// set `finished`; never reset.
+    /// Completion latch, fired by [`settle`](Self::settle); never reset.
     ///
     /// A token because the signal is level-triggered and multi-waiter: a waiter
     /// arriving after the terminal write never sleeps. A `watch` channel would
@@ -412,6 +437,60 @@ struct Job {
     /// `Notify` is edge-triggered — it would need `mtui-hosts`' arbiter
     /// register-before-check loop re-derived here.
     done: CancellationToken,
+}
+
+impl Job {
+    /// Moves a running job to its terminal `state`, for good, and wakes its
+    /// waiters. Whatever they read must be set before.
+    fn settle(&mut self, state: JobState) {
+        self.state = state;
+        self.finished = Some(Instant::now());
+        self.done.cancel();
+    }
+
+    /// Claims a running job for a stop by firing its token.
+    ///
+    /// # Errors
+    ///
+    /// The job's state when there was nothing to claim: terminal, or
+    /// [`JobState::Running`] when another call is already stopping it.
+    fn claim(&self) -> Result<(), JobState> {
+        if self.state != JobState::Running || self.cancel.is_cancelled() {
+            return Err(self.state);
+        }
+        self.cancel.cancel();
+        Ok(())
+    }
+}
+
+/// A job a `job_cancel` claimed, in [`McpSession::cancelling`] until dropped.
+struct Cancelling<'a> {
+    list: &'a StdMutex<Vec<Arc<StdMutex<Job>>>>,
+    job: &'a Arc<StdMutex<Job>>,
+}
+
+impl<'a> Cancelling<'a> {
+    /// Claims `job` and lists it under one lock, so a shutdown that finds it
+    /// claimed finds it listed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Job::claim`].
+    fn claim(
+        list: &'a StdMutex<Vec<Arc<StdMutex<Job>>>>,
+        job: &'a Arc<StdMutex<Job>>,
+    ) -> Result<Self, JobState> {
+        let mut listed = lock_unpoisoned(list);
+        lock_unpoisoned(job).claim()?;
+        listed.push(Arc::clone(job));
+        Ok(Self { list, job })
+    }
+}
+
+impl Drop for Cancelling<'_> {
+    fn drop(&mut self) {
+        lock_unpoisoned(self.list).retain(|j| !Arc::ptr_eq(j, self.job));
+    }
 }
 
 /// Park until `job` is terminal or `budget` lapses, holding no lock.
@@ -455,12 +534,14 @@ fn result_of(job_id: &str, job: &Job) -> Result<String, McpCommandError> {
                      job_result(wait_seconds=N) waits for it"
                 ),
                 exit_code: 1,
+                cancelled: false,
             })
         }
         JobState::Failed => Err(McpCommandError {
             stdout: job.result.clone().unwrap_or_default(),
             stderr: job.error.clone().unwrap_or_else(|| "job failed".to_owned()),
             exit_code: job.exit_code.unwrap_or(1),
+            cancelled: false,
         }),
         // Surface the cooperative stop's own verdict where the flow produced one;
         // a forced abort has none and keeps the bare form.
@@ -471,6 +552,7 @@ fn result_of(job_id: &str, job: &Job) -> Result<String, McpCommandError> {
                 |detail| format!("job {job_id} was cancelled: {detail}"),
             ),
             exit_code: 1,
+            cancelled: false,
         }),
         JobState::Done => Ok(job.result.clone().unwrap_or_default()),
     }
@@ -609,18 +691,17 @@ impl AbortUnlock {
 // (`mtui_hosts::ContendedSurface::Mcp`): markdown `list_locks`, and `--force`'s
 // per-template whole-group fan-out over every loaded template.
 
-/// The shared parenthetical for a forced abort: the grace period, the
-/// in-flight-host-operation caveat, and (if any) the unlock verdict.
+/// The shared parenthetical for a forced abort: the in-flight-host-operation
+/// caveat and (if any) the unlock verdict. It gives no length for the grace,
+/// which a shutdown cuts short.
 ///
 /// Shared between [`McpSession::job_cancel_with_budget`]'s reply and
 /// [`crate::server`]'s `cancelled_error`, so both forced-abort surfaces read
 /// identically.
 pub(crate) fn forced_abort_note(unlocked: &AbortUnlock) -> String {
-    let mut note = format!(
-        "forced abort after {}s grace; a host operation already in flight may \
-         still finish on the host",
-        CANCEL_GRACE.as_secs()
-    );
+    let mut note = "forced abort after its grace; a host operation already in flight may still \
+                    finish on the host"
+        .to_owned();
     if let Some(clause) = unlocked.clause() {
         note.push_str("; ");
         note.push_str(&clause);
@@ -651,6 +732,7 @@ impl PanickedCall {
             stdout: self.stdout,
             stderr: panicked_text(tool, &self.panicked, self.unlock.clause().as_deref()),
             exit_code: 1,
+            cancelled: false,
         }
     }
 }
@@ -702,6 +784,7 @@ impl Fault {
                 self.rrid, self.tool
             ),
             exit_code: 1,
+            cancelled: false,
         }
     }
 }
@@ -975,6 +1058,11 @@ pub struct McpSession {
     shutdown: CancellationToken,
     /// The grace a call or job cancelled by the shutdown gets before its abort.
     shutdown_grace: std::sync::OnceLock<Duration>,
+    /// Read-held by every job's worker and every `job_cancel` until its audit
+    /// record is written, so the shutdown can wait for them all.
+    records: Arc<RwLock<()>>,
+    /// The jobs a `job_cancel` is stopping or releasing the locks of.
+    cancelling: StdMutex<Vec<Arc<StdMutex<Job>>>>,
     /// Builds the TeReGen write client in place of the session's credentials;
     /// see [`set_teregen_writer`](Self::set_teregen_writer).
     teregen_writer: StdMutex<Option<TeregenWriter>>,
@@ -1244,6 +1332,8 @@ impl McpSession {
             writers: crate::writers::WriterBoard::default(),
             shutdown: CancellationToken::new(),
             shutdown_grace: std::sync::OnceLock::new(),
+            records: Arc::default(),
+            cancelling: StdMutex::default(),
             teregen_writer: StdMutex::new(None),
             #[cfg(test)]
             fork_hook: StdMutex::new(None),
@@ -2517,7 +2607,7 @@ impl McpSession {
     /// Refuses new work, gives every running job and call `min(CANCEL_GRACE,
     /// budget / 4)` to stop at a checkpoint and aborts the rest, then tears
     /// down every unit on what is left while the interrupted jobs' audit
-    /// records are written. Skips `unlock_after_abort`: the teardown releases
+    /// records are written and every `job_cancel` under way ends. Skips `unlock_after_abort`: the teardown releases
     /// the same locks and the pool claims too. Each line of the report is
     /// logged at WARN as it is produced.
     pub(crate) async fn shutdown(self: &Arc<Self>, budget: Duration) -> ShutdownReport {
@@ -2526,12 +2616,23 @@ impl McpSession {
         let grace = CANCEL_GRACE.min(budget / 4);
         self.begin_shutdown(grace);
         // After the cancel and under the jobs lock, where `admit` checks it: no
-        // job can be minted that this snapshot misses.
-        let running: Vec<Arc<StdMutex<Job>>> = lock_unpoisoned(&self.jobs)
-            .values()
-            .filter(|j| lock_unpoisoned(j).state == JobState::Running)
-            .cloned()
-            .collect();
+        // job can be minted that this snapshot misses. Claimed here, before an
+        // await lets a worker end its job by itself.
+        let mut claimed = Vec::new();
+        let mut unstarted = Vec::new();
+        for job in lock_unpoisoned(&self.jobs).values() {
+            let j = lock_unpoisoned(job);
+            if j.claim().is_ok() {
+                claimed.push(Arc::clone(job));
+            } else if j.state == JobState::Cancelled && !j.cancel.is_cancelled() {
+                // Cancelled by no claim: its worker met the shutdown first.
+                unstarted.push(format!(
+                    "shutdown: job {} ({}) was kept from starting",
+                    j.id, j.command
+                ));
+            }
+        }
+        let cancelling = lock_unpoisoned(&self.cancelling).clone();
 
         let mut report = ShutdownReport::default();
         if let Some(calls) = calls {
@@ -2540,23 +2641,46 @@ impl McpSession {
                 self.id
             ));
         }
-        let stopped: Vec<_> =
-            futures::future::join_all(running.iter().map(|job| self.interrupt_job(job, grace)))
-                .await
-                .into_iter()
-                .flatten()
-                .collect();
-        report
-            .lines
-            .extend(stopped.iter().map(|(line, ..)| line.clone()));
+        for line in unstarted {
+            report.push(line);
+        }
+        // On tasks of their own, so a dropped shutdown leaves no claimed job running.
+        let stops = futures::future::join_all(claimed.into_iter().map(|job| {
+            let session = Arc::clone(self);
+            let id = lock_unpoisoned(&job).id.clone();
+            let stop =
+                tokio::spawn(
+                    async move { panic_guard::contain(session.interrupt_job(&job)).await },
+                );
+            async move { (id, stop.await) }
+        }));
+        let cancelled =
+            futures::future::join_all(cancelling.iter().map(|job| self.await_cancelled(job)));
+        let (stops, cancelled) = tokio::join!(stops, cancelled);
+        report.lines.extend(cancelled);
+        let mut stopped = Vec::new();
+        for (id, joined) in stops {
+            match joined {
+                Ok(Ok((line, job, hosts))) => {
+                    report.lines.push(line);
+                    stopped.push((id, job, hosts));
+                }
+                Ok(Err(Panicked { location })) => report.push(format!(
+                    "shutdown: stopping job {id} panicked at {}; its audit record is not written",
+                    location.as_deref().unwrap_or("an unknown place")
+                )),
+                Err(_) => report.push(format!("shutdown: stopping job {id} did not finish")),
+            }
+        }
 
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         // Released first: a wedged audit disk must not hold the hosts.
         let audits = futures::future::join_all(
             stopped
                 .into_iter()
-                .map(|(_, id, job, hosts)| self.audit_interrupted(id, job, hosts)),
+                .map(|(id, job, hosts)| self.audit_interrupted(id, job, hosts)),
         );
+        let audits = async { tokio::join!(audits, self.records.write()) };
         let (teardown, audited) = tokio::join!(
             self.teardown(
                 left,
@@ -2593,16 +2717,28 @@ impl McpSession {
         report
     }
 
-    /// Stops one running job for the shutdown and logs it at WARN. Returns the
-    /// line, the job's id, the job and the hosts its audit record names; `None` when the job
-    /// settled first.
-    async fn interrupt_job(
-        &self,
-        job: &StdMutex<Job>,
-        grace: Duration,
-    ) -> Option<(String, String, Stopped, Option<Vec<String>>)> {
+    /// Waits for a job a `job_cancel` is already stopping and logs it at WARN.
+    /// Returns the line.
+    async fn await_cancelled(&self, job: &StdMutex<Job>) -> String {
+        // Twice its grace: the two are timed from the same moment.
+        wait_terminal(job, self.cancel_grace() * 2).await;
+        let line = {
+            let j = lock_unpoisoned(job);
+            format!(
+                "shutdown: job {} ({}) was already being cancelled; ended {}",
+                j.id, j.command, j.state
+            )
+        };
+        tracing::warn!("{line}");
+        line
+    }
+
+    /// Stops one job the shutdown claimed and logs it at WARN. Returns the
+    /// line, the job and the hosts its audit record names.
+    async fn interrupt_job(&self, job: &StdMutex<Job>) -> (String, Stopped, Option<Vec<String>>) {
         let id = lock_unpoisoned(job).id.clone();
-        let stopped = self.stop_job(job, grace).await.ok()?;
+        let stopped = self.stop_job(job).await;
+        panic_guard::trip_task(STOP_TASK);
         let hosts = self
             .audit_hosts_within(&stopped.unlock, SHUTDOWN_HOSTS_WAIT)
             .await;
@@ -2623,27 +2759,34 @@ impl McpSession {
             if stopped.forced {
                 "aborted mid-operation, its command may still be running on the hosts"
             } else {
-                "stopped at a checkpoint"
+                match stopped.state {
+                    JobState::Done => "finished before it was stopped",
+                    JobState::Failed if stopped.panicked => "panicked before it was stopped",
+                    JobState::Failed => "failed before it was stopped",
+                    JobState::Running | JobState::Cancelled => "stopped at a checkpoint",
+                }
             }
         );
         tracing::warn!("{line}");
         let recorded = (stopped.ran == stopped.unlock).then_some(hosts);
-        Some((line, id, stopped, recorded))
+        (line, stopped, recorded)
     }
 
-    /// The `interrupted` terminal audit record of a job the shutdown stopped.
+    /// The terminal audit record of a job the shutdown stopped: `interrupted`,
+    /// or `ok`, `error` or `panic` when it finished, failed or panicked within
+    /// the grace.
     async fn audit_interrupted(&self, id: String, job: Stopped, hosts: Option<Vec<String>>) {
         self.audit_terminal(
             &job.command,
             &id,
-            JobState::Cancelled,
-            crate::audit::AuditOutcome::Interrupted,
+            job.state,
+            job.outcome(crate::audit::AuditOutcome::Interrupted),
             &job.ran,
             hosts,
             job.started,
             job.finished,
             job.queued_ms,
-            false,
+            job.refused,
         )
         .await;
     }
@@ -2976,6 +3119,7 @@ impl McpSession {
                     stdout: text,
                     stderr,
                     exit_code,
+                    cancelled: matches!(err, EngineError::Command(CommandError::Cancelled(_))),
                 })
             }
         })
@@ -3080,7 +3224,10 @@ impl McpSession {
             .await
             .unwrap_or_default(),
         };
-        ToolOutcome::Aborted(self.unlock_after_abort(&scope, ABORT_UNLOCK_BUDGET).await)
+        ToolOutcome::Aborted(
+            self.unlock_unless_shut_down(&scope, ABORT_UNLOCK_BUDGET)
+                .await,
+        )
     }
 
     /// Resolve the template scope of a call — for a backgrounded fan-out and
@@ -3134,6 +3281,7 @@ impl McpSession {
                 stdout: String::new(),
                 stderr: format!("not started: {why}"),
                 exit_code: 1,
+                cancelled: false,
             });
         }
         Ok(call_scope(registry, &session, name, argv))
@@ -3172,6 +3320,7 @@ impl McpSession {
                     max = self.max_active_jobs,
                 ),
                 exit_code: 1,
+                cancelled: false,
             });
         }
         Ok(())
@@ -3211,6 +3360,8 @@ impl McpSession {
             result: None,
             error: None,
             exit_code: None,
+            panicked: false,
+            refused: false,
             handle: None,
             cancel: cancel.clone(),
             done: CancellationToken::new(),
@@ -3221,7 +3372,10 @@ impl McpSession {
         let name = name.to_owned();
         let worker_job = Arc::clone(&job);
         let terminal_job_id = job_id.clone();
+        // Fails only once the shutdown waits, which mints no job.
+        let unrecorded = Arc::clone(&self.records).try_read_owned();
         let handle = tokio::spawn(async move {
+            let _unrecorded = unrecorded;
             let caller = Caller {
                 tool: name.clone(),
                 job: Some(terminal_job_id.clone()),
@@ -3252,28 +3406,33 @@ impl McpSession {
                 ),
             };
             let settled = {
-                // Whether the worker itself never ran: a busy refusal is the
-                // job's terminal verdict, not a failure of work.
-                let refused = matches!(&outcome, Err(err) if err.is_busy_refusal());
                 let mut j = lock_unpoisoned(&worker_job);
-                // A cancel may have already marked the record terminal; if so, do
-                // not overwrite it with the (aborted) worker's outcome — the
-                // cancel path owns that job's terminal audit record.
+                // The cancel path owns a claimed job's terminal audit record.
+                let claimed = j.cancel.is_cancelled();
+                // No longer running once a forced abort has settled it.
                 if j.state == JobState::Running {
                     match outcome {
                         Ok(out) => {
                             j.result = Some(out);
-                            j.state = JobState::Done;
+                            j.settle(JobState::Done);
                         }
                         Err(err) => {
-                            j.state = JobState::Failed;
+                            j.refused = err.is_busy_refusal();
                             j.result = Some(err.stdout);
                             j.error = Some(err.stderr);
                             j.exit_code = Some(err.exit_code);
+                            j.panicked = panicked;
+                            j.settle(if err.cancelled {
+                                JobState::Cancelled
+                            } else {
+                                JobState::Failed
+                            });
                         }
                     }
-                    j.finished = Some(Instant::now());
-                    j.done.cancel();
+                }
+                if claimed {
+                    None
+                } else {
                     Some((
                         j.state,
                         j.command.clone(),
@@ -3281,22 +3440,8 @@ impl McpSession {
                         j.started,
                         j.finished.expect("just set"),
                         j.queued.load(Ordering::Relaxed),
-                        refused,
+                        j.refused,
                     ))
-                } else {
-                    if j.state == JobState::Cancelled && j.error.is_none() {
-                        // The cancel claimed the record, but a cooperative stop still
-                        // produced a verdict naming what the flow managed to do.
-                        // Record it (without rewriting the settled state) so
-                        // `job_result` can hand back more than "was cancelled".
-                        if let Err(err) = outcome {
-                            j.error = Some(err.stderr);
-                            if !err.stdout.is_empty() {
-                                j.result = Some(err.stdout);
-                            }
-                        }
-                    }
-                    None
                 }
             };
             if let Some((state, command, scope, started, finished, queued_ms, refused)) = settled {
@@ -3304,6 +3449,9 @@ impl McpSession {
                     crate::audit::AuditOutcome::Ok
                 } else if panicked {
                     crate::audit::AuditOutcome::Panic
+                } else if state == JobState::Cancelled {
+                    // Unclaimed, so only the shutdown's refusal can have ended it.
+                    crate::audit::AuditOutcome::Interrupted
                 } else {
                     crate::audit::AuditOutcome::Error
                 };
@@ -3535,10 +3683,9 @@ impl McpSession {
     /// to become terminal.
     ///
     /// A zero `budget` is the plain fetch. The wait is not a guarantee: a job
-    /// still running when the budget lapses gets the "still running" error, and a
-    /// wait woken by a `job_cancel` claim returns the *bare* `job <id> was
-    /// cancelled` (detail and partial stdout land once the aborted worker
-    /// resumes) — exactly what a poll at that instant would see.
+    /// still running when the budget lapses gets the "still running" error. A
+    /// job being cancelled is still running until it stops or is aborted, so
+    /// the wait returns the verdict it keeps.
     ///
     /// # Errors
     ///
@@ -3577,12 +3724,19 @@ impl McpSession {
     /// executing. Nothing else is done at the hosts.
     ///
     /// A job already terminal is **not** re-cancelled: the reply names its actual
-    /// state instead of claiming a cancellation that never happened.
+    /// state instead of claiming a cancellation that never happened. So does the
+    /// reply for a job whose command returns success within the grace, which ends
+    /// `done` with its output, or panics in it, which ends `failed`. A second
+    /// cancel during the grace claims nothing.
+    ///
+    /// The cancel runs on a task of its own: a caller dropped while it waits
+    /// still gets the job ended, its locks released and its record written. The
+    /// shutdown cuts its grace short and waits for it until its own deadline.
     ///
     /// # Errors
     ///
     /// [`McpCommandError`] (exit 1) with `"no such job: <id>"` when unknown.
-    pub async fn job_cancel(&self, job_id: &str) -> Result<String, McpCommandError> {
+    pub async fn job_cancel(self: &Arc<Self>, job_id: &str) -> Result<String, McpCommandError> {
         self.job_cancel_with_budget(job_id, ABORT_UNLOCK_BUDGET)
             .await
     }
@@ -3597,105 +3751,149 @@ impl McpSession {
     ///
     /// As [`job_cancel`](Self::job_cancel).
     pub(crate) async fn job_cancel_with_budget(
-        &self,
+        self: &Arc<Self>,
         job_id: &str,
         unlock_budget: Duration,
     ) -> Result<String, McpCommandError> {
         let job = self.job(job_id)?;
-        let stopped = match self.stop_job(&job, CANCEL_GRACE).await {
-            Ok(stopped) => stopped,
+        let session = Arc::clone(self);
+        let id = job_id.to_owned();
+        let under_way = Arc::clone(&self.records).read_owned().await;
+        // A spawned task does not inherit the task-local caller its waits count on.
+        let task = Caller::current_or("job_cancel").scope(async move {
+            let _under_way = under_way;
+            panic_guard::contain(session.cancel_job(&job, &id, unlock_budget)).await
+        });
+        match tokio::spawn(task).await {
+            Ok(Ok(reply)) => Ok(reply),
+            Ok(Err(panicked)) => panic_guard::resume(panicked),
+            Err(_) => Err(McpCommandError {
+                stdout: String::new(),
+                stderr: format!("cancelling job {job_id} failed; check it with job_status"),
+                exit_code: 1,
+                cancelled: false,
+            }),
+        }
+    }
+
+    /// [`job_cancel_with_budget`](Self::job_cancel_with_budget)'s body, which
+    /// must run to its end once it has claimed `job`. Returns the reply.
+    async fn cancel_job(
+        &self,
+        job: &Arc<StdMutex<Job>>,
+        job_id: &str,
+        unlock_budget: Duration,
+    ) -> String {
+        let _cancelling = match Cancelling::claim(&self.cancelling, job) {
+            Ok(cancelling) => cancelling,
+            Err(JobState::Running) => {
+                return format!("job {job_id} is already being cancelled");
+            }
             // Truthful no-op: nothing was cancelled.
-            Err(state) => return Ok(format!("job {job_id} already {state}; nothing to cancel")),
+            Err(state) => return format!("job {job_id} already {state}; nothing to cancel"),
         };
+        let stopped = self.stop_job(job).await;
+        panic_guard::trip_task(STOP_TASK);
         let mut unlocked = AbortUnlock::default();
         if stopped.forced {
             unlocked = self
-                .unlock_after_abort(&stopped.unlock, unlock_budget)
+                .unlock_unless_shut_down(&stopped.unlock, unlock_budget)
                 .await;
         }
-        // The worker's terminal-write branch is disarmed by the claim, so this
-        // is the job's one terminal record. Written after the stages so it
-        // follows the cancel call's own record.
+        // The worker writes no record for a claimed job, so this is the job's
+        // one terminal record.
         self.audit_terminal(
             &stopped.command,
             job_id,
-            JobState::Cancelled,
-            crate::audit::AuditOutcome::Error,
+            stopped.state,
+            stopped.outcome(crate::audit::AuditOutcome::Error),
             &stopped.ran,
             None,
             stopped.started,
             stopped.finished,
             stopped.queued_ms,
-            false,
+            stopped.refused,
         )
         .await;
         if stopped.forced {
-            Ok(format!(
-                "cancelled job {job_id} ({})",
-                forced_abort_note(&unlocked)
-            ))
-        } else {
-            Ok(format!("cancelled job {job_id}"))
+            return format!("cancelled job {job_id} ({})", forced_abort_note(&unlocked));
+        }
+        match stopped.state {
+            JobState::Done => {
+                format!("job {job_id} ended done, not cancelled; job_result has its output")
+            }
+            JobState::Failed => {
+                format!("job {job_id} ended failed, not cancelled; job_result has its error")
+            }
+            JobState::Running | JobState::Cancelled => format!("cancelled job {job_id}"),
         }
     }
 
-    /// Claims a running `job` as [`JobState::Cancelled`], cancels its token,
-    /// gives it `grace` to stop at a checkpoint, then aborts and awaits its
-    /// worker. Releases nothing on the hosts.
-    ///
-    /// # Errors
-    ///
-    /// The job's state when it was no longer running.
-    async fn stop_job(&self, job: &StdMutex<Job>, grace: Duration) -> Result<Stopped, JobState> {
-        let (handle, token, command, scope, dispatched, started, finished, queued) = {
+    /// Stops a job the caller [claimed](Job::claim): gives it
+    /// [`CANCEL_GRACE`] (the shutdown's own grace once that began) to stop at a
+    /// checkpoint or finish, then settles it as [`JobState::Cancelled`], aborts
+    /// and awaits its worker. Releases nothing on the hosts. Must not be
+    /// dropped: only the claimer can abort the job.
+    async fn stop_job(&self, job: &StdMutex<Job>) -> Stopped {
+        // Settles a job its worker did not; whether it had to.
+        let settle_cancelled = || {
             let mut j = lock_unpoisoned(job);
-            if j.state != JobState::Running {
-                return Err(j.state);
+            let unsettled = j.state == JobState::Running;
+            if unsettled {
+                j.settle(JobState::Cancelled);
             }
-            // Claim the cancel atomically: marking the record terminal here
-            // stops the worker's terminal-write branch (which checks
-            // `Running`) from overwriting it.
-            j.state = JobState::Cancelled;
-            j.finished = Some(Instant::now());
-            j.done.cancel();
-            (
-                j.handle.take(),
-                j.cancel.clone(),
-                j.command.clone(),
-                j.scope.clone(),
-                Arc::clone(&j.dispatched),
-                j.started,
-                j.finished.expect("just set"),
-                Arc::clone(&j.queued),
-            )
+            unsettled
         };
-        // Cooperative stage: signal the seam before touching the task.
-        token.cancel();
+        let handle = lock_unpoisoned(job).handle.take();
+        let shutdown_grace = async {
+            self.shutdown.cancelled().await;
+            tokio::time::sleep(self.cancel_grace()).await;
+        };
         let mut forced = false;
-        if let Some(mut handle) = handle {
-            if tokio::time::timeout(grace, &mut handle).await.is_err() {
-                // Forced stage: the body never reached a checkpoint.
-                forced = true;
-                handle.abort();
-                // Awaited so cancellation has fully unwound before returning (a
-                // `JoinError::Cancelled` is expected) — and so the worker's
-                // `CommandLock` is released before a release takes those holds.
-                let _ = handle.await;
+        if let Some(mut handle) = handle
+            && tokio::select! {
+                biased;
+                _ = &mut handle => false,
+                () = tokio::time::sleep(CANCEL_GRACE) => true,
+                () = shutdown_grace => true,
             }
-            // The worker's terminal-write branch skipped its eviction (the
-            // state was already `Cancelled`), so reap history here.
-            self.evict_completed();
+        {
+            // Settled first: a call dropped at the await leaves no aborted job `running`.
+            forced = settle_cancelled();
+            handle.abort();
+            // Awaited so cancellation has fully unwound before returning (a
+            // `JoinError::Cancelled` is expected) — and so the worker's
+            // `CommandLock` is released before a release takes those holds.
+            let _ = handle.await;
         }
-        Ok(Stopped {
-            command,
-            ran: ran_scope(&dispatched),
-            unlock: unlock_scope(&dispatched, &scope),
-            started,
-            finished,
+        settle_cancelled();
+        // An aborted worker never reaches its own eviction.
+        self.evict_completed();
+        let j = lock_unpoisoned(job);
+        Stopped {
+            state: j.state,
+            panicked: j.panicked,
+            refused: j.refused,
+            command: j.command.clone(),
+            ran: ran_scope(&j.dispatched),
+            unlock: unlock_scope(&j.dispatched, &j.scope),
+            started: j.started,
+            finished: j.finished.expect("settled above"),
             // Read once the worker is gone, so a wait it was still in counts.
-            queued_ms: queued.load(Ordering::Relaxed),
+            queued_ms: j.queued.load(Ordering::Relaxed),
             forced,
-        })
+        }
+    }
+
+    /// [`unlock_after_abort`](Self::unlock_after_abort), given up the moment a
+    /// shutdown begins: its teardown needs the holds this pass has, and
+    /// releases every lock and claim itself.
+    async fn unlock_unless_shut_down(&self, scope: &CallScope, budget: Duration) -> AbortUnlock {
+        tokio::select! {
+            biased;
+            () = self.shutdown.cancelled() => AbortUnlock::default(),
+            unlocked = self.unlock_after_abort(scope, budget) => unlocked,
+        }
     }
 
     /// Releases the operation lock a force-aborted dispatch left behind, on
@@ -3899,6 +4097,7 @@ impl McpSession {
                 self.max_completed_jobs,
             ),
             exit_code: 1,
+            cancelled: false,
         })
     }
 
@@ -3907,6 +4106,9 @@ impl McpSession {
         &self.instance
     }
 }
+
+/// What the panic tests call the stop of a job, once its worker is gone.
+pub(crate) const STOP_TASK: &str = "job stop";
 
 /// How long a shutdown waits to read an interrupted job's hosts.
 const SHUTDOWN_HOSTS_WAIT: Duration = Duration::from_millis(250);
@@ -4061,6 +4263,7 @@ fn shutting_down() -> McpCommandError {
         stdout: String::new(),
         stderr: "server shutting down".to_owned(),
         exit_code: 1,
+        cancelled: true,
     }
 }
 
@@ -4070,6 +4273,7 @@ fn session_busy(text: String) -> McpCommandError {
         stdout: String::new(),
         stderr: text,
         exit_code: 1,
+        cancelled: false,
     }
 }
 
@@ -5187,6 +5391,7 @@ mod tests {
             stdout: String::new(),
             stderr: sess.busy_text(&err, RRID_A, None),
             exit_code: 1,
+            cancelled: false,
         };
         assert!(plain.is_busy_refusal(), "{}", plain.stderr);
         let holder = sess
@@ -5197,6 +5402,7 @@ mod tests {
             stdout: String::new(),
             stderr: sess.busy_text(&err, RRID_A, None),
             exit_code: 1,
+            cancelled: false,
         };
         assert!(held.is_busy_refusal(), "{}", held.stderr);
         assert!(
@@ -6195,6 +6401,7 @@ mod tests {
             stdout: String::new(),
             stderr: "unrecognized argument: --bogus".to_owned(),
             exit_code: 2,
+            cancelled: false,
         };
         assert_eq!(
             with_stderr.to_string(),
@@ -6205,6 +6412,7 @@ mod tests {
             stdout: String::new(),
             stderr: "   ".to_owned(),
             exit_code: 1,
+            cancelled: false,
         };
         assert_eq!(no_stderr.to_string(), "command failed (exit_code=1)");
     }
@@ -6233,6 +6441,8 @@ mod tests {
                 result: None,
                 error: None,
                 exit_code: None,
+                panicked: false,
+                refused: false,
                 handle: None,
                 cancel: CancellationToken::new(),
                 done: CancellationToken::new(),
@@ -6290,6 +6500,8 @@ mod tests {
                         result: None,
                         error: None,
                         exit_code: None,
+                        panicked: false,
+                        refused: false,
                         handle: None,
                         cancel: CancellationToken::new(),
                         done: CancellationToken::new(),
@@ -6325,6 +6537,8 @@ mod tests {
                 result: None,
                 error: None,
                 exit_code: None,
+                panicked: false,
+                refused: false,
                 handle: None,
                 cancel: CancellationToken::new(),
                 done: CancellationToken::new(),
@@ -6380,6 +6594,8 @@ mod tests {
                     result: None,
                     error: None,
                     exit_code: None,
+                    panicked: false,
+                    refused: false,
                     handle: None,
                     cancel: CancellationToken::new(),
                     done: CancellationToken::new(),
@@ -6444,6 +6660,8 @@ mod tests {
                     result: None,
                     error: None,
                     exit_code: None,
+                    panicked: false,
+                    refused: false,
                     handle: None,
                     cancel: CancellationToken::new(),
                     done: CancellationToken::new(),
@@ -6498,6 +6716,8 @@ mod tests {
             result: None,
             error: None,
             exit_code: None,
+            panicked: false,
+            refused: false,
             handle: None,
             cancel: CancellationToken::new(),
             done: CancellationToken::new(),
@@ -7701,6 +7921,993 @@ mod tests {
         );
     }
 
+    /// Prints, signals its start, waits for the cancel and one `gate` permit,
+    /// then returns `Ok`, or a cancelled error when `fails`.
+    struct SettlesOnCancel {
+        started: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        gate: Arc<tokio::sync::Semaphore>,
+        fails: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl mtui_core::Command for SettlesOnCancel {
+        fn name(&self) -> &'static str {
+            "settles_on_cancel_probe"
+        }
+        fn scope(&self) -> mtui_core::Scope {
+            mtui_core::Scope::Fanout
+        }
+        async fn call(
+            &self,
+            session: &mut Session,
+            _args: &clap::ArgMatches,
+        ) -> mtui_core::CommandResult {
+            session.display.println("update completed on host-alpha");
+            if let Some(tx) = self.started.lock().expect("probe poisoned").take() {
+                let _ = tx.send(());
+            }
+            session.cancel_token().cancelled().await;
+            let _permit = self.gate.acquire().await.expect("gate not closed");
+            if self.fails {
+                return Err(CommandError::Cancelled("stopped after step 1".to_owned()));
+            }
+            Ok(())
+        }
+    }
+
+    /// An audited session with one running [`SettlesOnCancel`] job.
+    async fn settling_job(
+        permits: usize,
+        fails: bool,
+    ) -> (
+        Arc<McpSession>,
+        String,
+        Arc<tokio::sync::Semaphore>,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = Config::default();
+        config.mcp_audit_log = Some(dir.path().join("audit.jsonl"));
+        let sess = session(config);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let gate = Arc::new(tokio::sync::Semaphore::new(permits));
+        let mut registry = register_all();
+        registry.register(Arc::new(SettlesOnCancel {
+            started: StdMutex::new(Some(started_tx)),
+            gate: Arc::clone(&gate),
+            fails,
+        }));
+        let job_id = sess
+            .start_job(Arc::new(registry), "settles_on_cancel_probe", Vec::new())
+            .expect("start_job succeeds");
+        started_rx.await.expect("probe body started");
+        (sess, job_id, gate, dir)
+    }
+
+    /// `job_state` and `outcome` of the one terminal audit record in `dir`.
+    fn terminal_verdict(dir: &tempfile::TempDir) -> (String, String) {
+        let text = std::fs::read_to_string(dir.path().join("audit.jsonl")).expect("sink readable");
+        let terminal: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("one object per line"))
+            .filter(|record: &serde_json::Value| record["event"] == "terminal")
+            .collect();
+        assert_eq!(terminal.len(), 1, "one terminal record: {text}");
+        let field = |key: &str| terminal[0][key].as_str().expect("a string").to_owned();
+        (field("job_state"), field("outcome"))
+    }
+
+    /// A body that returns `Ok` within the grace ends its job `done` with its
+    /// output, and the reply, the parked waiter and the audit record agree.
+    #[tokio::test]
+    async fn job_cancel_keeps_the_verdict_of_a_job_that_finishes_within_grace() {
+        let (sess, job_id, _gate, dir) = settling_job(1, false).await;
+        let waiter = tokio::spawn({
+            let (sess, job_id) = (Arc::clone(&sess), job_id.clone());
+            async move { sess.job_result_wait(&job_id, Duration::from_secs(60)).await }
+        });
+        tokio::task::yield_now().await;
+
+        let msg = sess.job_cancel(&job_id).await.expect("cancel answers");
+
+        let out = sess
+            .job_result_wait(&job_id, Duration::ZERO)
+            .await
+            .expect("the command's own success is the job's verdict");
+        assert_eq!(out.trim_end(), "update completed on host-alpha");
+        assert_eq!(
+            waiter.await.expect("waiter joins").expect("same verdict"),
+            out
+        );
+        assert_eq!(
+            msg,
+            format!("job {job_id} ended done, not cancelled; job_result has its output")
+        );
+        assert_eq!(
+            sess.job_cancel(&job_id).await.expect("a no-op"),
+            format!("job {job_id} already done; nothing to cancel")
+        );
+        assert_eq!(terminal_verdict(&dir), ("done".to_owned(), "ok".to_owned()));
+    }
+
+    /// Until its job settles, a cancel leaves it `running`: no client sees a
+    /// terminal state that changes later, and a second cancel claims nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_being_cancelled_stays_running_until_it_settles() {
+        let (sess, job_id, gate, dir) = settling_job(0, false).await;
+        let cancel = tokio::spawn({
+            let (sess, job_id) = (Arc::clone(&sess), job_id.clone());
+            async move { sess.job_cancel(&job_id).await }
+        });
+        tokio::task::yield_now().await;
+
+        let state = |sess: Arc<McpSession>, id: String| async move {
+            let view = sess.job_status_wait(&id, Duration::ZERO).await;
+            view.expect("job exists").state
+        };
+        assert_eq!(
+            state(Arc::clone(&sess), job_id.clone()).await,
+            JobState::Running
+        );
+        assert_eq!(
+            sess.job_cancel(&job_id).await.expect("cancel answers"),
+            format!("job {job_id} is already being cancelled")
+        );
+
+        gate.add_permits(1);
+        let msg = cancel.await.expect("joins").expect("cancel answers");
+        assert!(msg.contains("ended done"), "{msg}");
+        assert_eq!(
+            state(Arc::clone(&sess), job_id.clone()).await,
+            JobState::Done
+        );
+        assert_eq!(terminal_verdict(&dir), ("done".to_owned(), "ok".to_owned()));
+    }
+
+    /// A cooperative stop stays `cancelled`, and a parked waiter gets the
+    /// detail and the partial output with the wake-up.
+    #[tokio::test]
+    async fn job_cancel_wakes_a_result_waiter_with_the_stop_detail() {
+        let (sess, job_id, _gate, dir) = settling_job(1, true).await;
+        let waiter = tokio::spawn({
+            let (sess, job_id) = (Arc::clone(&sess), job_id.clone());
+            async move { sess.job_result_wait(&job_id, Duration::from_secs(60)).await }
+        });
+        tokio::task::yield_now().await;
+
+        let msg = sess.job_cancel(&job_id).await.expect("cancel answers");
+
+        assert_eq!(msg, format!("cancelled job {job_id}"));
+        let err = waiter
+            .await
+            .expect("waiter joins")
+            .expect_err("a cancelled job raises");
+        assert!(
+            err.stderr
+                .starts_with(&format!("job {job_id} was cancelled: "))
+                && err.stderr.contains("stopped after step 1"),
+            "{err:?}"
+        );
+        assert_eq!(err.stdout.trim_end(), "update completed on host-alpha");
+        assert_eq!(
+            terminal_verdict(&dir),
+            ("cancelled".to_owned(), "error".to_owned())
+        );
+    }
+
+    /// A job that outlasts the grace is `cancelled` for good, also for a waiter
+    /// parked since before the cancel.
+    #[tokio::test(start_paused = true)]
+    async fn a_forced_abort_wakes_a_waiter_as_cancelled() {
+        let (sess, job_id, gate, dir) = settling_job(0, false).await;
+        let waiter = tokio::spawn({
+            let (sess, job_id) = (Arc::clone(&sess), job_id.clone());
+            async move { sess.job_status_wait(&job_id, Duration::from_secs(60)).await }
+        });
+        tokio::task::yield_now().await;
+
+        let msg = sess.job_cancel(&job_id).await.expect("cancel answers");
+        gate.add_permits(1);
+
+        assert!(msg.contains("forced abort"), "{msg}");
+        let view = waiter.await.expect("waiter joins").expect("job exists");
+        assert_eq!(view.state, JobState::Cancelled);
+        let err = sess
+            .job_result_wait(&job_id, Duration::ZERO)
+            .await
+            .expect_err("a cancelled job raises");
+        assert_eq!(err.stderr, format!("job {job_id} was cancelled"));
+        assert_eq!(
+            terminal_verdict(&dir),
+            ("cancelled".to_owned(), "error".to_owned())
+        );
+    }
+
+    /// A forced abort settles the job before the worker is gone, and a success
+    /// that worker still produces does not change what a client has seen.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a_success_after_the_grace_does_not_change_a_cancelled_job() {
+        /// Blocks its thread past the cancel, so the abort cannot land first.
+        struct Blocks(
+            StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            StdMutex<std::sync::mpsc::Receiver<()>>,
+        );
+        #[async_trait::async_trait]
+        impl mtui_core::Command for Blocks {
+            fn name(&self) -> &'static str {
+                "blocks_probe"
+            }
+            async fn call(
+                &self,
+                _session: &mut Session,
+                _args: &clap::ArgMatches,
+            ) -> mtui_core::CommandResult {
+                if let Some(tx) = self.0.lock().expect("probe poisoned").take() {
+                    let _ = tx.send(());
+                }
+                let _ = self.1.lock().expect("probe poisoned").recv();
+                Ok(())
+            }
+        }
+
+        let sess = session(Config::default());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let mut registry = register_all();
+        registry.register(Arc::new(Blocks(
+            StdMutex::new(Some(started_tx)),
+            StdMutex::new(blocked),
+        )));
+        let job_id = sess
+            .start_job(Arc::new(registry), "blocks_probe", Vec::new())
+            .expect("start_job succeeds");
+        started_rx.await.expect("probe body started");
+        let cancel = tokio::spawn({
+            let (sess, job_id) = (Arc::clone(&sess), job_id.clone());
+            async move { sess.job_cancel(&job_id).await }
+        });
+
+        let seen = sess.job_status_wait(&job_id, Duration::from_secs(20)).await;
+        release.send(()).expect("the body is still blocked");
+        assert_eq!(seen.expect("job exists").state, JobState::Cancelled);
+
+        let msg = cancel.await.expect("joins").expect("cancel answers");
+        assert!(msg.contains("forced abort"), "{msg}");
+        let view = sess.job_status_wait(&job_id, Duration::ZERO).await;
+        assert_eq!(view.expect("job exists").state, JobState::Cancelled);
+    }
+
+    /// A running job record with `handle` as its worker.
+    fn running_job(id: &str, handle: JoinHandle<()>) -> Arc<StdMutex<Job>> {
+        Arc::new(StdMutex::new(Job {
+            id: id.to_owned(),
+            command: "probe".to_owned(),
+            scope: CallScope::None,
+            dispatched: Arc::default(),
+            state: JobState::Running,
+            started: Instant::now(),
+            queued: Arc::default(),
+            finished: None,
+            result: None,
+            error: None,
+            exit_code: None,
+            panicked: false,
+            refused: false,
+            handle: Some(handle),
+            cancel: CancellationToken::new(),
+            done: CancellationToken::new(),
+        }))
+    }
+
+    /// A worker that settled its job but outlives the grace was not aborted
+    /// mid-operation, and one that died without settling leaves no job running.
+    #[tokio::test(start_paused = true)]
+    async fn job_cancel_follows_the_record_not_the_worker_task() {
+        let sess = session(Config::default());
+        let settled = running_job("slow-1", tokio::spawn(std::future::pending()));
+        let died = running_job("died-1", tokio::spawn(async {}));
+        for (id, job) in [("slow-1", &settled), ("died-1", &died)] {
+            let mut jobs = sess.jobs.lock().unwrap();
+            jobs.insert(id.to_owned(), Arc::clone(job));
+        }
+        let cancelled = settled.lock().unwrap().cancel.clone();
+        tokio::spawn(async move {
+            cancelled.cancelled().await;
+            settled.lock().unwrap().settle(JobState::Done);
+        });
+
+        assert_eq!(
+            sess.job_cancel("slow-1").await.expect("cancel answers"),
+            "job slow-1 ended done, not cancelled; job_result has its output"
+        );
+        assert_eq!(
+            sess.job_cancel("died-1").await.expect("cancel answers"),
+            "cancelled job died-1"
+        );
+        let view = sess.job_status_wait("died-1", Duration::ZERO).await;
+        assert_eq!(view.expect("job exists").state, JobState::Cancelled);
+    }
+
+    /// Force-aborted jobs count against the completed cap like any other.
+    #[tokio::test(start_paused = true)]
+    async fn a_forced_abort_evicts_past_the_completed_cap() {
+        let mut config = Config::default();
+        config.mcp_max_completed_jobs = 1;
+        let sess = session(config);
+        for id in ["stuck-1", "stuck-2"] {
+            let job = running_job(id, tokio::spawn(std::future::pending()));
+            sess.jobs.lock().unwrap().insert(id.to_owned(), job);
+            let msg = sess.job_cancel(id).await.expect("cancel answers");
+            assert!(msg.contains("forced abort"), "{msg}");
+        }
+        let left: Vec<String> = sess.job_list().into_iter().map(|j| j.id).collect();
+        assert_eq!(left, ["stuck-2"]);
+    }
+
+    /// Waits for the one terminal audit record in `dir`, then returns its verdict.
+    async fn await_terminal_verdict(dir: &tempfile::TempDir) -> (String, String) {
+        for _ in 0..2000 {
+            let text = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap_or_default();
+            if text.contains("\"terminal\"") && text.ends_with('\n') {
+                return terminal_verdict(dir);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("no terminal audit record");
+    }
+
+    /// An audited session with a job that holds `host-alpha`'s operation lock
+    /// and never sees its cancel.
+    async fn stuck_locked_job() -> (Arc<McpSession>, String, MockConnection, tempfile::TempDir) {
+        stuck_locked_job_on(MockConnection::new("host-alpha")).await
+    }
+
+    /// [`stuck_locked_job`] on a host of the caller's making.
+    async fn stuck_locked_job_on(
+        alpha: MockConnection,
+    ) -> (Arc<McpSession>, String, MockConnection, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = Config::default();
+        config.mcp_audit_log = Some(dir.path().join("audit.jsonl"));
+        let sess = session(config);
+        load_with_hosts(&sess, LOCK_RRID_A, &[("host-alpha", alpha.clone())]).await;
+        let registry = registry_with_probe(LockAndPark::new(Park::Forever));
+        let job_id = sess
+            .start_jobs(registry, "lock_and_park_probe", Vec::new())
+            .await
+            .expect("start_jobs succeeds")
+            .remove(0);
+        await_locked(&alpha, "host-alpha").await;
+        (sess, job_id, alpha, dir)
+    }
+
+    /// A `job_cancel` call dropped within the grace still ends its job, frees
+    /// the job's lock and writes its one record.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_job_cancel_still_aborts_releases_and_records() {
+        let (sess, job_id, alpha, dir) = stuck_locked_job().await;
+
+        tokio::time::timeout(CANCEL_GRACE / 10, sess.job_cancel(&job_id))
+            .await
+            .expect_err("dropped within the grace");
+        assert_eq!(
+            sess.job_cancel(&job_id).await.expect("cancel answers"),
+            format!("job {job_id} is already being cancelled")
+        );
+
+        let view = sess.job_status_wait(&job_id, 2 * CANCEL_GRACE).await;
+        assert_eq!(view.expect("job exists").state, JobState::Cancelled);
+        assert_eq!(
+            await_terminal_verdict(&dir).await,
+            ("cancelled".to_owned(), "error".to_owned())
+        );
+        assert!(!still_locked(&alpha), "the aborted job's lock is released");
+        assert_eq!(
+            sess.job_cancel(&job_id).await.expect("a no-op"),
+            format!("job {job_id} already cancelled; nothing to cancel")
+        );
+        assert_eq!(terminal_verdict(&dir).0, "cancelled");
+    }
+
+    /// The same drop with a command that finishes by itself keeps its verdict
+    /// and its record.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_job_cancel_still_records_a_job_that_finishes() {
+        let (sess, job_id, gate, dir) = settling_job(0, false).await;
+
+        tokio::time::timeout(CANCEL_GRACE / 10, sess.job_cancel(&job_id))
+            .await
+            .expect_err("dropped within the grace");
+        gate.add_permits(1);
+
+        let out = sess.job_result_wait(&job_id, 2 * CANCEL_GRACE).await;
+        assert_eq!(
+            out.expect("the job ends done").trim_end(),
+            "update completed on host-alpha"
+        );
+        assert_eq!(
+            await_terminal_verdict(&dir).await,
+            ("done".to_owned(), "ok".to_owned())
+        );
+    }
+
+    /// A shutdown dropped within the grace leaves no job that nothing can end.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_shutdown_still_ends_the_job_it_was_stopping() {
+        let (sess, job_id, _alpha, _dir) = stuck_locked_job().await;
+
+        tokio::time::timeout(CANCEL_GRACE / 10, sess.shutdown(SHUTDOWN_BUDGET))
+            .await
+            .expect_err("dropped within the grace");
+
+        let view = sess.job_status_wait(&job_id, 2 * CANCEL_GRACE).await;
+        assert_eq!(view.expect("job exists").state, JobState::Cancelled);
+    }
+
+    /// A command that returns `.1`'s error once its job is cancelled.
+    struct FailsOnCancel(
+        StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        fn() -> CommandError,
+    );
+
+    #[async_trait::async_trait]
+    impl mtui_core::Command for FailsOnCancel {
+        fn name(&self) -> &'static str {
+            "fails_on_cancel_probe"
+        }
+        async fn call(
+            &self,
+            session: &mut Session,
+            _args: &clap::ArgMatches,
+        ) -> mtui_core::CommandResult {
+            if let Some(tx) = self.0.lock().expect("probe poisoned").take() {
+                let _ = tx.send(());
+            }
+            session.cancel_token().cancelled().await;
+            Err((self.1)())
+        }
+    }
+
+    /// An audited session with one running [`FailsOnCancel`] job.
+    async fn failing_job(
+        error: fn() -> CommandError,
+    ) -> (Arc<McpSession>, String, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = Config::default();
+        config.mcp_audit_log = Some(dir.path().join("audit.jsonl"));
+        let sess = session(config);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let mut registry = register_all();
+        registry.register(Arc::new(FailsOnCancel(
+            StdMutex::new(Some(started_tx)),
+            error,
+        )));
+        let job_id = sess
+            .start_job(Arc::new(registry), "fails_on_cancel_probe", Vec::new())
+            .expect("start_job succeeds");
+        started_rx.await.expect("probe body started");
+        (sess, job_id, dir)
+    }
+
+    fn update_failed() -> CommandError {
+        CommandError::Other("update failed on host-alpha".to_owned())
+    }
+
+    /// A fan-out that a cancel stopped after a real failure.
+    fn fan_out_failed_and_stopped() -> CommandError {
+        CommandError::FanOut {
+            failures: vec![(LOCK_RRID_A.to_owned(), update_failed())],
+            stop: Some("stopped after 0 of 2 templates".to_owned()),
+        }
+    }
+
+    /// A real failure within the grace is the job's verdict, not the cancel.
+    #[tokio::test]
+    async fn a_job_that_fails_while_being_cancelled_ends_failed() {
+        for error in [update_failed as fn() -> _, fan_out_failed_and_stopped] {
+            let (sess, job_id, dir) = failing_job(error).await;
+
+            let msg = sess.job_cancel(&job_id).await.expect("cancel answers");
+
+            assert_eq!(
+                msg,
+                format!("job {job_id} ended failed, not cancelled; job_result has its error")
+            );
+            let view = sess.job_status_wait(&job_id, Duration::ZERO).await;
+            assert_eq!(view.expect("job exists").state, JobState::Failed);
+            let err = sess
+                .job_result_wait(&job_id, Duration::ZERO)
+                .await
+                .expect_err("a failed job raises");
+            assert_eq!(err.stderr, error().to_string());
+            assert_eq!(
+                terminal_verdict(&dir),
+                ("failed".to_owned(), "error".to_owned())
+            );
+        }
+    }
+
+    fn template_busy() -> CommandError {
+        CommandError::TemplateBusy(LOCK_RRID_A.to_owned())
+    }
+
+    /// A job refused as busy within the grace never ran, and its record says so,
+    /// whoever stopped it; one that failed did.
+    #[tokio::test]
+    async fn a_job_refused_as_busy_while_being_stopped_is_recorded_as_refused() {
+        for (error, refused) in [
+            (template_busy as fn() -> _, true),
+            (update_failed as fn() -> _, false),
+        ] {
+            for shutdown in [false, true] {
+                let (sess, job_id, _dir) = failing_job(error).await;
+
+                if shutdown {
+                    sess.shutdown(SHUTDOWN_BUDGET).await;
+                } else {
+                    sess.job_cancel(&job_id).await.expect("cancel answers");
+                }
+
+                let view = sess.call_log_view(Some(""), false, 0, 100);
+                let terminal = &view["templates"][0]["calls"][0];
+                assert_eq!(terminal["terminal"], true, "{view}");
+                assert_eq!(terminal["refused"], refused, "{shutdown}: {terminal}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_a_job_that_fails_within_grace() {
+        let (sess, job_id, dir) = failing_job(update_failed).await;
+
+        let report = sess.shutdown(SHUTDOWN_BUDGET).await;
+
+        assert!(
+            report_line(&report, "shutdown: interrupted job")
+                .ends_with("; failed before it was stopped"),
+            "{:?}",
+            report.lines()
+        );
+        let view = sess.job_status_wait(&job_id, Duration::ZERO).await;
+        assert_eq!(view.expect("job exists").state, JobState::Failed);
+        assert_eq!(
+            terminal_verdict(&dir),
+            ("failed".to_owned(), "error".to_owned())
+        );
+    }
+
+    /// A job the shutdown refuses before its command ran did not fail.
+    #[tokio::test]
+    async fn a_job_the_shutdown_kept_from_starting_ends_cancelled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = Config::default();
+        config.mcp_audit_log = Some(dir.path().join("audit.jsonl"));
+        let sess = session(config);
+        let job_id = sess
+            .start_job(Arc::new(register_all()), "whoami", Vec::new())
+            .expect("start_job succeeds");
+
+        // Its worker is not polled before the shutdown began: one thread, no await.
+        let report = sess.shutdown(SHUTDOWN_BUDGET).await;
+
+        assert_eq!(
+            report.lines(),
+            [format!(
+                "shutdown: interrupted job {job_id} (whoami) on no template; hosts: unknown; \
+                 stopped at a checkpoint"
+            )]
+        );
+        assert_eq!(
+            terminal_verdict(&dir),
+            ("cancelled".to_owned(), "interrupted".to_owned()),
+            "written before the shutdown returns"
+        );
+
+        let view = sess.job_status_wait(&job_id, Duration::ZERO).await;
+        assert_eq!(view.expect("job exists").state, JobState::Cancelled);
+        let err = sess
+            .job_result_wait(&job_id, Duration::ZERO)
+            .await
+            .expect_err("a cancelled job raises");
+        assert_eq!(
+            err.stderr,
+            format!("job {job_id} was cancelled: server shutting down")
+        );
+    }
+
+    /// A job whose worker met the shutdown before the shutdown claimed it has
+    /// the same verdict and is named too.
+    #[tokio::test]
+    async fn a_job_refused_before_the_shutdown_claims_it_is_recorded_and_named() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = Config::default();
+        config.mcp_audit_log = Some(dir.path().join("audit.jsonl"));
+        let sess = session(config);
+        let job_id = sess
+            .start_job(Arc::new(register_all()), "whoami", Vec::new())
+            .expect("start_job succeeds");
+
+        sess.begin_shutdown(CANCEL_GRACE);
+        let view = sess.job_status_wait(&job_id, Duration::from_secs(20)).await;
+        assert_eq!(view.expect("job exists").state, JobState::Cancelled);
+        let report = sess.shutdown(SHUTDOWN_BUDGET).await;
+
+        assert_eq!(
+            report.lines(),
+            [format!(
+                "shutdown: job {job_id} (whoami) was kept from starting"
+            )]
+        );
+        assert_eq!(
+            terminal_verdict(&dir),
+            ("cancelled".to_owned(), "interrupted".to_owned())
+        );
+    }
+
+    /// A stop dropped while its aborted worker unwinds leaves the job settled:
+    /// it is claimed, so nothing else could end it.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_dropped_after_its_abort_leaves_the_job_cancelled() {
+        let sess = session(Config::default());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let job_id = sess
+            .start_job(
+                registry_with(Probe::stubborn("stubborn_probe", started_tx)),
+                "stubborn_probe",
+                Vec::new(),
+            )
+            .expect("start_job succeeds");
+        started_rx.await.expect("probe body started");
+        let job = sess.job(&job_id).expect("job exists");
+        lock_unpoisoned(&job).claim().expect("still running");
+
+        {
+            let mut stop = Box::pin(sess.stop_job(&job));
+            assert!(futures::poll!(&mut stop).is_pending(), "in its grace");
+            tokio::time::advance(CANCEL_GRACE + Duration::from_millis(1)).await;
+            assert!(
+                futures::poll!(&mut stop).is_pending(),
+                "fixture: the abort has not unwound"
+            );
+        }
+
+        assert_eq!(lock_unpoisoned(&job).state, JobState::Cancelled);
+    }
+
+    /// A command that panics once its job is cancelled.
+    struct PanicsOnCancel(StdMutex<Option<tokio::sync::oneshot::Sender<()>>>);
+
+    #[async_trait::async_trait]
+    impl mtui_core::Command for PanicsOnCancel {
+        fn name(&self) -> &'static str {
+            "panics_on_cancel_probe"
+        }
+        async fn call(
+            &self,
+            session: &mut Session,
+            _args: &clap::ArgMatches,
+        ) -> mtui_core::CommandResult {
+            if let Some(tx) = self.0.lock().expect("probe poisoned").take() {
+                let _ = tx.send(());
+            }
+            session.cancel_token().cancelled().await;
+            panic!("{} in the body", crate::testkit::PANIC_MARKER);
+        }
+    }
+
+    /// An audited session with one running [`PanicsOnCancel`] job.
+    async fn panicking_job() -> (Arc<McpSession>, String, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = Config::default();
+        config.mcp_audit_log = Some(dir.path().join("audit.jsonl"));
+        let sess = session(config);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let mut registry = register_all();
+        registry.register(Arc::new(PanicsOnCancel(StdMutex::new(Some(started_tx)))));
+        let job_id = sess
+            .start_job(Arc::new(registry), "panics_on_cancel_probe", Vec::new())
+            .expect("start_job succeeds");
+        started_rx.await.expect("probe body started");
+        (sess, job_id, dir)
+    }
+
+    /// A job that panics within the grace ends `failed` like any other that
+    /// panics, not `cancelled`.
+    #[tokio::test]
+    async fn a_job_that_panics_while_being_cancelled_ends_failed() {
+        let (sess, job_id, dir) = panicking_job().await;
+
+        let msg = sess.job_cancel(&job_id).await.expect("cancel answers");
+
+        assert_eq!(
+            msg,
+            format!("job {job_id} ended failed, not cancelled; job_result has its error")
+        );
+        let view = sess.job_status_wait(&job_id, Duration::ZERO).await;
+        assert_eq!(view.expect("job exists").state, JobState::Failed);
+        let err = sess
+            .job_result_wait(&job_id, Duration::ZERO)
+            .await
+            .expect_err("a failed job raises");
+        assert!(
+            err.stderr
+                .starts_with("internal error: `panics_on_cancel_probe` panicked at "),
+            "{err:?}"
+        );
+        assert_eq!(
+            terminal_verdict(&dir),
+            ("failed".to_owned(), "panic".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_a_job_that_panics_within_grace() {
+        let (sess, job_id, dir) = panicking_job().await;
+
+        let report = sess.shutdown(SHUTDOWN_BUDGET).await;
+
+        assert!(
+            report_line(&report, "shutdown: interrupted job")
+                .ends_with("; panicked before it was stopped"),
+            "{:?}",
+            report.lines()
+        );
+        assert_eq!(
+            sess.job_status_wait(&job_id, Duration::ZERO)
+                .await
+                .expect("job exists")
+                .state,
+            JobState::Failed
+        );
+        assert_eq!(
+            terminal_verdict(&dir),
+            ("failed".to_owned(), "panic".to_owned())
+        );
+    }
+
+    /// A shutdown during a `job_cancel` shortens its grace, waits for it, names
+    /// its job and leaves the one record written and the lock released.
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_waits_for_a_job_cancel_already_under_way() {
+        let (sess, job_id, alpha, dir) = stuck_locked_job().await;
+        let cancel = tokio::spawn({
+            let (sess, job_id) = (Arc::clone(&sess), job_id.clone());
+            async move { sess.job_cancel(&job_id).await }
+        });
+        tokio::time::sleep(CANCEL_GRACE / 10).await;
+
+        let budget = Duration::from_secs(2);
+        let began = tokio::time::Instant::now();
+        let report = sess.shutdown(budget).await;
+
+        assert!(
+            began.elapsed() < CANCEL_GRACE * 3 / 4,
+            "the cancel's grace is cut to a quarter of the budget: {:?}",
+            began.elapsed()
+        );
+        assert!(!still_locked(&alpha) && alpha.is_closed());
+        assert_eq!(
+            terminal_verdict(&dir),
+            ("cancelled".to_owned(), "error".to_owned()),
+            "written before the shutdown returns"
+        );
+        assert_eq!(
+            report.lines(),
+            [format!(
+                "shutdown: job {job_id} (lock_and_park_probe) was already being cancelled; \
+                 ended cancelled"
+            )]
+        );
+        let msg = cancel.await.expect("joins").expect("cancel answers");
+        assert!(msg.contains("forced abort"), "{msg}");
+    }
+
+    /// A host that hangs in the shutdown's release does not hold back the record
+    /// of a cancel under way: the cancel leaves the release to the shutdown.
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_host_does_not_cost_a_cancel_under_way_its_record() {
+        let hung = MockConnection::new("host-alpha")
+            .with_blocking_sftp_remove(Arc::new(tokio::sync::Notify::new()));
+        let (sess, job_id, _alpha, dir) = stuck_locked_job_on(hung).await;
+        let cancel = tokio::spawn({
+            let sess = Arc::clone(&sess);
+            async move { sess.job_cancel(&job_id).await }
+        });
+        tokio::time::sleep(CANCEL_GRACE / 10).await;
+
+        let report = sess.shutdown(Duration::from_secs(2)).await;
+
+        assert!(!report.complete(), "fixture: the release hangs");
+        assert_eq!(
+            terminal_verdict(&dir),
+            ("cancelled".to_owned(), "error".to_owned())
+        );
+        cancel.await.expect("joins").expect("cancel answers");
+    }
+
+    /// A shutdown that finds a cancel already releasing locks takes the release
+    /// over: the cancel's record is written, its job named and the template
+    /// free for the teardown, also on a host that hangs.
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_takes_over_a_release_a_job_cancel_began() {
+        for budget in [1, 2, 8].map(Duration::from_secs) {
+            let hung = MockConnection::new("host-alpha")
+                .with_blocking_sftp_remove(Arc::new(tokio::sync::Notify::new()));
+            let (sess, job_id, _alpha, dir) = stuck_locked_job_on(hung).await;
+            let cancel = tokio::spawn({
+                let (sess, job_id) = (Arc::clone(&sess), job_id.clone());
+                async move { sess.job_cancel(&job_id).await }
+            });
+            tokio::time::sleep(CANCEL_GRACE * 11 / 10).await;
+            let view = sess.job_status_wait(&job_id, Duration::ZERO).await;
+            assert_eq!(view.expect("job exists").state, JobState::Cancelled);
+            assert!(!cancel.is_finished(), "fixture: the release hangs");
+            // The aborted worker is gone, so this is the cancel's own hold.
+            assert!(sess.records.try_write().is_err(), "the cancel is held");
+
+            let began = tokio::time::Instant::now();
+            let report = sess.shutdown(budget).await;
+
+            assert!(began.elapsed() <= budget, "{:?}", began.elapsed());
+            assert_eq!(
+                terminal_verdict(&dir),
+                ("cancelled".to_owned(), "error".to_owned()),
+                "{budget:?}"
+            );
+            assert_eq!(
+                report_line(&report, "shutdown: job "),
+                format!(
+                    "shutdown: job {job_id} (lock_and_park_probe) was already being cancelled; \
+                     ended cancelled"
+                ),
+            );
+            assert!(
+                !report
+                    .lines()
+                    .iter()
+                    .any(|l| l.contains("unwritten") || l.contains("still held")),
+                "{budget:?}: {:?}",
+                report.lines()
+            );
+            let msg = cancel.await.expect("joins").expect("cancel answers");
+            assert!(msg.contains("forced abort"), "{msg}");
+        }
+    }
+
+    /// A cancel that had ended before the shutdown is none of its business.
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_does_not_name_a_job_cancelled_before_it() {
+        let (sess, job_id, _alpha, _dir) = stuck_locked_job().await;
+        sess.job_cancel(&job_id).await.expect("cancel answers");
+
+        let report = sess.shutdown(SHUTDOWN_BUDGET).await;
+
+        assert!(report.lines().is_empty(), "{:?}", report.lines());
+    }
+
+    /// A shutdown takes over the release of a cancelled foreground call too.
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_takes_over_a_release_a_client_cancel_began() {
+        let hung = MockConnection::new("host-alpha")
+            .with_run_delay(Duration::from_secs(600))
+            .with_blocking_sftp_remove(Arc::new(tokio::sync::Notify::new()));
+        let sess = session(Config::default());
+        load_with_hosts(&sess, LOCK_RRID_A, &[("host-alpha", hung.clone())]).await;
+        let client_ct = CancellationToken::new();
+        let call = tokio::spawn({
+            let (sess, client_ct) = (Arc::clone(&sess), client_ct.clone());
+            async move {
+                sess.run_command_client_cancellable(
+                    &register_all(),
+                    "run",
+                    &["true".to_owned()],
+                    None,
+                    DEFAULT_PROGRESS_INTERVAL,
+                    &client_ct,
+                    None,
+                )
+                .await
+            }
+        });
+        await_locked(&hung, "host-alpha").await;
+        client_ct.cancel();
+        tokio::time::sleep(CANCEL_GRACE * 11 / 10).await;
+        assert!(!call.is_finished(), "fixture: the release hangs");
+
+        let report = sess.shutdown(Duration::from_secs(2)).await;
+
+        assert!(call.is_finished(), "the call answered before the deadline");
+        assert!(
+            !report.lines().iter().any(|l| l.contains("still held")),
+            "{:?}",
+            report.lines()
+        );
+    }
+
+    /// A job that ends by itself just before the shutdown writes its own record;
+    /// the shutdown waits for that too.
+    #[tokio::test]
+    #[serial_test::serial(audit_delay)]
+    async fn a_shutdown_waits_for_the_record_of_a_job_that_just_ended() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::audit::AUDIT_TEST_DELAY_MS.store(0, Ordering::Relaxed);
+            }
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("slow-sink-audit.jsonl");
+        let mut config = Config::default();
+        config.mcp_audit_log = Some(path.clone());
+        let sess = session(config);
+        let _reset = Reset;
+        crate::audit::AUDIT_TEST_DELAY_MS.store(300, Ordering::Relaxed);
+        let job_id = sess
+            .start_job(Arc::new(register_all()), "list_templates", Vec::new())
+            .expect("start_job succeeds");
+        let view = sess.job_status_wait(&job_id, Duration::from_secs(20)).await;
+        assert_ne!(view.expect("job exists").state, JobState::Running);
+
+        let report = sess.shutdown(SHUTDOWN_BUDGET).await;
+
+        assert!(report.lines().is_empty(), "{:?}", report.lines());
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(text.contains("\"terminal\""), "unwritten: {text:?}");
+    }
+
+    /// A cancel's audit write that hangs costs the shutdown its deadline and a
+    /// line, not the hosts.
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_gives_up_on_a_job_cancel_at_its_deadline() {
+        let sess = session(Config::default());
+        let _under_way = Arc::clone(&sess.records).read_owned().await;
+
+        let began = tokio::time::Instant::now();
+        let report = sess.shutdown(SHUTDOWN_BUDGET).await;
+
+        assert_eq!(began.elapsed(), SHUTDOWN_BUDGET);
+        assert!(
+            report.lines()[0].contains("audit records of interrupted jobs unwritten"),
+            "{:?}",
+            report.lines()
+        );
+    }
+
+    /// A panic while the shutdown stops a job is named, by place only.
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_names_a_job_whose_stop_panicked() {
+        let (sess, job_id, _alpha, _dir) = stuck_locked_job().await;
+        panic_guard::arm_task_trip(STOP_TASK);
+
+        let report = sess.shutdown(SHUTDOWN_BUDGET).await;
+
+        let line = report_line(&report, "shutdown: stopping job");
+        assert!(
+            line.starts_with(&format!("shutdown: stopping job {job_id} panicked at "))
+                && !line.contains(crate::testkit::PANIC_MARKER),
+            "{line}"
+        );
+    }
+
+    /// The shutdown keeps the verdict too, in its line and its audit record.
+    #[tokio::test]
+    async fn shutdown_reports_a_job_that_finishes_within_grace_as_done() {
+        let (sess, job_id, _gate, dir) = settling_job(1, false).await;
+
+        let report = sess.shutdown(Duration::from_secs(8)).await;
+
+        assert_eq!(
+            report.lines(),
+            [format!(
+                "shutdown: interrupted job {job_id} (settles_on_cancel_probe) on no template; \
+                 hosts: unknown; finished before it was stopped"
+            )]
+        );
+        let view = sess.job_status_wait(&job_id, Duration::ZERO).await;
+        assert_eq!(view.expect("job exists").state, JobState::Done);
+        assert_eq!(terminal_verdict(&dir), ("done".to_owned(), "ok".to_owned()));
+    }
+
     /// A body that never checks the seam burns the full grace and is then
     /// force-aborted; the reply says so instead of claiming a clean cancel.
     #[tokio::test]
@@ -7765,6 +8972,8 @@ mod tests {
                 result: None,
                 error: None,
                 exit_code: None,
+                panicked: false,
+                refused: false,
                 handle: None,
                 cancel: CancellationToken::new(),
                 done: CancellationToken::new(),
@@ -7798,6 +9007,8 @@ mod tests {
             result: None,
             error: None,
             exit_code: None,
+            panicked: false,
+            refused: false,
             handle: None,
             cancel: CancellationToken::new(),
             done: CancellationToken::new(),
@@ -10180,6 +11391,8 @@ mod tests {
             result: None,
             error: None,
             exit_code: None,
+            panicked: false,
+            refused: false,
             handle: Some(tokio::spawn(async {
                 tokio::time::sleep(Duration::from_secs(600)).await;
             })),
@@ -10191,11 +11404,8 @@ mod tests {
         let msg = sess.job_cancel("probe-1").await.expect("cancel succeeds");
         assert_eq!(
             msg,
-            format!(
-                "cancelled job probe-1 (forced abort after {}s grace; a host operation \
+            "cancelled job probe-1 (forced abort after its grace; a host operation \
                  already in flight may still finish on the host)",
-                CANCEL_GRACE.as_secs()
-            ),
             "a silent release must not perturb the pinned forced reply"
         );
     }
@@ -12260,6 +13470,45 @@ mod tests {
             err.stderr
         );
         assert!(sess.session().lock().await.templates.is_empty());
+    }
+
+    /// A background load that gets its document during the shutdown's grace was
+    /// stopped by the shutdown: it did not fail.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_background_load_the_shutdown_stopped_ends_interrupted() {
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
+        let (server, dir, mut config) = slow_teregen(RRID_B, Duration::from_millis(300)).await;
+        config.mcp_audit_log = Some(dir.path().join("audit.jsonl"));
+        let sess = session(config);
+        let job_id = sess
+            .start_jobs(Arc::new(register_all()), "load_template", load_argv(RRID_B))
+            .await
+            .expect("start_jobs succeeds")
+            .remove(0);
+        await_request(&server).await;
+
+        let report = sess.shutdown(SHUTDOWN_BUDGET).await;
+
+        let err = sess
+            .job_result_wait(&job_id, Duration::ZERO)
+            .await
+            .expect_err("nothing was loaded");
+        assert!(
+            err.stderr
+                .starts_with(&format!("job {job_id} was cancelled: cancelled: ")),
+            "{err:?}"
+        );
+        assert!(
+            report_line(&report, "shutdown: interrupted job")
+                .ends_with("; stopped at a checkpoint"),
+            "{:?}",
+            report.lines()
+        );
+        assert_eq!(
+            terminal_verdict(&dir),
+            ("cancelled".to_owned(), "interrupted".to_owned())
+        );
     }
 
     // ---- a panicking dispatch (#998) ---------------------------------------- //

@@ -70,8 +70,11 @@
 //!   `session`, `principal`, `tool`, `job_id`, `job_state`, `outcome`,
 //!   `duration_ms`, `rrids`, `hosts`. A job the server's shutdown stopped is
 //!   `job_state: "cancelled"` with `outcome: "interrupted"`, an outcome only
-//!   this record kind carries; a job that panicked is `failed` with
-//!   `outcome: "panic"`. No `args`: the dispatch record already carries
+//!   this record kind carries, or `done`/`ok` or `failed`/`error` when it
+//!   finished or failed before it was stopped; one a `job_cancel` was already
+//!   stopping keeps that cancel's
+//!   record. A job that panicked is `failed` with `outcome: "panic"`, also
+//!   while it was being cancelled. No `args`: the dispatch record already carries
 //!   them, and omitting them keeps a secret out of reach by construction. No
 //!   `intent` either: it joins its dispatch by `job_id`. No trace context
 //!   either: the job outlives the call whose `_meta` supplied it. A terminal

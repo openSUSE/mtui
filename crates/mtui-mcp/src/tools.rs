@@ -335,6 +335,7 @@ pub(crate) async fn dispatch_tool(
             stdout: String::new(),
             stderr: format!("command not registered: {}", route.command),
             exit_code: 1,
+            cancelled: false,
         })
         .into();
     };
@@ -618,7 +619,7 @@ pub(crate) fn job_call_waits(name: &str, kwargs: &Map<String, Value>) -> bool {
 /// `job_result` is polled on a still-running / failed / cancelled job, or when
 /// the tool name is unrecognised.
 pub(crate) async fn dispatch_job_tool(
-    session: &McpSession,
+    session: &Arc<McpSession>,
     name: &str,
     kwargs: &Map<String, Value>,
     sink: Option<&dyn ProgressSink>,
@@ -633,7 +634,7 @@ pub(crate) async fn dispatch_job_tool(
 ///
 /// As [`dispatch_job_tool`].
 pub(crate) async fn dispatch_job_tool_with_interval(
-    session: &McpSession,
+    session: &Arc<McpSession>,
     name: &str,
     kwargs: &Map<String, Value>,
     sink: Option<&dyn ProgressSink>,
@@ -677,6 +678,7 @@ pub(crate) async fn dispatch_job_tool_with_interval(
             stdout: String::new(),
             stderr: format!("unknown job tool: {other}"),
             exit_code: 1,
+            cancelled: false,
         }),
     }
 }
@@ -698,6 +700,7 @@ fn job_id_arg(kwargs: &Map<String, Value>) -> Result<String, McpCommandError> {
             stdout: String::new(),
             stderr: "job_id is required".to_owned(),
             exit_code: 2,
+            cancelled: false,
         }),
     }
 }
@@ -713,6 +716,7 @@ fn wait_seconds_arg(kwargs: &Map<String, Value>) -> Result<Duration, McpCommandE
         stdout: String::new(),
         stderr,
         exit_code: 2,
+        cancelled: false,
     };
     match kwargs.get("wait_seconds") {
         None | Some(Value::Null) => Ok(Duration::ZERO),

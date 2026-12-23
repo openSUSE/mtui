@@ -16,6 +16,7 @@ pub(crate) fn refuse(msg: impl Into<String>) -> McpCommandError {
         stdout: String::new(),
         stderr: msg.into(),
         exit_code: 1,
+        cancelled: false,
     }
 }
 
@@ -85,6 +86,7 @@ pub(crate) fn reject_unknown_kwargs<'a>(
         stdout: String::new(),
         stderr: format!("unknown argument(s): {names}"),
         exit_code: 1,
+        cancelled: false,
     })
 }
 

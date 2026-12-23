@@ -1204,9 +1204,11 @@ pub(crate) mod testkit {
 
     /// A [`LoadPublisher`](crate::LoadPublisher) answering `accept`, reporting
     /// `closed`, and recording each publish with how many events `watch` had
-    /// seen at that moment, and each activation.
+    /// seen at that moment, and each activation. Either fires `cancel` first, as
+    /// a shutdown landing just before it does.
     #[derive(Default)]
     pub(crate) struct TestPublisher {
+        pub(crate) cancel: Option<tokio_util::sync::CancellationToken>,
         pub(crate) accept: bool,
         pub(crate) closed: bool,
         pub(crate) watch: Option<MockConnection>,
@@ -1220,6 +1222,9 @@ pub(crate) mod testkit {
             rrid: String,
             entry: crate::ReportEntry,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
+            if let Some(cancel) = &self.cancel {
+                cancel.cancel();
+            }
             let seen = self.watch.as_ref().map_or(0, |c| c.events().len());
             self.published.lock().unwrap().push((rrid, entry, seen));
             let accept = self.accept;
@@ -1230,6 +1235,9 @@ pub(crate) mod testkit {
             &self,
             rrid: String,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
+            if let Some(cancel) = &self.cancel {
+                cancel.cancel();
+            }
             self.activated.lock().unwrap().push(rrid);
             let accept = self.accept;
             Box::pin(async move { accept })
