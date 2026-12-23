@@ -50,9 +50,7 @@
 //! `name`/`version` row. They are safe only because neither contains that
 //! separator (a reword into "no package = no rollback" would inject a bogus
 //! package the flow then downgrades), which
-//! `rendered_script::the_probe_notes_never_parse_as_versions` pins. stderr is no
-//! escape: [`crate::reports::update_flow`]'s `host_command_failures` counts
-//! *any* stderr as a failure and judges the repo removal just before this probe.
+//! `rendered_script::the_probe_notes_never_parse_as_versions` pins.
 //!
 //! ## What is not guarded
 //!

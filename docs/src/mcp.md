@@ -1469,7 +1469,7 @@ and nothing is written there.
   snapshot dropped`, `…: nothing was staged`, or that it failed and a staged
   snapshot could remain), a host excluded because the update's repositories
   do not reach it, a repository refresh that may have left stale metadata on a
-  read-write host that still gets patched, a prepare
+  read-write host that still gets patched or rolled back, a prepare
   host failure it continues past, a failed `--newpackage` step, a failed
   update naming the hosts it did not complete on and whether it rolls back or
   leaves their test repositories configured, a read-only-root host the
