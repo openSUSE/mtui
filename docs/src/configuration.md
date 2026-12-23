@@ -71,13 +71,13 @@ config set max_parallel 8
 
 `config` addresses options by flattened attribute names — `session_user`,
 `refhosts_*`, `openqa_instance*`, `target_tempdir`, `lock_*`, `slack_*`, and so
-on — rather than by `[section]` key. `config show` lists 44 attributes and
-omits `max_oqa_parallel`, `probe_timeout`, the `[mcp]` table and the
-`[obs]` table.
+on — rather than by `[section]` key. `config show` lists 49 attributes and
+omits `keep_command_logs`, `max_oqa_parallel`, `probe_timeout`,
+`[composer] products`, the `[mcp]` table and the `[obs]` table.
 `template_dir`, `install_logs`, `refhosts_path`, `target_tempdir`,
 `target_protected_packages`, `target_required_packages`,
-`target_min_root_free` and `lint_accepted_gap_arches` can be shown but not
-`set`.
+`target_min_root_free`, `lint_accepted_gap_arches` and `lock_lease_age` can be
+shown but not `set`.
 
 Secret options are never echoed: `config show`/`config set` print `<set>` for a
 configured secret (`gitea_token` and `slack_token`) instead of its value. Over MCP,
@@ -112,8 +112,9 @@ Defaults below are the built-in values.
 | `probe_timeout` | seconds (>0) | `30` | Wall-clock budget for one whole `list_refhosts --free` probe, and for one `unlock --expired` sweep. Hosts not read by then are reported `unknown` (counted as unreachable in `--summary`; `not checked` by the sweep), and the output says how many. Each host gets one connect attempt, with a budget of `connect_timeout` but at most 10 s. |
 | `ssh_strict_host_key_checking` | string | `auto_add` | SSH host-key checking policy: `auto_add`, `warn` or `reject`. An unknown value falls back to `auto_add` with a warning. |
 
-> **SSH is pubkey-only by design.** mtui authenticates from the SSH agent or
-> `~/.ssh/id_*`; there is no password auth.
+> **SSH is pubkey-only by design.** mtui authenticates from the SSH agent, the
+> `IdentityFile` entries of `~/.ssh/config` or `~/.ssh/id_*`; there is no
+> password auth.
 
 > `reboot_timeout`/`reboot_retries`/`reboot_poll_interval` only apply to the post-reboot reconnect
 > budget. A dead SSH link mid-`run`/`shell`, or the `sftp` pre-op check, still
