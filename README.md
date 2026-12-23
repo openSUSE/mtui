@@ -121,7 +121,8 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings   # lint ga
 
 ## Runtime dependencies
 
-mtui needs no external programs beyond its own binaries.
+mtui needs no external programs beyond its own binaries. The one optional tool is
+an editor: `edit FILENAME` runs `$EDITOR` (default `vim`).
 
 The QAM review workflow talks to the OBS/IBS API natively (no `osc` subprocess);
 it reads credentials from the user's oscrc — located exactly like `osc` itself
