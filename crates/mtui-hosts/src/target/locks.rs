@@ -555,6 +555,16 @@ fn is_lease_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
+/// `comment` as a reader of the lockfile gets it back: each `\n` or `\r\n` a
+/// space, the end trimmed.
+fn lockfile_comment(comment: &str) -> String {
+    comment
+        .replace("\r\n", " ")
+        .replace('\n', " ")
+        .trim_end()
+        .to_owned()
+}
+
 /// `comment` with the lease token of `instance` appended as its last word.
 #[must_use]
 pub fn leased_comment(comment: &str, instance: &str) -> String {
@@ -1539,11 +1549,12 @@ impl<C: Clock> TargetLock<C> {
 
     /// [`lock`](Self::lock) short of the lease registration.
     async fn acquire(&mut self, comment: &str) -> Result<()> {
+        let comment = lockfile_comment(comment);
         let comment = match &self.lease {
             Some(keeper) if !keeper.unleasable(self.connection.hostname()) => {
-                leased_comment(comment, keeper.instance())
+                leased_comment(&comment, keeper.instance())
             }
-            _ => comment.to_owned(),
+            _ => comment,
         };
         let rl = RemoteLock {
             user: self.i_am_user.clone(),
@@ -2356,6 +2367,51 @@ mod tests {
         assert_eq!(
             String::from_utf8(handle.file_contents(TARGET_LOCK_PATH).unwrap()).unwrap(),
             format!("{}:testuser:{}:{comment}", now(), std::process::id())
+        );
+    }
+
+    #[tokio::test]
+    async fn an_operation_relock_keeps_a_reservation_of_any_comment() {
+        for (given, written) in [
+            ("a\nb", "a b"),
+            ("a\r\nb", "a b"),
+            ("a\n\nb", "a  b"),
+            ("a\n", "a"),
+            ("a\r", "a"),
+            ("a \t", "a"),
+            ("a\u{85}", "a"),
+            // None of these ends the line for a reader, so they stay as given.
+            ("a\rb\u{85}c\u{2028}d", "a\rb\u{85}c\u{2028}d"),
+            ("  a", "  a"),
+        ] {
+            let conn = MockConnection::new("h1");
+            let handle = conn.clone();
+            let mut lock = tl(conn, FakeClock::new(now()));
+
+            lock.lock(given).await.unwrap();
+            lock.lock("").await.unwrap();
+
+            assert_eq!(
+                String::from_utf8(handle.file_contents(TARGET_LOCK_PATH).unwrap()).unwrap(),
+                format!("{}:testuser:{}:{written}", now(), std::process::id()),
+                "{given:?}"
+            );
+            assert_eq!(lock.held_comment().as_deref(), Some(written), "{given:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blank_comment_is_no_comment() {
+        let conn = MockConnection::new("h1");
+        let handle = conn.clone();
+        let mut lock = tl(conn, FakeClock::new(now()));
+
+        lock.lock(" \n").await.unwrap();
+
+        assert!(lock.holds_unmarked());
+        assert_eq!(
+            String::from_utf8(handle.file_contents(TARGET_LOCK_PATH).unwrap()).unwrap(),
+            format!("{}:testuser:{}", now(), std::process::id())
         );
     }
 
@@ -5395,6 +5451,23 @@ mod lease_tests {
             contents(&handle, TARGET_LOCK_PATH).unwrap(),
             format!("{NOW}:testuser:{}:reservation lease={ME}", pid()),
             "an operation re-lock keeps the reservation"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lease_under_a_comment_with_a_line_break_is_renewed() {
+        let conn = MockConnection::new("h1").with_host_time(NOW);
+        let handle = conn.clone();
+        let mut lock = op(conn);
+
+        lock.lock("a\nb").await.unwrap();
+        let keeper = lock.lease.clone().unwrap();
+        keeper.renew_all().await;
+
+        assert!(keeper.is_registered("h1", lock.id));
+        assert_eq!(
+            contents(&handle, TARGET_LOCK_PATH).unwrap(),
+            format!("{NOW}:testuser:{}:a b lease={ME}", pid())
         );
     }
 

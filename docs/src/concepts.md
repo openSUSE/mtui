@@ -430,7 +430,10 @@ cooperate rather than clobber one another.
   it. Enabled locks are removed when the session exits, commented or not. To
   keep the lock between operations, give it a comment (`lock -c "<why>"`). Such
   a reservation is never rewritten or released by `run`, `update`, `install` or
-  `prepare` on the host; `unlock` or the end of the session removes it.
+  `prepare` on the host; `unlock` or the end of the session removes it. The
+  comment is written on one line: each newline becomes a space and white space
+  at its end is dropped, so a blank comment makes no reservation. `lock` says
+  so, unless an earlier reservation still stands on the host.
   Templates loaded in the same process, and the sessions of one `mtui-mcp` server, hold the operation lock
   against each other like separate users: a second template's `run` or `update`
   waits for (or, at `[lock] wait = 0`, refuses on) the first one's hold.

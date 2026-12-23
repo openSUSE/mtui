@@ -50,20 +50,34 @@ impl Command for HostLock {
     }
 
     async fn call(&self, session: &mut Session, args: &ArgMatches) -> CommandResult {
-        let comment = args
+        let given = args
             .get_many::<String>("comment")
-            .map(|it| it.cloned().collect::<Vec<_>>().join(" "))
-            .unwrap_or_default();
+            .map(|it| it.cloned().collect::<Vec<_>>().join(" "));
+        let blank = given.as_ref().is_some_and(|c| c.trim().is_empty());
+        let comment = given.unwrap_or_default();
         let session_user = session.config.session_user.clone();
         let targets = session.targets_mut();
         let names: BTreeSet<String> = select_hosts(targets, args, true)?.into_iter().collect();
         let outcomes = targets.lock(&comment, Some(&names)).await;
-
         // `Contended` is benign — another owner holds the lock — so only a real
         // transport error (`Failed`) fails the command.
         let mut failed: Vec<String> = Vec::new();
+        let unmarked: BTreeSet<String> = names
+            .into_iter()
+            .filter(|h| {
+                targets
+                    .get(h)
+                    .is_some_and(mtui_hosts::Target::holds_unmarked_operation_lock)
+            })
+            .collect();
         for (host, outcome) in &outcomes {
             match outcome {
+                // A blank comment leaves an earlier reservation standing.
+                LockOutcome::Acquired if blank && unmarked.contains(host) => {
+                    session.display.println(&format!(
+                        "{host}: locked; the comment is blank and makes no reservation"
+                    ));
+                }
                 LockOutcome::Acquired => session.display.println(&format!("{host}: locked")),
                 LockOutcome::Contended(owner) => session.display.println(&format!(
                     "{host}: skipped, {}",
@@ -305,6 +319,63 @@ mod tests {
         // A REMAINDER-style multi-word value, joined with spaces.
         let args = matches(&HostLock, &["-c", "under", "test"]);
         HostLock.call(&mut session, &args).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lock_says_that_a_blank_comment_makes_no_reservation() {
+        for (argv, want) in [
+            (
+                &["-c", " \n"][..],
+                "h1: locked; the comment is blank and makes no reservation\n",
+            ),
+            (&["-c", "why"], "h1: locked\n"),
+            (&[], "h1: locked\n"),
+        ] {
+            let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+            HostLock
+                .call(&mut session, &matches(&HostLock, argv))
+                .await
+                .unwrap();
+            assert_eq!(buf.contents(), want, "{argv:?}");
+        }
+        // A reservation from before stands, on the host that has one.
+        let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1", "h2"], "ok");
+        for argv in [&["-t", "h1", "-c", "why"][..], &["-c", " "]] {
+            HostLock
+                .call(&mut session, &matches(&HostLock, argv))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            buf.contents(),
+            "h1: locked\nh1: locked\n\
+             h2: locked; the comment is blank and makes no reservation\n"
+        );
+        assert!(
+            !session
+                .targets()
+                .get("h1")
+                .unwrap()
+                .holds_unmarked_operation_lock()
+        );
+        // Nothing was locked, so there is nothing to say about it.
+        let conn = MockConnection::new("h1")
+            .with_file(TARGET_LOCK_PATH, b"1700000000:alice:4242:busy".to_vec());
+        let (mut session, buf) = session_with_targets(
+            "SUSE:Maintenance:1:1",
+            vec![Target::with_connection(
+                "h1",
+                TargetState::Enabled,
+                Box::new(conn),
+            )],
+        );
+        HostLock
+            .call(&mut session, &matches(&HostLock, &["-c", " "]))
+            .await
+            .unwrap();
+        let out = buf.contents();
+        assert!(out.starts_with("h1: skipped, held by alice"), "{out}");
+        assert!(!out.contains("reservation"), "{out}");
     }
 
     #[test]
