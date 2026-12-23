@@ -1,4 +1,5 @@
-# Container image for mtui: the `mtui` REPL and the `mtui-mcp` MCP server.
+# Container image for mtui: the `mtui-mcp` MCP server (the `mtui` REPL is
+# shipped too, but the image is meant for MCP and installs no editor).
 #
 # Multi-stage. The `builder` stage compiles both release binaries with the BCI
 # Rust toolchain; the `runtime` stage ships them on an openSUSE base with
@@ -87,6 +88,6 @@ LABEL org.opencontainers.image.title="mtui" \
       org.opencontainers.image.revision="${BUILD_REVISION}" \
       org.opencontainers.image.source="https://github.com/openSUSE/mtui" \
       org.opencontainers.image.licenses="GPL-3.0-or-later"
-# Both binaries are on PATH; the run command selects the mode, e.g.
-# `run … mtui` (REPL, needs `-it`) or `run … mtui-mcp --transport http …`.
+# Both binaries are on PATH; run `mtui-mcp --transport http …` (see
+# docs/src/installation.md). The `mtui` REPL is meant for the host.
 CMD ["/usr/local/bin/mtui", "--help"]
