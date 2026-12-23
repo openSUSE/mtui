@@ -11,10 +11,11 @@ use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
 
 /// The event types `-e/--event` accepts.
-const EVENTS: [&str; 6] = [
+const EVENTS: [&str; 7] = [
     "connect",
     "disconnect",
     "install",
+    "uninstall",
     "update",
     "downgrade",
     "prepare",
@@ -169,6 +170,27 @@ mod tests {
         assert_eq!(
             ListHistory.complete(&session, "prep", "list_history -e prep"),
             vec!["prepare".to_owned()]
+        );
+    }
+
+    #[test]
+    fn uninstall_is_a_selectable_event() {
+        // One pattern for both rows an uninstall writes: `uninstall-sent` and
+        // `uninstall`.
+        let args = matches(&ListHistory, &["-e", "uninstall"]);
+        let events: Vec<String> = args
+            .get_many::<String>("event")
+            .expect("the event arg parsed")
+            .cloned()
+            .collect();
+        assert_eq!(
+            history_command(10, &events),
+            "tac /var/log/mtui.log | grep -m 10 -e \":uninstall\" | tac"
+        );
+        let (session, _buf) = empty_session();
+        assert_eq!(
+            ListHistory.complete(&session, "unin", "list_history -e unin"),
+            vec!["uninstall".to_owned()]
         );
     }
 
