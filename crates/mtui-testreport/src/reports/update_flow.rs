@@ -1080,7 +1080,8 @@ fn join_hosts<'a>(hosts: impl IntoIterator<Item = &'a String>) -> String {
 
 /// Renders the message for an `op` operation lock that did not release, naming
 /// the affected hosts and the manual remedy.
-fn unlock_failure_message(op: &str, unlock_failures: &[(String, String)]) -> String {
+#[must_use]
+pub fn unlock_failure_message(op: &str, unlock_failures: &[(String, String)]) -> String {
     let detail: Vec<String> = unlock_failures
         .iter()
         .map(|(h, reason)| format!("{h}: {reason}"))

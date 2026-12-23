@@ -1,11 +1,12 @@
 //! The `run` command.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use async_trait::async_trait;
 use clap::{Arg, ArgMatches};
 use mtui_hosts::{ContendedSurface, LockOutcome, contended_lock_reason};
+use mtui_testreport::reports::{unlock_failure_message, warn_on_unlock_failures};
 
 use super::support::{
     CompletionFlags, add_hosts_arg, complete_fanout_flags, completion_flags, page_host_output,
@@ -118,7 +119,7 @@ impl Command for Run {
 
         if !blocked.is_empty() {
             if !acquired.is_empty() {
-                targets.unlock(Some(&acquired)).await;
+                report.extend(stranded_locks(&targets.unlock(Some(&acquired)).await));
             }
             for line in &report {
                 session.display.println(line);
@@ -131,7 +132,7 @@ impl Command for Run {
         }
 
         targets.run(per_host(&command, &hosts)).await;
-        targets.unlock(Some(&selected)).await;
+        let stranded = stranded_locks(&targets.unlock(Some(&selected)).await);
 
         let mut output: Vec<String> = Vec::new();
         // A non-zero remote exit is often expected, so this stays `Ok` and the
@@ -226,13 +227,16 @@ impl Command for Run {
             }
         }
         failed.sort();
-        let summary = (!failed.is_empty()).then(|| {
-            failed
+        let mut verdict: Vec<String> = Vec::new();
+        if !failed.is_empty() {
+            let summary: Vec<String> = failed
                 .iter()
                 .map(|(name, code)| format!("{name} (exit {code})"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        });
+                .collect();
+            verdict.push(format!("FAILED on {}", summary.join(", ")));
+        }
+        // The command ran, so a lock left behind is reported without failing it.
+        verdict.extend(stranded);
 
         // Printed above the paged body so the verdict survives
         // `mcp_max_output_bytes`'s head-keeping cap even when the body is cut.
@@ -241,21 +245,29 @@ impl Command for Run {
                 .display
                 .println(&format!("run completed on {}", roll.join(", ")));
         }
-        if let Some(summary) = &summary {
-            session.display.println(&format!("FAILED on {summary}"));
+        for line in &verdict {
+            session.display.println(line);
         }
 
         page_host_output(session, &output).await;
 
         // The REPL also gets a trailing verdict, since a terminal user reads
         // the bottom of a paged screen, not the (already scrolled-off) head.
-        if session.is_repl
-            && let Some(summary) = &summary
-        {
-            session.display.println(&format!("FAILED on {summary}"));
+        if session.is_repl {
+            for line in &verdict {
+                session.display.println(line);
+            }
         }
         Ok(())
     }
+}
+
+/// One line per host whose operation lock did not release, also logged as a WARN.
+fn stranded_locks(outcomes: &BTreeMap<String, LockOutcome>) -> Vec<String> {
+    warn_on_unlock_failures("run", outcomes)
+        .iter()
+        .map(|failure| unlock_failure_message("run", std::slice::from_ref(failure)))
+        .collect()
 }
 
 /// Renders an optional exit code, printing `None` when absent.
@@ -791,6 +803,126 @@ mod tests {
         assert_eq!(targets.get("h2").unwrap().lastexit(), Some(0));
         assert!(!targets.get_mut("h1").unwrap().is_locked().await.unwrap());
         assert!(!targets.get_mut("h2").unwrap().is_locked().await.unwrap());
+    }
+
+    /// An enabled host that locks and runs, but whose lock file cannot be removed.
+    fn unlock_failing_host(name: &str) -> Target {
+        let conn = MockConnection::new(name)
+            .with_default(CommandLog::new("", "ok", "", 0, 0))
+            .failing_sftp_remove();
+        Target::with_connection(name, TargetState::Enabled, Box::new(conn))
+    }
+
+    /// The reply lines about an unreleased operation lock.
+    fn stranded_lines(out: &str) -> Vec<&str> {
+        out.lines()
+            .filter(|l| l.contains("operation lock did not release"))
+            .collect()
+    }
+
+    fn assert_names_stranded_host(line: &str, host: &str) {
+        assert!(
+            line.starts_with(&format!(
+                "the run operation lock did not release on {host}: "
+            )) && line.ends_with(
+                " (check with `list_locks` and retry `unlock` once the host is reachable)"
+            ),
+            "{line}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lock_that_does_not_release_is_named_above_the_output() {
+        let (mut session, buf) = session_with_targets(
+            "SUSE:Maintenance:1:1",
+            vec![
+                unlock_failing_host("h1"),
+                free_host("h2"),
+                unlock_failing_host("h3"),
+            ],
+        );
+        let args = matches(&Run, &["true"]);
+        Run.call(&mut session, &args)
+            .await
+            .expect("the command itself ran");
+
+        let out = buf.contents();
+        let lines = stranded_lines(&out);
+        assert_eq!(lines.len(), 2, "{out}");
+        assert_names_stranded_host(lines[0], "h1");
+        assert_names_stranded_host(lines[1], "h3");
+        let rest: Vec<&str> = out.lines().filter(|l| !lines.contains(l)).collect();
+        assert_eq!(
+            rest,
+            [
+                "run completed on h1 (exit 0), h2 (exit 0), h3 (exit 0)",
+                "h1, h2, h3:->  [0]",
+                "ok",
+                "\u{2026}[output identical on 3 hosts folded]",
+            ],
+            "{out}"
+        );
+        assert!(
+            out.find(lines[1]) < out.find(":->"),
+            "must survive the head-keeping cap: {out}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    #[allow(unsafe_code)]
+    async fn the_repl_repeats_an_unreleased_lock_after_the_output() {
+        unsafe {
+            std::env::set_var("ACCTEST_COLS", "80");
+            std::env::set_var("ACCTEST_ROWS", "40");
+        }
+        let (mut session, buf) =
+            session_with_targets("SUSE:Maintenance:1:1", vec![unlock_failing_host("h1")]);
+        session.is_repl = true;
+        let args = matches(&Run, &["true"]);
+        let result = Run.call(&mut session, &args).await;
+        unsafe {
+            std::env::remove_var("ACCTEST_COLS");
+            std::env::remove_var("ACCTEST_ROWS");
+        }
+        result.unwrap();
+
+        let out = buf.contents();
+        assert_eq!(stranded_lines(&out).len(), 2, "{out}");
+        assert_names_stranded_host(out.lines().last().unwrap(), "h1");
+    }
+
+    #[tokio::test]
+    async fn a_rollback_that_does_not_release_is_named_beside_the_lock_error() {
+        let (mut session, buf) = session_with_targets(
+            "SUSE:Maintenance:1:1",
+            vec![unlock_failing_host("h1"), foreign_locked_host("h2")],
+        );
+        let args = matches(&Run, &["true"]);
+        let err = Run.call(&mut session, &args).await.unwrap_err();
+
+        assert!(
+            matches!(&err, CommandError::Other(m) if m == "could not lock: h2"),
+            "{err:?}"
+        );
+        let out = buf.contents();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        assert!(lines[0].starts_with("h2: skipped, held by alice"), "{out}");
+        assert_names_stranded_host(lines[1], "h1");
+    }
+
+    #[tokio::test]
+    async fn a_reservation_kept_by_the_release_is_not_reported() {
+        let (mut session, buf) =
+            session_with_targets("SUSE:Maintenance:1:1", vec![free_host("h1")]);
+        session.targets_mut().lock("mine", None).await;
+        let args = matches(&Run, &["true"]);
+        Run.call(&mut session, &args).await.unwrap();
+        assert_eq!(
+            buf.contents(),
+            "run completed on h1 (exit 0)\nh1:->  [0]\nok\n"
+        );
     }
 
     #[tokio::test]

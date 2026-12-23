@@ -1696,6 +1696,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   before it or its `://`. The build-check log URL also keeps
   `https:attacker.example/x@good.example`, which holds no credentials, as it
   is; it was shown as `***@good.example` (#1239).
+- `run` names each host whose operation lock did not release, after the
+  command or when it gives up because another host could not be locked:
+  ``the run operation lock did not release on <host>: <reason> (check with
+  `list_locks` and retry `unlock` once the host is reachable)``. The reply
+  said nothing before, while the lock could keep other testers off the host.
+  Whether `run` succeeds does not change (#1262).
 - A URL password is no longer kept in clear in the test report's build-check
   log URL, host command logs or the stored host log where a terminal escape
   sequence in its user name or password, or right after `scheme://`, holds a

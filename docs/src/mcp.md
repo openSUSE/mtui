@@ -1615,7 +1615,12 @@ and nothing is written there.
   (exit 1)` names every host it ran on with its exit code, followed by `FAILED
   on h2 (exit 1)` when any host exited non-zero. `run` returns `Ok` on a
   non-zero remote exit — a non-zero exit is often expected — so this verdict,
-  not the tool's success/failure status, is the signal to check.
+  not the tool's success/failure status, is the signal to check. Each host
+  whose operation lock did not release afterwards is named on a line of its own
+  below it: ``the run operation lock did not release on h2: <reason> (check
+  with `list_locks` and retry `unlock` once the host is reachable)``. That does
+  not fail `run` either. When `run` gives up because another host could not be
+  locked, the same line follows the `skipped` and `lock FAILED` lines.
 - The `run` tool's `command` is **argv tokens, not a shell line**: the tokens
   are re-quoted before dispatch, so `["cat /etc/os-release"]` reaches the host
   as one quoted word (exit 127) and `["zypper","lr","|","grep","x"]` passes a
