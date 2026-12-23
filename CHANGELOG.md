@@ -1851,6 +1851,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   more `statistics-malformed` lines for it, and `commit` still sends such a
   value back as it came unless a part the client wrote or mtui measured
   replaces it (#1212). **MCP note:** no schema change.
+- `lock -c` with a line break in the comment keeps the reservation. The next
+  `run` or `update` used to remove the lock without a word, and the lease of
+  such a lock was not renewed. White space at the end of the comment did the
+  same on a host where mtui writes locks without a lease. Each newline is
+  now written as a space and white space at the end is dropped, so a blank
+  comment is the same as none; `lock` then says that it makes no reservation,
+  unless an earlier one still stands on the host (#1263).
 - `list_history` and `list_sessions` show the text a host sent as clean
   lines: a carriage return, terminal escape or invisible character in a
   history row or in the session probe's output is dropped, and a tab or

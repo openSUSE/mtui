@@ -57,6 +57,35 @@ async fn run_leaves_a_reservation_in_place_and_unlock_releases_it() {
 }
 
 #[tokio::test]
+async fn run_leaves_a_reservation_whose_comment_does_not_fit_the_line_as_given() {
+    let registry = register_all();
+    for (given, written) in [
+        ("kernel test\nask alice", ":kernel test ask alice"),
+        ("kernel test\r\nask alice", ":kernel test ask alice"),
+        ("kernel test\n", ":kernel test"),
+        ("kernel test ", ":kernel test"),
+    ] {
+        let h1 = host("h1");
+        let mut session = session_over(std::slice::from_ref(&h1));
+
+        dispatch_line(&registry, &mut session, &format!("lock -c '{given}'"))
+            .await
+            .expect("lock");
+        let reserved = lockfile(&h1).expect("reservation taken");
+
+        dispatch_line(&registry, &mut session, "run sh -c true")
+            .await
+            .expect("run");
+        assert_eq!(
+            lockfile(&h1).as_deref(),
+            Some(reserved.as_str()),
+            "run rewrote or released the reservation {given:?}"
+        );
+        assert!(reserved.ends_with(written), "{given:?}: {reserved:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_blocked_run_keeps_the_reservation_it_found_on_the_other_host() {
     let registry = register_all();
     let h1 = host("h1");
