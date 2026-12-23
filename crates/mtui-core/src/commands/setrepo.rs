@@ -258,6 +258,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unknown_host_errors_and_keeps_every_host() {
+        let (mut session, _buf) =
+            session_with_setrepo_outcomes("SUSE:Maintenance:1:1", &[("h1", true), ("h2", true)]);
+        let args = matches(&SetRepo, &["-A", "-t", "h1", "-t", "ghost"]);
+        let err = SetRepo.call(&mut session, &args).await.unwrap_err();
+        assert!(
+            matches!(&err, CommandError::Other(m) if m.contains("ghost")),
+            "{err:?}"
+        );
+        assert_eq!(session.targets().names(), vec!["h1", "h2"]);
+    }
+
+    #[tokio::test]
     async fn all_hosts_succeed_prints_ok_summary() {
         let (mut session, buf) =
             session_with_setrepo_outcomes("SUSE:Maintenance:1:1", &[("h1", true), ("h2", true)]);

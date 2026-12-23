@@ -1442,13 +1442,20 @@ impl Session {
     /// # Errors
     ///
     /// [`mtui_hosts::HostError::NotConnected`] when a named `-t` host is not a
-    /// member of the active report's group. The failed split consumes the taken
-    /// group, leaving the report's empty.
+    /// member of the active report's group, which then stays as it was.
     pub(crate) fn split_targets(
         &mut self,
         hosts: Option<&[String]>,
         enabled: bool,
     ) -> mtui_hosts::Result<(HostsGroup, HostsGroup)> {
+        // `select_split` consumes the group, so a refusal there would drop every host.
+        if let Some(host) = hosts
+            .into_iter()
+            .flatten()
+            .find(|host| !self.targets().contains(host))
+        {
+            return Err(mtui_hosts::HostError::NotConnected { host: host.clone() });
+        }
         self.take_targets().select_split(hosts, enabled)
     }
 

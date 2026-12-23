@@ -1646,6 +1646,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- `update`, `prepare`, `downgrade`, `install`, `uninstall` and `set_repo` with
+  a `-t` host that is not connected no longer detach every host of the
+  template. The command was refused, but the hosts were gone from
+  `list_hosts`, their pool claims and reservations stayed on them, and
+  `unload` neither released nor named them. It is now refused with the hosts
+  left as they were (#1267).
 - `update`, `prepare`, `downgrade`, `install`, `uninstall` and `set_repo` name
   each host whose operation lock did not release when they give up because
   another host could not be locked: ``Hosts locked: h2: held by alice since …;
