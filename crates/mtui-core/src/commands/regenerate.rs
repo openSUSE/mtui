@@ -12,6 +12,7 @@ use tracing::info;
 
 use crate::command::{Command, Scope};
 use crate::commands::apicall::teregen_client;
+use crate::commands::load_template::load_closed;
 use crate::commands::support::{
     discard_saved_copy, document_edits_guard, note_minimal_report, one_line,
     reload_update_left_guard, require_update, template_completion,
@@ -497,7 +498,7 @@ async fn reload(session: &mut Session, rrid: &str, kernel_hint: bool) -> Command
         Err(LoadStopped::Cancelled(e)) => Err(CommandError::Cancelled(format!(
             "regenerated {rrid}, but reloading it: {e}"
         ))),
-        Err(closed @ LoadStopped::Closed(_)) => Err(CommandError::Other(closed.to_string())),
+        Err(LoadStopped::Closed(rrid)) => Err(load_closed(session, rrid)),
         Err(LoadStopped::Busy(rrid)) => {
             session.display.println(&format!(
                 "regenerated {rrid}, but another call holds it, so the session keeps the copy \
@@ -964,6 +965,48 @@ mod tests {
                  TeReGen's document; nothing was loaded"
             )
         );
+    }
+
+    /// A reload the closing session refuses is the cancel's when a cancel
+    /// stopped the call, and a failure when only the session closed.
+    #[tokio::test]
+    async fn a_refused_reload_is_cancelled_only_after_a_cancel() {
+        let rrid = "SUSE:Maintenance:1:1";
+        for cancels in [true, false] {
+            let server = MockServer::start().await;
+            mount_success(&server, rrid).await;
+            crate::commands::testkit::teregen::mount_document(
+                &server,
+                rrid,
+                &crate::commands::testkit::teregen::document_json(rrid, "maintenance"),
+            )
+            .await;
+            crate::commands::testkit::teregen::mount_schema(&server).await;
+            let (mut session, _buf) = session_with_hosts(rrid, &["h1"], "ok");
+            let tmp = tempfile::tempdir().unwrap();
+            session.config = config_for(&server);
+            session.config.template_dir = tmp.path().to_path_buf();
+            let cancel = session.cancel_token();
+            session.set_load_publisher(std::sync::Arc::new(
+                crate::commands::testkit::TestPublisher {
+                    cancel: cancels.then_some(cancel),
+                    ..Default::default()
+                },
+            ));
+
+            let args = matches(&Regenerate, &["--discard-authored"]);
+            let err = Regenerate.call(&mut session, &args).await.unwrap_err();
+
+            let text = format!("the session closed while loading {rrid}");
+            assert!(
+                match &err {
+                    CommandError::Cancelled(m) => cancels && *m == text,
+                    CommandError::Other(m) => !cancels && *m == text,
+                    _ => false,
+                },
+                "{cancels}: {err:?}"
+            );
+        }
     }
 
     #[tokio::test]

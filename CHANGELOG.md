@@ -1916,6 +1916,23 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   like a host without history. It also counted towards the three hosts from
   which each is asked for 10 rows instead of 50; only enabled hosts count now
   (#1205). **MCP note:** no schema change.
+- A background job whose command returns success within the one-second grace
+  of `job_cancel` ends `done` with its output. It was recorded as
+  `cancelled` and `job_result` said only that, so the reply of a cancelled
+  `regenerate` or `request_review --watch` was lost, and so was that of an
+  `update` that finished in that second. A job that fails in it, rather than
+  stopping on the cancel, ends `failed` with its error; it was recorded as
+  `cancelled` too. So does one that panics, unless releasing its locks outlasts
+  that second. The reply of `job_cancel`, the audit record and the shutdown's
+  log line follow the job's end too, and a shutdown now waits, within its
+  `shutdown_timeout`, for a `job_cancel` under way, names its job and takes
+  over the release of its locks. The reply to a forced abort no longer gives
+  the length of the grace, which a shutdown cuts short.
+  **MCP note:** a job being cancelled now stays `running`, and keeps its
+  `max_active_jobs` slot, until it has stopped or is aborted, so `job_status`
+  and `job_result` never show a final state that changes later, and a second
+  `job_cancel` in that time answers `job <id> is already being cancelled`
+  (#1266).
 - When a host's SFTP subsystem dies or gets stuck while mtui reads the host's
   products on connect, the retry uses a new subsystem. The retries went back
   to the one that had just failed, so the host could be dropped although SSH

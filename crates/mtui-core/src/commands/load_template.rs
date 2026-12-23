@@ -244,7 +244,7 @@ impl LoadTemplate {
                 .map_err(|e| load_cancelled(&update, e))?
             {
                 if !session.reactivate(&key).await {
-                    return Err(CommandError::Other(LoadStopped::Closed(key).to_string()));
+                    return Err(load_closed(session, key));
                 }
                 note_minimal_report(session);
                 session.display.println(&format!(
@@ -304,7 +304,7 @@ impl LoadTemplate {
         let (loaded, reason) = outcome.map_err(|e| match e {
             LoadStopped::Cancelled(e) => load_cancelled(&update, e),
             LoadStopped::Busy(rrid) => CommandError::TemplateBusy(rrid),
-            closed @ LoadStopped::Closed(_) => CommandError::Other(closed.to_string()),
+            LoadStopped::Closed(rrid) => load_closed(session, rrid),
         })?;
         if loaded.is_empty() {
             return Err(CommandError::Other(match reason {
@@ -582,6 +582,17 @@ impl<T> Drop for AbortOnDrop<T> {
 /// The [`CommandError::Cancelled`] for a load stopped while waiting for TeReGen.
 fn load_cancelled(update: &UpdateID, e: LoadCancelled) -> CommandError {
     CommandError::Cancelled(format!("loading {update}: {e}"))
+}
+
+/// The error for a load of `rrid` the closing session refused: a stop where
+/// the cancel came with the close, as in a server's shutdown.
+pub(super) fn load_closed(session: &Session, rrid: String) -> CommandError {
+    let text = LoadStopped::Closed(rrid).to_string();
+    if session.cancel_requested() {
+        CommandError::Cancelled(text)
+    } else {
+        CommandError::Other(text)
+    }
 }
 
 #[cfg(test)]
@@ -1369,6 +1380,41 @@ mod tests {
         );
         assert!(canonical.adopt_template(rrid, entry));
         assert_eq!(canonical.templates.active_rrid(), Some(rrid));
+    }
+
+    /// A load the closing session refuses is the cancel's when a cancel stopped
+    /// the call, and a failure when only the session closed.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_refused_publish_is_cancelled_only_after_a_cancel() {
+        let _oscrc = NoOscrc::set();
+        let rrid = "SUSE:Maintenance:24993:275518";
+        for cancels in [true, false] {
+            let (mut session, _buf) = empty_session();
+            let tmp = tempfile::tempdir().unwrap();
+            session.config.template_dir = tmp.path().to_path_buf();
+            let _teregen = serving(&mut session, rrid, "maintenance").await;
+            let cancel = session.cancel_token();
+            session.set_load_publisher(std::sync::Arc::new(
+                crate::commands::testkit::TestPublisher {
+                    cancel: cancels.then_some(cancel),
+                    ..Default::default()
+                },
+            ));
+
+            let args = matches(&LoadTemplate, &["-k", rrid]);
+            let err = LoadTemplate.call(&mut session, &args).await.unwrap_err();
+
+            let text = format!("the session closed while loading {rrid}");
+            assert!(
+                match &err {
+                    CommandError::Cancelled(m) => cancels && *m == text,
+                    CommandError::Other(m) => !cancels && *m == text,
+                    _ => false,
+                },
+                "{cancels}: {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -2547,6 +2593,29 @@ mod tests {
 
             assert!(
                 matches!(&err, CommandError::Other(m) if m.contains("session closed")),
+                "{err:?}"
+            );
+        }
+
+        /// The same refusal once a cancel stopped the call is the cancel's.
+        #[tokio::test]
+        #[serial_test::serial(osc_config_env)]
+        async fn a_refused_activation_after_a_cancel_is_cancelled() {
+            let _oscrc = NoOscrc::set();
+            let (session, _buf, _teregen, _tmp, _before) = loaded_beside(true).await;
+            let (mut fork, _publisher) = fork_of(&session, false);
+            let cancel = tokio_util::sync::CancellationToken::new();
+            fork.set_cancel_token(cancel.clone());
+            fork.set_load_publisher(Arc::new(crate::commands::testkit::TestPublisher {
+                cancel: Some(cancel),
+                ..Default::default()
+            }));
+
+            let args = matches(&LoadTemplate, &["-k", RELOADED]);
+            let err = LoadTemplate.run(&mut fork, &args).await.unwrap_err();
+
+            assert!(
+                matches!(&err, CommandError::Cancelled(m) if m.contains("session closed")),
                 "{err:?}"
             );
         }

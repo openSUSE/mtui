@@ -231,7 +231,8 @@ panicking. It has `[mcp] shutdown_timeout` seconds (default 8) in all:
 
 - From its start every tool call is refused with `server shutting down; the
   call was not started`, no job starts and no new HTTP session opens.
-- Every running background job and every foreground call in flight gets
+- Every running background job, one a `job_cancel` is already stopping
+  included, and every foreground call in flight gets at most
   `min(1 s, shutdown_timeout / 4)` to stop at a checkpoint and is then aborted;
   a foreground call is cancelled as if its client had cancelled it, and answers
   as cancelled.
@@ -252,14 +253,17 @@ has sent `initialize` exits at once with that status: nothing is loaded yet.
 A shutdown a failed task started exits with status 1 once it is done.
 
 The shutdown logs at WARN, prefixed `shutdown:`, each job it interrupted (id,
-tool, templates, hosts, and whether it stopped at a checkpoint or was aborted
-mid-operation, when its command may still be running on the hosts), the calls
-it interrupted, each host's leftovers, discarded document edits, and every
-template or session it could not release in time, with how the locks it left
-are reaped: once their lease expires (`[lock] lease_age`, 15 minutes by
-default) a later session of the same user reaps them, and past `[lock]
-stale_age` / `pool_stale_age` where they are unleased (leasing off). Keep `shutdown_timeout` below the stop grace of whatever supervises
-the server: podman and docker send `SIGKILL` 10 seconds after `SIGTERM`.
+tool, templates, hosts, and whether it finished, failed, panicked, stopped at a
+checkpoint or was aborted mid-operation, when its command may still be running
+on the hosts), each job a `job_cancel` was already stopping or releasing the
+locks of (id, tool and the state it ended in), each job refused before it
+started (id and tool), the calls it interrupted, each host's leftovers,
+discarded document edits, and every template or session it could not release in
+time, with how the locks it left are reaped: once their lease expires (`[lock]
+lease_age`, 15 minutes by default) a later session of the same user reaps them,
+and past `[lock] stale_age` / `pool_stale_age` where they are unleased (leasing
+off). Keep `shutdown_timeout` below the stop grace of whatever supervises the
+server: podman and docker send `SIGKILL` 10 seconds after `SIGTERM`.
 
 ## Session handles
 
@@ -478,7 +482,8 @@ wait for every running call on the session to end.
   connect; a call on it waits for the load to end. A second load of the same
   template waits for the first and then handles it as a reload. If the
   session begins to close while the load runs, the load fails with `the
-  session closed while loading <RRID>`: before the template joins the
+  session closed while loading <RRID>`, as cancelled where a cancel or the
+  server's shutdown stopped it: before the template joins the
   session it connects no host, and after that it releases the pool claims
   and disconnects the hosts it attached.
 - `load_template` of a loaded template without `reload`, `force_continue`,
@@ -3295,7 +3300,16 @@ Four job-control tools manage them:
   return success, so their job ends `done`, not `cancelled`, with the reply text
   saying what was and was not finished. That covers `regenerate`'s wait only: a
   cancel while it reloads the finished report ends the job `cancelled`, as does a
-  cancel while `load_template` waits for TeReGen.
+  cancel while `load_template` waits for TeReGen. Any other command that returns
+  success within one second of the cancel also ends `done` with its output, and
+  the reply says `job <id> ended done, not cancelled`. A command that really
+  fails in that second, rather than stopping on the cancel, ends `failed` with
+  its error in `job_result`, also when the cancel kept it from its remaining
+  templates; so does one that panics, unless releasing its locks outlasts that
+  second. The reply then says `job <id> ended failed, not cancelled`. The job stays
+  `running`, and counts against `max_active_jobs`, until it has stopped or is
+  aborted; a second `job_cancel` in that time answers `job <id> is already
+  being cancelled`.
 
 `wait_seconds` (0-120, default 0) turns a poll loop into one held request:
 `job_status` and `job_result` park until the job is terminal or the budget
@@ -3463,7 +3477,10 @@ A backgrounded call therefore writes three records: the `intent`, a `dispatch`
 record naming the started `job_ids`, and a `terminal` record when the job reaches
 `done` / `failed` / `cancelled`, joinable by job id. A job the server's shutdown
 stopped is `cancelled` with outcome `interrupted` — the only record kind with
-that outcome — exported over OTLP at ERROR. The terminal record carries no
+that outcome — exported over OTLP at ERROR; one that finished before it was
+stopped is `done` with outcome `ok`, one that failed before it is `failed` with
+outcome `error`, and one a `job_cancel` was already stopping
+keeps that cancel's record. The terminal record carries no
 arguments and no `intent` — it joins its dispatch by `job_id`, which also
 matters because a `terminal` record's `seq` is not ordered against the calls
 around it in either direction: neither against its own `dispatch` record, since

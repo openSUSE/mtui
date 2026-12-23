@@ -628,9 +628,9 @@ async fn job_status_wait_zero_never_parks() {
     await_terminal(&sess, &job_id).await;
 }
 
-/// The cancel claim is the second terminal-transition site, and it must fire the
-/// latch too: a force-aborted worker never reaches its own terminal write, so a
-/// waiter that only watched that site would hang out its whole budget.
+/// A forced abort settles the job itself and must fire the latch too: the
+/// aborted worker never reaches its own terminal write, so a waiter that only
+/// watched that site would hang out its whole budget.
 #[tokio::test]
 async fn job_cancel_wakes_a_status_waiter() {
     let sess = session();
@@ -644,7 +644,7 @@ async fn job_cancel_wakes_a_status_waiter() {
 
     let view = tokio::time::timeout(Duration::from_secs(10), waiter)
         .await
-        .expect("the cancel claim must wake the waiter")
+        .expect("the forced abort must wake the waiter")
         .expect("waiter task did not panic")
         .expect("job exists");
     assert_eq!(view.state, JobState::Cancelled);

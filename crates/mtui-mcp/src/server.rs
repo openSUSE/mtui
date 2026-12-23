@@ -2627,6 +2627,84 @@ mod tests {
         );
     }
 
+    /// A cancel that waits for its job's template lock before the release
+    /// records that wait. Kills: a cancel task without the call's `Caller`.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_cancel_queued_behind_a_held_template_records_its_wait() {
+        let session = McpSession::new(test_config());
+        seed_audit_host(&session, MockConnection::new(AUDIT_HOST)).await;
+        let registry = registry_with(Probe::timed(
+            "slow_probe",
+            std::time::Duration::from_secs(1),
+        ));
+        let server = McpServer::new(Arc::clone(&registry), session.clone());
+        let held = session.scoped_lock(Some(AUDIT_RRID)).await;
+        let ids = session
+            .start_jobs(registry, "slow_probe", Vec::new())
+            .await
+            .expect("start_jobs succeeds");
+        until_waiting_template(&session).await;
+
+        let call = Caller::tool("job_cancel").scope(audited_call(
+            &server,
+            "job_cancel",
+            json!({"job_id": ids[0]}),
+        ));
+        let lander = async {
+            let waiting = |rows: &Value| {
+                rows.as_array().is_some_and(|rows| {
+                    rows.iter()
+                        .any(|r| r["tool"] == "job_cancel" && r["state"] == "waiting_template")
+                })
+            };
+            for _ in 0..5000 {
+                if waiting(&session.lock_view()) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            tokio::time::advance(std::time::Duration::from_millis(1500)).await;
+            drop(held);
+        };
+        let (response, ()) = tokio::join!(call, lander);
+        response.expect("answered");
+
+        let waited = queued_of(&session, "", "job_cancel");
+        assert_eq!(waited.len(), 1, "{waited:?}");
+        // The lander polls each millisecond, so it may see the wait 1 ms late.
+        let waited = waited[0].as_u64().expect("a number");
+        assert!((1500..=1502).contains(&waited), "{waited}");
+    }
+
+    /// A panic in a cancel is answered and recorded as any call's. Kills: a
+    /// panic lost with the task the cancel runs on.
+    #[tokio::test]
+    async fn a_job_cancel_that_panics_is_reported_as_a_panic() {
+        let (server, session, _dir, path) = audited_server();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let registry = registry_with(Probe::stubborn("stubborn_probe", started_tx));
+        let job_id = session
+            .start_job(registry, "stubborn_probe", Vec::new())
+            .expect("job starts");
+        started_rx.await.expect("probe parks its worker");
+        crate::panic_guard::arm_task_trip(crate::session::STOP_TASK);
+
+        let response = audited_call(&server, "job_cancel", json!({"job_id": job_id}))
+            .await
+            .expect("a panicked call is answered");
+
+        assert_eq!(complete_result(&response).is_error, Some(true));
+        let text = response_text(&response);
+        assert!(
+            text.starts_with("internal error: `job_cancel` panicked at crates/mtui-mcp/src/")
+                && text.contains("Check the hosts with `list_locks`"),
+            "{text}"
+        );
+        assert!(!text.contains(PANIC_MARKER), "{text}");
+        let records = audit_records(&path);
+        assert_eq!(only_event(&records, "call")["outcome"], json!("panic"));
+    }
+
     /// A background job whose template scope does not resolve is refused
     /// before any job is minted; an explicit `all_templates` fan-out is not.
     /// Kills a refusal after minting, one that skips the ambiguous case, and
