@@ -64,8 +64,8 @@ Fine-tune with `[mcp] tools_allow` (add specific tools on top of the profile) an
 in [Configuration](configuration.md) for these and the resource caps
 (`max_output_bytes`, `max_active_jobs`, session budget, …).
 
-Agent clients should prefer **`core`**: the full surface (81 tools) is sent on
-every request, while `core` (48 tools) covers the everyday flow — load →
+Agent clients should prefer **`core`**: the full surface (90 tools) is sent on
+every request, while `core` (56 tools) covers the everyday flow — load →
 inspect → run/install → fill the report → approve/reject — without the host
 bookkeeping and server-tuning tail. If a workflow never lists the queue or
 polls openQA, deny those on top:
@@ -400,8 +400,8 @@ Every command that acts on a loaded template carries the shared `-T/--template`
 and `--all-templates` flags, so its synthesised tool exposes two optional
 parameters. The session-level tools — `load_template`, `unload`,
 `list_templates`, `list_refhosts`, `updates`, `review_state`, `config_show`,
-`whoami`, `set_log_level` — expose neither, and `regenerate` exposes only
-`template`:
+`whoami`, `set_log_level` — expose neither, and `regenerate` and
+`report_artifact_put` expose only `template`:
 
 - **`template="<RRID>"`** — scope this one call to a single loaded template (the
   analogue of the REPL `-T` flag). An unknown RRID returns a clean error.
@@ -417,15 +417,15 @@ ignored with a server-log warning in 26.4).
 
 Omitting both parameters resolves per command: a read/annotate tool
 (`list_*` other than the session-level ones above, `show_*`, `openqa_*`,
-`checkers`, `checkout`, `export`, `set_workflow`, `comment`, `analyze_diff`,
-`package_diff`, `reload_openqa`, `reload_products`, `set_host_state`,
+`check_hosts`, `checkers`, `checkout`, `coverage`, `report_check`, `export`,
+`set_workflow`, `comment`, `analyze_diff`, `package_diff`, `reload_openqa`, `reload_products`, `set_host_state`,
 `set_timeout`) fans out across every loaded template, prefixing each template's
 output with an `=== <RRID> ===` banner. A host-mutating or remote-write tool
 (`update`, `prepare`, `downgrade`, `install`, `uninstall`, `set_repo`, `run`,
 `reboot`, `lock`, `unlock`, `add_host`, `remove_host`, `approve`, `reject`,
-`assign`, `unassign`, `request_review`, `commit`, `regenerate` without an
-`rrid`, plus the hand-written `get`/`put` transfer tools) **never implicitly
-fans out**: with several templates loaded and neither parameter set, the call
+`assign`, `unassign`, `request_review`, `commit`, `report_artifact_put`,
+`regenerate` without an `rrid`, plus the hand-written `get`/`put` transfer
+tools) **never implicitly fans out**: with several templates loaded and neither parameter set, the call
 is refused rather than guessed at — the error names the loaded RRIDs and the
 `template=` escape hatch, and `all_templates=true` for a call that accepts it
 (not `regenerate`, `report_artifact_put`, `get` or `put`, nor a call with an
@@ -1352,7 +1352,7 @@ and nothing is written there.
   output the first line is the overall verdict, so it survives truncation;
   `--json` is one document (`summary`, the `checks` it ran, and `unchecked`,
   kept for JSON compatibility and always empty), and a truncated JSON
-  reply is not valid JSON — raise `mcp_max_output_bytes` or narrow with
+  reply is not valid JSON — raise `[mcp] max_output_bytes` or narrow with
   `hosts`. With `json` the tool never fans out: it covers the `template`
   named, or the only template loaded; with several loaded and no `template`
   it is refused as ambiguous rather than reporting on one the client cannot
@@ -2286,7 +2286,8 @@ and nothing is written there.
 Sixteen hand-written tools work on the loaded report as a **document**: eleven
 read and edit it as named sections and issues rather than lines of text, two
 list and read its files, and three write, read and back-fill its
-`statistics`. Each accepts an optional **`template="<RRID>"`** selecting which loaded template to
+`statistics`. Each but `report_statistics_sync`, which covers every loaded
+template, accepts an optional **`template="<RRID>"`** selecting which one to
 act on; with more than one template loaded an unscoped call is refused before
 it takes a template lock — the same "one template, or refuse" rule described
 under [Multiple templates: scoping and
@@ -3145,7 +3146,8 @@ Four hand-written read-only tools read TeReGen's published copy of a report,
 and its SVN mirror state, by **`rrid`**, with nothing loaded (`published_status`
 also defaults to the active template's): a status table over several updates, a
 second tester reviewing a colleague's report, a look before picking an update
-up. They never touch the loaded templates, the active template or a host, and
+up. They are not in the `core` profile; `[mcp] tools_allow` adds them. They
+never touch the loaded templates, the active template or a host, and
 send only anonymous `GET` requests to `[url] teregen_api_v2`. An `rrid` is
 refused before any request unless it parses and its maintenance component is
 letters, digits, `.`, `_` and `-` only; a short spelling (`S:M:…`) reads the
