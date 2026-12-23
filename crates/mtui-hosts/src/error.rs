@@ -195,11 +195,16 @@ pub enum HostError {
     /// not be written.
     ///
     /// Raised by [`HostsGroup::update_lock`](crate::HostsGroup) *after* it has
-    /// released the locks it did take, so a workflow aborts before running
-    /// against a fleet it does not fully own. One [`LockRefusal`] per host, in
-    /// the order of their rendered lines.
-    #[error("Hosts locked: {}", join_lock_refusals(.0))]
-    HostsLocked(Vec<LockRefusal>),
+    /// tried to release the locks it did take, so a workflow aborts before
+    /// running against a fleet it does not fully own.
+    #[error("Hosts locked: {}{}", join_lock_refusals(.refused), unreleased_clause(.unreleased))]
+    HostsLocked {
+        /// One [`LockRefusal`] per host, in the order of their rendered lines.
+        refused: Vec<LockRefusal>,
+        /// `(host, reason)` for each host left holding this call's lock because
+        /// the release failed, in host order.
+        unreleased: Vec<(String, String)>,
+    },
 
     /// No installer "doer" is defined for the given product release.
     ///
@@ -335,6 +340,22 @@ fn join_lock_refusals(refusals: &[LockRefusal]) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+/// The clause naming the hosts whose lock did not release, empty for none.
+fn unreleased_clause(unreleased: &[(String, String)]) -> String {
+    if unreleased.is_empty() {
+        return String::new();
+    }
+    let hosts: Vec<String> = unreleased
+        .iter()
+        .map(|(host, reason)| format!("{host}: {reason}"))
+        .collect();
+    format!(
+        "; the operation lock did not release on {} (check with `list_locks` and retry `unlock` \
+         once the host is reachable)",
+        hosts.join("; ")
+    )
 }
 
 /// Why an upload was refused (see [`HostError::UploadRefused`]).

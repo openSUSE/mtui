@@ -1735,6 +1735,31 @@ impl<C: Clock> TargetLock<C> {
         Ok(())
     }
 
+    /// After an unmarked [`lock`](Self::lock) that failed on the wire: whether
+    /// this instance holds the lock after all, recording a line it landed so
+    /// that [`unlock`](Self::unlock) reaches it.
+    ///
+    /// # Errors
+    /// [`HostError::InvalidLockFile`] when the file is there without a valid
+    /// line, or an SFTP error from the read.
+    pub(crate) async fn adopt_landed(&mut self) -> Result<bool> {
+        if self.holds() {
+            return Ok(true);
+        }
+        if !self.is_locked().await? {
+            return Ok(false);
+        }
+        if self.invalid {
+            return Err(self.invalid_error().await?);
+        }
+        // The failed acquire wrote no comment, so a marked line is a sibling's.
+        let landed = self.owned_here()? && self.lock.comment_text().is_empty();
+        if landed {
+            self.mark_held(String::new());
+        }
+        Ok(landed)
+    }
+
     /// Whether the currently-loaded lock is ours under this lock's
     /// [`Ownership`].
     ///
@@ -2716,6 +2741,30 @@ mod tests {
                 .iter()
                 .all(|op| !matches!(op, crate::connection::MockSftpOp::Remove(_)))
         );
+    }
+
+    #[tokio::test]
+    async fn adopt_landed_takes_neither_a_free_host_nor_a_foreign_line() {
+        let foreign = MockConnection::new("h1")
+            .with_file(TARGET_LOCK_PATH, b"1700000000:otheruser:99999".to_vec());
+        for conn in [MockConnection::new("h1"), foreign] {
+            let mut lock = tl(conn, FakeClock::new(now()));
+            assert!(!lock.adopt_landed().await.unwrap());
+            assert!(!lock.holds());
+        }
+    }
+
+    #[tokio::test]
+    async fn adopt_landed_leaves_a_siblings_unmarked_lock() {
+        let conn = MockConnection::new("h1");
+        let holders = OpLockHolders::default();
+        let mut a = tl_shared(conn.clone(), FakeClock::new(now()), &holders);
+        let mut b = tl_shared(conn, FakeClock::new(now()), &holders);
+        a.lock("").await.unwrap();
+
+        assert!(!b.adopt_landed().await.unwrap());
+        assert!(!b.holds());
+        assert!(a.holds() && a.sibling_label().is_none());
     }
 
     #[tokio::test]

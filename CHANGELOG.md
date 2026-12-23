@@ -1646,6 +1646,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- `update`, `prepare`, `downgrade`, `install`, `uninstall` and `set_repo` name
+  each host whose operation lock did not release when they give up because
+  another host could not be locked: ``Hosts locked: h2: held by alice since …;
+  the operation lock did not release on h1: <reason> (check with `list_locks`
+  and retry `unlock` once the host is reachable)``. The reply named only the
+  host that could not be locked, while the lock left on the other one could
+  keep other testers off it. A lock file that a failed attempt left empty on
+  the refused host itself is named too, with how to remove it (#1271).
+- The same commands no longer remove a commented lock (`lock -c`) that another
+  template or session of the same mtui process holds on a host they refuse for
+  it. That happened where mtui did not recognise the holder, for example a host
+  attached under two names (#1271).
 - The MCP audit record no longer keeps the password in, for example,
   `<ESC>[31mhttps://a\x@<ESC>[?/user:password@host/p`, where a colour code or
   an invisible character stands right before a URL or in its scheme, and a

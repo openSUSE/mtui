@@ -576,6 +576,18 @@ impl Target {
         self.lock.as_ref().is_some_and(TargetLock::holds)
     }
 
+    /// [`TargetLock::adopt_landed`] on the operation lock; `false` when not
+    /// connected.
+    ///
+    /// # Errors
+    /// As [`TargetLock::adopt_landed`].
+    pub(crate) async fn adopt_landed_lock(&mut self) -> Result<bool> {
+        match self.lock.as_mut() {
+            Some(lock) => lock.adopt_landed().await,
+            None => Ok(false),
+        }
+    }
+
     /// Joins the registry through which the process's targets see each other's
     /// operation locks; the session pushes one down onto every target.
     pub fn set_op_lock_holders(&mut self, holders: OpLockHolders) {

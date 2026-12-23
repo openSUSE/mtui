@@ -246,6 +246,8 @@ pub struct MockConnection {
     exclusive_write_errors: HashSet<PathBuf>,
     /// See [`with_exclusive_write_timeout`](Self::with_exclusive_write_timeout).
     exclusive_write_timeouts: HashSet<PathBuf>,
+    /// See [`with_exclusive_write_left_empty`](Self::with_exclusive_write_left_empty).
+    exclusive_writes_left_empty: HashSet<PathBuf>,
     /// See [`with_sftp_append_error`](Self::with_sftp_append_error).
     sftp_append_errors: HashSet<PathBuf>,
     /// See [`with_sftp_put_failure`](Self::with_sftp_put_failure).
@@ -336,6 +338,7 @@ impl MockConnection {
             boot_id_counter: None,
             exclusive_write_errors: HashSet::new(),
             exclusive_write_timeouts: HashSet::new(),
+            exclusive_writes_left_empty: HashSet::new(),
             sftp_append_errors: HashSet::new(),
             fail_sftp_put: None,
             upload_failed: None,
@@ -413,6 +416,15 @@ impl MockConnection {
     #[must_use]
     pub fn with_exclusive_write_timeout(mut self, path: impl Into<PathBuf>) -> Self {
         self.exclusive_write_timeouts.insert(path.into());
+        self
+    }
+
+    /// Scripts an *exclusive* [`sftp_write`](Connection::sftp_write) to a free
+    /// `path` to create the file and then fail with [`HostError::Sftp`] before
+    /// any byte is written.
+    #[must_use]
+    pub fn with_exclusive_write_left_empty(mut self, path: impl Into<PathBuf>) -> Self {
+        self.exclusive_writes_left_empty.insert(path.into());
         self
     }
 
@@ -1657,6 +1669,13 @@ impl Connection for MockConnection {
             return Err(HostError::AlreadyExists {
                 host: self.hostname.clone(),
                 path: path.display().to_string(),
+            });
+        }
+        if exclusive && self.exclusive_writes_left_empty.contains(path) {
+            files.insert(path.to_path_buf(), Vec::new());
+            return Err(HostError::Sftp {
+                host: self.hostname.clone(),
+                reason: format!("scripted write failure: {}", path.display()),
             });
         }
         files.insert(path.to_path_buf(), data.to_vec());

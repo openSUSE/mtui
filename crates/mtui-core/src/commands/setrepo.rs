@@ -652,6 +652,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn set_repo_names_a_lock_its_rollback_did_not_release() {
+        let stranded = MockConnection::new("h1").failing_sftp_remove();
+        let foreign = MockConnection::new("h2")
+            .with_file(TARGET_LOCK_PATH, b"1700000000:alice:4242:busy".to_vec());
+        let (mut session, _buf) = session_with_targets_and_set_repo(
+            "SUSE:Maintenance:1:1",
+            vec![
+                Target::with_connection("h1", TargetState::Enabled, Box::new(stranded)),
+                Target::with_connection("h2", TargetState::Enabled, Box::new(foreign)),
+            ],
+        );
+        let args = matches(&SetRepo, &["-A"]);
+
+        let err = SetRepo.call(&mut session, &args).await.unwrap_err();
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("h2: held by alice")
+                && msg.contains("the operation lock did not release on h1: "),
+            "{msg}"
+        );
+    }
+
+    #[tokio::test]
     async fn set_repo_releases_the_lock_when_the_repo_fails() {
         // The repo fan-out fails, so the command errors — but the lock taken
         // for it must not be stranded.

@@ -178,7 +178,7 @@ pub trait OperationGroup: Send {
     fn plans(&mut self, role: &str) -> Result<Vec<HostPlan>, HostError>;
 
     /// Acquires the shared operation lock across the group. On failure (a host is
-    /// locked by another owner) the group has already released the locks it took.
+    /// locked by another owner) the group has already tried to release the locks it took.
     ///
     /// # Errors
     ///
@@ -426,7 +426,7 @@ impl Operation {
 
         let (commands, reboot, mut plans) = self.collect(plans);
 
-        // `update_lock` releases whatever it took on failure, so a failure here skips the
+        // `update_lock` rolls back whatever it took on failure, so a failure here skips the
         // unlock section.
         group.update_lock().await?;
 
@@ -822,10 +822,13 @@ mod tests {
         async fn update_lock(&mut self) -> Result<(), HostError> {
             self.events.lock().unwrap().push(Event::UpdateLock);
             if self.fail_update_lock {
-                return Err(HostError::HostsLocked(vec![crate::LockRefusal {
-                    host: "h1".to_owned(),
-                    reason: "held by alice".to_owned(),
-                }]));
+                return Err(HostError::HostsLocked {
+                    unreleased: Vec::new(),
+                    refused: vec![crate::LockRefusal {
+                        host: "h1".to_owned(),
+                        reason: "held by alice".to_owned(),
+                    }],
+                });
             }
             Ok(())
         }
@@ -1095,7 +1098,7 @@ mod tests {
             .run(&mut group)
             .await
             .expect_err("a foreign-held lock is reported, not swallowed");
-        assert!(matches!(err, HostError::HostsLocked(_)), "{err:?}");
+        assert!(matches!(err, HostError::HostsLocked { .. }), "{err:?}");
 
         // update_lock was attempted, but no run / check / reboot / unlock
         // followed: the failing lock self-cleaned and aborted the operation.

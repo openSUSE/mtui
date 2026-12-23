@@ -79,7 +79,8 @@ Yes, but the locks are **advisory and fail-fast by default**. Every mtui on the
 fleet writes the same `timestamp:user:pid[:comment]` layout, so sessions see one
 another's claims — a pool draw skips a host whose pool claim or live
 operation lock someone else holds (another mtui process of yours included), and
-an install/update aborts with "Hosts locked" rather than waiting. Raise
+an install/update aborts with "Hosts locked" rather than waiting. That message
+also names each host whose lock was taken first and then did not release. Raise
 `[lock] wait` (default `0`) to poll for a busy host during pool arbitration;
 `install`/`update` still refuse at once on a host someone else already holds.
 Naming a held host explicitly (`add_host -t`) is refused with the holder's
