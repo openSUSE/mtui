@@ -17,11 +17,17 @@ const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","param
 fn initialize_answers_while_the_collector_hangs() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind collector stand-in");
     let port = listener.local_addr().expect("local addr").port();
-    // Accept and hold every connection open without replying.
+    // The first event: the reply, or none if the server first gave up on a
+    // connection that is held open without a reply.
+    let (tx, rx) = mpsc::channel();
+    let gave_up = tx.clone();
     std::thread::spawn(move || {
-        let mut held = Vec::new();
-        for stream in listener.incoming().flatten() {
-            held.push(stream);
+        for mut stream in listener.incoming().flatten() {
+            let gave_up = gave_up.clone();
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut stream, &mut std::io::sink());
+                let _ = gave_up.send(None);
+            });
         }
     });
 
@@ -51,19 +57,21 @@ fn initialize_answers_while_the_collector_hangs() {
     writeln!(stdin, "{INITIALIZE}").expect("write initialize");
     stdin.flush().expect("flush initialize");
 
-    let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut line = String::new();
         let _ = BufReader::new(stdout).read_line(&mut line);
-        let _ = tx.send(line);
+        let _ = tx.send(Some(line));
     });
-    let reply = rx.recv_timeout(Duration::from_secs(5));
+    // Only guards a hang.
+    let first = rx.recv_timeout(Duration::from_secs(60));
 
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&home);
 
-    let line = reply.expect("initialize must be answered within 5 s of a hanging collector");
+    let line = first
+        .expect("initialize must be answered")
+        .expect("initialize must be answered before the server closes its collector connection");
     assert!(
         line.contains(r#""id":1"#) && line.contains("serverInfo"),
         "unexpected initialize reply: {line:?}"
