@@ -61,7 +61,8 @@ pub trait Connection: Send + Sync {
     /// A redial by any handle serves them all. [`close`](Self::close) on the
     /// clone only releases that handle; the original ends the transport. After
     /// the original's [`fire_and_forget`](Self::fire_and_forget) the clones fail
-    /// their redials until the original has redialled itself.
+    /// their redials until the original starts its own or a connect timeout has
+    /// passed; while it redials they wait for the outcome.
     fn clone_box(&self) -> Box<dyn Connection>;
 
     /// Clones this connection into a handle with a transport of its own, dialled
