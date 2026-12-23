@@ -82,7 +82,8 @@ install -Dm644 dist/man/mtui-mcp.1 /usr/share/man/man1/mtui-mcp.1
 
 ## Runtime dependencies
 
-mtui needs no external programs beyond its own binaries.
+mtui needs no external programs beyond its own binaries. The one optional tool is
+an editor: `edit FILENAME` runs `$EDITOR` (default `vim`).
 
 The QAM review workflow (`assign`/`unassign`/`approve`/`reject`/`comment`) talks
 to the OBS/IBS API **natively** — no `osc` subprocess. It reads credentials from

@@ -60,8 +60,8 @@ record what you learn as a statement about the constraint, not as a citation.
   prefer a typed `Result` over silent `None`-swallowing.
 - **Performance:** async I/O (`tokio`), true parallel host fan-out; fast startup;
   single binary.
-- **Distribution:** one static `mtui` + one `mtui-mcp`, no runtime deps beyond a
-  couple of subprocesses; shell completions and man pages are generated.
+- **Distribution:** one static `mtui` + one `mtui-mcp`, no runtime deps beyond the
+  editor `edit FILENAME` starts; shell completions and man pages are generated.
 - **Maintainability:** a Cargo workspace with clear crate boundaries and a single
   composition root, so hosts/datasources/testreport stay decoupled.
 
@@ -442,10 +442,10 @@ The `tests/` fixtures are the authority for these formats; treat them as golden.
 5. Update the command reference docs (prefer generating from the registry).
 
 ## Runtime dependencies (subprocess, not crates)
-None. The QAM review workflow (`assign`/`unassign`/`approve`/`reject`/`comment`)
-talks to the OBS/IBS API natively, never through an `osc`/`osc-plugin-qam`
-subprocess (see the native OBS backend and `[obs]` config), reading credentials
-from `oscrc`.
+Only `edit FILENAME` starts a subprocess: `$EDITOR` (default `vim`). The QAM
+review workflow (`assign`/`unassign`/`approve`/`reject`/`comment`) talks to the
+OBS/IBS API natively, never through an `osc`/`osc-plugin-qam` subprocess (see the
+native OBS backend and `[obs]` config), reading credentials from `oscrc`.
 
 ## Further reading
 - `docs/src/architecture.md` — architecture map (crate layout, trait injection,
