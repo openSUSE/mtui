@@ -2,8 +2,10 @@
 
 ## Supported versions
 
-Only the current `main` branch receives security fixes. There are no
-maintained release branches.
+`main` is the development branch. The stable release is the latest `X.Y.x`
+branch, which releases are cut from (see the
+[release model](docs/src/installation.md#release-model)). Security fixes go to
+both; older release branches are not maintained.
 
 ## Reporting a vulnerability
 
