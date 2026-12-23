@@ -184,30 +184,12 @@ Note `:ro` does not restrict what the container can do with the agent: anything
 reaching the socket can use every loaded key, so forward an agent holding only
 the keys mtui needs.
 
-`$HOME` is `/home/mtui`, and the default `template_dir` (`.`) and the history
-file resolve under it, so back it with a writable volume — that same volume
-makes the container read-only-rootfs friendly:
+Run the container as an MCP server (`mtui-mcp`); run the interactive `mtui` REPL
+on the host, not in the container.
 
-```sh
-# REPL (needs a TTY for `shell`/`edit`).
-podman run -it --rm \
-  -v mtui-home:/home/mtui \
-  -v "$HOME/.cache/mtui-container/oscrc:/home/mtui/.oscrc:ro,z" \
-  -v "$HOME/.cache/mtui-container/ssh:/home/mtui/.ssh:z" \
-  -v "$HOME/.cache/mtui-container/mtui.toml:/home/mtui/.config/mtui/mtui.toml:ro,z" \
-  ghcr.io/opensuse/mtui:latest mtui
-```
-
-With `--read-only`, add only the `mtui-home` volume (writable) and keep the
-credential mounts as above:
-
-```sh
-podman run -it --rm --read-only \
-  -v mtui-home:/home/mtui \
-  -v "$HOME/.cache/mtui-container/oscrc:/home/mtui/.oscrc:ro,z" \
-  -v "$HOME/.cache/mtui-container/ssh:/home/mtui/.ssh:z" \
-  ghcr.io/opensuse/mtui:latest mtui
-```
+`$HOME` is `/home/mtui`, and the default `template_dir` (`.`) resolves under it,
+so back it with a writable volume — that same volume makes the container
+read-only-rootfs friendly (add `--read-only`).
 
 Serve the MCP tools over HTTP (one process, many isolated clients):
 
@@ -216,6 +198,7 @@ podman run -d --name mtui-mcp -p 127.0.0.1:8000:8000 \
   -v mtui-home:/home/mtui \
   -v "$HOME/.cache/mtui-container/oscrc:/home/mtui/.oscrc:ro,z" \
   -v "$HOME/.cache/mtui-container/ssh:/home/mtui/.ssh:z" \
+  -v "$HOME/.cache/mtui-container/mtui.toml:/home/mtui/.config/mtui/mtui.toml:ro,z" \
   ghcr.io/opensuse/mtui:latest \
   mtui-mcp --transport http --host 0.0.0.0 --port 8000
 ```
