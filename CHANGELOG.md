@@ -1736,6 +1736,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   failed` lines are unchanged. MCP: the tool name in the
   `audit log: outcome record lost` warning is cleaned and masked the same way,
   and one cut at 1,024 characters now ends in `…[truncated]` (#1227).
+- `downgrade`, and `update`'s automatic rollback, judge the removal of the
+  update's repositories on a read-write host by the removal itself, not by the
+  `zypper ref` that follows it. A failed refresh, such as one an unrelated
+  broken repository causes, no longer fails a host whose rollback worked: it
+  is a warning, and the host gets its `downgrade` history row and no longer
+  counts as carrying the update. On any host, a refresh that exits 0 but
+  writes to stderr, as `transactional-update` can, no longer fails the
+  downgrade either. A failed removal that a working refresh hid now fails the
+  host by name (`removing repo <url> failed; no downgrade was run`), and
+  nothing is downgraded there, as the repository left behind could offer the
+  update's own version (#1265).
 - A URL from a document or a server is no longer shown with a host it does
   not have where a terminal escape sequence holds the `/`, `?`, `#` or `\`
   that ends its authority: `https://go<ESC>]/<BEL>od.example/p` was shown as

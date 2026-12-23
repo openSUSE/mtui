@@ -2081,20 +2081,25 @@ impl ResetOutcome {
     }
 }
 
-/// The transactional members of `hosts` whose last repository step failed.
-/// Such a step may have left a staged snapshot from before as the default.
-fn transactional_repo_failures(
-    targets: &HostsGroup,
-    hosts: &BTreeSet<String>,
-) -> BTreeMap<String, RepoFailure> {
+/// The members of `hosts` whose last repository step failed, each with its
+/// recorded failure.
+fn repo_failures(targets: &HostsGroup, hosts: &BTreeSet<String>) -> BTreeMap<String, RepoFailure> {
     targets
         .targets()
-        .filter(|t| t.transactional() && hosts.contains(t.hostname()))
+        .filter(|t| hosts.contains(t.hostname()))
         .filter_map(|t| match t.last_repo() {
             Some(Err(err)) => Some((t.hostname().to_owned(), err.clone())),
             _ => None,
         })
         .collect()
+}
+
+/// Whether `host` is a transactional member of `targets`. A failed repository
+/// step there may have left a staged snapshot from before as the default.
+fn is_transactional(targets: &HostsGroup, host: &str) -> bool {
+    targets
+        .get(host)
+        .is_some_and(mtui_hosts::Target::transactional)
 }
 
 /// Runs [`TRANSACTIONAL_ROLLBACK`] on `hosts`, so the booted snapshot is the
@@ -2129,6 +2134,9 @@ async fn reset_default_snapshot<'a>(
 /// For the `update` rollback, which reaches only the hosts the patch was
 /// dispatched to: any other host has nothing to undo, and its contended lock or
 /// dead probe would fail the rollback of the peers that need it.
+///
+/// A read-write host is downgraded past a failed refresh, with a degradation,
+/// but not past a failed removal: its probe could offer the update's own version.
 ///
 /// A transactional host whose repository step failed is not downgraded but
 /// gets [`TRANSACTIONAL_ROLLBACK`], so nothing staged stays the default
@@ -2211,30 +2219,41 @@ async fn downgrade_body(
         .fanout_set_repo(RepoOp::Remove, report, Some(hosts))
         .await;
 
-    // Per-host failures are aggregated at the end. A failed `rr` can mask a
-    // failed refresh, so any repo failure counts: the downgrade would chain on
-    // whatever snapshot is still the default.
-    let repo_failed = transactional_repo_failures(targets, hosts);
-    let mut failures: Vec<UpdateError> =
-        host_command_failures(targets, "failed to remove issue repo")
-            .into_iter()
-            .filter(|e| {
-                e.host
-                    .as_ref()
-                    .is_some_and(|h| hosts.contains(h) && !repo_failed.contains_key(h))
-            })
-            .collect();
-    let reset = reset_default_snapshot(targets, repo_failed.keys()).await;
+    // Per-host failures are aggregated at the end.
+    let mut failures: Vec<UpdateError> = Vec::new();
+    // A failed `rr` can mask a failed refresh, so on a transactional host any
+    // repo failure counts: the downgrade would chain on whatever snapshot is
+    // still the default.
+    let (stale, repo_failed): (BTreeMap<_, _>, BTreeMap<_, _>) = repo_failures(targets, hosts)
+        .into_iter()
+        .partition(|(host, err)| {
+            matches!(err, RepoFailure::Refresh { .. }) && !is_transactional(targets, host)
+        });
+    for host in stale.keys() {
+        let what = format!(
+            "repository refresh failed on {host} after the test update repository removal; \
+             its metadata may be stale"
+        );
+        warn!("{what}");
+        diagnostics.push(Diagnostic::degradation(what));
+    }
+    let staged: Vec<String> = repo_failed
+        .keys()
+        .filter(|h| is_transactional(targets, h))
+        .cloned()
+        .collect();
+    let reset = reset_default_snapshot(targets, &staged).await;
     // Left out, but possibly back at the pre-patch state; the verdict decides.
     let mut candidates: BTreeSet<String> = BTreeSet::new();
     let mut repo_errors: Vec<UpdateError> = Vec::new();
     for (host, err) in &repo_failed {
-        let outcome = reset[host];
-        let what = format!("{err}; no downgrade was run{}", outcome.clause());
+        let outcome = reset.get(host);
+        let clause = outcome.map(|o| o.clause()).unwrap_or_default();
+        let what = format!("{err}; no downgrade was run{clause}");
         // `Refresh` is recorded only when the `rr` before it succeeded.
         let candidate = matches!(rollback, Some(AfterPatch::NotRebooted))
             && matches!(err, RepoFailure::Refresh { .. })
-            && !matches!(outcome, ResetOutcome::Failed);
+            && !matches!(outcome, Some(ResetOutcome::Failed));
         if candidate {
             warn!(host = %host, "{what}");
             diagnostics.push(Diagnostic::degradation(format!("{host}: {what}")));
@@ -3014,7 +3033,8 @@ pub async fn perform_update(
             .fanout_set_repo(RepoOp::Remove, report, Some(&failed))
             .await;
         // A successful undo refresh already made a snapshot off the booted one the default.
-        let undo_failed = transactional_repo_failures(targets, &failed);
+        let mut undo_failed = repo_failures(targets, &failed);
+        undo_failed.retain(|host, _| is_transactional(targets, host));
         let reset = reset_default_snapshot(targets, undo_failed.keys()).await;
         warn_on_unlock_failures("update", &targets.unlock(Some(&failed)).await);
         let blocking: Vec<UpdateError> = blocking
@@ -9901,7 +9921,8 @@ pub(crate) mod tests {
                 probe,
                 CommandLog::new("zypper", "pkg-a = 1.0-1\n", "", 0, 0),
             )
-            .with_response(SLES_REPO_ADD, CommandLog::new("", "", "", 0, 0));
+            .with_response(SLES_REPO_ADD, CommandLog::new("", "", "", 0, 0))
+            .with_response(SLES_REPO_REMOVAL, CommandLog::new("", "", "", 0, 0));
         let handle = conn.clone();
         let mut t = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
         t.set_system(
@@ -10489,34 +10510,33 @@ pub(crate) mod tests {
     #[test]
     fn aggregate_failures_names_each_host_once() {
         // One host can legitimately contribute two failures with two distinct
-        // causes: `downgrade_body` seeds its list from the issue-repo removal
-        // scan and then adds that host's downgrade-check verdict. Undeduped the
-        // roll-call reads "downgrade failed on h1, h1". (The prepare flow's own
-        // overlap — one signal, two rules — is resolved upstream in
-        // `prepare_body` instead: deduping a roll-call would not restore the
-        // `host` field the summary branch drops.)
+        // causes: a transactional prepare that exits 0 but writes to stderr is a
+        // failure and still reboots, and that reboot can fail too. Undeduped the
+        // roll-call reads "prepare failed on h1, h1". (One signal that trips two
+        // rules is resolved upstream in `prepare_body` instead: deduping a
+        // roll-call would not restore the `host` field the summary branch drops.)
         let err = aggregate_failures(
-            "downgrade",
+            "prepare",
             vec![
-                UpdateError::new("failed to remove issue repo", "h1"),
-                UpdateError::new("downgrade command timed out or failed to run", "h1"),
+                UpdateError::new("prepare command failed", "h1"),
+                UpdateError::new("did not come back after the reboot", "h1"),
             ],
         )
         .unwrap_err();
-        // `starts_with`, not `contains`: "downgrade failed on h1, h1 (" contains
-        // "downgrade failed on h1" too, so a `contains` here would pin nothing.
+        // `starts_with`, not `contains`: "prepare failed on h1, h1 (" contains
+        // "prepare failed on h1" too, so a `contains` here would pin nothing.
         assert!(
-            err.reason.starts_with("downgrade failed on h1 ("),
+            err.reason.starts_with("prepare failed on h1 ("),
             "one host, named once: {}",
             err.reason
         );
         // Both causes still reach the operator: this dedups the roll-call, not
         // the diagnosis.
         assert!(
-            err.reason.contains("h1: failed to remove issue repo")
+            err.reason.contains("h1: prepare command failed")
                 && err
                     .reason
-                    .contains("h1: downgrade command timed out or failed to run"),
+                    .contains("h1: did not come back after the reboot"),
             "both causes survive: {}",
             err.reason
         );
@@ -13053,13 +13073,14 @@ pub(crate) mod tests {
             .expect_err("h1 was not downgraded");
 
         assert!(
-            err.reason.contains(
-                "h1: refreshing repos failed: transactional-update --non-interactive run \
+            err.reason.starts_with(
+                "refreshing repos failed: transactional-update --non-interactive run \
                  zypper --gpg-auto-import-keys -n ref; no downgrade was run: staged snapshot dropped"
             ),
             "{err:?}"
         );
-        assert!(!err.completed().contains(&"h1".to_owned()), "{err:?}");
+        assert_eq!(err.host.as_deref(), Some("h1"), "{err:?}");
+        assert_eq!(err.completed(), ["h2"], "{err:?}");
         assert!(!ran_a_package_command(&h1), "{:?}", h1.commands());
         assert_eq!(resets(&h1), 1, "{:?}", h1.commands());
         assert!(!rebooted(&h1), "{:?}", h1.fired_commands());
@@ -13136,6 +13157,237 @@ pub(crate) mod tests {
         );
         assert!(!ran_a_package_command(&h1), "{:?}", h1.commands());
         assert_eq!(resets(&h1), 1, "{:?}", h1.commands());
+    }
+
+    /// A SLES 15.5 host tracking `pkg-a` (the update ships 2.0-1) with an open
+    /// update, whose `failing` commands answer the exit paired with them, and
+    /// which reads as rolled back to 1.0-1.
+    fn read_write_repo_target(hostname: &str, failing: &[(&str, i16)]) -> (Target, MockConnection) {
+        let mut conn = MockConnection::new(hostname)
+            .with_default(CommandLog::new("", "pkg-a = 1.0-1\n", "", 0, 0))
+            .with_response(
+                pkg_a_query(),
+                CommandLog::new(pkg_a_query(), "pkg-a 1.0-1\n", "", 0, 0),
+            );
+        for (command, exit) in failing.iter().filter(|(_, exit)| *exit != 0) {
+            conn = conn.with_response(
+                *command,
+                CommandLog::new(*command, "", "zypper failed", *exit, 0),
+            );
+        }
+        let (mut t, handle) = sles15_on(hostname, conn);
+        let mut pkg = mtui_types::package::Package::new("pkg-a");
+        pkg.set_required(Some("2.0-1")).unwrap();
+        t.set_packages(vec![pkg]);
+        t.note_update_applied(None, &["pkg-a".to_owned()], Applied::Confirmed);
+        (t, handle)
+    }
+
+    const READ_WRITE_REFRESH: &str = "zypper -n ref";
+
+    #[tokio::test]
+    async fn a_read_write_host_whose_refresh_failed_is_downgraded_with_a_degradation() {
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        for rollback in [None, Some(AfterPatch::NotRebooted)] {
+            let (t, h1) = read_write_repo_target("h1", &[(READ_WRITE_REFRESH, 4)]);
+            let mut group = HostsGroup::new(vec![t], false);
+            let mut diagnostics = Vec::new();
+
+            let res = perform_downgrade_for(
+                &mut group,
+                &names(&["h1"]),
+                &report,
+                &packages,
+                None,
+                rollback,
+                true,
+                &mut diagnostics,
+            )
+            .await;
+
+            assert!(res.is_ok(), "the removal worked: {res:?}");
+            assert_eq!(
+                downgrade_events(&h1),
+                ["downgrade-sent:pkg-a", "downgrade:pkg-a"]
+            );
+            assert_eq!(group.get("h1").unwrap().leftovers().applied, None);
+            assert_eq!(
+                degradations(&diagnostics),
+                [
+                    "repository refresh failed on h1 after the test update repository removal; \
+                     its metadata may be stale"
+                ]
+            );
+            assert!(h1.file_contents(TARGET_LOCK_PATH).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refresh_that_only_writes_to_stderr_fails_no_host_of_a_downgrade() {
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        let host = |name: &str, refresh: &str| {
+            MockConnection::new(name)
+                .with_default(CommandLog::new("", "pkg-a = 1.0-1\n", "", 0, 0))
+                .with_response(
+                    refresh,
+                    CommandLog::new(refresh, "", "Removing snapshot #3...\n", 0, 0),
+                )
+                .with_changing_boot_id()
+        };
+        let (t1, h1) = sles15_on("h1", host("h1", READ_WRITE_REFRESH));
+        let conn = host("h2", TRANSACTIONAL_REFRESH);
+        let h2 = conn.clone();
+        let mut t2 = Target::with_connection("h2", TargetState::Enabled, Box::new(conn));
+        t2.set_system(
+            System::new(
+                SystemProduct::new("SL-Micro", "6.0", "x86_64"),
+                BTreeSet::new(),
+                true,
+            ),
+            true,
+        );
+        let mut group = HostsGroup::new(vec![t1, t2], false);
+        let mut diagnostics = Vec::new();
+
+        let res = perform_downgrade(&mut group, &report, &packages, None, &mut diagnostics).await;
+
+        assert!(res.is_ok(), "both refreshes exited 0: {res:?}");
+        for h in [&h1, &h2] {
+            assert_eq!(
+                downgrade_events(h),
+                ["downgrade-sent:pkg-a", "downgrade:pkg-a"]
+            );
+        }
+        assert!(degradations(&diagnostics).is_empty(), "{diagnostics:?}");
+    }
+
+    #[tokio::test]
+    async fn a_read_write_host_whose_repo_removal_failed_is_not_downgraded() {
+        // The probe would offer the update's own version from the repository left behind.
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        for rollback in [None, Some(AfterPatch::NotRebooted)] {
+            for refresh in [0, 4] {
+                let (t1, h1) = read_write_repo_target(
+                    "h1",
+                    &[(SLES_REPO_REMOVAL, 7), (READ_WRITE_REFRESH, refresh)],
+                );
+                let (t2, h2) = read_write_repo_target("h2", &[]);
+                let mut group = HostsGroup::new(vec![t1, t2], false);
+                let mut diagnostics = Vec::new();
+
+                let err = perform_downgrade_for(
+                    &mut group,
+                    &names(&["h1", "h2"]),
+                    &report,
+                    &packages,
+                    None,
+                    rollback,
+                    true,
+                    &mut diagnostics,
+                )
+                .await
+                .expect_err("h1 still has the update repository");
+
+                assert_eq!(err.host.as_deref(), Some("h1"), "{err:?}");
+                assert_eq!(
+                    err.reason,
+                    "removing repo https://example/repo failed; no downgrade was run"
+                );
+                assert_eq!(err.completed(), ["h2"], "{err:?}");
+                let ran = h1.commands();
+                assert!(
+                    !ran.contains(&downgrade_list_command(&packages))
+                        && !ran.iter().any(|c| {
+                            c.contains("--oldpackage") || c.contains("transactional-update")
+                        }),
+                    "{ran:?}"
+                );
+                assert!(downgrade_events(&h1).is_empty());
+                assert_eq!(
+                    downgrade_events(&h2),
+                    ["downgrade-sent:pkg-a", "downgrade:pkg-a"]
+                );
+                assert!(group.get("h1").unwrap().leftovers().applied.is_some());
+                assert_eq!(group.get("h2").unwrap().leftovers().applied, None);
+                assert!(degradations(&diagnostics).is_empty(), "{diagnostics:?}");
+                assert!(h1.file_contents(TARGET_LOCK_PATH).is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn one_failed_removal_of_several_leaves_a_read_write_host_out_of_the_downgrade() {
+        let mut report = report_with_rrid();
+        let module = SystemProduct::new("sle-module-basesystem", "15.5", "x86_64");
+        report
+            .base_mut()
+            .update_repos
+            .insert(module.clone(), "https://example/module".to_owned());
+        let packages = report.get_package_list();
+        for (removal, url) in [
+            (SLES_REPO_REMOVAL, "https://example/repo"),
+            (
+                "zypper -n rr https://example/module",
+                "https://example/module",
+            ),
+        ] {
+            let (mut t, h1) = read_write_repo_target("h1", &[(removal, 7)]);
+            t.set_system(
+                System::new(
+                    SystemProduct::new("SLES", "15.5", "x86_64"),
+                    [module.clone()].into_iter().collect(),
+                    false,
+                ),
+                false,
+            );
+            let mut group = HostsGroup::new(vec![t], false);
+
+            let err = perform_downgrade(&mut group, &report, &packages, None, &mut Vec::new())
+                .await
+                .expect_err("one update repository is still there");
+
+            assert_eq!(
+                err.reason,
+                format!("removing repo {url} failed; no downgrade was run")
+            );
+            assert_eq!(
+                h1.commands()
+                    .iter()
+                    .filter(|c| c.starts_with("zypper -n rr "))
+                    .count(),
+                2,
+                "arms the case: {:?}",
+                h1.commands()
+            );
+            assert!(downgrade_events(&h1).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_downgrade_past_a_failed_read_write_refresh_is_a_cancel() {
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        for (failing, cancelled) in [(READ_WRITE_REFRESH, true), (SLES_REPO_REMOVAL, false)] {
+            let (t, h1) = read_write_repo_target("h1", &[(failing, 4)]);
+            let mut group = HostsGroup::new(vec![t], false);
+            group.cancel_token().cancel();
+
+            let err = perform_downgrade(&mut group, &report, &packages, None, &mut Vec::new())
+                .await
+                .expect_err("nothing was sent");
+
+            assert_eq!(err.is_cancelled(), cancelled, "{failing}: {err:?}");
+            assert_eq!(
+                err.reason
+                    .contains("already removed from every host in scope"),
+                cancelled,
+                "{failing}: {err:?}"
+            );
+            assert!(downgrade_events(&h1).is_empty());
+        }
     }
 
     #[tokio::test]
@@ -14230,7 +14482,8 @@ pub(crate) mod tests {
                 probe,
                 CommandLog::new("zypper", "pkg-a = 1.0-1\n", "", 0, 0),
             )
-            .with_response(SLES_REPO_ADD, CommandLog::new("", "", "", 0, 0));
+            .with_response(SLES_REPO_ADD, CommandLog::new("", "", "", 0, 0))
+            .with_response(SLES_REPO_REMOVAL, CommandLog::new("", "", "", 0, 0));
         let handle = conn.clone();
         let mut t = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
         t.set_system(
@@ -14291,6 +14544,7 @@ pub(crate) mod tests {
                 CommandLog::new("zypper", "pkg-a = 1.0-1\n", "", 0, 3),
             )
             .with_response(SLES_REPO_ADD, CommandLog::new("", "", "", 0, 3))
+            .with_response(SLES_REPO_REMOVAL, CommandLog::new("", "", "", 0, 3))
             .with_response(downgrade, CommandLog::new("rollback", "", "", 0, 5));
         let mut t = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
         t.set_system(
@@ -14414,7 +14668,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn perform_update_with_rollback_diagnoses_a_rollback_that_also_fails() {
-        let (t, _) = sles_target_failing_all_but_the_repo_add("h1");
+        let (t, _) = sles_target_failing_all_but_the_repo_add("h1", 7);
         // Left out by the update, and its probe would answer: the rollback must
         // neither reach it nor name it.
         let (excluded, excluded_handle) = sles_aarch64_target("h2", "pkg-a = 1.0-1\n");
@@ -14478,7 +14732,8 @@ pub(crate) mod tests {
         assert_eq!(
             rollback_diagnostics[0].text,
             "the update failed and the automatic rollback also failed \
-             (h1: failed to remove issue repo); h1 may be left partly updated",
+             (h1: removing repo https://example/repo failed; no downgrade was run); h1 may be \
+             left partly updated",
             "the diagnostic names the hosts the rollback did not restore and carries its error"
         );
         assert!(
@@ -14544,10 +14799,17 @@ pub(crate) mod tests {
     /// A SLES 15.5 host whose every command exits `104` except the update's
     /// repository add: its patch fails its check, and a rollback's version probe
     /// dies on it.
-    fn sles_target_failing_all_but_the_repo_add(hostname: &str) -> (Target, MockConnection) {
+    fn sles_target_failing_all_but_the_repo_add(
+        hostname: &str,
+        removal_exit: i16,
+    ) -> (Target, MockConnection) {
         let conn = MockConnection::new(hostname)
             .with_default(CommandLog::new("zypper", "pkg-a = 1.0-1\n", "", 104, 0))
-            .with_response(SLES_REPO_ADD, CommandLog::new("", "", "", 0, 0));
+            .with_response(SLES_REPO_ADD, CommandLog::new("", "", "", 0, 0))
+            .with_response(
+                SLES_REPO_REMOVAL,
+                CommandLog::new("", "", "", removal_exit, 0),
+            );
         let handle = conn.clone();
         let mut t = Target::with_connection(hostname, TargetState::Enabled, Box::new(conn));
         t.set_system(
@@ -14565,7 +14827,7 @@ pub(crate) mod tests {
     /// downgrade and writes no downgrade row; a host outside its scope is untouched.
     #[tokio::test]
     async fn a_rollback_whose_every_probe_died_stays_in_its_scope() {
-        let (t, handle) = sles_target_failing_all_but_the_repo_add("h1");
+        let (t, handle) = sles_target_failing_all_but_the_repo_add("h1", 0);
         let (excluded, excluded_handle) = sles_aarch64_target("h2", "pkg-a = 1.0-1\n");
         let mut group = HostsGroup::new(vec![t, excluded], false);
         let mut report = crate::reports::SlReport::new(Config::default());
@@ -15995,6 +16257,9 @@ pub(crate) mod tests {
     const SLES_REPO_ADD: &str = "zypper -n ar -cfGkn 'issue-SLES:15.5:p=42:7' \
                                  https://example/repo 'issue-SLES:15.5:p=42:7'";
 
+    /// The removal of the same repository.
+    const SLES_REPO_REMOVAL: &str = "zypper -n rr https://example/repo";
+
     /// A cancel observed at the entry gate stops before any host work and
     /// reports a cancellation, not a failure.
     #[tokio::test]
@@ -16470,6 +16735,12 @@ pub(crate) mod tests {
             assert!(
                 handle.commands().iter().any(|c| c.contains(" rr ")),
                 "expected a removal fan-out to undo the partial add: {:?}",
+                handle.commands()
+            );
+            assert_eq!(
+                resets(handle),
+                0,
+                "a read-write host has no snapshot to reset: {:?}",
                 handle.commands()
             );
             assert!(
