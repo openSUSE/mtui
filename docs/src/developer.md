@@ -46,7 +46,8 @@ resuming report-document work, and treat drift as blocking.
 ## Quality gates
 
 CI (`.github/workflows/`) mirrors the local gate, plus jobs the local gate does
-not run: `typos`, `cargo-deny` (`cargo deny check` runs locally), `mdbook`,
+not run: `msrv`, `macos`, coverage, `typos`, `cargo-deny` (`cargo deny check`
+runs locally), `mdbook`,
 `packaging`, `container`, `cflite_fuzz`/`cflite_batch`, `codeql`,
 `dependency-review`, `scorecard` and `beta`. Run the **whole workspace** before
 claiming done:
@@ -97,12 +98,15 @@ The trait has just **two required methods**; everything else has a default:
 | `aliases` | `fn aliases(&self) -> &'static [&'static str]` | `&[]` |
 | `about` | `fn about(&self) -> Option<&'static str>` | `None` |
 | `scope` | `fn scope(&self) -> Scope` | `Scope::Active` |
+| `invocation_scope` | `fn invocation_scope(&self, args: &ArgMatches) -> Result<Scope, CommandError>` | `Ok(self.scope())` — override when an argument changes the scope |
+| `one_template` | `fn one_template(&self, args: &ArgMatches) -> Option<OneTemplate>` | `None` — `Some` pins the invocation to one update and refuses `--all-templates` |
 | `requires_canonical_session` | `fn requires_canonical_session(&self, argv: &[String]) -> bool` | `false` — answered per invocation, not per command |
 | `reads_resolved_report` | `fn reads_resolved_report(&self) -> bool` | `true` — `false` on a `Scope::Single` command exempts it from the claim refusal and drops `-T` |
 | `skip_hostless_templates` | `fn skip_hostless_templates(&self) -> bool` | `true` |
 | `includes_detached_hosts` | `fn includes_detached_hosts(&self) -> bool` | `false` — `true` counts retained removed-host logs as ownership of a named `-t` host |
 | `unloaded_target` | `fn unloaded_target(&self, args: &ArgMatches) -> Option<String>` | `None` — `Some` names an update the invocation reads without loading it |
 | `loaded_target` | `fn loaded_target(&self, args: &ArgMatches) -> Option<String>` | `None` — `Some` names the template the invocation loads; a load of one not loaded yet skips the exclusive MCP gate |
+| `reactivates_loaded` | `fn reactivates_loaded(&self, args: &ArgMatches) -> bool` | `false` — `true` lets re-activating an unchanged loaded template skip the exclusive MCP gate |
 | `repoints_active` | `fn repoints_active(&self) -> bool` | `false` — `true` keeps the active-template move the body made |
 | `configure` | `fn configure(&self, cmd: clap::Command) -> clap::Command` | identity (no args) |
 | `complete` | `fn complete(&self, session: &Session, text: &str, line: &str) -> Vec<String>` | `Vec::new()` |
@@ -192,8 +196,9 @@ display) passed into each call. There are no hidden globals.
 - **Mock, don't hit the network or real hosts.** SSH goes through
   `MockConnection` (`crates/mtui-hosts/src/connection/mock.rs`, implementing the
   `Connection` trait); HTTP goes through `wiremock`; subprocesses are
-  driven through a command-runner trait or a stub on `PATH`. Real
-  hosts/containers are gated behind `#[ignore]` + a CI env flag.
+  replaced by a stub script (on `PATH`, or named by `$EDITOR`). Real
+  hosts/containers are gated behind `#[ignore]` + an env flag and run locally
+  only.
 - **Real-sshd upload fixture.** `crates/mtui-hosts/tests/remote_upload_safety.rs`
   runs the upload path against a disposable, unprivileged OpenSSH `sshd` on
   loopback (generated keys, a scratch root under the system temp dir, public-key
@@ -307,7 +312,7 @@ Common issues:
 
 ## Fuzzing
 
-`fuzz/` holds seven cargo-fuzz targets over the untrusted-input parsers, in
+`fuzz/` holds eight cargo-fuzz targets over the untrusted-input parsers, in
 `fuzz/fuzz_targets/`. It is a detached workspace that needs nightly:
 
 ```sh

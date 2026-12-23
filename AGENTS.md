@@ -15,7 +15,7 @@ only when the task explicitly calls for it.
 ### The Python implementation is no longer a reference
 mtui was originally ported from a Python implementation, removed in `ec80791c`
 (the old tree is readable at `git show ec80791c^:mtui/...`, and on the
-`archive/python-main` tag and the `16.0.x`–`19.0.x` branches). **Do not treat it
+`archive/python-main` tag and the `16.0.0`–`19.0.1` release tags). **Do not treat it
 as an authority.** Matching its behaviour is not a goal and "upstream does X" is
 not a justification. Use the archive to understand *why* a shape exists — then
 record what you learn as a statement about the constraint, not as a citation.
@@ -86,12 +86,14 @@ crates/
   mtui-types/        domain types + error hierarchy (no I/O)
   mtui-config/       TOML config + XDG paths
   mtui-hosts/        SSH/SFTP (russh), Target/HostsGroup, locks, arbiter   [async]
-  mtui-datasources/  shared HTTP, refhosts resolve/search/verify, openQA/QEM/Gitea/native-OBS-QAM/oqa-search  [async]
+  mtui-datasources/  shared HTTP, refhosts resolve/search/verify, openQA/QEM/Gitea/native-OBS-QAM/oqa-search/TeReGen/Slack  [async]
   mtui-testreport/   TestReport lifecycle (TeReGen v2 document ingest/upload), update workflow (actions/checks/export)
   mtui-core/         Command trait + registry + Session + engine + dispatch
   mtui-tui/          report-document editor: schema walker, form model, ratatui screen (no I/O)
   mtui-cli/          reedline REPL library
   mtui-mcp/          rmcp server library
+xtask/               `cargo xtask` developer tasks (generated docs, completions,
+                     man pages, release tarballs, TeReGen probes); not published
 fuzz/                cargo-fuzz harness over the untrusted-input parsers.
                      Detached from the workspace (own empty [workspace] table):
                      fuzzing needs nightly and must not affect the MSRV,
@@ -374,10 +376,10 @@ The `tests/` fixtures are the authority for these formats; treat them as golden.
   silent for every later capture, so with libtest running in parallel whichever
   test got there first decides whether a log assertion can even fail. Install
   once with `set_global_default` and move the scoping to a thread-local sink.
-  The pattern is settled and already written up three times — canonical copy:
-  `crates/mtui-datasources/tests/log_capture.rs`; also
-  `mtui-datasources::teregen` and `mtui-testreport::reports::update_flow`'s test
-  modules. Copy it, do not re-derive it. Known cost: an unfiltered `Registry`
+  The pattern is settled — canonical copy:
+  `crates/mtui-datasources/tests/log_capture.rs`; also written up in
+  `mtui-testreport::reports::update_flow`'s test module. Copy it, do not
+  re-derive it. Known cost: an unfiltered `Registry`
   reports no `max_level_hint`, so `LevelFilter::current()` goes to `TRACE` for
   that whole test binary and every `debug!`/`trace!` in it starts evaluating its
   arguments; bound the layer with a `LevelFilter` if that ever matters.
