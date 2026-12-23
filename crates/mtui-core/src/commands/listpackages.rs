@@ -8,7 +8,7 @@ use mtui_hosts::PackageQuerier;
 use mtui_types::sanitize::{MESSAGE_LIMIT, QUOTE_LIMIT, one_line};
 
 use super::support::{
-    add_hosts_arg, host_completion, minimal_report, select_hosts, with_minimal_report,
+    add_hosts_arg, host_completion, minimal_report, select_hosts, unanswered, with_minimal_report,
 };
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
@@ -19,20 +19,24 @@ use crate::session::Session;
 /// For each selected host it queries the installed version of every package (the
 /// report's list plus any `-p/--package` extras) and prints a colored state
 /// versus the required version: blue "not installed", yellow "update needed"
-/// (older), green "updated" (at or above), red "too recent" (newer).
+/// (older), green "updated" (at or above), red "too recent" (newer), yellow "not
+/// checked" (the query gave no usable answer under that name). Hosts that did not
+/// answer in full are also named.
 /// `-w/--wanted` instead prints the versions the report wants, touching no host.
 pub struct ListPackages;
 
-/// The rendered state of a package on a host, distinguishing three outcomes a
+/// The rendered state of a package on a host, distinguishing the outcomes a
 /// bare `Option<Ordering>` cannot express: [`PkgState::Blank`] — installed but
 /// nothing to compare against (no template loaded, the host never seeded with
 /// this package, or an empty required), rendering an empty state column;
-/// [`PkgState::NotInstalled`] — the querier found it absent; and
+/// [`PkgState::NotInstalled`] — the querier found it absent;
+/// [`PkgState::NotChecked`] — the query gave no answer for it; and
 /// [`PkgState::Cmp`] — installed and comparable to a required version.
 #[derive(Clone, Copy)]
 enum PkgState {
     Blank,
     NotInstalled,
+    NotChecked,
     Cmp(Ordering),
 }
 
@@ -41,6 +45,7 @@ fn state_label(display: &crate::display::CommandPromptDisplay, state: PkgState) 
     match state {
         PkgState::Blank => String::new(),
         PkgState::NotInstalled => display.blue("not installed"),
+        PkgState::NotChecked => display.yellow("not checked"),
         PkgState::Cmp(Ordering::Less) => display.yellow("update needed"),
         PkgState::Cmp(Ordering::Equal) => display.green("updated"),
         PkgState::Cmp(Ordering::Greater) => display.red("too recent"),
@@ -133,7 +138,7 @@ impl Command for ListPackages {
                     let versions = PackageQuerier::new(t).versions(pkgs).await;
                     let mut lines: Vec<(String, String, PkgState)> = Vec::new();
                     for pkg in pkgs {
-                        let current = versions.get(pkg).cloned().flatten();
+                        let current = versions.get(pkg);
                         let wanted = t
                             .packages()
                             .iter()
@@ -141,12 +146,15 @@ impl Command for ListPackages {
                             .and_then(|p| p.required().cloned());
                         // An installed package with nothing to compare against
                         // renders BLANK, never "not installed".
-                        let state = match (&current, &wanted) {
-                            (None, _) => PkgState::NotInstalled,
-                            (Some(c), Some(w)) => PkgState::Cmp(c.cmp(w)),
-                            (Some(_), None) => PkgState::Blank,
+                        let state = match (current, &wanted) {
+                            (None, _) => PkgState::NotChecked,
+                            (Some(None), _) => PkgState::NotInstalled,
+                            (Some(Some(c)), Some(w)) => PkgState::Cmp(c.cmp(w)),
+                            (Some(Some(_)), None) => PkgState::Blank,
                         };
-                        let version = current.map_or_else(String::new, |v| v.shown());
+                        let version = current
+                            .and_then(Option::as_ref)
+                            .map_or_else(String::new, |v| v.shown());
                         lines.push((pkg.clone(), version, state));
                     }
                     (name, system, lines)
@@ -159,6 +167,7 @@ impl Command for ListPackages {
         // the order given.
         rendered
             .sort_by_key(|(name, _, _)| hosts.iter().position(|h| h == name).unwrap_or(usize::MAX));
+        let unanswered = unanswered(targets, &hosts);
 
         for (name, system, lines) in rendered {
             session
@@ -171,6 +180,12 @@ impl Command for ListPackages {
                     .println(&format!("{pkg:30}: {version:20} {state}"));
             }
             session.display.println("");
+        }
+        if !unanswered.is_empty() {
+            session.display.println(&format!(
+                "no complete answer from: {}",
+                unanswered.join(", ")
+            ));
         }
         Ok(())
     }
@@ -212,9 +227,13 @@ impl ListPackages {
 
 #[cfg(test)]
 mod tests {
+    use mtui_hosts::MockConnection;
+    use mtui_types::hostlog::CommandLog;
+
     use super::*;
     use crate::commands::testkit::{
-        empty_session, matches, session_host_no_template, session_with_hosts,
+        empty_session, host_with_own_system, matches, session_host_no_template, session_with_hosts,
+        session_with_targets,
     };
 
     #[test]
@@ -608,7 +627,7 @@ mod tests {
         assert_eq!(
             buf.contents(),
             format!(
-                "packages on h1 (unknown--):\n{:30}: {:20} not installed\n\n",
+                "packages on h1 (unknown--):\n{:30}: {:20} not checked\n\n",
                 "foo", ""
             )
         );
@@ -616,7 +635,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_hostile_system_is_listed_as_one_bounded_line() {
-        use crate::commands::testkit::{hostile_host, hostile_system_shown, session_with_targets};
+        use crate::commands::testkit::{hostile_host, hostile_system_shown};
         let host = hostile_host("h1", "bash 5.1-1\n");
         let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", vec![host]);
         ListPackages
@@ -633,6 +652,78 @@ mod tests {
                 hostile_system_shown(),
                 "bash",
                 "5.1-1"
+            )
+        );
+    }
+
+    /// What `list_packages -p bash -p zsh` prints for `h1`, which ran `true` before.
+    async fn listed_after_an_earlier_command(answer: CommandLog) -> String {
+        let conn = MockConnection::new("h1")
+            .with_response(
+                "true",
+                CommandLog::new("true", "bash 9-9\nzsh 9-9\n", "", 0, 0),
+            )
+            .with_default(answer);
+        let host = host_with_own_system("h1", conn);
+        let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", vec![host]);
+        session.targets_mut().run("true").await;
+        let args = matches(&ListPackages, &["-p", "bash", "-p", "zsh"]);
+        ListPackages.call(&mut session, &args).await.unwrap();
+        buf.contents()
+            .strip_prefix("packages on h1 (sles-h1-x86_64):\n")
+            .expect("the header")
+            .to_owned()
+    }
+
+    fn row(package: &str, version: &str, state: &str) -> String {
+        format!("{package:30}: {version:20} {state}\n")
+    }
+
+    #[tokio::test]
+    async fn a_host_that_never_answered_has_its_packages_not_checked() {
+        let out = listed_after_an_earlier_command(CommandLog::new("", "", "", -1, 0)).await;
+        assert_eq!(
+            out,
+            format!(
+                "{}{}\nno complete answer from: h1\n",
+                row("bash", "", "not checked"),
+                row("zsh", "", "not checked")
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_query_without_package_lines_is_not_checked() {
+        let failed = CommandLog::new("", "", "rpm: command not found\n", 127, 0);
+        let out = listed_after_an_earlier_command(failed).await;
+        assert_eq!(
+            out,
+            format!(
+                "{}{}\n",
+                row("bash", "", "not checked"),
+                row("zsh", "", "not checked")
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_packages_without_an_answer_are_not_checked() {
+        let cut = CommandLog::new("", "package bash is not installed\n", "", -1, 0);
+        assert_eq!(
+            listed_after_an_earlier_command(cut).await,
+            format!(
+                "{}{}\nno complete answer from: h1\n",
+                row("bash", "", "not installed"),
+                row("zsh", "", "not checked")
+            )
+        );
+        let absent = CommandLog::new("", "bash 5.1-1\npackage zsh is not installed\n", "", 1, 0);
+        assert_eq!(
+            listed_after_an_earlier_command(absent).await,
+            format!(
+                "{}{}\n",
+                row("bash", "5.1-1", ""),
+                row("zsh", "", "not installed")
             )
         );
     }

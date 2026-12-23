@@ -5,7 +5,7 @@ use clap::{Arg, ArgAction, ArgMatches};
 use mtui_types::enums::TargetState;
 use mtui_types::system::System;
 
-use super::support::{add_hosts_arg, per_host, select_hosts};
+use super::support::{add_hosts_arg, per_host, select_hosts, unanswered};
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
@@ -25,7 +25,8 @@ const EVENTS: [&str; 6] = [
 /// Fetches the tail of `/var/log/mtui.log` from each selected host (optionally
 /// `grep`-filtered by `-e/--event`) and renders its `when:who:event` lines
 /// through `list_history`, which shows the text of a row as one clean, bounded
-/// line. Disabled hosts are skipped and named.
+/// line. Disabled hosts are skipped and named, and so are hosts that did not
+/// answer; one whose answer was cut short is listed as far as it came and named.
 pub struct ListHistory;
 
 /// Builds the log-fetch command for `count` entries and optional `events`.
@@ -103,10 +104,13 @@ impl Command for ListHistory {
             .run(per_host(&history_command(count, &events), &enabled))
             .await;
 
+        // A missing log exits non-zero too, but with an exit code.
+        let unanswered = unanswered(targets, &enabled);
         let rows: Vec<(String, System, Vec<String>)> = enabled
             .iter()
             .filter_map(|name| {
-                targets.get(name).map(|t| {
+                let t = targets.get(name)?;
+                (!t.lastout().is_empty() || !unanswered.contains(name)).then(|| {
                     let lines = t.lastout().split('\n').map(str::to_owned).collect();
                     (name.clone(), t.system().clone(), lines)
                 })
@@ -114,6 +118,12 @@ impl Command for ListHistory {
             .collect();
         for (name, system, lines) in rows {
             session.display.list_history(&name, &system, &lines, count);
+        }
+        if !unanswered.is_empty() {
+            session.display.println(&format!(
+                "no complete answer from: {}",
+                unanswered.join(", ")
+            ));
         }
         if !disabled.is_empty() {
             session
@@ -404,6 +414,51 @@ mod tests {
             format!(
                 "history from h1 ({}):\nWednesday, 15.03.2023 13:20, user: test command\n\n",
                 hostile_system_shown()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_host_that_never_answered_is_named_not_listed_without_rows() {
+        let answers = [
+            ("h1", String::new(), "", -1),
+            ("h2", String::new(), "tail: cannot open the log\n", 1),
+            ("h3", rows_of("h3", 2), "", -1),
+            ("h4", rows_of("h4", 1), "", 0),
+            ("h5", String::new(), "", 0),
+        ];
+        let targets = answers
+            .into_iter()
+            .map(|(h, stdout, stderr, exit)| {
+                // The disabled host keeps an unanswered command from before.
+                let earlier = if h == "h5" { -1 } else { 0 };
+                let conn = MockConnection::new(h)
+                    .with_response(
+                        "true",
+                        CommandLog::new("true", rows_of(h, 3), "", earlier, 0),
+                    )
+                    .with_default(CommandLog::new("", stdout, stderr, exit, 0));
+                host_with_own_system(h, conn)
+            })
+            .collect();
+        let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", targets);
+        let targets = session.targets_mut();
+        targets.run("true").await;
+        targets
+            .get_mut("h5")
+            .unwrap()
+            .set_state(TargetState::Disabled);
+        ListHistory
+            .call(&mut session, &matches(&ListHistory, &[]))
+            .await
+            .unwrap();
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "{}{}{}no complete answer from: h1, h3\nskipped disabled: h5\n",
+                listing_of("h2", 0, 10),
+                listing_of("h3", 2, 10),
+                listing_of("h4", 1, 10)
             )
         );
     }

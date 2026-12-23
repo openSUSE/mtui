@@ -7,7 +7,9 @@ use clap::{Arg, ArgAction, ArgMatches};
 use mtui_types::rpmver::RPMVersion;
 use mtui_types::system::System;
 
-use super::support::{add_hosts_arg, host_completion, per_host, select_hosts, with_minimal_report};
+use super::support::{
+    add_hosts_arg, host_completion, per_host, select_hosts, unanswered, with_minimal_report,
+};
 use crate::command::{Command, Scope};
 use crate::display::VersionGroup;
 use crate::error::{CommandError, CommandResult};
@@ -37,7 +39,7 @@ fn parse_version_line(line: &str) -> Option<(String, String)> {
 /// Runs `zypper search -s` per host and parses the `name version` lines, then
 /// groups hosts sharing a package's version set so each version ladder renders
 /// once per host-group. Packages default to the report's list absent
-/// `-p/--package`.
+/// `-p/--package`. Hosts that did not answer in full are named.
 pub struct ListVersions;
 
 #[async_trait]
@@ -109,6 +111,8 @@ impl Command for ListVersions {
             }
         }
 
+        let unanswered = unanswered(targets, &hosts);
+
         // by_pkg_vers[pkg][version-tuple] = [hosts]; then group by host-set.
         let mut by_pkg_vers: BTreeMap<String, BTreeMap<Vec<String>, Vec<String>>> = BTreeMap::new();
         for (host, pvs) in &by_host_pkg {
@@ -154,21 +158,32 @@ impl Command for ListVersions {
             })
             .collect();
 
-        if groups.is_empty() {
+        if !groups.is_empty() {
+            session.display.list_versions(&groups);
+        } else if unanswered.len() < hosts.len() {
             session
                 .display
                 .println("No matching package versions found.");
-            return Ok(());
         }
-        session.display.list_versions(&groups);
+        if !unanswered.is_empty() {
+            session.display.println(&format!(
+                "no complete answer from: {}",
+                unanswered.join(", ")
+            ));
+        }
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use mtui_hosts::MockConnection;
+    use mtui_types::hostlog::CommandLog;
+
     use super::*;
-    use crate::commands::testkit::{empty_session, matches, session_with_hosts};
+    use crate::commands::testkit::{
+        empty_session, host_with_own_system, matches, session_with_hosts, session_with_targets,
+    };
 
     #[test]
     fn name_and_fanout_scope() {
@@ -249,7 +264,7 @@ mod tests {
 
     #[tokio::test]
     async fn hostile_systems_are_listed_as_one_bounded_line_each() {
-        use crate::commands::testkit::{hostile_host, hostile_system_shown, session_with_targets};
+        use crate::commands::testkit::{hostile_host, hostile_system_shown};
         let hosts = vec![
             hostile_host("h1", "bash 5.1-1\n"),
             hostile_host("h2", "bash 5.2-1\n"),
@@ -266,6 +281,48 @@ mod tests {
                 "version history from:\n  h1 ({system})\n\nbash:\n-> 5.1-1\n\n\
                  version history from:\n  h2 ({system})\n\nbash:\n-> 5.2-1\n\n"
             )
+        );
+    }
+
+    /// What `list_versions -p bash` prints for `h1` and `h2` giving `answers`.
+    async fn listed(answers: [(&str, i16); 2]) -> String {
+        let hosts = ["h1", "h2"]
+            .into_iter()
+            .zip(answers)
+            .map(|(h, (stdout, exit))| {
+                let answer = CommandLog::new("", stdout, "", exit, 0);
+                host_with_own_system(h, MockConnection::new(h).with_default(answer))
+            })
+            .collect();
+        let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", hosts);
+        ListVersions
+            .call(&mut session, &matches(&ListVersions, &["-p", "bash"]))
+            .await
+            .unwrap();
+        buf.contents()
+    }
+
+    #[tokio::test]
+    async fn a_host_that_never_answered_is_named() {
+        assert_eq!(
+            listed([("bash 5.1-1\n", 0), ("", -1)]).await,
+            "bash:\n-> 5.1-1\n\nno complete answer from: h2\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_version_is_reported_missing_when_no_host_answered() {
+        assert_eq!(
+            listed([("", -1), ("", -1)]).await,
+            "no complete answer from: h1, h2\n"
+        );
+        assert_eq!(
+            listed([("", 0), ("", -1)]).await,
+            "No matching package versions found.\nno complete answer from: h2\n"
+        );
+        assert_eq!(
+            listed([("", 0), ("", 1)]).await,
+            "No matching package versions found.\n"
         );
     }
 }
