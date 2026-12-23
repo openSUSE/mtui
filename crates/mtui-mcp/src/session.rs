@@ -608,6 +608,8 @@ pub(crate) struct AbortUnlock {
     /// names registry RRIDs and its remedy points at `list_locks -T <rrid>` —
     /// the sentinel has no RRID, so its remedy is a bare `list_locks`/`unlock`.
     null_group_unknown: bool,
+    /// Hosts an attach left out of their group with a lock possibly written.
+    unattached: Vec<String>,
 }
 
 impl AbortUnlock {
@@ -653,6 +655,13 @@ impl AbortUnlock {
             parts.push(format!(
                 "unlock FAILED on {host} ({reason}); check with `list_locks` and retry \
                  `unlock` once the host is reachable"
+            ));
+        }
+        if !self.unattached.is_empty() {
+            parts.push(format!(
+                "may still be locked: {}, left by an unfinished `add_host` or load; the \
+                 next `add_host`, or `unload`, tries to release it",
+                self.unattached.join(", ")
             ));
         }
         if !self.unknown.is_empty() {
@@ -4034,7 +4043,10 @@ impl McpSession {
                 }
             };
             match tokio::time::timeout(left, unlock).await {
-                Ok(outcomes) => summary.absorb(outcomes),
+                Ok((outcomes, unattached)) => {
+                    summary.absorb(outcomes);
+                    summary.unattached.extend(unattached);
+                }
                 Err(_) => {
                     tracing::warn!(rrid = %rrid, ?budget, "post-abort unlock timed out");
                     summary.unknown.push(rrid);
@@ -4044,6 +4056,9 @@ impl McpSession {
 
         // After the loop: `unlocked` is insertion-ordered, templates first.
         summary.absorb(null_outcomes);
+        // Two templates can have left the same host.
+        summary.unattached.sort();
+        summary.unattached.dedup();
         summary
     }
 
@@ -4060,7 +4075,7 @@ impl McpSession {
     /// They shut out a same-RRID dispatch and any exclusive one, which is all
     /// this pass needs, but they are not a crate-wide guarantee:
     /// `close_with_timeout` locks entries gate-free.
-    async fn unlock_template(&self, rrid: &str) -> BTreeMap<String, LockOutcome> {
+    async fn unlock_template(&self, rrid: &str) -> (BTreeMap<String, LockOutcome>, Vec<String>) {
         // The holds `command_lock` takes, in its order, and only one rrid lock
         // at a time, so this cannot deadlock against a concurrent dispatch.
         let _holds = Caller::current_or("job_cancel")
@@ -4070,18 +4085,22 @@ impl McpSession {
     }
 
     /// [`unlock_template`](Self::unlock_template) under holds the caller
-    /// already took.
-    async fn unlock_template_held(&self, rrid: &str) -> BTreeMap<String, LockOutcome> {
+    /// already took. The second half names its unattached hosts.
+    async fn unlock_template_held(
+        &self,
+        rrid: &str,
+    ) -> (BTreeMap<String, LockOutcome>, Vec<String>) {
         // The preamble already dropped any guard the aborted dispatch left.
         let entry = self.session.lock().await.templates.handle(rrid);
         // Unloaded since the job was minted: nothing of ours to release.
         let Some(entry) = entry else {
-            return BTreeMap::new();
+            return Default::default();
         };
         // The scoped path's inner dispatch task is aborted asynchronously, so it
         // may still hold this entry briefly; the caller's budget bounds the wait.
         let mut report = entry.lock().await;
-        report.base_mut().targets.unlock_held().await
+        let outcomes = report.base_mut().targets.unlock_held().await;
+        (outcomes, report.base().unattached.names())
     }
 
     /// Look up a job record by id, or the refusal naming why it is not here:
@@ -4217,7 +4236,7 @@ async fn teardown_unit(
     let mut done = true;
     for host in report.release_pool_claims(budget).await {
         tracing::warn!(
-            "pool-claim release on {host} unfinished after {} seconds",
+            "remote lock release on {host} did not succeed within {} seconds",
             budget.as_secs()
         );
         done = false;
@@ -4236,10 +4255,12 @@ async fn teardown_unit(
         }
         done = false;
     }
-    for line in leftover_notices(&report.base().targets.leftovers()) {
+    for line in leftover_notices(&report.base().leftovers()) {
         let line = line.strip_prefix("warning: ").unwrap_or(&line);
         lines.push(format!("{prefix}: {line}"));
     }
+    // Named above; kept, a host that never lets go would hold the session's slot.
+    report.base().unattached.clear();
     (done, lines)
 }
 
@@ -5979,11 +6000,11 @@ mod tests {
         // a figure other than the release's own half of the just-under-2 s remainder.
         let unfinished: Vec<&str> = logs
             .lines()
-            .filter(|l| l.starts_with("pool-claim release"))
+            .filter(|l| l.starts_with("remote lock release"))
             .collect();
         assert_eq!(
             unfinished,
-            vec!["pool-claim release on hung-host unfinished after 0 seconds"],
+            vec!["remote lock release on hung-host did not succeed within 0 seconds"],
             "only the hung host is named"
         );
     }
@@ -9183,6 +9204,47 @@ mod tests {
         );
         drop(busy);
         writer.await.expect("writer ran").expect("exclusive hold");
+    }
+
+    /// A host an attach left with a lock written is in no group, so
+    /// only the note can tell the client about it, once however many templates
+    /// left it.
+    #[tokio::test]
+    async fn a_forced_abort_names_a_host_an_attach_left() {
+        use mtui_hosts::Target;
+        use mtui_testreport::{ObsReport, TestReport, Unattached};
+        use mtui_types::RequestReviewID;
+        use mtui_types::enums::TargetState;
+
+        let sess = McpSession::new(Config::default());
+        for (rrid, hosts) in [(LOCK_RRID_A, &["h1", "h2"][..]), (LOCK_RRID_B, &["h1"])] {
+            let mut guard = sess.session().lock().await;
+            let mut report = ObsReport::new(guard.config.clone());
+            report.base_mut().rrid = Some(RequestReviewID::parse(rrid).unwrap());
+            for host in hosts {
+                let conn = Box::new(MockConnection::new(*host));
+                let mut target = Target::with_connection(*host, TargetState::Enabled, conn);
+                target.lock("testing of x").await.expect("locked");
+                let pool = false;
+                report
+                    .base_mut()
+                    .unattached
+                    .push(Unattached { target, pool });
+            }
+            guard.templates.add(Box::new(report));
+        }
+
+        let scope = CallScope::Templates(vec![LOCK_RRID_A.to_owned(), LOCK_RRID_B.to_owned()]);
+        let summary = sess.unlock_after_abort(&scope, ABORT_UNLOCK_BUDGET).await;
+
+        let note = forced_abort_note(&summary);
+        assert!(
+            note.ends_with(
+                "; may still be locked: h1, h2, left by an unfinished `add_host` or load; the \
+                 next `add_host`, or `unload`, tries to release it"
+            ),
+            "{note}"
+        );
     }
 
     /// Blocks until `mock` records the exclusive lockfile create. Anti-vacuity
@@ -13497,6 +13559,100 @@ mod tests {
         assert!(
             err.stderr
                 .starts_with(&format!("job {job_id} was cancelled: cancelled: ")),
+            "{err:?}"
+        );
+        assert!(
+            report_line(&report, "shutdown: interrupted job")
+                .ends_with("; stopped at a checkpoint"),
+            "{:?}",
+            report.lines()
+        );
+        assert_eq!(
+            terminal_verdict(&dir),
+            ("cancelled".to_owned(), "interrupted".to_owned())
+        );
+    }
+
+    /// The same with the template loaded and its reference host not answering:
+    /// the close that follows the cancel is the verdict, and it is no failure.
+    #[tokio::test]
+    #[serial_test::serial(osc_config_env)]
+    async fn a_background_load_the_shutdown_stopped_while_connecting_ends_interrupted() {
+        use wiremock::matchers::{method, path_regex};
+        let _oscrc = mtui_core::test_support::NoOscrc::set();
+        // Accepts the dial and never sends an SSH banner.
+        let host = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&served_document(RRID_B)).expect("json");
+        doc["testing"]["install"] = serde_json::json!({
+            "verdict": null, "comment": null,
+            "checks": [{
+                "target": {"product": "n", "version": "v", "arch": "x86_64"},
+                "refhost": host.local_addr().unwrap().to_string(), "verdict": null,
+                "before": {"a": "1-1.x86_64"}, "after": {"a": "1-1.x86_64"},
+            }],
+        });
+        let server = wiremock::MockServer::start().await;
+        let answers = [
+            (format!("^/reports/{RRID_B}$"), doc.to_string()),
+            (
+                "^/schema$".to_owned(),
+                mtui_types::report_document::SCHEMA_JSON.to_owned(),
+            ),
+            ("^/api/incidents/".to_owned(), "{}".to_owned()),
+            (
+                "^/api/(incident|update)_settings/".to_owned(),
+                "[]".to_owned(),
+            ),
+        ];
+        for (at, body) in answers {
+            wiremock::Mock::given(method("GET"))
+                .and(path_regex(at))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(body))
+                .mount(&server)
+                .await;
+        }
+        let dir = tempfile::tempdir().expect("template dir");
+        let mut config = test_config();
+        config.teregen_api_v2 = server.uri();
+        config.qem_dashboard_api = format!("{}/api", server.uri());
+        config.openqa_instance = server.uri();
+        config.openqa_instance_baremetal = server.uri();
+        config.refhosts_resolvers = "path".to_owned();
+        config.refhosts_path = dir.path().join("none.yml");
+        config.template_dir = dir.path().to_path_buf();
+        config.mcp_audit_log = Some(dir.path().join("audit.jsonl"));
+        let sess = session(config);
+        let argv = vec!["-a".to_owned(), RRID_B.to_owned()];
+        let job_id = sess
+            .start_jobs(Arc::new(register_all()), "load_template", argv)
+            .await
+            .expect("start_jobs succeeds")
+            .remove(0);
+        let dialled = tokio::task::spawn_blocking(move || {
+            host.set_nonblocking(true).expect("nonblocking");
+            for _ in 0..2000 {
+                if let Ok((conn, _)) = host.accept() {
+                    return Some((host, conn));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            None
+        })
+        .await
+        .expect("joins");
+        assert!(dialled.is_some(), "the load never dialled its host");
+
+        let report = sess.shutdown(SHUTDOWN_BUDGET).await;
+
+        let err = sess
+            .job_result_wait(&job_id, Duration::ZERO)
+            .await
+            .expect_err("the load was stopped");
+        assert!(
+            err.stderr.starts_with(&format!(
+                "job {job_id} was cancelled: cancelled: the session closed while loading {RRID_B}"
+            )),
             "{err:?}"
         );
         assert!(

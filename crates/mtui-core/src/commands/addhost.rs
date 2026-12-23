@@ -9,7 +9,7 @@ use super::review_hold::{add_allow_unassigned_arg, allow_unassigned, require_hol
 use super::support::{complete_with_templates, minimal_report};
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
-use crate::session::Session;
+use crate::session::{Session, left_by_cancel};
 
 /// Adds one or more reference hosts to the target host list.
 ///
@@ -108,19 +108,24 @@ impl Command for AddHost {
                 .filter(|n| !before.contains(n))
                 .collect();
             added.sort();
-            if added.is_empty() {
-                session
-                    .display
-                    .println("no reference hosts resolved/connected");
+            let summary = if added.is_empty() {
+                "no reference hosts resolved/connected".to_owned()
             } else {
-                session
-                    .display
-                    .println(&format!("added {}", added.join(", ")));
+                format!("added {}", added.join(", "))
+            };
+            let cancelled = left_by_cancel(&[], &unserved);
+            if !cancelled {
+                session.display.println(&summary);
             }
             for reason in &unserved {
                 session
                     .display
                     .println(&session.display.yellow(&reason.render()));
+            }
+            if cancelled {
+                return Err(CommandError::Cancelled(format!(
+                    "{summary}; add_host again draws the slots still without a host"
+                )));
             }
             Ok(())
         } else {
@@ -141,6 +146,19 @@ impl Command for AddHost {
                 .collect();
             added.sort();
             skipped.sort();
+
+            if left_by_cancel(&refused, []) {
+                let mut left: Vec<String> = refused
+                    .iter()
+                    .map(|(h, failure)| format!("{h} ({})", failure.render()))
+                    .collect();
+                left.sort();
+                let mut msg = format!("not attached: {}", left.join(", "));
+                if !added.is_empty() {
+                    msg = format!("added {}; {msg}", added.join(", "));
+                }
+                return Err(CommandError::Cancelled(msg));
+            }
 
             // Zero added must be an error, or the caller (and via MCP the LLM)
             // is told a phantom success.

@@ -1532,6 +1532,45 @@ mod tests {
         );
     }
 
+    /// A host whose lock cannot be removed is named and given up by the close,
+    /// or its session would hold the slot until shutdown.
+    #[tokio::test]
+    async fn a_waiting_host_that_never_lets_go_does_not_hold_the_slot() {
+        use mtui_hosts::{MockConnection, Target};
+        use mtui_testreport::{ObsReport, TestReport, Unattached};
+        use mtui_types::RequestReviewID;
+        use mtui_types::enums::TargetState;
+
+        let mut config = Config::default();
+        config.mcp_session_cap = 1;
+        let reg = SessionRegistry::new(Arc::new(mtui_core::register_all()), config);
+        let session = reg.mint_handle_session().expect("mint");
+        let conn = MockConnection::new("h1").failing_sftp_remove();
+        let mut target = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+        target.lock("").await.expect("locked");
+        {
+            let mut guard = session.session().lock().await;
+            let mut report = ObsReport::new(guard.config.clone());
+            report.base_mut().rrid = Some(RequestReviewID::parse("SUSE:Maintenance:1:1").unwrap());
+            let pool = false;
+            report
+                .base_mut()
+                .unattached
+                .push(Unattached { target, pool });
+            guard.templates.add(Box::new(report));
+        }
+
+        let (closed, logs) = crate::test_log::capture_logs(reg.close_handle(&session)).await;
+        assert!(!closed, "the lock stayed");
+        assert!(
+            logs.contains("h1: operation lock not released (release failed)"),
+            "{logs}"
+        );
+
+        assert!(reg.close_handle(&session).await, "nothing is left to retry");
+        assert!(reg.mint_handle_session().is_ok(), "the slot is free");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_session_is_retired_once_however_many_closes_fail() {
         let reg = reg_with_idle(Duration::from_secs(3600));

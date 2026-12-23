@@ -149,6 +149,12 @@ command out across all of them.
   host. When every candidate for a slot is busy, the claim **queues** on the
   exhausted pool according to `[lock] wait` / `[lock] wait_poll` (see
   [Configuration](configuration.md)).
+- A cancelled `add_host`, or a cancelled autoconnect of `load_template`, keeps
+  the hosts that finished connecting and frees every other one, so the next
+  `add_host` draws the slots left without a host. A lock already written on a
+  host that did not finish is removed; where that fails or the call is cut off
+  first, the next `add_host` tries again, and so does the teardown of the
+  template (`unload`, a reload, `quit`, the end of an MCP session).
 - Hosts named explicitly (`add_host -t`) take the same in-process claim and,
   once connected, the remote pool claim, so a later pool selection treats
   them as taken. A named host claimed by another template is refused with

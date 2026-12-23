@@ -609,7 +609,7 @@ impl Target {
     /// In-memory, so it can tell a hold only another template or session of this
     /// process can release from a foreign one.
     #[must_use]
-    pub(crate) fn sibling_operation_holder(&self) -> Option<String> {
+    pub fn sibling_operation_holder(&self) -> Option<String> {
         self.lock.as_ref().and_then(TargetLock::sibling_label)
     }
 
@@ -970,6 +970,36 @@ impl Target {
             conn.close().await?;
         }
         Ok(())
+    }
+
+    /// Gives up a host whose attach never finished: releases the operation lock
+    /// and, with `pool`, the pool claim it may have written, then disconnects.
+    /// Returns whether nothing is left to retry: a lock of another owner stays,
+    /// and so does an unreadable lockfile, which may be another mtui's write in
+    /// progress.
+    ///
+    /// Unlike [`close`](Self::close) it redials a link that is down, so it can be
+    /// repeated after a failure.
+    pub async fn abandon(&mut self, pool: bool) -> bool {
+        let op = self.unlock_reporting(LockKind::Op, false).await;
+        let claim = match self.pool_lock.as_mut() {
+            Some(lock) if pool => lock.unlock_written().await,
+            _ => Ok(()),
+        };
+        if let Err(e) = &claim
+            && !matches!(e, HostError::TargetLocked(_))
+        {
+            tracing::warn!(host = %self.hostname, error = %e, "unlock of the pool claim failed");
+        }
+        if let Err(e) = self.close(None).await {
+            tracing::debug!(host = %self.hostname, error = %e, "disconnect failed");
+        }
+        [op, claim].iter().all(|released| {
+            matches!(
+                released,
+                Ok(()) | Err(HostError::TargetLocked(_) | HostError::InvalidLockFile { .. })
+            )
+        })
     }
 
     /// Records the parsed host system and its transactional flag; the two always move

@@ -112,10 +112,12 @@ impl Command for Quit {
                 tracing::info!("{line}");
                 session.display.println(&line);
             }
-            // Best-effort, and a no-op without pooling.
+            // Best-effort, and a no-op with no pool claims and no unattached hosts.
             for host in report.release_pool_claims(timeout).await {
                 let secs = timeout.as_secs();
-                tracing::warn!("pool-claim release on {host} unfinished after {secs} seconds");
+                tracing::warn!(
+                    "remote lock release on {host} did not succeed within {secs} seconds"
+                );
             }
 
             // Snapshotted before the close so a straggling group can still be
@@ -138,7 +140,7 @@ impl Command for Quit {
                     }
                 }
             }
-            for line in leftover_notices(&report.base().targets.leftovers()) {
+            for line in leftover_notices(&report.base().leftovers()) {
                 session.display.println(&line);
             }
             if let Some(rrid) = report.base().rrid.as_ref().map(ToString::to_string) {
@@ -323,6 +325,59 @@ mod tests {
         let args = matches(&Quit, &["poweroff"]);
         Quit.call(&mut session, &args).await.unwrap();
         assert!(session.should_exit());
+    }
+
+    /// A host whose attach never finished is released, but the boot action is
+    /// for attached hosts only.
+    #[tokio::test]
+    async fn quit_never_boots_a_host_that_was_never_attached() {
+        let _guard = CLOSE_TIMEOUT_LOCK.lock().await;
+        for action in ["poweroff", "reboot"] {
+            let (attached, attached_probe) = locked_target("h1").await;
+            let (waiting, probe) = locked_target("h2").await;
+            let (mut session, _buf) = session_with_targets("SUSE:Maintenance:1:1", vec![attached]);
+            session
+                .metadata()
+                .base()
+                .unattached
+                .push(mtui_testreport::Unattached {
+                    target: waiting,
+                    pool: false,
+                });
+
+            Quit.call(&mut session, &matches(&Quit, &[action]))
+                .await
+                .unwrap();
+
+            assert_eq!(attached_probe.fired_commands().len(), 1, "fixture");
+            assert_eq!(probe.fired_commands(), Vec::<String>::new());
+            assert_eq!(probe.file_contents(TARGET_LOCK_PATH), None);
+            assert!(probe.is_closed());
+        }
+    }
+
+    /// `quit` names what it could not release on a host that never attached.
+    #[tokio::test]
+    async fn quit_names_a_lock_left_on_a_host_that_was_never_attached() {
+        let _guard = CLOSE_TIMEOUT_LOCK.lock().await;
+        let conn = MockConnection::new("h2").failing_sftp_remove();
+        let mut target = Target::with_connection("h2", TargetState::Enabled, Box::new(conn));
+        target.lock("").await.expect("operation lock taken");
+        let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", Vec::new());
+        let base = session.metadata().base();
+        base.unattached.push(mtui_testreport::Unattached {
+            target,
+            pool: false,
+        });
+
+        Quit.call(&mut session, &matches(&Quit, &[])).await.unwrap();
+
+        assert!(
+            buf.contents()
+                .contains("h2: operation lock not released (release failed)"),
+            "{}",
+            buf.contents()
+        );
     }
 
     /// A locked target over a probe that stays observable after the target takes
@@ -586,11 +641,11 @@ mod tests {
         // a serial release never reached, or a zero budget.
         let releasing: Vec<&String> = logged
             .iter()
-            .filter(|m| m.starts_with("pool-claim release"))
+            .filter(|m| m.starts_with("remote lock release"))
             .collect();
         assert_eq!(
             releasing,
-            vec!["pool-claim release on dead unfinished after 0 seconds"],
+            vec!["remote lock release on dead did not succeed within 0 seconds"],
             "only the hung host is named"
         );
     }

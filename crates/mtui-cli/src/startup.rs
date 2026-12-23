@@ -45,8 +45,8 @@ pub async fn seed_session(
             Ok(rrid) => rrid,
             // Seeding runs before SIGINT is armed, so only a caller's own token
             // can fire here.
-            Err(LoadStopped::Cancelled(cancelled)) => {
-                tracing::warn!(update = %update.id, "loading the requested update was cancelled: {cancelled}");
+            Err(stopped @ (LoadStopped::Cancelled(_) | LoadStopped::Connecting(_))) => {
+                tracing::warn!(update = %update.id, "loading the requested update was cancelled: {stopped}");
                 return ControlFlow::Break(ExitStatus::Interrupted);
             }
             Err(stopped @ (LoadStopped::Busy(_) | LoadStopped::Closed(_))) => {

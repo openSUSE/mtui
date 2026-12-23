@@ -2067,6 +2067,25 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   200, which could drop the staging files even under a short path; a very long
   path can still push them past the cut. An upload to a relative destination
   fails when the server names a start directory longer than 4096 bytes (#1173).
+- An `add_host` without `-t` that was cut off by a cancel no longer leaves its
+  slots taken for served: the next one draws them again instead of printing
+  `no reference hosts resolved/connected` with no reason, until `unload`
+  (#1272).
+- A cancel during `add_host`, or during the autoconnect of `load_template`, no
+  longer leaves pool claims and Product Increment locks on hosts that had
+  connected but were not attached yet. A host is attached as soon as it is
+  ready, and the locks of one that is not are removed at once or, where that
+  fails, by the next `add_host` or the teardown of the template. `unload`
+  counts the ones it could not release as `<n> lock release unfinished`, which
+  read `pool-claim release unfinished` before (#1272).
+- `add_host` and the autoconnect of `load_template` now stop at a cancel, the
+  REPL's Ctrl-C included, and end as cancelled, saying which hosts were added
+  or how many are connected. A host whose locks are being taken finishes that
+  first, which on a Product Increment can last as long as `[lock] wait` while
+  someone else holds its operation lock. An `add_host` that does not stop
+  within the grace of an MCP cancel is still aborted without that list; the
+  reply then names the hosts left with a lock possibly written. A loaded
+  template stays loaded (#1272).
 - A Unicode line or paragraph separator (U+2028, U+2029) is now shown as a
   space, as a line break already was, in TeReGen's reason for rejecting an
   id, in the reason a template failed to load, in the refusal of a document

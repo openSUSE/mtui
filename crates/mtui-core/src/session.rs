@@ -24,7 +24,8 @@ use mtui_hosts::{
 };
 use mtui_testreport::reports::CommandSetGap;
 use mtui_testreport::{
-    LoadCancelled, LoadContext, NullReport, TestReport, UpdateKind, make_testreport,
+    LoadCancelled, LoadContext, NullReport, TestReport, UnattachedHosts, UpdateKind,
+    make_testreport,
 };
 use mtui_types::UpdateID;
 use mtui_types::enums::{TargetState, Workflow};
@@ -34,12 +35,13 @@ use tokio::sync::OwnedMutexGuard;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+use crate::attaching::{Attaching, ClaimScope};
 use crate::display::CommandPromptDisplay;
 use crate::error::CommandError;
 use crate::protocol_store::LogArchive;
 use crate::template_registry::{ReportEntry, TemplateRegistry, TemplateRow};
 
-/// Why [`Session::load_update`] stopped without registering the report.
+/// Why [`Session::load_update`] stopped before it was done.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LoadStopped {
     /// The session's cancel token stopped the wait for TeReGen.
@@ -53,6 +55,10 @@ pub enum LoadStopped {
     /// load connected no host, or disconnected the ones it had attached.
     #[error("the session closed while loading {0}")]
     Closed(String),
+    /// The session's cancel token stopped the autoconnect: this RRID is loaded
+    /// and active, with the hosts that had connected by then.
+    #[error("connecting the reference hosts of {0} was cancelled")]
+    Connecting(String),
 }
 
 /// Where a forked load puts the template it adds, and how it learns that
@@ -81,6 +87,10 @@ pub trait LoadPublisher: Send + Sync {
 /// REPL `quit`, template replacement/removal, or the MCP idle-sweep: each bounds
 /// its fan-out with this budget and abandons the straggler.
 pub const HOST_CLOSE_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// How long an `add_host` spends on releasing a host an earlier attach left, or
+/// its own after a cancel or a failed claim; the next one, or the teardown, tries again.
+const UNATTACHED_BUDGET: Duration = Duration::from_secs(5);
 
 /// The `[lock]` wait and poll budgets as the signed seconds the arbiter takes.
 fn lock_wait_secs(config: &Config) -> (i64, i64) {
@@ -427,6 +437,21 @@ pub(crate) struct Reseed {
     pub(crate) kept: Vec<String>,
 }
 
+/// Records a host's product drift on the report, or clears a stale entry.
+fn record_drift(
+    base: &mut mtui_testreport::TestReportBase,
+    (host, lines): &(String, Option<Vec<String>>),
+) {
+    match lines {
+        Some(lines) => {
+            base.product_warnings.insert(host.clone(), lines.clone());
+        }
+        None => {
+            base.product_warnings.remove(host);
+        }
+    }
+}
+
 /// Why a single host could not be attached to its slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HostFailure {
@@ -451,6 +476,8 @@ pub(crate) enum HostFailure {
         by: String,
         since: String,
     },
+    /// The call was cancelled before the host was attached.
+    Cancelled,
 }
 
 impl HostFailure {
@@ -470,6 +497,7 @@ impl HostFailure {
                     shown_lock_user(by)
                 )
             }
+            Self::Cancelled => "cancelled".to_owned(),
         }
     }
 
@@ -480,7 +508,7 @@ impl HostFailure {
             Self::ProductsUnreadable(_) | Self::Unusable { .. } | Self::OperationLocked { .. } => {
                 true
             }
-            Self::Unreachable | Self::ClaimedBy(_) | Self::ClaimFailed => false,
+            Self::Unreachable | Self::ClaimedBy(_) | Self::ClaimFailed | Self::Cancelled => false,
         }
     }
 }
@@ -533,6 +561,22 @@ pub(crate) enum Unserved {
         slot: String,
         tried: Vec<String>,
     },
+    /// The call was cancelled before a host served this slot, or while the
+    /// hosts were still being picked.
+    Cancelled {
+        slot: Option<String>,
+    },
+}
+
+/// Whether the cancel token, and not a host, is why something is missing.
+pub(crate) fn left_by_cancel<'a>(
+    failures: &[(String, HostFailure)],
+    unserved: impl IntoIterator<Item = &'a Unserved>,
+) -> bool {
+    failures.iter().any(|(_, f)| *f == HostFailure::Cancelled)
+        || unserved
+            .into_iter()
+            .any(|u| matches!(u, Unserved::Cancelled { .. }))
 }
 
 impl Unserved {
@@ -545,7 +589,8 @@ impl Unserved {
             | Self::InventoryUnavailable
             | Self::Busy { .. }
             | Self::Shared { .. }
-            | Self::BudgetSpent { .. } => &[],
+            | Self::BudgetSpent { .. }
+            | Self::Cancelled { .. } => &[],
         }
     }
 
@@ -601,6 +646,10 @@ impl Unserved {
                 slot_label(slot),
                 tried.join(", ")
             ),
+            Self::Cancelled { slot: Some(slot) } => {
+                format!("unserved slot {}: cancelled", slot_label(slot))
+            }
+            Self::Cancelled { slot: None } => "cancelled while picking hosts".to_owned(),
         }
     }
 }
@@ -1555,7 +1604,8 @@ impl Session {
     ///
     /// [`LoadStopped`]: the session's cancel token stopped the load while it
     /// waited for TeReGen, or the loaded copy it would replace stayed held by
-    /// another call; either way the registry is untouched.
+    /// another call; either way the registry is untouched. A cancel during the
+    /// autoconnect is [`LoadStopped::Connecting`], with the report loaded.
     pub async fn load_update(
         &mut self,
         update: &UpdateID,
@@ -1668,15 +1718,16 @@ impl Session {
             self.metadata_mut().base_mut().lock_comment = comment;
         }
 
+        let mut stopped = false;
         if pending && !rrid.is_empty() {
-            self.autoconnect_active(&rrid).await;
+            stopped = self.autoconnect_active(&rrid).await;
         }
         // A close that began after the publish may have swept this entry, or
         // given up on it, before these hosts connected: release them as it does.
         if !rrid.is_empty() && self.load_publisher.as_ref().is_some_and(|p| p.closed()) {
             let report = self.metadata_mut();
             for host in report.release_pool_claims(HOST_CLOSE_TIMEOUT).await {
-                warn!("pool-claim release on {host} unfinished while closing");
+                warn!("remote lock release on {host} did not succeed while closing");
             }
             let close = report.base_mut().targets.close(None);
             if tokio::time::timeout(HOST_CLOSE_TIMEOUT, close)
@@ -1687,6 +1738,9 @@ impl Session {
             }
             return Err(LoadStopped::Closed(rrid));
         }
+        if stopped {
+            return Err(LoadStopped::Connecting(rrid));
+        }
         Ok((rrid, load_error))
     }
 
@@ -1695,8 +1749,15 @@ impl Session {
     ///
     /// Resolves the wanted hosts (the template's `reference host:` names plus one
     /// host per matching testplatform slot), then connects a [`Target`] for each,
-    /// stamping the report's RRID as the pool-claim owner.
-    async fn autoconnect_active(&mut self, rrid: &str) {
+    /// stamping the report's RRID as the pool-claim owner. Returns whether the
+    /// cancel token left a host out.
+    async fn autoconnect_active(&mut self, rrid: &str) -> bool {
+        let scope = ClaimScope::new(self);
+        scope.session.autoconnect_in_scope(rrid).await
+    }
+
+    /// [`autoconnect_active`](Self::autoconnect_active) inside its [`ClaimScope`].
+    async fn autoconnect_in_scope(&mut self, rrid: &str) -> bool {
         // Snapshot synchronously: a `Session` borrow held across the await
         // would make this future non-`Send`.
         let config = self.config.clone();
@@ -1715,7 +1776,7 @@ impl Session {
         ref_hosts.dedup();
 
         // Testplatform hosts go through pool selection (one host per slot).
-        let (wanted, _unserved) = self
+        let (wanted, undrawn) = self
             .resolve_and_record_pool(&config, ref_hosts, testplatforms, arbiter, owner, shuffle)
             .await;
         let wanted: Vec<String> = wanted
@@ -1729,6 +1790,7 @@ impl Session {
             .await;
         // `load_template` prints no unserved-slot lines; name a refusal here.
         self.show_refused(&failures, &unserved);
+        left_by_cancel(&failures, undrawn.iter().chain(&unserved))
     }
 
     /// Prints `skipped <host>: <reason>` for each host attach refused.
@@ -1760,6 +1822,10 @@ impl Session {
     ///
     /// Returns the slots the backup step tried and could not serve, plus one
     /// `(host, reason)` per attempted host that never attached.
+    ///
+    /// Each host joins the group as soon as it is done, so a dropped call
+    /// leaves the ones that connected attached. Once the cancel token fires,
+    /// every host still connecting ends as [`HostFailure::Cancelled`].
     async fn connect_and_add_hosts(
         &mut self,
         hosts: Vec<String>,
@@ -1781,8 +1847,16 @@ impl Session {
         // A host the update workflow cannot drive is refused only while an
         // update is loaded.
         let require_command_set = !self.metadata().id().is_empty();
+        let cancel = self.cancel_token();
+        let http = self.http_client().ok();
         // One inventory for the batch; `None` disables the drift check.
-        let store = Self::build_refhosts_store(&config, self.http_client().ok()).await;
+        let store = tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            store = Self::build_refhosts_store(&config, http) => store,
+        };
+        self.release_unattached().await;
+        let kept = self.metadata().base().unattached.clone();
         // Whether a host takes the remote pool lock or the normal autolock.
         let pool_claims = self.metadata().base().pool_claims.clone();
         // A host the template names is never a pool draw.
@@ -1796,6 +1870,7 @@ impl Session {
         let named_ref = &named;
         let holders_ref = &holders;
         let injected_ref = &injected;
+        let (cancel, kept) = (&cancel, &kept);
         let connect_futs = hosts.iter().map(|host| {
             Self::connect_one(
                 config_ref,
@@ -1811,28 +1886,36 @@ impl Session {
                     && !named_ref.contains(host),
                 require_command_set,
                 holders_ref,
+                cancel,
+                kept,
                 injected_ref.get(host).map(|c| c.clone_box()),
             )
         });
         let bound = (config.max_parallel as usize).max(1);
         let connect_futs: Vec<_> = connect_futs.collect();
-        let connected = Self::connect_bounded(connect_futs, bound).await;
 
-        let mut drift: Vec<(String, Option<Vec<String>>)> = Vec::new();
         let targets = self.targets_mut();
         // A group built by a later `load_update` would start without a prompter.
         if let Some(prompter) = prompter {
             targets.set_prompter(prompter);
         }
         targets.set_op_lock_holders(holders.clone());
+        let base = self.metadata_mut().base_mut();
+        let connected = Self::connect_bounded(connect_futs, bound, |result| {
+            result.map(|(target, drift_entry)| {
+                base.targets.add(target);
+                record_drift(base, &drift_entry);
+                drift_entry
+            })
+        })
+        .await;
+
+        let mut drift: Vec<(String, Option<Vec<String>>)> = Vec::new();
         let mut failures: std::collections::HashMap<String, HostFailure> =
             std::collections::HashMap::new();
         for result in connected {
             match result {
-                Ok((target, drift_entry)) => {
-                    targets.add(target);
-                    drift.push(drift_entry);
-                }
+                Ok(drift_entry) => drift.push(drift_entry),
                 Err((host, failure)) => {
                     failures.insert(host, failure);
                 }
@@ -1896,19 +1979,45 @@ impl Session {
         (unserved, connect_failures)
     }
 
+    /// Releases what earlier attaches left on hosts that never joined the group,
+    /// each within [`UNATTACHED_BUDGET`]; a host that does not answer stays listed.
+    async fn release_unattached(&mut self) {
+        let base = self.metadata().base();
+        let mut left: Vec<Attaching> = base
+            .take_unattached()
+            .into_iter()
+            .map(|host| Attaching::resume(host, &base.unattached))
+            .collect();
+        let budget = UNATTACHED_BUDGET.min(Duration::from_secs(self.config.connect_timeout));
+        let releases = left
+            .iter_mut()
+            .map(|host| tokio::time::timeout(budget, host.release()));
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => {}
+            _ = futures::future::join_all(releases) => {}
+        }
+    }
+
     /// Drives `futs` with at most `bound` in flight (the `[connection]
-    /// max_parallel` cap), refilling a slot as soon as any finishes. Outputs come
-    /// back in input order, since callers fold them order-sensitively.
+    /// max_parallel` cap), refilling a slot as soon as any finishes. Each output
+    /// goes through `landed` the moment it is there; the results come back in
+    /// input order, since callers fold them order-sensitively.
     ///
     /// Takes a `Vec`: a lazy borrowing iterator in this future defeats the `Send`
     /// check of `Command::call`.
-    async fn connect_bounded<F: Future>(futs: Vec<F>, bound: usize) -> Vec<F::Output> {
+    async fn connect_bounded<F: Future, R>(
+        futs: Vec<F>,
+        bound: usize,
+        mut landed: impl FnMut(F::Output) -> R,
+    ) -> Vec<R> {
         use futures::StreamExt;
 
         let mut indexed: Vec<_> = futures::stream::iter(futs)
             .enumerate()
             .map(|(idx, fut)| async move { (idx, fut.await) })
             .buffer_unordered(bound.max(1))
+            .map(|(idx, out)| (idx, landed(out)))
             .collect()
             .await;
         indexed.sort_unstable_by_key(|(idx, _)| *idx);
@@ -1964,6 +2073,11 @@ impl Session {
     /// ([`connect_pool_backups`](Self::connect_pool_backups)); all inputs are
     /// plain data so the future stays `Send`. A `from_pool` host is refused under
     /// another owner's live operation lock.
+    ///
+    /// `cancel` ends it as [`HostFailure::Cancelled`], except during the lock
+    /// step, `[lock] wait` included: cutting a write could leave an unreadable
+    /// lockfile. Locks already taken are released; a host that keeps one, or is
+    /// dropped with one, goes to `kept`.
     #[allow(clippy::too_many_arguments)]
     async fn connect_one(
         config: &Config,
@@ -1977,6 +2091,8 @@ impl Session {
         from_pool: bool,
         require_command_set: bool,
         holders: &OpLockHolders,
+        cancel: &CancellationToken,
+        kept: &UnattachedHosts,
         injected: Option<Box<dyn Connection>>,
     ) -> Result<(Target, (String, Option<Vec<String>>)), (String, HostFailure)> {
         // Test seam: a registered mock skips the SSH dial.
@@ -1996,65 +2112,116 @@ impl Session {
         if let Some(tp) = timeout_prompt.as_ref() {
             target.set_timeout_prompt(tp.clone());
         }
-        match target.connect().await {
-            Ok(()) => {
-                // Before any claim or lock is written, so a pool slot can still
-                // reach a sibling.
-                if require_command_set
-                    && let Some(gap) = mtui_testreport::reports::missing_command_set(&target)
-                {
-                    warn!(host = %host, %gap, "skipping host");
-                    let drift = Self::verify_target_products(store, &target);
-                    return Err((host, HostFailure::Unusable { gap, drift }));
-                }
-                // A pool draw has siblings; a named host is attached regardless.
-                if from_pool {
-                    match target.foreign_operation_lock().await {
-                        Ok(None) => {}
-                        Ok(Some(owner)) => {
-                            warn!(host = %host, by = %shown_lock_user(&owner.by), since = %owner.since, "operation lock held elsewhere; skipping");
-                            return Err((
-                                host,
-                                HostFailure::OperationLocked {
-                                    by: owner.by,
-                                    since: owner.since,
-                                },
-                            ));
-                        }
-                        Err(e) => {
-                            warn!(host = %host, error = %e, "operation lock unreadable; keeping host");
-                        }
-                    }
-                }
-                // Before this session's own claim can take or reap the one it reads.
-                target.read_earlier_updates().await;
-                if let Err(failure) = Self::lock_connected_target(
-                    &mut target,
-                    &host,
-                    rrid,
-                    lock_comment,
-                    is_pool_claim,
-                )
-                .await
-                {
-                    return Err((host, failure));
-                }
-                target.record_package_baseline().await;
-                package_meta.reseed(&mut target);
-                target.query_versions().await;
-                let drift = Self::verify_target_products(store, &target);
-                Ok((target, (host, drift)))
+        let mut attaching = Attaching::new(target, is_pool_claim, kept);
+        let dial = Self::dial_one(
+            attaching.target(),
+            &host,
+            store,
+            from_pool,
+            require_command_set,
+            kept,
+        );
+        let dialled = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(HostFailure::Cancelled),
+            dialled = dial => dialled,
+        };
+        if let Err(failure) = dialled {
+            return Err((host, failure));
+        }
+        let took_over = attaching.take_over();
+        if is_pool_claim || !lock_comment.is_empty() {
+            attaching.arm();
+        }
+        if let Err(failure) = Self::lock_connected_target(
+            attaching.target(),
+            &host,
+            rrid,
+            lock_comment,
+            is_pool_claim,
+        )
+        .await
+        {
+            if failure == HostFailure::ClaimFailed {
+                // It may have been written all the same.
+                let _ = tokio::time::timeout(UNATTACHED_BUDGET, attaching.release()).await;
+            } else if !took_over {
+                attaching.disarm();
             }
+            return Err((host, failure));
+        }
+        let target = attaching.target();
+        let read = async {
+            target.record_package_baseline().await;
+            package_meta.reseed(target);
+            target.query_versions().await;
+        };
+        let done = tokio::select! {
+            biased;
+            () = cancel.cancelled() => false,
+            () = read => true,
+        };
+        if !done {
+            let _ = tokio::time::timeout(UNATTACHED_BUDGET, attaching.release()).await;
+            return Err((host, HostFailure::Cancelled));
+        }
+        let target = attaching.attached();
+        let drift = Self::verify_target_products(store, &target);
+        Ok((target, (host, drift)))
+    }
+
+    /// The part of [`connect_one`](Self::connect_one) that writes nothing on the
+    /// host: connects `target` and tells why it cannot be attached.
+    async fn dial_one(
+        target: &mut Target,
+        host: &str,
+        store: Option<&Refhosts>,
+        from_pool: bool,
+        require_command_set: bool,
+        kept: &UnattachedHosts,
+    ) -> Result<(), HostFailure> {
+        match target.connect().await {
+            Ok(()) => {}
             Err(HostError::ProductsUnreadable(e)) => {
                 let error = one_line(&e.to_string(), Some(MESSAGE_LIMIT));
                 warn!(host = %host, "products unreadable, skipping: {error}");
-                Err((host, HostFailure::ProductsUnreadable(error)))
+                return Err(HostFailure::ProductsUnreadable(error));
             }
             Err(e) => {
                 warn!(host = %host, "connect failed, skipping: {e}");
-                Err((host, HostFailure::Unreachable))
+                return Err(HostFailure::Unreachable);
             }
         }
+        // Before any claim or lock is written, so a pool slot can still
+        // reach a sibling.
+        if require_command_set
+            && let Some(gap) = mtui_testreport::reports::missing_command_set(target)
+        {
+            warn!(host = %host, %gap, "skipping host");
+            let drift = Self::verify_target_products(store, target);
+            return Err(HostFailure::Unusable { gap, drift });
+        }
+        // A pool draw has siblings; a named host is attached regardless.
+        if from_pool {
+            match target.foreign_operation_lock().await {
+                Ok(None) => {}
+                // This report's own, which the attach takes over.
+                Ok(Some(owner)) if owner.sibling.is_some() && kept.holds_operation_lock(host) => {}
+                Ok(Some(owner)) => {
+                    warn!(host = %host, by = %shown_lock_user(&owner.by), since = %owner.since, "operation lock held elsewhere; skipping");
+                    return Err(HostFailure::OperationLocked {
+                        by: owner.by,
+                        since: owner.since,
+                    });
+                }
+                Err(e) => {
+                    warn!(host = %host, error = %e, "operation lock unreadable; keeping host");
+                }
+            }
+        }
+        // Before this session's own claim can take or reap the one it reads.
+        target.read_earlier_updates().await;
+        Ok(())
     }
 
     /// Retries failed pool slots against their remaining free candidates.
@@ -2118,8 +2285,15 @@ impl Session {
         if slot_candidates.is_empty() {
             return (Vec::new(), Vec::new(), Vec::new());
         }
-        let store = Self::build_refhosts_store(config, self.http_client().ok()).await;
+        let cancel = self.cancel_token();
+        let http = self.http_client().ok();
+        let store = tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            store = Self::build_refhosts_store(config, http) => store,
+        };
         let holders = self.op_lock_holders.clone();
+        let kept = self.metadata().base().unattached.clone();
 
         let (wait, poll) = lock_wait_secs(config);
 
@@ -2182,6 +2356,9 @@ impl Session {
         let mut lost: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut budget_spent = false;
         while outcome.contains(&None) {
+            if cancel.is_cancelled() {
+                break;
+            }
             if started.elapsed() >= budget {
                 budget_spent = true;
                 break;
@@ -2226,7 +2403,12 @@ impl Session {
                     })
                     .cloned()
                     .collect();
-                let Some(host) = arbiter.acquire_any(&remaining, &owner, wait, poll).await else {
+                let drawn = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    drawn = arbiter.acquire_any(&remaining, &owner, wait, poll) => drawn,
+                };
+                let Some(host) = drawn else {
                     for c in &remaining {
                         let by = arbiter.owner_of(c).map(|o| o.1);
                         slot_failures.push((c.clone(), HostFailure::ClaimedBy(by)));
@@ -2255,6 +2437,8 @@ impl Session {
                 !named.contains(&chosen),
                 require_command_set,
                 &holders,
+                &cancel,
+                &kept,
                 injected.get(&chosen).map(|c| c.clone_box()),
             )
             .await
@@ -2265,6 +2449,7 @@ impl Session {
                         .pool_slots
                         .insert(chosen.clone(), slot);
                     self.targets_mut().add(target);
+                    record_drift(self.metadata_mut().base_mut(), &drift_entry);
                     new_drift.push(drift_entry);
                     outcome[i] = Some(true);
                 }
@@ -2294,7 +2479,8 @@ impl Session {
                         tried: slot_failures.into_iter().map(|(h, _)| h).collect(),
                     });
                 }
-                _ => {
+                None => unserved.push(Unserved::Cancelled { slot: Some(slot) }),
+                Some(false) => {
                     warn!(
                         slot = %slot,
                         candidates = candidates.len(),
@@ -2362,16 +2548,9 @@ impl Session {
                 self.show_product_drift(host, lines);
             }
         }
-        let warnings = self.metadata_mut().base_mut();
-        for (host, lines) in drift {
-            match lines {
-                Some(lines) => {
-                    warnings.product_warnings.insert(host, lines);
-                }
-                None => {
-                    warnings.product_warnings.remove(&host);
-                }
-            }
+        let base = self.metadata_mut().base_mut();
+        for entry in &drift {
+            record_drift(base, entry);
         }
     }
 
@@ -2403,6 +2582,13 @@ impl Session {
     /// testplatform, deduplicated against the group. Returns every slot or
     /// testplatform that ended without a host.
     pub(crate) async fn add_testplatform_hosts(&mut self) -> Vec<Unserved> {
+        let scope = ClaimScope::new(self);
+        scope.session.add_testplatform_hosts_in_scope().await
+    }
+
+    /// [`add_testplatform_hosts`](Self::add_testplatform_hosts) inside its
+    /// [`ClaimScope`].
+    async fn add_testplatform_hosts_in_scope(&mut self) -> Vec<Unserved> {
         let config = self.config.clone();
         let shuffle = self.shuffle;
         let (already, testplatforms, arbiter, owner) = {
@@ -2485,6 +2671,14 @@ impl Session {
         &mut self,
         hosts: Vec<String>,
     ) -> Vec<(String, HostFailure)> {
+        // Frees the claim of a host that never attaches, but not one an earlier
+        // pool selection took.
+        let scope = ClaimScope::new(self);
+        scope.session.add_named_hosts_in_scope(hosts).await
+    }
+
+    /// [`add_named_hosts`](Self::add_named_hosts) inside its [`ClaimScope`].
+    async fn add_named_hosts_in_scope(&mut self, hosts: Vec<String>) -> Vec<(String, HostFailure)> {
         let mut wanted = Vec::with_capacity(hosts.len());
         for host in hosts {
             if self.metadata().base().targets.contains(&host) {
@@ -2500,19 +2694,8 @@ impl Session {
             .base()
             .arbiter
             .zip(self.metadata().base().owner.clone());
-        // A failed connect drops only what `claim_named` took below, never an
-        // earlier pool selection's claims.
-        let mut pre_claims = std::collections::HashSet::new();
-        let mut pre_owned = std::collections::HashSet::new();
         let mut refused = Vec::new();
         if let Some((arbiter, owner)) = &arbitration {
-            let base = self.metadata().base();
-            pre_claims = base.pool_claims.clone();
-            for host in &wanted {
-                if arbiter.owner_of(host).as_ref() == Some(owner) {
-                    pre_owned.insert(host.clone());
-                }
-            }
             let base = self.metadata_mut().base_mut();
             (wanted, refused) = Self::claim_named(arbiter, owner, &mut base.pool_claims, wanted);
         }
@@ -2521,26 +2704,9 @@ impl Session {
         // slots nobody asked about.
         let no_primaries = std::collections::HashSet::new();
         let (_, connect_failures) = self
-            .connect_and_add_hosts(wanted.clone(), &rrid, &no_primaries)
+            .connect_and_add_hosts(wanted, &rrid, &no_primaries)
             .await;
         refused.extend(connect_failures);
-        // Hosts that never attached hold no remote claim and must not keep the
-        // in-process one: the backup phase only releases recorded slots.
-        if let Some((arbiter, owner)) = arbitration {
-            let attached: std::collections::HashSet<String> =
-                self.targets().names().into_iter().collect();
-            let base = self.metadata_mut().base_mut();
-            for host in wanted {
-                if !attached.contains(&host) {
-                    if !pre_claims.contains(&host) {
-                        base.pool_claims.remove(&host);
-                    }
-                    if !pre_owned.contains(&host) {
-                        arbiter.release(&host, &owner);
-                    }
-                }
-            }
-        }
         refused
     }
 
@@ -2813,12 +2979,12 @@ impl Session {
 
         let tp_hosts = match (arbiter, owner) {
             (Some(arbiter), Some(owner)) if !testplatforms.is_empty() => {
-                if let Some(store) =
-                    Self::build_refhosts_store(config, self.http_client().ok()).await
-                {
-                    let (wait, poll) = lock_wait_secs(config);
-                    let mut served = self.metadata().base().pool_slots.clone();
-                    let (chosen, slot_candidates, not_served) = Self::pool_select(
+                let (wait, poll) = lock_wait_secs(config);
+                let mut served = self.metadata().base().pool_slots.clone();
+                let http = self.http_client().ok();
+                let draw = async {
+                    let store = Self::build_refhosts_store(config, http).await?;
+                    let drawn = Self::pool_select(
                         &store,
                         &testplatforms,
                         arbiter,
@@ -2829,6 +2995,16 @@ impl Session {
                         shuffle,
                     )
                     .await;
+                    Some(drawn)
+                };
+                let drawn = tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => {
+                        return (wanted, vec![Unserved::Cancelled { slot: None }]);
+                    }
+                    drawn = draw => drawn,
+                };
+                if let Some((chosen, slot_candidates, not_served)) = drawn {
                     // On the report so `quit` can release them.
                     let base = self.metadata_mut().base_mut();
                     for host in &chosen {
@@ -4265,6 +4441,7 @@ mod tests {
                 .contains("remote-held.invalid")
         );
         assert_eq!(arbiter.owner_of("remote-held.invalid"), None);
+        assert!(s.metadata().base().take_unattached().is_empty());
     }
 
     /// A failed connect drops only the claims this call took: a claim the
@@ -8468,7 +8645,8 @@ mod tests {
             let _ = gate_c.send(());
             (first, c_started)
         };
-        let (out, (first, c_started)) = tokio::join!(Session::connect_bounded(futs, 2), controller);
+        let (out, (first, c_started)) =
+            tokio::join!(Session::connect_bounded(futs, 2, |out| out), controller);
 
         assert_eq!(first, (Some(0), Some(1)), "A and B start under bound 2");
         assert_eq!(
@@ -8510,7 +8688,7 @@ mod tests {
                 (seen, problems)
             };
             let (out, (seen, problems)) =
-                tokio::join!(Session::connect_bounded(futs, bound), controller);
+                tokio::join!(Session::connect_bounded(futs, bound, |out| out), controller);
 
             assert!(problems.is_empty(), "bound {bound}: {problems:?}");
             assert_eq!(
@@ -8547,10 +8725,1186 @@ mod tests {
                 tokio::task::yield_now().await;
             }
         };
-        let (out, ()) = tokio::join!(Session::connect_bounded(futs, 3), controller);
+        let (out, ()) = tokio::join!(Session::connect_bounded(futs, 3, |out| out), controller);
 
         assert_eq!(out, outs);
         let folded: std::collections::HashMap<_, _> = out.into_iter().collect();
         assert_eq!(folded["h"], Ok(3), "later input wins for a duplicate key");
+    }
+
+    /// The states a cancelled or dropped attach leaves behind.
+    mod interrupted_attach {
+        use super::*;
+        use crate::Command;
+        use crate::commands::testkit::{Buffer, matches, product_host};
+        use crate::commands::{AddHost, LoadTemplate};
+        use mtui_hosts::POOL_LOCK_PATH;
+        use mtui_testreport::Unattached;
+        use mtui_types::enums::TargetState;
+
+        const FAST: &str = "fast.invalid";
+        const SLOW: &str = "slow.invalid";
+        /// The first command a host runs once its locks are written.
+        const AFTER_CLAIM: &str = r"LC_ALL=C rpm -qa --qf '%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE} %{ARCH}\n' && echo mtui-package-set-end";
+
+        fn healthy(host: &str) -> MockConnection {
+            product_host(host, "SLES", "15", "5", false)
+        }
+
+        /// A host whose connect never ends.
+        fn hanging(host: &str) -> MockConnection {
+            healthy(host).with_sftp_session_delay(Duration::from_secs(86_400))
+        }
+
+        /// A host that hangs with its locks written, before it is attached.
+        fn hanging_after_claim(host: &str) -> MockConnection {
+            healthy(host).with_blocking_command(AFTER_CLAIM, Arc::default())
+        }
+
+        /// A PI-like session with one slot per host of `hosts`, each on its own arch.
+        fn slots_session(
+            hosts: &[(&str, &MockConnection)],
+        ) -> (tempfile::TempDir, Session, Buffer) {
+            let arches = ["x86_64", "aarch64"];
+            let mut yml = "default:\n".to_owned();
+            for ((host, _), arch) in hosts.iter().zip(arches) {
+                yml.push_str(&format!(
+                    "  - name: {host}\n    arch: {arch}\n    product:\n      name: sles\n      \
+                     version:\n        major: 15\n        minor: 5\n"
+                ));
+            }
+            let (dir, config) = config_with_refhosts_yml(&yml);
+            let tp = format!(
+                "base=sles(major=15,minor=5);arch=[{}]",
+                arches[..hosts.len()].join(",")
+            );
+            let (mut s, buf) = locking_session(config, &[], &[&tp]);
+            s.shuffle = no_shuffle;
+            s.hold_assumed = true;
+            for (host, conn) in hosts {
+                s.inject_mock_connection(host, (*conn).clone());
+            }
+            (dir, s, buf)
+        }
+
+        /// Polls `fut` until `reached`, lets it settle, then drops it.
+        async fn drop_once<F: Future>(fut: F, reached: impl Fn() -> bool) {
+            let settled = async {
+                while !reached() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                for _ in 0..200 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = fut => panic!("the call ended before it could be dropped"),
+                () = settled => {}
+            }
+        }
+
+        fn arbitration(s: &Session) -> (&'static HostArbiter, Owner) {
+            let base = s.metadata().base();
+            (base.arbiter.unwrap(), base.owner.clone().unwrap())
+        }
+
+        /// What `unload`, `session_close` and shutdown do to a report.
+        async fn tear_down(s: &mut Session) {
+            let report = s.metadata_mut();
+            report.release_pool_claims(Duration::from_secs(5)).await;
+            report.base_mut().targets.close(None).await;
+        }
+
+        async fn within<F: Future>(fut: F) -> F::Output {
+            tokio::time::timeout(Duration::from_secs(20), fut)
+                .await
+                .expect("the cancel was never noticed")
+        }
+
+        #[tokio::test]
+        async fn a_slot_of_a_dropped_add_host_is_drawn_again() {
+            let slow = hanging(SLOW);
+            let (_dir, mut s, _buf) = slots_session(&[(SLOW, &slow)]);
+            let (arbiter, _) = arbitration(&s);
+            drop_once(s.add_testplatform_hosts(), || {
+                arbiter.owner_of(SLOW).is_some()
+            })
+            .await;
+            s.inject_mock_connection(SLOW, healthy(SLOW));
+
+            s.add_testplatform_hosts().await;
+
+            assert_eq!(s.targets().names(), [SLOW]);
+        }
+
+        #[tokio::test]
+        async fn a_dropped_add_host_frees_the_hosts_it_did_not_attach() {
+            let (fast, slow) = (healthy(FAST), hanging(SLOW));
+            let (_dir, mut s, _buf) = slots_session(&[(FAST, &fast), (SLOW, &slow)]);
+            let (arbiter, owner) = arbitration(&s);
+
+            drop_once(s.add_testplatform_hosts(), || holds_a_lock(&fast)).await;
+
+            assert_eq!(s.targets().names(), [FAST]);
+            assert_eq!(arbiter.owner_of(FAST), Some(owner));
+            assert_eq!(arbiter.owner_of(SLOW), None);
+            let base = s.metadata().base();
+            assert!(base.pool_claims.contains(FAST) && !base.pool_claims.contains(SLOW));
+            assert!(base.pool_slots.contains_key(FAST) && !base.pool_slots.contains_key(SLOW));
+        }
+
+        #[tokio::test]
+        async fn a_host_attached_before_the_drop_keeps_its_product_drift() {
+            let fast = product_host(FAST, "SLES", "15", "6", false);
+            let slow = hanging(SLOW);
+            let (_dir, mut s, _buf) = slots_session(&[(FAST, &fast), (SLOW, &slow)]);
+
+            drop_once(s.add_testplatform_hosts(), || holds_a_lock(&fast)).await;
+
+            assert_eq!(s.targets().names(), [FAST]);
+            assert!(s.metadata().base().product_warnings.contains_key(FAST));
+        }
+
+        #[tokio::test]
+        async fn a_dropped_named_add_host_frees_its_host() {
+            let slow = hanging(SLOW);
+            let (_dir, mut s, _buf) = slots_session(&[(SLOW, &slow)]);
+            let (arbiter, _) = arbitration(&s);
+
+            drop_once(s.add_named_hosts(vec![SLOW.to_owned()]), || {
+                arbiter.owner_of(SLOW).is_some()
+            })
+            .await;
+
+            assert_eq!(arbiter.owner_of(SLOW), None);
+            assert!(s.metadata().base().pool_claims.is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_drop_while_waiting_for_a_busy_slot_frees_the_drawn_one() {
+            let (fast, slow) = (healthy(FAST), healthy(SLOW));
+            let (_dir, mut s, _buf) = slots_session(&[(FAST, &fast), (SLOW, &slow)]);
+            s.config.lock_wait = 3600;
+            let (arbiter, _) = arbitration(&s);
+            let other: Owner = ("reg".to_owned(), "SUSE:Maintenance:2:2".to_owned());
+            assert!(arbiter.try_acquire(SLOW, &other));
+
+            drop_once(s.add_testplatform_hosts(), || {
+                arbiter.owner_of(FAST).is_some()
+            })
+            .await;
+
+            assert_eq!(arbiter.owner_of(FAST), None);
+            assert_eq!(arbiter.owner_of(SLOW), Some(other));
+        }
+
+        #[tokio::test]
+        async fn a_teardown_releases_a_host_connected_before_the_drop() {
+            let (fast, slow) = (healthy(FAST), hanging(SLOW));
+            let (_dir, mut s, _buf) = slots_session(&[(FAST, &fast), (SLOW, &slow)]);
+            drop_once(s.add_testplatform_hosts(), || holds_a_lock(&fast)).await;
+            assert!(holds_a_lock(&fast), "fixture: nothing to release");
+
+            tear_down(&mut s).await;
+
+            assert!(!holds_a_lock(&fast));
+        }
+
+        #[tokio::test]
+        async fn a_teardown_releases_a_host_dropped_between_its_claim_and_its_attach() {
+            let fast = hanging_after_claim(FAST);
+            let (_dir, mut s, _buf) = slots_session(&[(FAST, &fast)]);
+            drop_once(s.add_testplatform_hosts(), || {
+                fast.commands().iter().any(|c| c == AFTER_CLAIM)
+            })
+            .await;
+            assert!(holds_a_lock(&fast), "fixture: nothing to release");
+            assert!(s.targets().is_empty(), "a half-read host must not attach");
+
+            tear_down(&mut s).await;
+
+            assert!(!holds_a_lock(&fast));
+        }
+
+        /// A host whose attach was dropped with its claim written.
+        async fn dropped_after_claim() -> (tempfile::TempDir, Session, MockConnection) {
+            let fast = hanging_after_claim(FAST);
+            let (dir, mut s, _buf) = slots_session(&[(FAST, &fast)]);
+            drop_once(s.add_testplatform_hosts(), || {
+                fast.commands().iter().any(|c| c == AFTER_CLAIM)
+            })
+            .await;
+            assert!(holds_a_lock(&fast), "fixture: nothing to release");
+            (dir, s, fast)
+        }
+
+        #[tokio::test]
+        async fn the_next_add_host_releases_what_a_dropped_one_left() {
+            let (_dir, mut s, fast) = dropped_after_claim().await;
+            s.inject_mock_connection(FAST, hanging(FAST));
+            s.metadata_mut().base_mut().testplatforms.clear();
+
+            s.add_testplatform_hosts().await;
+
+            assert!(!holds_a_lock(&fast));
+            assert!(s.metadata().base().take_unattached().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_host_that_does_not_answer_the_release_stays_for_the_teardown() {
+            let (_dir, mut s, _fast) = dropped_after_claim().await;
+            s.config.connect_timeout = 0;
+            s.metadata_mut().base_mut().testplatforms.clear();
+            for u in s.metadata().base().take_unattached() {
+                let conn = healthy(FAST).with_blocking_close(Arc::default());
+                let target = Target::with_connection(FAST, TargetState::Enabled, Box::new(conn));
+                s.metadata()
+                    .base()
+                    .unattached
+                    .push(Unattached { target, ..u });
+            }
+
+            s.add_testplatform_hosts().await;
+
+            assert_eq!(s.metadata().base().take_unattached().len(), 1);
+        }
+
+        /// Drops the attach of a host that takes the pool claim only, or the
+        /// operation lock only.
+        async fn teardown_after_a_drop(pool: bool) {
+            let fast = hanging_after_claim(FAST);
+            let (_dir, mut s, _buf) = slots_session(&[(FAST, &fast)]);
+            let base = s.metadata_mut().base_mut();
+            if pool {
+                base.lock_comment.clear();
+                base.pool_claims.insert(FAST.to_owned());
+            }
+            let nobody = std::collections::HashSet::new();
+            let attach = s.connect_and_add_hosts(vec![FAST.to_owned()], "", &nobody);
+            drop_once(attach, || fast.commands().iter().any(|c| c == AFTER_CLAIM)).await;
+            let locks = [POOL_LOCK_PATH, mtui_hosts::TARGET_LOCK_PATH];
+            assert_eq!(
+                locks.map(|l| fast.file_contents(l).is_some()),
+                [pool, !pool],
+                "fixture"
+            );
+
+            tear_down(&mut s).await;
+
+            assert!(!holds_a_lock(&fast));
+        }
+
+        #[tokio::test]
+        async fn a_teardown_releases_a_dropped_attach_with_either_lock_alone() {
+            teardown_after_a_drop(true).await;
+            teardown_after_a_drop(false).await;
+        }
+
+        #[tokio::test]
+        async fn attaching_a_host_retires_the_connection_an_earlier_attach_left() {
+            let fast = hanging_after_claim(FAST).with_blocking_sftp_remove(Arc::default());
+            let (_dir, mut s, _buf) = slots_session(&[(FAST, &fast)]);
+            s.config.connect_timeout = 0;
+            drop_once(s.add_testplatform_hosts(), || {
+                fast.commands().iter().any(|c| c == AFTER_CLAIM)
+            })
+            .await;
+            let again = fast.clone().with_blocking_command("none", Arc::default());
+            s.inject_mock_connection(FAST, again);
+
+            s.add_named_hosts(vec![FAST.to_owned()]).await;
+
+            let target = s.targets_mut().get_mut(FAST).expect("attached");
+            let holder = target.foreign_operation_lock().await.expect("read");
+            assert!(holder.is_none(), "{holder:?}");
+            assert!(target.holds_operation_lock(), "attached without its lock");
+        }
+
+        /// The host an earlier attach left with its operation lock on record,
+        /// and a connection to it that answers again.
+        async fn left_with_its_lock() -> (tempfile::TempDir, Session, MockConnection) {
+            let fast = hanging_after_claim(FAST).with_blocking_sftp_remove(Arc::default());
+            let (dir, mut s, _buf) = slots_session(&[(FAST, &fast)]);
+            s.config.connect_timeout = 0;
+            drop_once(s.add_testplatform_hosts(), || {
+                fast.commands().iter().any(|c| c == AFTER_CLAIM)
+            })
+            .await;
+            // The backup step has no budget at 0 and would hide a refusal.
+            s.config.connect_timeout = 1;
+            let again = fast.with_blocking_command("none", Arc::default());
+            s.inject_mock_connection(FAST, again.clone());
+            (dir, s, again)
+        }
+
+        #[tokio::test]
+        async fn a_pool_draw_takes_back_a_host_this_report_left_locked() {
+            let (_dir, mut s, _again) = left_with_its_lock().await;
+
+            let unserved = s.add_testplatform_hosts().await;
+
+            assert_eq!(unserved, Vec::new());
+            let target = s.targets().get(FAST).expect("attached");
+            assert!(target.holds_operation_lock(), "attached without its lock");
+        }
+
+        /// The file this report left was removed by force and another template of
+        /// this process locked the host; the entry still has the old one on record.
+        #[tokio::test]
+        async fn a_pool_draw_refuses_a_left_host_a_sibling_template_locked_since() {
+            let (_dir, mut s, again) = left_with_its_lock().await;
+            let unblocked = MockConnection::new(FAST);
+            let mut sibling =
+                Target::with_connection(FAST, TargetState::Enabled, Box::new(unblocked.clone()));
+            sibling.set_op_lock_holders(s.op_lock_holders.clone());
+            sibling.set_rrid("SUSE:Maintenance:2:2");
+            sibling.lock("").await.expect("locked");
+            let line = unblocked.file_contents(mtui_hosts::TARGET_LOCK_PATH);
+            let _ = again.with_file(mtui_hosts::TARGET_LOCK_PATH, line.expect("a line"));
+
+            let unserved = s.add_testplatform_hosts().await;
+
+            assert!(s.targets().is_empty(), "attached under another template");
+            let why = format!("{unserved:?}");
+            assert!(why.contains("OperationLocked"), "{why}");
+        }
+
+        #[tokio::test]
+        async fn a_pool_draw_refuses_a_left_host_another_owner_locked_since() {
+            let (_dir, mut s, again) = left_with_its_lock().await;
+            let line = op_lock_line("otheruser", 99, 60);
+            let _ = again.with_file(mtui_hosts::TARGET_LOCK_PATH, line);
+
+            let unserved = s.add_testplatform_hosts().await;
+
+            assert!(s.targets().is_empty());
+            let why = format!("{unserved:?}");
+            assert!(why.contains("OperationLocked { by: \"otheruser\""), "{why}");
+        }
+
+        /// The lock on record is another template's of this process; what this
+        /// report left is a pool claim only.
+        #[tokio::test]
+        async fn a_pool_draw_refuses_a_left_host_a_sibling_template_locked() {
+            let fast = hanging_after_claim(FAST).with_blocking_sftp_remove(Arc::default());
+            let (_dir, mut s, _buf) = slots_session(&[(FAST, &fast)]);
+            s.config.connect_timeout = 0;
+            s.metadata_mut().base_mut().lock_comment.clear();
+            drop_once(s.add_testplatform_hosts(), || {
+                fast.commands().iter().any(|c| c == AFTER_CLAIM)
+            })
+            .await;
+            let mut sibling =
+                Target::with_connection(FAST, TargetState::Enabled, Box::new(fast.clone()));
+            sibling.set_op_lock_holders(s.op_lock_holders.clone());
+            sibling.set_rrid("SUSE:Maintenance:2:2");
+            sibling.lock("").await.expect("locked");
+            // Another host this report left locked says nothing about FAST.
+            let slow = MockConnection::new(SLOW).with_blocking_sftp_remove(Arc::default());
+            let mut target = Target::with_connection(SLOW, TargetState::Enabled, Box::new(slow));
+            target.lock("").await.expect("locked");
+            let left = Unattached {
+                target,
+                pool: false,
+            };
+            s.metadata().base().unattached.push(left);
+            s.config.connect_timeout = 1;
+            let again = fast.with_blocking_command("none", Arc::default());
+            s.inject_mock_connection(FAST, again);
+
+            let unserved = s.add_testplatform_hosts().await;
+
+            assert!(s.targets().is_empty());
+            let why = format!("{unserved:?}");
+            assert!(why.contains("OperationLocked"), "{why}");
+        }
+
+        #[tokio::test]
+        async fn a_claim_that_failed_after_its_write_is_released_at_once() {
+            let fast = healthy(FAST)
+                .with_exclusive_write_timeout(POOL_LOCK_PATH)
+                .with_nth_open_timeout(POOL_LOCK_PATH, 2);
+            let (_dir, mut s, _buf) = slots_session(&[(FAST, &fast)]);
+
+            let unserved = s.add_testplatform_hosts().await;
+
+            let why = format!("{unserved:?}");
+            assert!(why.contains("ClaimFailed"), "{why}");
+            assert!(!holds_a_lock(&fast));
+            assert!(fast.is_closed());
+            assert!(s.metadata().base().unattached.names().is_empty());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn the_release_of_a_failed_claim_is_bounded() {
+            let fast = healthy(FAST)
+                .with_exclusive_write_timeout(POOL_LOCK_PATH)
+                .with_nth_open_timeout(POOL_LOCK_PATH, 2)
+                .with_blocking_sftp_remove(Arc::default());
+            let (_dir, mut s, _buf) = slots_session(&[(FAST, &fast)]);
+            let started = tokio::time::Instant::now();
+
+            let refused = within(s.add_named_hosts(vec![FAST.to_owned()])).await;
+
+            assert_eq!(refused, vec![(FAST.to_owned(), HostFailure::ClaimFailed)]);
+            assert_eq!(started.elapsed(), Duration::from_secs(5));
+            assert_eq!(s.metadata().base().unattached.names(), [FAST]);
+        }
+
+        /// The other session holds the host only while it connects, and fails.
+        #[tokio::test]
+        async fn a_host_another_session_was_trying_is_released_later() {
+            let (_dir, mut s, fast) = dropped_after_claim().await;
+            let (arbiter, (_, rrid)) = arbitration(&s);
+            let other: Owner = ("other".to_owned(), rrid);
+            assert!(arbiter.try_acquire(FAST, &other));
+            s.add_named_hosts(Vec::new()).await;
+            assert!(holds_a_lock(&fast), "released under another session");
+            arbiter.release(FAST, &other);
+
+            s.add_named_hosts(Vec::new()).await;
+
+            assert!(!holds_a_lock(&fast));
+        }
+
+        /// Naming the claim as ours to clear would cost the other session its host.
+        #[tokio::test]
+        async fn a_teardown_says_a_claim_another_session_took_is_not_ours() {
+            let (_dir, mut s, _fast) = dropped_after_claim().await;
+            let (arbiter, (_, rrid)) = arbitration(&s);
+            assert!(arbiter.try_acquire(FAST, &("other".to_owned(), rrid)));
+
+            tear_down(&mut s).await;
+
+            let left = s.metadata().base().leftovers();
+            assert_eq!(
+                left.get(FAST).and_then(|l| l.pool_claim),
+                Some(mtui_hosts::CloseRelease::TakenOver)
+            );
+        }
+
+        /// What the report left, by the pool claim's side only.
+        #[tokio::test]
+        async fn a_teardown_names_a_claim_by_who_holds_it() {
+            for (pool, other, want) in [
+                (true, false, Some(mtui_hosts::CloseRelease::Attempted)),
+                (false, true, None),
+            ] {
+                let conn = MockConnection::new(FAST).failing_sftp_remove();
+                let mut target =
+                    Target::with_connection(FAST, TargetState::Enabled, Box::new(conn));
+                target.lock("").await.expect("locked");
+                if pool {
+                    assert!(target.pool_claim("mtui pool x").await.expect("claimed"));
+                }
+                let (_dir, mut s, _buf) = slots_session(&[(FAST, &healthy(FAST))]);
+                let (arbiter, (_, rrid)) = arbitration(&s);
+                if other {
+                    assert!(arbiter.try_acquire(FAST, &("other".to_owned(), rrid)));
+                }
+                let base = s.metadata().base();
+                base.unattached.push(Unattached { target, pool });
+
+                tear_down(&mut s).await;
+
+                let left = s.metadata().base().leftovers();
+                assert_eq!(left.get(FAST).map(|l| l.pool_claim), Some(want));
+            }
+        }
+
+        /// The new attach loses the pool claim, but the operation lock the
+        /// earlier one wrote is still on the host.
+        #[tokio::test]
+        async fn a_refused_attach_keeps_what_an_earlier_one_left_on_the_host() {
+            let fast = hanging_after_claim(FAST).with_blocking_sftp_remove(Arc::default());
+            let (_dir, mut s, _buf) = slots_session(&[(FAST, &fast)]);
+            s.config.connect_timeout = 0;
+            drop_once(s.add_testplatform_hosts(), || {
+                fast.commands().iter().any(|c| c == AFTER_CLAIM)
+            })
+            .await;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let foreign = format!("{now}:otheruser:99:mtui pool SUSE:Maintenance:2:2 [bob]");
+            let again = fast.clone().with_file(POOL_LOCK_PATH, foreign.into_bytes());
+            s.inject_mock_connection(FAST, again);
+
+            let refused = s.add_named_hosts(vec![FAST.to_owned()]).await;
+
+            assert!(
+                matches!(&refused[..], [(_, HostFailure::ClaimedBy(_))]),
+                "{refused:?}"
+            );
+            assert_eq!(s.metadata().base().take_unattached().len(), 1);
+        }
+
+        /// The second attach takes neither lock itself, but answers for the
+        /// first one's.
+        #[tokio::test]
+        async fn a_dropped_attach_keeps_answering_for_an_earlier_ones_claim() {
+            let fast = hanging_after_claim(FAST).with_blocking_sftp_remove(Arc::default());
+            let (_dir, mut s, _buf) = slots_session(&[(FAST, &fast)]);
+            s.config.connect_timeout = 0;
+            let seen = || fast.commands().iter().filter(|c| *c == AFTER_CLAIM).count();
+            drop_once(s.add_testplatform_hosts(), || seen() == 1).await;
+            s.metadata_mut().base_mut().lock_comment.clear();
+            let nobody = std::collections::HashSet::new();
+
+            let attach = s.connect_and_add_hosts(vec![FAST.to_owned()], "", &nobody);
+            drop_once(attach, || seen() == 2).await;
+
+            let left = s.metadata().base().take_unattached();
+            assert_eq!(left.iter().map(|u| u.pool).collect::<Vec<_>>(), [true]);
+        }
+
+        /// The claim landed but its reply did not, and the read that would
+        /// settle it failed too.
+        #[tokio::test]
+        async fn a_claim_that_failed_after_its_write_is_kept_for_release() {
+            let fast = healthy(FAST)
+                .with_exclusive_write_timeout(POOL_LOCK_PATH)
+                .with_link_lost_on_open(POOL_LOCK_PATH, 2);
+            let (_dir, mut s, _buf) = slots_session(&[(FAST, &fast)]);
+
+            let refused = s.add_named_hosts(vec![FAST.to_owned()]).await;
+
+            assert_eq!(refused, vec![(FAST.to_owned(), HostFailure::ClaimFailed)]);
+            assert!(holds_a_lock(&fast), "fixture: nothing was written");
+            assert_eq!(s.metadata().base().take_unattached().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_host_being_released_cannot_be_claimed_by_another_session() {
+            let (_dir, s, _fast) = dropped_after_claim().await;
+            let (arbiter, (_, rrid)) = arbitration(&s);
+            let _releasing = s.metadata().base().take_unattached();
+
+            assert!(!arbiter.try_acquire(FAST, &("other".to_owned(), rrid)));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_dead_waiting_host_delays_the_next_add_host_by_seconds_only() {
+            for (connect_timeout, bound) in [(60, 5), (2, 2)] {
+                let fast = hanging_after_claim(FAST).with_blocking_sftp_remove(Arc::default());
+                let (_dir, mut s, _buf) = slots_session(&[(FAST, &fast)]);
+                s.config.connect_timeout = connect_timeout;
+                drop_once(s.add_testplatform_hosts(), || {
+                    fast.commands().iter().any(|c| c == AFTER_CLAIM)
+                })
+                .await;
+                let started = tokio::time::Instant::now();
+
+                s.add_named_hosts(Vec::new()).await;
+
+                let took = started.elapsed();
+                assert_eq!(took, Duration::from_secs(bound));
+                assert_eq!(s.metadata().base().take_unattached().len(), 1);
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_cancel_after_the_claim_does_not_wait_out_a_dead_host() {
+            let (_dir, mut s, _buf) = slots_session(&[(FAST, &healthy(FAST))]);
+            let fast = hanging_after_claim(FAST)
+                .with_blocking_sftp_remove(Arc::default())
+                .with_cancel_on_command(AFTER_CLAIM, s.cancel_token());
+            s.inject_mock_connection(FAST, fast);
+            let started = tokio::time::Instant::now();
+
+            let refused = within(s.add_named_hosts(vec![FAST.to_owned()])).await;
+
+            assert_eq!(refused, vec![(FAST.to_owned(), HostFailure::Cancelled)]);
+            assert_eq!(started.elapsed(), Duration::from_secs(5));
+            assert_eq!(s.metadata().base().unattached.names(), [FAST]);
+        }
+
+        /// Our own write may have been cut into an empty file: it is given up,
+        /// so the log is the only place that names the host.
+        #[tokio::test]
+        async fn an_empty_claim_file_is_given_up_with_a_warning() {
+            use crate::commands::testkit::log_capture;
+            let (_dir, mut s, _buf) = slots_session(&[(FAST, &healthy(FAST))]);
+            let conn = MockConnection::new(FAST).with_file(POOL_LOCK_PATH, "");
+            let target = Target::with_connection(FAST, TargetState::Enabled, Box::new(conn));
+            let base = s.metadata().base();
+            base.unattached.push(Unattached { target, pool: true });
+            log_capture::start();
+
+            s.add_named_hosts(Vec::new()).await;
+
+            let logged = log_capture::take();
+            assert!(
+                logged.iter().any(|e| e.fields.contains(FAST)
+                    && e.message
+                        .as_deref()
+                        .is_some_and(|m| m.contains("pool claim"))),
+                "{:?}",
+                logged.iter().map(|e| &e.fields).collect::<Vec<_>>()
+            );
+            assert!(s.metadata().base().unattached.names().is_empty());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_cancel_stops_the_release_of_what_an_earlier_attach_left() {
+            let fast = hanging_after_claim(FAST).with_blocking_sftp_remove(Arc::default());
+            let (_dir, mut s, _buf) = slots_session(&[(FAST, &fast)]);
+            drop_once(s.add_testplatform_hosts(), || {
+                fast.commands().iter().any(|c| c == AFTER_CLAIM)
+            })
+            .await;
+            s.config.connect_timeout = 30;
+            s.cancel_token().cancel();
+            let started = tokio::time::Instant::now();
+
+            within(s.add_named_hosts(Vec::new())).await;
+
+            assert_eq!(started.elapsed(), Duration::ZERO, "waited for a dead host");
+            assert_eq!(s.metadata().base().take_unattached().len(), 1);
+        }
+
+        /// The load waits for a slot whose only host is busy.
+        #[tokio::test]
+        async fn an_autoconnect_cancelled_while_picking_hosts_is_stopped() {
+            let (fast, slow) = (healthy(FAST), healthy(SLOW));
+            let (_dir, mut s, _buf) = slots_session(&[(FAST, &fast), (SLOW, &slow)]);
+            s.config.lock_wait = 3600;
+            let (arbiter, (_, rrid)) = arbitration(&s);
+            let other: Owner = ("reg".to_owned(), "SUSE:Maintenance:2:2".to_owned());
+            assert!(arbiter.try_acquire(SLOW, &other));
+            let token = s.cancel_token();
+            let cancel = async {
+                while arbiter.owner_of(FAST).is_none() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                token.cancel();
+            };
+
+            let (stopped, ()) = tokio::join!(within(s.autoconnect_active(&rrid)), cancel);
+
+            assert!(stopped, "the load would report success");
+            assert!(s.targets().is_empty());
+        }
+
+        /// The drawn host has no command set, and the only other one is busy.
+        #[tokio::test]
+        async fn an_autoconnect_cancelled_in_its_backup_step_is_stopped() {
+            let unusable = product_host(FAST, "SLES", "15", "5", true)
+                .with_sftp_session_delay(Duration::from_millis(50));
+            let (dir, mut s, _buf) = slots_session(&[(FAST, &unusable)]);
+            let yml = dir.path().join("refhosts.yml");
+            let row = std::fs::read_to_string(&yml).unwrap();
+            let sibling = row.replace("default:\n", "").replace(FAST, SLOW);
+            std::fs::write(&yml, row + &sibling).unwrap();
+            s.config.lock_wait = 3600;
+            s.config.connect_timeout = 60;
+            let (arbiter, (_, rrid)) = arbitration(&s);
+            let other: Owner = ("reg".to_owned(), "SUSE:Maintenance:2:2".to_owned());
+            assert!(arbiter.try_acquire(SLOW, &other));
+            let token = s.cancel_token();
+            let cancel = async {
+                for drawn in [true, false] {
+                    while arbiter.owner_of(FAST).is_some() != drawn {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }
+                token.cancel();
+            };
+
+            let (stopped, ()) = tokio::join!(within(s.autoconnect_active(&rrid)), cancel);
+
+            assert!(stopped, "the load would report success");
+        }
+
+        #[tokio::test]
+        async fn an_attach_takes_over_its_own_hosts_entry_only() {
+            let (_dir, mut s, _buf) = slots_session(&[(SLOW, &healthy(SLOW))]);
+            s.config.connect_timeout = 0;
+            for host in [FAST, SLOW] {
+                let conn = MockConnection::new(host).with_blocking_sftp_remove(Arc::default());
+                let mut target =
+                    Target::with_connection(host, TargetState::Enabled, Box::new(conn));
+                target.lock("").await.expect("locked");
+                let pool = false;
+                let base = s.metadata().base();
+                base.unattached.push(Unattached { target, pool });
+            }
+
+            let refused = s.add_named_hosts(vec![SLOW.to_owned()]).await;
+
+            assert_eq!(refused, Vec::new());
+            assert_eq!(s.metadata().base().unattached.names(), [FAST]);
+        }
+
+        #[tokio::test]
+        async fn a_cancel_stops_the_inventory_download_of_the_backup_step() {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::any())
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200).set_delay(Duration::from_secs(3600)),
+                )
+                .mount(&server)
+                .await;
+            let (dir, mut s, arbiter, owner, rrid) = pool_session(60, 0);
+            let mut config = s.config.clone();
+            config.refhosts_resolvers = "https".to_owned();
+            config.refhosts_https_uri = format!("{}/refhosts.yml", server.uri());
+            config.refhosts_path = dir.path().join("cache.yml");
+            let candidates = [FAST.to_owned(), SLOW.to_owned()];
+            wire_pool(&mut s, arbiter, &owner, &[("slot", &candidates)], &[FAST]);
+            let token = s.cancel_token();
+            let cancel = async {
+                while server.received_requests().await.unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                token.cancel();
+            };
+
+            let failures =
+                std::collections::HashMap::from([(FAST.to_owned(), HostFailure::Unreachable)]);
+            let primaries = std::collections::HashSet::from([FAST.to_owned()]);
+            let injected = std::collections::HashMap::new();
+            let backups = s.connect_pool_backups(
+                &config,
+                rrid,
+                &candidates[..1],
+                failures,
+                None,
+                &primaries,
+                &injected,
+                true,
+                HostArbiter::try_acquire,
+            );
+            let ((_, unserved, _), ()) = tokio::join!(within(backups), cancel);
+
+            let slot = Some("slot".to_owned());
+            assert_eq!(unserved, vec![Unserved::Cancelled { slot }]);
+        }
+
+        #[tokio::test]
+        async fn a_backup_host_attached_before_the_drop_keeps_its_product_drift() {
+            let fast = product_host(FAST, "SLES", "15", "6", false);
+            let slow = hanging(SLOW);
+            let (_dir, mut s, _buf) = slots_session(&[(FAST, &fast), (SLOW, &slow)]);
+            s.config.connect_timeout = 60;
+            let (arbiter, owner) = arbitration(&s);
+            let dead = closed_addrs(2);
+            wire_pool(
+                &mut s,
+                arbiter,
+                &owner,
+                &[
+                    ("a", &[dead[0].clone(), FAST.to_owned()]),
+                    ("b", &[dead[1].clone(), SLOW.to_owned()]),
+                ],
+                &[&dead[0], &dead[1]],
+            );
+            let primaries = dead.iter().cloned().collect();
+
+            let attach = s.connect_and_add_hosts(dead.clone(), &owner.1, &primaries);
+            drop_once(attach, || arbiter.owner_of(SLOW).is_some()).await;
+
+            assert_eq!(s.targets().names(), [FAST]);
+            assert!(s.metadata().base().product_warnings.contains_key(FAST));
+        }
+
+        /// Someone else's claim is not a failure to report.
+        #[tokio::test]
+        async fn a_claim_taken_over_since_is_given_up_without_a_warning() {
+            use crate::commands::testkit::log_capture;
+            let (_dir, mut s, _buf) = slots_session(&[(FAST, &healthy(FAST))]);
+            let conn = MockConnection::new(FAST);
+            let mut target =
+                Target::with_connection(FAST, TargetState::Enabled, Box::new(conn.clone()));
+            assert!(target.pool_claim("mtui pool x").await.expect("claimed"));
+            let foreign = "9999999999:otheruser:99:mtui pool SUSE:Maintenance:2:2 [bob]";
+            let _ = conn.with_file(POOL_LOCK_PATH, foreign);
+            let base = s.metadata().base();
+            base.unattached.push(Unattached { target, pool: true });
+            log_capture::start();
+
+            s.add_named_hosts(Vec::new()).await;
+
+            let logged: Vec<String> = log_capture::take()
+                .into_iter()
+                .filter_map(|e| e.message)
+                .collect();
+            assert!(s.metadata().base().unattached.names().is_empty());
+            assert!(!logged.is_empty(), "fixture: nothing was captured");
+            assert!(
+                !logged.iter().any(|m| m.contains("unlock of the pool")),
+                "{logged:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_cancelled_named_add_host_sorts_every_reason_into_one_list() {
+            let (_dir, mut s, _buf) =
+                slots_session(&[(FAST, &healthy(FAST)), (SLOW, &healthy(SLOW))]);
+            let (arbiter, _) = arbitration(&s);
+            let other: Owner = ("reg".to_owned(), "SUSE:Maintenance:2:2".to_owned());
+            assert!(arbiter.try_acquire(SLOW, &other));
+            s.cancel_token().cancel();
+
+            let args = matches(&AddHost, &["-t", SLOW, "-t", FAST]);
+            let err = within(AddHost.call(&mut s, &args)).await.unwrap_err();
+
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "cancelled: not attached: {FAST} (cancelled), \
+                     {SLOW} (claimed by SUSE:Maintenance:2:2)"
+                )
+            );
+        }
+
+        /// The new report takes the saved copy's lock while it loads, so the one
+        /// it replaced must not reach for it once the autoconnect is cancelled.
+        /// One blocking thread, so that the attempt's warning can be captured.
+        #[test]
+        #[serial_test::serial(global_arbiter, osc_config_env)]
+        fn a_reload_cancelled_while_connecting_leaves_the_saved_copy_to_the_new_report() {
+            use crate::commands::testkit::log_capture;
+
+            let _oscrc = crate::commands::testkit::NoOscrc::set();
+            let rrid = "SUSE:Maintenance:7:4";
+            let host = "host-default-aarch64";
+            let edit = |doc: &mut serde_json::Value| {
+                doc["install"]["test_platforms"] = serde_json::json!([{
+                    "base": {"class": "sles", "major": "15", "minor": "5"},
+                    "archs": ["aarch64"],
+                }]);
+            };
+            let test = async {
+                let hosts = [(host.to_owned(), healthy(host))];
+                let (mut first, _dirs, _servers) =
+                    autoconnecting_load_with(rrid, edit, &hosts).await;
+                let args = matches(&LoadTemplate, &["-a", rrid]);
+                LoadTemplate.call(&mut first, &args).await.expect("loaded");
+                let config = first.config.clone();
+                let dir = config.template_dir.join(rrid);
+                tear_down(&mut first).await;
+                let base = first.metadata_mut().base_mut();
+                base.mark_document_authored(&["/comment"]).expect("saved");
+                drop(first);
+
+                let mut s = Session::new(config, false);
+                s.shuffle = no_shuffle;
+                s.inject_mock_connection(host, healthy(host));
+                LoadTemplate.call(&mut s, &args).await.expect("loaded");
+                tear_down(&mut s).await;
+                s.inject_mock_connection(host, hanging(host));
+                let token = s.cancel_token();
+                let cancel = async {
+                    while mtui_hosts::get_arbiter().owner_of(host).is_none() {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    token.cancel();
+                };
+                tokio::task::spawn_blocking(log_capture::start)
+                    .await
+                    .unwrap();
+
+                let args = matches(&LoadTemplate, &["-a", rrid, "--restore-uncommitted"]);
+                let (got, ()) = tokio::join!(within(LoadTemplate.call(&mut s, &args)), cancel);
+
+                assert!(
+                    matches!(&got, Err(CommandError::Cancelled(m)) if m.starts_with("loaded ")),
+                    "{got:?}"
+                );
+                assert!(s.metadata().base().document_dirty, "not restored");
+                assert!(
+                    mtui_testreport::uncommitted::held_by_other(&dir),
+                    "the loaded report lost the lock"
+                );
+                let logged: Vec<String> = tokio::task::spawn_blocking(log_capture::take)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|e| e.message)
+                    .collect();
+                assert!(
+                    !logged.iter().any(|m| m.contains("saved copy's lock")),
+                    "{logged:?}"
+                );
+            };
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .thread_keep_alive(Duration::from_secs(600))
+                .build()
+                .unwrap()
+                .block_on(test);
+        }
+
+        #[tokio::test]
+        async fn a_cancel_stops_the_inventory_download_of_a_named_attach() {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::any())
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200).set_delay(Duration::from_secs(3600)),
+                )
+                .mount(&server)
+                .await;
+            let fast = healthy(FAST);
+            let (dir, mut s, _buf) = slots_session(&[(FAST, &fast)]);
+            s.config.refhosts_resolvers = "https".to_owned();
+            s.config.refhosts_https_uri = format!("{}/refhosts.yml", server.uri());
+            s.config.refhosts_path = dir.path().join("cache.yml");
+            let token = s.cancel_token();
+            let cancel = async {
+                while server.received_requests().await.unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                token.cancel();
+            };
+
+            let add = s.add_named_hosts(vec![FAST.to_owned()]);
+            let (refused, ()) = tokio::join!(within(add), cancel);
+
+            assert_eq!(refused, vec![(FAST.to_owned(), HostFailure::Cancelled)]);
+            assert!(fast.events().is_empty(), "dialled after the cancel");
+        }
+
+        #[tokio::test]
+        async fn a_host_this_update_draws_again_is_still_its_own_to_release() {
+            let (_dir, s, _fast) = dropped_after_claim().await;
+            let (arbiter, owner) = arbitration(&s);
+            assert!(arbiter.try_acquire(FAST, &owner));
+
+            assert_eq!(s.metadata().base().take_unattached().len(), 1);
+        }
+
+        /// A cancel outranks a spent budget: no backup was tried because of it.
+        #[tokio::test]
+        async fn a_slot_left_by_a_cancel_is_not_called_out_of_budget() {
+            let (_dir, mut s, arbiter, owner, rrid) = pool_session(0, 0);
+            wire_pool(
+                &mut s,
+                arbiter,
+                &owner,
+                &[("slot", &[FAST.to_owned(), SLOW.to_owned()])],
+                &[FAST],
+            );
+            s.cancel_token().cancel();
+            let primaries = std::collections::HashSet::from([FAST.to_owned()]);
+
+            let (unserved, _) = s
+                .connect_and_add_hosts(vec![FAST.to_owned()], rrid, &primaries)
+                .await;
+
+            let slot = Some("slot".to_owned());
+            assert_eq!(unserved, vec![Unserved::Cancelled { slot }]);
+        }
+
+        #[tokio::test]
+        async fn a_teardown_leaves_a_claim_another_session_took_for_the_same_update() {
+            let (_dir, mut s, fast) = dropped_after_claim().await;
+            let (arbiter, (_, rrid)) = arbitration(&s);
+            assert!(arbiter.try_acquire(FAST, &("other".to_owned(), rrid)));
+
+            tear_down(&mut s).await;
+
+            assert!(fast.file_contents(POOL_LOCK_PATH).is_some());
+        }
+
+        #[tokio::test]
+        async fn a_teardown_releases_a_host_another_update_is_only_trying() {
+            let (_dir, mut s, fast) = dropped_after_claim().await;
+            let (arbiter, _) = arbitration(&s);
+            let other = ("reg".to_owned(), "SUSE:Maintenance:2:2".to_owned());
+            assert!(arbiter.try_acquire(FAST, &other));
+
+            tear_down(&mut s).await;
+
+            assert!(!holds_a_lock(&fast));
+        }
+
+        #[tokio::test]
+        async fn the_locks_of_a_host_attached_since_are_not_released() {
+            let (_dir, mut s, fast) = dropped_after_claim().await;
+            s.targets_mut().add(Target::with_connection(
+                FAST,
+                TargetState::Enabled,
+                Box::new(fast.clone()),
+            ));
+
+            s.add_named_hosts(Vec::new()).await;
+
+            assert!(fast.file_contents(POOL_LOCK_PATH).is_some());
+        }
+
+        #[tokio::test]
+        async fn a_cancelled_named_add_host_names_every_host_it_did_not_attach() {
+            let (fast, slow) = (healthy(FAST), hanging(SLOW));
+            let (_dir, mut s, _buf) = slots_session(&[(FAST, &fast), (SLOW, &slow)]);
+            let fast = fast.with_cancel_on_command(AFTER_CLAIM, s.cancel_token());
+            s.inject_mock_connection(FAST, fast);
+            s.config.max_parallel = 1;
+
+            let args = matches(&AddHost, &["-t", FAST, "-t", SLOW]);
+            let err = within(AddHost.call(&mut s, &args)).await.unwrap_err();
+
+            assert_eq!(
+                err.to_string(),
+                format!("cancelled: added {FAST}; not attached: {SLOW} (cancelled)")
+            );
+        }
+
+        #[tokio::test]
+        async fn a_cancel_while_waiting_for_a_busy_slot_is_noticed() {
+            let (fast, slow) = (healthy(FAST), healthy(SLOW));
+            let (_dir, mut s, buf) = slots_session(&[(FAST, &fast), (SLOW, &slow)]);
+            s.config.lock_wait = 3600;
+            let (arbiter, _) = arbitration(&s);
+            let other: Owner = ("reg".to_owned(), "SUSE:Maintenance:2:2".to_owned());
+            assert!(arbiter.try_acquire(SLOW, &other));
+            let token = s.cancel_token();
+            let cancel = async {
+                while arbiter.owner_of(FAST).is_none() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                token.cancel();
+            };
+
+            let args = matches(&AddHost, &[]);
+            let (got, ()) = tokio::join!(within(AddHost.call(&mut s, &args)), cancel);
+
+            assert!(matches!(got, Err(CommandError::Cancelled(_))), "{got:?}");
+            assert_eq!(arbiter.owner_of(FAST), None);
+            assert!(buf.contents().contains("cancelled while picking hosts"));
+            assert!(!buf.contents().contains("no reference hosts"));
+        }
+
+        /// The primary fails and its only sibling is busy: the backup wait must
+        /// see the cancel too.
+        #[tokio::test]
+        async fn a_cancel_while_waiting_for_a_busy_sibling_is_noticed() {
+            let (_dir, mut s, arbiter, owner, rrid) = pool_session(60, 3600);
+            let primary = closed_addr();
+            wire_pool(
+                &mut s,
+                arbiter,
+                &owner,
+                &[("slot", &[primary.clone(), SLOW.to_owned()])],
+                &[&primary],
+            );
+            let other: Owner = ("reg".to_owned(), "SUSE:Maintenance:2:2".to_owned());
+            assert!(arbiter.try_acquire(SLOW, &other));
+            let token = s.cancel_token();
+            let cancel = async {
+                while arbiter.owner_of(&primary).is_some() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                token.cancel();
+            };
+
+            let primaries = std::collections::HashSet::from([primary.clone()]);
+            let attach = s.connect_and_add_hosts(vec![primary.clone()], rrid, &primaries);
+            let ((unserved, _), ()) = tokio::join!(within(attach), cancel);
+
+            let slot = Some("slot".to_owned());
+            assert_eq!(unserved, vec![Unserved::Cancelled { slot }]);
+        }
+
+        #[tokio::test]
+        async fn a_cancelled_add_host_says_what_it_attached_and_keeps_only_that() {
+            let (fast, slow) = (healthy(FAST), hanging(SLOW));
+            let (_dir, mut s, buf) = slots_session(&[(FAST, &fast), (SLOW, &slow)]);
+            let (arbiter, _) = arbitration(&s);
+            let token = s.cancel_token();
+            let cancel = async {
+                while !holds_a_lock(&fast) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                for _ in 0..200 {
+                    tokio::task::yield_now().await;
+                }
+                token.cancel();
+            };
+
+            let args = matches(&AddHost, &[]);
+            let (got, ()) = tokio::join!(within(AddHost.call(&mut s, &args)), cancel);
+
+            let err = got.unwrap_err();
+            assert!(
+                matches!(&err, CommandError::Cancelled(m) if m.contains(&format!("added {FAST}"))),
+                "{err:?}"
+            );
+            assert_eq!(s.targets().names(), [FAST]);
+            assert_eq!(arbiter.owner_of(SLOW), None);
+            let out = buf.contents();
+            assert!(
+                out.ends_with("unserved slot sles 15-5 aarch64: cancelled\n"),
+                "{out}"
+            );
+            assert!(!out.contains("skipped"), "{out}");
+        }
+
+        #[tokio::test]
+        async fn a_cancel_after_the_claim_releases_the_host() {
+            let fast = healthy(FAST);
+            let (_dir, mut s, _buf) = slots_session(&[(FAST, &fast)]);
+            let fast =
+                hanging_after_claim(FAST).with_cancel_on_command(AFTER_CLAIM, s.cancel_token());
+            s.inject_mock_connection(FAST, fast.clone());
+
+            let args = matches(&AddHost, &[]);
+            let err = within(AddHost.call(&mut s, &args)).await.unwrap_err();
+
+            assert_eq!(
+                err.to_string(),
+                "cancelled: no reference hosts resolved/connected; add_host again draws the \
+                 slots still without a host"
+            );
+            assert!(s.targets().is_empty());
+            assert!(
+                fast.sftp_ops().iter().any(|op| matches!(
+                    op,
+                    mtui_hosts::MockSftpOp::Write { path, .. }
+                        if path.as_path() == std::path::Path::new(POOL_LOCK_PATH)
+                )),
+                "fixture: the host was never claimed"
+            );
+            assert!(!holds_a_lock(&fast));
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(global_arbiter, osc_config_env)]
+        async fn a_cancelled_load_keeps_the_template_and_says_its_hosts_are_missing() {
+            let _no_oscrc = crate::commands::testkit::NoOscrc::set();
+            let rrid = "SUSE:Maintenance:7:3";
+            let edit = |doc: &mut serde_json::Value| {
+                doc["install"]["test_platforms"] = serde_json::json!([{
+                    "base": {"class": "sles", "major": "15", "minor": "5"},
+                    "archs": ["aarch64"],
+                }]);
+            };
+            let host = "host-default-aarch64";
+            let slow = hanging(host);
+            let (mut s, _dirs, _servers) =
+                autoconnecting_load_with(rrid, edit, &[(host.to_owned(), slow)]).await;
+            let token = s.cancel_token();
+            let cancel = async {
+                while mtui_hosts::get_arbiter().owner_of(host).is_none() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                token.cancel();
+            };
+
+            let args = matches(&LoadTemplate, &["-a", rrid]);
+            let (got, ()) = tokio::join!(within(LoadTemplate.call(&mut s, &args)), cancel);
+
+            let err = got.unwrap_err();
+            assert!(
+                matches!(&err, CommandError::Cancelled(m)
+                    if m.contains(&format!("loaded {rrid}")) && m.contains("0 hosts connected")),
+                "{err:?}"
+            );
+            assert!(s.templates.contains(rrid));
+            assert_eq!(mtui_hosts::get_arbiter().owner_of(host), None);
+        }
     }
 }

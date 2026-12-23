@@ -388,10 +388,12 @@ session keeps its `session_cap` slot. A foreground call that was running closes
 the session again when it ends. A background job does not: the session is
 retried at the next idle sweep that finds nothing holding it, which can be
 well after the job ended, and once at shutdown. The job's result cannot be read
-meanwhile, since the handle no longer resolves. A pool-claim release that did
-not finish is reported once, in that reply: the hosts are disconnected by then,
-so the retry has no claim left to release and the claim stays on the host until
-`[lock] pool_stale_age`.
+meanwhile, since the handle no longer resolves. A lock release that did
+not finish, or that failed on a host an unfinished `add_host` or load left, also
+makes the close incomplete. The reply does not name the host, the server's log
+does. A host left by an unfinished `add_host` or load is given up then: a lock
+still on it stays until it is reaped as stale or removed by hand. An attached
+host is tried again only while it is still connected.
 
 ## Multiple templates: scoping and fan-out
 
@@ -1574,7 +1576,10 @@ and nothing is written there.
   `transactional-update.conf but root mode unknown`, an
   unrecognised product, or an unreadable base product), the retry budget
   spent, or the refhosts inventory unavailable. The call still
-  returns `Ok` in that case, so these lines are the signal to check.
+  returns `Ok` in that case, so these lines are the signal to check. A cancel
+  that leaves a slot without a host fails the call as cancelled instead,
+  naming the hosts it added, if any; with `-t` it names the hosts it did not attach
+  too.
 - With an update loaded, `add_host -t` refuses a host the update workflow
   cannot drive: `could not attach any requested host: <host> (<reason>)` when
   none attached. With nothing loaded it attaches such a host for `run`, `get`
@@ -3300,7 +3305,9 @@ Four job-control tools manage them:
   return success, so their job ends `done`, not `cancelled`, with the reply text
   saying what was and was not finished. That covers `regenerate`'s wait only: a
   cancel while it reloads the finished report ends the job `cancelled`, as does a
-  cancel while `load_template` waits for TeReGen. Any other command that returns
+  cancel while `load_template` waits for TeReGen. A cancel while `load_template`
+  connects the reference hosts does so too, but the template stays loaded with
+  the hosts connected by then. Any other command that returns
   success within one second of the cancel also ends `done` with its output, and
   the reply says `job <id> ended done, not cancelled`. A command that really
   fails in that second, rather than stopping on the cancel, ends `failed` with
@@ -3338,7 +3345,9 @@ report it as released.
 The reply distinguishes: which hosts are now unlocked; which are still locked and
 by whom (check with `list_locks`; `unlock --force` releases the whole group of
 every loaded template); which release failed (check with `list_locks` and retry
-`unlock` once the host is reachable); and which
+`unlock` once the host is reachable); which hosts an unfinished
+`add_host` or load left with a lock possibly written, which the next `add_host`
+or `unload` tries to release; and which
 **templates** could not be reached inside the release budget, whose lock state is
 therefore unknown. A cancel with no held lock to act on says nothing extra.
 
