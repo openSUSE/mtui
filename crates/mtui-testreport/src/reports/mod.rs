@@ -12,7 +12,8 @@ pub mod sl;
 pub(crate) mod update_flow;
 
 pub use update_flow::{
-    CommandSetGap, HostProductKey, missing_command_set, warn_on_unlock_failures,
+    CommandSetGap, HostProductKey, missing_command_set, unlock_failure_message,
+    warn_on_unlock_failures,
 };
 
 pub use null::NullReport;
