@@ -16,8 +16,8 @@ marked `*`), [`switch`](cli.md#switch) changes the active one, and
 [`unload`](cli.md#unload) drops one (closing only *its* host connections).
 
 Session-level commands (`load_template`, `unload`, `switch`, `list_templates`,
-`list_refhosts`, `updates`, `config`, `whoami`, `teregen_login`, `set_log_level`,
-`help`, `quit`)
+`list_refhosts`, `updates`, `review_state`, `config`, `whoami`, `teregen_login`,
+`set_log_level`, `help`, `quit`)
 take no template flag: each runs exactly once, never fans out, and accepts
 neither `-T` nor `--all-templates`.
 
@@ -34,7 +34,8 @@ When more than one template is loaded, a command has one of three scopes:
 - **Explicit** — host-mutating and remote-write commands (`update`,
   `prepare`, `downgrade`, `install`, `uninstall`, `set_repo`, `run`, `reboot`,
   `lock`, `unlock`, `add_host`, `remove_host`, `get`, `put`, `approve`,
-  `reject`, `assign`, `unassign`, `request_review`, `commit`) **never
+  `reject`, `assign`, `unassign`, `request_review`, `commit`,
+  `report_artifact_put`) **never
   implicitly fan out**: bare, they act on exactly one template — the active
   one in the REPL, or the sole loaded one — and refuse rather than guess when
   several are loaded headlessly and none is named.
@@ -387,11 +388,10 @@ Who holds the review is read fresh on every call, at most 30 seconds, the way
 too. TeReGen's `assignees` are never consulted, and no earlier answer is
 reused.
 
-- **Gitea** (an SLFO update on the Gitea workflow): you hold the review when
-  the group's last assign marker names your Gitea login (the token's owner).
-- **OBS** (Maintenance and Product Increment updates, and an SLFO update on
-  the OBS workflow): every open qam group review of a group you belong to must
-  be held by you, and you must hold at least one. The refusal names each group
+- **Gitea** (SLFO updates): you hold the review when the group's last assign
+  marker names your Gitea login (the token's owner).
+- **OBS** (Maintenance and Product Increment updates): every open qam group
+  review of a group you belong to must be held by you, and you must hold at least one. The refusal names each group
   you do not hold, as `qam-sle (unassigned)`, `qam-teradata (held by alice)`
   or `qam-x (holder unclear)`. An open review of a group you are not in is
   ignored. When your OBS groups cannot be read, every open group counts and

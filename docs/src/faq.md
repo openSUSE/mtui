@@ -53,7 +53,8 @@ command that acts on a template takes its scope from the command: read/annotate
 commands (`list_*` other than `list_products`, `show_*`, `openqa_*`, `export`,
 `checkout`, `comment`, …) cover every loaded template, and the rest act on the
 active one (session-level commands
-such as `list_templates`, `updates` or `config` take no template flag). Scope a
+such as `list_templates`, `list_refhosts`, `updates` or `config` take no
+template flag). Scope a
 call with `-T <RRID>`/`--template <RRID>`, or fan out with `--all-templates`.
 Under fan-out each template gets its own `=== <RRID> ===` banner. See
 [Workflow concepts](concepts.md#fan-out-across-templates).
