@@ -1681,6 +1681,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   template or session of the same mtui process holds on a host they refuse for
   it. That happened where mtui did not recognise the holder, for example a host
   attached under two names (#1271).
+- `list_history -e uninstall` lists the `uninstall-sent` and `uninstall` rows
+  of a host's history; the value was refused, so they showed only in an
+  unfiltered listing. **MCP schema note:** the `event` enum of `list_history`
+  gains `uninstall` (#1258).
 - The MCP audit record no longer keeps the password in, for example,
   `<ESC>[31mhttps://a\x@<ESC>[?/user:password@host/p`, where a colour code or
   an invisible character stands right before a URL or in its scheme, and a

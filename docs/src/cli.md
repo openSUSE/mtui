@@ -699,7 +699,7 @@ Options:
   -e, --event <event>
           event type to list (repeatable)
           
-          [possible values: connect, disconnect, install, update, downgrade, prepare]
+          [possible values: connect, disconnect, install, uninstall, update, downgrade, prepare]
 
   -h, --help
           Print help

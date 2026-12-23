@@ -499,6 +499,7 @@ expression: pretty
               "connect",
               "disconnect",
               "install",
+              "uninstall",
               "update",
               "downgrade",
               "prepare"
