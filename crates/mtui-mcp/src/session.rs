@@ -8339,6 +8339,72 @@ mod tests {
         assert!(!still_locked(&beta), "host-beta is still locked");
     }
 
+    /// The hosts of `rrid`'s report.
+    async fn hosts_of(sess: &McpSession, rrid: &str) -> Vec<String> {
+        let entry = sess.session().lock().await.templates.handle(rrid);
+        let report = entry.expect("loaded").lock_owned().await;
+        report.base().targets.names()
+    }
+
+    /// Gives `rrid`'s hosts a product, without which no uninstall is planned.
+    async fn set_products(sess: &McpSession, rrid: &str) {
+        use mtui_types::{SystemProduct, system::System};
+        let entry = sess.session().lock().await.templates.handle(rrid);
+        let mut report = entry.expect("loaded").lock_owned().await;
+        for target in report.base_mut().targets.targets_mut() {
+            let product = SystemProduct::new("SLES", "15.5", "x86_64");
+            target.set_system(System::new(product, Default::default(), false), false);
+        }
+    }
+
+    /// As for `run`, for a command that moves its hosts out of the report while
+    /// it runs, with every host selected and with only one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn forced_cancel_of_a_splitting_command_unlocks_and_keeps_the_hosts() {
+        for (argv, unlocked) in [
+            (vec!["pkg"], "unlocked: host-alpha, host-beta"),
+            (vec!["-t", "host-alpha", "pkg"], "unlocked: host-alpha"),
+        ] {
+            let alpha = MockConnection::new("host-alpha").with_run_delay(Duration::from_secs(600));
+            let beta = MockConnection::new("host-beta").with_run_delay(Duration::from_secs(600));
+            let sess = session(Config::default());
+            load_with_hosts(
+                &sess,
+                LOCK_RRID_A,
+                &[("host-alpha", alpha.clone()), ("host-beta", beta.clone())],
+            )
+            .await;
+            set_products(&sess, LOCK_RRID_A).await;
+            let all = !argv.contains(&"-t");
+
+            let ids = sess
+                .start_jobs(
+                    Arc::new(register_all()),
+                    "uninstall",
+                    argv.into_iter().map(str::to_owned).collect(),
+                )
+                .await
+                .expect("start_jobs succeeds");
+            await_locked(&alpha, "host-alpha").await;
+            if all {
+                await_locked(&beta, "host-beta").await;
+            }
+
+            let msg = sess.job_cancel(&ids[0]).await.expect("cancel succeeds");
+            assert!(msg.contains("forced abort"), "got: {msg}");
+            assert!(
+                msg.trim_end_matches([')', '.']).ends_with(unlocked),
+                "the reply must name the hosts it unlocked: {msg}"
+            );
+            assert!(!still_locked(&alpha), "host-alpha is still locked");
+            assert!(!still_locked(&beta), "host-beta is still locked");
+            assert_eq!(
+                hosts_of(&sess, LOCK_RRID_A).await,
+                ["host-alpha", "host-beta"]
+            );
+        }
+    }
+
     /// The exclusive dispatch path: an aborted unscoped fan-out leaves the
     /// canonical session holding the active entry's guard, so the release must
     /// drop it first — otherwise `job_cancel` deadlocks on the entry, and every
@@ -11715,6 +11781,48 @@ mod tests {
                  on the hosts"
             )
         );
+    }
+
+    /// As for `run`, for a command that moves its hosts out of the report.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_releases_the_locks_and_claims_of_a_splitting_command() {
+        use mtui_hosts::POOL_LOCK_PATH;
+        let mock = |name| {
+            MockConnection::new(name)
+                .with_run_delay(Duration::from_secs(600))
+                .with_file(POOL_LOCK_PATH, claim_line(LOCK_RRID_A))
+        };
+        let (alpha, beta) = (mock("host-alpha"), mock("host-beta"));
+        let sess = session(Config::default());
+        load_claimed(
+            &sess,
+            LOCK_RRID_A,
+            &[("host-alpha", alpha.clone()), ("host-beta", beta.clone())],
+        )
+        .await;
+        set_products(&sess, LOCK_RRID_A).await;
+        sess.start_jobs(
+            Arc::new(register_all()),
+            "uninstall",
+            ["-t", "host-alpha", "pkg"].map(str::to_owned).to_vec(),
+        )
+        .await
+        .expect("start_jobs succeeds");
+        await_locked(&alpha, "host-alpha").await;
+
+        let report = sess.shutdown(SHUTDOWN_BUDGET).await;
+
+        assert!(report.complete(), "{:?}", report.lines());
+        assert!(!still_locked(&alpha), "the operation lock is released");
+        for mock in [&alpha, &beta] {
+            assert!(
+                mock.file_contents(POOL_LOCK_PATH).is_none(),
+                "the pool claim is released"
+            );
+            assert!(mock.is_closed(), "the host is disconnected");
+        }
+        let hosts = report_line(&report, "shutdown: interrupted job");
+        assert!(hosts.contains("hosts: host-alpha, host-beta;"), "{hosts}");
     }
 
     #[tokio::test(start_paused = true)]

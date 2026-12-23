@@ -89,12 +89,11 @@ impl Command for SetRepo {
         };
         // Split rather than select, so a `-t` subset preserves the unselected
         // hosts in the live report.
-        let (mut selected, remainder) = match session.split_targets(names, true) {
-            Ok(split) => split,
-            Err(e) => return Err(CommandError::Other(e.to_string())),
-        };
+        let mut split = session
+            .split_targets(names, true)
+            .map_err(|e| CommandError::Other(e.to_string()))?;
+        let (session, selected) = split.parts();
         if selected.is_empty() {
-            session.restore_split_targets(selected, remainder);
             let error = CommandError::NoRefhostsDefined;
             return Err(if minimal_report(session).is_some() {
                 CommandError::Other(with_minimal_report(session, &error.to_string()))
@@ -104,12 +103,11 @@ impl Command for SetRepo {
         }
         // SL/PI/OBS can set repos; the null report cannot.
         let has_set_repo = session.metadata().as_set_repo().is_some();
-        let result = if has_set_repo {
+        if has_set_repo {
             // Serialize against other testers' zypper transactions, as
             // prepare/update do.
             let locked: BTreeSet<String> = selected.names().into_iter().collect();
             if let Err(e) = selected.update_lock(Some(&locked)).await {
-                session.restore_split_targets(selected, remainder);
                 return Err(CommandError::Other(e.to_string()));
             }
             let set_repo = session.metadata().as_set_repo().expect("checked above");
@@ -175,9 +173,7 @@ impl Command for SetRepo {
             }
         } else {
             Err(CommandError::Other("No update loaded".to_owned()))
-        };
-        session.restore_split_targets(selected, remainder);
-        result
+        }
     }
 }
 
@@ -186,13 +182,14 @@ mod tests {
     use super::*;
     use crate::commands::testkit::{
         empty_session, log_capture, matches, session_with_hosts, session_with_setrepo_outcomes,
-        session_with_setrepo_products, session_with_targets_and_set_repo,
+        session_with_setrepo_products, session_with_targets_and_set_repo, target_with,
     };
     use mtui_hosts::{MockConnection, MockSftpOp, TARGET_LOCK_PATH, Target};
     use mtui_types::SystemProduct;
     use mtui_types::enums::TargetState;
     use mtui_types::hostlog::CommandLog;
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     #[test]
     fn complete_offers_addremove_group_and_hosts() {
@@ -268,6 +265,32 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(session.targets().names(), vec!["h1", "h2"]);
+    }
+
+    /// An abort drops the call's future wherever it is parked.
+    #[tokio::test(start_paused = true)]
+    async fn an_aborted_call_keeps_every_host() {
+        let slow = |c: MockConnection| c.with_run_delay(Duration::from_secs(600));
+        let (mut session, _buf) = session_with_targets_and_set_repo(
+            "SUSE:Maintenance:1:1",
+            vec![target_with("h1", slow), target_with("h2", slow)],
+        );
+        let args = matches(&SetRepo, &["-A", "-t", "h1"]);
+        let call = SetRepo.call(&mut session, &args);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), call)
+                .await
+                .is_err(),
+            "the call must still run when it is dropped"
+        );
+        assert_eq!(session.targets().names(), vec!["h1", "h2"]);
+        assert!(
+            session
+                .targets()
+                .get("h1")
+                .is_some_and(Target::holds_operation_lock),
+            "the lock the abort left must be known to its release"
+        );
     }
 
     #[tokio::test]

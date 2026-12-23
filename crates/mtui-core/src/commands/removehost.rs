@@ -74,9 +74,10 @@ impl Command for RemoveHost {
         // Dropping a target alone never runs `close`, so the doomed hosts need
         // their own group to be torn down in — concurrently. The `Err` is
         // unreachable, `select_hosts` having validated membership already.
-        let (mut doomed, rest) = session
+        let mut split = session
             .split_targets(Some(&hosts), false)
             .map_err(|e| CommandError::Other(e.to_string()))?;
+        let (session, doomed) = split.parts();
 
         // Best-effort: the target is being dropped anyway, so the budget only
         // bounds how long a dead peer can hold the session.
@@ -111,17 +112,16 @@ impl Command for RemoveHost {
         // retention — skip it there rather than leaking entries no `unload`
         // can ever drop.
         if let Some(rrid) = session.templates.active_rrid() {
-            session.unsaved_group_logs(rrid, &doomed).write().await;
-            session.retain_detached_logs(rrid, &doomed);
+            session.unsaved_group_logs(rrid, doomed).write().await;
+            session.retain_detached_logs(rrid, doomed);
         }
         let mut notices = leftover_notices(&doomed.leftovers());
         notices.extend(package_diff_notices(&diffs));
-        drop(doomed);
-        *session.targets_mut() = rest;
 
         // Outside the budget: an in-process claim must be released even when the
         // remote teardown was abandoned. Also prunes slot candidates.
         for name in &hosts {
+            doomed.remove(name);
             session.metadata_mut().release_pool_claim(name);
         }
         session
@@ -169,6 +169,32 @@ mod tests {
     async fn remove_all(session: &mut Session) {
         let args = matches(&RemoveHost, &[]);
         RemoveHost.call(session, &args).await.unwrap();
+    }
+
+    /// An abort drops the call's future wherever it is parked.
+    #[tokio::test(start_paused = true)]
+    async fn an_aborted_removal_keeps_every_host() {
+        let hung = MockConnection::new("h1").with_close_delay(Duration::from_secs(3600));
+        let (mut session, buf) = session_with_targets(
+            "SUSE:Maintenance:1:1",
+            vec![
+                target_with("h1", hung),
+                target_with("h2", MockConnection::new("h2")),
+            ],
+        );
+        let args = matches(&RemoveHost, &["-t", "h1"]);
+        let call = RemoveHost.call(&mut session, &args);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), call)
+                .await
+                .is_err(),
+            "the call must still run when it is dropped"
+        );
+        assert_eq!(buf.contents(), "", "nothing was removed");
+        assert_eq!(session.targets().names(), vec!["h1", "h2"]);
+
+        RemoveHost.call(&mut session, &args).await.unwrap();
+        assert_eq!(session.targets().names(), vec!["h2"]);
     }
 
     #[tokio::test]
