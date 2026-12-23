@@ -1227,8 +1227,11 @@ impl HostsGroup {
     /// Any per-host failure (a foreign lock, `TargetLocked` contention on acquire, or an
     /// SFTP/transport error reading or writing the lock) marks the group contended; a
     /// host whose state cannot be read is treated as "not ours". On contention the locks
-    /// we did take are released (best-effort, over the same scope) and
-    /// [`HostError::HostsLocked`] is returned.
+    /// we did take are released (best-effort) and [`HostError::HostsLocked`] is returned,
+    /// naming each one that did not release. A host refused for its holder, an unreadable
+    /// state or an invalid lock file is left untouched; one whose acquire failed on the
+    /// wire is rolled back too when its line landed or an earlier plain lock is on record.
+    /// A comment-marked reservation is kept.
     ///
     /// A scope serves a flow that has already excluded a host: the fail-closed rule
     /// would otherwise let one excluded host abort the operation for every eligible
@@ -1246,10 +1249,14 @@ impl HostsGroup {
         // Probe-and-acquire concurrently; a skipped host pushes its reason onto the shared
         // `reasons` list.
         let reasons: Mutex<Vec<LockRefusal>> = Mutex::new(Vec::new());
+        let taken: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
         self.fanout("update_lock", select, |target| {
-            let reasons = &reasons;
+            let (reasons, taken) = (&reasons, &taken);
             boxed(async move {
                 let host = target.hostname().to_owned();
+                let took = || {
+                    taken.lock().expect("taken mutex").insert(host.clone());
+                };
                 let refusal = |reason: String| LockRefusal {
                     host: host.clone(),
                     reason,
@@ -1269,14 +1276,27 @@ impl HostsGroup {
                     // Contention or an SFTP/transport error means we do NOT own this host, so the
                     // group must abort.
                     Ok(None) => match target.lock("").await {
-                        Ok(()) => None,
+                        Ok(()) => {
+                            took();
+                            None
+                        }
                         Err(HostError::TargetLocked(msg)) => {
                             tracing::debug!(host = %host, %msg, "update_lock: held by another owner");
                             Some(refusal(msg))
                         }
                         Err(e) => {
                             tracing::warn!(host = %host, error = %e, "update_lock: lock failed");
-                            Some(refusal(e.to_string()))
+                            let mut reason = e.to_string();
+                            if !matches!(e, HostError::InvalidLockFile { .. }) {
+                                match target.adopt_landed_lock().await {
+                                    Ok(true) => took(),
+                                    Err(left @ HostError::InvalidLockFile { .. }) => {
+                                        reason = format!("{reason}; {left}");
+                                    }
+                                    Ok(false) | Err(_) => {}
+                                }
+                            }
+                            Some(refusal(reason))
                         }
                     },
                 };
@@ -1292,8 +1312,20 @@ impl HostsGroup {
             // Release the locks we did take, then abort. Sort first: the concurrent fan-out
             // collects in nondeterministic order.
             reasons.sort_by_cached_key(ToString::to_string);
-            let _ = self.unlock_collecting(select).await;
-            return Err(HostError::HostsLocked(reasons));
+            let taken = taken.into_inner().expect("taken mutex");
+            let unreleased = self
+                .unlock(Some(&taken))
+                .await
+                .into_iter()
+                .filter_map(|(host, outcome)| match outcome {
+                    LockOutcome::Failed(reason) => Some((host, reason)),
+                    _ => None,
+                })
+                .collect();
+            return Err(HostError::HostsLocked {
+                refused: reasons,
+                unreleased,
+            });
         }
         Ok(())
     }
@@ -4914,7 +4946,7 @@ mod tests {
             .update_lock(None)
             .await
             .expect_err("foreign lock -> abort");
-        assert!(matches!(err, HostError::HostsLocked(_)));
+        assert!(matches!(err, HostError::HostsLocked { .. }));
         // h1's lock was released during the abort.
         assert!(!g.get_mut("h1").unwrap().is_locked().await.unwrap());
     }
@@ -4940,7 +4972,7 @@ mod tests {
             .await
             .expect_err("invalid lock -> abort");
 
-        assert!(matches!(err, HostError::HostsLocked(_)), "{err:?}");
+        assert!(matches!(err, HostError::HostsLocked { .. }), "{err:?}");
         let msg = err.to_string();
         assert!(
             msg.contains("h2") && msg.contains("invalid (empty or unparseable)"),
@@ -4999,7 +5031,7 @@ mod tests {
             .update_lock(None)
             .await
             .expect_err("non-contention lock failure -> abort");
-        assert!(matches!(err, HostError::HostsLocked(_)));
+        assert!(matches!(err, HostError::HostsLocked { .. }));
         // The message names the real per-host cause instead of the bare
         // "Hosts locked" literal.
         let msg = err.to_string();
@@ -5036,7 +5068,10 @@ mod tests {
             .await
             .expect_err("two hosts cannot be locked");
 
-        let HostError::HostsLocked(refusals) = err else {
+        let HostError::HostsLocked {
+            refused: refusals, ..
+        } = err
+        else {
             panic!("expected one entry per host, got {err:?}");
         };
         assert_eq!(
@@ -5084,16 +5119,10 @@ mod tests {
         let logged: Vec<&str> = events.lines().filter(|l| l.contains("host=h1")).collect();
         assert_eq!(
             logged,
-            [
-                format!(
-                    " message=host is locked; skipping host=h1 since=Tuesday, 14.11.2023 22:13 \
-                     UTC by={user}"
-                ),
-                format!(
-                    " message=unlock: operation lock held by another owner, ignoring host=h1 \
-                     msg=h1 is locked by {user}."
-                ),
-            ]
+            [format!(
+                " message=host is locked; skipping host=h1 since=Tuesday, 14.11.2023 22:13 \
+                 UTC by={user}"
+            )]
         );
     }
 
@@ -5119,7 +5148,7 @@ mod tests {
             .into_iter()
             .filter(|op| matches!(op, crate::connection::MockSftpOp::Open(p) if p == std::path::Path::new(TARGET_LOCK_PATH)))
             .count();
-        assert_eq!(reads, 3);
+        assert_eq!(reads, 1);
     }
 
     #[tokio::test]
@@ -5136,6 +5165,240 @@ mod tests {
             "Hosts locked: h1: held by alice since Tuesday, 14.11.2023 22:13 UTC; \
              h2: sftp error on h2: scripted exclusive-create failure: /var/lock/mtui.lock"
         );
+    }
+
+    const ALICE_ON_H2: &str = "Hosts locked: h2: held by alice since Tuesday, 14.11.2023 22:13 UTC";
+
+    fn over(conn: &MockConnection) -> Target {
+        let name = crate::Connection::hostname(conn).to_owned();
+        Target::with_connection(name, TargetState::Enabled, Box::new(conn.clone()))
+    }
+
+    fn held_by_alice(name: &str) -> MockConnection {
+        echo(name).with_file(TARGET_LOCK_PATH, b"1700000000:alice:4242:busy".to_vec())
+    }
+
+    /// A lock line this process wrote, as a target that never took it reads it.
+    fn own_line(comment: &str) -> Vec<u8> {
+        format!(
+            "1700000000:{}:{}{comment}",
+            mtui_config::Config::default().session_user,
+            std::process::id()
+        )
+        .into_bytes()
+    }
+
+    async fn refused_update_lock(g: &mut HostsGroup) -> String {
+        g.update_lock(None)
+            .await
+            .expect_err("a refused host aborts")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn update_lock_names_each_host_its_rollback_did_not_release() {
+        let mut g = HostsGroup::new(
+            vec![
+                over(&echo("h1").failing_sftp_remove()),
+                over(&held_by_alice("h2")),
+                over(&echo("h3").failing_sftp_remove()),
+                enabled("h4"),
+            ],
+            false,
+        );
+
+        assert_eq!(
+            refused_update_lock(&mut g).await,
+            format!(
+                "{ALICE_ON_H2}; the operation lock did not release on h1: sftp error on h1: \
+                 scripted sftp_remove failure; h3: sftp error on h3: scripted sftp_remove failure (check \
+                 with `list_locks` and retry `unlock` once the host is reachable)"
+            )
+        );
+    }
+
+    /// The link drops after the lock was taken, so not even its state is read.
+    #[tokio::test]
+    async fn update_lock_names_a_taken_lock_its_rollback_could_not_read() {
+        let h1 = echo("h1").with_link_lost_on_open(TARGET_LOCK_PATH, 2);
+        let mut g = HostsGroup::new(vec![over(&h1), over(&held_by_alice("h2"))], false);
+
+        let msg = refused_update_lock(&mut g).await;
+
+        assert!(
+            msg.starts_with(&format!(
+                "{ALICE_ON_H2}; the operation lock did not release on h1: "
+            )),
+            "{msg}"
+        );
+        assert!(h1.file_contents(TARGET_LOCK_PATH).is_some());
+    }
+
+    /// An earlier plain `lock` is on record when the acquire fails mid-way.
+    #[tokio::test]
+    async fn update_lock_names_an_earlier_lock_when_its_acquire_lost_the_link() {
+        let h1 = echo("h1").with_link_lost_on_open(TARGET_LOCK_PATH, 2);
+        let mut g = HostsGroup::new(vec![over(&h1)], false);
+        g.lock("", None).await;
+
+        let msg = refused_update_lock(&mut g).await;
+
+        assert!(
+            msg.contains("; the operation lock did not release on h1: "),
+            "{msg}"
+        );
+    }
+
+    /// Wire ownership alone calls the line ours, so a release would remove it.
+    #[tokio::test]
+    async fn update_lock_keeps_a_refused_reservation_of_this_process() {
+        let h1 = echo("h1").with_file(TARGET_LOCK_PATH, own_line(":reserved"));
+        let mut g = HostsGroup::new(vec![over(&h1)], false);
+
+        let msg = refused_update_lock(&mut g).await;
+
+        assert!(msg.starts_with("Hosts locked: h1: "), "{msg}");
+        assert!(!msg.contains("did not release"), "{msg}");
+        assert_eq!(
+            h1.file_contents(TARGET_LOCK_PATH),
+            Some(own_line(":reserved"))
+        );
+    }
+
+    #[tokio::test]
+    async fn update_lock_rollback_keeps_and_does_not_name_an_own_reservation() {
+        let h1 = echo("h1").failing_sftp_remove();
+        let mut g = HostsGroup::new(vec![over(&h1), over(&held_by_alice("h2"))], false);
+        let names: BTreeSet<String> = ["h1".to_owned()].into();
+        g.lock("reserved", Some(&names)).await;
+        let line = h1.file_contents(TARGET_LOCK_PATH);
+
+        assert_eq!(refused_update_lock(&mut g).await, ALICE_ON_H2);
+
+        assert!(line.is_some());
+        assert_eq!(h1.file_contents(TARGET_LOCK_PATH), line);
+        assert_eq!(
+            g.get("h1").unwrap().held_comment(LockKind::Op).as_deref(),
+            Some("reserved")
+        );
+    }
+
+    /// Hosts the lock was refused on hold no line of this call, even where an
+    /// earlier plain `lock` is on record and nothing can be read or removed.
+    #[tokio::test]
+    async fn update_lock_does_not_name_a_refused_host_as_unreleased() {
+        let h1 = echo("h1").failing_sftp_remove();
+        let h2 = held_by_alice("h2").failing_sftp_remove();
+        let h3 = echo("h3")
+            .with_link_lost_on_open(TARGET_LOCK_PATH, 1)
+            .failing_sftp_remove();
+        let mut g = HostsGroup::new(vec![over(&h1), over(&h2), over(&h3)], false);
+        let names: BTreeSet<String> = ["h1".to_owned(), "h3".to_owned()].into();
+        g.lock("", Some(&names)).await;
+        assert!(g.get("h3").unwrap().holds_operation_lock());
+        let _ = h1
+            .clone()
+            .with_file(TARGET_LOCK_PATH, Vec::new())
+            .with_mtime(TARGET_LOCK_PATH, 1);
+
+        let msg = refused_update_lock(&mut g).await;
+
+        assert!(
+            msg.contains("h1: h1: lock file")
+                && msg.contains("h2: held by alice")
+                && msg.contains("h3: lock state unreadable"),
+            "{msg}"
+        );
+        assert!(!msg.contains("did not release"), "{msg}");
+    }
+
+    /// The create failed for the client but landed on the host.
+    #[tokio::test]
+    async fn update_lock_releases_a_line_left_by_a_create_that_failed() {
+        let h1 = echo("h1")
+            .with_file(TARGET_LOCK_PATH, own_line(""))
+            .with_exclusive_write_error(TARGET_LOCK_PATH);
+        let mut g = HostsGroup::new(vec![over(&h1)], false);
+
+        let msg = refused_update_lock(&mut g).await;
+
+        assert!(!msg.contains("did not release"), "{msg}");
+        assert!(h1.file_contents(TARGET_LOCK_PATH).is_none());
+    }
+
+    #[tokio::test]
+    async fn update_lock_names_a_line_left_by_a_failed_create_it_could_not_remove() {
+        let h1 = echo("h1")
+            .with_file(TARGET_LOCK_PATH, own_line(""))
+            .with_exclusive_write_error(TARGET_LOCK_PATH)
+            .failing_sftp_remove();
+        let mut g = HostsGroup::new(vec![over(&h1)], false);
+
+        let msg = refused_update_lock(&mut g).await;
+
+        assert!(
+            msg.contains("; the operation lock did not release on h1: "),
+            "{msg}"
+        );
+        // The remedy it names, a plain `unlock`, must reach the line.
+        let names: BTreeSet<String> = ["h1".to_owned()].into();
+        let retried = g.unlock_taken(&names).await;
+        assert!(
+            matches!(&retried["h1"], LockOutcome::Failed(r) if r.contains("sftp_remove")),
+            "{retried:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_lock_names_an_empty_lock_file_left_by_its_own_create() {
+        let h1 = echo("h1").with_exclusive_write_left_empty(TARGET_LOCK_PATH);
+        let mut g = HostsGroup::new(vec![over(&h1)], false);
+
+        let msg = refused_update_lock(&mut g).await;
+
+        assert_eq!(h1.file_contents(TARGET_LOCK_PATH), Some(Vec::new()));
+        assert!(
+            msg.starts_with(
+                "Hosts locked: h1: sftp error on h1: scripted write failure: \
+                 /var/lock/mtui.lock; h1: lock file /var/lock/mtui.lock is invalid (empty or \
+                 unparseable); "
+            ),
+            "{msg}"
+        );
+        assert_eq!(msg.matches("unlock").count(), 1, "one remedy: {msg}");
+        assert!(msg.contains("`unlock --force` removes it"), "{msg}");
+    }
+
+    /// This call only writes unmarked lines, so a marked one is a sibling's.
+    #[tokio::test]
+    async fn update_lock_keeps_a_reservation_found_after_a_failed_create() {
+        let h1 = echo("h1")
+            .with_file(TARGET_LOCK_PATH, own_line(":reserved"))
+            .with_exclusive_write_error(TARGET_LOCK_PATH);
+        let mut g = HostsGroup::new(vec![over(&h1)], false);
+
+        let msg = refused_update_lock(&mut g).await;
+
+        assert_eq!(
+            h1.file_contents(TARGET_LOCK_PATH),
+            Some(own_line(":reserved"))
+        );
+        assert!(!g.get("h1").unwrap().holds_operation_lock());
+        assert!(!msg.contains("did not release"), "{msg}");
+    }
+
+    /// Whether the create landed is unknown, so only the refusal names the host.
+    #[tokio::test]
+    async fn update_lock_claims_no_lock_where_it_cannot_tell_if_the_create_landed() {
+        let h1 = echo("h1")
+            .with_exclusive_write_timeout(TARGET_LOCK_PATH)
+            .with_link_lost_on_open(TARGET_LOCK_PATH, 2);
+        let mut g = HostsGroup::new(vec![over(&h1)], false);
+
+        let msg = refused_update_lock(&mut g).await;
+
+        assert!(msg.starts_with("Hosts locked: h1: "), "{msg}");
+        assert!(!msg.contains("did not release"), "{msg}");
     }
 
     #[tokio::test]
@@ -5316,7 +5579,7 @@ mod tests {
             .update_lock(None)
             .await
             .expect_err("a sibling's hold must abort the update");
-        assert!(matches!(err, HostError::HostsLocked(_)), "{err}");
+        assert!(matches!(err, HostError::HostsLocked { .. }), "{err}");
         assert!(
             conn.file_contents(TARGET_LOCK_PATH).is_some(),
             "the abort rollback removed the sibling's lockfile"

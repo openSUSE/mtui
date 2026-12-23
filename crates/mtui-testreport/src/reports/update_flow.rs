@@ -1078,8 +1078,8 @@ fn join_hosts<'a>(hosts: impl IntoIterator<Item = &'a String>) -> String {
         .join(", ")
 }
 
-/// Renders the WARN for an `install`/`uninstall` operation lock that did not
-/// release, naming the affected hosts and the manual remedy.
+/// Renders the message for an `op` operation lock that did not release, naming
+/// the affected hosts and the manual remedy.
 fn unlock_failure_message(op: &str, unlock_failures: &[(String, String)]) -> String {
     let detail: Vec<String> = unlock_failures
         .iter()
@@ -1371,11 +1371,17 @@ async fn perform_prepare_classified(
         // As for a missing preparer; the prefix keeps a non-contention reason
         // (transport error, SFTP timeout) reading as the lock's.
         let stopped = match e {
-            HostError::HostsLocked(hosts) if !refused.is_empty() => hosts
+            HostError::HostsLocked {
+                refused: hosts,
+                unreleased,
+            } if !refused.is_empty() => hosts
                 .into_iter()
                 .map(|h| {
                     UpdateError::new(format!("operation lock not taken: {}", h.reason), h.host)
                 })
+                .chain((!unreleased.is_empty()).then(|| {
+                    UpdateError::reason_only(unlock_failure_message("prepare", &unreleased))
+                }))
                 .collect(),
             e => vec![UpdateError::reason_only(e.to_string())],
         };
@@ -17409,6 +17415,34 @@ pub(crate) mod tests {
             format!(
                 "prepare failed on h1, h2 (h1: operation lock not taken: sftp error on h1: \
                  scripted exclusive-create failure: /var/lock/mtui.lock; {H2_REFUSED})"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn testing_prepare_names_an_unreleased_lock_beside_a_refusal() {
+        let conn = MockConnection::new("h3")
+            .with_default(CommandLog::new("", "", "", 0, 0))
+            .failing_sftp_remove();
+        let (h2, _) = sles_aarch64_target("h2", "");
+        let mut group = HostsGroup::new(
+            vec![
+                reached_sles("h1", held_by_alice("h1")),
+                h2,
+                reached_sles("h3", conn),
+            ],
+            false,
+        );
+
+        let (err, _) = testing_prepare(&mut group, &[]).await;
+
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "prepare failed on h1, h2 (h1: operation lock not taken: held by alice since \
+                 Tuesday, 14.11.2023 22:13 UTC; the prepare operation lock did not release on \
+                 h3: sftp error on h3: scripted sftp_remove failure (check with `list_locks` and \
+                 retry `unlock` once the host is reachable); {H2_REFUSED})"
             )
         );
     }
