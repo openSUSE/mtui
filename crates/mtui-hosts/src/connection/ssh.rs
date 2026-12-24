@@ -1015,7 +1015,18 @@ impl SshConnection {
                 file.shutdown().await
             })
             .await
-            .map_err(|e| self.sftp_verb_err(e))
+            .map_err(|e| {
+                if exclusive {
+                    HostError::CreatedNotWritten {
+                        host: self.hostname.clone(),
+                        path: path.to_string_lossy().into_owned(),
+                        reason: e.to_string(),
+                        left: String::new(),
+                    }
+                } else {
+                    self.sftp_verb_err(e)
+                }
+            })
     }
 
     fn transport_err(&self, e: impl std::fmt::Display) -> HostError {

@@ -639,6 +639,9 @@ pub struct TargetLock<C: Clock = SystemClock> {
     /// [`load`](Self::load) never touches it. Backs
     /// [`HostsGroup::unlock_held`](crate::HostsGroup::unlock_held).
     held: Option<String>,
+    /// The line whose file this instance created but could not write, until
+    /// what became of that file is known.
+    unwritten: Option<String>,
     /// The remote lockfile this instance manages: [`TARGET_LOCK_PATH`] or
     /// [`POOL_LOCK_PATH`].
     path: PathBuf,
@@ -785,6 +788,7 @@ impl<C: Clock> TargetLock<C> {
             lock: RemoteLock::default(),
             invalid: false,
             held: None,
+            unwritten: None,
             path,
             ownership,
             holders: OpLockHolders::default(),
@@ -860,6 +864,7 @@ impl<C: Clock> TargetLock<C> {
 
     fn mark_held(&mut self, comment: String) {
         self.held = Some(comment);
+        self.unwritten = None;
         self.claim();
     }
 
@@ -868,6 +873,7 @@ impl<C: Clock> TargetLock<C> {
     /// it.
     pub(crate) fn mark_released(&mut self) {
         self.held = None;
+        self.unwritten = None;
         self.release();
         self.release_lease();
     }
@@ -949,6 +955,18 @@ impl<C: Clock> TargetLock<C> {
         self.held.is_some()
     }
 
+    /// Whether a file this instance created but could not write may still be on
+    /// the host. Not a hold, but this instance's to release.
+    #[must_use]
+    pub(crate) fn may_have_left_file(&self) -> bool {
+        self.unwritten.is_some()
+    }
+
+    /// Takes over the record of a file `earlier` created but could not write.
+    pub(crate) fn inherit_unwritten(&mut self, earlier: &mut Self) {
+        self.unwritten = earlier.unwritten.take();
+    }
+
     /// The comment this instance stamped when it took the lock, if it holds
     /// one. A reboot wipes `/var/lock` but not this record, so the reboot
     /// lifecycle re-applies exactly this comment.
@@ -977,22 +995,32 @@ impl<C: Clock> TargetLock<C> {
             Some(secs) => format!("last modified {secs}s ago"),
             None => "last modification time unknown".to_owned(),
         };
-        let remedy = if matches!(self.ownership, Ownership::Pool { .. }) {
-            format!(
-                "{age}; if no other mtui is claiming it, `unlock --pool --force` removes \
-                 it, or it is reaped once older than `[lock] pool_stale_age`"
-            )
-        } else {
-            format!(
-                "{age}; if no other mtui is claiming it, `unlock --force` removes it, \
-                 or it is reaped once older than `[lock] stale_age`"
-            )
+        let stale_age = match self.kind() {
+            LockKind::Op => "stale_age",
+            LockKind::Pool => "pool_stale_age",
         };
+        let remedy = format!(
+            "{age}; if no other mtui is claiming it, {}, or it is reaped once older than \
+             `[lock] {stale_age}`",
+            self.forced_removal()
+        );
         Ok(HostError::InvalidLockFile {
             host: self.hostname(),
             path: self.path.display().to_string(),
             remedy,
         })
+    }
+
+    /// How a user removes this lock's file whoever made it. A host refused over
+    /// its pool claim is not attached, and `unlock` reaches attached hosts only.
+    fn forced_removal(&self) -> &'static str {
+        match self.kind() {
+            LockKind::Op => "`unlock --force` removes it",
+            LockKind::Pool => {
+                "`unlock --pool --force` removes it once the host is attached, which \
+                 `add_host` does while no update is loaded"
+            }
+        }
     }
 
     /// Loads the lock state from the remote host into [`Self::lock`].
@@ -1337,7 +1365,12 @@ impl<C: Clock> TargetLock<C> {
                 self.clear_stale_mutex(&mutex).await;
                 return Ok(false);
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                if matches!(e, HostError::CreatedNotWritten { .. }) {
+                    self.release_mutex(&mutex).await;
+                }
+                return Err(e);
+            }
         }
         let reread = async {
             let now_bytes = self.connection.sftp_open(&path).await?;
@@ -1432,6 +1465,8 @@ impl<C: Clock> TargetLock<C> {
     /// # Errors
     /// Propagates an SFTP error from the underlying calls.
     pub async fn try_claim(&mut self, comment: &str) -> Result<bool> {
+        // A file that could not be cleared fails below, with its name and remedy.
+        let _ = self.clear_unwritten().await;
         if self.is_locked_settled().await? && !self.owned_here()? && !self.reap_if_stale().await? {
             return if self.invalid {
                 Err(self.invalid_error().await?)
@@ -1509,6 +1544,8 @@ impl<C: Clock> TargetLock<C> {
     /// reservation would otherwise be overwritten, or an SFTP error from the
     /// read/write path.
     pub async fn lock(&mut self, comment: &str) -> Result<()> {
+        // As in `try_claim`.
+        let _ = self.clear_unwritten().await;
         self.acquire(comment).await?;
         self.sync_lease().await
     }
@@ -1671,6 +1708,9 @@ impl<C: Clock> TargetLock<C> {
             Err(HostError::SftpTimeout { .. }) if !*timeout_reconciled => {
                 *timeout_reconciled = true;
             }
+            Err(HostError::CreatedNotWritten { reason, .. }) => {
+                return self.recover_unwritten(rl, reason).await;
+            }
             Err(e) => return Err(e),
         }
         self.load().await?;
@@ -1680,6 +1720,82 @@ impl<C: Clock> TargetLock<C> {
         } else {
             Create::Occupied
         })
+    }
+
+    /// After a create of `rl` that made the file but failed to write it for
+    /// `reason`: takes the lock when the whole line landed after all, and
+    /// removes what is left of it otherwise.
+    ///
+    /// # Errors
+    /// [`HostError::CreatedNotWritten`], saying so when the file may still be
+    /// there.
+    async fn recover_unwritten(&mut self, rl: &RemoteLock, reason: String) -> Result<Create> {
+        let line = rl.to_lockfile();
+        // The create won, so the file of any hold on record is gone.
+        self.mark_released();
+        self.unwritten = Some(line);
+        let left = match self.clear_unwritten().await {
+            Ok(true) => String::new(),
+            Ok(false) if self.holds() => return Ok(Create::Won),
+            Ok(false) => return Ok(Create::Occupied),
+            Err(e) => {
+                let retry = match self.kind() {
+                    LockKind::Op => "",
+                    LockKind::Pool => {
+                        "this session's next `add_host` of the host tries again, or, where it is \
+                         attached, `unlock --pool`; "
+                    }
+                };
+                format!(
+                    "; the file may still be there ({e}): {retry}if no other mtui is claiming \
+                     it, {}",
+                    self.forced_removal()
+                )
+            }
+        };
+        Err(HostError::CreatedNotWritten {
+            host: self.hostname(),
+            path: self.path.display().to_string(),
+            reason,
+            left,
+        })
+    }
+
+    /// Removes the file of [`unwritten`](Self::unwritten) and returns whether
+    /// it is gone; `false` without one on record, or when the file holds
+    /// anything that is not ours, or our whole line, which is then held.
+    ///
+    /// The file can only be another owner's by now when someone removed ours by
+    /// force. An invalid one is therefore left the usual time to settle, and
+    /// only one that holds nothing but the start of our line is removed. While
+    /// the record stands, another owner's claim made after such a removal is hit
+    /// too, if its file still reads empty after that time.
+    ///
+    /// # Errors
+    /// Propagates an SFTP error from the load/remove path; the record stays, so
+    /// that a later release tries again.
+    pub(crate) async fn clear_unwritten(&mut self) -> Result<bool> {
+        let Some(line) = self.unwritten.clone() else {
+            return Ok(false);
+        };
+        if self.is_locked_settled().await? {
+            let whole = self.loaded == line.as_bytes();
+            // A sibling can have re-stamped the landed line with the same bytes.
+            if whole && self.owned_here()? {
+                self.mark_held(self.lock.comment_text().to_owned());
+                return Ok(false);
+            }
+            if whole || !line.as_bytes().starts_with(&self.loaded) {
+                self.unwritten = None;
+                return Ok(false);
+            }
+            match self.connection.sftp_remove(&self.path).await {
+                Ok(()) | Err(HostError::SftpNotFound { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.forget_loaded();
+        Ok(true)
     }
 
     /// The error for a lock that cannot be taken: [`HostError::InvalidLockFile`]
@@ -1726,6 +1842,9 @@ impl<C: Clock> TargetLock<C> {
     /// forced, or an SFTP/transport error from the remove path (other than
     /// "already gone").
     pub async fn unlock(&mut self, force: bool) -> Result<()> {
+        if !force && self.clear_unwritten().await? {
+            return Ok(());
+        }
         if !self.is_locked().await? {
             // The lockfile is gone (a reboot cleared `/var/lock`, another owner
             // removed it): whatever this instance took, it no longer holds.
@@ -1753,14 +1872,16 @@ impl<C: Clock> TargetLock<C> {
         Ok(())
     }
 
-    /// After an unmarked [`lock`](Self::lock) that failed on the wire: whether
-    /// this instance holds the lock after all, recording a line it landed so
-    /// that [`unlock`](Self::unlock) reaches it.
+    /// After a [`lock`](Self::lock) that failed on the wire: whether this
+    /// instance holds the lock after all, recording a line it landed so that
+    /// [`unlock`](Self::unlock) reaches it. An own line counts when it is the one
+    /// on record as [`unwritten`](Self::unwritten) or, after an `unmarked` lock,
+    /// when it carries no comment.
     ///
     /// # Errors
     /// [`HostError::InvalidLockFile`] when the file is there without a valid
     /// line, or an SFTP error from the read.
-    pub(crate) async fn adopt_landed(&mut self) -> Result<bool> {
+    pub(crate) async fn adopt_landed(&mut self, unmarked: bool) -> Result<bool> {
         if self.holds() {
             return Ok(true);
         }
@@ -1770,10 +1891,15 @@ impl<C: Clock> TargetLock<C> {
         if self.invalid {
             return Err(self.invalid_error().await?);
         }
-        // The failed acquire wrote no comment, so a marked line is a sibling's.
-        let landed = self.owned_here()? && self.lock.comment_text().is_empty();
+        // Any other line can be a sibling's.
+        let written = self
+            .unwritten
+            .as_ref()
+            .is_some_and(|line| line.as_bytes() == self.loaded);
+        let landed =
+            self.owned_here()? && (written || unmarked && self.lock.comment_text().is_empty());
         if landed {
-            self.mark_held(String::new());
+            self.mark_held(self.lock.comment_text().to_owned());
         }
         Ok(landed)
     }
@@ -1826,6 +1952,9 @@ impl<C: Clock> TargetLock<C> {
     /// As [`unlock`](Self::unlock).
     pub(crate) async fn unlock_written(&mut self) -> Result<()> {
         if self.held.is_none() {
+            if self.clear_unwritten().await? {
+                return Ok(());
+            }
             self.load().await?;
             if self.invalid {
                 return Err(self.invalid_error().await?);
@@ -2836,7 +2965,7 @@ mod tests {
             .with_file(TARGET_LOCK_PATH, b"1700000000:otheruser:99999".to_vec());
         for conn in [MockConnection::new("h1"), foreign] {
             let mut lock = tl(conn, FakeClock::new(now()));
-            assert!(!lock.adopt_landed().await.unwrap());
+            assert!(!lock.adopt_landed(true).await.unwrap());
             assert!(!lock.holds());
         }
     }
@@ -2884,7 +3013,7 @@ mod tests {
         let mut b = tl_shared(conn, FakeClock::new(now()), &holders);
         a.lock("").await.unwrap();
 
-        assert!(!b.adopt_landed().await.unwrap());
+        assert!(!b.adopt_landed(true).await.unwrap());
         assert!(!b.holds());
         assert!(a.holds() && a.sibling_label().is_none());
     }
@@ -4486,8 +4615,12 @@ mod tests {
     #[tokio::test]
     async fn the_invalid_error_names_the_host_the_path_and_the_way_out() {
         for (path, flag, key) in [
-            (TARGET_LOCK_PATH, "unlock --force", "stale_age"),
-            (POOL_LOCK_PATH, "unlock --pool --force", "pool_stale_age"),
+            (TARGET_LOCK_PATH, "`unlock --force`", "`[lock] stale_age`"),
+            (
+                POOL_LOCK_PATH,
+                "`unlock --pool --force`",
+                "`[lock] pool_stale_age`",
+            ),
         ] {
             let conn = Box::new(
                 MockConnection::new("h1")
@@ -4915,6 +5048,450 @@ mod tests {
             }
             assert_ne!(handle.file_contents(path).unwrap(), b"", "{side:?}");
         }
+    }
+
+    // --- a create that landed without its write ------------------------------
+
+    /// One `lock()` whose create leaves an empty file. `lands` is what the
+    /// `n+1`th read finds in its place (`None`: no file).
+    struct Unwritten {
+        outcome: Result<()>,
+        left: Option<Vec<u8>>,
+        removes: usize,
+        creates: usize,
+        held: bool,
+        thinks_locked: bool,
+        on_record: bool,
+    }
+
+    async fn lock_left_empty(
+        pool: bool,
+        script: impl Fn(MockConnection) -> MockConnection,
+        lands: Option<LandOnOpen>,
+    ) -> Unwritten {
+        let (path, comment) = if pool {
+            (POOL_LOCK_PATH, POOL_COMMENT)
+        } else {
+            (TARGET_LOCK_PATH, "testing")
+        };
+        let inner = script(MockConnection::new("h1").with_exclusive_write_left_empty(path));
+        let handle = inner.clone();
+        let racing = RacingConnection {
+            inner,
+            foreign: Arc::default(),
+            on_mtime: Arc::default(),
+            land_on_open: Arc::new(Mutex::new(lands)),
+            forwarded_writes: Arc::default(),
+            forwarded_removes: Arc::default(),
+        };
+        let removes = racing.forwarded_removes.clone();
+        let clock = FakeClock::new(now());
+        let mut lock = if pool {
+            TargetLock::pool_with_clock(Box::new(racing), &cfg(), "SUSE:Maintenance:1:2", clock)
+        } else {
+            TargetLock::with_clock(Box::new(racing), &cfg(), clock)
+        };
+        let outcome = lock.lock(comment).await;
+        let removes = *removes.lock().unwrap();
+        Unwritten {
+            outcome,
+            left: handle.file_contents(path),
+            removes,
+            creates: creates(&handle, path),
+            held: lock.holds(),
+            thinks_locked: lock.invalid || !lock.lock.user.is_empty(),
+            on_record: lock.may_have_left_file(),
+        }
+    }
+
+    fn own_line(pool: bool) -> String {
+        let comment = if pool { POOL_COMMENT } else { "testing" };
+        format!("{}:testuser:{}:{comment}", now(), std::process::id())
+    }
+
+    #[tokio::test]
+    async fn what_a_failed_write_left_of_our_line_is_removed() {
+        for pool in [false, true] {
+            let line = own_line(pool);
+            // Empty, cut in the time stamp, and cut in the comment, which parses.
+            for written in [0, 4, line.len() - 1] {
+                let part = line.as_bytes()[..written].to_vec();
+                let got = lock_left_empty(pool, |c| c, Some((0, Some(part)))).await;
+                let err = got.outcome.unwrap_err().to_string();
+
+                assert_eq!(got.left, None, "{pool} {written}");
+                assert!(!got.held && !got.thinks_locked, "{pool} {written}");
+                assert_eq!(got.creates, 1, "{pool} {written}");
+                assert!(err.ends_with(" failed: scripted write failure"), "{err}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_line_that_landed_whole_is_held_despite_the_failed_write() {
+        for pool in [false, true] {
+            let line = own_line(pool).into_bytes();
+            for reads in [0, 2] {
+                let got = lock_left_empty(pool, |c| c, Some((reads, Some(line.clone())))).await;
+
+                got.outcome.unwrap();
+                assert!(got.held && !got.on_record, "{pool} {reads}");
+                assert_eq!(got.left.as_ref(), Some(&line), "{pool} {reads}");
+                assert_eq!((got.creates, got.removes), (1, 0), "{pool} {reads}");
+            }
+        }
+    }
+
+    /// Another tester removed our file by force and claimed the host: their
+    /// file stays, whether its line is there at once or lands a read later.
+    #[tokio::test]
+    async fn a_file_of_another_owner_is_never_removed_after_a_failed_write() {
+        for pool in [false, true] {
+            for (reads, theirs) in [(0, VALID_FOREIGN), (1, VALID_FOREIGN), (0, &b"junk"[..])] {
+                let got = lock_left_empty(pool, |c| c, Some((reads, Some(theirs.to_vec())))).await;
+                let err = got.outcome.unwrap_err();
+
+                assert_eq!(got.left.as_deref(), Some(theirs), "{pool} {reads}");
+                assert_eq!((got.creates, got.removes), (1, 0), "{pool} {reads}");
+                assert!(!got.held, "{pool} {reads}");
+                assert_eq!(
+                    matches!(err, HostError::TargetLocked(_)),
+                    theirs == VALID_FOREIGN,
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_already_gone_after_a_failed_write_is_not_called_left() {
+        for pool in [false, true] {
+            let got = lock_left_empty(pool, |c| c, Some((0, None))).await;
+            let err = got.outcome.unwrap_err().to_string();
+
+            assert!(!err.contains("still be there"), "{err}");
+            assert_eq!((got.creates, got.removes), (1, 0));
+
+            let vanishing = |c: MockConnection| c.not_found_sftp_remove();
+            let err = lock_left_empty(pool, vanishing, None).await.outcome;
+            let err = err.unwrap_err().to_string();
+            assert!(!err.contains("still be there"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_cleaned_up_is_named_with_its_remedy() {
+        for (pool, path, remedy) in [
+            (
+                false,
+                TARGET_LOCK_PATH,
+                "): if no other mtui is claiming it, `unlock --force` removes it",
+            ),
+            (true, POOL_LOCK_PATH, "while no update is loaded"),
+        ] {
+            let stuck = lock_left_empty(pool, |c| c.failing_sftp_remove(), None).await;
+            let unread = lock_left_empty(pool, |c| c.with_open_error(path), None).await;
+            for (got, why) in [(stuck, "sftp_remove"), (unread, "Permission denied")] {
+                let err = got.outcome.unwrap_err().to_string();
+
+                assert_eq!(got.left, Some(Vec::new()));
+                assert!(!got.held);
+                assert!(
+                    err.starts_with(&format!(
+                        "sftp error on h1: writing {path} failed: scripted write failure; \
+                         the file may still be there ("
+                    )),
+                    "{err}"
+                );
+                assert!(err.contains(why) && err.ends_with(remedy), "{err}");
+            }
+        }
+    }
+
+    /// The exclusive create proves that the file of an earlier hold is gone.
+    #[tokio::test]
+    async fn a_failed_retake_drops_the_hold_the_host_had_lost() {
+        for (removable, theirs) in [(true, None), (false, None), (true, Some(VALID_FOREIGN))] {
+            let conn = MockConnection::new("h1").with_mtime(TARGET_LOCK_PATH, 1);
+            let holders = OpLockHolders::default();
+            let mut a = tl_shared(conn.clone(), FakeClock::new(now()), &holders);
+            let b = tl_shared(conn.clone(), FakeClock::new(now()), &holders);
+            a.lock("testing").await.unwrap();
+            conn.clone()
+                .sftp_remove(Path::new(TARGET_LOCK_PATH))
+                .await
+                .unwrap();
+            let mut inner = conn.with_exclusive_write_left_empty(TARGET_LOCK_PATH);
+            if !removable {
+                inner = inner.failing_sftp_remove();
+            }
+            a.connection = Box::new(RacingConnection {
+                inner,
+                foreign: Arc::default(),
+                on_mtime: Arc::default(),
+                land_on_open: Arc::new(Mutex::new(theirs.map(|line| (0, Some(line.to_vec()))))),
+                forwarded_writes: Arc::default(),
+                forwarded_removes: Arc::default(),
+            });
+
+            a.lock("testing").await.unwrap_err();
+
+            assert!(!a.holds(), "{removable} {theirs:?}");
+            assert_eq!(b.sibling_label(), None, "{removable} {theirs:?}");
+        }
+    }
+
+    /// `a`'s create under a hold `b` has on record; `a`'s first read finds
+    /// `landed`.
+    async fn lock_beside_a_sibling(landed: &[u8]) -> (Result<()>, bool, Option<Vec<u8>>) {
+        let inner = MockConnection::new("h1").with_exclusive_write_left_empty(TARGET_LOCK_PATH);
+        let handle = inner.clone();
+        let holders = OpLockHolders::default();
+        let mut b = tl_shared(inner.clone(), FakeClock::new(now()), &holders);
+        b.mark_held("testing".to_owned());
+        let mut a = tl_shared(inner.clone(), FakeClock::new(now()), &holders);
+        a.connection = Box::new(RacingConnection {
+            inner,
+            foreign: Arc::default(),
+            on_mtime: Arc::default(),
+            land_on_open: Arc::new(Mutex::new(Some((0, Some(landed.to_vec()))))),
+            forwarded_writes: Arc::default(),
+            forwarded_removes: Arc::default(),
+        });
+        let outcome = a.lock("testing").await;
+        assert!(b.sibling_label().is_none(), "b stays the holder on record");
+        (outcome, a.holds(), handle.file_contents(TARGET_LOCK_PATH))
+    }
+
+    #[tokio::test]
+    async fn a_landed_line_a_sibling_has_restamped_is_the_siblings() {
+        let line = own_line(false).into_bytes();
+        let (outcome, held, left) = lock_beside_a_sibling(&line).await;
+
+        assert!(matches!(outcome, Err(HostError::TargetLocked(_))));
+        assert!(!held);
+        assert_eq!(left, Some(line));
+    }
+
+    /// A sibling's lock is a whole line, so an empty file is not one, even
+    /// under a record of a hold the host has lost.
+    #[tokio::test]
+    async fn an_empty_file_is_removed_beside_a_siblings_record() {
+        let (outcome, held, left) = lock_beside_a_sibling(b"").await;
+
+        assert!(matches!(outcome, Err(HostError::CreatedNotWritten { .. })));
+        assert!(!held);
+        assert_eq!(left, None);
+    }
+
+    /// Someone removed our lock by force, and another tester's file is still
+    /// empty: the write that had failed under our own lock says nothing of it.
+    #[tokio::test]
+    async fn a_held_lock_ends_the_claim_to_an_empty_file() {
+        for pool in [false, true] {
+            let path = if pool {
+                POOL_LOCK_PATH
+            } else {
+                TARGET_LOCK_PATH
+            };
+            let conn = MockConnection::new("h1").with_exclusive_write_unanswered(path);
+            let mut handle = conn.clone();
+            let mut lock = successor(pool, conn);
+            lock.lock(if pool { POOL_COMMENT } else { "" })
+                .await
+                .unwrap();
+            handle
+                .sftp_write(Path::new(path), b"", false)
+                .await
+                .unwrap();
+            handle.set_mtime(path, now() - 10);
+
+            let err = lock.unlock(false).await.unwrap_err();
+
+            assert!(matches!(err, HostError::InvalidLockFile { .. }), "{err}");
+            assert_eq!(handle.file_contents(path), Some(Vec::new()));
+        }
+    }
+
+    /// Never wakes up, so a claim stays in the settling until it is dropped.
+    struct StuckClock;
+
+    #[async_trait::async_trait]
+    impl Clock for StuckClock {
+        fn now_unix(&self) -> u64 {
+            now()
+        }
+        fn monotonic(&self) -> f64 {
+            0.0
+        }
+        async fn sleep(&self, _secs: f64) {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// A lock whose call was dropped while the empty file it made settled.
+    async fn aborted_while_settling(pool: bool) -> (TargetLock<StuckClock>, MockConnection) {
+        use futures::FutureExt;
+
+        let (path, comment) = if pool {
+            (POOL_LOCK_PATH, POOL_COMMENT)
+        } else {
+            (TARGET_LOCK_PATH, "testing")
+        };
+        let handle = MockConnection::new("h1");
+        let conn = handle.clone().with_exclusive_write_left_empty(path);
+        let mut lock = if pool {
+            TargetLock::pool_with_clock(Box::new(conn), &cfg(), "SUSE:Maintenance:1:2", StuckClock)
+        } else {
+            TargetLock::with_clock(Box::new(conn), &cfg(), StuckClock)
+        };
+        assert!(lock.lock(comment).now_or_never().is_none());
+        assert_eq!(handle.file_contents(path), Some(Vec::new()));
+        handle.set_mtime(path, 1);
+        (lock, handle)
+    }
+
+    #[tokio::test]
+    async fn a_file_whose_settling_was_aborted_is_removed_by_the_release() {
+        let (mut lock, handle) = aborted_while_settling(false).await;
+        lock.unlock(false).await.unwrap();
+        assert_eq!(handle.file_contents(TARGET_LOCK_PATH), None);
+
+        let (mut lock, handle) = aborted_while_settling(true).await;
+        lock.unlock_written().await.unwrap();
+        assert_eq!(handle.file_contents(POOL_LOCK_PATH), None);
+    }
+
+    /// A new lock for the host of an aborted one, over the same files.
+    fn successor(pool: bool, conn: MockConnection) -> TargetLock<FakeClock> {
+        let clock = FakeClock::new(now());
+        if pool {
+            TargetLock::pool_with_clock(Box::new(conn), &cfg(), "SUSE:Maintenance:1:2", clock)
+        } else {
+            TargetLock::with_clock(Box::new(conn), &cfg(), clock)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_next_lock_clears_a_file_an_aborted_one_left() {
+        for pool in [false, true] {
+            let (mut earlier, handle) = aborted_while_settling(pool).await;
+            // Old enough to be judged, too young to be reaped as stale.
+            handle.set_mtime(earlier.path.clone(), now() - 10);
+            let conn = handle.clone();
+            let mut next = successor(pool, conn);
+            next.unwritten = earlier.unwritten.take();
+
+            if pool {
+                assert!(next.try_claim("testing").await.unwrap());
+            } else {
+                next.lock("testing").await.unwrap();
+            }
+
+            assert!(next.holds() && !next.may_have_left_file(), "{pool}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_left_file_that_cannot_be_cleared_fails_the_next_lock_with_its_remedy() {
+        for pool in [false, true] {
+            let (mut earlier, handle) = aborted_while_settling(pool).await;
+            handle.set_mtime(earlier.path.clone(), now() - 10);
+            let mut next = successor(pool, handle.clone().failing_sftp_remove());
+            next.unwritten = earlier.unwritten.take();
+
+            let err = match pool {
+                true => next.try_claim("testing").await.unwrap_err(),
+                false => next.lock("testing").await.unwrap_err(),
+            };
+
+            assert!(matches!(err, HostError::InvalidLockFile { .. }), "{err}");
+            assert!(next.may_have_left_file(), "{pool}");
+        }
+    }
+
+    /// A forced release does not wait for the file to settle.
+    #[tokio::test]
+    async fn a_forced_release_after_an_aborted_settling_is_immediate() {
+        use futures::FutureExt;
+
+        let (mut lock, handle) = aborted_while_settling(false).await;
+        handle.set_mtime(TARGET_LOCK_PATH, now());
+
+        lock.unlock(true).now_or_never().expect("no wait").unwrap();
+
+        assert_eq!(handle.file_contents(TARGET_LOCK_PATH), None);
+        assert_eq!(lock.unwritten, None);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_could_not_be_removed_is_forgotten_once_the_lock_is_taken() {
+        let conn = MockConnection::new("h1");
+        let failing = conn
+            .clone()
+            .with_exclusive_write_left_empty(TARGET_LOCK_PATH);
+        let mut lock = tl(failing.failing_sftp_remove(), FakeClock::new(now()));
+        lock.lock("").await.unwrap_err();
+        assert!(lock.unwritten.is_some());
+
+        let mut handle = conn.clone();
+        handle
+            .sftp_remove(Path::new(TARGET_LOCK_PATH))
+            .await
+            .unwrap();
+        lock.connection = Box::new(conn);
+        lock.lock("").await.unwrap();
+
+        assert_eq!(lock.unwritten, None);
+    }
+
+    /// Neither a file that took the place of ours nor a later empty one is ours.
+    #[tokio::test]
+    async fn the_release_after_an_aborted_settling_keeps_a_file_of_another_owner() {
+        let path = Path::new(POOL_LOCK_PATH);
+        for theirs in [
+            &b"junk"[..],
+            &pool_line("otheruser", 99, "SUSE:Maintenance:9:9"),
+        ] {
+            let (mut lock, mut handle) = aborted_while_settling(true).await;
+            handle.sftp_write(path, theirs, false).await.unwrap();
+
+            let _ = lock.unlock_written().await;
+            assert_eq!(handle.file_contents(path).as_deref(), Some(theirs));
+
+            handle.sftp_write(path, b"", false).await.unwrap();
+            lock.unlock_written().await.unwrap_err();
+            assert_eq!(handle.file_contents(path), Some(Vec::new()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reap_mutex_whose_write_failed_is_removed() {
+        let mutex = format!("{TARGET_LOCK_PATH}.reap");
+        let conn = MockConnection::new("h1")
+            .with_file(TARGET_LOCK_PATH, b"1:otheruser:4242".to_vec())
+            .with_exclusive_write_left_empty(&mutex);
+        let handle = conn.clone();
+
+        let err = reaping_lock(conn).reap_if_stale().await.unwrap_err();
+
+        assert!(matches!(err, HostError::CreatedNotWritten { .. }), "{err}");
+        assert_eq!(handle.file_contents(&mutex), None);
+        assert!(handle.file_contents(TARGET_LOCK_PATH).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_reap_mutex_this_reaper_did_not_create_is_kept() {
+        let mutex = format!("{TARGET_LOCK_PATH}.reap");
+        let conn = MockConnection::new("h1")
+            .with_file(TARGET_LOCK_PATH, b"1:otheruser:4242".to_vec())
+            .with_file(&mutex, b"reap carol x-1-1\n".to_vec())
+            .with_exclusive_write_error(&mutex);
+        let handle = conn.clone();
+
+        reaping_lock(conn).reap_if_stale().await.unwrap_err();
+
+        assert!(handle.file_contents(&mutex).is_some());
     }
 
     // --- civil date ---------------------------------------------------------

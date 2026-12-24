@@ -254,6 +254,12 @@ pub struct MockConnection {
     overwrite_errors: HashSet<PathBuf>,
     /// See [`with_exclusive_write_left_empty`](Self::with_exclusive_write_left_empty).
     exclusive_writes_left_empty: HashSet<PathBuf>,
+    /// See [`with_exclusive_write_unanswered`](Self::with_exclusive_write_unanswered).
+    exclusive_writes_unanswered: HashSet<PathBuf>,
+    /// See [`with_open_error_after_create`](Self::with_open_error_after_create).
+    open_errors_after_create: HashSet<PathBuf>,
+    /// Whether the next open of such a path fails.
+    open_error_armed: Arc<std::sync::atomic::AtomicBool>,
     /// See [`with_sftp_append_error`](Self::with_sftp_append_error).
     sftp_append_errors: HashSet<PathBuf>,
     /// See [`with_sftp_put_failure`](Self::with_sftp_put_failure).
@@ -350,6 +356,9 @@ impl MockConnection {
             exclusive_write_timeouts: HashSet::new(),
             overwrite_errors: HashSet::new(),
             exclusive_writes_left_empty: HashSet::new(),
+            exclusive_writes_unanswered: HashSet::new(),
+            open_errors_after_create: HashSet::new(),
+            open_error_armed: Arc::default(),
             sftp_append_errors: HashSet::new(),
             fail_sftp_put: None,
             upload_failed: None,
@@ -448,11 +457,27 @@ impl MockConnection {
     }
 
     /// Scripts an *exclusive* [`sftp_write`](Connection::sftp_write) to a free
-    /// `path` to create the file and then fail with [`HostError::Sftp`] before
-    /// any byte is written.
+    /// `path` to create the file and then fail with
+    /// [`HostError::CreatedNotWritten`] before any byte is written.
     #[must_use]
     pub fn with_exclusive_write_left_empty(mut self, path: impl Into<PathBuf>) -> Self {
         self.exclusive_writes_left_empty.insert(path.into());
+        self
+    }
+
+    /// Scripts an *exclusive* [`sftp_write`](Connection::sftp_write) to a free
+    /// `path` to store everything and then fail with
+    /// [`HostError::CreatedNotWritten`].
+    #[must_use]
+    pub fn with_exclusive_write_unanswered(mut self, path: impl Into<PathBuf>) -> Self {
+        self.exclusive_writes_unanswered.insert(path.into());
+        self
+    }
+
+    /// Fails the first open of `path` after each exclusive create of it.
+    #[must_use]
+    pub fn with_open_error_after_create(mut self, path: impl Into<PathBuf>) -> Self {
+        self.open_errors_after_create.insert(path.into());
         self
     }
 
@@ -1213,7 +1238,12 @@ impl MockConnection {
                 reason: "session closed".to_owned(),
             });
         }
-        if self.sftp_open_errors.contains(path) {
+        if self.sftp_open_errors.contains(path)
+            || self.open_errors_after_create.contains(path)
+                && self
+                    .open_error_armed
+                    .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
             return Err(self.permission_denied());
         }
         self.files
@@ -1724,11 +1754,19 @@ impl Connection for MockConnection {
                 path: path.display().to_string(),
             });
         }
-        if exclusive && self.exclusive_writes_left_empty.contains(path) {
-            files.insert(path.to_path_buf(), Vec::new());
-            return Err(HostError::Sftp {
+        if exclusive && self.open_errors_after_create.contains(path) {
+            self.open_error_armed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let unanswered = self.exclusive_writes_unanswered.contains(path);
+        if exclusive && (unanswered || self.exclusive_writes_left_empty.contains(path)) {
+            let stored = if unanswered { data } else { &[] };
+            files.insert(path.to_path_buf(), stored.to_vec());
+            return Err(HostError::CreatedNotWritten {
                 host: self.hostname.clone(),
-                reason: format!("scripted write failure: {}", path.display()),
+                path: path.display().to_string(),
+                reason: "scripted write failure".to_owned(),
+                left: String::new(),
             });
         }
         files.insert(path.to_path_buf(), data.to_vec());

@@ -583,14 +583,40 @@ impl Target {
         self.lock.as_ref().is_some_and(TargetLock::holds)
     }
 
+    /// Whether a `kind` lock file this target created but could not write may
+    /// still be on the host.
+    #[must_use]
+    pub(crate) fn may_have_left_file(&self, kind: LockKind) -> bool {
+        self.slot(kind).is_some_and(TargetLock::may_have_left_file)
+    }
+
+    /// Settles what is on record of an operation lock file this target created
+    /// but could not write: held when the line landed, removed when it did not.
+    /// Best-effort; a file that cannot be settled stays on record.
+    pub(crate) async fn settle_left_lock(&mut self) {
+        if let Some(lock) = self.lock.as_mut() {
+            let _ = lock.clear_unwritten().await;
+        }
+    }
+
+    /// Takes over what `earlier`, a target for the same host, knows of lock
+    /// files it created but could not write, so that this one can remove them.
+    pub fn inherit_unwritten(&mut self, earlier: &mut Self) {
+        for kind in [LockKind::Op, LockKind::Pool] {
+            if let (Some(lock), Some(earlier)) = (self.slot_mut(kind), earlier.slot_mut(kind)) {
+                lock.inherit_unwritten(earlier);
+            }
+        }
+    }
+
     /// [`TargetLock::adopt_landed`] on the operation lock; `false` when not
     /// connected.
     ///
     /// # Errors
     /// As [`TargetLock::adopt_landed`].
-    pub(crate) async fn adopt_landed_lock(&mut self) -> Result<bool> {
+    pub(crate) async fn adopt_landed_lock(&mut self, unmarked: bool) -> Result<bool> {
         match self.lock.as_mut() {
-            Some(lock) => lock.adopt_landed().await,
+            Some(lock) => lock.adopt_landed(unmarked).await,
             None => Ok(false),
         }
     }
@@ -946,6 +972,8 @@ impl Target {
             // by another session of the same user is indistinguishable on the host.
             self.pool_release = if self.held_comment(LockKind::Pool).is_some() {
                 CloseRelease::of(&self.unlock_reporting(LockKind::Pool, false).await)
+            } else if let Some(lock) = self.pool_lock.as_mut().filter(|l| l.may_have_left_file()) {
+                CloseRelease::of(&lock.unlock_written().await)
             } else {
                 CloseRelease::Attempted
             };
@@ -982,8 +1010,8 @@ impl Target {
     /// Gives up a host whose attach never finished: releases the operation lock
     /// and, with `pool`, the pool claim it may have written, then disconnects.
     /// Returns whether nothing is left to retry: a lock of another owner stays,
-    /// and so does an unreadable lockfile, which may be another mtui's write in
-    /// progress.
+    /// and so does an unreadable lockfile this target did not create, which may be
+    /// another mtui's write in progress.
     ///
     /// Unlike [`close`](Self::close) it redials a link that is down, so it can be
     /// repeated after a failure.
@@ -1144,15 +1172,16 @@ impl Target {
     /// What this session left on the host, from its in-memory records only.
     ///
     /// Meant for after [`close`](Self::close): a hold still recorded then is
-    /// one the close did not release.
+    /// one the close did not release. A lock file this session created but could
+    /// not write counts as one.
     #[must_use]
     pub fn leftovers(&self) -> HostLeftovers {
         HostLeftovers {
-            operation_lock: self.holds_operation_lock().then_some(self.lock_release),
-            pool_claim: self
-                .held_comment(LockKind::Pool)
-                .is_some()
-                .then_some(self.pool_release),
+            operation_lock: (self.holds_operation_lock() || self.may_have_left_file(LockKind::Op))
+                .then_some(self.lock_release),
+            pool_claim: (self.held_comment(LockKind::Pool).is_some()
+                || self.may_have_left_file(LockKind::Pool))
+            .then_some(self.pool_release),
             test_repos: self.test_repos,
             installed: self.installed.iter().cloned().collect(),
             applied: self.applied.clone(),

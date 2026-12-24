@@ -462,8 +462,12 @@ pub(crate) enum HostFailure {
     /// Another process holds the remote pool claim; the claiming RRID when it
     /// could be read back.
     ClaimedBy(Option<String>),
-    /// The host connected but writing its remote pool claim failed.
-    ClaimFailed,
+    /// The host connected but its remote pool claim could not be taken; the
+    /// error as one line, and apart from it that its file may still be there.
+    ClaimFailed {
+        error: String,
+        left: String,
+    },
     /// The host connected while an update was loaded, but has no
     /// update-workflow command set. `drift` is its refhosts.yml product drift,
     /// which would otherwise be lost with the host.
@@ -489,7 +493,7 @@ impl HostFailure {
                 Some(rrid) if !rrid.is_empty() => format!("claimed by {rrid}"),
                 _ => "claimed remotely".to_owned(),
             },
-            Self::ClaimFailed => "pool claim failed".to_owned(),
+            Self::ClaimFailed { error, left } => format!("pool claim failed: {error}{left}"),
             Self::Unusable { gap, .. } => gap.to_string(),
             Self::OperationLocked { by, since } => {
                 format!(
@@ -508,7 +512,9 @@ impl HostFailure {
             Self::ProductsUnreadable(_) | Self::Unusable { .. } | Self::OperationLocked { .. } => {
                 true
             }
-            Self::Unreachable | Self::ClaimedBy(_) | Self::ClaimFailed | Self::Cancelled => false,
+            Self::Unreachable | Self::ClaimedBy(_) | Self::ClaimFailed { .. } | Self::Cancelled => {
+                false
+            }
         }
     }
 }
@@ -2055,9 +2061,16 @@ impl Session {
                             .filter(|s| !s.is_empty()),
                     ));
                 }
-                Err(e) => {
+                Err(mut e) => {
                     warn!(host = %host, error = %e, "pool claim failed remotely; skipping");
-                    return Err(HostFailure::ClaimFailed);
+                    let left = match &mut e {
+                        HostError::CreatedNotWritten { left, .. } => std::mem::take(left),
+                        _ => String::new(),
+                    };
+                    return Err(HostFailure::ClaimFailed {
+                        error: one_line(&e.to_string(), None),
+                        left: one_line(&left, None),
+                    });
                 }
             }
         }
@@ -2133,7 +2146,7 @@ impl Session {
         if is_pool_claim || !lock_comment.is_empty() {
             attaching.arm();
         }
-        if let Err(failure) = Self::lock_connected_target(
+        if let Err(mut failure) = Self::lock_connected_target(
             attaching.target(),
             &host,
             rrid,
@@ -2142,9 +2155,12 @@ impl Session {
         )
         .await
         {
-            if failure == HostFailure::ClaimFailed {
+            if let HostFailure::ClaimFailed { left, .. } = &mut failure {
                 // It may have been written all the same.
-                let _ = tokio::time::timeout(UNATTACHED_BUDGET, attaching.release()).await;
+                let release = tokio::time::timeout(UNATTACHED_BUDGET, attaching.release());
+                if let Ok(true) = release.await {
+                    left.clear();
+                }
             } else if !took_over {
                 attaching.disarm();
             }
@@ -4627,6 +4643,37 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_failed_claim_is_one_line_with_its_left_file_apart() {
+        let path = mtui_hosts::POOL_LOCK_PATH;
+        let conn = MockConnection::new("h1\nh9: ok")
+            .with_exclusive_write_left_empty(path)
+            .with_mtime(path, 1)
+            .failing_sftp_remove();
+        let mut target = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+
+        let failure = Session::lock_connected_target(&mut target, "h1", "R", "", true)
+            .await
+            .unwrap_err();
+
+        assert!(!failure.is_refusal());
+        let HostFailure::ClaimFailed { error, left } = failure else {
+            panic!("{failure:?}");
+        };
+        assert!(
+            error.ends_with(" failed: scripted write failure"),
+            "{error}"
+        );
+        assert!(
+            left.starts_with("; the file may still be there ("),
+            "{left}"
+        );
+        assert!(
+            !error.contains('\n') && !left.contains('\n'),
+            "{error}{left}"
+        );
+    }
+
     /// A remote claim whose comment is not a pool stamp names no RRID, so the
     /// refusal degrades to "claimed remotely" rather than "claimed by ".
     #[tokio::test]
@@ -5819,7 +5866,13 @@ mod tests {
                         HostFailure::ClaimedBy(Some("SUSE:Maintenance:9:9".to_owned())),
                     ),
                     ("h5".to_owned(), HostFailure::ClaimedBy(None)),
-                    ("h8".to_owned(), HostFailure::ClaimFailed),
+                    (
+                        "h8".to_owned(),
+                        HostFailure::ClaimFailed {
+                            error: "sftp error on h8: denied".to_owned(),
+                            left: String::new(),
+                        },
+                    ),
                     ("h9".to_owned(), sles15_ro_refusal()),
                     (
                         "h10".to_owned(),
@@ -9136,6 +9189,70 @@ mod tests {
             assert!(s.metadata().base().unattached.names().is_empty());
         }
 
+        /// The claim's own clean-up fails, the release right after it does not.
+        #[tokio::test]
+        async fn a_claim_file_the_release_removed_is_not_called_left() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let fast = healthy(FAST)
+                .with_exclusive_write_left_empty(POOL_LOCK_PATH)
+                .with_open_error_after_create(POOL_LOCK_PATH)
+                .with_mtime(POOL_LOCK_PATH, now - 10);
+            let (_dir, mut s, _buf) = slots_session(&[(FAST, &fast)]);
+
+            let refused = s.add_named_hosts(vec![FAST.to_owned()]).await;
+
+            assert!(!holds_a_lock(&fast));
+            assert!(s.metadata().base().unattached.names().is_empty());
+            assert_eq!(
+                refused[0].1.render(),
+                format!(
+                    "pool claim failed: sftp error on {FAST}: writing {POOL_LOCK_PATH} failed: \
+                     scripted write failure"
+                )
+            );
+        }
+
+        /// The operation lock landed unread. The release before the draw reads it
+        /// and then hangs, or cannot read it and leaves it known as a file only.
+        #[tokio::test]
+        async fn a_pool_draw_takes_back_a_host_this_report_left_a_lock_file_on() {
+            use mtui_hosts::TARGET_LOCK_PATH;
+
+            for readable in [true, false] {
+                let again = healthy(FAST);
+                let (_dir, mut s, _buf) = slots_session(&[(FAST, &again)]);
+                let fast = again
+                    .clone()
+                    .with_exclusive_write_unanswered(TARGET_LOCK_PATH)
+                    .with_blocking_sftp_remove(Arc::default());
+                let fast = if readable {
+                    fast.with_open_error_after_create(TARGET_LOCK_PATH)
+                } else {
+                    fast.with_open_error(TARGET_LOCK_PATH)
+                };
+                let mut target =
+                    Target::with_connection(FAST, TargetState::Enabled, Box::new(fast));
+                target.set_op_lock_holders(s.op_lock_holders.clone());
+                target.lock("mtui pi").await.unwrap_err();
+                assert!(again.file_contents(TARGET_LOCK_PATH).is_some());
+                let left = Unattached {
+                    target,
+                    pool: false,
+                };
+                s.metadata().base().unattached.push(left);
+                s.config.connect_timeout = 1;
+
+                let unserved = s.add_testplatform_hosts().await;
+
+                assert_eq!(unserved, Vec::new(), "{readable}");
+                let target = s.targets().get(FAST).expect("attached");
+                assert!(target.holds_operation_lock(), "attached without its lock");
+            }
+        }
+
         #[tokio::test(start_paused = true)]
         async fn the_release_of_a_failed_claim_is_bounded() {
             let fast = healthy(FAST)
@@ -9147,7 +9264,10 @@ mod tests {
 
             let refused = within(s.add_named_hosts(vec![FAST.to_owned()])).await;
 
-            assert_eq!(refused, vec![(FAST.to_owned(), HostFailure::ClaimFailed)]);
+            assert!(
+                matches!(&refused[..], [(h, HostFailure::ClaimFailed { .. })] if h == FAST),
+                "{refused:?}"
+            );
             assert_eq!(started.elapsed(), Duration::from_secs(5));
             assert_eq!(s.metadata().base().unattached.names(), [FAST]);
         }
@@ -9271,9 +9391,47 @@ mod tests {
 
             let refused = s.add_named_hosts(vec![FAST.to_owned()]).await;
 
-            assert_eq!(refused, vec![(FAST.to_owned(), HostFailure::ClaimFailed)]);
+            assert!(
+                matches!(&refused[..], [(h, HostFailure::ClaimFailed { .. })] if h == FAST),
+                "{refused:?}"
+            );
             assert!(holds_a_lock(&fast), "fixture: nothing was written");
             assert_eq!(s.metadata().base().take_unattached().len(), 1);
+        }
+
+        /// The first attach is dropped while the empty claim file it made is
+        /// given its time to settle, and the release before the second one runs
+        /// out of time in the same place.
+        #[tokio::test]
+        async fn the_next_attach_removes_the_claim_file_a_dropped_one_could_not_write() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let mtime = mtui_hosts::MockSftpOp::Mtime(POOL_LOCK_PATH.into());
+            let again = healthy(FAST).with_plant_before_nth(
+                mtime.clone(),
+                3,
+                POOL_LOCK_PATH,
+                Some(Vec::new()),
+                Some(now - 10),
+            );
+            let fast = again
+                .clone()
+                .with_exclusive_write_left_empty(POOL_LOCK_PATH);
+            let (_dir, mut s, _buf) = slots_session(&[(FAST, &fast)]);
+            s.config.connect_timeout = 0;
+            let settling = || fast.sftp_ops().iter().filter(|op| **op == mtime).count();
+            drop_once(s.add_testplatform_hosts(), || settling() == 1).await;
+            assert_eq!(fast.file_contents(POOL_LOCK_PATH), Some(Vec::new()));
+            s.inject_mock_connection(FAST, again);
+
+            let refused = s.add_named_hosts(vec![FAST.to_owned()]).await;
+
+            assert_eq!(refused, Vec::new());
+            assert_eq!(settling(), 3, "fixture: the release has to time out");
+            let line = fast.file_contents(POOL_LOCK_PATH).expect("claimed");
+            assert!(String::from_utf8_lossy(&line).contains("mtui pool SUSE:Maintenance:1:1"));
         }
 
         #[tokio::test]

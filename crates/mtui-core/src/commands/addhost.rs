@@ -314,6 +314,106 @@ mod tests {
         assert_eq!(session.targets().names(), vec!["h1".to_owned()]);
     }
 
+    const FULL_DISK: &str = "full-disk.invalid";
+
+    /// An `add_host` under a loaded update that is refused over the empty claim
+    /// file on the host, with the host's connection and the reply.
+    async fn refused_over_an_empty_claim_file(
+        script: impl Fn(mtui_hosts::MockConnection) -> mtui_hosts::MockConnection,
+    ) -> (
+        tempfile::TempDir,
+        Session,
+        mtui_hosts::MockConnection,
+        String,
+    ) {
+        use crate::commands::testkit::product_host;
+
+        let (mut session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
+        let refhosts_dir = use_path_refhosts(&mut session);
+        {
+            let base = session.metadata_mut().base_mut();
+            base.arbiter = Some(Box::leak(Box::new(mtui_hosts::HostArbiter::new())));
+            base.owner = Some(("reg".to_owned(), "SUSE:Maintenance:1:1".to_owned()));
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // Settled, but too young to be reaped as stale.
+        let healthy = product_host(FULL_DISK, "SLES", "15", "6", false)
+            .with_mtime(mtui_hosts::POOL_LOCK_PATH, now - 10);
+        session.inject_mock_connection(FULL_DISK, script(healthy.clone()));
+
+        let args = matches(&AddHost, &["-t", FULL_DISK]);
+        let err = AddHost.call(&mut session, &args).await.unwrap_err();
+
+        assert_eq!(
+            healthy.file_contents(mtui_hosts::POOL_LOCK_PATH),
+            Some(Vec::new())
+        );
+        assert!(!session.targets().contains(FULL_DISK));
+        (refhosts_dir, session, healthy, err.to_string())
+    }
+
+    #[tokio::test]
+    async fn the_next_add_host_removes_the_claim_file_a_refused_one_left() {
+        let path = mtui_hosts::POOL_LOCK_PATH;
+        let (_dir, mut session, healthy, err) = refused_over_an_empty_claim_file(|c| {
+            c.with_exclusive_write_left_empty(path)
+                .failing_sftp_remove()
+        })
+        .await;
+        assert!(
+            err.contains(&format!(
+                "{FULL_DISK} (pool claim failed: sftp error on {FULL_DISK}: writing {path} failed: "
+            )),
+            "{err}"
+        );
+        assert!(
+            err.contains(
+                "this session's next `add_host` of the host tries again, or, where it is \
+                 attached, `unlock --pool`; "
+            ),
+            "{err}"
+        );
+
+        session.inject_mock_connection(FULL_DISK, healthy.clone());
+        let args = matches(&AddHost, &["-t", FULL_DISK]);
+        AddHost.call(&mut session, &args).await.unwrap();
+
+        assert!(session.targets().contains(FULL_DISK));
+        let line = healthy.file_contents(path).expect("claimed");
+        assert!(String::from_utf8_lossy(&line).contains("mtui pool SUSE:Maintenance:1:1"));
+    }
+
+    /// The advice for a claim file nobody in this mtui knows of.
+    #[tokio::test]
+    async fn a_claim_file_is_removed_from_an_mtui_with_no_update_loaded() {
+        use crate::commands::HostsUnlock;
+        use crate::commands::testkit::empty_session;
+
+        let path = mtui_hosts::POOL_LOCK_PATH;
+        let (_dir, _session, healthy, err) =
+            refused_over_an_empty_claim_file(|c| c.with_file(path, Vec::new())).await;
+        assert!(
+            err.contains(
+                "`unlock --pool --force` removes it once the host is attached, which `add_host` \
+                 does while no update is loaded"
+            ),
+            "{err}"
+        );
+
+        let (mut other, _buf) = empty_session();
+        let _refhosts_dir = use_path_refhosts(&mut other);
+        other.inject_mock_connection(FULL_DISK, healthy.clone());
+        let args = matches(&AddHost, &["-t", FULL_DISK]);
+        AddHost.call(&mut other, &args).await.unwrap();
+        let args = matches(&HostsUnlock, &["--pool", "--force", "-t", FULL_DISK]);
+        HostsUnlock.call(&mut other, &args).await.unwrap();
+
+        assert_eq!(healthy.file_contents(path), None);
+    }
+
     /// The same beside a host that attaches, with no update loaded.
     #[tokio::test]
     async fn an_unreadable_host_is_named_beside_an_attached_one_with_nothing_loaded() {

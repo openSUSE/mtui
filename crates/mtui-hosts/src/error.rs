@@ -173,6 +173,26 @@ pub enum HostError {
         path: String,
     },
 
+    /// An exclusive SFTP create ([`Connection::sftp_write`] with
+    /// `exclusive = true`) made the file, but writing or closing it failed, so
+    /// the file may be there empty, in part or whole.
+    ///
+    /// Only this variant proves that the failing call created the file.
+    ///
+    /// [`Connection::sftp_write`]: crate::Connection::sftp_write
+    #[error("sftp error on {host}: writing {path} failed: {}{left}", one_line(.reason, Some(MESSAGE_LIMIT)))]
+    CreatedNotWritten {
+        /// The host the error occurred on.
+        host: String,
+        /// The remote path that was created.
+        path: String,
+        /// Why the write failed.
+        reason: String,
+        /// Ready to display after the reason: that the file may still be there
+        /// and how to remove it, or empty.
+        left: String,
+    },
+
     /// A remote target is locked by another owner and the lock could not be
     /// acquired (or force-released). The message is `TargetLock::locked_by_msg`.
     #[error("{0}")]
@@ -518,9 +538,19 @@ mod tests {
         ] {
             let err = HostError::Sftp {
                 host: "h1".to_owned(),
-                reason,
+                reason: reason.clone(),
             };
             assert_eq!(err.to_string(), format!("sftp error on h1: {shown}"));
+            let err = HostError::CreatedNotWritten {
+                host: "h1".to_owned(),
+                path: "/f".to_owned(),
+                reason,
+                left: "; left".to_owned(),
+            };
+            assert_eq!(
+                err.to_string(),
+                format!("sftp error on h1: writing /f failed: {shown}; left")
+            );
         }
     }
 

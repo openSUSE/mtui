@@ -1681,8 +1681,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   the operation lock did not release on h1: <reason> (check with `list_locks`
   and retry `unlock` once the host is reachable)``. The reply named only the
   host that could not be locked, while the lock left on the other one could
-  keep other testers off it. A lock file that a failed attempt left empty on
-  the refused host itself is named too, with how to remove it (#1271).
+  keep other testers off it. A lock file that a failed attempt left on the
+  refused host itself and could not remove is named too, with how to remove it
+  (#1271).
 - The same commands no longer remove a commented lock (`lock -c`) that another
   template or session of the same mtui process holds on a host they refuse for
   it. That happened where mtui did not recognise the holder, for example a host
@@ -1693,18 +1694,28 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   without a word and could keep other testers off it. Where the release fails,
   the reply names it, for `run` as ``h1: lock FAILED (<error>; the operation
   lock did not release on h1: <reason> (check with `list_locks` and retry
-  `unlock` once the host is reachable))``. A lock file that `run`, or a `lock`
-  without a comment, leaves empty is named with how to remove it, and a lock
-  held from before is kept. Two cases are left, in which the reply gives only
-  the error although the file can be there and keep other testers off: the
-  creation of a `lock -c` file reported an error, or the creation itself
-  failed and the host cannot be read afterwards (#1288).
+  `unlock` once the host is reachable))``. A lock held from before is kept.
+  Where the creation itself gets no answer, an empty lock file can stay: the
+  reply names it, with how to remove it, but gives only the error where the
+  host cannot be read afterwards (#1288).
 - `reboot` names each host that came back but on which it could not take a
   Product Increment's testing lock again where the session held no lock before
   the reboot: `h1: re-take of the operation lock (<comment>) failed; <reason>`.
   It said nothing before, also not when another tester held the host. A testing
   lock whose file was created but whose lease write then failed stays on the
   host, and a plain `unlock` releases it (#1288).
+- A lock file whose line could not be written, for example on a full disk, no
+  longer stays on the host. The file names no owner, so it kept every tester
+  off the host, the mtui that made it included, until someone removed it by
+  force or it was reaped as stale. mtui now removes the file it has just
+  created, for the operation lock and the pool claim; when it cannot, the error
+  says that the file may still be there and how to remove it. A file whose
+  creation itself got no reply, or whose call was aborted meanwhile, can still
+  stay. A lock or pool claim whose line was written, with only the reply lost,
+  is now held when mtui can read the line back, instead of reported as failed.
+  `add_host` gives the error after `pool claim failed`, and it and the `lock
+  file … is invalid` error of a pool claim say how to reach a host that is not
+  attached (#1290).
 - `list_history -e uninstall` lists the `uninstall-sent` and `uninstall` rows
   of a host's history; the value was refused, so they showed only in an
   unfiltered listing. **MCP schema note:** the `event` enum of `list_history`

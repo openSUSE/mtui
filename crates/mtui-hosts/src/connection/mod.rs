@@ -195,7 +195,9 @@ pub trait Connection: Send + Sync {
     ///
     /// SFTPv3 has no "file exists" status, so a collision arrives as the
     /// generic `Failure` and **only** that maps to `AlreadyExists`; every other
-    /// failure propagates, so the exclusive create fails *closed*.
+    /// failure propagates, so the exclusive create fails *closed*. A failure
+    /// after the exclusive create succeeded is
+    /// [`HostError::CreatedNotWritten`](crate::HostError::CreatedNotWritten).
     async fn sftp_write(&mut self, path: &Path, data: &[u8], exclusive: bool) -> Result<()>;
 
     /// Atomically appends `data` to the end of a remote file over SFTP.
