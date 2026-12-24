@@ -524,9 +524,12 @@ client sees it too):
 - an `update` this session patched onto the host that no completed
   `downgrade` has rolled back since, named first, with its RRID and packages:
   `<RRID> applied (<packages>) and not rolled back`. A host whose patch failed
-  its check, or whose result is unknown, reads `may be partly applied`; a host
+  its check, whose result is unknown, or whose `update` was aborted while the
+  patch ran, reads `may be partly applied`, unless an earlier run of the same
+  update passed there; a host
   whose update could not work out what to patch (its patch probe failed) is
-  not named. Only a `downgrade`
+  not named, unless the `update` was aborted before every host had finished.
+  Only a `downgrade`
   (or the failed update's own rollback) that completed on that host clears
   it: a failed, cancelled or unverified one does not. The packages listed
   include those the update's `prepare` ran for;
@@ -591,7 +594,9 @@ back from its reboot, so a failed uninstall is not recorded as done and
 leaves a prepare entry open.
 
 An `update` row records that the command was sent, not how it ended: a failed
-`update` still opens an entry. Nor can the row tell a dead session from a live
+`update` still opens an entry. It is written once the command has returned, so
+an `update` aborted while the patch ran leaves no row of its own, and a later
+session is warned only of what earlier rows record, such as its `prepare`. Nor can the row tell a dead session from a live
 one still testing on the host, so when a host records an open entry, mtui also
 reads its pool claim (`/var/lock/mtui-pool.lock`) and judges the entry's
 session by the claim of the same user and RRID:
