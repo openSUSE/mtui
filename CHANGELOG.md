@@ -1930,6 +1930,27 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   a relative destination it starts with the directory the server names, and a
   terminal escape in it reached the log too. An ordinary error of up to 80
   characters logs as before (#1192).
+- One broken repository on one read-write host no longer ends `prepare`, and
+  the prepare that starts a default `update`, for the whole group. When the
+  update's repository was added or removed and only the `zypper ref` after it
+  failed, the host goes on with its peers, and the result names it with
+  `repository refresh failed on <host> …`: its metadata may be stale, after an
+  add also that of the update's repository. A repository that could not be
+  added or removed, and a failed refresh on a host with a read-only root,
+  still end the prepare (#1282).
+- After an `update`, a host whose test repository was removed but whose
+  refresh then failed is reported as that, no longer as `failed to remove the
+  test update repo` with the advice to run `set_repo --remove`, which failed
+  again on the same refresh. On a read-only root where a `--newpackage` step
+  failed before it, the line adds that a snapshot staged earlier could still
+  have the repositories (#1282).
+- `update` says when it could not undo its repository add on a read-write
+  host it left out (`undoing the add failed too (…)`), and on any host when it
+  stopped before the patch, such as on a cancel, and names the hosts that may
+  still have the update's repositories. When it stopped there and the undo
+  failed on a read-only root, it now also runs `transactional-update -n
+  rollback`, so the snapshot staged with the repositories is not left as the
+  default (#1282).
 - `upload to ... refused on ...` shows the directory it names as clean text:
   without terminal escapes and other control or invisible characters, and with
   a space for a line break. With a relative destination that directory starts

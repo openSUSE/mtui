@@ -1464,12 +1464,19 @@ and nothing is written there.
   the run — a composition refusal, a host excluded because its test update
   repository genuinely failed to register, or because its refresh failed on a
   read-only root (its partial add is undone and its lock released before the
-  patch reaches its peers; when that undo fails too on a read-only root, the
-  entry ends with what `transactional-update -n rollback` did: `…: staged
-  snapshot dropped`, `…: nothing was staged`, or that it failed and a staged
-  snapshot could remain), a host excluded because the update's repositories
-  do not reach it, a repository refresh that may have left stale metadata on a
-  read-write host that still gets patched or rolled back, a prepare
+  patch reaches its peers; when that undo fails too, the entry adds `undoing
+  the add failed too (…)`, on a read-only root what `transactional-update -n
+  rollback` did: `…: staged snapshot dropped`, `…: nothing was staged`, or that
+  it failed and a staged snapshot could remain, and the update's repositories
+  when they are or may be still configured), a host excluded because the
+  update's repositories do not reach it, a host that may still have the
+  update's repositories, or on a read-only root a staged snapshot with them,
+  after an update stopped between their add and the patch, a repository
+  refresh that may have left stale metadata (after an add also that of the
+  update's repository) on a read-write host that still gets prepared, patched
+  or rolled back, or on any host after the final repository removal (on a
+  read-only root after a failed `--newpackage` step, with the staged snapshot
+  that could still have the repositories), a prepare
   host failure it continues past, a failed `--newpackage` step, a failed
   update naming the hosts it did not complete on and whether it rolls back or
   leaves their test repositories configured, a read-only-root host the
@@ -1477,7 +1484,8 @@ and nothing is written there.
   succeeded, and which the reset put back (`<host>: refreshing repos failed:
   …; no downgrade was run: staged snapshot dropped`, or `…: nothing was
   staged`), a failed automatic
-  rollback, and the three ways the post-update test-repo cleanup can fail — on
+  rollback, and a lock, removal or unlock failure in the post-update test-repo
+  cleanup — on
   both the success and the failure path. The server's tracing goes to its own
   stderr, not the tool result, so a `tracing::warn!` alone would never reach an
   MCP client.

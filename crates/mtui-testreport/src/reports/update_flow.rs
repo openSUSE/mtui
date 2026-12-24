@@ -770,34 +770,61 @@ fn is_only_discard_notice(stderr: &str) -> bool {
     })
 }
 
-/// Reads each `hosts` member's [`Target::last_repo`](mtui_hosts::Target::last_repo) verdict after a
-/// `RepoOp::Add` fan-out, splitting it into hosts that must be excluded from
-/// the patch (`Add`/`Remove`/`UnknownCommand` — the repo genuinely did not
-/// register, or the unknown-cmd safeguard already force-unlocked the target)
-/// and hosts that stay in but degrade (`Refresh` — the repo registered, only
-/// its metadata may be stale). A transactional host's failed refresh blocks:
-/// the patch would chain on whatever snapshot is still the default.
+/// Splits the members of `hosts` whose last repository step failed into those
+/// that go on with possibly stale metadata and those that must not, each of the
+/// latter with its recorded failure.
 ///
-/// `Some(Ok(_))` and `None` (no repo change attempted) produce nothing.
-fn repo_add_failures(
+/// [`RepoFailure::Refresh`] is recorded only when the `ar`/`rr` before it
+/// worked, and any one broken repository of the host causes it, so it does not
+/// block a read-write host. It blocks a transactional one: the next package
+/// command would chain on whatever snapshot is still the default.
+fn repo_verdicts(
     targets: &HostsGroup,
     hosts: &BTreeSet<String>,
-) -> (Vec<UpdateError>, Vec<String>) {
-    let mut blocking = Vec::new();
-    let mut degraded = Vec::new();
+) -> (BTreeSet<String>, BTreeMap<String, RepoFailure>) {
+    let mut blocking = repo_failures(targets, hosts);
+    let stale: BTreeSet<String> = blocking
+        .iter()
+        .filter(|(host, err)| {
+            matches!(err, RepoFailure::Refresh { .. }) && !is_transactional(targets, host)
+        })
+        .map(|(host, _)| host.clone())
+        .collect();
+    blocking.retain(|host, _| !stale.contains(host));
+    (stale, blocking)
+}
+
+/// Reports each of `hosts`, whose refresh failed after a working `operation`,
+/// as a degradation; once per text, as one update removes and refreshes twice.
+fn note_stale_metadata<'a>(
+    operation: RepoOp,
+    hosts: impl IntoIterator<Item = &'a String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     for host in hosts {
-        let Some(target) = targets.get(host) else {
-            continue;
-        };
-        match target.last_repo() {
-            Some(Err(RepoFailure::Refresh { .. })) if !target.transactional() => {
-                degraded.push(host.clone());
-            }
-            Some(Err(err)) => blocking.push(UpdateError::new(err.to_string(), host.clone())),
-            Some(Ok(_)) | None => {}
-        }
+        push_degradation_once(stale_metadata(operation, host), diagnostics);
     }
-    (blocking, degraded)
+}
+
+/// What a refresh of `host` that failed after a working `operation` may leave.
+fn stale_metadata(operation: RepoOp, host: &str) -> String {
+    let after = match operation {
+        // The refresh that failed may be the added repository's own.
+        RepoOp::Add => {
+            "was added; its metadata, also that of the update's repository, may be stale"
+        }
+        RepoOp::Remove => "removal; its metadata may be stale",
+    };
+    format!("repository refresh failed on {host} after the test update repository {after}")
+}
+
+/// Warns with `what` and reports it as a degradation unless it already is one.
+fn push_degradation_once(what: String, diagnostics: &mut Vec<Diagnostic>) {
+    warn!("{what}");
+    let diagnostic = Diagnostic::degradation(what);
+    if !diagnostics.contains(&diagnostic) {
+        diagnostics.push(diagnostic);
+    }
 }
 
 /// One refusal per enabled `in_scope` host an add of `report`'s repositories
@@ -824,23 +851,6 @@ fn repo_unreached(
                 format!("{outcome}; {consequence}"),
                 t.hostname().to_owned(),
             ))
-        })
-        .collect()
-}
-
-/// Reads every in-scope host's [`Target::last_repo`](mtui_hosts::Target::last_repo)
-/// verdict, returning one [`UpdateError`] per recorded failure.
-///
-/// Unlike [`repo_add_failures`], every [`RepoFailure`] variant is treated alike:
-/// neither caller ([`prepare_body`]: abort; [`remove_test_repos`]: warn) depends
-/// on which zypper step failed.
-fn repo_set_failures(targets: &HostsGroup, in_scope: impl Fn(&str) -> bool) -> Vec<UpdateError> {
-    targets
-        .targets()
-        .filter(|t| in_scope(t.hostname()))
-        .filter_map(|t| match t.last_repo() {
-            Some(Err(err)) => Some(UpdateError::new(err.to_string(), t.hostname())),
-            _ => None,
         })
         .collect()
 }
@@ -1062,10 +1072,40 @@ async fn perform_operation_with(
 
 /// Removes the test repositories from `hosts` and releases their operation lock:
 /// the undo for an update that stops after its repo add and before any patch.
-async fn abandon_add(targets: &mut HostsGroup, hosts: &BTreeSet<String>, report: &dyn SetRepo) {
+/// Names the hosts that may still carry them on `diagnostics`. A transactional
+/// host whose undo failed gets [`TRANSACTIONAL_ROLLBACK`]: the add's refresh made
+/// a snapshot with the repositories the default.
+async fn abandon_add(
+    targets: &mut HostsGroup,
+    hosts: &BTreeSet<String>,
+    report: &dyn SetRepo,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     targets
         .fanout_set_repo(RepoOp::Remove, report, Some(hosts))
         .await;
+    let (_, mut undo_failed) = repo_verdicts(targets, hosts);
+    undo_failed.retain(|host, _| is_transactional(targets, host));
+    let reset = reset_default_snapshot(targets, undo_failed.keys()).await;
+    let mut clauses: Vec<String> = undo_failed
+        .iter()
+        .map(|(host, err)| {
+            format!(
+                "undoing the add failed on {host} ({err}){}",
+                reset[host].clause()
+            )
+        })
+        .collect();
+    let undone: Vec<String> = hosts.iter().cloned().collect();
+    clauses.extend(repos_left_clauses(targets, &undone));
+    if !clauses.is_empty() {
+        let message = format!(
+            "the update stopped before the patch; {}",
+            clauses.join("; ")
+        );
+        warn!("{message}");
+        diagnostics.push(Diagnostic::degradation(message));
+    }
     warn_on_unlock_failures("update", &targets.unlock(Some(hosts)).await);
 }
 
@@ -1451,12 +1491,20 @@ async fn prepare_body(
 
     targets.fanout_set_repo(operation, report, selected).await;
 
-    // The issue repo could not be set on some host, so prepare never ran. Reads
-    // the aggregated `Target::last_repo` verdict, not `lasterr()`/`lastexit()`,
+    // The aggregated `Target::last_repo` verdict, not `lasterr()`/`lastexit()`,
     // which see only the *last* zypper command and miss an earlier `ar`/`rr`
     // failure masked by a successful trailing `ref`.
-    let repo_failures: Vec<UpdateError> = repo_set_failures(targets, in_scope);
-    if !repo_failures.is_empty() {
+    let hosts = selected
+        .cloned()
+        .unwrap_or_else(|| targets.names().into_iter().collect());
+    let (stale, blocking) = repo_verdicts(targets, &hosts);
+    note_stale_metadata(operation, &stale, diagnostics);
+    // The issue repo could not be set on some host, so prepare never ran.
+    if !blocking.is_empty() {
+        let repo_failures: Vec<UpdateError> = blocking
+            .into_iter()
+            .map(|(host, err)| UpdateError::new(err.to_string(), host))
+            .collect();
         for e in &repo_failures {
             warn!(
                 host = %e.host.as_deref().unwrap_or("?"),
@@ -2225,19 +2273,8 @@ async fn downgrade_body(
     // A failed `rr` can mask a failed refresh, so on a transactional host any
     // repo failure counts: the downgrade would chain on whatever snapshot is
     // still the default.
-    let (stale, repo_failed): (BTreeMap<_, _>, BTreeMap<_, _>) = repo_failures(targets, hosts)
-        .into_iter()
-        .partition(|(host, err)| {
-            matches!(err, RepoFailure::Refresh { .. }) && !is_transactional(targets, host)
-        });
-    for host in stale.keys() {
-        let what = format!(
-            "repository refresh failed on {host} after the test update repository removal; \
-             its metadata may be stale"
-        );
-        warn!("{what}");
-        diagnostics.push(Diagnostic::degradation(what));
-    }
+    let (stale, repo_failed) = repo_verdicts(targets, hosts);
+    note_stale_metadata(RepoOp::Remove, &stale, diagnostics);
     let staged: Vec<String> = repo_failed
         .keys()
         .filter(|h| is_transactional(targets, h))
@@ -3013,17 +3050,11 @@ pub async fn perform_update(
     // exit 0. Read each host's aggregated verdict, not the trailing `zypper ref`
     // exit code, which cannot see an earlier masked `ar`/`rr`.
     let mut repo_add_seen = false;
-    let (blocking, degraded_repo_hosts) = repo_add_failures(targets, &eligible);
-    for host in &degraded_repo_hosts {
-        warn!(host = %host, "repository refresh failed after the add; its metadata may be stale");
-        diagnostics.push(Diagnostic::degradation(format!(
-            "repository refresh failed on {host} after the test update repository was added; \
-             its metadata may be stale"
-        )));
-    }
+    let (stale, blocking) = repo_verdicts(targets, &eligible);
+    note_stale_metadata(RepoOp::Add, &stale, diagnostics);
     if !blocking.is_empty() {
         repo_add_seen = true;
-        let failed: BTreeSet<String> = blocking.iter().filter_map(|e| e.host.clone()).collect();
+        let failed: BTreeSet<String> = blocking.keys().cloned().collect();
         warn!(
             hosts = %join_hosts(&failed),
             "test update repository failed to register or refresh; excluding from the patch"
@@ -3034,23 +3065,27 @@ pub async fn perform_update(
             .fanout_set_repo(RepoOp::Remove, report, Some(&failed))
             .await;
         // A successful undo refresh already made a snapshot off the booted one the default.
-        let mut undo_failed = repo_failures(targets, &failed);
-        undo_failed.retain(|host, _| is_transactional(targets, host));
-        let reset = reset_default_snapshot(targets, undo_failed.keys()).await;
+        let (_, undo_failed) = repo_verdicts(targets, &failed);
+        let staged: Vec<String> = undo_failed
+            .keys()
+            .filter(|h| is_transactional(targets, h))
+            .cloned()
+            .collect();
+        let reset = reset_default_snapshot(targets, &staged).await;
         warn_on_unlock_failures("update", &targets.unlock(Some(&failed)).await);
         let blocking: Vec<UpdateError> = blocking
             .into_iter()
-            .map(|mut e| {
-                if let Some(host) = e.host.as_deref()
-                    && let Some(undo) = undo_failed.get(host)
-                {
-                    e.reason = format!(
-                        "{}; undoing the add failed too ({undo}){}",
-                        e.reason,
-                        reset[host].clause()
-                    );
+            .map(|(host, err)| {
+                let mut reason = err.to_string();
+                if let Some(undo) = undo_failed.get(&host) {
+                    let clause = reset.get(&host).map(|o| o.clause()).unwrap_or_default();
+                    reason.push_str(&format!("; undoing the add failed too ({undo}){clause}"));
+                    for left in repos_left_clauses(targets, std::slice::from_ref(&host)) {
+                        reason.push_str("; ");
+                        reason.push_str(&left);
+                    }
                 }
-                e
+                UpdateError::new(reason, host)
             })
             .collect();
         for e in &blocking {
@@ -3072,7 +3107,7 @@ pub async fn perform_update(
         Ok(maps) => maps,
         Err(e) => {
             // Remove the repo we just added and abort.
-            abandon_add(targets, &eligible, report).await;
+            abandon_add(targets, &eligible, report, diagnostics).await;
             return Err(UpdateFailure::MissingUpdater(e));
         }
     };
@@ -3082,7 +3117,7 @@ pub async fn perform_update(
     // again inside or after the run phase.
     if targets.cancel_requested() {
         tracing::info!("cancelled: stopping before the update command was dispatched");
-        abandon_add(targets, &eligible, report).await;
+        abandon_add(targets, &eligible, report, diagnostics).await;
         // A completed prepare's packages stay, though the repo add is undone.
         let cancel = UpdateError::cancelled(if noprepare {
             "cancelled before the update command was dispatched".to_owned()
@@ -3243,6 +3278,7 @@ async fn finish_update(
     // Scoped to `hosts`: this *adds* the test repo and `remove_test_repos` only
     // removes it from `hosts`, so a group-wide add would strand it on an
     // excluded host.
+    let mut unbooted_add = BTreeSet::new();
     if options.newpackage {
         let mut own = Vec::new();
         let result = flatten_prepare_failure(
@@ -3268,6 +3304,12 @@ async fn finish_update(
         }
         if let Err(e) = result {
             warn!(error = %e, "newpackage prepare after update failed");
+            // A host it completed on has rebooted into its snapshot.
+            unbooted_add = hosts
+                .iter()
+                .filter(|h| !e.completed().contains(h) && is_transactional(targets, h))
+                .cloned()
+                .collect();
             diagnostics.push(Diagnostic::degradation(format!(
                 "newpackage prepare after update failed ({e}); the update stands, the newpackage \
                  step did not happen"
@@ -3282,7 +3324,7 @@ async fn finish_update(
             .map(Diagnostic::degradation),
     );
 
-    remove_test_repos(targets, hosts, report, diagnostics).await;
+    remove_test_repos(targets, hosts, &unbooted_add, report, diagnostics).await;
 }
 
 /// How many packages one host's [`version_findings`] names before summarising.
@@ -3462,13 +3504,17 @@ fn version_findings(
 /// excluded never received one, and locking it here would let its contention
 /// strand the repos on every peer.
 ///
+/// `unbooted_add` names the transactional hosts where a snapshot staged by a
+/// repository add may still be the default.
+///
 /// Best-effort: a lock failure does not fail a successful update, so it warns.
-/// Each of the three ways this can degrade (lock failure, a failed removal, a
-/// failed unlock) also pushes a [`Diagnostic`] onto `diagnostics`, because
+/// Each way this can degrade (lock failure, a failed removal, a failed refresh
+/// after it, a failed unlock) also pushes a [`Diagnostic`] onto `diagnostics`, because
 /// `tracing` does not reach an MCP caller's tool result.
 async fn remove_test_repos(
     targets: &mut HostsGroup,
     hosts: &BTreeSet<String>,
+    unbooted_add: &BTreeSet<String>,
     report: &dyn SetRepo,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -3495,9 +3541,22 @@ async fn remove_test_repos(
     // The removal may still have failed on a host. Reads `Target::last_repo`,
     // not `host_command_failures`, which misses a failed `rr` masked by a
     // successful trailing `ref`.
-    let failures: Vec<UpdateError> = repo_set_failures(targets, |h| hosts.contains(h));
+    // `Refresh` is recorded only when the `rr` before it succeeded.
+    let (stale, failures): (BTreeMap<_, _>, BTreeMap<_, _>) = repo_failures(targets, hosts)
+        .into_iter()
+        .partition(|(_, err)| matches!(err, RepoFailure::Refresh { .. }));
+    for host in stale.keys() {
+        let mut what = stale_metadata(RepoOp::Remove, host);
+        if unbooted_add.contains(host) {
+            what.push_str(
+                ", and a snapshot staged earlier could still have the repositories and become \
+                 active at the next reboot (rerun `set_repo --remove` once the refresh works)",
+            );
+        }
+        push_degradation_once(what, diagnostics);
+    }
     if !failures.is_empty() {
-        let failed: Vec<String> = failures.iter().filter_map(|e| e.host.clone()).collect();
+        let failed: Vec<String> = failures.into_keys().collect();
         warn!(
             hosts = %failed.join(", "),
             "failed to remove the test update repo on one or more hosts; \
@@ -12527,20 +12586,16 @@ pub(crate) mod tests {
         // check, but *both* the `--newpackage` prepare and the test-repo
         // cleanup fail. `perform_update` still returns `Ok` — so the only
         // thing standing between the caller and "it all worked" is that both
-        // degradations are in `diagnostics`. The failing command is the repo
-        // fan-out's trailing refresh, which is the last thing to touch
-        // `last*` before `host_command_failures` reads it. Only the cleanup's
-        // refresh, the third, fails: a failed add refresh excludes the host.
+        // degradations are in `diagnostics`.
         let conn = MockConnection::new("h1")
             .with_default(CommandLog::new("", "", "", 0, 0))
             .with_response(
                 "transactional-update --continue -n pkg in -l  pkg-a",
                 CommandLog::new("", "", "zypper: dependency problem", 1, 0),
             )
-            .with_response_from(
-                TRANSACTIONAL_REFRESH,
-                3,
-                CommandLog::new("", "", "repo refresh failed", 1, 0),
+            .with_response(
+                MICRO_REPO_REMOVAL,
+                CommandLog::new("", "", "repo removal failed", 1, 0),
             )
             .with_changing_boot_id();
         let mut t = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
@@ -15249,6 +15304,7 @@ pub(crate) mod tests {
         let ((), logs) = capture_logs(remove_test_repos(
             &mut group,
             &names(&["h1"]),
+            &BTreeSet::new(),
             &repo,
             &mut diagnostics,
         ))
@@ -15297,6 +15353,7 @@ pub(crate) mod tests {
         remove_test_repos(
             &mut group,
             &names(&["h1"]),
+            &BTreeSet::new(),
             &RecordingRepo::default(),
             &mut diagnostics,
         )
@@ -15340,6 +15397,7 @@ pub(crate) mod tests {
         let ((), logs) = capture_logs(remove_test_repos(
             &mut group,
             &names(&["h1"]),
+            &BTreeSet::new(),
             &report,
             &mut diagnostics,
         ))
@@ -15396,7 +15454,14 @@ pub(crate) mod tests {
         let report = report_with_rrid();
         let mut diagnostics = Vec::new();
 
-        remove_test_repos(&mut group, &names(&["h1"]), &report, &mut diagnostics).await;
+        remove_test_repos(
+            &mut group,
+            &names(&["h1"]),
+            &BTreeSet::new(),
+            &report,
+            &mut diagnostics,
+        )
+        .await;
 
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
         assert!(
@@ -15427,7 +15492,14 @@ pub(crate) mod tests {
         let repo = RecordingRepo::default();
         let mut diagnostics = Vec::new();
 
-        remove_test_repos(&mut group, &names(&["h1"]), &repo, &mut diagnostics).await;
+        remove_test_repos(
+            &mut group,
+            &names(&["h1"]),
+            &BTreeSet::new(),
+            &repo,
+            &mut diagnostics,
+        )
+        .await;
 
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
         assert!(
@@ -16792,19 +16864,566 @@ pub(crate) mod tests {
             "h1 must still be patched: {:?}",
             handle.commands()
         );
-        // The cleanup phase's own trailing `ref` also fails against this mock
-        // (unrelated to what's under test here) and pushes its own
-        // degradation, so filter to the one the repo-add verdict produces.
-        let refresh_degradations: Vec<_> = diagnostics
-            .iter()
-            .filter(|d| d.text.contains("refresh failed"))
-            .collect();
-        assert_eq!(refresh_degradations.len(), 1, "{diagnostics:?}");
-        assert!(
-            refresh_degradations[0].text.contains("h1"),
-            "the degradation must name h1: {:?}",
-            refresh_degradations[0]
+        assert_eq!(
+            degradations(&diagnostics),
+            [
+                "repository refresh failed on h1 after the test update repository was added; its \
+                 metadata, also that of the update's repository, may be stale",
+                "repository refresh failed on h1 after the test update repository removal; its \
+                 metadata may be stale",
+            ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_write_refresh_does_not_end_a_prepare() {
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        for (testing, after) in [
+            (false, "the test update repository removal; its metadata"),
+            (
+                true,
+                "the test update repository was added; its metadata, also that of the update's \
+                 repository,",
+            ),
+        ] {
+            let (t1, h1) = read_write_repo_target("h1", &[(READ_WRITE_REFRESH, 4)]);
+            let (t2, h2) = read_write_repo_target("h2", &[]);
+            let mut group = HostsGroup::new(vec![t1, t2], false);
+            let mut diagnostics = Vec::new();
+
+            let res = perform_prepare(
+                &mut group,
+                &report,
+                &packages,
+                false,
+                testing,
+                false,
+                &mut diagnostics,
+            )
+            .await;
+
+            assert!(res.is_ok(), "the repository step worked: {res:?}");
+            for h in [&h1, &h2] {
+                assert_eq!(zypper_prepares(h).len(), 1, "{:?}", h.commands());
+            }
+            assert_eq!(
+                degradations(&diagnostics),
+                [format!(
+                    "repository refresh failed on h1 after {after} may be stale"
+                )]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_write_refresh_does_not_end_a_default_update() {
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        let (t1, h1) = read_write_repo_target("h1", &[(READ_WRITE_REFRESH, 4)]);
+        let (t2, h2) = read_write_repo_target("h2", &[]);
+        let mut group = HostsGroup::new(vec![t1, t2], false);
+        let mut diagnostics = Vec::new();
+
+        let res = perform_update(
+            &mut group,
+            &report,
+            &packages,
+            "42",
+            "7",
+            None,
+            UpdateOptions::default().allow_removal(),
+            &mut diagnostics,
+        )
+        .await;
+
+        assert!(res.is_ok(), "a stale repository ends no update: {res:?}");
+        for h in [&h1, &h2] {
+            assert_eq!(zypper_prepares(h).len(), 1, "{:?}", h.commands());
+            assert!(
+                h.commands().contains(&zypper_patch_command(&packages)),
+                "{:?}",
+                h.commands()
+            );
+        }
+        let refreshes: Vec<&str> = degradations(&diagnostics)
+            .into_iter()
+            .filter(|d| d.contains("refresh failed"))
+            .collect();
+        assert_eq!(
+            refreshes,
+            [
+                "repository refresh failed on h1 after the test update repository removal; its \
+                 metadata may be stale",
+                "repository refresh failed on h1 after the test update repository was added; its \
+                 metadata, also that of the update's repository, may be stale",
+            ],
+            "the prepare's and the cleanup's removal read alike, so they are one line"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_newpackage_prepare_is_not_ended_by_an_excluded_hosts_repository_failure() {
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        let (t1, h1) = sles_target("h1", "");
+        let (t2, _) = sles_target_all_commands_fail("h2");
+        let mut group = HostsGroup::new(vec![t1, t2], false);
+        let mut diagnostics = Vec::new();
+
+        let res = perform_update(
+            &mut group,
+            &report,
+            &packages,
+            "42",
+            "7",
+            None,
+            UpdateOptions::default()
+                .noprepare()
+                .newpackage()
+                .allow_removal(),
+            &mut diagnostics,
+        )
+        .await;
+
+        assert!(matches!(res, Err(UpdateFailure::RepoAdd(_))), "{res:?}");
+        assert_eq!(zypper_prepares(&h1).len(), 1, "{:?}", h1.commands());
+        assert!(
+            !degradations(&diagnostics)
+                .iter()
+                .any(|d| d.contains("newpackage")),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_removal_or_transactional_refresh_still_ends_a_prepare() {
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        for (t1, h1, says) in [
+            {
+                let (t, h) = read_write_repo_target("h1", &[(SLES_REPO_REMOVAL, 7)]);
+                (t, h, "removing repo https://example/repo failed")
+            },
+            {
+                let (t, h) = refresh_failing_target("h1", true, "", 1);
+                (t, h, "refreshing repos failed: transactional-update ")
+            },
+        ] {
+            // h2's stale metadata is not what ends the prepare.
+            let (t2, h2) = read_write_repo_target("h2", &[(READ_WRITE_REFRESH, 4)]);
+            let mut group = HostsGroup::new(vec![t1, t2], false);
+
+            let err = perform_prepare(
+                &mut group,
+                &report,
+                &packages,
+                false,
+                false,
+                false,
+                &mut Vec::new(),
+            )
+            .await
+            .expect_err("h1's repository step failed");
+
+            assert_eq!(err.host.as_deref(), Some("h1"), "{err:?}");
+            assert!(err.reason.starts_with(says), "{says}: {err:?}");
+            for h in [&h1, &h2] {
+                assert!(zypper_prepares(h).is_empty(), "{:?}", h.commands());
+                assert!(!ran_a_package_command(h), "{:?}", h.commands());
+                assert!(h.file_contents(TARGET_LOCK_PATH).is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_test_repos_tells_a_failed_refresh_from_a_failed_removal() {
+        let report = report_with_rrid();
+        let (t1, _) = read_write_repo_target("h1", &[(READ_WRITE_REFRESH, 4)]);
+        let (t2, _) = read_write_repo_target("h2", &[(SLES_REPO_REMOVAL, 7)]);
+        let (t3, _) = refresh_failing_target("h3", true, "", 1);
+        let mut group = HostsGroup::new(vec![t1, t2, t3], false);
+        let mut diagnostics = Vec::new();
+
+        remove_test_repos(
+            &mut group,
+            &names(&["h1", "h2", "h3"]),
+            &names(&["h3"]),
+            &report,
+            &mut diagnostics,
+        )
+        .await;
+
+        assert_eq!(
+            degradations(&diagnostics),
+            [
+                "repository refresh failed on h1 after the test update repository removal; its \
+                 metadata may be stale",
+                "repository refresh failed on h3 after the test update repository removal; its \
+                 metadata may be stale, and a snapshot staged earlier could still have the \
+                 repositories and become active at the next reboot (rerun `set_repo --remove` \
+                 once the refresh works)",
+                "failed to remove the test update repo on h2; remove it manually with \
+                 `set_repo --remove`",
+            ]
+        );
+    }
+
+    /// Only a `--newpackage` prepare that failed leaves the add's snapshot
+    /// unbooted; after a plain update or a completed prepare the host has rebooted.
+    #[tokio::test]
+    async fn a_failed_cleanup_refresh_names_a_staged_snapshot_only_after_a_failed_newpackage() {
+        const SHORT: &str = "repository refresh failed on h1 after the test update repository \
+                             removal; its metadata may be stale";
+        const INSTALL: &str = "transactional-update --continue -n pkg in -l  pkg-a";
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        for (newpackage, install, nth, staged) in [
+            (true, 1, 3, true),
+            (true, 0, 3, false),
+            (false, 0, 2, false),
+        ] {
+            let conn = MockConnection::new("h1")
+                .with_default(CommandLog::new("", "", "", 0, 0))
+                .with_response(INSTALL, CommandLog::new(INSTALL, "", "", install, 0))
+                .with_response_from(
+                    TRANSACTIONAL_REFRESH,
+                    nth,
+                    CommandLog::new(TRANSACTIONAL_REFRESH, "", "failed", 1, 0),
+                )
+                .with_changing_boot_id();
+            let h1 = conn.clone();
+            let mut t = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+            t.set_system(
+                System::new(
+                    SystemProduct::new("SL-Micro", "6.0", "x86_64"),
+                    BTreeSet::new(),
+                    true,
+                ),
+                true,
+            );
+            let mut group = HostsGroup::new(vec![t], false);
+            let mut diagnostics = Vec::new();
+            let mut options = UpdateOptions::default().noprepare().allow_removal();
+            if newpackage {
+                options = options.newpackage();
+            }
+
+            let res = perform_update(
+                &mut group,
+                &report,
+                &packages,
+                "42",
+                "7",
+                None,
+                options,
+                &mut diagnostics,
+            )
+            .await;
+
+            assert!(res.is_ok(), "{res:?}");
+            let refreshes = h1
+                .commands()
+                .iter()
+                .filter(|c| *c == TRANSACTIONAL_REFRESH)
+                .count();
+            assert_eq!(refreshes, nth, "only the cleanup's refresh fails");
+            let texts: Vec<&str> = degradations(&diagnostics)
+                .into_iter()
+                .filter(|d| d.starts_with(SHORT))
+                .collect();
+            assert_eq!(texts.len(), 1, "{diagnostics:?}");
+            assert_eq!(
+                texts[0] != SHORT,
+                staged,
+                "newpackage={newpackage} install={install}: {texts:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_newpackage_stages_nothing_on_a_completed_or_read_write_host() {
+        const INSTALL: &str = "transactional-update --continue -n pkg in -l  pkg-a";
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        let micro = |name: &str, install: i16| {
+            let conn = MockConnection::new(name)
+                .with_default(CommandLog::new("", "", "", 0, 0))
+                .with_response(INSTALL, CommandLog::new(INSTALL, "", "", install, 0))
+                .with_response_from(
+                    TRANSACTIONAL_REFRESH,
+                    3,
+                    CommandLog::new(TRANSACTIONAL_REFRESH, "", "failed", 1, 0),
+                )
+                .with_changing_boot_id();
+            let mut t = Target::with_connection(name, TargetState::Enabled, Box::new(conn));
+            t.set_system(
+                System::new(
+                    SystemProduct::new("SL-Micro", "6.0", "x86_64"),
+                    BTreeSet::new(),
+                    true,
+                ),
+                true,
+            );
+            t
+        };
+        let (t3, h3) = read_write_repo_target(
+            "h3",
+            &[(READ_WRITE_REFRESH, 4), ("zypper -n in -y -l  pkg-a", 4)],
+        );
+        let mut group = HostsGroup::new(vec![micro("h1", 1), micro("h2", 0), t3], false);
+        let mut diagnostics = Vec::new();
+
+        let res = perform_update(
+            &mut group,
+            &report,
+            &packages,
+            "42",
+            "7",
+            None,
+            UpdateOptions::default()
+                .noprepare()
+                .newpackage()
+                .allow_removal(),
+            &mut diagnostics,
+        )
+        .await;
+
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(zypper_prepares(&h3).len(), 1, "{:?}", h3.commands());
+        let texts = degradations(&diagnostics);
+        assert!(
+            texts
+                .iter()
+                .any(|d| d
+                    .contains("newpackage prepare after update failed (prepare failed on h1, h3")),
+            "{texts:?}"
+        );
+        let staged: Vec<bool> = ["h1", "h2", "h3"]
+            .iter()
+            .map(|h| {
+                let start = format!(
+                    "repository refresh failed on {h} after the test update repository removal; "
+                );
+                texts
+                    .iter()
+                    .find(|d| d.starts_with(&start))
+                    .unwrap_or_else(|| panic!("{h}: {texts:?}"))
+                    .contains("a snapshot staged earlier")
+            })
+            .collect();
+        assert_eq!(staged, [true, false, false], "{texts:?}");
+    }
+
+    /// Two update repositories reach h1; the module's add fails, then `failing`
+    /// of the undo.
+    async fn update_with_a_failed_module_add(
+        failing: &[(&str, i16)],
+    ) -> (UpdateError, Vec<Diagnostic>) {
+        const MODULE_ADD: &str = "zypper -n ar -cfGkn 'issue-sle-module-basesystem:15.5:p=42:7' \
+                                  https://example/module \
+                                  'issue-sle-module-basesystem:15.5:p=42:7'";
+        const MODULE_LISTING: &str =
+            "LC_ALL=C zypper -n lr 'issue-sle-module-basesystem:15.5:p=42:7'";
+        let mut report = report_with_rrid();
+        let module = SystemProduct::new("sle-module-basesystem", "15.5", "x86_64");
+        report
+            .base_mut()
+            .update_repos
+            .insert(module.clone(), "https://example/module".to_owned());
+        let packages = report.get_package_list();
+        let mut scripted = vec![(MODULE_ADD, 4), (MODULE_LISTING, 3)];
+        scripted.extend_from_slice(failing);
+        let (mut t, h1) = read_write_repo_target("h1", &scripted);
+        t.set_system(
+            System::new(
+                SystemProduct::new("SLES", "15.5", "x86_64"),
+                [module].into_iter().collect(),
+                false,
+            ),
+            false,
+        );
+        let mut group = HostsGroup::new(vec![t], false);
+        let mut diagnostics = Vec::new();
+
+        let res = perform_update(
+            &mut group,
+            &report,
+            &packages,
+            "42",
+            "7",
+            None,
+            UpdateOptions::default().noprepare().allow_removal(),
+            &mut diagnostics,
+        )
+        .await;
+
+        let Err(UpdateFailure::RepoAdd(e)) = res else {
+            panic!("h1 is excluded: {res:?}");
+        };
+        assert!(h1.commands().iter().any(|c| c == SLES_REPO_REMOVAL));
+        assert_eq!(resets(&h1), 0, "{:?}", h1.commands());
+        (e, diagnostics)
+    }
+
+    const MODULE_ADD_FAILED: &str = "adding repo issue-sle-module-basesystem:15.5:p=42:7 failed";
+
+    #[tokio::test]
+    async fn a_read_write_host_whose_undo_failed_is_named_as_still_carrying_the_repositories() {
+        for (exit, left) in [
+            (7, "are still configured on h1 (remove later"),
+            (
+                -1,
+                "may still be configured on h1 (their removal is not confirmed; remove later",
+            ),
+        ] {
+            let (e, diagnostics) =
+                update_with_a_failed_module_add(&[(SLES_REPO_REMOVAL, exit)]).await;
+            let reason = format!(
+                "{MODULE_ADD_FAILED}; undoing the add failed too (removing repo \
+                 https://example/repo failed); the test update repositories {left} with \
+                 `set_repo --remove`)"
+            );
+            assert_eq!(e.reason, reason);
+            assert_eq!(degradations(&diagnostics), [format!("h1: {reason}")]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_write_undo_whose_refresh_failed_is_no_failed_undo() {
+        let (e, _) = update_with_a_failed_module_add(&[(READ_WRITE_REFRESH, 4)]).await;
+        assert_eq!(e.reason, MODULE_ADD_FAILED);
+    }
+
+    #[tokio::test]
+    async fn a_cancel_before_the_patch_names_the_host_whose_undo_failed() {
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        for (exit, says) in [
+            (
+                7,
+                &[
+                    "the update stopped before the patch; the test update repositories are still \
+                   configured on h1 (remove later with `set_repo --remove`)",
+                ][..],
+            ),
+            (0, &[][..]),
+        ] {
+            let token = HostsGroup::new(Vec::new(), false).cancel_token();
+            let (t, h1) = sles15_on(
+                "h1",
+                MockConnection::new("h1")
+                    .with_default(CommandLog::new("", "", "", 0, 0))
+                    .with_response(SLES_REPO_REMOVAL, CommandLog::new("", "", "", exit, 0))
+                    .with_cancel_on_command(READ_WRITE_REFRESH, token.clone()),
+            );
+            let mut group = HostsGroup::new(vec![t], false);
+            group.set_cancel_token(token);
+            let mut diagnostics = Vec::new();
+
+            let res = perform_update(
+                &mut group,
+                &report,
+                &packages,
+                "42",
+                "7",
+                None,
+                UpdateOptions::default().noprepare().allow_removal(),
+                &mut diagnostics,
+            )
+            .await;
+
+            assert!(matches!(res, Err(UpdateFailure::Cancelled(_))), "{res:?}");
+            assert!(h1.commands().iter().any(|c| c == SLES_REPO_REMOVAL));
+            assert_eq!(resets(&h1), 0, "{:?}", h1.commands());
+            assert_eq!(degradations(&diagnostics), says);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancel_before_the_patch_resets_the_transactional_host_whose_undo_failed() {
+        // The add's refresh made a snapshot with the repositories the default.
+        const REFRESH_FAILED: &str = "refreshing repos failed: transactional-update \
+                                      --non-interactive run zypper --gpg-auto-import-keys -n ref";
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        for (failing, nth, undo, reset, says) in [
+            (
+                TRANSACTIONAL_REFRESH,
+                2,
+                REFRESH_FAILED,
+                CommandLog::new(TRANSACTIONAL_ROLLBACK, "", "", 0, 0),
+                ": staged snapshot dropped",
+            ),
+            (
+                TRANSACTIONAL_REFRESH,
+                2,
+                REFRESH_FAILED,
+                CommandLog::new(TRANSACTIONAL_ROLLBACK, "", "tukit: lock held", 1, 0),
+                ", and `transactional-update -n rollback` failed: a staged snapshot could \
+                 remain, and a reboot could activate it",
+            ),
+            (
+                MICRO_REPO_REMOVAL,
+                1,
+                "removing repo https://example/micro failed",
+                CommandLog::new(TRANSACTIONAL_ROLLBACK, "", "", 0, 0),
+                ": staged snapshot dropped; the test update repositories are still configured on \
+                 h1 (remove later with `set_repo --remove`)",
+            ),
+        ] {
+            let token = HostsGroup::new(Vec::new(), false).cancel_token();
+            let conn = MockConnection::new("h1")
+                .with_default(CommandLog::new("", "", "", 0, 0))
+                .with_response_from(failing, nth, CommandLog::new(failing, "", "failed", 1, 0))
+                .with_response(TRANSACTIONAL_ROLLBACK, reset)
+                .with_cancel_on_command(TRANSACTIONAL_REFRESH, token.clone());
+            let h1 = conn.clone();
+            let mut t = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+            t.set_system(
+                System::new(
+                    SystemProduct::new("SL-Micro", "6.0", "x86_64"),
+                    BTreeSet::new(),
+                    true,
+                ),
+                true,
+            );
+            let mut group = HostsGroup::new(vec![t], false);
+            group.set_cancel_token(token);
+            let mut diagnostics = Vec::new();
+
+            let res = perform_update(
+                &mut group,
+                &report,
+                &packages,
+                "42",
+                "7",
+                None,
+                UpdateOptions::default().noprepare().allow_removal(),
+                &mut diagnostics,
+            )
+            .await;
+
+            assert!(matches!(res, Err(UpdateFailure::Cancelled(_))), "{res:?}");
+            assert_eq!(
+                degradations(&diagnostics),
+                [format!(
+                    "the update stopped before the patch; undoing the add failed on h1 \
+                     ({undo}){says}"
+                )]
+            );
+            assert_eq!(resets(&h1), 1, "{:?}", h1.commands());
+            let events = h1.events();
+            let at = |event: &MockEvent| events.iter().position(|e| e == event);
+            let reset = at(&MockEvent::Command(TRANSACTIONAL_ROLLBACK.to_owned()));
+            let unlock = at(&MockEvent::Sftp(MockSftpOp::Remove(
+                TARGET_LOCK_PATH.into(),
+            )));
+            assert!(
+                reset.is_some() && reset < unlock,
+                "the reset runs under the host's lock: {events:?}"
+            );
+        }
     }
 
     #[tokio::test]
