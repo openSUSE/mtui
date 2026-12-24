@@ -19,7 +19,7 @@ use mtui_types::system::{System, SystemProduct};
 use support::Buffer;
 
 const RRID: &str = "SUSE:Maintenance:42:7";
-const QUERY: &str = "rpm -q --queryformat \"%{Name} %{Version}-%{Release}\n\" pkg-a";
+const QUERY: &str = "LC_ALL=C rpm -q --queryformat \"%{Name} %{Version}-%{Release}\n\" pkg-a";
 
 /// A session with a loaded SL report shipping `pkg-a` at `2.0-1`, over one
 /// SLES host whose `pkg-a` stays at `installed` through the patch.

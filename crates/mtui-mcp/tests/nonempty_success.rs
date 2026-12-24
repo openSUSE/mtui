@@ -226,7 +226,7 @@ async fn backgrounded_success_returns_the_hosts_it_ran_over() {
 /// `2.0-1` reaches the tool result as a qualified confirmation and the finding.
 #[tokio::test]
 async fn an_update_finding_reaches_the_tool_result() {
-    const QUERY: &str = "rpm -q --queryformat \"%{Name} %{Version}-%{Release}\n\" pkg-a";
+    const QUERY: &str = "LC_ALL=C rpm -q --queryformat \"%{Name} %{Version}-%{Release}\n\" pkg-a";
     let conn = MockConnection::new("h1")
         .with_default(CommandLog::new("", "", "", 0, 0))
         .with_response(QUERY, CommandLog::new(QUERY, "pkg-a 1.0-1\n", "", 0, 0));

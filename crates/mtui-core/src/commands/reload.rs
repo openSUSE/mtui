@@ -596,7 +596,7 @@ mod tests {
     /// The installed-version query a host tracking `names` is sent.
     fn rpm_query(names: &[&str]) -> String {
         format!(
-            "rpm -q --queryformat \"%{{Name}} %{{Version}}-%{{Release}}\n\" {}",
+            "LC_ALL=C rpm -q --queryformat \"%{{Name}} %{{Version}}-%{{Release}}\n\" {}",
             mtui_types::shellquote::quote_args(names)
         )
     }
