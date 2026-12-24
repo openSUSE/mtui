@@ -73,6 +73,8 @@ use crate::update_workflow::{Family, family};
 /// Every `$` meant for the remote shell is written `$$`; the awk field refs
 /// (`$2`, `$4`) stay bare. Shell variables are `mtui_`-prefixed *and*
 /// `$$`-escaped, so no future `$name` template variable can expand one away.
+///
+/// `LC_ALL=C` because zypper translates the `(System Packages)` the filter drops.
 const LIST_COMMAND: &str = r#"
 mtui_probe_ok() {
   case "$$2" in
@@ -91,7 +93,7 @@ mtui_probe_ok() {
   printf 'mtui: could not %s\n' "determine what to downgrade: $$1 exited $$2"
   exit "$$2"
 }
-mtui_rows=$$(zypper -n se -s --match-exact -t package $packages)
+mtui_rows=$$(LC_ALL=C zypper -n se -s --match-exact -t package $packages)
 mtui_probe_ok "zypper -n se" $$?
 mtui_versions=$$(printf '%s\n' "$$mtui_rows" | grep -v "(System" | grep '^[iv]' | sed "s, ,,g" | awk -F "|" '{ print $2,"=",$4 }')
 mtui_probe_ok "awk" $$?
@@ -324,7 +326,7 @@ mod tests {
         // awk's own status is guarded in turn as that pipeline's last stage.
         assert!(
             listed.contains(&format!(
-                "mtui_rows=$(zypper -n se -s --match-exact -t package {packages})\n\
+                "mtui_rows=$(LC_ALL=C zypper -n se -s --match-exact -t package {packages})\n\
                  mtui_probe_ok \"zypper -n se\" $?\n\
                  mtui_versions=$(printf '%s\\n' \"$mtui_rows\" | grep -v \"(System\" | \
                  grep '^[iv]' | sed \"s, ,,g\" | awk -F \"|\" '{{ print $2,\"=\",$4 }}')\n\
@@ -549,6 +551,7 @@ exit 0
             cmd.arg("-c")
                 .arg(&rendered)
                 .env("PATH", &stubs.path)
+                .env_remove("LC_ALL")
                 .env("MTUI_STUB_DIR", stubs.dir.path())
                 .env("MTUI_STUB_SE_EXIT", knobs.se_exit.to_string())
                 .env("MTUI_STUB_SE_ROWS", knobs.rows);
@@ -870,6 +873,39 @@ exit 0
                     ran.versions()
                 );
                 assert_eq!(ran.code, 0, "{name}: and it must not fail");
+            }
+        }
+
+        #[test]
+        fn a_translated_host_still_offers_the_released_version() {
+            // The update's own version is installed and no repository offers it
+            // any more; zypper 1.14 on a Czech host words that row like this.
+            const STUB: &str = r#"#!/bin/sh
+printf '%s\n' "$2" >> "$MTUI_STUB_DIR/probe.ran" || exit 97
+if [ "$LC_ALL" = C ]; then
+    printf '%s\n' 'S  | Name  | Type    | Version | Arch   | Repository' \
+        'i  | pkg-a | package | 2.0-1   | noarch | (System Packages)' \
+        'v  | pkg-a | package | 1.0-1   | noarch | repo-oss (16.1)'
+else
+    printf '%s\n' 'S  | Name  | Type    | Version | Arch   | Repository' \
+        'i  | pkg-a | balíček | 2.0-1   | noarch | (Systémové balíčky)' \
+        'v  | pkg-a | balíček | 1.0-1   | noarch | repo-oss (16.1)'
+fi
+"#;
+            for (name, cmds) in downgraders() {
+                let stubs = Stubs::new();
+                write_exe(stubs.dir.path(), "zypper", STUB);
+                let ran = run_script(&cmds, &stubs, Knobs::default());
+                assert_reached_stub(name, &stubs, &ran, "se");
+                assert_eq!(ran.code, 0, "{name}: {}", ran.stdout);
+                let got: Vec<(String, String)> =
+                    parse_downgrade_versions(&ran.stdout).into_iter().collect();
+                assert_eq!(
+                    got,
+                    [("pkg-a".to_owned(), "1.0-1".to_owned())],
+                    "{name}: the installed update is not a version to go back to: {}",
+                    ran.stdout
+                );
             }
         }
 
