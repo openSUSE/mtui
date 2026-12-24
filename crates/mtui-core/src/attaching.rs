@@ -44,9 +44,10 @@ impl Attaching {
     /// lock is refused as another template's.
     pub(crate) fn take_over(&mut self) -> bool {
         let host = self.host.as_mut().expect("held until attached");
-        let Some(earlier) = self.kept.remove(host.target.hostname()) else {
+        let Some(mut earlier) = self.kept.remove(host.target.hostname()) else {
             return false;
         };
+        host.target.inherit_unwritten(&mut earlier.target);
         host.pool |= earlier.pool;
         self.armed = true;
         true
@@ -63,10 +64,11 @@ impl Attaching {
     }
 
     /// Releases the remote locks and disconnects; a host that kept one stays
-    /// with the report.
-    pub(crate) async fn release(&mut self) {
+    /// with the report. Returns whether none was kept.
+    pub(crate) async fn release(&mut self) -> bool {
         let host = self.host.as_mut().expect("held until attached");
         self.armed = !host.release().await;
+        !self.armed
     }
 
     /// The finished target, for the group to take over.

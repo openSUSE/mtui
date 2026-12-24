@@ -468,7 +468,8 @@ reports the session holds nothing instead of trying to release someone else's
 lock; a hold the re-take could not reach (transport error, or a corrupt line)
 keeps its record — dropping a corrupt line would strand it under a later plain
 `unlock`'s skip, while the kept record surfaces it on the next release
-attempt.
+attempt. The same goes for a lock file the re-take created but could not write,
+unless mtui has removed it already.
 
 Each lock file holds exactly one line, `timestamp:user:pid[:comment]` (Unix
 seconds, user name, numeric process id, optional free text that may contain
@@ -477,16 +478,24 @@ means the host is free. Anything else that is not such a line — an empty or
 whitespace-only file, the wrong number of fields, a non-numeric pid, an empty
 user, bytes that are not UTF-8 — is an **invalid lock file**. It is never read
 as free, because it usually marks a claim that died before writing its line.
+A claim that learns that its line was not written, for example on a full disk,
+removes the file it has just created; when it cannot, its error names the file.
 Another tester's claim also reads empty for an instant between creating the
 file and writing it, so mtui re-reads a file it cannot prove is older than five
 seconds for up to five seconds, and only a file still invalid then is reported.
 [`list_locks`](cli.md#list_locks) reports it as `invalid lock file`, and
 `lock` and pool claims refuse the host with an error naming it, the file and
-the way out (`unlock -f` is only right if no other mtui is claiming the host). `unlock -f` removes it (`unlock -p -f` for the pool claim); a plain
-`unlock` leaves it alone. It is also reaped like any stale lock once older than
-`[lock] stale_age` (`pool_stale_age` for the pool claim), except that the age is
-the file's modification time, since there is no timestamp inside; a file whose
-modification time is missing or in the future is never reaped.
+the way out (`unlock -f` is only right if no other mtui is claiming the host).
+`unlock -f` removes it (`unlock -p -f` for the pool claim); a plain `unlock`
+leaves it alone, unless this session left it there. The next `add_host` in the
+session that left a claim file removes it. Otherwise, as `unlock` reaches
+attached hosts only and `add_host` does not attach a host whose pool claim it
+cannot take, attach the host from an mtui with no update loaded, which takes no
+claim, and unlock it there. The file is also reaped like any stale lock once
+older than `[lock] stale_age` (`pool_stale_age` for the pool claim), except
+that the age is the file's modification time, since there is no timestamp
+inside; a file whose modification time is missing or in the future is never
+reaped.
 
 `remove_host` and `unload` refuse while an update this session applied, or
 packages its `prepare` ran for, are still recorded on a host they would drop

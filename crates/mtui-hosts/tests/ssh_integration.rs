@@ -28,8 +28,8 @@ use tokio::sync::Mutex;
 
 use mtui_hosts::connection::SftpSession;
 use mtui_hosts::{
-    CommandTimeout, Connection, HostKeyPolicy, HostsGroup, MAX_STREAM_BYTES, SshConnection,
-    TARGET_LOCK_PATH, Target, TargetLock,
+    CommandTimeout, Connection, HostKeyPolicy, HostsGroup, MAX_STREAM_BYTES, POOL_LOCK_PATH,
+    SshConnection, TARGET_LOCK_PATH, Target, TargetLock,
 };
 use mtui_types::enums::TargetState;
 use mtui_types::system::{System, SystemProduct};
@@ -78,6 +78,8 @@ struct FakeFs {
     readlink_status: HashMap<String, StatusCode>,
     /// The message sent with a path's `open_status`, in place of the code's own.
     open_message: HashMap<String, String>,
+    /// Paths whose `write` fails and stores nothing, as on a full disk.
+    failing_writes: std::collections::HashSet<String>,
     /// The message of the failure every `write`, `remove` and `rmdir` gets.
     upload_message: Option<String>,
     /// path -> the 1-based `open` during which the server ends the SSH session.
@@ -668,6 +670,9 @@ impl russh_sftp::server::Handler for SftpHandler {
         let append = self.append.contains(&handle);
         let mut fs = self.fs.lock().await;
         fs.write_lens.push(data.len());
+        if fs.failing_writes.contains(&handle) {
+            return Err(StatusCode::Failure.with_message("No space left on device"));
+        }
         fs.upload_failure()?;
         let buf = fs.files.entry(handle.clone()).or_default();
         let start = if append { buf.len() } else { offset as usize };
@@ -3226,6 +3231,108 @@ async fn an_empty_lock_file_is_invalid_and_reaped_by_its_modification_time_over_
     assert!(lock.try_claim("mtui operation").await.expect("old"));
     let line = String::from_utf8(fs.lock().await.files[TARGET_LOCK_PATH].clone()).unwrap();
     assert!(line.contains(":alice:"), "reaped and re-claimed: {line}");
+}
+
+/// Takes the operation lock or the pool claim, whichever lives at `path`.
+async fn take(target: &mut Target, path: &str) -> mtui_hosts::Result<bool> {
+    if path == POOL_LOCK_PATH {
+        target.pool_claim("mtui pool SUSE:Maintenance:1:1").await
+    } else {
+        target.lock("").await.map(|()| true)
+    }
+}
+
+async fn lockable_target(port: u16, timeout: CommandTimeout) -> Target {
+    let conn = connect(port, timeout).await;
+    let mut config = lock_config("alice");
+    config.lock_lease_age = 0;
+    let mut target =
+        Target::with_connection_and_config(&config, "h1", TargetState::Enabled, Box::new(conn));
+    target.set_rrid("SUSE:Maintenance:1:1");
+    target
+}
+
+/// A create that lands, and a write that stores nothing.
+async fn a_failed_write_leaves_no_file(path: &str) {
+    let fs = SharedFs::default();
+    {
+        let mut fs = fs.lock().await;
+        fs.failing_writes.insert(path.to_owned());
+        // Old enough that the empty file is not waited for.
+        fs.mtimes.insert(path.to_owned(), 1);
+    }
+    let port = start_server(fs.clone()).await;
+    let mut target = lockable_target(port, CommandTimeout::from_secs(5)).await;
+
+    let err = take(&mut target, path).await.expect_err("the disk is full");
+
+    assert!(err.to_string().contains("No space left on device"), "{err}");
+    assert_eq!(fs.lock().await.files.get(path), None);
+
+    fs.lock().await.failing_writes.clear();
+    assert!(take(&mut target, path).await.expect("the host is free"));
+}
+
+#[tokio::test]
+async fn a_failed_operation_lock_write_leaves_no_file_over_sftp() {
+    a_failed_write_leaves_no_file(TARGET_LOCK_PATH).await;
+}
+
+#[tokio::test]
+async fn a_failed_pool_claim_write_leaves_no_file_over_sftp() {
+    a_failed_write_leaves_no_file(POOL_LOCK_PATH).await;
+}
+
+/// Only a failed exclusive create may say that its file is this call's own.
+#[tokio::test]
+async fn a_failed_write_claims_the_file_only_after_an_exclusive_create() {
+    let fs = SharedFs::default();
+    fs.lock().await.failing_writes.insert("/f".to_owned());
+    let port = start_server(fs.clone()).await;
+    let mut conn = connect(port, CommandTimeout::from_secs(5)).await;
+    let path = std::path::Path::new("/f");
+
+    let created = conn.sftp_write(path, b"x", true).await.unwrap_err();
+    let overwritten = conn.sftp_write(path, b"x", false).await.unwrap_err();
+
+    assert!(
+        matches!(created, mtui_hosts::HostError::CreatedNotWritten { .. })
+            && created.to_string().contains(": writing /f failed: "),
+        "{created:?}"
+    );
+    assert!(
+        matches!(overwritten, mtui_hosts::HostError::Sftp { .. }),
+        "{overwritten:?}"
+    );
+}
+
+/// A line that lands while the reply to `request` is lost.
+async fn a_landed_line_is_held(path: &str, request: &'static str) {
+    let fs = SharedFs::default();
+    let port = start_server(fs.clone()).await;
+    let mut target = lockable_target(port, CommandTimeout::from_secs(1)).await;
+    let _hold = hold_next_request(&fs, request, path).await;
+
+    assert!(take(&mut target, path).await.expect("the line landed"));
+
+    target.unlock(false).await;
+    target.pool_unlock(false).await;
+    assert_eq!(fs.lock().await.files.get(path), None);
+}
+
+#[tokio::test]
+async fn an_operation_lock_landed_without_a_write_reply_is_held_over_sftp() {
+    a_landed_line_is_held(TARGET_LOCK_PATH, "write").await;
+}
+
+#[tokio::test]
+async fn a_pool_claim_landed_without_a_write_reply_is_held_over_sftp() {
+    a_landed_line_is_held(POOL_LOCK_PATH, "write").await;
+}
+
+#[tokio::test]
+async fn a_pool_claim_landed_without_a_close_reply_is_held_over_sftp() {
+    a_landed_line_is_held(POOL_LOCK_PATH, "close").await;
 }
 
 #[tokio::test]
