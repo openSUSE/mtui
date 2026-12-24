@@ -1742,6 +1742,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   In free text a URL still ends at whitespace, so one with a tab or newline
   in it, such as `HTTP://<tab>/user:password@host/p`, is not masked there
   (#1244).
+- `downgrade` and the rollback of a failed `update` find the released version
+  to go back to whatever the host's language. On a host set to a language such
+  as Czech or French, the installed update could be taken for that version, so
+  its packages were not downgraded (#1291).
 - The REPL's question `command '…' timed out on <host>; keep waiting?` and the
   log lines written while a command runs on a host show the command as one
   clean line: terminal escapes, invisible characters, carriage returns and
