@@ -1024,7 +1024,8 @@ impl Target {
         self.installed.extend(packages.iter().cloned());
     }
 
-    /// Records that this session's `uninstall` removed `packages` from the host.
+    /// Records that `packages` are not on the host: this session's `uninstall`
+    /// removed them, or a version query found them absent.
     pub fn note_uninstalled(&mut self, packages: &[String]) {
         for p in packages {
             self.installed.remove(p);
@@ -1035,6 +1036,12 @@ impl Target {
     /// Records that this session's `prepare` installed `packages` on the host.
     pub fn note_prepared(&mut self, packages: &[String]) {
         self.prepared.extend(packages.iter().cloned());
+    }
+
+    /// Puts back the prepared packages the host held before a prepare that
+    /// turned out to have installed nothing.
+    pub fn restore_prepared(&mut self, earlier: Vec<String>) {
+        self.prepared = earlier.into_iter().collect();
     }
 
     /// Records that this session's `update` patched `rrid` onto the host for

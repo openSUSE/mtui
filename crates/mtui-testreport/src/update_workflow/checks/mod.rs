@@ -208,15 +208,11 @@ fn not_run(args: CheckArgs<'_>, reason: &str) -> Result<(), UpdateError> {
 /// Returns [`UpdateError`] with a reason of "update stack locked" or
 /// "Dependency Error".
 fn lock_or_dependency(args: CheckArgs<'_>) -> Result<(), UpdateError> {
-    if args
-        .stderr
-        .contains("A ZYpp transaction is already in progress.")
-        || args.stderr.contains("System management is locked")
-    {
+    if stack_locked(args.stderr) {
         log_failed(args);
         return Err(UpdateError::new("update stack locked", args.hostname));
     }
-    if args.stdout.contains("(c): c") {
+    if dependency_prompt(args.stdout) {
         tracing::error!(
             host = args.hostname,
             command = args.stdin,
@@ -227,6 +223,17 @@ fn lock_or_dependency(args: CheckArgs<'_>) -> Result<(), UpdateError> {
         return Err(UpdateError::new("Dependency Error", args.hostname));
     }
     Ok(())
+}
+
+/// Whether `stderr` reports a zypp lock held by another process.
+fn stack_locked(stderr: &str) -> bool {
+    stderr.contains("A ZYpp transaction is already in progress.")
+        || stderr.contains("System management is locked")
+}
+
+/// Whether `stdout` shows zypper's problem prompt answered with "cancel".
+fn dependency_prompt(stdout: &str) -> bool {
+    stdout.contains("(c): c")
 }
 
 /// Shared diagnostic-log helper: logs a "command failed" event before each
