@@ -156,6 +156,8 @@ pub struct MockConnection {
     close_delay: Option<std::time::Duration>,
     /// See [`with_blocking_sftp_remove`](Self::with_blocking_sftp_remove).
     block_sftp_remove: Option<Arc<tokio::sync::Notify>>,
+    /// See [`with_blocking_sftp_append`](Self::with_blocking_sftp_append).
+    block_sftp_append: Option<Arc<tokio::sync::Notify>>,
     /// See [`with_failing_close`](Self::with_failing_close).
     close_fails: bool,
     /// Number of times [`reconnect`](Connection::reconnect) has been called.
@@ -303,6 +305,7 @@ impl MockConnection {
             block_close: None,
             close_delay: None,
             block_sftp_remove: None,
+            block_sftp_append: None,
             close_fails: false,
             reconnects: Arc::new(Mutex::new(0)),
             reconnect_fails: false,
@@ -636,6 +639,14 @@ impl MockConnection {
     #[must_use]
     pub fn with_blocking_sftp_remove(mut self, gate: Arc<tokio::sync::Notify>) -> Self {
         self.block_sftp_remove = Some(gate);
+        self
+    }
+
+    /// Makes [`sftp_append`](Connection::sftp_append) block until `gate` is
+    /// notified: a history write that a lost link holds up.
+    #[must_use]
+    pub fn with_blocking_sftp_append(mut self, gate: Arc<tokio::sync::Notify>) -> Self {
+        self.block_sftp_append = Some(gate);
         self
     }
 
@@ -1704,6 +1715,9 @@ impl Connection for MockConnection {
         // append was tried" when nothing is persisted — the oracle
         // `add_history_swallows_append_failure` relies on that.
         self.record_sftp(MockSftpOp::Append(path.to_path_buf()));
+        if let Some(gate) = self.block_sftp_append.clone() {
+            gate.notified().await;
+        }
         // Reconnect at entry as the ssh impl's `sftp()` does. Without it the
         // mock accepts an append on a host that has gone away, and the "a host
         // lost to its reboot still wrote its history row" tests pass whichever

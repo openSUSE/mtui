@@ -1,6 +1,9 @@
 //! Post-prepare check.
 
-use crate::update_workflow::checks::{CheckArgs, CheckFn, Diagnostic, not_run};
+use crate::update_workflow::checks::{
+    CheckArgs, CheckFn, Diagnostic, ExitClass, ZYPPER_EXIT_INF_CAP_NOT_FOUND,
+    ZYPPER_EXIT_INF_REPO_SKIPPED, classify_exit, dependency_prompt, not_run, stack_locked,
+};
 use crate::update_workflow::{Family, UpdateError, family};
 
 /// The zypper prepare check.
@@ -12,7 +15,8 @@ use crate::update_workflow::{Family, UpdateError, family};
 /// The [`Diagnostic`]s [`markers`](super::update::markers) also yields are
 /// dropped: `prepare_body` has no sink for them.
 fn zypper(args: CheckArgs<'_>) -> Result<Vec<Diagnostic>, UpdateError> {
-    super::update::markers(args).map(|_| Vec::new())
+    let stderr = after_skipped_repos(args.exitcode, args.stderr);
+    super::update::markers(CheckArgs { stderr, ..args }).map(|_| Vec::new())
 }
 
 /// The transactional-update prepare check, for `("slmicro", true)` and
@@ -52,12 +56,8 @@ fn transactional_update(args: CheckArgs<'_>) -> Result<Vec<Diagnostic>, UpdateEr
 ///
 /// Gates **only** on the `-1` sentinel and claims nothing else:
 ///
-/// * **The exit code**, which the install check reads, is unreadable here:
-///   `prepare --installed-only` renders `rpm -q $package &>/dev/null && yum …
-///   install $package` ([`crate::update_workflow::actions::prepare`]), which
-///   exits `1` on the routine "host does not carry this package" skip,
-///   indistinguishably from a failed `yum`. (The zypper and slmicro forms use
-///   `if …; then …; fi`, which exits `0` on the same skip.)
+/// * **The exit code** is `prepare_body`'s to report, as for
+///   [`transactional_update`].
 /// * **The markers**, as for the yum *update* check: they are zypper vocabulary.
 ///
 /// # Errors
@@ -84,10 +84,99 @@ pub(crate) fn prepare_check(release: &str, transactional: bool) -> Option<CheckF
     })
 }
 
+/// Whether `exitcode` is a success for `(release, transactional)`'s prepare.
+///
+/// Only zypper has an informational band: `transactional-update` flattens it to
+/// `1`, and to `yum` those codes mean nothing.
+#[must_use]
+pub(crate) fn exited_clean(release: &str, transactional: bool, exitcode: i32) -> bool {
+    match family(release, transactional) {
+        Some(Family::Zypper) => classify_exit(exitcode) == ExitClass::Success,
+        _ => exitcode == 0,
+    }
+}
+
+/// The part of a prepare's `stderr` its verdict reads: all of it, less what
+/// [`after_skipped_repos`] drops for zypper.
+#[must_use]
+pub(crate) fn own_stderr<'a>(
+    release: &str,
+    transactional: bool,
+    exitcode: i32,
+    stderr: &'a str,
+) -> &'a str {
+    match family(release, transactional) {
+        Some(Family::Zypper) => after_skipped_repos(exitcode, stderr),
+        _ => stderr,
+    }
+}
+
+/// On a clean zypper exit, what follows its report of skipped repositories,
+/// which it prints before it resolves anything; else all of `stderr`.
+fn after_skipped_repos(exitcode: i32, stderr: &str) -> &str {
+    match stderr.split_once(REPOS_SKIPPED) {
+        Some((_, rest)) if classify_exit(exitcode) == ExitClass::Success => rest.trim_start(),
+        _ => stderr,
+    }
+}
+
+/// The repositories a zypper prepare skipped because of an error, or `None`
+/// when it skipped none. Empty when the output does not name them.
+#[must_use]
+pub(crate) fn skipped_repos<'a>(
+    release: &str,
+    transactional: bool,
+    exitcode: i32,
+    stdout: &'a str,
+    stderr: &str,
+) -> Option<Vec<&'a str>> {
+    let skipped = exitcode == ZYPPER_EXIT_INF_REPO_SKIPPED || stderr.contains(REPOS_SKIPPED);
+    if family(release, transactional) != Some(Family::Zypper) || !skipped {
+        return None;
+    }
+    let names = stdout.lines().filter_map(|line| {
+        let (_, rest) = line.split_once("Skipping repository '")?;
+        rest.trim_end()
+            .strip_suffix("' because of the above error.")
+    });
+    Some(names.collect())
+}
+
+/// The line zypper ends its report of skipped repositories with, on stderr.
+const REPOS_SKIPPED: &str = "Some of the repositories have not been refreshed because of an error.";
+
+/// Whether a prepare that ended like this may have put packages on the host,
+/// whatever its verdict.
+///
+/// An exit this does not know, `-1` included, may have. zypper's `2`-`7` end it
+/// before the commit, `1` is an internal error taken as the same, and `104`
+/// found no package. On `1`, `transactional-update` discards its snapshot;
+/// `yum`'s `1` is any error, a failed transaction included, so its message
+/// decides.
+#[must_use]
+pub(crate) fn may_have_installed(
+    release: &str,
+    transactional: bool,
+    exitcode: i32,
+    stdout: &str,
+    stderr: &str,
+) -> bool {
+    match family(release, transactional) {
+        Some(Family::Zypper) => {
+            // A held lock is exit `7`, so its message beside another exit is not zypper's.
+            !matches!(exitcode, 1..=7 | ZYPPER_EXIT_INF_CAP_NOT_FOUND) && !dependency_prompt(stdout)
+        }
+        Some(Family::Yum) => !["Unable to find a match", "Nothing to do"]
+            .iter()
+            .any(|m| stderr.contains(m)),
+        _ => exitcode != 1 && !stack_locked(stderr) && !dependency_prompt(stdout),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::update_workflow::checks::{EXIT_NOT_RUN, ZYPPER_EXIT_INF_CAP_NOT_FOUND};
+    use crate::update_workflow::checks::EXIT_NOT_RUN;
 
     fn args<'a>(stdout: &'a str, stderr: &'a str) -> CheckArgs<'a> {
         CheckArgs {

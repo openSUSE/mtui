@@ -544,10 +544,21 @@ client sees it too):
   include those the update's `prepare` ran for;
 - packages a `prepare` ran for (outside `prepare --installed`) when no
   `update` is recorded, until a completed `downgrade` or an `uninstall` of
-  them follows. As with `install`, some may have been installed before. A
-  completed `downgrade` settles them although it removes nothing, so a
-  package the `prepare` added and the downgrade could not go back on stays
-  installed unnamed.
+  them follows. A `prepare` that failed counts too where it may have
+  installed some of them, as after a lost session or a failed commit, but not
+  where its exit code or output shows that it installed nothing (a package not
+  found, a locked update stack). One aborted while it installed counts on
+  every host it was sent to. As with `install`, some may have been
+  installed before. A completed `downgrade` settles them although it removes
+  nothing, so a package the `prepare` added and the downgrade could not go back
+  on stays installed unnamed. Any other `downgrade` still drops from the
+  record, and from the `install` one above, each package its version query
+  found absent, so in most cases a `prepare` that never started does not block
+  `remove_host` for good. It does not where its repository step or version
+  probe failed or, as on RHEL, there is no probe: the `prepare` may still be
+  running. Nor does it on a transactional host, whose next boot may activate a
+  snapshot that holds them, or for packages of a product the host does not
+  have, which are not queried. `--force` is the way out there.
 
 This record lives in the session's memory only: a later session cannot read it
 (after a killed session, say), so it is never refused on one, and an MCP session that ends with its
@@ -605,10 +616,12 @@ leaves a prepare entry open.
 An `update` row records that the command was sent, not how it ended: a failed
 `update` still opens an entry. It is written once the command has returned, so
 an `update` aborted while the patch ran leaves no row of its own, and a later
-session is warned only of what earlier rows record, such as its `prepare`. Nor can the row tell a dead session from a live
-one still testing on the host, so when a host records an open entry, mtui also
-reads its pool claim (`/var/lock/mtui-pool.lock`) and judges the entry's
-session by the claim of the same user and RRID:
+session is warned only of what earlier rows record, such as its `prepare`. A
+`prepare` aborted while it installed leaves no row either. Nor can the row tell
+a dead session from a live one still testing on the host, so when a host
+records an open entry, mtui also reads its pool claim
+(`/var/lock/mtui-pool.lock`) and judges the entry's session by the claim of the
+same user and RRID:
 
 - a live lease: `that session's pool claim was renewed <N> min ago, so it is
   likely still testing`;

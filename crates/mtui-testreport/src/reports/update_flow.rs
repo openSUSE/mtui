@@ -33,6 +33,9 @@ use crate::update_workflow::UpdateOptions;
 use crate::update_workflow::actions::ActionCommands;
 use crate::update_workflow::actions::downgrade::TRANSACTIONAL_ROLLBACK;
 use crate::update_workflow::actions::update::removes_repos;
+use crate::update_workflow::checks::prepare::{
+    exited_clean, may_have_installed, own_stderr, skipped_repos,
+};
 use crate::update_workflow::checks::update::{inline_cleanup, probe_marked};
 use crate::update_workflow::checks::{CheckArgs, CheckFn, Diagnostic};
 use crate::update_workflow::{Role, UpdateError, WorkflowRegistry};
@@ -1529,6 +1532,8 @@ async fn prepare_body(
     // Where each dispatched host's prepare entry lands, and when it was sent.
     let mut starts: BTreeMap<String, usize> = BTreeMap::new();
     let mut sent = None;
+    // Each recorded host's prepared packages from before this prepare.
+    let mut earlier: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut check_failures: Vec<UpdateError> = Vec::new();
 
     // An empty list is not a host failure, but never a silent success either:
@@ -1634,6 +1639,11 @@ async fn prepare_body(
         if !cmd.is_empty() {
             starts = targets.log_ends(cmd.keys());
             sent = epoch_secs();
+            // A forced abort drops this future at the await while zypper may go on.
+            // `--installed` narrows each list to what the host already had.
+            if !installed_only {
+                earlier = note_prepare_sent(targets, cmd.keys(), &lists);
+            }
             targets.run(Command::PerHost(cmd.clone())).await;
         }
         note_dispatch(targets, &cmd, &mut dispatched, &mut inert);
@@ -1644,6 +1654,22 @@ async fn prepare_body(
             &mut check_failed,
             &mut check_failures,
         );
+        note_skipped_repos(targets, cmd.keys(), diagnostics);
+    }
+
+    // Before the history write, which redials a lost host and can be aborted there.
+    for (host, prepared) in earlier {
+        if let Some(t) = targets.get_mut(&host)
+            && !prepare_may_have_installed(t)
+        {
+            t.restore_prepared(prepared);
+        }
+    }
+    if !installed_only && let Some(now) = sent {
+        let prepared = starts
+            .iter()
+            .filter(|(h, _)| !inert.contains(*h) && !check_failed.contains(*h));
+        targets.mark_install(prepared, now);
     }
 
     // A prepare installs packages, so it owes its own history row: `update`'s
@@ -1676,23 +1702,6 @@ async fn prepare_body(
         let id = id.filter(|_| !installed_only);
         add_op_history_for(targets, &hosts, history::PREPARE, id, &list).await;
     }
-    // `--installed` narrows each list to what the host already had.
-    if !installed_only {
-        for host in dispatched
-            .iter()
-            .filter(|h| !inert.contains(*h) && !check_failed.contains(*h))
-        {
-            if let (Some(list), Some(t)) = (lists.get(host), targets.get_mut(host)) {
-                t.note_prepared(list);
-            }
-        }
-        if let Some(now) = sent {
-            let prepared = starts
-                .iter()
-                .filter(|(h, _)| !inert.contains(*h) && !check_failed.contains(*h));
-            targets.mark_install(prepared, now);
-        }
-    }
 
     // Surface per-host command failures from the install fan-out; the prepare
     // check's own failures were collected above. Dropped from this scan:
@@ -1706,8 +1715,10 @@ async fn prepare_body(
     //   every host after a cancel): its last snapshot is an earlier phase's, such
     //   as the `--installed` probe's or the dry run's, and scoring that invents a
     //   verdict.
-    // * A transactional host whose clean exit wrote only the discard notice to
-    //   stderr, which transactional-update prints on a no-op prepare.
+    // * A host with nothing on stderr, or only what zypper printed about a
+    //   repository it skipped, or on a transactional host the discard notice,
+    //   which transactional-update prints on a no-op prepare: its exit code
+    //   alone decides, and `inert` names it below if that failed.
     let mut failures: Vec<UpdateError> = host_command_failures(targets, "prepare command failed")
         .into_iter()
         .filter(|e| {
@@ -1715,9 +1726,8 @@ async fn prepare_body(
                 && !e.host.as_ref().is_some_and(|h| {
                     check_failed.contains(h)
                         || targets.get(h).is_some_and(|t| {
-                            t.transactional()
-                                && t.lastexit() == Some(0)
-                                && is_only_discard_notice(t.lasterr())
+                            prepare_stderr(t).is_empty()
+                                || t.transactional() && is_only_discard_notice(t.lasterr())
                         })
                 })
         })
@@ -1726,7 +1736,7 @@ async fn prepare_body(
 
     // A host whose prepare failed must not reboot into the failed transaction,
     // while a healthy peer still must. The skip set uses check verdicts and
-    // non-zero exit codes only, never the stderr rule `host_command_failures`
+    // failing exit codes only, never the stderr rule `host_command_failures`
     // also applies: `transactional-update` writes progress to stderr on a
     // *successful* run, and skipping that reboot would leave a healthy snapshot
     // inert. The prepare templates are single commands, so the exit code is the
@@ -1815,14 +1825,96 @@ fn note_dispatch(
 ) {
     for hostname in cmd.keys() {
         dispatched.insert(hostname.clone());
-        if targets
-            .get(hostname)
-            .and_then(mtui_hosts::Target::lastexit)
-            .is_some_and(|c| c != 0)
-        {
+        if targets.get(hostname).is_some_and(|t| {
+            let key = t.workflow_key();
+            t.lastexit()
+                .zip(key)
+                .is_some_and(|(exit, (release, ro))| !exited_clean(&release, ro, i32::from(exit)))
+        }) {
             inert.insert(hostname.clone());
         }
     }
+}
+
+/// [`own_stderr`] of the prepare that is `target`'s last command.
+fn prepare_stderr(target: &mtui_hosts::Target) -> &str {
+    let key = target.workflow_key();
+    let Some((exit, (release, ro))) = target.lastexit().zip(key) else {
+        return target.lasterr();
+    };
+    own_stderr(&release, ro, i32::from(exit), target.lasterr())
+}
+
+/// Reports each of `hosts` whose prepare, its last command, went on without a
+/// repository as a degradation; once per text, as an update can prepare twice.
+fn note_skipped_repos<'a>(
+    targets: &HostsGroup,
+    hosts: impl Iterator<Item = &'a String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for target in hosts.filter_map(|h| targets.get(h)) {
+        let key = target.workflow_key();
+        let Some(names) = target
+            .lastexit()
+            .zip(key)
+            .and_then(|(exit, (release, ro))| {
+                let (out, err) = (target.lastout(), target.lasterr());
+                skipped_repos(&release, ro, i32::from(exit), out, err)
+            })
+        else {
+            continue;
+        };
+        let names: Vec<String> = names
+            .into_iter()
+            .map(|n| one_line(n, Some(QUOTE_LIMIT)))
+            .collect();
+        let which = match names.len() {
+            0 => "a repository".to_owned(),
+            1 => format!("repository {}", names[0]),
+            _ => format!("repositories {}", names.join(", ")),
+        };
+        let what = format!(
+            "zypper skipped {which} of {} during the prepare because of an error, so nothing was \
+             installed from there",
+            target.hostname()
+        );
+        push_degradation_once(what, diagnostics);
+    }
+}
+
+/// Records each of `hosts`' packages in `lists` as prepared, before the install
+/// is sent. Returns the prepared packages each host held before, to put back
+/// where nothing was installed.
+fn note_prepare_sent<'a>(
+    targets: &mut HostsGroup,
+    hosts: impl Iterator<Item = &'a String>,
+    lists: &BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut earlier = BTreeMap::new();
+    for host in hosts {
+        if let (Some(list), Some(t)) = (lists.get(host), targets.get_mut(host)) {
+            earlier.insert(host.clone(), t.leftovers().prepared);
+            t.note_prepared(list);
+        }
+    }
+    earlier
+}
+
+/// [`may_have_installed`] on the prepare that is `target`'s last command.
+fn prepare_may_have_installed(target: &mtui_hosts::Target) -> bool {
+    let key = target.workflow_key();
+    target
+        .lastexit()
+        .zip(key)
+        .is_some_and(|(exit, (release, ro))| {
+            may_have_installed(
+                &release,
+                ro,
+                i32::from(exit),
+                target.lastout(),
+                target.lasterr(),
+            )
+        })
 }
 
 /// Runs the prepare check over the hosts *this* fan-out reached and records the
@@ -2571,6 +2663,13 @@ async fn downgrade_body(
     let unanswered: BTreeSet<String> = dead_probes.union(&unprobed).cloned().collect();
     let not_downgraded = downgrade_verdict(targets, hosts, &unanswered, &left_out).await;
     let unmeasured = unmeasured_hosts(targets, hosts, &dead_probes, &left_out);
+    // Where nothing answered, a prepare may still run, and `rpm -q` cannot tell.
+    let settled: BTreeSet<String> = hosts
+        .iter()
+        .filter(|h| !unanswered.contains(*h) && !left_out.contains(*h))
+        .cloned()
+        .collect();
+    settle_absent(targets, &settled);
 
     let verified = ran
         .iter()
@@ -2759,6 +2858,25 @@ async fn downgrade_verdict(
         );
     }
     not_downgraded
+}
+
+/// Drops the packages the last version query found absent from what this
+/// session's `prepare` or `install` is recorded to have left on `hosts`, as a
+/// prepare whose session was lost may never have started. Not on a
+/// transactional host, whose next boot may activate a snapshot holding them.
+fn settle_absent(targets: &mut HostsGroup, hosts: &BTreeSet<String>) {
+    for target in targets
+        .targets_mut()
+        .filter(|t| !t.transactional() && hosts.contains(t.hostname()))
+    {
+        let absent: Vec<String> = target
+            .packages()
+            .iter()
+            .filter(|p| matches!(p.current_check(), VersionCheck::NotInstalled))
+            .map(|p| p.name.clone())
+            .collect();
+        target.note_uninstalled(&absent);
+    }
 }
 
 /// The enabled hosts of `hosts`, other than `probe_dead` and `left_out`, whose
@@ -9542,6 +9660,547 @@ pub(crate) mod tests {
         assert_eq!(group.get("h1").unwrap().leftovers().prepared, ["pkg-b"]);
     }
 
+    const RW: (&str, &str, bool) = ("SLES", "15.5", false);
+    const RO: (&str, &str, bool) = ("SL-Micro", "6.0", true);
+    const YUM: (&str, &str, bool) = ("rhel", "9", false);
+    const LOCKED: &str = "System management is locked by the application with pid 4242 (zypper).";
+
+    /// What zypper prints when it skips repository `broken` and goes on.
+    const SKIPPED_OUT: &str = "Warning: Skipping repository 'broken' because of the above error.\n\
+                               Loading repository data...\n";
+    const SKIPPED_ERR: &str = "Problem retrieving files from 'broken'.\n\
+                               [broken|http://127.0.0.1:1/] Failed to retrieve new repository metadata.\n\
+                               History:\n - [|] Error trying to read from 'http://127.0.0.1:1/'\n\n\
+                               Please see the above error message for a hint.\n\
+                               Some of the repositories have not been refreshed because of an error.\n";
+
+    /// Prepares `pkg-a` on one `product` host whose install ends in `exit`;
+    /// the result, what is recorded as prepared, whether it rebooted, and the
+    /// diagnostics.
+    async fn prepare_ending_in(
+        product: (&str, &str, bool),
+        exit: i16,
+        stdout: &str,
+        stderr: &str,
+    ) -> (Result<(), UpdateError>, Vec<String>, bool, Vec<Diagnostic>) {
+        let (name, version, transactional) = product;
+        let conn = MockConnection::new("h1")
+            .with_default(CommandLog::new("", stdout, stderr, exit, 0))
+            .with_changing_boot_id();
+        let handle = conn.clone();
+        let mut t = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+        t.set_system(
+            System::new(
+                SystemProduct::new(name, version, "x86_64"),
+                BTreeSet::new(),
+                transactional,
+            ),
+            transactional,
+        );
+        let mut group = HostsGroup::new(vec![t], false);
+        let mut diagnostics = Vec::new();
+        let res = perform_prepare(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            false,
+            false,
+            false,
+            &mut diagnostics,
+        )
+        .await;
+        assert!(
+            handle.commands().iter().any(|c| c.contains("pkg-a")),
+            "the prepare was sent: {:?}",
+            handle.commands()
+        );
+        let prepared = group.get("h1").unwrap().leftovers().prepared;
+        (res, prepared, rebooted(&handle), diagnostics)
+    }
+
+    #[tokio::test]
+    async fn a_prepare_that_skipped_a_repository_succeeds_and_says_so() {
+        // The marker check must not read the skipped repository's error either.
+        let marked = SKIPPED_ERR.replace("Error trying", "Error: trying");
+        for (exit, stderr) in [
+            (106, SKIPPED_ERR),
+            (102, SKIPPED_ERR),
+            (106, marked.as_str()),
+            (106, ""),
+        ] {
+            let (res, prepared, _, diagnostics) =
+                prepare_ending_in(RW, exit, SKIPPED_OUT, stderr).await;
+            assert!(res.is_ok(), "exit {exit}: {res:?}");
+            assert_eq!(prepared, ["pkg-a"], "exit {exit}");
+            assert_eq!(
+                diagnostics,
+                [Diagnostic::degradation(
+                    "zypper skipped repository broken of h1 during the prepare because of an \
+                     error, so nothing was installed from there"
+                )],
+                "exit {exit}"
+            );
+        }
+        let two = format!(
+            "{SKIPPED_OUT}Warning: Skipping repository 'b'\x1b[31mad' because of the above error.\n"
+        );
+        let (_, _, _, diagnostics) = prepare_ending_in(RW, 106, &two, "").await;
+        assert!(
+            diagnostics[0]
+                .text
+                .contains("skipped repositories broken, b'ad of h1"),
+            "{diagnostics:?}"
+        );
+        let (res, _, _, diagnostics) = prepare_ending_in(RW, 106, "", "").await;
+        assert!(res.is_ok(), "{res:?}");
+        assert!(
+            diagnostics[0].text.contains("skipped a repository of h1"),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_skipped_repository_excuses_no_other_stderr() {
+        let after = format!("{SKIPPED_ERR}something else went wrong\n");
+        let marked = SKIPPED_ERR.replace("Error trying", "Error: trying");
+        for (exit, stderr, reason) in [
+            (106, after.as_str(), "prepare command failed"),
+            (106, "something else went wrong\n", "prepare command failed"),
+            (8, marked.as_str(), "RPM Error"),
+            (8, SKIPPED_ERR, "prepare command failed"),
+        ] {
+            let (res, prepared, _, diagnostics) =
+                prepare_ending_in(RW, exit, SKIPPED_OUT, stderr).await;
+            assert_eq!(res.unwrap_err().reason, reason, "exit {exit}");
+            assert_eq!(prepared, ["pkg-a"], "exit {exit}");
+            assert_eq!(diagnostics.len(), 1, "exit {exit}: {diagnostics:?}");
+        }
+        // It explains a package not found, too.
+        let (res, prepared, _, diagnostics) =
+            prepare_ending_in(RW, 104, SKIPPED_OUT, "Some of the repositories have not been refreshed because of an error.\nNo provider of 'pkg-a' found.\n").await;
+        assert!(res.is_err() && prepared.is_empty(), "{res:?} {prepared:?}");
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    }
+
+    /// `transactional-update` flattens zypper's exit, so its stderr is all there is to judge.
+    #[tokio::test]
+    async fn a_repository_skipped_on_a_transactional_host_still_fails_it() {
+        let (res, _, _, diagnostics) = prepare_ending_in(RO, 0, SKIPPED_OUT, SKIPPED_ERR).await;
+        assert_eq!(res.unwrap_err().reason, "prepare command failed");
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
+    #[tokio::test]
+    async fn a_repository_skipped_by_both_prepares_is_reported_once() {
+        let (t, _h) = sles_target_with_exit("h1", SKIPPED_OUT, 106);
+        let mut group = HostsGroup::new(vec![t], false);
+        let mut diagnostics = Vec::new();
+        for _ in 0..2 {
+            perform_prepare(
+                &mut group,
+                &NoopRepo,
+                &["pkg-a".to_owned()],
+                false,
+                false,
+                false,
+                &mut diagnostics,
+            )
+            .await
+            .expect("only a repository was skipped");
+        }
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    }
+
+    /// A forced abort drops the future while the install command runs.
+    #[tokio::test(start_paused = true)]
+    async fn a_prepare_aborted_during_its_command_is_recorded() {
+        const PREPARE: &str = "zypper -n in -y -l  pkg-a";
+        const INSTALLED: &str = "rpm -qa --qf '%{NAME}\\n'";
+        let pkgs = ["pkg-a".to_owned()];
+        for installed_only in [false, true] {
+            let blocked = |name: &str| {
+                let conn = MockConnection::new(name)
+                    .with_default(CommandLog::new("", "", "", 0, 0))
+                    .with_response(INSTALLED, CommandLog::new(INSTALLED, "pkg-a\n", "", 0, 0))
+                    .with_blocking_command(PREPARE, Arc::new(tokio::sync::Notify::new()));
+                sles15_on(name, conn)
+            };
+            let (t1, h1) = blocked("h1");
+            let (mut t2, h2) = blocked("h2");
+            t2.note_prepared(&["pkg-z".to_owned()]);
+            let (mut off, h3) = blocked("off");
+            off.set_state(TargetState::Disabled);
+            // No parsed system: it has a package list but gets no command.
+            let conn = MockConnection::new("keyless");
+            let h4 = conn.clone();
+            let keyless = Target::with_connection("keyless", TargetState::Enabled, Box::new(conn));
+            let mut group = HostsGroup::new(vec![t1, t2, off, keyless], false);
+            let mut diagnostics = Vec::new();
+            let prepare = perform_prepare(
+                &mut group,
+                &NoopRepo,
+                &pkgs,
+                false,
+                false,
+                installed_only,
+                &mut diagnostics,
+            );
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(60), prepare)
+                    .await
+                    .is_err(),
+                "the install must still run when the prepare is dropped"
+            );
+            for h in [&h1, &h2] {
+                assert_eq!(h.commands().last().map(String::as_str), Some(PREPARE));
+            }
+            assert!(h3.commands().is_empty(), "{:?}", h3.commands());
+            assert!(!h4.commands().iter().any(|c| c.contains("pkg-a")));
+
+            let left = |h: &str| group.get(h).unwrap().leftovers().prepared;
+            if installed_only {
+                assert!(left("h1").is_empty(), "{:?}", left("h1"));
+                assert_eq!(left("h2"), ["pkg-z"]);
+            } else {
+                assert_eq!(left("h1"), pkgs);
+                assert_eq!(left("h2"), ["pkg-a", "pkg-z"]);
+            }
+            assert!(left("off").is_empty(), "{:?}", left("off"));
+            assert!(left("keyless").is_empty(), "{:?}", left("keyless"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prepare_that_installed_nothing_leaves_the_earlier_records_as_they_were() {
+        let pkgs = ["pkg-a".to_owned(), "pkg-b".to_owned()];
+        let (mut t1, _h1) = sles_target_with_exit("h1", "", 104);
+        t1.note_prepared(&["pkg-a".to_owned(), "pkg-z".to_owned()]);
+        t1.note_installed(&["pkg-b".to_owned()]);
+        t1.note_update_applied(Some("S:M:1:2"), &["pkg-a".to_owned()], Applied::Confirmed);
+        let before = t1.leftovers();
+        let (mut t2, _h2) = sles_target("h2", "");
+        t2.note_prepared(&["pkg-a".to_owned(), "pkg-z".to_owned()]);
+        let mut group = HostsGroup::new(vec![t1, t2], false);
+
+        perform_prepare(
+            &mut group,
+            &NoopRepo,
+            &pkgs,
+            false,
+            false,
+            false,
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("h1 found no package");
+
+        assert_eq!(group.get("h1").unwrap().leftovers(), before);
+        assert_eq!(
+            group.get("h2").unwrap().leftovers().prepared,
+            ["pkg-a", "pkg-b", "pkg-z"]
+        );
+    }
+
+    /// The history write of a lost host redials, and an abort there must not
+    /// lose the record of any host.
+    #[tokio::test(start_paused = true)]
+    async fn a_prepare_aborted_in_its_history_write_is_recorded() {
+        let blocked = |name: &str, exit: i16| {
+            let conn = MockConnection::new(name)
+                .with_default(CommandLog::new("", "", "", exit, 0))
+                .with_blocking_sftp_append(Arc::default());
+            sles15_on(name, conn)
+        };
+        let (t1, h1) = blocked("h1", 0);
+        // h2 finds no package, so its earlier record is back by then.
+        let (mut t2, h2) = blocked("h2", 104);
+        t2.note_prepared(&["pkg-z".to_owned()]);
+        let mut group = HostsGroup::new(vec![t1, t2], false);
+        let pkgs = ["pkg-a".to_owned()];
+        let mut diagnostics = Vec::new();
+        let prepare = perform_prepare(
+            &mut group,
+            &NoopRepo,
+            &pkgs,
+            false,
+            false,
+            false,
+            &mut diagnostics,
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), prepare)
+            .await
+            .expect_err("aborted in the history write");
+        for h in [&h1, &h2] {
+            assert!(
+                h.sftp_ops()
+                    .contains(&MockSftpOp::Append(HISTORY_LOG.into())),
+                "{:?}",
+                h.sftp_ops()
+            );
+        }
+        assert_eq!(group.get("h2").unwrap().leftovers().prepared, ["pkg-z"]);
+        let h1 = group.get("h1").unwrap();
+        assert_eq!(h1.leftovers().prepared, pkgs);
+        assert!(h1.out().first_install().is_some());
+    }
+
+    /// A record of a prepare that never started must not outlive the downgrade
+    /// that finds its packages absent.
+    #[tokio::test]
+    async fn a_downgrade_settles_the_prepared_packages_it_finds_absent() {
+        let pkgs = ["pkg-a".to_owned(), "pkg-b".to_owned()];
+        let query = format!(
+            "rpm -q --queryformat \"%{{Name}} %{{Version}}-%{{Release}}\n\" {}",
+            quote_args(&pkgs)
+        );
+        let absent = "package pkg-a is not installed\npackage pkg-b is not installed\n";
+        let host = |name: &str, answer: &str, exit: i16, transactional: bool| {
+            let conn = MockConnection::new(name)
+                .with_default(CommandLog::new("", "", "", 0, 0))
+                .with_response(query.clone(), CommandLog::new(&query, answer, "", exit, 0));
+            let mut t = Target::with_connection(name, TargetState::Enabled, Box::new(conn));
+            let (product, version) = if transactional {
+                ("SL-Micro", "6.0")
+            } else {
+                ("SLES", "15.5")
+            };
+            t.set_system(
+                System::new(
+                    SystemProduct::new(product, version, "x86_64"),
+                    BTreeSet::new(),
+                    transactional,
+                ),
+                transactional,
+            );
+            t.set_packages(pkgs.iter().map(mtui_types::package::Package::new).collect());
+            t.note_prepared(&pkgs);
+            t
+        };
+        let mut off = host("off", absent, 2, false);
+        off.set_state(TargetState::Disabled);
+        for p in off.packages_mut() {
+            p.set_current_check(VersionCheck::NotInstalled);
+        }
+        let mut group = HostsGroup::new(
+            vec![
+                host("absent", absent, 2, false),
+                host(
+                    "one",
+                    "pkg-a 2.0-1\npackage pkg-b is not installed\n",
+                    1,
+                    false,
+                ),
+                host("silent", "", -1, false),
+                host("staged", absent, 2, true),
+                off,
+            ],
+            false,
+        );
+
+        let _ = perform_downgrade(&mut group, &NoopRepo, &pkgs, None, &mut Vec::new()).await;
+
+        let left = |h: &str| group.get(h).unwrap().leftovers().prepared;
+        assert!(left("absent").is_empty(), "{:?}", left("absent"));
+        assert_eq!(left("one"), ["pkg-a"]);
+        assert_eq!(left("silent"), pkgs);
+        assert_eq!(left("staged"), pkgs, "its next boot may activate them");
+        assert_eq!(left("off"), pkgs);
+
+        // A host outside the downgrade keeps its record, whatever an earlier query said.
+        group.get_mut("absent").unwrap().note_prepared(&pkgs);
+        settle_absent(&mut group, &BTreeSet::from(["one".to_owned()]));
+        assert_eq!(group.get("absent").unwrap().leftovers().prepared, pkgs);
+    }
+
+    /// `rpm -q` takes no zypp lock, so it answers "absent" while a prepare that
+    /// mtui gave up on still runs, which the repository step or the probe shows.
+    #[tokio::test]
+    async fn a_downgrade_settles_nothing_where_zypper_did_not_answer() {
+        let report = report_with_rrid();
+        let pkgs = report.get_package_list();
+        let vars: HashMap<&str, &str> = [("packages", "pkg-a")].into_iter().collect();
+        let probe = crate::update_workflow::actions::downgrade::downgrader("15", false, false)
+            .unwrap()
+            .render_list_command(&vars)
+            .unwrap()
+            .unwrap();
+        let host = |name: &str, product: (&str, &str), locked: Option<&str>| {
+            let mut conn = MockConnection::new(name)
+                .with_default(CommandLog::new("", "", "", 0, 0))
+                .with_response(
+                    pkg_a_query(),
+                    CommandLog::new(pkg_a_query(), "package pkg-a is not installed\n", "", 1, 0),
+                );
+            if let Some(command) = locked {
+                conn = conn.with_response(command, CommandLog::new(command, "", LOCKED, 7, 0));
+            }
+            let handle = conn.clone();
+            let mut t = Target::with_connection(name, TargetState::Enabled, Box::new(conn));
+            t.set_system(
+                System::new(
+                    SystemProduct::new(product.0, product.1, "x86_64"),
+                    BTreeSet::new(),
+                    false,
+                ),
+                false,
+            );
+            t.set_packages(vec![mtui_types::package::Package::new("pkg-a")]);
+            t.note_prepared(&pkgs);
+            (t, handle)
+        };
+        let sles = ("SLES", "15.5");
+        let (free, _) = host("free", sles, None);
+        let (probed, probed_ran) = host("probed", sles, Some(&probe));
+        let (removal, removal_ran) = host("removal", sles, Some(SLES_REPO_REMOVAL));
+        let (rhel, _) = host("rhel", ("rhel", "9"), None);
+        let mut group = HostsGroup::new(vec![free, probed, removal, rhel], false);
+
+        let err = perform_downgrade(&mut group, &report, &pkgs, None, &mut Vec::new())
+            .await
+            .expect_err("zypper was locked on two hosts");
+
+        assert!(err.reason.contains("probed"), "{err:?}");
+        assert!(ran(&probed_ran, &probe), "{:?}", probed_ran.commands());
+        assert!(
+            ran(&removal_ran, SLES_REPO_REMOVAL),
+            "{:?}",
+            removal_ran.commands()
+        );
+        let left = |h: &str| group.get(h).unwrap().leftovers().prepared;
+        assert!(left("free").is_empty(), "{:?}", left("free"));
+        assert_eq!(left("probed"), pkgs);
+        assert_eq!(left("removal"), pkgs);
+        assert_eq!(left("rhel"), pkgs, "no probe there to answer");
+    }
+
+    #[tokio::test]
+    async fn a_prepare_ending_in_an_informational_exit_succeeded() {
+        for exit in [100, 101, 102, 103, 106, 107] {
+            let (t1, _h1) = sles_target_with_exit("h1", "", exit);
+            let (t2, _h2) = sles_target_with_exit("h2", "", 104);
+            let mut group = HostsGroup::new(vec![t1, t2], false);
+            let pkgs = ["pkg-a".to_owned()];
+
+            let err = perform_prepare(
+                &mut group,
+                &NoopRepo,
+                &pkgs,
+                false,
+                false,
+                false,
+                &mut Vec::new(),
+            )
+            .await
+            .expect_err("h2's prepare failed");
+
+            assert_eq!(err.host.as_deref(), Some("h2"), "exit {exit}: {err:?}");
+            assert_eq!(err.completed(), ["h1".to_owned()], "exit {exit}");
+            let h1 = group.get("h1").unwrap();
+            assert_eq!(h1.leftovers().prepared, pkgs, "exit {exit}");
+            assert!(h1.out().first_install().is_some(), "exit {exit}");
+            assert!(group.get("h2").unwrap().leftovers().is_empty());
+        }
+    }
+
+    /// Only zypper's own exit has an informational band.
+    #[tokio::test]
+    async fn an_informational_exit_fails_a_prepare_zypper_did_not_run() {
+        for product in [RO, YUM] {
+            let (res, _, rebooted, _) = prepare_ending_in(product, 107, "", "").await;
+            let err = res.expect_err("107 is not a success here");
+            assert_eq!(err.reason, "prepare command failed", "{product:?}");
+            assert!(!rebooted, "{product:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_prepare_that_may_have_installed_is_recorded() {
+        for (product, exit, stderr) in [
+            (RW, -1, ""),
+            (RW, 0, LOCKED),
+            (RW, 102, LOCKED),
+            (RW, 106, LOCKED),
+            (RW, 8, "Error: scriptlet failed"),
+            (RW, 8, LOCKED),
+            (RW, 107, LOCKED),
+            (RW, 105, ""),
+            (RW, 137, ""),
+            (RW, 107, "Error: scriptlet failed"),
+            (RO, -1, ""),
+            (RO, 0, "Error: scriptlet failed"),
+            (YUM, -1, ""),
+            (YUM, 3, LOCKED),
+            (YUM, 1, "Error: Transaction failed"),
+        ] {
+            let (res, prepared, rebooted, _) = prepare_ending_in(product, exit, "", stderr).await;
+            assert!(res.is_err(), "{product:?} exit {exit}: still a failure");
+            assert_eq!(prepared, ["pkg-a"], "{product:?} exit {exit}");
+            assert!(!rebooted, "{product:?} exit {exit}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_prepare_that_changed_nothing_is_not_recorded() {
+        for (product, exit, stdout, stderr) in [
+            (RW, 1, "", ""),
+            (RW, 2, "", ""),
+            (RW, 3, "", ""),
+            (RW, 5, "", ""),
+            (RW, 6, "", ""),
+            (RW, 7, "", ""),
+            (RW, 104, "", ""),
+            (RW, 4, "", ""),
+            (RW, 0, "choose (c): c", ""),
+            (RO, 1, "", ""),
+            (RO, 0, "", LOCKED),
+            (RO, 0, "choose (c): c", ""),
+            (YUM, 1, "", "Error: Unable to find a match: pkg-a"),
+            (YUM, 1, "", "Error: Nothing to do"),
+        ] {
+            let (res, prepared, _, _) = prepare_ending_in(product, exit, stdout, stderr).await;
+            assert!(res.is_err(), "{product:?} exit {exit}");
+            assert!(prepared.is_empty(), "{product:?} exit {exit}: {prepared:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_update_reports_no_degradation_for_a_prepare_exiting_107() {
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        let prepare = format!("zypper -n in -y -l  {}", quote_args(&packages));
+        let conn = MockConnection::new("h1")
+            .with_default(CommandLog::new("", "", "", 0, 0))
+            .with_response(prepare.clone(), CommandLog::new(&prepare, "", "", 107, 0));
+        let handle = conn.clone();
+        let mut t = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+        t.set_system(
+            System::new(
+                SystemProduct::new("SLES", "15.5", "x86_64"),
+                BTreeSet::new(),
+                false,
+            ),
+            false,
+        );
+        let mut group = HostsGroup::new(vec![t], false);
+        let mut diagnostics = Vec::new();
+
+        perform_update(
+            &mut group,
+            &report,
+            &packages,
+            "42",
+            "7",
+            None,
+            UpdateOptions::default().allow_removal(),
+            &mut diagnostics,
+        )
+        .await
+        .expect("a clean update");
+
+        assert!(ran(&handle, &prepare), "{:?}", handle.commands());
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
     /// A clean exit is not enough: a locked update stack installed nothing.
     #[tokio::test]
     async fn a_prepare_that_exited_zero_but_failed_its_check_is_not_recorded() {
@@ -9571,7 +10230,9 @@ pub(crate) mod tests {
         .expect_err("a locked update stack fails the prepare");
 
         assert_eq!(err.reason, "update stack locked");
-        assert!(group.get("h1").unwrap().leftovers().prepared.is_empty());
+        let h1 = group.get("h1").unwrap();
+        assert!(h1.leftovers().prepared.is_empty());
+        assert_eq!(h1.out().first_install(), None);
     }
 
     #[tokio::test]
@@ -9599,7 +10260,9 @@ pub(crate) mod tests {
             "the prepare was dispatched: {:?}",
             handle.commands()
         );
-        assert!(group.get("h1").unwrap().leftovers().prepared.is_empty());
+        let h1 = group.get("h1").unwrap();
+        assert!(h1.leftovers().prepared.is_empty());
+        assert_eq!(h1.out().first_install(), None);
     }
 
     /// A disabled host runs nothing, yet its exit-0 snapshot passes the check.
@@ -15797,6 +16460,7 @@ pub(crate) mod tests {
         );
         // Being both dispatched-to and reported not-installed would be #396's
         // dishonesty inverted.
+        assert_eq!(group.get("h2").unwrap().out().first_install(), None);
         assert!(
             bad_handle.commands().is_empty(),
             "{:?}",
@@ -16959,6 +17623,57 @@ pub(crate) mod tests {
                  metadata, also that of the update's repository, may be stale",
             ],
             "the prepare's and the cleanup's removal read alike, so they are one line"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_default_update_goes_on_past_a_repository_its_refresh_and_prepare_skipped() {
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        let prepare = format!("zypper -n in -y -l  {}", quote_args(&packages));
+        let conn = MockConnection::new("h1")
+            .with_default(CommandLog::new("", "", "", 0, 0))
+            .with_response(
+                READ_WRITE_REFRESH,
+                CommandLog::new(READ_WRITE_REFRESH, "", SKIPPED_ERR, 4, 0),
+            )
+            .with_response(
+                prepare.clone(),
+                CommandLog::new(&prepare, SKIPPED_OUT, SKIPPED_ERR, 106, 0),
+            );
+        let (t, h1) = sles15_on("h1", conn);
+        let mut group = HostsGroup::new(vec![t], false);
+        let mut diagnostics = Vec::new();
+
+        let res = perform_update(
+            &mut group,
+            &report,
+            &packages,
+            "42",
+            "7",
+            None,
+            UpdateOptions::default().allow_removal(),
+            &mut diagnostics,
+        )
+        .await;
+
+        assert!(res.is_ok(), "one broken repository ends no update: {res:?}");
+        assert_eq!(zypper_prepares(&h1), [prepare]);
+        assert!(
+            h1.commands().contains(&zypper_patch_command(&packages)),
+            "{:?}",
+            h1.commands()
+        );
+        assert_eq!(
+            degradations(&diagnostics),
+            [
+                "repository refresh failed on h1 after the test update repository removal; its \
+                 metadata may be stale",
+                "zypper skipped repository broken of h1 during the prepare because of an error, \
+                 so nothing was installed from there",
+                "repository refresh failed on h1 after the test update repository was added; its \
+                 metadata, also that of the update's repository, may be stale",
+            ]
         );
     }
 
@@ -20159,6 +20874,7 @@ pub(crate) mod tests {
 
             assert!(err.is_cancelled(), "exit {exit} {stderr:?}: {err:?}");
             assert_eq!(err.host, None, "exit {exit} {stderr:?}: {err:?}");
+            assert!(group.get("h1").unwrap().leftovers().prepared.is_empty());
             assert!(
                 !h.commands().iter().any(|c| c.starts_with("zypper -n in")),
                 "{:?}",

@@ -2110,6 +2110,25 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - A terminal escape sequence or an invisible character in a URL no longer
   hides its user name and password from the masking where mtui itself logs
   or prints that URL (#1161).
+- `prepare` no longer reports a host as failed when zypper ended with one of
+  its informational exit codes (100-103, 106, 107, such as 107 for a failed
+  package script) and wrote nothing else to stderr: the packages are
+  installed, so the host counts as completed, as it does for `install`, and
+  `update` no longer reports its own prepare as a host failure there. What
+  zypper prints about a repository it had to skip does not fail the host
+  either; it is reported as `zypper skipped repository <name> of <host> during
+  the prepare because of an error, so nothing was installed from there`. On a
+  host that completed, and on one whose `prepare` failed but may have
+  installed something (a lost session, a timeout, a failed commit) or was
+  aborted while it installed, the packages are now recorded (not for `prepare
+  --installed`), so `remove_host` and `unload` refuse, and a teardown warns,
+  until a completed `downgrade` or `uninstall` follows. A `prepare` whose exit
+  code or output shows that it installed nothing, such as for a package not
+  found or a locked update stack, is still not recorded, and a `downgrade` that
+  finds a recorded package absent drops it from the record, except on a
+  transactional or RHEL host or where its repository step or version probe
+  failed. Transactional and RHEL hosts still count any exit code but 0 as a
+  failure (#1280).
 - A URL from a document or a server that holds a control or invisible
   character is no longer shown with the text after an `@` in its path,
   query or fragment as its host, for example in `show_update_repos`,
