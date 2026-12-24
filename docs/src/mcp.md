@@ -1628,7 +1628,10 @@ and nothing is written there.
   below it: ``the run operation lock did not release on h2: <reason> (check
   with `list_locks` and retry `unlock` once the host is reachable)``. That does
   not fail `run` either. When `run` gives up because another host could not be
-  locked, the same line follows the `skipped` and `lock FAILED` lines.
+  locked, the same line follows the `skipped` and `lock FAILED` lines. A lock
+  created on a host that then reports `lock FAILED` is released too, where
+  the host can still be read; if the release fails, the `lock FAILED` line
+  itself says so.
 - The `run` tool's `command` is **argv tokens, not a shell line**: the tokens
   are re-quoted before dispatch, so `["cat /etc/os-release"]` reaches the host
   as one quoted word (exit 127) and `["zypper","lr","|","grep","x"]` passes a

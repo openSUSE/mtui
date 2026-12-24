@@ -745,7 +745,8 @@ comment is seeded on load and every connect path applies it. Review actions
 themselves. A [`reboot`](cli.md#reboot) clears `/var/lock`, so the per-host
 testing lock is re-applied after the host comes back — through the same
 re-apply as reservations and pool claims (see above), with the same lost-hold
-reporting when another tester claimed the host in the gap.
+reporting when another tester claimed the host in the gap or the re-take
+failed.
 
 ### Assignment context on `assign`
 

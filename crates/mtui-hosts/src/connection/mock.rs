@@ -246,6 +246,8 @@ pub struct MockConnection {
     exclusive_write_errors: HashSet<PathBuf>,
     /// See [`with_exclusive_write_timeout`](Self::with_exclusive_write_timeout).
     exclusive_write_timeouts: HashSet<PathBuf>,
+    /// See [`with_overwrite_error`](Self::with_overwrite_error).
+    overwrite_errors: HashSet<PathBuf>,
     /// See [`with_exclusive_write_left_empty`](Self::with_exclusive_write_left_empty).
     exclusive_writes_left_empty: HashSet<PathBuf>,
     /// See [`with_sftp_append_error`](Self::with_sftp_append_error).
@@ -338,6 +340,7 @@ impl MockConnection {
             boot_id_counter: None,
             exclusive_write_errors: HashSet::new(),
             exclusive_write_timeouts: HashSet::new(),
+            overwrite_errors: HashSet::new(),
             exclusive_writes_left_empty: HashSet::new(),
             sftp_append_errors: HashSet::new(),
             fail_sftp_put: None,
@@ -416,6 +419,14 @@ impl MockConnection {
     #[must_use]
     pub fn with_exclusive_write_timeout(mut self, path: impl Into<PathBuf>) -> Self {
         self.exclusive_write_timeouts.insert(path.into());
+        self
+    }
+
+    /// Scripts a non-exclusive [`sftp_write`](Connection::sftp_write) to `path`
+    /// to fail with [`HostError::Sftp`], leaving the file as it was.
+    #[must_use]
+    pub fn with_overwrite_error(mut self, path: impl Into<PathBuf>) -> Self {
+        self.overwrite_errors.insert(path.into());
         self
     }
 
@@ -1650,6 +1661,12 @@ impl Connection for MockConnection {
             return Err(HostError::Sftp {
                 host: self.hostname.clone(),
                 reason: format!("scripted exclusive-create failure: {}", path.display()),
+            });
+        }
+        if !exclusive && self.overwrite_errors.contains(path) {
+            return Err(HostError::Sftp {
+                host: self.hostname.clone(),
+                reason: format!("scripted overwrite failure: {}", path.display()),
             });
         }
         let mut files = self.files.lock().expect("mock files lock");

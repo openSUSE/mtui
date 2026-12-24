@@ -1681,6 +1681,24 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   template or session of the same mtui process holds on a host they refuse for
   it. That happened where mtui did not recognise the holder, for example a host
   attached under two names (#1271).
+- `run` and `lock` release the operation lock on a host they report as failed
+  to lock, where the lock file had been created before a later step failed,
+  such as the write that finishes its lease. The lock stayed on the host
+  without a word and could keep other testers off it. Where the release fails,
+  the reply names it, for `run` as ``h1: lock FAILED (<error>; the operation
+  lock did not release on h1: <reason> (check with `list_locks` and retry
+  `unlock` once the host is reachable))``. A lock file that `run`, or a `lock`
+  without a comment, leaves empty is named with how to remove it, and a lock
+  held from before is kept. Two cases are left, in which the reply gives only
+  the error although the file can be there and keep other testers off: the
+  creation of a `lock -c` file reported an error, or the creation itself
+  failed and the host cannot be read afterwards (#1288).
+- `reboot` names each host that came back but on which it could not take a
+  Product Increment's testing lock again where the session held no lock before
+  the reboot: `h1: re-take of the operation lock (<comment>) failed; <reason>`.
+  It said nothing before, also not when another tester held the host. A testing
+  lock whose file was created but whose lease write then failed stays on the
+  host, and a plain `unlock` releases it (#1288).
 - `list_history -e uninstall` lists the `uninstall-sent` and `uninstall` rows
   of a host's history; the value was refused, so they showed only in an
   unfiltered listing. **MCP schema note:** the `event` enum of `list_history`

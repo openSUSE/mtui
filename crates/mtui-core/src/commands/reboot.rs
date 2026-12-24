@@ -171,6 +171,36 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_testing_lock_that_is_not_re_applied_is_named() {
+        use mtui_hosts::{MockConnection, TARGET_LOCK_PATH, Target};
+        use mtui_types::enums::TargetState;
+        use mtui_types::hostlog::CommandLog;
+
+        use crate::commands::testkit::session_with_targets;
+
+        let conn = MockConnection::new("h1")
+            .with_default(CommandLog::new("", "", "", 0, 0))
+            .with_changing_boot_id()
+            .with_exclusive_write_error(TARGET_LOCK_PATH);
+        let target = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+        let (mut session, buf) = session_with_targets("SUSE:PI:1.2:5", vec![target]);
+        session.metadata_mut().base_mut().lock_comment = "testing of SUSE:PI:1.2:5".to_owned();
+
+        Reboot
+            .call(&mut session, &matches(&Reboot, &[]))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            buf.contents(),
+            "h1: rebooted & reconnected\n\
+             h1: re-take of the operation lock (testing of SUSE:PI:1.2:5) failed; sftp error on \
+             h1: scripted exclusive-create failure: /var/lock/mtui.lock; the host may be \
+             unlocked\n"
+        );
+    }
+
     #[test]
     fn complete_offers_target_and_hosts() {
         let (session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
