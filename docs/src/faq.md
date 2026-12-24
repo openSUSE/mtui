@@ -86,7 +86,9 @@ also names each host whose lock was taken first and then did not release. Raise
 Naming a held host explicitly (`add_host -t`) is refused with the holder's
 RRID instead of attaching it, and a fresh remote claim blocks `-t` with no
 override on that template: have the holding template run
-`unlock --pool --force -t <host>`, or wait for the stale reap. A named host under
+`unlock --pool --force -t <host>`, or wait for the stale reap. If that template
+is loaded in the same mtui process (another session of the same `mtui-mcp` server
+included), run `remove_host -t <host>` or `unload` there instead. A named host under
 another owner's operation lock still attaches, and its lock-taking calls fail
 until that lock is released.
 There are two locks with that layout: the operation lock
