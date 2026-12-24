@@ -32,7 +32,8 @@ use crate::session::Session;
 ///
 /// `-p`/`--pool` removes the host *pool* claim (RRID-based ownership) instead
 /// ([`HostsGroup::pool_unlock_collecting`](mtui_hosts::HostsGroup::pool_unlock_collecting));
-/// with `--force` a claim owned by another template goes too.
+/// with `--force` a claim owned by another template goes too. Only the file on
+/// the host goes: the reply names a template that still holds the host in-process.
 ///
 /// `--expired` sweeps both lockfiles of the `-t` hosts, or of the whole
 /// inventory, connecting to each on its own: it removes only a lease of this
@@ -426,6 +427,25 @@ fn bounded_unlock(
     verdict(&kind, failed)
 }
 
+/// Names the template that holds `host` in this process, or is empty. The claim
+/// is not freed here: its holder may be running a command on the host.
+fn still_held_note(session: &Session, host: &str) -> String {
+    let base = session.metadata().base();
+    // With nothing loaded no arbiter is wired, but another session may hold the host.
+    let arbiter = base.arbiter.unwrap_or_else(mtui_hosts::get_arbiter);
+    let Some((registry, rrid)) = arbiter.owner_of(host) else {
+        return String::new();
+    };
+    let whose = match &base.owner {
+        Some((own, _)) if *own == registry => "",
+        _ => "another session's ",
+    };
+    format!(
+        "; {whose}{rrid} still holds the host in this mtui process; remove_host or unload \
+         there frees it for another template"
+    )
+}
+
 /// Prints each host's [`LockOutcome`] and returns those whose release really
 /// failed. A `Contended` host is a benign foreign lock (skipped without
 /// `--force`), not a failure; only a real transport error (`Failed`) counts.
@@ -440,9 +460,15 @@ fn report_outcomes(
     let mut failed: Vec<String> = Vec::new();
     for (host, outcome) in outcomes {
         match outcome {
-            LockOutcome::Released => session
-                .display
-                .println(&format!("{host}: {}", kind.released_label())),
+            LockOutcome::Released => {
+                let note = match kind {
+                    UnlockKind::Pool => still_held_note(session, host),
+                    UnlockKind::Force => String::new(),
+                };
+                session
+                    .display
+                    .println(&format!("{host}: {}{note}", kind.released_label()));
+            }
             LockOutcome::Contended(owner) => session.display.println(&format!(
                 "{host}: {}",
                 kind.contended_label(owner, &session_user)
@@ -1105,6 +1131,149 @@ mod tests {
         let (mut session, _buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1"], "ok");
         let args = matches(&HostsUnlock, &["-p", "-f"]);
         HostsUnlock.call(&mut session, &args).await.unwrap();
+    }
+
+    /// `unlock --pool --force` frees the file on the host, not the in-process
+    /// claim of the template it is still attached to; the reply says so, and
+    /// `remove_host` there frees it.
+    #[tokio::test]
+    async fn pool_unlock_names_the_template_that_still_holds_the_host_in_process() {
+        use mtui_hosts::{HostArbiter, Owner};
+
+        use crate::commands::{AddHost, RemoveHost};
+
+        let (rrid, other) = ("SUSE:Maintenance:1:1", "SUSE:Maintenance:2:2");
+        let host = "held-in-process";
+        let arbiter: &'static HostArbiter = Box::leak(Box::new(HostArbiter::new()));
+        let wire = |session: &mut Session, rrid: &str| {
+            let base = session.metadata_mut().base_mut();
+            base.arbiter = Some(arbiter);
+            base.owner = Some(("reg".to_owned(), rrid.to_owned()));
+        };
+        let refhosts = tempfile::tempdir().unwrap();
+        let yml = refhosts.path().join("refhosts.yml");
+        std::fs::write(&yml, mtui_types::fixtures::REFHOSTS_YML).unwrap();
+
+        let conn = testkit::product_host(host, "SLES", "15", "6", false)
+            .with_file(POOL_LOCK_PATH, own_pool_claim(rrid));
+        let mut held = target(host, conn.clone());
+        held.set_rrid(rrid);
+        let (mut holder, holder_buf) = session_with_targets(rrid, vec![held]);
+        wire(&mut holder, rrid);
+        let owner: Owner = ("reg".to_owned(), rrid.to_owned());
+        assert!(arbiter.try_acquire(host, &owner));
+
+        let (mut sibling, _buf) = session_with_hosts(other, &["h2"], "ok");
+        wire(&mut sibling, other);
+        sibling.config.refhosts_resolvers = "path".to_owned();
+        sibling.config.refhosts_path = yml;
+        sibling.inject_mock_connection(host, conn.clone());
+
+        HostsUnlock
+            .call(&mut holder, &matches(&HostsUnlock, &["-p", "-f"]))
+            .await
+            .unwrap();
+        assert!(conn.file_contents(POOL_LOCK_PATH).is_none());
+
+        let add = matches(&AddHost, &["-t", host]);
+        let err = AddHost.call(&mut sibling, &add).await.unwrap_err();
+        assert!(err.to_string().contains(&format!("claimed by {rrid}")));
+        assert_eq!(
+            holder_buf.contents(),
+            format!(
+                "{host}: pool claim removed; {rrid} still holds the host in this mtui process; \
+                 remove_host or unload there frees it for another template\n"
+            )
+        );
+
+        RemoveHost
+            .call(&mut holder, &matches(&RemoveHost, &["-t", host]))
+            .await
+            .unwrap();
+        AddHost.call(&mut sibling, &add).await.unwrap();
+        assert!(sibling.targets().contains(host));
+    }
+
+    /// Two sessions can load the same update, so the RRID alone would name the
+    /// caller; a host nobody holds in-process gets no note.
+    #[tokio::test]
+    async fn pool_unlock_tells_another_sessions_hold_from_its_own() {
+        use mtui_hosts::HostArbiter;
+
+        let (rrid, sibling) = ("SUSE:Maintenance:1:1", "SUSE:Maintenance:2:2");
+        let arbiter: &'static HostArbiter = Box::leak(Box::new(HostArbiter::new()));
+        let (mut session, buf) = session_with_hosts(rrid, &["h1", "h2", "h3"], "ok");
+        let base = session.metadata_mut().base_mut();
+        base.arbiter = Some(arbiter);
+        base.owner = Some(("mine".to_owned(), rrid.to_owned()));
+        assert!(arbiter.try_acquire("h1", &("theirs".to_owned(), rrid.to_owned())));
+        assert!(arbiter.try_acquire("h3", &("mine".to_owned(), sibling.to_owned())));
+
+        HostsUnlock
+            .call(&mut session, &matches(&HostsUnlock, &["-p", "-f"]))
+            .await
+            .unwrap();
+        let out = buf.contents();
+        assert!(
+            out.contains(&format!(
+                "h1: pool claim removed; another session's {rrid} still holds the host"
+            )),
+            "{out}"
+        );
+        assert!(out.contains("h2: pool claim removed\n"), "{out}");
+        assert!(
+            out.contains(&format!(
+                "h3: pool claim removed; {sibling} still holds the host"
+            )),
+            "{out}"
+        );
+    }
+
+    /// With nothing loaded the group has no owner of its own, so a hold on its
+    /// host is always another session's.
+    #[tokio::test]
+    #[serial_test::serial(global_arbiter)]
+    async fn pool_unlock_with_nothing_loaded_names_another_sessions_hold() {
+        let rrid = "SUSE:Maintenance:1:1";
+        let host = "held-while-nothing-loaded";
+        let (mut session, buf) = testkit::session_host_no_template(&[host], "ok");
+        let owner = ("theirs".to_owned(), rrid.to_owned());
+        assert!(mtui_hosts::get_arbiter().try_acquire(host, &owner));
+
+        let res = HostsUnlock
+            .call(&mut session, &matches(&HostsUnlock, &["-p", "-f"]))
+            .await;
+        mtui_hosts::get_arbiter().release(host, &owner);
+
+        res.unwrap();
+        assert_eq!(
+            buf.contents(),
+            format!(
+                "{host}: pool claim removed; another session's {rrid} still holds the host in \
+                 this mtui process; remove_host or unload there frees it for another template\n"
+            )
+        );
+    }
+
+    /// The in-process claim says nothing about the operation lock.
+    #[tokio::test]
+    async fn force_unlock_does_not_mention_the_in_process_claim() {
+        use mtui_hosts::{HostArbiter, Owner};
+
+        let rrid = "SUSE:Maintenance:1:1";
+        let arbiter: &'static HostArbiter = Box::leak(Box::new(HostArbiter::new()));
+        let owner: Owner = ("mine".to_owned(), rrid.to_owned());
+        assert!(arbiter.try_acquire("h1", &owner));
+        let (mut session, buf) = session_with_hosts(rrid, &["h1"], "ok");
+        let base = session.metadata_mut().base_mut();
+        base.arbiter = Some(arbiter);
+        base.owner = Some(owner);
+
+        HostsUnlock
+            .call(&mut session, &matches(&HostsUnlock, &["-f"]))
+            .await
+            .unwrap();
+        assert_eq!(buf.contents(), "h1: unlocked\n");
     }
 
     /// A pool claim this session's identity owns, in the wire format

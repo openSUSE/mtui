@@ -1786,6 +1786,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   none dropped, such as `{}` or `{"time": {}}`, with a text that says it is
   empty. The refusal ended in `fits: []`, which gave no reason. A value whose parts were all dropped is
   refused with their list as before (#1206). **MCP note:** no schema change.
+- `unlock --pool` now says when a template loaded in the same mtui process, the
+  sessions of one `mtui-mcp` server included, still holds the host: it removes
+  the claim file on the host, but `add_host` from another template of that
+  process stays refused until `remove_host` or `unload` there. The reply read
+  only `pool claim removed`, and the documentation advised `unlock --pool
+  --force` for that case too (#1295). **MCP note:** no schema change.
 - `request_review` refuses before anything is posted to Slack while edits an
   earlier run saved wait to be restored or discarded, with the text that
   names `load_template --restore-uncommitted` and `--discard-authored`. It

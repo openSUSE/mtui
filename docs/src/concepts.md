@@ -156,6 +156,10 @@ command out across all of them.
   blocks `-t` with no override on that template: have the holding template
   run `unlock --pool --force -t <host>`, or wait for the stale reap
   (`[lock] pool_stale_age`); a force flag for `-t` itself does not exist yet.
+  That unlock helps only another mtui process: within one process, the sessions
+  of one `mtui-mcp` server included, the in-process claim stays with the template
+  that took it until it runs `remove_host` or `unload` or its session closes, and
+  the reply of `unlock --pool` names that template.
   While an update is loaded, a named host the update workflow cannot drive is
   refused too, with the reason, and there is no override. With nothing loaded
   it attaches as before, for `run`, `get` and `put`.
