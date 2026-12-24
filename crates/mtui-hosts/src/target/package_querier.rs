@@ -15,8 +15,9 @@ use tracing::warn;
 use super::Target;
 
 /// The `rpm -q` whose `name version-release` lines [`PackageQuerier`] reads,
-/// with [`not_installed_name`] for an absent package.
-pub(crate) const RPM_QUERY: &str = "rpm -q --queryformat \"%{Name} %{Version}-%{Release}\n\"";
+/// with [`not_installed_name`] for an absent package; rpm translates that line.
+pub(crate) const RPM_QUERY: &str =
+    "LC_ALL=C rpm -q --queryformat \"%{Name} %{Version}-%{Release}\n\"";
 
 /// Extracts the package name from the rpm-style `package X is not installed`
 /// line, or `None` when the line is not that shape.
@@ -62,7 +63,7 @@ impl<'a> PackageQuerier<'a> {
         let joined = quote_args(packages);
         let is_ubuntu = self.target.system().get_base().name == "ubuntu";
         let cmd = if is_ubuntu {
-            format!("dpkg-query -W -f='${{package}} ${{version}}\n' {joined}")
+            format!("LC_ALL=C dpkg-query -W -f='${{Status}} ${{package}} ${{version}}\n' {joined}")
         } else {
             format!("{RPM_QUERY} {joined}")
         };
@@ -77,7 +78,9 @@ impl<'a> PackageQuerier<'a> {
                 continue;
             }
             let mut parts = line.split_whitespace();
-            let (name, ver) = match (parts.next(), parts.next()) {
+            // `${Status}` is three words; a removed but not purged package keeps its version.
+            let removed = is_ubuntu && parts.nth(2) == Some("config-files");
+            let (name, ver) = match (parts.next(), parts.next().filter(|_| !removed)) {
                 (Some(name), Some(ver)) => (name, ver),
                 // dpkg-query lists a known but absent package with an empty version.
                 (Some(name), None) if is_ubuntu && !cut_short => {
@@ -173,7 +176,11 @@ mod tests {
         let (mut t, mock) = target_and_mock("");
         let mut q = PackageQuerier::new(&mut t);
         let _ = q.versions(&["bash".to_owned()]).await;
-        assert!(mock.commands().iter().any(|c| c.starts_with("rpm -q")));
+        assert!(
+            mock.commands()
+                .iter()
+                .any(|c| c.starts_with("LC_ALL=C rpm -q"))
+        );
     }
 
     #[tokio::test]
@@ -184,7 +191,10 @@ mod tests {
         let mut q = PackageQuerier::new(&mut t);
         let _ = q.versions(&["foo; rm -rf /".to_owned()]).await;
         let cmd = mock.commands().into_iter().next().expect("one command ran");
-        assert!(cmd.starts_with("rpm -q"), "unexpected command: {cmd:?}");
+        assert!(
+            cmd.starts_with("LC_ALL=C rpm -q"),
+            "unexpected command: {cmd:?}"
+        );
         // The `; rm` sequence must not appear as a bare shell separator.
         assert!(
             !cmd.contains("\" foo; rm") && !cmd.ends_with("foo; rm -rf /"),
@@ -211,7 +221,10 @@ mod tests {
         );
         let mut q = PackageQuerier::new(&mut t);
         let _ = q.versions(&["bash".to_owned()]).await;
-        assert!(mock.commands().iter().any(|c| c.starts_with("dpkg-query")));
+        assert_eq!(
+            mock.commands(),
+            ["LC_ALL=C dpkg-query -W -f='${Status} ${package} ${version}\n' bash"]
+        );
     }
 
     #[tokio::test]
@@ -238,20 +251,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dpkg_removed_but_not_purged_is_not_installed() {
+        let (mut t, _mock) = target_and_mock(
+            "deinstall ok config-files foo 1.0-1\n\
+             install ok installed bash 5.1-6\n\
+             deinstall ok config-files bash 5.2-1\n\
+             deinstall ok config-files libc6 2.35-1\n\
+             hold ok installed libc6 2.34-1\n\
+             install ok half-configured vim 9.0-1\n",
+        );
+        t.set_system(
+            mtui_types::system::System::new(
+                mtui_types::system::SystemProduct::new("ubuntu", "22.04", "x86_64"),
+                Default::default(),
+                false,
+            ),
+            false,
+        );
+        let map = PackageQuerier::new(&mut t)
+            .versions(&["foo", "bash", "libc6", "vim"].map(str::to_owned))
+            .await;
+        let at = |v| Some(RPMVersion::parse(v).unwrap());
+        assert_eq!(map["foo"], None);
+        assert_eq!(map["bash"], at("5.1-6"));
+        assert_eq!(map["libc6"], at("2.34-1"));
+        assert_eq!(map["vim"], at("9.0-1"));
+    }
+
+    #[tokio::test]
     async fn dpkg_name_without_a_version_is_not_installed_unless_cut_short() {
-        for (base, exit, expected) in [
-            ("ubuntu", 0, Some(None)),
-            ("ubuntu", 1, Some(None)),
-            ("ubuntu", -1, None),
-            ("SLES", 0, None),
+        let dpkg = "install ok installed bash 5.1-6\n\
+                    unknown ok not-installed bash \n\
+                    unknown ok not-installed foo \n";
+        for (base, stdout, exit, expected) in [
+            ("ubuntu", dpkg, 0, Some(None)),
+            ("ubuntu", dpkg, 1, Some(None)),
+            ("ubuntu", dpkg, -1, None),
+            ("SLES", "bash 5.1-6\nbash \nfoo \n", 0, None),
         ] {
-            let mock = MockConnection::new("h1").with_default(CommandLog::new(
-                "",
-                "bash 5.1-6\nbash \nfoo \n",
-                "",
-                exit,
-                0,
-            ));
+            let mock =
+                MockConnection::new("h1").with_default(CommandLog::new("", stdout, "", exit, 0));
             let mut t = Target::with_connection("h1", TargetState::Enabled, Box::new(mock));
             t.set_system(
                 mtui_types::system::System::new(

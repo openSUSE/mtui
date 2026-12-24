@@ -754,12 +754,16 @@ mod tests {
     /// it: its format string's newline splits the `$` line.
     #[test]
     fn the_version_query_downgrade_runs_shows_the_versions() {
-        let cmd = "rpm -q --queryformat \"%{Name} %{Version}-%{Release}\n\" examplepkg";
+        let cmd = "LC_ALL=C rpm -q --queryformat \"%{Name} %{Version}-%{Release}\n\" examplepkg";
         let v = quoting(&after_teardown(&[query(5, cmd, "examplepkg 1.2.2-1.1\n")]));
         assert_eq!(codes(&v), []);
         let v = quoting(&after_teardown(&[query(5, cmd, "examplepkg 1.2.3-1.1\n")]));
         assert_eq!(codes(&v), incomplete());
         for (spelling, out) in [
+            (
+                "rpm -q --queryformat \"%{Name} %{Version}-%{Release}\n\" examplepkg",
+                "examplepkg 1.2.3-1.1\n",
+            ),
             (
                 "LC_ALL=C rpm -q --queryformat \"%{Name} %{Version}-%{Release}\n\" -- examplepkg",
                 "examplepkg 1.2.3-1.1\n",
@@ -781,7 +785,7 @@ mod tests {
             let v = quoting(&after_teardown(&[query(5, spelling, out)]));
             assert_eq!(codes(&v), incomplete(), "{spelling}");
         }
-        let cmd = format!("LC_ALL=C {cmd} examplepkg-extra");
+        let cmd = format!("{cmd} examplepkg-extra");
         let v = added(&after_teardown(&[query(
             5,
             &cmd,

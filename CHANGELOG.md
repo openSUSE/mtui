@@ -1646,6 +1646,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- The package version query no longer depends on the host's locale. On a
+  host whose system language rpm has a translation for, such as French or
+  Czech, a package that is not installed was reported as `not checked`
+  (#1285).
+- On Ubuntu hosts a package that was removed but not purged is no longer
+  reported as installed in its old version (#1285).
 - An `update` aborted while its patch runs, by a `job_cancel` or a cancelled
   call past its grace, a panic or a server shutdown, is now recorded as one
   that may be partly applied, since the patch may finish on the host. `unload`

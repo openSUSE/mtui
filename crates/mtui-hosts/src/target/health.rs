@@ -711,7 +711,7 @@ fn queried_packages(plan: ProbePlan, options: &HealthOptions<'_>) -> Vec<String>
 fn command(check: CheckName, plan: ProbePlan, options: &HealthOptions<'_>) -> String {
     match check {
         CheckName::Packages => format!(
-            "LC_ALL=C {RPM_QUERY} -- {}",
+            "{RPM_QUERY} -- {}",
             quote_args(&queried_packages(plan, options))
         ),
         CheckName::RootSpace => "LC_ALL=C df -Pk /".to_owned(),

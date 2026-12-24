@@ -6968,7 +6968,7 @@ pub(crate) mod tests {
         // version afterwards.
         let packages = vec!["pkg-a".to_owned()];
         let query = format!(
-            "rpm -q --queryformat \"%{{Name}} %{{Version}}-%{{Release}}\n\" {}",
+            "LC_ALL=C rpm -q --queryformat \"%{{Name}} %{{Version}}-%{{Release}}\n\" {}",
             quote_args(&packages)
         );
         let host = |name: &str, current: &str| {
@@ -7070,7 +7070,7 @@ pub(crate) mod tests {
     async fn a_cancelled_downgrade_of_a_loaded_update_is_a_cancel() {
         let packages = vec!["pkg-a".to_owned()];
         let query = format!(
-            "rpm -q --queryformat \"%{{Name}} %{{Version}}-%{{Release}}\n\" {}",
+            "LC_ALL=C rpm -q --queryformat \"%{{Name}} %{{Version}}-%{{Release}}\n\" {}",
             quote_args(&packages)
         );
         let conn = MockConnection::new("h1")
@@ -7209,7 +7209,7 @@ pub(crate) mod tests {
     /// `pkg-a`'s version query, as `package_check` issues it.
     fn pkg_a_query() -> String {
         format!(
-            "rpm -q --queryformat \"%{{Name}} %{{Version}}-%{{Release}}\n\" {}",
+            "LC_ALL=C rpm -q --queryformat \"%{{Name}} %{{Version}}-%{{Release}}\n\" {}",
             quote_args(&["pkg-a".to_owned()])
         )
     }
@@ -7220,7 +7220,7 @@ pub(crate) mod tests {
         handle
             .commands()
             .iter()
-            .filter(|c| c.starts_with("rpm -q"))
+            .filter(|c| c.starts_with("LC_ALL=C rpm -q"))
             .count()
     }
 
@@ -8089,7 +8089,7 @@ pub(crate) mod tests {
             .unwrap_or_else(|| panic!("no newpackage prepare on h1: {h1_cmds:?}"));
         let checked = h1_cmds
             .iter()
-            .rposition(|c| c.starts_with("rpm -q"))
+            .rposition(|c| c.starts_with("LC_ALL=C rpm -q"))
             .unwrap_or_else(|| panic!("no post-update check on h1: {h1_cmds:?}"));
         assert!(
             prepared < checked,
@@ -9584,7 +9584,7 @@ pub(crate) mod tests {
     async fn a_downgrade_not_completed_keeps_the_update_on_that_host() {
         let packages = vec!["pkg-a".to_owned()];
         let query = format!(
-            "rpm -q --queryformat \"%{{Name}} %{{Version}}-%{{Release}}\n\" {}",
+            "LC_ALL=C rpm -q --queryformat \"%{{Name}} %{{Version}}-%{{Release}}\n\" {}",
             quote_args(&packages)
         );
         let host = |name: &str, current: &str| {
@@ -9950,7 +9950,7 @@ pub(crate) mod tests {
     async fn a_downgrade_settles_the_prepared_packages_it_finds_absent() {
         let pkgs = ["pkg-a".to_owned(), "pkg-b".to_owned()];
         let query = format!(
-            "rpm -q --queryformat \"%{{Name}} %{{Version}}-%{{Release}}\n\" {}",
+            "LC_ALL=C rpm -q --queryformat \"%{{Name}} %{{Version}}-%{{Release}}\n\" {}",
             quote_args(&pkgs)
         );
         let absent = "package pkg-a is not installed\npackage pkg-b is not installed\n";
@@ -14317,7 +14317,7 @@ pub(crate) mod tests {
         let report = report_with_rrid();
         let packages = report.get_package_list();
         let query = format!(
-            "rpm -q --queryformat \"%{{Name}} %{{Version}}-%{{Release}}\n\" {}",
+            "LC_ALL=C rpm -q --queryformat \"%{{Name}} %{{Version}}-%{{Release}}\n\" {}",
             quote_args(&packages)
         );
         let conn = MockConnection::new("h1")
@@ -22044,7 +22044,7 @@ pub(crate) mod tests {
     fn version_query(names: &[&str]) -> String {
         let names: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
         format!(
-            "rpm -q --queryformat \"%{{Name}} %{{Version}}-%{{Release}}\n\" {}",
+            "LC_ALL=C rpm -q --queryformat \"%{{Name}} %{{Version}}-%{{Release}}\n\" {}",
             quote_args(&names)
         )
     }
