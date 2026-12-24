@@ -343,7 +343,7 @@ fn join_lock_refusals(refusals: &[LockRefusal]) -> String {
 }
 
 /// The clause naming the hosts whose lock did not release, empty for none.
-fn unreleased_clause(unreleased: &[(String, String)]) -> String {
+pub(crate) fn unreleased_clause(unreleased: &[(String, String)]) -> String {
     if unreleased.is_empty() {
         return String::new();
     }

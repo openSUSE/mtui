@@ -912,6 +912,61 @@ mod tests {
         assert_names_stranded_host(lines[1], "h1");
     }
 
+    /// A host whose lock file is created, but whose lease write then fails.
+    fn lease_write_failing_conn(name: &str) -> MockConnection {
+        MockConnection::new(name)
+            .with_default(CommandLog::new("", "ok", "", 0, 0))
+            .with_host_time(1_700_000_000)
+            .with_failing_touch()
+            .with_overwrite_error(LOCK_PATH)
+    }
+
+    fn leased(conn: &MockConnection) -> Target {
+        let mut target =
+            Target::with_connection("h1", TargetState::Enabled, Box::new(conn.clone()));
+        target.set_lease(mtui_hosts::lease::LeaseKeeper::new(
+            "inst01",
+            &mtui_config::Config::default(),
+        ));
+        target
+    }
+
+    #[tokio::test]
+    async fn a_lock_created_before_its_acquire_failed_is_released() {
+        let conn = lease_write_failing_conn("h1");
+        let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", vec![leased(&conn)]);
+        let args = matches(&Run, &["true"]);
+        let err = Run.call(&mut session, &args).await.unwrap_err();
+
+        assert!(
+            matches!(&err, CommandError::Other(m) if m == "could not lock: h1"),
+            "{err:?}"
+        );
+        assert_eq!(
+            buf.contents(),
+            "h1: lock FAILED (sftp error on h1: scripted overwrite failure: \
+             /var/lock/mtui.lock)\n"
+        );
+        assert_eq!(conn.file_contents(LOCK_PATH), None);
+    }
+
+    #[tokio::test]
+    async fn a_lock_created_before_its_acquire_failed_is_named_when_it_stays() {
+        let conn = lease_write_failing_conn("h1").failing_sftp_remove();
+        let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", vec![leased(&conn)]);
+        let args = matches(&Run, &["true"]);
+        Run.call(&mut session, &args).await.unwrap_err();
+
+        assert_eq!(
+            buf.contents(),
+            "h1: lock FAILED (sftp error on h1: scripted overwrite failure: \
+             /var/lock/mtui.lock; the operation lock did not release on h1: sftp error on h1: \
+             scripted sftp_remove failure (check with `list_locks` and retry `unlock` once the \
+             host is reachable))\n"
+        );
+        assert!(conn.file_contents(LOCK_PATH).is_some());
+    }
+
     #[tokio::test]
     async fn a_reservation_kept_by_the_release_is_not_reported() {
         let (mut session, buf) =

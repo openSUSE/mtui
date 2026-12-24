@@ -25,7 +25,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::connection::SftpRead;
-use crate::error::{HostError, LockRefusal, Result};
+use crate::error::{HostError, LockRefusal, Result, unreleased_clause};
 
 use mtui_types::hostlog::{Build, CommandLog};
 use mtui_types::package::VersionCheck;
@@ -112,17 +112,18 @@ impl From<LostHoldKind> for LockKind {
 /// Whether the reboot proved the hold gone or only failed to re-take it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LostHoldProof {
-    /// Another owner claimed the hold in the gap. The hold is gone.
+    /// Another owner claimed a hold this session had in the gap. The hold is gone.
     Proven,
     /// The re-take failed with a transport error or found a corrupt line. No wipe is
     /// proven, so the record is kept: dropping it would make a later plain `unlock`
-    /// skip the host and strand the corrupt file.
+    /// skip the host and strand the corrupt file. Also a relock refused where this
+    /// session held no lock before the reboot.
     Unproven,
 }
 
 /// A hold this session recorded before a reboot that could not be re-taken
-/// afterwards: another owner claimed the host in the gap, or the re-take
-/// failed and the host may be unlocked.
+/// afterwards, or a relock comment's lock that could not be taken: another owner
+/// claimed the host in the gap, or the re-take failed and the host may be unlocked.
 ///
 /// The reboot outcome stays `Ok`; the hold is reported through the display layer
 /// instead. A proven loss drops its in-memory record, so a later `unlock` stops
@@ -136,8 +137,8 @@ pub struct LostHold {
     pub kind: LostHoldKind,
     /// The comment the lost hold carried.
     pub comment: String,
-    /// Why the hold is reported: the other owner's lock line for a proven loss;
-    /// `{error}; the host may be unlocked` for an unproven one.
+    /// Why the hold is reported: the other owner's lock line for a refusal;
+    /// `{error}; the host may be unlocked` for any other failure.
     pub reason: String,
     /// Whether the loss is proven or not; a proven loss drops its record.
     pub proof: LostHoldProof,
@@ -145,8 +146,8 @@ pub struct LostHold {
 
 impl LostHold {
     /// The operator-facing one-liner. A proven loss reads "reboot cleared …"; an
-    /// unproven one reads "re-take … failed" (the host was reachable but its lock line
-    /// could not be read, so no wipe is claimed).
+    /// unproven one reads "re-take … failed" (no wipe is
+    /// claimed).
     #[must_use]
     pub fn describe(&self) -> String {
         let comment = shown_lock_comment(&self.comment);
@@ -207,13 +208,16 @@ fn record_hold_loss(
     lost.lock().unwrap().push(loss);
 }
 
-/// Re-takes the operation lock a reboot may have wiped: success restores it, a
-/// foreign owner is a proven loss, any other failure an unproven one.
+/// Re-takes the operation lock a reboot may have wiped, or takes the relock
+/// comment's where this target held none. A foreign owner is a proven loss only
+/// of a lock that was held, any other failure an unproven one. A line that landed
+/// although the call failed stays: it is the hold the user asked to keep.
 async fn reapply_operation_hold(
     t: &mut Target,
     lost: &std::sync::Mutex<Vec<LostHold>>,
     comment: &str,
 ) {
+    let held_before = t.holds_operation_lock();
     match t.lock(comment).await {
         Ok(()) => {}
         Err(HostError::TargetLocked(reason)) => {
@@ -223,7 +227,11 @@ async fn reapply_operation_hold(
                 LostHoldKind::OperationLock,
                 comment.to_owned(),
                 reason,
-                LostHoldProof::Proven,
+                if held_before {
+                    LostHoldProof::Proven
+                } else {
+                    LostHoldProof::Unproven
+                },
             );
         }
         Err(e) => {
@@ -246,7 +254,8 @@ pub struct RebootReport {
     /// Each rebooted host's outcome, keyed by hostname.
     pub outcomes: BTreeMap<String, Result<()>>,
     /// One entry per hold the reboot wiped that could not be re-taken (record dropped
-    /// if another owner claimed it, kept if the re-take failed or hit a corrupt line).
+    /// if another owner claimed it, kept if the re-take failed or hit a corrupt line),
+    /// or relock comment's lock that could not be taken.
     pub lost_holds: Vec<LostHold>,
 }
 
@@ -724,6 +733,12 @@ impl HostsGroup {
     /// contended host never aborts the fan-out, and other transport errors are logged,
     /// not propagated.
     ///
+    /// A lock that landed although taking it failed is released again; the
+    /// [`Failed`](LockOutcome::Failed) reason says so when it stays. A hold from before the
+    /// call is kept. The relock of [`reboot_selected`](Self::reboot_selected) does not come
+    /// through here: it keeps what landed and reports the failure in
+    /// [`RebootReport::lost_holds`].
+    ///
     /// Returns each host's [`LockOutcome`] keyed by hostname, so a command can report real
     /// failures while leaving benign [`Contended`](LockOutcome::Contended) hosts
     /// unreported. Unknown names in `scope` are silently skipped; callers that serialize
@@ -735,6 +750,7 @@ impl HostsGroup {
                 Some(if !t.has_lock(LockKind::Op) {
                     LockOutcome::Skipped("not connected".to_owned())
                 } else {
+                    let held_before = t.holds_operation_lock();
                     match t.lock(&comment).await {
                         Ok(()) => LockOutcome::Acquired,
                         Err(HostError::TargetLocked(msg)) => {
@@ -743,7 +759,11 @@ impl HostsGroup {
                         }
                         Err(e) => {
                             tracing::warn!(host = %t.hostname(), error = %e, "lock failed");
-                            LockOutcome::Failed(e.to_string())
+                            let mut reason = e.to_string();
+                            if !held_before && !matches!(e, HostError::InvalidLockFile { .. }) {
+                                reason.push_str(&undo_failed_lock(t, &comment).await);
+                            }
+                            LockOutcome::Failed(reason)
                         }
                     }
                 })
@@ -1358,9 +1378,8 @@ impl HostsGroup {
             .await
     }
 
-    /// Snapshots this session's `/var/lock` holds for the selected hosts, before the
-    /// relock overwrites the in-memory record, so the reboot paths can re-apply what
-    /// the reboot wiped.
+    /// Snapshots this session's `/var/lock` holds for the selected hosts, so the reboot
+    /// paths can re-apply what the reboot wiped.
     fn snapshot_holds<S>(&self, select: &S) -> BTreeMap<String, HeldHolds>
     where
         S: Fn(&Target) -> bool,
@@ -1538,7 +1557,8 @@ impl HostsGroup {
     /// boot-id verification, optional relock, hold re-apply.
     ///
     /// `command_for` yields each selected host's reboot command; a non-empty
-    /// `relock_comment` re-locks the selected hosts that held no operation lock. Outcomes
+    /// `relock_comment` locks the reconnected hosts that held no operation lock, with the
+    /// same loss reporting as the holds. Outcomes
     /// are collected per phase so the map is deterministic. A host that could not be sent
     /// the reboot is reported as such unless its reconnect also failed, which outranks
     /// it; a verify verdict never replaces an earlier failure.
@@ -1560,9 +1580,8 @@ impl HostsGroup {
     {
         use std::sync::Mutex;
 
-        // Snapshot this session's holds before the reboot wipes `/var/lock` and before
-        // the relock overwrites the in-memory record.
-        let held = self.snapshot_holds(&select);
+        // Snapshot this session's holds before the reboot wipes `/var/lock`.
+        let mut held = self.snapshot_holds(&select);
 
         // Phase 1: record boot ids before rebooting (concurrently), so phase 4
         // can tell a real reboot from one that was accepted and did nothing.
@@ -1703,16 +1722,9 @@ impl HostsGroup {
 
         if !relock_comment.is_empty() {
             tracing::info!("Re-applying lock after reboot");
-            // Re-lock only the rebooted hosts (a reboot clears `/var/lock`). Hosts already
-            // holding an operation lock are re-taken with loss reporting below, so stamping
-            // them here would be an extra SFTP write and a transient wrong stamp.
-            let relock: BTreeSet<String> = held
-                .iter()
-                .filter(|(_, holds)| holds.op.is_none())
-                .map(|(host, _)| host.clone())
-                .collect();
-            if !relock.is_empty() {
-                let _ = self.lock(relock_comment, Some(&relock)).await;
+            // A host's own hold wins over the relock comment.
+            for holds in held.values_mut() {
+                holds.op.get_or_insert_with(|| relock_comment.to_owned());
             }
         }
 
@@ -1753,6 +1765,33 @@ impl HostsGroup {
         } else {
             Ok(())
         }
+    }
+}
+
+/// Releases what a failed [`Target::lock`] for `comment` landed on a host this
+/// target held no lock on. Returns the clause naming what stays, empty for
+/// nothing known.
+async fn undo_failed_lock(t: &mut Target, comment: &str) -> String {
+    // `lock` writes a blank comment as none.
+    let landed = if comment.trim().is_empty() {
+        t.adopt_landed_lock().await
+    } else {
+        // Only an unmarked line can be adopted from the wire.
+        Ok(t.holds_operation_lock())
+    };
+    let left = match landed {
+        Ok(true) => t.unlock_reporting(LockKind::Op, false).await.err(),
+        Err(e @ HostError::InvalidLockFile { .. }) => Some(e),
+        Ok(false) | Err(_) => None,
+    };
+    match left {
+        None => String::new(),
+        Some(HostError::TargetLocked(_)) => {
+            t.forget_hold(LockKind::Op);
+            String::new()
+        }
+        Some(e @ HostError::InvalidLockFile { .. }) => format!("; {e}"),
+        Some(e) => unreleased_clause(&[(t.hostname().to_owned(), e.to_string())]),
     }
 }
 
@@ -4309,6 +4348,65 @@ mod tests {
             .await
     }
 
+    /// The lock file is created, but the write that settles its lease fails.
+    #[tokio::test]
+    async fn a_relock_that_fails_after_its_create_is_reported_and_its_lock_kept() {
+        let m1 = rebooted_mock("h1")
+            .with_host_time(1_700_000_000)
+            .with_failing_touch()
+            .with_overwrite_error(TARGET_LOCK_PATH);
+        let mut target = over(&m1);
+        target.set_lease(crate::lease::LeaseKeeper::new(
+            "inst01",
+            &mtui_config::Config::default(),
+        ));
+        let mut g = HostsGroup::new(vec![target], false);
+
+        let report = g
+            .reboot_selected("systemctl reboot", "PI testing", &hosts(&["h1"]))
+            .await;
+
+        assert!(report.outcomes["h1"].is_ok());
+        let described: Vec<String> = report.lost_holds.iter().map(LostHold::describe).collect();
+        assert_eq!(
+            described,
+            [
+                "h1: re-take of the operation lock (PI testing) failed; sftp error on h1: scripted \
+              overwrite failure: /var/lock/mtui.lock; the host may be unlocked"
+            ]
+        );
+        assert_eq!(
+            comment_at(&m1, TARGET_LOCK_PATH).as_deref(),
+            Some("PI testing lease=inst01")
+        );
+        let unlocked = g.unlock_taken(&hosts(&["h1"])).await;
+        assert_eq!(unlocked["h1"], LockOutcome::Released);
+        assert_files(&m1, None, None);
+    }
+
+    /// This session held no lock there, so none was cleared.
+    #[tokio::test]
+    async fn a_relock_refused_by_another_owner_is_reported_as_not_taken() {
+        let m1 =
+            rebooted_mock("h1").with_file(TARGET_LOCK_PATH, b"1700000000:alice:4242:busy".to_vec());
+        let mut g = HostsGroup::new(vec![holding(&m1, "h1", None, None).await], false);
+
+        let report = g
+            .reboot_selected("systemctl reboot", "PI testing", &hosts(&["h1"]))
+            .await;
+
+        assert!(report.outcomes["h1"].is_ok());
+        assert_eq!(report.lost_holds.len(), 1);
+        let line = report.lost_holds[0].describe();
+        assert!(
+            line.starts_with("h1: re-take of the operation lock (PI testing) failed; ")
+                && line.contains("alice"),
+            "{line}"
+        );
+        assert_files(&m1, Some("busy"), None);
+        assert_records(&g, "h1", None, None);
+    }
+
     #[tokio::test]
     async fn a_reboot_of_a_host_holding_nothing_creates_no_reservation() {
         let m1 = rebooted_mock("h1");
@@ -5399,6 +5497,204 @@ mod tests {
 
         assert!(msg.starts_with("Hosts locked: h1: "), "{msg}");
         assert!(!msg.contains("did not release"), "{msg}");
+    }
+
+    async fn failed_lock(g: &mut HostsGroup, comment: &str) -> String {
+        match g.lock(comment, None).await.remove("h1") {
+            Some(LockOutcome::Failed(reason)) => reason,
+            other => panic!("h1 must fail to lock: {other:?}"),
+        }
+    }
+
+    const CREATE_FAILED: &str =
+        "sftp error on h1: scripted exclusive-create failure: /var/lock/mtui.lock";
+    const OVERWRITE_FAILED: &str =
+        "sftp error on h1: scripted overwrite failure: /var/lock/mtui.lock";
+
+    #[tokio::test]
+    async fn lock_releases_a_line_left_by_a_create_that_failed() {
+        for comment in ["", " "] {
+            let h1 = echo("h1")
+                .with_file(TARGET_LOCK_PATH, own_line(""))
+                .with_exclusive_write_error(TARGET_LOCK_PATH);
+            let mut g = HostsGroup::new(vec![over(&h1)], false);
+
+            assert_eq!(failed_lock(&mut g, comment).await, CREATE_FAILED);
+            assert!(h1.file_contents(TARGET_LOCK_PATH).is_none(), "{comment:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lock_names_a_line_it_left_and_unlock_reaches_it() {
+        let h1 = echo("h1")
+            .with_file(TARGET_LOCK_PATH, own_line(""))
+            .with_exclusive_write_error(TARGET_LOCK_PATH)
+            .failing_sftp_remove();
+        let mut g = HostsGroup::new(vec![over(&h1)], false);
+
+        let reason = failed_lock(&mut g, "").await;
+
+        assert!(
+            reason.starts_with(&format!(
+                "{CREATE_FAILED}; the operation lock did not release on h1: "
+            )),
+            "{reason}"
+        );
+        assert!(g.get("h1").unwrap().holds_operation_lock());
+        let retried = g.unlock_taken(&["h1".to_owned()].into()).await;
+        assert!(
+            matches!(&retried["h1"], LockOutcome::Failed(r) if r.contains("sftp_remove")),
+            "{retried:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lock_names_an_empty_file_its_create_left_with_one_remedy() {
+        let h1 = echo("h1").with_exclusive_write_left_empty(TARGET_LOCK_PATH);
+        let mut g = HostsGroup::new(vec![over(&h1)], false);
+
+        let reason = failed_lock(&mut g, "").await;
+
+        assert_eq!(h1.file_contents(TARGET_LOCK_PATH), Some(Vec::new()));
+        assert!(
+            reason.contains("; h1: lock file /var/lock/mtui.lock is invalid"),
+            "{reason}"
+        );
+        assert_eq!(reason.matches("unlock").count(), 1, "{reason}");
+    }
+
+    #[tokio::test]
+    async fn lock_says_once_that_a_lock_file_it_found_is_invalid() {
+        let h1 = echo("h1")
+            .with_file(TARGET_LOCK_PATH, Vec::new())
+            .with_mtime(TARGET_LOCK_PATH, 1);
+        let mut g = HostsGroup::new(vec![over(&h1)], false);
+
+        let reason = failed_lock(&mut g, "").await;
+
+        assert_eq!(reason.matches("is invalid").count(), 1, "{reason}");
+    }
+
+    /// A failed re-stamp leaves the line of an earlier `lock` as it was.
+    #[tokio::test]
+    async fn a_failed_lock_keeps_an_earlier_hold_of_its_own() {
+        for (earlier, wanted) in [("", ""), ("reserved", "other")] {
+            let h1 = echo("h1").with_overwrite_error(TARGET_LOCK_PATH);
+            let mut g = HostsGroup::new(vec![over(&h1)], false);
+            assert_eq!(g.lock(earlier, None).await["h1"], LockOutcome::Acquired);
+            let line = h1.file_contents(TARGET_LOCK_PATH);
+
+            assert_eq!(failed_lock(&mut g, wanted).await, OVERWRITE_FAILED);
+
+            assert!(line.is_some());
+            assert_eq!(h1.file_contents(TARGET_LOCK_PATH), line);
+            assert!(g.get("h1").unwrap().holds_operation_lock());
+        }
+    }
+
+    /// The line on the host differs from what the failed call would have written.
+    #[tokio::test]
+    async fn a_failed_lock_keeps_a_line_it_cannot_have_written() {
+        for (found, wanted) in [(":reserved", ""), ("", "reserved")] {
+            let h1 = echo("h1")
+                .with_file(TARGET_LOCK_PATH, own_line(found))
+                .with_exclusive_write_error(TARGET_LOCK_PATH);
+            let mut g = HostsGroup::new(vec![over(&h1)], false);
+
+            assert_eq!(failed_lock(&mut g, wanted).await, CREATE_FAILED);
+
+            assert_eq!(h1.file_contents(TARGET_LOCK_PATH), Some(own_line(found)));
+            assert!(!g.get("h1").unwrap().holds_operation_lock());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_lock_keeps_the_lock_of_a_sibling_template() {
+        let conn = echo("h1");
+        let holders = OpLockHolders::default();
+        let mut a = over(&conn);
+        a.set_op_lock_holders(holders.clone());
+        a.lock("").await.unwrap();
+        let line = conn.file_contents(TARGET_LOCK_PATH);
+        let mut b = over(&conn.clone().with_exclusive_write_error(TARGET_LOCK_PATH));
+        b.set_op_lock_holders(holders);
+        let mut g = HostsGroup::new(vec![b], false);
+
+        assert_eq!(failed_lock(&mut g, "").await, CREATE_FAILED);
+
+        assert!(line.is_some());
+        assert_eq!(conn.file_contents(TARGET_LOCK_PATH), line);
+    }
+
+    #[tokio::test]
+    async fn a_failed_reservation_is_released_when_its_lease_write_failed() {
+        let h1 = echo("h1")
+            .with_host_time(1_700_000_000)
+            .with_failing_touch()
+            .with_overwrite_error(TARGET_LOCK_PATH);
+        let mut target = over(&h1);
+        target.set_lease(crate::lease::LeaseKeeper::new(
+            "inst01",
+            &mtui_config::Config::default(),
+        ));
+        let mut g = HostsGroup::new(vec![target], false);
+
+        assert_eq!(failed_lock(&mut g, "reserved").await, OVERWRITE_FAILED);
+        assert!(h1.file_contents(TARGET_LOCK_PATH).is_none());
+    }
+
+    /// The file changes between the failed lease write and the release.
+    #[tokio::test]
+    async fn a_failed_lock_whose_file_changed_keeps_a_foreign_line_and_names_an_empty_one() {
+        const ALICE: &[u8] = b"1700000000:alice:4242:busy";
+        for (planted, clause) in [(ALICE, None), (&b""[..], Some("is invalid"))] {
+            let h1 = echo("h1")
+                .with_host_time(1_700_000_000)
+                .with_failing_touch()
+                .with_overwrite_error(TARGET_LOCK_PATH)
+                .with_plant_before(
+                    crate::connection::MockSftpOp::Open(TARGET_LOCK_PATH.into()),
+                    TARGET_LOCK_PATH,
+                    Some(planted.to_vec()),
+                    Some(1),
+                );
+            let mut target = over(&h1);
+            target.set_lease(crate::lease::LeaseKeeper::new(
+                "inst01",
+                &mtui_config::Config::default(),
+            ));
+            let mut g = HostsGroup::new(vec![target], false);
+
+            let reason = failed_lock(&mut g, "").await;
+
+            assert_eq!(h1.file_contents(TARGET_LOCK_PATH).as_deref(), Some(planted));
+            // Only a line proven foreign ends the hold on record.
+            assert_eq!(
+                g.get("h1").unwrap().holds_operation_lock(),
+                clause.is_some()
+            );
+            match clause {
+                None => assert_eq!(reason, OVERWRITE_FAILED),
+                Some(clause) => {
+                    assert!(reason.contains(clause), "{reason}");
+                    assert_eq!(reason.matches("unlock").count(), 1, "{reason}");
+                }
+            }
+        }
+    }
+
+    /// Whether the create landed is unknown, so nothing is claimed.
+    #[tokio::test]
+    async fn a_failed_lock_claims_nothing_where_the_link_is_gone() {
+        let h1 = echo("h1")
+            .with_exclusive_write_timeout(TARGET_LOCK_PATH)
+            .with_link_lost_on_open(TARGET_LOCK_PATH, 1);
+        let mut g = HostsGroup::new(vec![over(&h1)], false);
+
+        let reason = failed_lock(&mut g, "").await;
+
+        assert_eq!(reason, "sftp error on h1: session closed");
+        assert!(!g.get("h1").unwrap().holds_operation_lock());
     }
 
     #[tokio::test]
