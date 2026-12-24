@@ -274,9 +274,11 @@ A refused host has still been through the steps before the dry run:
 
 - `install`, `uninstall`: the operation lock was taken and is released; nothing
   else changed.
-- `prepare`: the update repository was added and refreshed, and stays.
-- `downgrade`: the update repository was removed and the repositories
-  refreshed; it is not added back.
+- `prepare`: the update repository was removed, or with `--update` added, and
+  stays so; the repositories were refreshed, or a warning says that the refresh
+  failed.
+- `downgrade`: the update repository was removed and is not added back; the
+  repositories were refreshed, or a warning says that the refresh failed.
 - `update`, first prepare: its repository step has run. The host is then left
   out of the update: it is not patched, its reason is reported once as
   `<host>: its prepare was refused: …` however the update ends, and the update

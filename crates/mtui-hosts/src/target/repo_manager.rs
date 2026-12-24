@@ -1669,7 +1669,7 @@ mod tests {
         // The `ar` succeeds but the trailing `ref` fails: a distinct variant
         // from a masked `ar` failure, since a consumer treats the two
         // differently (on a read-write host Refresh is a degradation, not an
-        // exclusion — see `update_flow::repo_add_failures`).
+        // exclusion — see `update_flow::repo_verdicts`).
         let sles = product("SLES", "15-SP5");
         let conn = MockConnection::new("host1.example.com").with_response(
             "zypper -n ref",
