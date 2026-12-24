@@ -464,6 +464,46 @@ fn build_scripts_watch_the_head_of_a_linked_worktree() {
     home.assert_a_commit_restamps(krate, "wt");
 }
 
+/// A git hook in a linked worktree, and a caller's own settings, export
+/// variables that point git at the caller's repository. Each fixture must keep to
+/// its own temporary one: a leak commits to the repository of whoever runs the
+/// tests.
+#[test]
+fn fixtures_ignore_the_git_environment_of_the_caller() {
+    let caller = FakeHome::new();
+    let git_dir = caller.root.join(".git");
+    let state = || {
+        (
+            git_out(&caller.root, &["for-each-ref"]),
+            git_out(&caller.root, &["worktree", "list", "--porcelain"]),
+            std::fs::read(git_dir.join("index")).expect("caller index"),
+        )
+    };
+    let before = state();
+    for fixture in [
+        "build_scripts_stamp_their_own_checkout",
+        "build_scripts_watch_the_head_of_a_linked_worktree",
+    ] {
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", fixture])
+            .env("GIT_DIR", &git_dir)
+            .env("GIT_WORK_TREE", &caller.root)
+            .env("GIT_INDEX_FILE", git_dir.join("index"))
+            .env("GIT_DEFAULT_REF_FORMAT", "reftable")
+            .output()
+            .expect("running the fixture");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            state() == before,
+            "{fixture} changed the caller's repository"
+        );
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{fixture}: {stdout}"
+        );
+    }
+}
+
 /// A git repository with one commit, standing in for a foreign dotfiles
 /// `$HOME` (or an own checkout when `new_at` puts the repo at the build root).
 struct FakeHome {
@@ -483,13 +523,19 @@ impl FakeHome {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path().to_owned();
         std::fs::create_dir_all(&root).expect("mkdir fake home");
-        // An older git knows neither the option nor another format.
         let option = format!("--ref-format={format}");
-        if format == "files" {
+        if !try_git(&root, &["init", "-q", "-b", "own", &option]) {
+            // An older git knows neither the option nor another format.
+            if format != "files" {
+                return None;
+            }
             git(&root, &["init", "-q", "-b", "own"]);
-        } else if !try_git(&root, &["init", "-q", "-b", "own", &option]) {
-            return None;
         }
+        // Or the commits below would land in the caller's repository.
+        assert!(
+            root.join(".git").is_dir(),
+            "git init left the fixture's folder"
+        );
         std::fs::write(root.join("marker"), "foreign dotfiles repo").expect("marker");
         git(&root, &["add", "marker"]);
         commit(&root, "foreign");
@@ -550,7 +596,7 @@ impl FakeHome {
     /// is, on top of its earlier build.
     fn rebuild_scratch(&self, krate: &str, ws: &str) -> String {
         let member = self.root.join(ws).join("crates").join("pkg");
-        let out = std::process::Command::new(env!("CARGO"))
+        let out = isolated(env!("CARGO"))
             .args(["build", "--offline"])
             .current_dir(&member)
             // Isolate the nested build from the outer cargo invocation
@@ -563,8 +609,6 @@ impl FakeHome {
             .env_remove("CARGO_BUILD_TARGET_DIR")
             .env("CARGO_NET_OFFLINE", "true")
             .env("CARGO_TARGET_DIR", member.join("target"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .output()
             .expect("nested cargo build");
         assert!(
@@ -693,12 +737,32 @@ fn commit(dir: &Path, message: &str) {
     );
 }
 
+/// `program` without the git configuration of the caller and without the
+/// variables that would point git at the caller's repository.
+fn isolated(program: &str) -> std::process::Command {
+    static REPOSITORY_VARS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", "--local-env-vars"])
+            .output()
+            .expect("running git");
+        assert!(out.status.success(), "git rev-parse --local-env-vars");
+        let names = String::from_utf8(out.stdout).expect("names are utf-8");
+        names.lines().map(str::to_owned).collect()
+    });
+    let mut command = std::process::Command::new(program);
+    for name in REPOSITORY_VARS.iter() {
+        command.env_remove(name);
+    }
+    command
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    command
+}
+
 fn try_git(dir: &Path, args: &[&str]) -> bool {
-    std::process::Command::new("git")
+    isolated("git")
         .args(args)
         .current_dir(dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .output()
         .expect("running git")
         .status
@@ -706,11 +770,9 @@ fn try_git(dir: &Path, args: &[&str]) -> bool {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let out = std::process::Command::new("git")
+    let out = isolated("git")
         .args(args)
         .current_dir(dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .output()
         .expect("running git");
     assert!(
@@ -721,11 +783,9 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 fn git_out(dir: &Path, args: &[&str]) -> String {
-    let out = std::process::Command::new("git")
+    let out = isolated("git")
         .args(args)
         .current_dir(dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .output()
         .expect("running git");
     assert!(out.status.success(), "git {args:?} failed");
