@@ -3611,6 +3611,8 @@ async fn update_run_phase(
     let dispatched: BTreeSet<String> = commands.keys().cloned().collect();
     let starts = targets.log_ends(&dispatched);
     let sent = epoch_secs();
+    // A forced abort drops this future at the await while the patch may finish.
+    let earlier = note_patch_sent(targets, &dispatched, id, packages);
     targets.run(Command::PerHost(commands)).await;
     note_inline_cleanup(targets, &dispatched);
 
@@ -3623,7 +3625,7 @@ async fn update_run_phase(
     });
     let failed_hosts: std::collections::HashSet<String> =
         failures.iter().filter_map(|e| e.host.clone()).collect();
-    note_applied(targets, &dispatched, &failures, id, packages);
+    note_applied(targets, earlier, &failures, id, packages);
     let ok_hosts: Vec<String> = targets
         .names()
         .into_iter()
@@ -3735,27 +3737,46 @@ async fn update_run_phase(
     result
 }
 
-/// Records the patch on each enabled host in `dispatched`: confirmed where it
-/// passed its check, partly where it failed it, and not at all where the
-/// patch probe failed, so nothing was patched.
-fn note_applied(
+/// Records the patch as partly applied on each enabled host in `dispatched`,
+/// before it is sent. Returns those hosts, each with the record it held
+/// before, for [`note_applied`].
+fn note_patch_sent(
     targets: &mut HostsGroup,
     dispatched: &BTreeSet<String>,
+    id: Option<&str>,
+    packages: &[String],
+) -> BTreeMap<String, Option<mtui_hosts::AppliedUpdate>> {
+    let mut earlier = BTreeMap::new();
+    for host in dispatched {
+        if is_enabled(targets, host)
+            && let Some(t) = targets.get_mut(host)
+        {
+            earlier.insert(host.clone(), t.leftovers().applied);
+            t.note_update_applied(id, packages, mtui_hosts::Applied::Partly);
+        }
+    }
+    earlier
+}
+
+/// Settles the record [`note_patch_sent`] made on each host in `earlier`:
+/// confirmed where the patch passed its check, partly where it failed it, and
+/// back to the earlier record where the patch probe failed, so nothing was
+/// patched.
+fn note_applied(
+    targets: &mut HostsGroup,
+    earlier: BTreeMap<String, Option<mtui_hosts::AppliedUpdate>>,
     failures: &[UpdateError],
     id: Option<&str>,
     packages: &[String],
 ) {
-    for host in dispatched {
-        let failure = failures.iter().find(|e| e.host.as_ref() == Some(host));
-        let applied = match failure {
-            Some(e) if e.probe_failed => continue,
-            Some(_) => mtui_hosts::Applied::Partly,
-            None => mtui_hosts::Applied::Confirmed,
+    for (host, earlier) in earlier {
+        let Some(t) = targets.get_mut(&host) else {
+            continue;
         };
-        if is_enabled(targets, host)
-            && let Some(t) = targets.get_mut(host)
-        {
-            t.note_update_applied(id, packages, applied);
+        match failures.iter().find(|e| e.host.as_ref() == Some(&host)) {
+            Some(e) if e.probe_failed => t.restore_update_applied(earlier),
+            Some(_) => {}
+            None => t.note_update_applied(id, packages, mtui_hosts::Applied::Confirmed),
         }
     }
 }
@@ -9166,6 +9187,94 @@ pub(crate) mod tests {
         assert_eq!(left("h1"), applied(id, &packages, Applied::Confirmed));
         assert_eq!(left("h2"), applied(id, &packages, Applied::Partly));
         assert_eq!(left("h3"), None);
+    }
+
+    /// A forced abort drops the future while the patch runs.
+    #[tokio::test(start_paused = true)]
+    async fn an_update_aborted_during_the_patch_is_recorded_as_partly_applied() {
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        let patch = zypper_patch_command(&packages);
+        let blocked = |name: &str| {
+            let conn = MockConnection::new(name)
+                .with_default(CommandLog::new("", "pkg-a = 1.0-1\n", "", 0, 0))
+                .with_blocking_command(patch.clone(), Arc::new(tokio::sync::Notify::new()));
+            sles15_on(name, conn)
+        };
+        let (t1, h1) = blocked("h1");
+        let (t2, h2) = blocked("h2");
+        let (mut off, h3) = blocked("h3");
+        off.set_state(TargetState::Disabled);
+        let mut group = HostsGroup::new(vec![t1, t2, off], false);
+        group.get_mut("h2").unwrap().note_update_applied(
+            Some("SUSE:Maintenance:42:7"),
+            &["pkg-z".to_owned()],
+            Applied::Confirmed,
+        );
+
+        let mut diagnostics = Vec::new();
+        let update = perform_update(
+            &mut group,
+            &report,
+            &packages,
+            "42",
+            "7",
+            Some("SUSE:Maintenance:42:7"),
+            UpdateOptions::default().noprepare().allow_removal(),
+            &mut diagnostics,
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(60), update)
+                .await
+                .is_err(),
+            "the patch must still run when the update is dropped"
+        );
+        for h in [&h1, &h2] {
+            assert_eq!(h.commands().last(), Some(&patch));
+        }
+        assert!(h3.commands().is_empty(), "{:?}", h3.commands());
+
+        let left = |h: &str| group.get(h).unwrap().leftovers().applied;
+        let id = "SUSE:Maintenance:42:7";
+        assert_eq!(left("h1"), applied(id, &packages, Applied::Partly));
+        let mut both = packages.clone();
+        both.push("pkg-z".to_owned());
+        assert_eq!(left("h2"), applied(id, &both, Applied::Confirmed));
+        assert_eq!(left("h3"), None);
+    }
+
+    #[tokio::test]
+    async fn a_probe_failure_leaves_an_earlier_applied_update_as_it_was() {
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        let id = "SUSE:Maintenance:42:7";
+        let earlier = [
+            (Some(id), Applied::Partly),
+            (Some("SUSE:Maintenance:1:1"), Applied::Confirmed),
+            (None, Applied::Confirmed),
+        ];
+        for (rrid, how) in earlier {
+            let (mut t, _, _) = sles_target_with_probe_failure("h1", &packages);
+            t.note_update_applied(rrid, &["pkg-z".to_owned()], how);
+            let before = t.leftovers().applied;
+            let mut group = HostsGroup::new(vec![t], false);
+
+            let err = perform_update(
+                &mut group,
+                &report,
+                &packages,
+                "42",
+                "7",
+                Some(id),
+                UpdateOptions::default().noprepare().allow_removal(),
+                &mut Vec::new(),
+            )
+            .await
+            .expect_err("the probe failed");
+
+            assert!(matches!(err, UpdateFailure::ProbeFailed(_)), "{err:?}");
+            assert_eq!(group.get("h1").unwrap().leftovers().applied, before);
+        }
     }
 
     /// A disabled host runs nothing, yet its exit-0 snapshot passes the check.

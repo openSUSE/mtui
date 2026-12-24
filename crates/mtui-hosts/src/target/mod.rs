@@ -1066,6 +1066,12 @@ impl Target {
         });
     }
 
+    /// Puts back the update record the host held before a patch that turned out
+    /// not to have run.
+    pub fn restore_update_applied(&mut self, earlier: Option<AppliedUpdate>) {
+        self.applied = earlier;
+    }
+
     /// Records that a downgrade completed on the host, rolling back the update
     /// and settling what its `prepare` installed.
     pub fn note_downgraded(&mut self) {

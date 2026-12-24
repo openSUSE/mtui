@@ -1646,6 +1646,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- An `update` aborted while its patch runs, by a `job_cancel` or a cancelled
+  call past its grace, a panic or a server shutdown, is now recorded as one
+  that may be partly applied, since the patch may finish on the host. `unload`
+  and `remove_host` now refuse on such a host and name the update; before,
+  nothing said that it may be on the host. The abort still leaves no `update`
+  row in the host's history, so a later session is warned only of what earlier
+  rows record, such as its `prepare` (#1279).
 - An `update`, `prepare`, `downgrade`, `install`, `uninstall`, `set_repo` or
   `remove_host` that is aborted mid-operation, by a `job_cancel` or a
   cancelled call past its grace, a panic or a server shutdown, no longer
