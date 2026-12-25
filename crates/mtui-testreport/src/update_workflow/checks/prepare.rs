@@ -145,8 +145,8 @@ pub(crate) fn skipped_repos<'a>(
 /// The line zypper ends its report of skipped repositories with, on stderr.
 const REPOS_SKIPPED: &str = "Some of the repositories have not been refreshed because of an error.";
 
-/// Whether a prepare that ended like this may have put packages on the host,
-/// whatever its verdict.
+/// Whether a prepare or an install that ended like this may have put packages
+/// on the host, whatever its verdict.
 ///
 /// An exit this does not know, `-1` included, may have. zypper's `2`-`7` end it
 /// before the commit, `1` is an internal error taken as the same, and `104`

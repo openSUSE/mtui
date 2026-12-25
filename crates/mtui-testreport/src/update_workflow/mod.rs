@@ -403,6 +403,21 @@ impl mtui_hosts::PlanProvider for WorkflowRegistry {
             None => Ok(()),
         })
     }
+
+    fn may_have_installed(
+        &self,
+        release: &str,
+        transactional: bool,
+        output: mtui_hosts::CheckArgs<'_>,
+    ) -> bool {
+        checks::prepare::may_have_installed(
+            release,
+            transactional,
+            output.exitcode,
+            output.stdout,
+            output.stderr,
+        )
+    }
 }
 
 #[cfg(test)]

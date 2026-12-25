@@ -1,6 +1,6 @@
 //! An `update` dropped while its patch runs, or a `prepare` while it installs,
 //! as a forced abort does, leaves a record that `unload` and `remove_host`
-//! refuse on.
+//! refuse on; one of an `install` they warn about.
 
 mod support;
 
@@ -83,6 +83,47 @@ async fn unload_and_remove_host_refuse_after_a_prepare_aborted_during_its_instal
         "update --allow-removal --allow-unassigned",
     ] {
         refused_after_an_abort(line, "zypper -n in -y -l  pkg-a", said).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unload_and_remove_host_name_an_install_that_was_aborted_or_failed_half_way() {
+    const INSTALL: &str = "zypper -n in -y -l pkg-x";
+    let answering = |exit| conn().with_response(INSTALL, CommandLog::new(INSTALL, "", "", exit, 0));
+    let blocked = || conn().with_blocking_command(INSTALL, Arc::new(tokio::sync::Notify::new()));
+    for teardown in [format!("unload {RRID}"), "remove_host -t h1".to_owned()] {
+        for (what, conn, named) in [
+            ("aborted", blocked(), true),
+            ("lost session", answering(-1), true),
+            ("failed commit", answering(8), true),
+            ("package not found", answering(104), false),
+        ] {
+            let buf = Buffer::default();
+            let mut session = session(&buf, conn.clone());
+            let registry = register_all();
+            let install = dispatch_line(
+                &registry,
+                &mut session,
+                "install pkg-x --allow-removal --allow-unassigned",
+            );
+            let ended = tokio::time::timeout(Duration::from_secs(60), install).await;
+            assert_eq!(ended.is_err(), what == "aborted", "{what}: {ended:?}");
+            assert!(conn.commands().contains(&INSTALL.to_owned()), "{what}");
+
+            let said = buf.contents().len();
+            dispatch_line(&registry, &mut session, &teardown)
+                .await
+                .expect("an install never blocks a teardown");
+            let said = buf.contents()[said..].to_owned();
+            assert_eq!(
+                said.contains(
+                    "warning: h1: `install` ran for pkg-x and no later `uninstall` removed it \
+                     (it may have been installed before)"
+                ),
+                named,
+                "{teardown}, {what}: {said}"
+            );
+        }
     }
 }
 

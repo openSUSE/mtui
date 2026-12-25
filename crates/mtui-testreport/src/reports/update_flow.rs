@@ -1029,11 +1029,7 @@ async fn perform_operation_with(
             completed: Vec::new(),
         })
         .collect();
-    let reboot_failed = {
-        let from = failures.len();
-        failures.extend(report.reboot_failures.into_iter().map(reboot_error));
-        from..failures.len()
-    };
+    failures.extend(report.reboot_failures.into_iter().map(reboot_error));
     failures.extend(removal_verdicts(report.dry_runs, packages, diagnostics));
     // A refusal collected before the cancel outranks it; neither claims a host.
     if report.cancelled {
@@ -1046,26 +1042,10 @@ async fn perform_operation_with(
     }
     // Every host was planned and nothing rolls back, so each one not failed is done.
     let completed = completed_hosts(targets, &targets.names(), &failures);
-    // An install may have landed where only the reboot then failed, so every
-    // failure but those rules its host out; an uninstall counts only where it completed.
-    let ruled_out: BTreeSet<&str> = failures
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !reboot_failed.contains(i))
-        .filter_map(|(_, e)| e.host.as_deref())
-        .collect();
-    let installed_on: Vec<String> = targets
-        .names()
-        .into_iter()
-        .filter(|h| is_enabled(targets, h) && !ruled_out.contains(h.as_str()))
-        .collect();
-    let install = matches!(op, Op::Install);
-    let hosts = if install { &installed_on } else { &completed };
-    for host in hosts {
-        if let Some(t) = targets.get_mut(host) {
-            if install {
-                t.note_installed(packages);
-            } else {
+    // `Operation::run` records an install itself, before it sends the command.
+    if matches!(op, Op::Uninstall) {
+        for host in &completed {
+            if let Some(t) = targets.get_mut(host) {
                 t.note_uninstalled(packages);
             }
         }
@@ -10287,6 +10267,190 @@ pub(crate) mod tests {
             .await
             .expect_err("non-zero exit surfaces as Err");
         assert!(group.get("h1").unwrap().leftovers().installed.is_empty());
+    }
+
+    /// Runs an install of `pkg-a` on one `product` host whose command ends in
+    /// `exit`, with `pkg-z` recorded before; the result and the record after.
+    async fn install_ending_in(
+        product: (&str, &str, bool),
+        exit: i16,
+        stdout: &str,
+        stderr: &str,
+    ) -> (Result<(), UpdateError>, Vec<String>) {
+        let (name, version, transactional) = product;
+        let conn = MockConnection::new("h1")
+            .with_default(CommandLog::new("", stdout, stderr, exit, 0))
+            .with_changing_boot_id();
+        let mut t = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+        t.set_system(
+            System::new(
+                SystemProduct::new(name, version, "x86_64"),
+                BTreeSet::new(),
+                transactional,
+            ),
+            transactional,
+        );
+        t.note_installed(&["pkg-z".to_owned()]);
+        let mut group = HostsGroup::new(vec![t], false);
+        let res = perform_install(&mut group, &["pkg-a".to_owned()], &mut Vec::new()).await;
+        (res, group.get("h1").unwrap().leftovers().installed)
+    }
+
+    #[tokio::test]
+    async fn a_failed_install_that_may_have_installed_is_recorded() {
+        for (product, exit, stderr) in [
+            (RW, -1, ""),
+            (RW, 8, "Error: scriptlet failed"),
+            (RW, 105, ""),
+            (RW, 0, "Error: scriptlet failed"),
+            (RO, -1, ""),
+            (YUM, -1, ""),
+            (YUM, 1, "Error: Transaction failed"),
+        ] {
+            let (res, installed) = install_ending_in(product, exit, "", stderr).await;
+            assert!(res.is_err(), "{product:?} exit {exit}");
+            assert_eq!(installed, ["pkg-a", "pkg-z"], "{product:?} exit {exit}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_install_that_installed_nothing_leaves_the_earlier_record() {
+        for (product, exit, stdout, stderr) in [
+            (RW, 4, "choose (c): c", ""),
+            (RW, 0, "choose (c): c", ""),
+            (RO, 0, "choose (c): c", ""),
+            (RW, 7, "", LOCKED),
+            (RW, 104, "", ""),
+            (RO, 1, "", ""),
+            (RO, 0, "", LOCKED),
+            (("SLES", "16.1", true), 0, "", LOCKED),
+            (YUM, 1, "", "Error: Unable to find a match: pkg-a"),
+        ] {
+            let (res, installed) = install_ending_in(product, exit, stdout, stderr).await;
+            assert!(res.is_err(), "{product:?} exit {exit}");
+            assert_eq!(installed, ["pkg-z"], "{product:?} exit {exit}");
+        }
+    }
+
+    /// Drops `operation` while a host's command or history write is blocked.
+    async fn abort(operation: impl Future<Output = Result<(), UpdateError>>) {
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(60), operation)
+                .await
+                .is_err(),
+            "the operation must still wait when it is dropped"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_install_aborted_during_its_command_is_recorded_where_it_was_sent() {
+        let probe = "zypper -x -n in --dry-run -y -l libfoo";
+        let install = "zypper -n in -y -l libfoo";
+        let packages = ["libfoo".to_owned()];
+        let host = |name: &str, removed: &[&str]| {
+            let conn = dry_run_conn(name, probe, &dry_run_removing(removed), "", 0)
+                .with_blocking_command(install, Arc::default());
+            sles15_on(name, conn)
+        };
+        let (mut sent, h1) = host("sent", &[]);
+        sent.note_installed(&["pkg-z".to_owned()]);
+        let (refused, h2) = host("refused", &["glibc"]);
+        let (mut off, _) = host("off", &[]);
+        off.set_state(TargetState::Disabled);
+        let mut group = HostsGroup::new(vec![sent, refused, off], false);
+
+        abort(super::perform_install(
+            &mut group,
+            &packages,
+            false,
+            &mut Vec::new(),
+        ))
+        .await;
+
+        assert_eq!(h1.commands().last().map(String::as_str), Some(install));
+        assert!(!ran(&h2, install), "{:?}", h2.commands());
+        let left = |h: &str| group.get(h).unwrap().leftovers();
+        assert_eq!(left("sent").installed, ["libfoo", "pkg-z"]);
+        assert!(left("sent").prepared.is_empty());
+        assert!(left("refused").installed.is_empty());
+        assert!(left("off").installed.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_install_aborted_in_its_dry_run_is_not_recorded() {
+        let probe = "zypper -x -n in --dry-run -y -l libfoo";
+        let conn = dry_run_conn("h1", probe, &dry_run_removing(&[]), "", 0)
+            .with_blocking_command(probe, Arc::default());
+        let (t, h1) = sles15_on("h1", conn);
+        let mut group = HostsGroup::new(vec![t], false);
+
+        abort(super::perform_install(
+            &mut group,
+            &["libfoo".to_owned()],
+            false,
+            &mut Vec::new(),
+        ))
+        .await;
+
+        assert_eq!(h1.commands().last().map(String::as_str), Some(probe));
+        assert!(group.get("h1").unwrap().leftovers().installed.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_install_aborted_in_its_history_write_is_judged_by_then() {
+        let blocked = |name: &str, exit: i16| {
+            let conn = MockConnection::new(name)
+                .with_default(CommandLog::new("", "", "", exit, 0))
+                .with_blocking_sftp_append(Arc::default());
+            sles15_on(name, conn)
+        };
+        let (t1, _h1) = blocked("h1", 0);
+        let (mut t2, h2) = blocked("h2", 104);
+        t2.note_installed(&["pkg-z".to_owned()]);
+        let mut group = HostsGroup::new(vec![t1, t2], false);
+
+        abort(perform_install(
+            &mut group,
+            &["pkg-a".to_owned()],
+            &mut Vec::new(),
+        ))
+        .await;
+
+        assert!(
+            h2.sftp_ops()
+                .contains(&MockSftpOp::Append(HISTORY_LOG.into())),
+            "{:?}",
+            h2.sftp_ops()
+        );
+        let left = |h: &str| group.get(h).unwrap().leftovers().installed;
+        assert_eq!(left("h1"), ["pkg-a"]);
+        assert_eq!(left("h2"), ["pkg-z"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_aborted_or_failed_uninstall_leaves_the_records_as_they_were() {
+        let packages = ["pkg-a".to_owned(), "pkg-b".to_owned()];
+        let uninstall = "zypper -n rm pkg-a pkg-b";
+        for failing in [false, true] {
+            let conn = MockConnection::new("h1").with_default(CommandLog::new("", "", "", 8, 0));
+            let conn = if failing {
+                conn
+            } else {
+                conn.with_blocking_command(uninstall, Arc::default())
+            };
+            let (mut t, h1) = sles15_on("h1", conn);
+            t.note_installed(&packages[..1]);
+            let mut group = HostsGroup::new(vec![t], false);
+            let mut diagnostics = Vec::new();
+            let run = perform_uninstall(&mut group, &packages, &mut diagnostics);
+            if failing {
+                run.await.expect_err("exit 8");
+            } else {
+                abort(run).await;
+            }
+            assert!(ran(&h1, uninstall), "{:?}", h1.commands());
+            assert_eq!(group.get("h1").unwrap().leftovers().installed, ["pkg-a"]);
+        }
     }
 
     #[tokio::test]

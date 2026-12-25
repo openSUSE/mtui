@@ -1867,6 +1867,46 @@ impl OperationGroup for HostsGroup {
         HostsGroup::update_lock(self, None).await
     }
 
+    fn note_install_sent(
+        &mut self,
+        hosts: &BTreeSet<String>,
+        packages: &[String],
+    ) -> BTreeMap<String, Vec<String>> {
+        let mut earlier = BTreeMap::new();
+        for target in self.data.values_mut().filter(|t| {
+            t.state() == mtui_types::enums::TargetState::Enabled && hosts.contains(t.hostname())
+        }) {
+            earlier.insert(target.hostname().to_owned(), target.leftovers().installed);
+            target.note_installed(packages);
+        }
+        earlier
+    }
+
+    fn settle_install(&mut self, earlier: BTreeMap<String, Vec<String>>) {
+        for (host, installed) in earlier {
+            let Some(target) = self.data.get_mut(&host) else {
+                continue;
+            };
+            let args = super::operation::CheckArgs {
+                hostname: &host,
+                stdout: target.lastout(),
+                stdin: target.lastin(),
+                stderr: target.lasterr(),
+                exitcode: target.lastexit().map_or(0, i32::from),
+            };
+            let nothing = self
+                .plan_provider
+                .as_ref()
+                .zip(target.workflow_key())
+                .is_some_and(|(provider, (release, transactional))| {
+                    !provider.may_have_installed(&release, transactional, args)
+                });
+            if nothing {
+                target.restore_installed(installed);
+            }
+        }
+    }
+
     async fn run(&mut self, commands: HostCommandMap) {
         let map: BTreeMap<String, String> = commands.into_iter().collect();
         HostsGroup::run(self, Command::PerHost(map)).await;

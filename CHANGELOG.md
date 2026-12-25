@@ -1731,6 +1731,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   before it or its `://`. The build-check log URL also keeps
   `https:attacker.example/x@good.example`, which holds no credentials, as it
   is; it was shown as `***@good.example` (#1239).
+- An `install` that is aborted while its command runs, by a `job_cancel` or a
+  cancelled call past its grace, a panic or a server shutdown, or that fails
+  but may have installed something (a lost session, a timeout, a failed
+  commit), now has its packages recorded, so `remove_host`, `unload` and the
+  other teardowns warn that `install` ran for them, as after a completed one.
+  Before, such a host was let go without a word. An `install` whose exit code
+  or output shows that it installed nothing, such as for a package not found,
+  is still not recorded (#1299).
 - `run` names each host whose operation lock did not release, after the
   command or when it gives up because another host could not be locked:
   ``the run operation lock did not release on <host>: <reason> (check with
