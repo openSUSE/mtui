@@ -1745,6 +1745,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `list_locks` and retry `unlock` once the host is reachable)``. The reply
   said nothing before, while the lock could keep other testers off the host.
   Whether `run` succeeds does not change (#1262).
+- `update`, `prepare`, `downgrade`, `install`, `uninstall` and `set_repo` say
+  the same about each host they leave with their operation lock, also when
+  they fail or are cancelled: `set_repo` on a line of its own, the others as
+  a degradation, which their `completed on` line counts. Where another host
+  could not be locked, the error still names it instead. Before, the reply
+  said so only where another host could not be locked, or for the repository
+  cleanup at the end of an `update`; everything else was only in the log. A
+  lock that a later step of the same `update` got off the host is not reported
+  as left behind, though the error of a step in between may still mention it.
+  Whether the command succeeds does not change (#1303).
 - A URL password is no longer kept in clear in the test report's build-check
   log URL, host command logs or the stored host log where a terminal escape
   sequence in its user name or password, or right after `scheme://`, holds a

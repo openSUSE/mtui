@@ -47,6 +47,9 @@ pub struct Diagnostic {
     /// did not happen or did not stick — rather than a recognised section of
     /// a check's output.
     pub degradation: bool,
+    /// The host whose operation lock this says did not release, so a later step
+    /// that settles it can take the statement back.
+    pub(crate) stranded_lock: Option<String>,
 }
 
 impl Diagnostic {
@@ -58,6 +61,7 @@ impl Diagnostic {
             text: text.into(),
             highlight_warning: true,
             degradation: false,
+            stranded_lock: None,
         }
     }
 
@@ -69,6 +73,7 @@ impl Diagnostic {
             text: text.into(),
             highlight_warning: false,
             degradation: false,
+            stranded_lock: None,
         }
     }
 
@@ -80,6 +85,15 @@ impl Diagnostic {
             text: text.into(),
             highlight_warning: false,
             degradation: true,
+            stranded_lock: None,
+        }
+    }
+
+    /// The degradation `text`, saying that `host`'s operation lock did not release.
+    pub(crate) fn stranded_lock(host: &str, text: String) -> Self {
+        Self {
+            stranded_lock: Some(host.to_owned()),
+            ..Self::degradation(text)
         }
     }
 }

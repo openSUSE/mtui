@@ -566,6 +566,13 @@ impl Target {
         self.lock.as_ref().is_some_and(TargetLock::holds_unmarked)
     }
 
+    /// Whether the unmarked operation lock this target took is still on the host as
+    /// far as it knows: not once it was released, or read as another owner's.
+    #[must_use]
+    pub fn left_operation_lock(&self) -> bool {
+        self.lock.as_ref().is_some_and(TargetLock::left_behind)
+    }
+
     /// Whether **this** target object took the operation lock, marked or not.
     ///
     /// Unlike [`holds_unmarked_operation_lock`](Self::holds_unmarked_operation_lock), a

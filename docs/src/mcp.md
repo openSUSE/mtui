@@ -1491,8 +1491,8 @@ and nothing is written there.
   succeeded, and which the reset put back (`<host>: refreshing repos failed:
   …; no downgrade was run: staged snapshot dropped`, or `…: nothing was
   staged`), a failed automatic
-  rollback, and a lock, removal or unlock failure in the post-update test-repo
-  cleanup — on
+  rollback, a lock or removal failure in the post-update test-repo cleanup, and
+  each host the run leaves with its operation lock — on
   both the success and the failure path. The server's tracing goes to its own
   stderr, not the tool result, so a `tracing::warn!` alone would never reach an
   MCP client.
@@ -1637,11 +1637,13 @@ and nothing is written there.
   whose operation lock did not release afterwards is named on a line of its own
   below it: ``the run operation lock did not release on h2: <reason> (check
   with `list_locks` and retry `unlock` once the host is reachable)``. That does
-  not fail `run` either. When `run` gives up because another host could not be
-  locked, the same line follows the `skipped` and `lock FAILED` lines. A lock
-  created on a host that then reports `lock FAILED` is released too, where
-  the host can still be read; if the release fails, the `lock FAILED` line
-  itself says so.
+  not fail `run` either. `set_repo` prints the same line below its per-host
+  lines, and `update`, `prepare`, `downgrade`, `install` and `uninstall` report
+  it as a degradation, on success, failure and cancel. When `run` gives up
+  because another host could not be locked, the same line follows the `skipped`
+  and `lock FAILED` lines. A lock created on a host that then reports `lock
+  FAILED` is released too, where the host can still be read; if the release
+  fails, the `lock FAILED` line itself says so.
 - The `run` tool's `command` is **argv tokens, not a shell line**: the tokens
   are re-quoted before dispatch, so `["cat /etc/os-release"]` reaches the host
   as one quoted word (exit 127) and `["zypper","lr","|","grep","x"]` passes a
