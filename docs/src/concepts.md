@@ -771,7 +771,12 @@ as it connects, for the life of the loaded report; the lock is released when
 the report is unloaded or the session quits, matching how every non-PI
 report's pool claims already behave. A host added later with `add_host`
 (including a pool-selected host, with no `-t`) is locked too, since the lock
-comment is seeded on load and every connect path applies it. Review actions
+comment is seeded on load and every connect path applies it. A drawn
+testplatform host that someone else has locked is skipped, as described under
+[pool selection](#reference-host-pool-selection). Any other host is attached
+even if someone else holds the lock, or mtui cannot write it, and
+`load_template` and `add_host` say so: `warning: <host>: attached without a
+confirmed testing lock (<why>)`. Review actions
 (`assign`/`unassign`/`approve`/`reject`) do not lock or unlock hosts
 themselves. A [`reboot`](cli.md#reboot) clears `/var/lock`, so the per-host
 testing lock is re-applied after the host comes back — through the same

@@ -1704,6 +1704,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   template or session of the same mtui process holds on a host they refuse for
   it. That happened where mtui did not recognise the holder, for example a host
   attached under two names (#1271).
+- `load_template` and `add_host` on a Product Increment now say when a host was
+  attached without a confirmed testing lock, because someone else holds it or
+  mtui could not write it: `warning: <host>: attached without a confirmed
+  testing lock (<why>)`. The host was reported as attached like any other, and
+  only the log hinted at it (#1310).
 - `run` and `lock` release the operation lock on a host they report as failed
   to lock, where the lock file had been created before a later step failed,
   such as the write that finishes its lease. The lock stayed on the host

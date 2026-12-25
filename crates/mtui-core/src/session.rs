@@ -437,6 +437,10 @@ pub(crate) struct Reseed {
     pub(crate) kept: Vec<String>,
 }
 
+/// An attached host: its target, its `(host, drift)` entry, and why its testing
+/// lock is not confirmed, if it is not.
+type Attached = (Target, (String, Option<Vec<String>>), Option<String>);
+
 /// Records a host's product drift on the report, or clears a stale entry.
 fn record_drift(
     base: &mut mtui_testreport::TestReportBase,
@@ -1819,9 +1823,10 @@ impl Session {
     /// target is stamped with `rrid` as its pool-claim owner.
     ///
     /// A freshly connected host is autolocked with the active report's
-    /// `lock_comment` when a PI assignment is in progress; one already locked by
-    /// another owner is left as-is ([`HostError::TargetLocked`] suppressed), and
-    /// a failed autolock never drops an otherwise-good host. It is also checked
+    /// `lock_comment` when a PI assignment is in progress. A pool draw already
+    /// locked by another owner was refused before that; any other host is attached
+    /// under such a lock, or when the autolock failed, and either prints one line.
+    /// It is also checked
     /// for product drift against its `refhosts.yml` row
     /// ([`verify_target_products`](Self::verify_target_products)); drift is
     /// recorded in `product_warnings` and never drops the host.
@@ -1908,10 +1913,10 @@ impl Session {
         targets.set_op_lock_holders(holders.clone());
         let base = self.metadata_mut().base_mut();
         let connected = Self::connect_bounded(connect_futs, bound, |result| {
-            result.map(|(target, drift_entry)| {
+            result.map(|(target, drift_entry, unlocked)| {
                 base.targets.add(target);
                 record_drift(base, &drift_entry);
-                drift_entry
+                (drift_entry, unlocked)
             })
         })
         .await;
@@ -1921,7 +1926,10 @@ impl Session {
             std::collections::HashMap::new();
         for result in connected {
             match result {
-                Ok(drift_entry) => drift.push(drift_entry),
+                Ok((drift_entry, unlocked)) => {
+                    self.show_missing_lock(&drift_entry.0, unlocked);
+                    drift.push(drift_entry);
+                }
                 Err((host, failure)) => {
                     failures.insert(host, failure);
                 }
@@ -2034,7 +2042,8 @@ impl Session {
 
     /// Takes the pool claim and/or operation lock on an already-connected
     /// `target`. Fails when a pool claim was required but lost the remote race,
-    /// meaning the caller should drop the host.
+    /// meaning the caller should drop the host. Returns why the operation lock is
+    /// missing, as [`autolock_target`](Self::autolock_target).
     ///
     /// The two branches are sequential, not exclusive: a non-empty `lock_comment`
     /// (a loaded Product Increment) takes the operation lock regardless of
@@ -2045,7 +2054,7 @@ impl Session {
         rrid: &str,
         lock_comment: &str,
         is_pool_claim: bool,
-    ) -> Result<(), HostFailure> {
+    ) -> Result<Option<String>, HostFailure> {
         if is_pool_claim {
             // Losing the remote race drops the host so a sibling can be tried
             // (`connect_pool_backups` releases the in-process claim).
@@ -2076,8 +2085,7 @@ impl Session {
                 }
             }
         }
-        Self::autolock_target(target, lock_comment).await;
-        Ok(())
+        Ok(Self::autolock_target(target, lock_comment).await)
     }
 
     /// Connects a single host, autolocks + package-seeds + drift-verifies it,
@@ -2109,7 +2117,7 @@ impl Session {
         cancel: &CancellationToken,
         kept: &UnattachedHosts,
         injected: Option<Box<dyn Connection>>,
-    ) -> Result<(Target, (String, Option<Vec<String>>)), (String, HostFailure)> {
+    ) -> Result<Attached, (String, HostFailure)> {
         // Test seam: a registered mock skips the SSH dial.
         let mut target = if let Some(conn) = injected {
             Target::with_connection_and_config(config, host.clone(), TargetState::Enabled, conn)
@@ -2148,26 +2156,29 @@ impl Session {
         if is_pool_claim || !lock_comment.is_empty() {
             attaching.arm();
         }
-        if let Err(mut failure) = Self::lock_connected_target(
+        let locked = Self::lock_connected_target(
             attaching.target(),
             &host,
             rrid,
             lock_comment,
             is_pool_claim,
         )
-        .await
-        {
-            if let HostFailure::ClaimFailed { left, .. } = &mut failure {
-                // It may have been written all the same.
-                let release = tokio::time::timeout(UNATTACHED_BUDGET, attaching.release());
-                if let Ok(true) = release.await {
-                    left.clear();
+        .await;
+        let unlocked = match locked {
+            Ok(unlocked) => unlocked,
+            Err(mut failure) => {
+                if let HostFailure::ClaimFailed { left, .. } = &mut failure {
+                    // It may have been written all the same.
+                    let release = tokio::time::timeout(UNATTACHED_BUDGET, attaching.release());
+                    if let Ok(true) = release.await {
+                        left.clear();
+                    }
+                } else if !took_over {
+                    attaching.disarm();
                 }
-            } else if !took_over {
-                attaching.disarm();
+                return Err((host, failure));
             }
-            return Err((host, failure));
-        }
+        };
         let target = attaching.target();
         let read = async {
             target.record_package_baseline().await;
@@ -2185,7 +2196,7 @@ impl Session {
         }
         let target = attaching.attached();
         let drift = Self::verify_target_products(store, &target);
-        Ok((target, (host, drift)))
+        Ok((target, (host, drift), unlocked))
     }
 
     /// The part of [`connect_one`](Self::connect_one) that writes nothing on the
@@ -2461,7 +2472,8 @@ impl Session {
             )
             .await
             {
-                Ok((target, drift_entry)) => {
+                Ok((target, drift_entry, unlocked)) => {
+                    self.show_missing_lock(&chosen, unlocked);
                     self.metadata_mut()
                         .base_mut()
                         .pool_slots
@@ -2574,22 +2586,51 @@ impl Session {
 
     /// Autolocks a freshly connected `target` with the PI `lock_comment`.
     ///
-    /// A no-op when `lock_comment` is empty. A host already locked by another
-    /// owner is left as-is ([`HostError::TargetLocked`] suppressed); any other
-    /// lock error is logged but never propagated, so a failed autolock never
-    /// drops an otherwise-good host.
-    async fn autolock_target(target: &mut Target, lock_comment: &str) {
+    /// A no-op when `lock_comment` is empty. A failed autolock never drops an
+    /// otherwise-good host, so it is no error: returns why the lock is not
+    /// confirmed, the holder when another owner has it.
+    async fn autolock_target(target: &mut Target, lock_comment: &str) -> Option<String> {
         if lock_comment.is_empty() {
-            return;
+            return None;
         }
-        match target.lock(lock_comment).await {
-            Ok(()) => {}
-            Err(HostError::TargetLocked(msg)) => {
-                tracing::debug!(host = %target.hostname(), %msg, "autolock: host locked by another owner, leaving as-is");
+        let e = target.lock(lock_comment).await.err()?;
+        // The caller prints the reason once the batch is done.
+        if let HostError::TargetLocked(msg) = &e {
+            tracing::debug!(host = %target.hostname(), %msg, "autolock: host locked by another owner, leaving as-is");
+        } else {
+            warn!(host = %target.hostname(), error = %e, "autolock failed, host still added");
+        }
+        if target.holds_operation_lock() {
+            return None;
+        }
+        // Their texts end in how to remove the file, which is not for this line.
+        Some(match e {
+            HostError::TargetLocked(_) => target.refused_lock_holder(),
+            HostError::InvalidLockFile { path, .. } => {
+                format!("lock file {path} is empty or unparseable")
             }
-            Err(e) => {
-                warn!(host = %target.hostname(), error = %e, "autolock failed, host still added");
+            HostError::CreatedNotWritten {
+                host, path, reason, ..
+            } => HostError::CreatedNotWritten {
+                host,
+                path,
+                reason,
+                left: String::new(),
             }
+            .to_string(),
+            e => e.to_string(),
+        })
+    }
+
+    /// Prints that `host` was attached without a confirmed testing lock, when
+    /// `why` says so.
+    fn show_missing_lock(&mut self, host: &str, why: Option<String>) {
+        if let Some(why) = why {
+            let why = one_line(&why, Some(MESSAGE_LIMIT));
+            let line =
+                format!("warning: {host}: attached without a confirmed testing lock ({why})");
+            self.display
+                .println(&self.display.yellow(&one_line(&line, None)));
         }
     }
 
@@ -4614,7 +4655,7 @@ mod tests {
             true, // is_pool_claim
         )
         .await;
-        assert_eq!(ok, Ok(()), "a free host must be claimable");
+        assert_eq!(ok, Ok(None), "a free host must be claimable");
         assert!(
             t.is_locked().await.expect("is_locked"),
             "a pool-claimed host must also hold the PI operation lock"
@@ -7595,7 +7636,259 @@ mod tests {
         s.autoconnect_active("SUSE:Maintenance:1:1").await;
 
         assert_eq!(s.targets().names(), vec![host.to_owned()]);
-        assert!(buf.contents().is_empty(), "{:?}", buf.contents());
+        let out = buf.contents();
+        assert!(!out.contains("skipped"), "{out:?}");
+        let (lead, rest) = no_testing_lock(host, "held by otheruser since ");
+        assert!(out.starts_with(&lead) && out.ends_with(&rest), "{out:?}");
+        assert_eq!(out.lines().count(), 1, "{out:?}");
+    }
+
+    /// The start and the end of the line for `host` attached without a confirmed
+    /// testing lock because `why`.
+    fn no_testing_lock(host: &str, why: &str) -> (String, String) {
+        (
+            format!("warning: {host}: attached without a confirmed testing lock ({why}"),
+            ")\n".to_owned(),
+        )
+    }
+
+    /// Attaches `conn` as a named host of a Product Increment and returns what
+    /// `add_host -t` prints.
+    async fn add_named_output(host: &str, conn: MockConnection, comment: &str) -> String {
+        use crate::Command;
+        use crate::commands::testkit::matches;
+
+        let (_refhosts_dir, config) = config_with_path_refhosts();
+        let (mut s, buf) = locking_session(config, &[], &[]);
+        s.hold_assumed = true;
+        s.metadata_mut().base_mut().lock_comment = comment.to_owned();
+        s.inject_mock_connection(host, conn);
+        let args = matches(&crate::commands::AddHost, &["-t", host]);
+        crate::commands::AddHost
+            .call(&mut s, &args)
+            .await
+            .expect("attached all the same");
+        assert_eq!(s.targets().names(), [host]);
+        buf.contents()
+    }
+
+    #[tokio::test]
+    async fn add_host_names_who_holds_the_testing_lock_it_did_not_get() {
+        let host = "named-held.invalid";
+        let me = Config::default().session_user;
+        for (user, held) in [
+            ("otheruser", "held by otheruser since ".to_owned()),
+            (me.as_str(), format!("held by {me} (you) since ")),
+        ] {
+            let conn = locked_host(host, op_lock_line(user, 99, 60));
+
+            let out = add_named_output(host, conn, "mtui pi").await;
+
+            let (lead, rest) = no_testing_lock(host, &held);
+            let rest = format!("{rest}added {host}\n");
+            assert!(out.starts_with(&lead) && out.ends_with(&rest), "{out:?}");
+            assert_eq!(out.lines().count(), 2, "{out:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn add_host_says_why_the_testing_lock_could_not_be_written() {
+        let host = "named-unwritable.invalid";
+        let path = mtui_hosts::TARGET_LOCK_PATH;
+        // Past the time an unreadable file is given to settle, and not stale yet.
+        let minute_ago = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            - 60;
+        let garbage = locked_host(host, b"garbage".to_vec()).with_mtime(path, minute_ago);
+        for (conn, why) in [
+            (
+                free_host(host).with_exclusive_write_error(path),
+                format!("sftp error on {host}: scripted exclusive-create failure: {path}"),
+            ),
+            (
+                free_host(host)
+                    .with_exclusive_write_left_empty(path)
+                    .failing_sftp_remove()
+                    .with_mtime(path, minute_ago),
+                format!("sftp error on {host}: writing {path} failed: scripted write failure"),
+            ),
+            (garbage, format!("lock file {path} is empty or unparseable")),
+        ] {
+            let out = add_named_output(host, conn, "mtui pi").await;
+
+            let (lead, rest) = no_testing_lock(host, &why);
+            assert_eq!(out, format!("{lead}{rest}added {host}\n"));
+        }
+    }
+
+    /// The reason is cut, not the line: its end is still there.
+    #[tokio::test]
+    async fn add_host_cuts_a_long_reason_for_a_missing_testing_lock() {
+        let host = "named-wordy.invalid";
+        let path = mtui_hosts::TARGET_LOCK_PATH;
+        let conn = free_host(host).with_exclusive_write_error_text(path, "x".repeat(100_000));
+
+        let out = add_named_output(host, conn, "mtui pi").await;
+
+        let why = format!("sftp error on {host}: {}", "x".repeat(MESSAGE_LIMIT));
+        let why = format!("{}…[truncated]", &why[..MESSAGE_LIMIT]);
+        let (lead, rest) = no_testing_lock(host, &why);
+        assert_eq!(out, format!("{lead}{rest}added {host}\n"));
+    }
+
+    /// Our line is on the host, but neither its write nor the read that would
+    /// settle it was answered: the lock is not missing, only unconfirmed.
+    #[tokio::test]
+    async fn add_host_calls_a_testing_lock_it_could_not_read_back_unconfirmed() {
+        let host = "named-landed.invalid";
+        let path = mtui_hosts::TARGET_LOCK_PATH;
+        let conn = free_host(host)
+            .with_exclusive_write_timeout(path)
+            // The connect-time check reads the file first.
+            .with_nth_open_timeout(path, 2);
+
+        let out = add_named_output(host, conn.clone(), "mtui pi").await;
+
+        let line = conn.file_contents(path).expect("fixture: nothing landed");
+        assert!(line.ends_with(b":mtui pi"), "fixture: not our line");
+        let why = HostError::SftpTimeout {
+            host: host.to_owned(),
+            path: path.to_owned(),
+        };
+        let (lead, rest) = no_testing_lock(host, &why.to_string());
+        assert_eq!(out, format!("{lead}{rest}added {host}\n"));
+    }
+
+    /// An aborted batch prints nothing, so a failed write must reach the log at
+    /// its default level; someone else's lock is no failure.
+    #[tokio::test]
+    async fn a_testing_lock_that_failed_is_logged_as_a_warning() {
+        use crate::commands::testkit::log_capture;
+        use tracing::Level;
+
+        let path = mtui_hosts::TARGET_LOCK_PATH;
+        for (conn, level) in [
+            (
+                free_host("h1").with_exclusive_write_error(path),
+                Level::WARN,
+            ),
+            (
+                locked_host("h1", op_lock_line("otheruser", 99, 60)),
+                Level::DEBUG,
+            ),
+        ] {
+            let mut t = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+            log_capture::start();
+
+            let missing = Session::autolock_target(&mut t, "mtui pi").await;
+
+            assert!(missing.is_some(), "fixture: locked");
+            let levels: Vec<Level> = log_capture::take()
+                .into_iter()
+                .filter(|e| e.message.as_deref().is_some_and(|m| m.contains("autolock")))
+                .map(|e| e.level)
+                .collect();
+            assert_eq!(levels, [level]);
+        }
+    }
+
+    /// Only a Product Increment takes a testing lock, and one that was taken
+    /// needs no line.
+    #[tokio::test]
+    async fn add_host_is_silent_about_a_testing_lock_it_took_or_does_not_need() {
+        let host = "named-quiet.invalid";
+        let held = locked_host(host, op_lock_line("otheruser", 99, 60));
+        for (conn, comment) in [(free_host(host), "mtui pi"), (held, "")] {
+            let out = add_named_output(host, conn, comment).await;
+            assert_eq!(out, format!("added {host}\n"), "{comment:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_testing_lock_another_session_holds_is_named_by_its_update() {
+        let (_refhosts_dir, config) = config_with_path_refhosts();
+        let host = "held-by-sibling.invalid";
+        let conn = free_host(host);
+        let (mut s, buf) = locking_session(config, &[], &[]);
+        s.inject_mock_connection(host, conn.clone());
+        let mut other = Target::with_connection(host, TargetState::Enabled, Box::new(conn));
+        other.set_op_lock_holders(s.op_lock_holders.clone());
+        other.set_rrid("SUSE:PI:1:1");
+        other.lock("testing of SUSE:PI:1:1").await.expect("free");
+
+        s.add_named_hosts(vec![host.to_owned()]).await;
+
+        let held = "held by this mtui process (SUSE:PI:1:1), another template or session";
+        let (lead, rest) = no_testing_lock(host, held);
+        assert_eq!(buf.contents(), format!("{lead}{rest}"));
+    }
+
+    /// Both a drawn host and its backup sibling, whose slot the refused primary
+    /// leaves.
+    #[tokio::test]
+    async fn a_pool_host_attached_without_its_testing_lock_is_named() {
+        use crate::commands::testkit::product_host;
+
+        let path = mtui_hosts::TARGET_LOCK_PATH;
+        let (ro, host) = ("ro-primary-o9.invalid", "unwritable-o9.invalid");
+        let unwritable = || free_host(host).with_exclusive_write_error(path);
+        for primary in [host, ro] {
+            let (_dir, mut s, arbiter, owner, rrid) = pool_session(1, 0);
+            let buf = crate::commands::testkit::Buffer::new();
+            s.display = crate::display::CommandPromptDisplay::with_sink(
+                Box::new(buf.clone()),
+                crate::display::ColorMode::Never,
+            );
+            s.metadata_mut().base_mut().lock_comment = "mtui pi".to_owned();
+            s.inject_mock_connection(host, unwritable());
+            s.inject_mock_connection(ro, product_host(ro, "SLES", "15", "6", true));
+            let slot = [primary.to_owned(), host.to_owned()];
+            let slot = if primary == host { &slot[..1] } else { &slot };
+            wire_pool(&mut s, arbiter, &owner, &[("slot", slot)], &[primary]);
+            let primaries = std::collections::HashSet::from([primary.to_owned()]);
+
+            s.connect_and_add_hosts(vec![primary.to_owned()], rrid, &primaries)
+                .await;
+
+            assert_eq!(s.targets().names(), [host], "{primary}");
+            let (lead, _) = no_testing_lock(host, "sftp error on ");
+            let out = buf.contents();
+            assert_eq!(out.matches(&lead).count(), 1, "{primary}: {out:?}");
+        }
+    }
+
+    /// A reason read from a host cannot forge a second line.
+    #[test]
+    fn a_missing_testing_lock_is_named_on_one_line() {
+        let (_refhosts_dir, config) = config_with_path_refhosts();
+        let (mut s, buf) = locking_session(config, &[], &[]);
+
+        s.show_missing_lock("h1\nh9", Some("denied\nh2: ok\u{1b}[2J".to_owned()));
+
+        let (lead, rest) = no_testing_lock("h1 h9", "denied h2: ok");
+        assert_eq!(buf.contents(), format!("{lead}{rest}"));
+    }
+
+    /// The lock is on the host and on record: only its lease could not be set up.
+    #[tokio::test]
+    async fn a_testing_lock_held_despite_an_error_is_not_called_missing() {
+        let path = mtui_hosts::TARGET_LOCK_PATH;
+        let conn = MockConnection::new("h1")
+            .with_host_time(1_700_000_000)
+            .with_failing_touch()
+            .with_overwrite_error(path);
+        let mut t = Target::with_connection("h1", TargetState::Enabled, Box::new(conn.clone()));
+        t.set_lease(mtui_hosts::target::lease::LeaseKeeper::new(
+            "inst1",
+            &Config::default(),
+        ));
+
+        let missing = Session::autolock_target(&mut t, "mtui pi").await;
+
+        assert!(t.holds_operation_lock(), "fixture: not held");
+        assert_eq!(missing, None);
     }
 
     /// A host the template names stays named when its testplatform draw also
