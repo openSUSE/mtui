@@ -247,6 +247,43 @@ async fn reapply_operation_hold(
     }
 }
 
+/// Re-takes the pool claim a reboot wiped. A refused claim is a proven loss, a
+/// failed one an unproven one.
+async fn reapply_pool_hold(t: &mut Target, lost: &std::sync::Mutex<Vec<LostHold>>, comment: &str) {
+    match t.pool_claim(comment).await {
+        Ok(true) => {}
+        Ok(false) => {
+            let owner = t.loaded_owner(LockKind::Pool);
+            record_hold_loss(
+                t,
+                lost,
+                LostHoldKind::PoolClaim,
+                comment.to_owned(),
+                if owner.by.is_empty() {
+                    "pool claim held by another template".to_owned()
+                } else {
+                    format!(
+                        "pool claim held by {} since {}",
+                        shown_lock_user(&owner.by),
+                        owner.since
+                    )
+                },
+                LostHoldProof::Proven,
+            );
+        }
+        Err(e) => {
+            record_hold_loss(
+                t,
+                lost,
+                LostHoldKind::PoolClaim,
+                comment.to_owned(),
+                format!("{e}; the host may be unlocked"),
+                LostHoldProof::Unproven,
+            );
+        }
+    }
+}
+
 /// What a reboot fan-out took with it: the per-host outcomes plus the holds
 /// the reboot wiped that could not be re-taken.
 #[derive(Debug, Default)]
@@ -1432,38 +1469,7 @@ impl HostsGroup {
                     reapply_operation_hold(t, lost, comment).await;
                 }
                 if let Some(comment) = pool {
-                    match t.pool_claim(comment).await {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            let owner = t.loaded_owner(LockKind::Pool);
-                            record_hold_loss(
-                                t,
-                                lost,
-                                LostHoldKind::PoolClaim,
-                                comment.clone(),
-                                if owner.by.is_empty() {
-                                    "pool claim held by another template".to_owned()
-                                } else {
-                                    format!(
-                                        "pool claim held by {} since {}",
-                                        shown_lock_user(&owner.by),
-                                        owner.since
-                                    )
-                                },
-                                LostHoldProof::Proven,
-                            );
-                        }
-                        Err(e) => {
-                            record_hold_loss(
-                                t,
-                                lost,
-                                LostHoldKind::PoolClaim,
-                                comment.clone(),
-                                format!("{e}; the host may be unlocked"),
-                                LostHoldProof::Unproven,
-                            );
-                        }
-                    }
+                    reapply_pool_hold(t, lost, comment).await;
                 }
             })
         })
