@@ -147,7 +147,7 @@ pub struct LockRow {
     pub comment: String,
     /// The label of the sibling [`TargetLock`] in this process that holds the
     /// lock, when it is one (see [`OpLockHolders`]). Always `None` for a pool
-    /// claim.
+    /// claim read from the host.
     pub sibling: Option<String>,
     /// The lock file exists but is empty or unparseable. It is not free:
     /// `is_locked` is set too, and no owner fields are filled.

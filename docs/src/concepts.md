@@ -158,8 +158,10 @@ command out across all of them.
 - Hosts named explicitly (`add_host -t`) take the same in-process claim and,
   once connected, the remote pool claim, so a later pool selection treats
   them as taken. A named host claimed by another template is refused with
-  the holder's RRID instead of being attached silently. A fresh remote claim
-  blocks `-t` with no override on that template: have the holding template
+  the holder's RRID instead of being attached silently, and `in this mtui
+  process` where the holder is a template of the same process (`another
+  session's <RRID>` where it belongs to another session). A fresh remote
+  claim blocks `-t` with no override on that template: have the holding template
   run `unlock --pool --force -t <host>`, or wait for the stale reap
   (`[lock] pool_stale_age`); a force flag for `-t` itself does not exist yet.
   That unlock helps only another mtui process: within one process, the sessions
@@ -744,6 +746,18 @@ adds a `pool` key (the RRID the claim names, or `null` when unclaimed),
 `lock_holder` (`user`, `since`, `comment`) and `pool_holder` (`user`,
 `since`); each holder is `null` when nothing is held or the lock file is
 invalid. `pool` and `locked+pool` are table-only labels.
+
+A host that a template of this mtui process holds without a claim on the host
+itself, for example after `unlock --pool`, is refused by any other template's
+`add_host` and so counts as pool-claimed here too: the table reads `pool <RRID>
+held by this mtui process`, or `pool another session's <RRID> held by this mtui
+process` when the template is in another session, which can have loaded the same
+update. In `--json` `pool` is that RRID and `pool_holder` has `this_process` and
+`mine` set and `since` as `unknown`, whichever session holds the host.
+`remove_host` or `unload` in that template frees it. The template you call from
+is no exception: a host it holds shows as taken with and without its claim file,
+in the listing and in `--summary`, although that template has it attached and
+can go on using it.
 
 `user`, `comment` and `pool` are text for display, in `--json` too: terminal
 escapes and invisible characters are dropped, `user` is cut at 80 characters

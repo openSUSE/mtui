@@ -15,7 +15,7 @@ use clap::{Arg, ArgAction, ArgMatches};
 use mtui_datasources::Refhosts;
 use mtui_datasources::refhost::{Attributes, Slot};
 use mtui_hosts::target::LockRow;
-use mtui_hosts::{Target, shown_lock_comment, shown_lock_user};
+use mtui_hosts::{HostArbiter, Owner, Target, shown_lock_comment, shown_lock_user};
 use mtui_types::Host;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
@@ -26,7 +26,9 @@ use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
 
 use super::row_budget::{add_window_args, crush, json_envelope, probe_meta, probe_notice, window};
-use super::support::{Connector, ProbeConfig, resolve_inventory, ssh_target};
+use super::support::{
+    Connector, ProbeConfig, arbiter_of, holder_name, resolve_inventory, ssh_target,
+};
 
 /// Narrowing flags named in the row-budget notice.
 const REFHOSTS_HINT: &str = "--limit/--offset/--name/--arch/--product/--version/--addon";
@@ -232,7 +234,10 @@ fn holder_label(r: &Record) -> String {
     if let Some(claim) = &r.pool_holder {
         let comment = shown_lock_comment(&claim.comment);
         let user = shown_lock_user(&claim.locked_by);
-        parts.push(if claim.invalid {
+        parts.push(if let Some(label) = &claim.sibling {
+            let here = mtui_hosts::sibling_holder_name(label);
+            format!("pool {comment} held by {here}")
+        } else if claim.invalid {
             "invalid pool claim file".to_owned()
         } else if comment.is_empty() {
             format!("pool since {} by {}{}", claim.time, user, lease(claim))
@@ -638,6 +643,9 @@ struct Survey<'a> {
     filters: &'a Filters<'a>,
     connect: Connector,
     cancel: CancellationToken,
+    arbiter: &'a HostArbiter,
+    /// This session, naming no update: only the session id is compared.
+    caller: Owner,
 }
 
 /// The windowed rows of a `--summary` run, before the row budget.
@@ -663,6 +671,15 @@ async fn summary_rows(survey: &Survey<'_>) -> SummaryRows {
     if survey.args.get_flag("free") && !rows.is_empty() {
         let config = ProbeConfig::new(survey.config);
         cutoff = probe_slots(&config, &mut rows, survey.connect, &survey.cancel).await;
+        for row in &mut rows {
+            apply_process_claims(
+                &mut row.hosts,
+                survey.arbiter,
+                None,
+                Some(&survey.caller),
+                &survey.config.session_user,
+            );
+        }
     }
     SummaryRows {
         rows,
@@ -782,6 +799,8 @@ async fn list(session: &mut Session, survey: &Survey<'_>) -> Option<Cutoff> {
     if free && !windowed.is_empty() {
         let config = ProbeConfig::new(survey.config);
         cutoff = probe_locks(&config, &mut windowed, survey.connect, &survey.cancel).await;
+        let caller = Some(&survey.caller);
+        apply_process_claims(&mut windowed, survey.arbiter, None, caller, user);
     }
     let probed_len = windowed.len();
     if mine {
@@ -1050,6 +1069,8 @@ impl ListRefhosts {
             filters: &filters,
             connect,
             cancel: session.cancel_token(),
+            arbiter: arbiter_of(session),
+            caller: (session.templates.id().to_owned(), String::new()),
         };
         let cutoff = if args.get_flag("summary") {
             summarize(session, &survey).await
@@ -1217,6 +1238,38 @@ pub(super) async fn probe_locks(
         unresolved,
         probed: records.len(),
     })
+}
+
+/// Adds the claims that exist only in this process: a template keeps the hosts
+/// it took until `remove_host` or `unload`, also without a claim file on them,
+/// and `add_host` refuses them to any other. A claim of `own` is left out;
+/// the table names the others as `caller` reads them. `user` is the session user.
+pub(super) fn apply_process_claims(
+    records: &mut [Record],
+    arbiter: &HostArbiter,
+    own: Option<&Owner>,
+    caller: Option<&Owner>,
+    user: &str,
+) {
+    for r in records {
+        if !matches!(r.state(), HostState::Free | HostState::Locked) {
+            continue;
+        }
+        let holder = arbiter.owner_of(&r.name).filter(|o| Some(o) != own);
+        let Some(holder) = holder else {
+            continue;
+        };
+        r.pool = Some(holder.1.clone());
+        r.pool_holder = Some(LockRow {
+            is_locked: true,
+            locked_by: user.to_owned(),
+            time: "unknown".to_owned(),
+            comment: holder_name(caller, holder),
+            sibling: Some(String::new()),
+            this_process: true,
+            ..LockRow::default()
+        });
+    }
 }
 
 /// Records a [`probe_state`] result on its row; the pool RRID is the claim's
@@ -2804,6 +2857,8 @@ default:
             filters: &filters,
             connect: mock_target,
             cancel: CancellationToken::new(),
+            arbiter: &HostArbiter::new(),
+            caller: Owner::default(),
         };
         let _ = summarize(&mut session, &survey).await;
         buf.contents()
@@ -2818,6 +2873,227 @@ default:
         ])
     }
 
+    /// Holds `hosts` in the process-global arbiter for [`HERE`] until dropped.
+    struct HeldHere(mtui_hosts::Owner);
+
+    const HERE: &str = "SUSE:Maintenance:2:2";
+    /// The id of a session that is not the caller's.
+    const ELSEWHERE: &str = "0123-elsewhere";
+
+    impl HeldHere {
+        fn new(owner: mtui_hosts::Owner, hosts: &[&str]) -> Self {
+            for host in hosts {
+                assert!(mtui_hosts::get_arbiter().try_acquire(host, &owner));
+            }
+            Self(owner)
+        }
+    }
+
+    impl Drop for HeldHere {
+        fn drop(&mut self) {
+            mtui_hosts::get_arbiter().release_owner(&self.0);
+        }
+    }
+
+    const HELD_YAML: &str = "\
+default:
+  - {name: here-free, arch: x86_64, product: {name: sles, version: {major: 15, minor: 6}}}
+  - {name: here-locked, arch: x86_64, product: {name: sles, version: {major: 15, minor: 6}}}
+  - {name: here-claimed, arch: x86_64, product: {name: sles, version: {major: 15, minor: 6}}}
+  - {name: away-down, arch: x86_64, product: {name: sles, version: {major: 15, minor: 6}}}
+";
+
+    /// `list_refhosts` with `argv` over [`HELD_YAML`]'s mock hosts, all of them
+    /// held by another template of this process.
+    async fn held_here_output(argv: &[&str]) -> String {
+        use crate::commands::testkit::matches;
+        let _held = HeldHere::new(
+            (ELSEWHERE.to_owned(), HERE.to_owned()),
+            &["here-free", "here-locked", "here-claimed", "away-down"],
+        );
+        let (mut session, buf, _dir) = session_with_refhosts_file(HELD_YAML);
+        session.config.session_user = "testuser".to_owned();
+        ListRefhosts
+            .call_with(&mut session, &matches(&ListRefhosts, argv), mock_target)
+            .await
+            .unwrap();
+        buf.contents()
+    }
+
+    /// `add_host` refuses such a host, whatever the lock files on it say.
+    #[tokio::test]
+    #[serial_test::serial(global_arbiter)]
+    async fn free_shows_a_host_held_in_this_process_as_pool_claimed() {
+        let json: Value =
+            serde_json::from_str(&held_here_output(&["--free", "--json"]).await).unwrap();
+        let state = |name: &str| {
+            let rows = json.as_array().unwrap();
+            let row = rows.iter().find(|r| r["name"] == name).unwrap();
+            (
+                row["lock"].clone(),
+                row["pool"].clone(),
+                row["pool_holder"].clone(),
+            )
+        };
+        let here = json!({"user": "testuser", "since": "unknown", "lease": null,
+                          "renewed_secs_ago": null, "instance": null, "mine": true,
+                          "this_process": true});
+        assert_eq!(
+            state("here-free"),
+            (json!("free"), json!(HERE), here.clone())
+        );
+        assert_eq!(state("here-locked"), (json!("locked"), json!(HERE), here));
+        // The claim on the host itself outranks the one in this process.
+        let (lock, pool, holder) = state("here-claimed");
+        assert_eq!((lock, pool), (json!("free"), json!("SUSE:Maintenance:9:9")));
+        assert_eq!(holder["user"], "bob");
+        assert_eq!(
+            state("away-down"),
+            (json!("unreachable"), Value::Null, Value::Null)
+        );
+
+        let table = held_here_output(&["--free", "-n", "here-*"]).await;
+        let held = format!("pool another session's {HERE} held by this mtui process");
+        let rows: Vec<Vec<&str>> = table
+            .lines()
+            .take(2)
+            .map(|l| {
+                l.split("  ")
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                    .collect()
+            })
+            .collect();
+        assert!(
+            rows[0].contains(&"pool") && rows[0].contains(&held.as_str()),
+            "{table}"
+        );
+        assert!(rows[1].contains(&"locked+pool"), "{table}");
+        assert!(
+            table
+                .lines()
+                .nth(1)
+                .unwrap()
+                .ends_with(&format!("; {held}")),
+            "{table}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(global_arbiter)]
+    async fn summary_and_mine_count_a_host_held_in_this_process() {
+        let argv = ["--summary", "--free", "--json", "-n", "here-*"];
+        let json: Value = serde_json::from_str(&held_here_output(&argv).await).unwrap();
+        assert_eq!(json[0]["free"], json!([]), "{json}");
+        assert_eq!(
+            (&json[0]["pool"], &json[0]["locked"]),
+            (&json!(2), &json!(1))
+        );
+        assert_eq!(json[0]["verdict"], "busy");
+
+        let json: Value =
+            serde_json::from_str(&held_here_output(&["--mine", "--json"]).await).unwrap();
+        let names: Vec<&str> = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["here-free", "here-locked"]);
+    }
+
+    /// `list_refhosts` with each `argv` over `here-free`, held in the process by
+    /// [`HERE`] of this session or `elsewhere`, with or without that update
+    /// loaded and active here.
+    async fn same_update_output<const N: usize>(
+        loaded: bool,
+        elsewhere: bool,
+        argvs: [&[&str]; N],
+    ) -> [String; N] {
+        use crate::commands::testkit::{matches, session_with_hosts};
+        let (file_session, _buf, _dir) = session_with_refhosts_file(HELD_YAML);
+        let mut outputs = Vec::new();
+        for argv in argvs {
+            let (mut session, buf) = session_with_hosts(HERE, &[], "ok");
+            session.config = file_session.config.clone();
+            let own = session.metadata().base().owner.clone().expect("wired");
+            assert_eq!(own, (session.templates.id().to_owned(), HERE.to_owned()));
+            if !loaded {
+                session.release_active_guard();
+                assert!(session.metadata().base().owner.is_none());
+            }
+            let owner = if elsewhere {
+                (ELSEWHERE.to_owned(), HERE.to_owned())
+            } else {
+                own
+            };
+            let _held = HeldHere::new(owner, &["here-free"]);
+            ListRefhosts
+                .call_with(&mut session, &matches(&ListRefhosts, argv), mock_target)
+                .await
+                .unwrap();
+            outputs.push(buf.contents());
+        }
+        outputs.try_into().unwrap()
+    }
+
+    const FREE: &[&str] = &["--free", "-n", "here-free"];
+    const FREE_JSON: &[&str] = &["--free", "--json", "-n", "here-free"];
+    const SUMMARY: &[&str] = &["--summary", "--free", "-n", "here-free"];
+
+    /// As with a claim file of the caller's own update: the listing says who
+    /// holds a host, not whether the caller could take it.
+    #[tokio::test]
+    #[serial_test::serial(global_arbiter)]
+    async fn the_callers_own_hold_shows_its_host_as_taken() {
+        let [table, summary] = same_update_output(true, false, [FREE, SUMMARY]).await;
+        let row = table.lines().next().unwrap();
+        assert!(
+            row.ends_with(&format!(" pool {HERE} held by this mtui process")),
+            "{table}"
+        );
+        let slot = summary.lines().nth(1).unwrap();
+        let cols: Vec<&str> = slot.split_whitespace().collect();
+        // hosts, free, locked, pool, unreachable, verdict
+        assert_eq!(cols[2..], ["1", "0", "0", "1", "0", "busy"], "{summary}");
+    }
+
+    /// Two sessions can load the same update; `add_host` refuses the other one's host.
+    #[tokio::test]
+    #[serial_test::serial(global_arbiter)]
+    async fn the_table_tells_another_sessions_hold_from_the_callers_own() {
+        let [table, json] = same_update_output(true, true, [FREE, FREE_JSON]).await;
+        let row = table.lines().next().unwrap();
+        let held = format!(" pool another session's {HERE} held by this mtui process");
+        assert!(row.ends_with(&held), "{table}");
+        assert!(!table.contains(ELSEWHERE) && !json.contains(ELSEWHERE));
+        // The JSON does not tell them apart.
+        assert_eq!([json], same_update_output(true, false, [FREE_JSON]).await);
+    }
+
+    /// The caller's template can be busy or not active, and is still its own.
+    #[tokio::test]
+    #[serial_test::serial(global_arbiter)]
+    async fn an_own_hold_is_not_another_sessions_without_an_active_template() {
+        let [table] = same_update_output(false, false, [FREE]).await;
+        let row = table.lines().next().unwrap();
+        assert!(
+            row.ends_with(&format!(" pool {HERE} held by this mtui process"))
+                && !table.contains("another session's"),
+            "{table}"
+        );
+    }
+
+    /// The offline listing reads no lock, so it does not say who holds a host.
+    #[tokio::test]
+    #[serial_test::serial(global_arbiter)]
+    async fn an_offline_listing_does_not_show_who_holds_a_host() {
+        let json: Value = serde_json::from_str(&held_here_output(&["--json"]).await).unwrap();
+        for row in json.as_array().unwrap() {
+            assert!(row.get("pool").is_none(), "{row}");
+        }
+    }
+
     #[tokio::test]
     async fn summary_rows_probe_every_host_of_each_kept_slot_only() {
         use crate::commands::testkit::matches;
@@ -2829,6 +3105,8 @@ default:
             filters: &Filters::default(),
             connect: mock_target,
             cancel: CancellationToken::new(),
+            arbiter: &HostArbiter::new(),
+            caller: Owner::default(),
         };
         let out = summary_rows(&survey).await;
         assert_eq!((out.total, out.total_hosts), (3, 4));
@@ -3004,6 +3282,8 @@ default:
             filters: &Filters::default(),
             connect: mock_target,
             cancel: CancellationToken::new(),
+            arbiter: &HostArbiter::new(),
+            caller: Owner::default(),
         };
         let start = tokio::time::Instant::now();
         let out = summary_rows(&survey).await;
@@ -3038,6 +3318,8 @@ default:
             filters: &Filters::default(),
             connect: mock_target,
             cancel: cancel.clone(),
+            arbiter: &HostArbiter::new(),
+            caller: Owner::default(),
         };
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -3108,6 +3390,8 @@ default:
                 filters: &Filters::default(),
                 connect: mock_target,
                 cancel: CancellationToken::new(),
+                arbiter: &HostArbiter::new(),
+                caller: Owner::default(),
             };
             let cutoff = list(&mut session, &survey).await;
             assert_eq!(cutoff.map(|c| c.unresolved), Some(1));
@@ -3142,6 +3426,8 @@ default:
             filters: &Filters::default(),
             connect: mock_target,
             cancel: CancellationToken::new(),
+            arbiter: &HostArbiter::new(),
+            caller: Owner::default(),
         };
         let out = summary_rows(&survey).await;
         assert_eq!(
@@ -3180,6 +3466,8 @@ default:
             filters: &Filters::default(),
             connect: mock_target,
             cancel: CancellationToken::new(),
+            arbiter: &HostArbiter::new(),
+            caller: Owner::default(),
         };
         summary_rows(&survey).await;
         let budgets: Vec<u64> = SEEN_HANDLES

@@ -670,20 +670,22 @@ mod tests {
             base.owner = Some(owner);
         }
         assert!(arbiter.try_acquire("h2", &other));
+        // The same update in another session: unloading it here frees nothing.
+        let elsewhere: Owner = ("theirs".to_owned(), "SUSE:Maintenance:1:1".to_owned());
+        assert!(arbiter.try_acquire("h3", &elsewhere));
 
-        let args = matches(&AddHost, &["-t", "h2"]);
+        let args = matches(&AddHost, &["-t", "h2", "-t", "h3"]);
         let err = AddHost.call(&mut session, &args).await.unwrap_err();
         let msg = match &err {
             CommandError::Other(m) => m.clone(),
             other => panic!("expected refusal, got {other:?}"),
         };
-        assert!(
-            msg.contains("could not attach any requested host"),
-            "{err:?}"
-        );
-        assert!(
-            msg.contains("h2") && msg.contains("SUSE:Maintenance:2:2"),
-            "the error names the refused host and its holder: {err:?}"
+        assert_eq!(
+            msg,
+            "could not attach any requested host: h2 (claimed by SUSE:Maintenance:2:2 in this \
+             mtui process, freed by remove_host or unload there), h3 (claimed by another \
+             session's SUSE:Maintenance:1:1 in this mtui process, freed by remove_host or \
+             unload there)"
         );
         assert!(
             buf.contents().is_empty(),
@@ -732,9 +734,10 @@ mod tests {
             CommandError::Other(m) => m.clone(),
             other => panic!("expected refusal, got {other:?}"),
         };
-        assert!(
-            msg.contains("remote-h2") && msg.contains("SUSE:Maintenance:2:2"),
-            "the error names the blocked host and its holder: {err:?}"
+        // The claim is on the host, so nothing in this process can free it.
+        assert_eq!(
+            msg,
+            "could not attach any requested host: remote-h2 (claimed by SUSE:Maintenance:2:2)"
         );
         assert!(
             buf.contents().is_empty(),
