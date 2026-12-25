@@ -40,8 +40,10 @@ jobs:
         with:
           language: rust
           sanitizer: ${{ matrix.sanitizer }}
-          # Without it this step's artifact listing gets a 401.
           github-token: ${{ secrets.GITHUB_TOKEN }}
+          # Otherwise it looks for a coverage artifact, which we never upload, and
+          # its paging never ends when an artifact goes away meanwhile.
+          keep-unaffected-fuzz-targets: true
       - name: Run fuzzers (${{ matrix.sanitizer }})
         id: run
         uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1  # v1
