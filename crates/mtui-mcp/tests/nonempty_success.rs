@@ -26,7 +26,7 @@ const RRID: &str = "SUSE:Maintenance:42:7";
 const HOSTS: [&str; 2] = ["h1", "h2"];
 
 /// The removal guard's dry run of installing `pkg-a`.
-const INSTALL_PROBE: &str = "zypper -x -n in --dry-run -y -l pkg-a";
+const INSTALL_PROBE: &str = "LC_ALL=C zypper -x -n in --dry-run -y -l pkg-a";
 
 /// An enabled SLES 15.5 host whose every command exits 0 printing the
 /// downgrade probe's answer, so all five flows resolve a doer and pass their

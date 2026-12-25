@@ -47,6 +47,9 @@ impl SubstMode {
 const REBOOT: &str = "systemctl reboot";
 
 /// The command templates for one resolved action.
+///
+/// Every package tool in them runs under `LC_ALL=C`: the checks read its
+/// messages, which it translates, and `LANG` alone loses to `LC_MESSAGES`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionCommands {
     /// The primary command template, always present.

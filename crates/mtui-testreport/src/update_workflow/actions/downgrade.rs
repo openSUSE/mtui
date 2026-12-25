@@ -110,7 +110,7 @@ fn force_flag(force: bool) -> &'static str {
 /// under dash.
 fn zypper_cmd(force: bool) -> String {
     format!(
-        "rpm -q $packages >/dev/null 2>&1 && zypper -n in -C{} --oldpackage -y $specs",
+        "rpm -q $packages >/dev/null 2>&1 && LC_ALL=C zypper -n in -C{} --oldpackage -y $specs",
         force_flag(force)
     )
 }
@@ -118,7 +118,7 @@ fn zypper_cmd(force: bool) -> String {
 /// slmicro downgrade command: one transaction.
 fn slm_cmd(force: bool) -> String {
     format!(
-        "transactional-update --continue -n pkg in{} --oldpackage -y $specs",
+        "LC_ALL=C transactional-update --continue -n pkg in{} --oldpackage -y $specs",
         force_flag(force)
     )
 }
@@ -126,10 +126,10 @@ fn slm_cmd(force: bool) -> String {
 /// Makes the booted snapshot the default again, dropping a staged one; needs
 /// no repository. Exits `1` when the booted snapshot already is the default.
 /// On success it also schedules a re-registration check for the next boot.
-pub(crate) const TRANSACTIONAL_ROLLBACK: &str = "transactional-update -n rollback";
+pub(crate) const TRANSACTIONAL_ROLLBACK: &str = "LC_ALL=C transactional-update -n rollback";
 
 /// yum downgrade command, verbatim.
-const YUM_CMD: &str = "yum -y downgrade $packages";
+const YUM_CMD: &str = "LC_ALL=C yum -y downgrade $packages";
 
 /// zypper downgrade.
 fn zypper(force: bool) -> ActionCommands {
@@ -192,18 +192,21 @@ mod tests {
             assert_eq!(
                 render("15", false),
                 format!(
-                    "rpm -q pkg-a pkg-c >/dev/null 2>&1 && zypper -n in -C{f} --oldpackage -y \
+                    "rpm -q pkg-a pkg-c >/dev/null 2>&1 && LC_ALL=C zypper -n in -C{f} --oldpackage -y \
                      'pkg-a=1.0-1' 'pkg-c=3.0-1'"
                 )
             );
             assert_eq!(
                 render("slmicro", true),
                 format!(
-                    "transactional-update --continue -n pkg in{f} --oldpackage -y \
+                    "LC_ALL=C transactional-update --continue -n pkg in{f} --oldpackage -y \
                      'pkg-a=1.0-1' 'pkg-c=3.0-1'"
                 )
             );
-            assert_eq!(render("YUM", false), "yum -y downgrade pkg-a pkg-c");
+            assert_eq!(
+                render("YUM", false),
+                "LC_ALL=C yum -y downgrade pkg-a pkg-c"
+            );
         }
     }
 

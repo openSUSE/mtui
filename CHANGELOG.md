@@ -1652,6 +1652,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   (#1285).
 - On Ubuntu hosts a package that was removed but not purged is no longer
   reported as installed in its old version (#1285).
+- The package commands of `prepare`, `update`, `install`, `uninstall` and
+  `downgrade`, their dry runs and the reset of a staged snapshot now run under
+  `LC_ALL=C`, as mtui looks for English messages in what they print. On a host
+  with another system language a `prepare` that only skipped a repository
+  failed, and an `install` could pass over an error printed with exit `0` or,
+  on a transactional host, run although its dry run had stopped at a
+  dependency problem. The logged commands now carry `LC_ALL=C`, and their
+  output is in English; adding, removing and refreshing the test repositories
+  is unchanged (#1306).
 - An `update` aborted while its patch runs, by a `job_cancel` or a cancelled
   call past its grace, a panic or a server shutdown, is now recorded as one
   that may be partly applied, since the patch may finish on the host. `unload`

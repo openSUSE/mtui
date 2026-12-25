@@ -478,7 +478,7 @@ mod tests {
         let vars: HashMap<&str, &str> = [("packages", "pkg")].into_iter().collect();
         assert_eq!(
             doer.render_command(&vars).unwrap(),
-            "zypper -n in -y -l pkg"
+            "LC_ALL=C zypper -n in -y -l pkg"
         );
     }
 
@@ -626,7 +626,10 @@ mod tests {
             // Only the command without `zypper` separates the zypper update
             // check (markers alone) from the transactional one. The real update
             // scripts all name `zypper`, so there the two nearly coincide.
-            for stdin in ["zypper -n in", "transactional-update --continue -n pkg in"] {
+            for stdin in [
+                "zypper -n in",
+                "LC_ALL=C transactional-update --continue -n pkg in",
+            ] {
                 let args = || checks::CheckArgs {
                     hostname: "h1",
                     stdout,
@@ -863,6 +866,83 @@ mod tests {
                     naive, expected,
                     "{role:?} @ ({release}, {transactional}) renders differently across the seam"
                 );
+            }
+        }
+    }
+
+    /// Runs every template under `sh` on a host with another language set in
+    /// both variables that outrank `LANG`, with stubs in place of the package
+    /// tools that record the `LC_ALL` they were given.
+    /// Their row holds a `>`, which is what an awk without GNU's `\>` looks for.
+    #[cfg(unix)]
+    #[test]
+    fn every_package_command_runs_in_the_c_locale() {
+        use crate::update_workflow::actions::downgrade::TRANSACTIONAL_ROLLBACK;
+        use crate::update_workflow::actions::sh_harness::{sh_output, write_exe};
+        use std::collections::HashMap;
+
+        let vars: HashMap<&str, &str> = [
+            ("package", "pkg-a"),
+            ("packages", "pkg-a"),
+            ("specs", "pkg-a=1"),
+            ("repa", ":p=1:2"),
+        ]
+        .into();
+        let mut scripts = vec![(
+            "rollback".to_owned(),
+            "transactional-update",
+            TRANSACTIONAL_ROLLBACK.to_owned(),
+        )];
+        for (release, transactional) in [("15", false), ("YUM", false), ("slmicro", true)] {
+            let tool = match family(release, transactional).expect("a known key") {
+                Family::Zypper => "zypper",
+                Family::Yum => "yum",
+                Family::Transactional => "transactional-update",
+            };
+            for role in ROLES {
+                let name = format!("{role:?} {release}");
+                let cmds = WorkflowRegistry::default()
+                    .action_commands(role, release, transactional)
+                    .expect("a table entry");
+                let command = cmds.render_command(&vars).expect("renders");
+                scripts.push((name.clone(), tool, command));
+                if role == Role::Downgrade
+                    && let Some(list) = cmds.render_list_command(&vars).expect("renders")
+                {
+                    scripts.push((format!("{name} list"), "zypper", list));
+                }
+            }
+        }
+
+        for (name, tool, script) in scripts {
+            let dir = tempfile::tempdir().expect("tempdir");
+            for stub in ["zypper", "yum", "transactional-update"] {
+                write_exe(
+                    dir.path(),
+                    stub,
+                    "#!/bin/sh\n\
+                     printf '%s\\n' \"${0##*/} $1 $2 $3 LC_ALL=$LC_ALL\" >> \"$MTUI_STUB_DIR/calls.ran\"\n\
+                     echo 'repo:p=1:2>x | alias | x'\n",
+                );
+            }
+            write_exe(dir.path(), "rpm", "#!/bin/sh\nexit 0\n");
+            let path = std::env::var("PATH").unwrap_or_default();
+            sh_output(
+                std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(&script)
+                    .env("MTUI_STUB_DIR", dir.path())
+                    .env("PATH", format!("{}:{path}", dir.path().display()))
+                    .env("LC_ALL", "fr_FR.UTF-8")
+                    .env("LC_MESSAGES", "fr_FR.UTF-8"),
+            );
+            let calls = std::fs::read_to_string(dir.path().join("calls.ran")).unwrap_or_default();
+            assert!(
+                calls.lines().any(|l| l.starts_with(tool)),
+                "{name}: {tool} never ran: {calls}"
+            );
+            for call in calls.lines() {
+                assert!(call.ends_with(" LC_ALL=C"), "{name}: {call}");
             }
         }
     }

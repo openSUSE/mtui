@@ -381,7 +381,8 @@ that reset fails too, the warning says so.
 
 `show_log` omits the XML of a zypper dry run that succeeded, whoever ran it (the
 guard, or a `run` command with the same `zypper -x -n in|rm --dry-run` or
-`zypper -x -n --no-refresh in|rm --dry-run` prefix);
+`zypper -x -n --no-refresh in|rm --dry-run` prefix, with or without a leading
+`LC_ALL=C`);
 a failed or unreadable dry run's XML is shown, as it holds zypper's reason.
 
 `downgrade` sends each host one transaction carrying exactly the

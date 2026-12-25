@@ -8,17 +8,17 @@ use crate::update_workflow::{Family, family};
 
 /// zypper uninstall.
 fn zypper() -> ActionCommands {
-    ActionCommands::command_only("zypper -n rm $packages")
+    ActionCommands::command_only("LC_ALL=C zypper -n rm $packages")
 }
 
 /// yum uninstall.
 fn yum() -> ActionCommands {
-    ActionCommands::command_only("yum -y remove $packages")
+    ActionCommands::command_only("LC_ALL=C yum -y remove $packages")
 }
 
 /// slmicro (transactional) uninstall.
 fn slmicro() -> ActionCommands {
-    ActionCommands::with_reboot("transactional-update -n pkg remove $packages")
+    ActionCommands::with_reboot("LC_ALL=C transactional-update -n pkg remove $packages")
 }
 
 /// The uninstall command for `(release, transactional)`, or `None` for an
@@ -48,7 +48,7 @@ mod tests {
             let cmds = uninstaller(rel, false).expect("zypper uninstaller");
             assert_eq!(
                 cmds.render_command(&pkgs("p1 p2")).unwrap(),
-                "zypper -n rm p1 p2"
+                "LC_ALL=C zypper -n rm p1 p2"
             );
         }
     }
@@ -56,7 +56,10 @@ mod tests {
     #[test]
     fn yum_key_resolves() {
         let cmds = uninstaller("YUM", false).expect("yum uninstaller");
-        assert_eq!(cmds.render_command(&pkgs("p")).unwrap(), "yum -y remove p");
+        assert_eq!(
+            cmds.render_command(&pkgs("p")).unwrap(),
+            "LC_ALL=C yum -y remove p"
+        );
     }
 
     #[test]
@@ -64,7 +67,7 @@ mod tests {
         let cmds = uninstaller("slmicro", true).expect("slmicro uninstaller");
         assert_eq!(
             cmds.render_command(&pkgs("p")).unwrap(),
-            "transactional-update -n pkg remove p"
+            "LC_ALL=C transactional-update -n pkg remove p"
         );
         assert_eq!(
             cmds.render_reboot().unwrap(),

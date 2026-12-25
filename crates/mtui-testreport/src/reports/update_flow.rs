@@ -2246,10 +2246,9 @@ impl ResetOutcome {
         match self {
             Self::Dropped => ": staged snapshot dropped".to_owned(),
             Self::NothingStaged => ": nothing was staged".to_owned(),
-            Self::Failed => format!(
-                ", and `{TRANSACTIONAL_ROLLBACK}` failed: a staged snapshot could remain, and a \
-                 reboot could activate it"
-            ),
+            Self::Failed => ", and `transactional-update -n rollback` failed: a staged snapshot \
+                             could remain, and a reboot could activate it"
+                .to_owned(),
         }
     }
 }
@@ -5146,7 +5145,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             cmds.iter()
-                .filter(|c| c.starts_with("transactional-update --continue -n pkg in -l"))
+                .filter(|c| c.starts_with("LC_ALL=C transactional-update --continue -n pkg in -l"))
                 .count(),
             1,
             "one transaction, not one per package: {cmds:?}"
@@ -5189,7 +5188,10 @@ pub(crate) mod tests {
             handle.commands()
         );
         assert_eq!(
-            install_args(&handle, "transactional-update --continue -n pkg in -l"),
+            install_args(
+                &handle,
+                "LC_ALL=C transactional-update --continue -n pkg in -l"
+            ),
             ["pkg-a".to_owned()].into_iter().collect::<BTreeSet<_>>(),
             "pkg-b is not installed on this host, so it must not be requested"
         );
@@ -5428,7 +5430,7 @@ pub(crate) mod tests {
             "the probe must have run: {cmds:?}"
         );
         assert_eq!(
-            install_args(&handle, "zypper -n in -y -l"),
+            install_args(&handle, "LC_ALL=C zypper -n in -y -l"),
             ["pkg-a".to_owned()].into_iter().collect::<BTreeSet<_>>(),
         );
         assert!(
@@ -5571,7 +5573,7 @@ pub(crate) mod tests {
         let cmds = handle.commands();
         let mut installs = cmds
             .iter()
-            .filter(|c| c.starts_with("transactional-update --continue -n pkg in -l"));
+            .filter(|c| c.starts_with("LC_ALL=C transactional-update --continue -n pkg in -l"));
         let cmd = installs
             .next()
             .unwrap_or_else(|| panic!("no prepare command was dispatched: {cmds:?}"));
@@ -5777,7 +5779,7 @@ pub(crate) mod tests {
             !handle
                 .commands()
                 .iter()
-                .any(|c| c.starts_with("transactional-update --continue -n pkg in")),
+                .any(|c| c.starts_with("LC_ALL=C transactional-update --continue -n pkg in")),
             "nothing to install: {:?}",
             handle.commands()
         );
@@ -5862,7 +5864,7 @@ pub(crate) mod tests {
             !handle
                 .commands()
                 .iter()
-                .any(|c| c.starts_with("transactional-update --continue -n pkg in")),
+                .any(|c| c.starts_with("LC_ALL=C transactional-update --continue -n pkg in")),
             "nothing may be dispatched: {:?}",
             handle.commands()
         );
@@ -5985,7 +5987,7 @@ pub(crate) mod tests {
         let cmds = handle.commands();
         let prepare = cmds
             .iter()
-            .find(|c| c.starts_with("transactional-update --continue -n pkg in -l"))
+            .find(|c| c.starts_with("LC_ALL=C transactional-update --continue -n pkg in -l"))
             .unwrap_or_else(|| panic!("no embedded prepare: {cmds:?}"));
         let got: BTreeSet<String> = prepare
             .split_whitespace()
@@ -6701,7 +6703,7 @@ pub(crate) mod tests {
         assert!(
             !h2.commands()
                 .iter()
-                .any(|c| c.starts_with("transactional-update --continue -n pkg in")),
+                .any(|c| c.starts_with("LC_ALL=C transactional-update --continue -n pkg in")),
             "{:?}",
             h2.commands()
         );
@@ -6789,7 +6791,7 @@ pub(crate) mod tests {
     /// and whose combined downgrade then exits `1`.
     fn slmicro_target_failing_its_downgrade(hostname: &str) -> (Target, MockConnection) {
         let combined_cmd = format!(
-            "transactional-update --continue -n pkg in --force-resolution --oldpackage -y {}",
+            "LC_ALL=C transactional-update --continue -n pkg in --force-resolution --oldpackage -y {}",
             quote_args(&["pkg-a=1.0-1"])
         );
         let conn = MockConnection::new(hostname)
@@ -8115,7 +8117,7 @@ pub(crate) mod tests {
         let h1_cmds = h1.commands();
         let prepared = h1_cmds
             .iter()
-            .position(|c| c.starts_with("zypper -n in -y -l"))
+            .position(|c| c.starts_with("LC_ALL=C zypper -n in -y -l"))
             .unwrap_or_else(|| panic!("no newpackage prepare on h1: {h1_cmds:?}"));
         let checked = h1_cmds
             .iter()
@@ -8145,7 +8147,7 @@ pub(crate) mod tests {
         // The head of the output is what survives the MCP output cap.
         let report = report_with_rrid();
         let packages = report.get_package_list();
-        let prepare = "zypper -n in -y -l  pkg-a";
+        let prepare = "LC_ALL=C zypper -n in -y -l  pkg-a";
         let conn = MockConnection::new("h1")
             .with_default(CommandLog::new("", "", "", 0, 0))
             .with_response(prepare, CommandLog::new(prepare, "", "", 1, 0));
@@ -8726,7 +8728,7 @@ pub(crate) mod tests {
             .commands()
             .iter()
             // Anchored: the updater script body contains `pkg in` too.
-            .filter(|c| c.starts_with("transactional-update --continue -n pkg in -l"))
+            .filter(|c| c.starts_with("LC_ALL=C transactional-update --continue -n pkg in -l"))
             .count();
         assert_eq!(
             installs,
@@ -9322,7 +9324,7 @@ pub(crate) mod tests {
         perform_install(&mut group, &["pkg-a".to_owned()], &mut Vec::new())
             .await
             .expect("a clean install");
-        assert_eq!(handle.commands(), vec!["zypper -n in -y -l pkg-a"]);
+        assert_eq!(handle.commands(), vec!["LC_ALL=C zypper -n in -y -l pkg-a"]);
     }
 
     #[tokio::test]
@@ -9332,7 +9334,7 @@ pub(crate) mod tests {
         perform_uninstall(&mut group, &["pkg-a".to_owned()], &mut Vec::new())
             .await
             .expect("a clean uninstall");
-        assert_eq!(handle.commands(), vec!["zypper -n rm pkg-a"]);
+        assert_eq!(handle.commands(), vec!["LC_ALL=C zypper -n rm pkg-a"]);
     }
 
     #[tokio::test]
@@ -9820,6 +9822,113 @@ pub(crate) mod tests {
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
 
+    /// A `product` host whose system language is French: it answers each
+    /// `(command, exit, French stderr, English stderr)` in English under
+    /// `LC_ALL=C` only.
+    fn french_host(
+        (name, version, transactional): (&str, &str, bool),
+        answers: &[(&str, i16, &str, &str)],
+    ) -> (Target, MockConnection) {
+        let mut conn = MockConnection::new("h1").with_changing_boot_id();
+        for (command, exit, french, english) in answers {
+            for (command, stderr) in [
+                ((*command).to_owned(), french),
+                (format!("LC_ALL=C {command}"), english),
+            ] {
+                let log = CommandLog::new(&command, "", *stderr, *exit, 0);
+                conn = conn.with_response(command, log);
+            }
+        }
+        let handle = conn.clone();
+        let mut t = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+        let product = SystemProduct::new(name, version, "x86_64");
+        t.set_system(
+            System::new(product, BTreeSet::new(), transactional),
+            transactional,
+        );
+        (t, handle)
+    }
+
+    #[tokio::test]
+    async fn a_prepare_that_skipped_a_repository_succeeds_in_any_language() {
+        let french = "Plusieurs dépôts n'ont pas été rafraichis à cause d'une erreur.\n";
+        let (t, _) = french_host(
+            RW,
+            &[("zypper -n in -y -l  pkg-a", 106, french, SKIPPED_ERR)],
+        );
+        let mut group = HostsGroup::new(vec![t], false);
+        perform_prepare(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            false,
+            false,
+            false,
+            &mut Vec::new(),
+        )
+        .await
+        .expect("zypper only skipped a repository");
+    }
+
+    #[tokio::test]
+    async fn an_error_marker_fails_an_install_in_any_language() {
+        for (product, command) in [
+            (RW, "zypper -n in -y -l pkg-a"),
+            (RO, "transactional-update -n pkg install pkg-a"),
+        ] {
+            let (t, handle) =
+                french_host(product, &[(command, 0, "Erreur : boom\n", "Error: boom\n")]);
+            let mut group = HostsGroup::new(vec![t], false);
+            let err = perform_install(&mut group, &["pkg-a".to_owned()], &mut Vec::new())
+                .await
+                .expect_err("the host reported an error");
+            assert_eq!(err.reason, "RPM Error", "{command}");
+            assert!(!rebooted(&handle), "{command}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transactional_prepare_with_an_error_marker_is_not_rebooted_in_any_language() {
+        let command = "transactional-update --continue -n pkg in -l  pkg-a";
+        let (t, handle) = french_host(RO, &[(command, 0, "Erreur : boom\n", "Error: boom\n")]);
+        let mut group = HostsGroup::new(vec![t], false);
+        perform_prepare(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            false,
+            false,
+            false,
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("the host reported an error");
+        assert!(!rebooted(&handle), "{:?}", handle.fired_commands());
+    }
+
+    #[tokio::test]
+    async fn a_reset_with_nothing_staged_is_recognised_in_any_language() {
+        let (t, _) = french_host(
+            RO,
+            &[
+                (TRANSACTIONAL_REFRESH, 1, "échec", "failed"),
+                (
+                    "transactional-update -n rollback",
+                    1,
+                    "L'instantané actif est déjà l'instantané par défaut.\n",
+                    "Active snapshot is already default snapshot.\n",
+                ),
+            ],
+        );
+        let mut group = HostsGroup::new(vec![t], false);
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        let err = perform_downgrade(&mut group, &report, &packages, None, &mut Vec::new())
+            .await
+            .expect_err("the refresh failed");
+        assert!(err.reason.ends_with(": nothing was staged"), "{err:?}");
+    }
+
     #[tokio::test]
     async fn a_repository_skipped_by_both_prepares_is_reported_once() {
         let (t, _h) = sles_target_with_exit("h1", SKIPPED_OUT, 106);
@@ -9844,7 +9953,7 @@ pub(crate) mod tests {
     /// A forced abort drops the future while the install command runs.
     #[tokio::test(start_paused = true)]
     async fn a_prepare_aborted_during_its_command_is_recorded() {
-        const PREPARE: &str = "zypper -n in -y -l  pkg-a";
+        const PREPARE: &str = "LC_ALL=C zypper -n in -y -l  pkg-a";
         const INSTALLED: &str = "rpm -qa --qf '%{NAME}\\n'";
         let pkgs = ["pkg-a".to_owned()];
         for installed_only in [false, true] {
@@ -10197,7 +10306,7 @@ pub(crate) mod tests {
     async fn an_update_reports_no_degradation_for_a_prepare_exiting_107() {
         let report = report_with_rrid();
         let packages = report.get_package_list();
-        let prepare = format!("zypper -n in -y -l  {}", quote_args(&packages));
+        let prepare = format!("LC_ALL=C zypper -n in -y -l  {}", quote_args(&packages));
         let conn = MockConnection::new("h1")
             .with_default(CommandLog::new("", "", "", 0, 0))
             .with_response(prepare.clone(), CommandLog::new(&prepare, "", "", 107, 0));
@@ -10286,7 +10395,7 @@ pub(crate) mod tests {
             handle
                 .commands()
                 .iter()
-                .any(|c| c.starts_with("transactional-update --continue -n pkg in -l")),
+                .any(|c| c.starts_with("LC_ALL=C transactional-update --continue -n pkg in -l")),
             "the prepare was dispatched: {:?}",
             handle.commands()
         );
@@ -10394,8 +10503,8 @@ pub(crate) mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_install_aborted_during_its_command_is_recorded_where_it_was_sent() {
-        let probe = "zypper -x -n in --dry-run -y -l libfoo";
-        let install = "zypper -n in -y -l libfoo";
+        let probe = "LC_ALL=C zypper -x -n in --dry-run -y -l libfoo";
+        let install = "LC_ALL=C zypper -n in -y -l libfoo";
         let packages = ["libfoo".to_owned()];
         let host = |name: &str, removed: &[&str]| {
             let conn = dry_run_conn(name, probe, &dry_run_removing(removed), "", 0)
@@ -10428,7 +10537,7 @@ pub(crate) mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_install_aborted_in_its_dry_run_is_not_recorded() {
-        let probe = "zypper -x -n in --dry-run -y -l libfoo";
+        let probe = "LC_ALL=C zypper -x -n in --dry-run -y -l libfoo";
         let conn = dry_run_conn("h1", probe, &dry_run_removing(&[]), "", 0)
             .with_blocking_command(probe, Arc::default());
         let (t, h1) = sles15_on("h1", conn);
@@ -10480,7 +10589,7 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_aborted_or_failed_uninstall_leaves_the_records_as_they_were() {
         let packages = ["pkg-a".to_owned(), "pkg-b".to_owned()];
-        let uninstall = "zypper -n rm pkg-a pkg-b";
+        let uninstall = "LC_ALL=C zypper -n rm pkg-a pkg-b";
         for failing in [false, true] {
             let conn = MockConnection::new("h1").with_default(CommandLog::new("", "", "", 8, 0));
             let conn = if failing {
@@ -10535,7 +10644,7 @@ pub(crate) mod tests {
             _transactional: bool,
         ) -> Result<Doer, HostError> {
             Ok(Doer::new(
-                "zypper -n in -y -l $packages",
+                "LC_ALL=C zypper -n in -y -l $packages",
                 "systemctl reboot",
             ))
         }
@@ -10710,7 +10819,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_cancelled_operation_stays_a_cancel_beside_a_lock_left_behind() {
-        let probe = "zypper -x -n in --dry-run -y -l pkg-a";
+        let probe = "LC_ALL=C zypper -x -n in --dry-run -y -l pkg-a";
         let pkgs = ["pkg-a".to_owned()];
         for op in ["install", "prepare"] {
             let token = HostsGroup::new(Vec::new(), false).cancel_token();
@@ -12206,7 +12315,10 @@ pub(crate) mod tests {
         let at = log.first_install().unwrap().at;
         let patch = ran.iter().position(|c| c.contains("-t patch")).unwrap();
         assert!(at < patch, "{at} {ran:?}");
-        assert!(ran[at].starts_with("zypper -n in "), "{at} {ran:?}");
+        assert!(
+            ran[at].starts_with("LC_ALL=C zypper -n in "),
+            "{at} {ran:?}"
+        );
         assert_eq!(group.get("h2").unwrap().out().first_install(), None);
     }
 
@@ -13895,7 +14007,7 @@ pub(crate) mod tests {
         let conn = MockConnection::new("h1")
             .with_default(CommandLog::new("", "", "", 0, 0))
             .with_response(
-                "transactional-update --continue -n pkg in -l  pkg-a",
+                "LC_ALL=C transactional-update --continue -n pkg in -l  pkg-a",
                 CommandLog::new("", "", "zypper: dependency problem", 1, 0),
             )
             .with_response(
@@ -13966,7 +14078,7 @@ pub(crate) mod tests {
         let conn = MockConnection::new("h1")
             .with_default(CommandLog::new("", "", "", 0, 0))
             .with_response(
-                "transactional-update --continue -n pkg in -l  pkg-a",
+                "LC_ALL=C transactional-update --continue -n pkg in -l  pkg-a",
                 CommandLog::new("", "", "zypper: dependency problem", 1, 0),
             )
             .with_changing_boot_id();
@@ -14148,7 +14260,7 @@ pub(crate) mod tests {
 
             assert_eq!(
                 commands_but_boot_probes(&handle),
-                vec!["transactional-update --continue -n pkg in -l  pkg-a"],
+                vec!["LC_ALL=C transactional-update --continue -n pkg in -l  pkg-a"],
                 "{product:?}"
             );
             assert!(
@@ -14201,7 +14313,7 @@ pub(crate) mod tests {
             );
             assert!(
                 cmds.iter()
-                    .any(|c| c == "transactional-update --continue -n pkg in -l  pkg-a"),
+                    .any(|c| c == "LC_ALL=C transactional-update --continue -n pkg in -l  pkg-a"),
                 "{product:?}: the prepare step: {cmds:?}"
             );
             let patch = slmicro_patch_command();
@@ -14237,7 +14349,7 @@ pub(crate) mod tests {
                 .unwrap_or_else(|e| panic!("{product:?} has an installer: {e}"));
             assert_eq!(
                 commands_but_boot_probes(&handle),
-                vec!["transactional-update -n pkg install pkg-a"],
+                vec!["LC_ALL=C transactional-update -n pkg install pkg-a"],
                 "{product:?}"
             );
             assert!(
@@ -14252,7 +14364,7 @@ pub(crate) mod tests {
                 .unwrap_or_else(|e| panic!("{product:?} has an uninstaller: {e}"));
             assert_eq!(
                 commands_but_boot_probes(&handle),
-                vec!["transactional-update -n pkg remove pkg-a"],
+                vec!["LC_ALL=C transactional-update -n pkg remove pkg-a"],
                 "{product:?}"
             );
             assert!(
@@ -15334,7 +15446,7 @@ pub(crate) mod tests {
             .await
             .expect("a read-write SLES 16 host has an installer");
 
-        assert_eq!(handle.commands(), vec!["zypper -n in -y -l pkg-a"]);
+        assert_eq!(handle.commands(), vec!["LC_ALL=C zypper -n in -y -l pkg-a"]);
         assert!(!rebooted(&handle), "{:?}", handle.fired_commands());
     }
 
@@ -15360,10 +15472,13 @@ pub(crate) mod tests {
 
         assert_eq!(
             commands_but_boot_probes(&ro_handle),
-            vec!["transactional-update --continue -n pkg in -l  pkg-a"]
+            vec!["LC_ALL=C transactional-update --continue -n pkg in -l  pkg-a"]
         );
         assert!(rebooted(&ro_handle), "h1's snapshot must be activated");
-        assert_eq!(rw_handle.commands(), vec!["zypper -n in -y -l  pkg-a"]);
+        assert_eq!(
+            rw_handle.commands(),
+            vec!["LC_ALL=C zypper -n in -y -l  pkg-a"]
+        );
         assert!(
             !rebooted(&rw_handle),
             "h2 has nothing to activate: {:?}",
@@ -15451,7 +15566,7 @@ pub(crate) mod tests {
             .expect("SL Micro keeps its commands");
         assert_eq!(
             commands_but_boot_probes(&handle),
-            vec!["transactional-update -n pkg install pkg-a"]
+            vec!["LC_ALL=C transactional-update -n pkg install pkg-a"]
         );
         assert!(rebooted(&handle));
     }
@@ -16983,7 +17098,7 @@ pub(crate) mod tests {
             assert_eq!(
                 downgrades,
                 [
-                    "transactional-update --continue -n pkg in --force-resolution --oldpackage -y \
+                    "LC_ALL=C transactional-update --continue -n pkg in --force-resolution --oldpackage -y \
                      'pkg-a=1.0-1' 'pkg-b=2.0-1'"
                 ],
                 "{product:?}: one combined transactional downgrade: {cmds:?}"
@@ -17223,7 +17338,7 @@ pub(crate) mod tests {
     }
 
     /// The prepare command `NoopRepo` dispatches for `pkg-a` on a transactional host.
-    const TU_PREPARE_PKG_A: &str = "transactional-update --continue -n pkg in -l  pkg-a";
+    const TU_PREPARE_PKG_A: &str = "LC_ALL=C transactional-update --continue -n pkg in -l  pkg-a";
 
     /// stdout of a live transactional-update 4.8.4 prepare that found nothing to install.
     const TU48_NOOP_STDOUT: &str = "Checking for newer version.\n\
@@ -17522,7 +17637,7 @@ pub(crate) mod tests {
                 handle
                     .commands()
                     .iter()
-                    .any(|c| c == "zypper -n in -y -l  pkg-a"),
+                    .any(|c| c == "LC_ALL=C zypper -n in -y -l  pkg-a"),
                 "{product:?}: the zypper prepare must have dispatched: {:?}",
                 handle.commands()
             );
@@ -17547,7 +17662,7 @@ pub(crate) mod tests {
             .map(|h| {
                 (
                     h.to_owned(),
-                    "transactional-update --continue -n pkg in -l  pkg-a".to_owned(),
+                    "LC_ALL=C transactional-update --continue -n pkg in -l  pkg-a".to_owned(),
                 )
             })
             .collect();
@@ -17636,7 +17751,7 @@ pub(crate) mod tests {
         // reboot into the failed transaction, and the failure is reported
         // rather than leaving a skipped reboot behind an `Ok`.
         let combined_cmd = format!(
-            "transactional-update --continue -n pkg in --force-resolution --oldpackage -y {}",
+            "LC_ALL=C transactional-update --continue -n pkg in --force-resolution --oldpackage -y {}",
             quote_args(&["pkg-a=1.0-1"])
         );
         let conn = MockConnection::new("h1")
@@ -18272,7 +18387,7 @@ pub(crate) mod tests {
     async fn a_default_update_goes_on_past_a_repository_its_refresh_and_prepare_skipped() {
         let report = report_with_rrid();
         let packages = report.get_package_list();
-        let prepare = format!("zypper -n in -y -l  {}", quote_args(&packages));
+        let prepare = format!("LC_ALL=C zypper -n in -y -l  {}", quote_args(&packages));
         let conn = MockConnection::new("h1")
             .with_default(CommandLog::new("", "", "", 0, 0))
             .with_response(
@@ -18432,7 +18547,7 @@ pub(crate) mod tests {
     async fn a_failed_cleanup_refresh_names_a_staged_snapshot_only_after_a_failed_newpackage() {
         const SHORT: &str = "repository refresh failed on h1 after the test update repository \
                              removal; its metadata may be stale";
-        const INSTALL: &str = "transactional-update --continue -n pkg in -l  pkg-a";
+        const INSTALL: &str = "LC_ALL=C transactional-update --continue -n pkg in -l  pkg-a";
         let report = report_with_rrid();
         let packages = report.get_package_list();
         for (newpackage, install, nth, staged) in [
@@ -18500,7 +18615,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_failed_newpackage_stages_nothing_on_a_completed_or_read_write_host() {
-        const INSTALL: &str = "transactional-update --continue -n pkg in -l  pkg-a";
+        const INSTALL: &str = "LC_ALL=C transactional-update --continue -n pkg in -l  pkg-a";
         let report = report_with_rrid();
         let packages = report.get_package_list();
         let micro = |name: &str, install: i16| {
@@ -18526,7 +18641,10 @@ pub(crate) mod tests {
         };
         let (t3, h3) = read_write_repo_target(
             "h3",
-            &[(READ_WRITE_REFRESH, 4), ("zypper -n in -y -l  pkg-a", 4)],
+            &[
+                (READ_WRITE_REFRESH, 4),
+                ("LC_ALL=C zypper -n in -y -l  pkg-a", 4),
+            ],
         );
         let mut group = HostsGroup::new(vec![micro("h1", 1), micro("h2", 0), t3], false);
         let mut diagnostics = Vec::new();
@@ -18858,7 +18976,7 @@ pub(crate) mod tests {
         handle
             .commands()
             .into_iter()
-            .filter(|c| c.starts_with("zypper -n in -y -l"))
+            .filter(|c| c.starts_with("LC_ALL=C zypper -n in -y -l"))
             .collect()
     }
 
@@ -20284,7 +20402,7 @@ pub(crate) mod tests {
         handle.commands().iter().any(|c| c == command)
     }
 
-    const RM_PROBE: &str = "zypper -x -n rm --dry-run libfoo";
+    const RM_PROBE: &str = "LC_ALL=C zypper -x -n rm --dry-run libfoo";
 
     #[tokio::test]
     async fn uninstall_refuses_only_the_host_whose_dry_run_removes_a_protected_package() {
@@ -20318,8 +20436,16 @@ pub(crate) mod tests {
         assert!(err.reason.contains("--allow-removal"), "{err:?}");
         assert_eq!(err.completed(), ["h2".to_owned()]);
         assert!(ran(&h1, RM_PROBE) && ran(&h2, RM_PROBE));
-        assert!(!ran(&h1, "zypper -n rm libfoo"), "{:?}", h1.commands());
-        assert!(ran(&h2, "zypper -n rm libfoo"), "{:?}", h2.commands());
+        assert!(
+            !ran(&h1, "LC_ALL=C zypper -n rm libfoo"),
+            "{:?}",
+            h1.commands()
+        );
+        assert!(
+            ran(&h2, "LC_ALL=C zypper -n rm libfoo"),
+            "{:?}",
+            h2.commands()
+        );
         assert!(
             h1.file_contents(HISTORY_LOG).is_none(),
             "h1 ran nothing to record"
@@ -20349,12 +20475,15 @@ pub(crate) mod tests {
             .await
             .expect("allowed");
 
-        assert_eq!(h.commands(), vec!["zypper -n rm libfoo".to_owned()]);
+        assert_eq!(
+            h.commands(),
+            vec!["LC_ALL=C zypper -n rm libfoo".to_owned()]
+        );
     }
 
     #[tokio::test]
     async fn uninstalling_a_protected_package_by_name_is_not_a_refusal() {
-        let probe = "zypper -x -n rm --dry-run libzypp zypper";
+        let probe = "LC_ALL=C zypper -x -n rm --dry-run libzypp zypper";
         let (t, h) = target_answering(
             "h1",
             probe,
@@ -20369,7 +20498,11 @@ pub(crate) mod tests {
             .await
             .expect("both were asked for");
 
-        assert!(ran(&h, "zypper -n rm libzypp zypper"), "{:?}", h.commands());
+        assert!(
+            ran(&h, "LC_ALL=C zypper -n rm libzypp zypper"),
+            "{:?}",
+            h.commands()
+        );
     }
 
     #[tokio::test]
@@ -20390,7 +20523,11 @@ pub(crate) mod tests {
         );
         assert!(err.completed().is_empty());
         for h in [&h1, &h2] {
-            assert!(!ran(h, "zypper -n rm libfoo"), "{:?}", h.commands());
+            assert!(
+                !ran(h, "LC_ALL=C zypper -n rm libfoo"),
+                "{:?}",
+                h.commands()
+            );
         }
     }
 
@@ -20402,8 +20539,8 @@ pub(crate) mod tests {
     }
 
     const ROOT_SNAPSHOT_PROBE: &str = removal::ROOT_SNAPSHOT_PROBE;
-    const TRANSACTIONAL_RM_PROBE: &str = "zypper -x -n --no-refresh rm --dry-run libfoo";
-    const TRANSACTIONAL_RM: &str = "transactional-update -n pkg remove libfoo";
+    const TRANSACTIONAL_RM_PROBE: &str = "LC_ALL=C zypper -x -n --no-refresh rm --dry-run libfoo";
+    const TRANSACTIONAL_RM: &str = "LC_ALL=C transactional-update -n pkg remove libfoo";
 
     /// The root snapshot probe's output on a host that booted subvolume
     /// `mounted` while `default` is the btrfs default, laid out as the
@@ -20602,8 +20739,9 @@ pub(crate) mod tests {
         }
     }
 
-    const TRANSACTIONAL_IN_PROBE: &str = "zypper -x -n --no-refresh in --dry-run -y -l libfoo";
-    const TRANSACTIONAL_IN: &str = "transactional-update -n pkg install libfoo";
+    const TRANSACTIONAL_IN_PROBE: &str =
+        "LC_ALL=C zypper -x -n --no-refresh in --dry-run -y -l libfoo";
+    const TRANSACTIONAL_IN: &str = "LC_ALL=C transactional-update -n pkg install libfoo";
 
     async fn install_libfoo(
         product: (&str, &str),
@@ -20702,6 +20840,32 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn an_install_whose_dry_run_stops_at_a_problem_is_refused_in_any_language() {
+        let snapshot = snapshot_probe_output(2494, 2494);
+        let problem = |word: &str| {
+            format!(
+                "<?xml version='1.0'?>\n<stream>\n<prompt id=\"1\">\n\
+                 <description>{word}: nothing provides 'bar' needed by libfoo</description>\n\
+                 </prompt>\n</stream>\n"
+            )
+        };
+        let probe = "zypper -x -n --no-refresh in --dry-run -y -l libfoo";
+        for product in TRANSACTIONAL_PRODUCTS {
+            let (res, h, _) = install_libfoo(
+                product,
+                &[
+                    (ROOT_SNAPSHOT_PROBE, &snapshot, 0),
+                    (probe, &problem("Problème "), 4),
+                    (&format!("LC_ALL=C {probe}"), &problem("Problem"), 4),
+                ],
+            )
+            .await;
+            res.expect_err("the solver stopped at a problem");
+            assert_eq!(h.commands().len(), 2, "{product:?}: {:?}", h.commands());
+        }
+    }
+
+    #[tokio::test]
     async fn a_transactional_install_whose_dry_run_does_not_resolve_runs_unchecked() {
         let snapshot = snapshot_probe_output(2494, 2494);
         let truncated = "<?xml version='1.0'?>\n<stream>\n<message type=\"error\">";
@@ -20777,7 +20941,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_classic_install_whose_dry_run_does_not_resolve_is_refused() {
-        let probe = "zypper -x -n in --dry-run -y -l libfoo";
+        let probe = "LC_ALL=C zypper -x -n in --dry-run -y -l libfoo";
         let (t, h) = target_answering("h1", probe, "", 1, "");
         let mut group = HostsGroup::new(vec![t], false);
 
@@ -20794,8 +20958,10 @@ pub(crate) mod tests {
     }
 
     const CHAIN_BASE_PROBE: &str = removal::CHAIN_BASE_PROBE;
-    const TRANSACTIONAL_PREPARE_PROBE: &str = "zypper -x -n --no-refresh in --dry-run -y -l pkg-a";
-    const TRANSACTIONAL_PREPARE: &str = "transactional-update --continue -n pkg in -l  pkg-a";
+    const TRANSACTIONAL_PREPARE_PROBE: &str =
+        "LC_ALL=C zypper -x -n --no-refresh in --dry-run -y -l pkg-a";
+    const TRANSACTIONAL_PREPARE: &str =
+        "LC_ALL=C transactional-update --continue -n pkg in -l  pkg-a";
 
     /// The SLES 16.1 [`CHAIN_BASE_PROBE`] capture (mtui-hosts'
     /// `sles161_chain_base_pending.txt`) taken after a refresh made
@@ -20943,7 +21109,7 @@ pub(crate) mod tests {
 
     fn transactional_downgrade_probe() -> String {
         format!(
-            "zypper -x -n --no-refresh in --dry-run --oldpackage -y {}",
+            "LC_ALL=C zypper -x -n --no-refresh in --dry-run --oldpackage -y {}",
             quote_args(&["pkg-a=1.0-1"])
         )
     }
@@ -20951,7 +21117,7 @@ pub(crate) mod tests {
     fn transactional_downgrade(force: bool) -> String {
         let force = if force { " --force-resolution" } else { "" };
         format!(
-            "transactional-update --continue -n pkg in{force} --oldpackage -y {}",
+            "LC_ALL=C transactional-update --continue -n pkg in{force} --oldpackage -y {}",
             quote_args(&["pkg-a=1.0-1"])
         )
     }
@@ -21211,7 +21377,7 @@ pub(crate) mod tests {
         assert!(
             !cmds
                 .iter()
-                .any(|c| c.starts_with("transactional-update") && c.contains("--oldpackage")),
+                .any(|c| c.contains("transactional-update") && c.contains("--oldpackage")),
             "{cmds:?}"
         );
         assert!(!rebooted(&h), "{:?}", h.fired_commands());
@@ -21325,7 +21491,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn neither_a_refused_nor_a_cancelled_install_is_recorded() {
-        let probe = "zypper -x -n in --dry-run -y -l libfoo";
+        let probe = "LC_ALL=C zypper -x -n in --dry-run -y -l libfoo";
         let packages = ["libfoo".to_owned()];
         let (t1, _h1) = sles15_on(
             "h1",
@@ -21355,7 +21521,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_refusal_collected_before_the_cancel_outranks_it() {
-        let probe = "zypper -x -n rm --dry-run libfoo";
+        let probe = "LC_ALL=C zypper -x -n rm --dry-run libfoo";
         let token = HostsGroup::new(Vec::new(), false).cancel_token();
         let (t1, h1) = sles15_on(
             "h1",
@@ -21384,7 +21550,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_cancel_during_the_install_dry_run_installs_nothing_and_unlocks() {
-        let probe = "zypper -x -n in --dry-run -y -l libfoo";
+        let probe = "LC_ALL=C zypper -x -n in --dry-run -y -l libfoo";
         let (mut group, h) = target_cancelling_during(probe);
 
         let err =
@@ -21417,7 +21583,7 @@ pub(crate) mod tests {
         cancel: Option<&tokio_util::sync::CancellationToken>,
     ) -> (Target, MockConnection) {
         let probe = format!(
-            "zypper -x -n in --dry-run -C --oldpackage -y {}",
+            "LC_ALL=C zypper -x -n in --dry-run -C --oldpackage -y {}",
             quote_args(&["pkg-a=1.0-1"])
         );
         let conn = MockConnection::new(hostname)
@@ -21495,7 +21661,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_cancel_during_the_prepare_dry_run_prepares_nothing() {
-        let probe = "zypper -x -n in --dry-run -y -l pkg-a";
+        let probe = "LC_ALL=C zypper -x -n in --dry-run -y -l pkg-a";
         // An accepted dry run that exits 106 or warns on stderr is not the prepare's failure.
         for (exit, stderr) in [(0, ""), (106, ""), (0, "a repository warning")] {
             let (mut group, h) = target_cancelling_during_with(probe, exit, stderr);
@@ -21518,7 +21684,9 @@ pub(crate) mod tests {
             assert_eq!(err.host, None, "exit {exit} {stderr:?}: {err:?}");
             assert!(group.get("h1").unwrap().leftovers().prepared.is_empty());
             assert!(
-                !h.commands().iter().any(|c| c.starts_with("zypper -n in")),
+                !h.commands()
+                    .iter()
+                    .any(|c| c.starts_with("LC_ALL=C zypper -n in")),
                 "{:?}",
                 h.commands()
             );
@@ -21531,7 +21699,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn prepare_refuses_only_the_host_whose_dry_run_removes_a_protected_package() {
-        let probe = "zypper -x -n in --dry-run -y -l pkg-a";
+        let probe = "LC_ALL=C zypper -x -n in --dry-run -y -l pkg-a";
         let (t1, h1) = target_answering("h1", probe, &dry_run_removing(&["glibc"]), 0, "");
         let (t2, h2) = target_answering("h2", probe, &dry_run_removing(&[]), 0, "");
         let mut group = HostsGroup::new(vec![t1, t2], false);
@@ -21554,11 +21722,15 @@ pub(crate) mod tests {
         assert!(err.reason.contains("glibc"), "{err:?}");
         assert_eq!(err.completed(), ["h2".to_owned()]);
         assert!(
-            !ran(&h1, "zypper -n in -y -l  pkg-a"),
+            !ran(&h1, "LC_ALL=C zypper -n in -y -l  pkg-a"),
             "{:?}",
             h1.commands()
         );
-        assert!(ran(&h2, "zypper -n in -y -l  pkg-a"), "{:?}", h2.commands());
+        assert!(
+            ran(&h2, "LC_ALL=C zypper -n in -y -l  pkg-a"),
+            "{:?}",
+            h2.commands()
+        );
         assert!(
             h1.file_contents(HISTORY_LOG).is_none(),
             "h1 prepared nothing"
@@ -21569,7 +21741,7 @@ pub(crate) mod tests {
     /// host of the group, the refused one included.
     #[tokio::test]
     async fn prepare_stamps_the_first_install_of_the_hosts_it_dispatches_to() {
-        let probe = "zypper -x -n in --dry-run -y -l pkg-a";
+        let probe = "LC_ALL=C zypper -x -n in --dry-run -y -l pkg-a";
         let (t1, _h1) = target_answering("h1", probe, &dry_run_removing(&["glibc"]), 0, "");
         let (t2, h2) = target_answering("h2", probe, &dry_run_removing(&[]), 0, "");
         let mut group = HostsGroup::new(vec![t1, t2], false);
@@ -21591,7 +21763,7 @@ pub(crate) mod tests {
         let ran = h2.commands();
         let prepare = ran
             .iter()
-            .position(|c| c == "zypper -n in -y -l  pkg-a")
+            .position(|c| c == "LC_ALL=C zypper -n in -y -l  pkg-a")
             .unwrap();
         let log = group.get("h2").unwrap().out();
         assert_eq!(log.len(), ran.len(), "{ran:?}");
@@ -21603,8 +21775,8 @@ pub(crate) mod tests {
     /// Mutation caught: every host the prepare was dispatched to stamped.
     #[tokio::test]
     async fn a_failed_prepare_leaves_no_stamp() {
-        let probe = "zypper -x -n in --dry-run -y -l pkg-a";
-        let install = "zypper -n in -y -l  pkg-a";
+        let probe = "LC_ALL=C zypper -x -n in --dry-run -y -l pkg-a";
+        let install = "LC_ALL=C zypper -n in -y -l  pkg-a";
         let failing = MockConnection::new("h1")
             .with_default(CommandLog::new("", "", "", 0, 0))
             .with_response(
@@ -21648,7 +21820,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn prepare_shell_quotes_a_malicious_package_name_in_the_dry_run() {
-        let probe = "zypper -x -n in --dry-run -y -l 'foo; rm -rf /'";
+        let probe = "LC_ALL=C zypper -x -n in --dry-run -y -l 'foo; rm -rf /'";
         let (t1, h1) = target_answering("h1", probe, &dry_run_removing(&[]), 0, "");
         let mut group = HostsGroup::new(vec![t1], false);
 
@@ -21668,7 +21840,7 @@ pub(crate) mod tests {
         let dry_runs: Vec<String> = h1
             .commands()
             .into_iter()
-            .filter(|c| c.starts_with("zypper -x "))
+            .filter(|c| c.starts_with("LC_ALL=C zypper -x "))
             .collect();
         assert_eq!(dry_runs, [probe.to_owned()]);
     }
@@ -21676,7 +21848,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn downgrade_refuses_only_the_host_whose_dry_run_removes_a_protected_package() {
         let probe = format!(
-            "zypper -x -n in --dry-run -C --oldpackage -y {}",
+            "LC_ALL=C zypper -x -n in --dry-run -C --oldpackage -y {}",
             quote_args(&["pkg-a=1.0-1"])
         );
         let versions = "pkg-a = 1.0-1\n";
@@ -21706,7 +21878,7 @@ pub(crate) mod tests {
         let downgraded = |h: &MockConnection| {
             h.commands()
                 .iter()
-                .any(|c| c.contains("&& zypper -n in -C --oldpackage"))
+                .any(|c| c.contains("&& LC_ALL=C zypper -n in -C --oldpackage"))
         };
         assert!(!downgraded(&h1), "{:?}", h1.commands());
         assert!(downgraded(&h2), "{:?}", h2.commands());
@@ -21718,7 +21890,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn downgrade_refuses_a_host_whose_dry_run_removes_a_package_outside_the_update() {
         let probe = format!(
-            "zypper -x -n in --dry-run -C --oldpackage -y {}",
+            "LC_ALL=C zypper -x -n in --dry-run -C --oldpackage -y {}",
             quote_args(&["pkg-a=1.0-1"])
         );
         let versions = "pkg-a = 1.0-1\n";
@@ -21754,7 +21926,7 @@ pub(crate) mod tests {
         let downgraded = |h: &MockConnection| {
             h.commands()
                 .iter()
-                .any(|c| c.contains("&& zypper -n in -C --oldpackage"))
+                .any(|c| c.contains("&& LC_ALL=C zypper -n in -C --oldpackage"))
         };
         assert!(!downgraded(&h1), "{:?}", h1.commands());
         assert!(downgraded(&h2), "{:?}", h2.commands());
@@ -21927,7 +22099,7 @@ pub(crate) mod tests {
         assert_eq!(downgrade_events(&h), ["downgrade-sent:pkg-a"]);
     }
 
-    const PREPARE_PROBE: &str = "zypper -x -n in --dry-run -y -l pkg-a";
+    const PREPARE_PROBE: &str = "LC_ALL=C zypper -x -n in --dry-run -y -l pkg-a";
 
     /// `update`'s embedded prepare is guarded like the standalone one: the
     /// refused host is left out of the update, its peer is patched.
@@ -21963,7 +22135,7 @@ pub(crate) mod tests {
         assert_eq!(err.completed(), ["h2".to_owned()]);
         assert!(ran(&h1, PREPARE_PROBE) && ran(&h2, PREPARE_PROBE));
         assert!(
-            !ran(&h1, "zypper -n in -y -l  pkg-a"),
+            !ran(&h1, "LC_ALL=C zypper -n in -y -l  pkg-a"),
             "{:?}",
             h1.commands()
         );
@@ -22110,7 +22282,7 @@ pub(crate) mod tests {
     /// A host whose dry run of installing `pkg-a` answers `104`, as does the
     /// real install; `patch` exits 0.
     fn not_found_target(hostname: &str) -> (Target, MockConnection) {
-        let install = "zypper -n in -y -l  pkg-a";
+        let install = "LC_ALL=C zypper -n in -y -l  pkg-a";
         sles15_on(
             hostname,
             MockConnection::new(hostname)
@@ -22147,7 +22319,11 @@ pub(crate) mod tests {
         .await;
 
         assert!(res.is_ok(), "{res:?}");
-        assert!(ran(&h, "zypper -n in -y -l  pkg-a"), "{:?}", h.commands());
+        assert!(
+            ran(&h, "LC_ALL=C zypper -n in -y -l  pkg-a"),
+            "{:?}",
+            h.commands()
+        );
         assert!(was_patched(&h), "{:?}", h.commands());
         assert!(
             degradations(&diagnostics)
@@ -22171,8 +22347,8 @@ pub(crate) mod tests {
                     CommandLog::new(PREPARE_PROBE, NOT_FOUND_STREAM, "", 104, 0),
                 )
                 .with_response(
-                    "zypper -n in -y -l pkg-a",
-                    CommandLog::new("zypper -n in -y -l pkg-a", "", "", 104, 0),
+                    "LC_ALL=C zypper -n in -y -l pkg-a",
+                    CommandLog::new("LC_ALL=C zypper -n in -y -l pkg-a", "", "", 104, 0),
                 ),
         );
         let mut group = HostsGroup::new(vec![t], false);
@@ -22181,7 +22357,11 @@ pub(crate) mod tests {
             .expect_err("the install itself finds no provider");
         assert_eq!(err.host.as_deref(), Some("h1"), "{err:?}");
         assert!(!err.reason.contains("dry run"), "{err:?}");
-        assert!(ran(&h, "zypper -n in -y -l pkg-a"), "{:?}", h.commands());
+        assert!(
+            ran(&h, "LC_ALL=C zypper -n in -y -l pkg-a"),
+            "{:?}",
+            h.commands()
+        );
 
         let (t, h) = not_found_target("h1");
         let mut group = HostsGroup::new(vec![t], false);
@@ -22200,7 +22380,11 @@ pub(crate) mod tests {
         .expect_err("the prepare itself finds no provider");
         assert_eq!(err.host.as_deref(), Some("h1"), "{err:?}");
         assert!(!err.reason.contains("dry run"), "{err:?}");
-        assert!(ran(&h, "zypper -n in -y -l  pkg-a"), "{:?}", h.commands());
+        assert!(
+            ran(&h, "LC_ALL=C zypper -n in -y -l  pkg-a"),
+            "{:?}",
+            h.commands()
+        );
     }
 
     #[tokio::test]
@@ -22228,7 +22412,11 @@ pub(crate) mod tests {
             "{:?}",
             h.commands()
         );
-        assert!(ran(&h, "zypper -n in -y -l  pkg-a"), "{:?}", h.commands());
+        assert!(
+            ran(&h, "LC_ALL=C zypper -n in -y -l  pkg-a"),
+            "{:?}",
+            h.commands()
+        );
         assert!(was_patched(&h), "{:?}", h.commands());
     }
 
@@ -22405,7 +22593,11 @@ pub(crate) mod tests {
         );
         for h in [&h1, &h2] {
             assert!(!was_patched(h), "{:?}", h.commands());
-            assert!(!ran(h, "zypper -n in -y -l  pkg-a"), "{:?}", h.commands());
+            assert!(
+                !ran(h, "LC_ALL=C zypper -n in -y -l  pkg-a"),
+                "{:?}",
+                h.commands()
+            );
             assert!(
                 !h.commands().iter().any(|c| c.starts_with("zypper -n ar ")),
                 "no test repository is added after the cancel: {:?}",
@@ -22485,11 +22677,15 @@ pub(crate) mod tests {
         assert!(res.is_ok(), "the update stands: {res:?}");
         assert!(was_patched(&h1) && was_patched(&h2));
         assert!(
-            !ran(&h1, "zypper -n in -y -l  pkg-a"),
+            !ran(&h1, "LC_ALL=C zypper -n in -y -l  pkg-a"),
             "{:?}",
             h1.commands()
         );
-        assert!(ran(&h2, "zypper -n in -y -l  pkg-a"), "{:?}", h2.commands());
+        assert!(
+            ran(&h2, "LC_ALL=C zypper -n in -y -l  pkg-a"),
+            "{:?}",
+            h2.commands()
+        );
         let naming: Vec<&str> = degradations(&diagnostics)
             .into_iter()
             .filter(|d| d.contains("h1"))
@@ -22530,7 +22726,11 @@ pub(crate) mod tests {
             "{:?}",
             h.commands()
         );
-        assert!(ran(&h, "zypper -n in -y -l  pkg-a"), "{:?}", h.commands());
+        assert!(
+            ran(&h, "LC_ALL=C zypper -n in -y -l  pkg-a"),
+            "{:?}",
+            h.commands()
+        );
     }
 
     /// A RHEL host, which takes the `YUM` entries.
@@ -22632,9 +22832,12 @@ pub(crate) mod tests {
     async fn a_yum_transaction_runs_unchecked_and_says_so() {
         let packages = ["pkg-a".to_owned()];
         for (verb, command) in [
-            ("install", "yum -y install pkg-a"),
-            ("uninstall", "yum -y remove pkg-a"),
-            ("prepare", "yum -y --disablerepo=*testing* install pkg-a"),
+            ("install", "LC_ALL=C yum -y install pkg-a"),
+            ("uninstall", "LC_ALL=C yum -y remove pkg-a"),
+            (
+                "prepare",
+                "LC_ALL=C yum -y --disablerepo=*testing* install pkg-a",
+            ),
         ] {
             let (t, h) = rhel_target("h1");
             let mut group = HostsGroup::new(vec![t], false);

@@ -285,7 +285,7 @@ async fn perform_install_runs_a_command_on_a_production_built_group() {
 
     assert_eq!(
         handle.commands(),
-        vec!["zypper -n in -y -l pkg-a".to_owned()],
+        vec!["LC_ALL=C zypper -n in -y -l pkg-a".to_owned()],
         "install must reach the host when the group is built the production way"
     );
     assert!(res.is_ok(), "a clean install returns Ok: {res:?}");
@@ -308,7 +308,7 @@ async fn perform_install_drives_installer_doer() {
 
     assert_eq!(
         handle.commands(),
-        vec!["zypper -n in -y -l pkg-a pkg-b".to_owned()]
+        vec!["LC_ALL=C zypper -n in -y -l pkg-a pkg-b".to_owned()]
     );
 }
 
@@ -323,7 +323,10 @@ async fn perform_uninstall_drives_uninstaller_doer() {
     assert!(res.is_ok(), "a clean uninstall returns Ok: {res:?}");
 
     // The *uninstaller* table, not the installer: `rm`, not `in`.
-    assert_eq!(handle.commands(), vec!["zypper -n rm pkg".to_owned()]);
+    assert_eq!(
+        handle.commands(),
+        vec!["LC_ALL=C zypper -n rm pkg".to_owned()]
+    );
 }
 
 /// A `zypper -x` dry run whose summary removes `names`.
@@ -346,7 +349,7 @@ async fn perform_uninstall_resolves_a_dry_run_before_removing() {
         MockConnection::new("h1")
             .with_default(CommandLog::new("", "done", "", 0, 1))
             .with_response(
-                "zypper -x -n rm --dry-run pkg",
+                "LC_ALL=C zypper -x -n rm --dry-run pkg",
                 dry_run_removing(&["pkg", "pkg-devel"]),
             ),
     );
@@ -360,8 +363,8 @@ async fn perform_uninstall_resolves_a_dry_run_before_removing() {
     assert_eq!(
         handle.commands(),
         vec![
-            "zypper -x -n rm --dry-run pkg".to_owned(),
-            "zypper -n rm pkg".to_owned()
+            "LC_ALL=C zypper -x -n rm --dry-run pkg".to_owned(),
+            "LC_ALL=C zypper -n rm pkg".to_owned()
         ]
     );
     assert_eq!(

@@ -48,7 +48,7 @@ async fn every_concrete_report_installs_through_the_shared_flow() {
         assert!(res.is_ok(), "{name}: {res:?}");
         assert_eq!(
             handle.commands(),
-            vec!["zypper -n in -y -l pkg-a".to_owned()],
+            vec!["LC_ALL=C zypper -n in -y -l pkg-a".to_owned()],
             "{name}"
         );
     }
@@ -64,7 +64,7 @@ async fn every_concrete_report_uninstalls_through_the_shared_flow() {
         assert!(res.is_ok(), "{name}: {res:?}");
         assert_eq!(
             handle.commands(),
-            vec!["zypper -n rm pkg-a".to_owned()],
+            vec!["LC_ALL=C zypper -n rm pkg-a".to_owned()],
             "{name}"
         );
     }
@@ -170,14 +170,17 @@ enum Guarded {
 async fn every_concrete_report_refuses_a_protected_removal_through_the_shared_flow() {
     for (name, report) in concrete_reports() {
         for (path, probe) in [
-            (Guarded::Uninstall, "zypper -x -n rm --dry-run pkg-a"),
+            (
+                Guarded::Uninstall,
+                "LC_ALL=C zypper -x -n rm --dry-run pkg-a",
+            ),
             (
                 Guarded::Downgrade,
-                "zypper -x -n in --dry-run -C --oldpackage -y 'pkg-a=1.0-1'",
+                "LC_ALL=C zypper -x -n in --dry-run -C --oldpackage -y 'pkg-a=1.0-1'",
             ),
             (
                 Guarded::PrepareForce,
-                "zypper -x -n in --dry-run -y -l --force-resolution pkg-a",
+                "LC_ALL=C zypper -x -n in --dry-run -y -l --force-resolution pkg-a",
             ),
         ] {
             let (mut group, handle) = group_refusing(probe);
@@ -233,15 +236,15 @@ async fn every_concrete_report_refuses_a_package_its_config_protects() {
     ];
     for (name, report) in reports {
         for (path, probe) in [
-            ("install", "zypper -x -n in --dry-run -y -l pkg-a"),
-            ("uninstall", "zypper -x -n rm --dry-run pkg-a"),
+            ("install", "LC_ALL=C zypper -x -n in --dry-run -y -l pkg-a"),
+            ("uninstall", "LC_ALL=C zypper -x -n rm --dry-run pkg-a"),
             (
                 "downgrade",
-                "zypper -x -n in --dry-run -C --oldpackage -y 'pkg-a=1.0-1'",
+                "LC_ALL=C zypper -x -n in --dry-run -C --oldpackage -y 'pkg-a=1.0-1'",
             ),
             (
                 "prepare --force",
-                "zypper -x -n in --dry-run -y -l --force-resolution pkg-a",
+                "LC_ALL=C zypper -x -n in --dry-run -y -l --force-resolution pkg-a",
             ),
         ] {
             let (mut group, _handle) = group_removing(probe, "netsvc");
@@ -307,7 +310,7 @@ async fn every_concrete_report_guards_both_update_prepares_with_its_config() {
                 "https://example/repo".to_owned(),
             );
             let (mut group, _handle) =
-                group_removing("zypper -x -n in --dry-run -y -l pkg-a", "netsvc");
+                group_removing("LC_ALL=C zypper -x -n in --dry-run -y -l pkg-a", "netsvc");
             let mut diag = Vec::new();
 
             let _ = report.perform_update(&mut group, options, &mut diag).await;

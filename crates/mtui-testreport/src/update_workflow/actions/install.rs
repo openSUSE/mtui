@@ -8,17 +8,17 @@ use crate::update_workflow::{Family, family};
 
 /// zypper install.
 fn zypper() -> ActionCommands {
-    ActionCommands::command_only("zypper -n in -y -l $packages")
+    ActionCommands::command_only("LC_ALL=C zypper -n in -y -l $packages")
 }
 
 /// yum install.
 fn yum() -> ActionCommands {
-    ActionCommands::command_only("yum -y install $packages")
+    ActionCommands::command_only("LC_ALL=C yum -y install $packages")
 }
 
 /// slmicro (transactional) install.
 fn slmicro() -> ActionCommands {
-    ActionCommands::with_reboot("transactional-update -n pkg install $packages")
+    ActionCommands::with_reboot("LC_ALL=C transactional-update -n pkg install $packages")
 }
 
 /// The install command for `(release, transactional)`, or `None` for an
@@ -48,7 +48,7 @@ mod tests {
             let cmds = installer(rel, false).expect("zypper installer");
             assert_eq!(
                 cmds.render_command(&pkgs("pkg-a pkg-b")).unwrap(),
-                "zypper -n in -y -l pkg-a pkg-b"
+                "LC_ALL=C zypper -n in -y -l pkg-a pkg-b"
             );
             assert!(cmds.reboot.is_none());
         }
@@ -57,7 +57,10 @@ mod tests {
     #[test]
     fn yum_key_resolves() {
         let cmds = installer("YUM", false).expect("yum installer");
-        assert_eq!(cmds.render_command(&pkgs("p")).unwrap(), "yum -y install p");
+        assert_eq!(
+            cmds.render_command(&pkgs("p")).unwrap(),
+            "LC_ALL=C yum -y install p"
+        );
     }
 
     #[test]
@@ -65,7 +68,7 @@ mod tests {
         let cmds = installer("slmicro", true).expect("slmicro installer");
         assert_eq!(
             cmds.render_command(&pkgs("p")).unwrap(),
-            "transactional-update -n pkg install p"
+            "LC_ALL=C transactional-update -n pkg install p"
         );
         assert_eq!(
             cmds.render_reboot().unwrap(),
