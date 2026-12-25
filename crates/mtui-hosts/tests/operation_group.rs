@@ -422,6 +422,90 @@ async fn uninstall_shell_quotes_a_malicious_package_name_in_the_dry_run() {
     );
 }
 
+/// A [`PlanProvider`] that judges what an install left by its whole output.
+struct JudgingProvider;
+
+impl PlanProvider for JudgingProvider {
+    fn doer(&self, _role: &str, _release: &str, _transactional: bool) -> Result<Doer, HostError> {
+        Ok(Doer::new("zypper -n in $packages", "systemctl reboot"))
+    }
+
+    fn check(&self, _role: &str, _release: &str, _transactional: bool) -> Check {
+        Box::new(|_a: CheckArgs<'_>| Ok(()))
+    }
+
+    fn may_have_installed(&self, release: &str, transactional: bool, a: CheckArgs<'_>) -> bool {
+        assert_eq!((release, transactional), ("15", false));
+        assert_eq!(
+            (a.stdin, a.stdout, a.stderr),
+            ("zypper -n in pkg-a", "out", "err")
+        );
+        (a.hostname, a.exitcode) != ("h1", 104)
+    }
+}
+
+/// The packages recorded as installed on `h1` and `h2` after `op` over `pkg-a`
+/// ended in `104` on both, with `pkg-z` recorded before.
+async fn recorded_after(
+    provider: Arc<dyn PlanProvider>,
+    op: fn(Vec<String>) -> Operation,
+) -> [Vec<String>; 2] {
+    let targets = ["h1", "h2"].map(|name| {
+        let conn = mtui_hosts::MockConnection::new(name).with_default(CommandLog::new(
+            "zypper -n in pkg-a",
+            "out",
+            "err",
+            104,
+            0,
+        ));
+        let mut t = Target::with_connection(name, TargetState::Enabled, Box::new(conn));
+        let system = System::new(
+            SystemProduct::new("SLES", "15.5", "x86_64"),
+            BTreeSet::new(),
+            false,
+        );
+        t.set_system(system, false);
+        t.note_installed(&["pkg-z".to_owned()]);
+        t
+    });
+    let mut group = HostsGroup::new(targets.into(), false).with_plan_provider(provider);
+    let _ = op(vec!["pkg-a".to_owned()])
+        .with_allow_removal(true)
+        .run(&mut group)
+        .await
+        .expect("a wired group runs");
+    ["h1", "h2"].map(|h| group.get(h).unwrap().leftovers().installed)
+}
+
+#[tokio::test]
+async fn an_install_is_recorded_unless_the_provider_says_it_left_nothing() {
+    assert_eq!(
+        recorded_after(Arc::new(JudgingProvider), Operation::install).await,
+        [vec!["pkg-z"], vec!["pkg-a", "pkg-z"]]
+    );
+    // A provider without a judgement keeps the record.
+    assert_eq!(
+        recorded_after(
+            Arc::new(FailingOnProvider { failing: "h1" }),
+            Operation::install
+        )
+        .await,
+        [vec!["pkg-a", "pkg-z"], vec!["pkg-a", "pkg-z"]]
+    );
+}
+
+#[tokio::test]
+async fn an_uninstall_records_nothing_as_installed() {
+    assert_eq!(
+        recorded_after(
+            Arc::new(FailingOnProvider { failing: "h1" }),
+            Operation::uninstall
+        )
+        .await,
+        [vec!["pkg-z"], vec!["pkg-z"]]
+    );
+}
+
 /// A [`PlanProvider`] whose check fails on the host named `failing`.
 struct FailingOnProvider {
     failing: &'static str,

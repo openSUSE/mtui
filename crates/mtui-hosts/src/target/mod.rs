@@ -273,8 +273,8 @@ pub struct HostLeftovers {
     pub pool_claim: Option<CloseRelease>,
     /// Where the test update repositories the session added stand.
     pub test_repos: TestRepos,
-    /// Packages the session's `install` put on the host and no later
-    /// `uninstall` removed.
+    /// Packages the session's `install` put, or may have put, on the host and
+    /// no later `uninstall` removed.
     pub installed: Vec<String>,
     /// The update the session patched onto the host and did not roll back.
     pub applied: Option<AppliedUpdate>,
@@ -1019,9 +1019,15 @@ impl Target {
         self.packages = packages;
     }
 
-    /// Records that this session's `install` put `packages` on the host.
+    /// Records `packages` as left on the host by this session's `install`.
     pub fn note_installed(&mut self, packages: &[String]) {
         self.installed.extend(packages.iter().cloned());
+    }
+
+    /// Puts back the installed packages recorded before an install that turned
+    /// out to have installed nothing.
+    pub fn restore_installed(&mut self, earlier: Vec<String>) {
+        self.installed = earlier.into_iter().collect();
     }
 
     /// Records that `packages` are not on the host: this session's `uninstall`

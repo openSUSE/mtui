@@ -186,6 +186,19 @@ pub trait OperationGroup: Send {
     /// another owner.
     async fn update_lock(&mut self) -> Result<(), HostError>;
 
+    /// Records `packages` as installed on each enabled host in `hosts`, before the
+    /// install is sent. Returns those hosts, each with the packages recorded before,
+    /// for [`settle_install`](Self::settle_install).
+    fn note_install_sent(
+        &mut self,
+        hosts: &BTreeSet<String>,
+        packages: &[String],
+    ) -> BTreeMap<String, Vec<String>>;
+
+    /// Puts the `earlier` record back on each host whose last command cannot have
+    /// installed anything ([`PlanProvider::may_have_installed`]).
+    fn settle_install(&mut self, earlier: BTreeMap<String, Vec<String>>);
+
     /// Runs the per-host command map.
     async fn run(&mut self, commands: HostCommandMap);
 
@@ -453,7 +466,14 @@ impl Operation {
                 done: self.kind.history_label(),
                 packages: self.packages.join(" "),
             };
-            dispatch(group, &dry_runs, commands, reboot, &mut plans, &history).await
+            let installing = match self.kind {
+                OperationKind::Install => Some(self.packages.as_slice()),
+                OperationKind::Uninstall => None,
+            };
+            dispatch(
+                group, &dry_runs, commands, reboot, &mut plans, &history, installing,
+            )
+            .await
         };
         let reboot_failures = reboot_report.failures();
 
@@ -499,7 +519,8 @@ impl History {
 /// [`Operation::run`]'s dispatch: runs the commands on every host the guard did not
 /// refuse, records `history`, checks each host, and reboots the transactional hosts
 /// whose check passed. A `history.sent` row is written on dispatch and the
-/// `history.done` row only for the hosts whose check and reboot then passed.
+/// `history.done` row only for the hosts whose check and reboot then passed. The
+/// packages `installing` names are recorded on the hosts they may be left on.
 async fn dispatch(
     group: &mut dyn OperationGroup,
     dry_runs: &DryRuns,
@@ -507,6 +528,7 @@ async fn dispatch(
     reboot: HostCommandMap,
     plans: &mut [HostPlan],
     history: &History,
+    installing: Option<&[String]>,
 ) -> (Vec<(String, CheckFailure)>, RebootReport) {
     let refused: BTreeSet<String> = dry_runs
         .verdicts
@@ -519,7 +541,13 @@ async fn dispatch(
         .filter(|(host, _)| !refused.contains(host))
         .collect();
     let dispatched: BTreeSet<String> = commands.iter().map(|(h, _)| h.clone()).collect();
+    // A forced abort drops this future at an await while the package manager may go on.
+    let earlier = installing.map(|packages| group.note_install_sent(&dispatched, packages));
     group.run(commands).await;
+    // Before the history write, which redials a lost host and can be aborted there.
+    if let Some(earlier) = earlier {
+        group.settle_install(earlier);
+    }
 
     // Record history after the command dispatched but before the reboot: a host that
     // never comes back cannot be written to afterwards.
@@ -604,6 +632,18 @@ pub trait PlanProvider: Send + Sync {
     /// Resolves the post-run [`Check`] for `role` at `(release, transactional)`;
     /// infallible, as a missing entry yields a no-op check.
     fn check(&self, role: &str, release: &str, transactional: bool) -> Check;
+
+    /// Whether an install at `(release, transactional)` that ended as `output` says
+    /// may have left packages on the host, whatever its [`Check`] says. Without a
+    /// judgement of its own a provider assumes so.
+    fn may_have_installed(
+        &self,
+        _release: &str,
+        _transactional: bool,
+        _output: CheckArgs<'_>,
+    ) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]
@@ -837,6 +877,16 @@ mod tests {
             self.ran = true;
             self.events.lock().unwrap().push(Event::Run(commands));
         }
+
+        fn note_install_sent(
+            &mut self,
+            _hosts: &BTreeSet<String>,
+            _packages: &[String],
+        ) -> BTreeMap<String, Vec<String>> {
+            BTreeMap::new()
+        }
+
+        fn settle_install(&mut self, _earlier: BTreeMap<String, Vec<String>>) {}
 
         fn cancel_requested(&self) -> bool {
             self.cancel_on_first_run && self.ran

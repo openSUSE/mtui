@@ -528,8 +528,10 @@ client sees it too):
   (`set_repo --remove`, the rollback's) overrides it. Either warning ends: with
   the update loaded, reconnect the host and run `set_repo --remove`;
 - packages this session's `install` put there that no later `uninstall`
-  removed. mtui does not check beforehand which of them were already
-  installed, so the line says some may have been;
+  removed. An `install` that failed counts too where it may have installed
+  some of them. One that was aborted while its command ran counts on every
+  host it was sent to, as for `prepare` below. mtui does not check beforehand
+  which of them were already installed, so the line says some may have been;
 - an `update` this session patched onto the host that no completed
   `downgrade` has rolled back since, named first, with its RRID and packages:
   `<RRID> applied (<packages>) and not rolled back`. A host whose patch failed
