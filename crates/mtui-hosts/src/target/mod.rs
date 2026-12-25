@@ -511,6 +511,18 @@ impl Target {
         let _ = self.unlock_reporting(LockKind::Op, force).await;
     }
 
+    /// [`unlock`](Self::unlock) without force, only if this target has the lock, or a
+    /// file it could not write, on record: another target of the process writes its
+    /// line before it is on record, and that line would read as ours. One it creates
+    /// or re-stamps while this runs can still be hit. The outcome is on record for
+    /// [`leftovers`](Self::leftovers), as after a [`close`](Self::close).
+    pub async fn unlock_recorded(&mut self) {
+        if self.holds_operation_lock() || self.may_have_left_file(LockKind::Op) {
+            self.lock_release = CloseRelease::Unfinished;
+            self.lock_release = CloseRelease::of(&self.unlock_reporting(LockKind::Op, false).await);
+        }
+    }
+
     /// Releases this target's `kind` lock, returning the raw outcome so group fan-outs
     /// can tell a benign contended lock ([`HostError::TargetLocked`]) from a real
     /// transport failure; unlike [`unlock`](Self::unlock) it hands the result back (each

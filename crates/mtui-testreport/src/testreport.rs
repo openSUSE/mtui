@@ -300,6 +300,42 @@ impl TestReportBase {
         ours
     }
 
+    /// Releases this report's operation lock, each within `budget`, on the
+    /// unattached hosts [`take_unattached`](Self::take_unattached) leaves listed
+    /// for another session: that session could not work under it. The pool claim
+    /// stays, as it may be the other session's by now, and so does the entry.
+    /// Returns the hosts that keep the operation lock, unless it is another
+    /// owner's by now.
+    pub fn unlock_contested(
+        &self,
+        budget: std::time::Duration,
+    ) -> impl Future<Output = Vec<String>> + Send + use<> {
+        let (contested, rest) = self
+            .unattached
+            .take()
+            .into_iter()
+            .partition::<Vec<_>, _>(|u| self.held_by_another_session(u.target.hostname()));
+        self.unattached.list().extend(rest);
+        let mut contested = Releasing {
+            hosts: contested.into_iter().map(|host| (host, false)).collect(),
+            kept: self.unattached.clone(),
+            claims: None,
+        };
+        async move {
+            let unlocks = contested
+                .hosts
+                .iter_mut()
+                .map(|(host, _)| tokio::time::timeout(budget, host.target.unlock_recorded()));
+            futures::future::join_all(unlocks).await;
+            let kept = contested.hosts.iter().filter(|(host, _)| {
+                let left = host.target.leftovers().operation_lock;
+                left.is_some_and(|why| why != mtui_hosts::CloseRelease::TakenOver)
+            });
+            kept.map(|(host, _)| host.target.hostname().to_owned())
+                .collect()
+        }
+    }
+
     /// Whether another session of this process holds `host` for the same RRID.
     fn held_by_another_session(&self, host: &str) -> bool {
         match (self.arbiter, self.owner.as_ref()) {
@@ -729,12 +765,14 @@ pub trait TestReport {
     /// The hosts of [`TestReportBase::unattached`] are released and disconnected
     /// here, under the same budget, and never join the group: the caller may
     /// close that with a boot action. One not released stays listed, also when
-    /// this call is dropped.
+    /// this call is dropped, and so does one another session of the same update
+    /// holds, which loses this report's operation lock only.
     ///
     /// Idempotent, and a no-op with no pool claims and no unattached hosts.
     async fn release_pool_claims(&mut self, budget: std::time::Duration) -> Vec<String> {
         let base = self.base_mut();
         let mut waiting = Releasing::new(base);
+        let contested = base.unlock_contested(budget);
         let claims: BTreeSet<String> = base
             .pool_claims
             .iter()
@@ -747,14 +785,16 @@ pub trait TestReport {
             base.targets
                 .pool_unlock_collecting(false, &claims, &collected),
         );
-        let _ = tokio::join!(unlock, waiting.release(budget));
+        let (_, (), contested) = tokio::join!(unlock, waiting.release(budget), contested);
         let finished = collected.into_inner().unwrap_or_else(|e| e.into_inner());
         let mut unfinished: Vec<String> = claims
             .into_iter()
             .filter(|host| !finished.contains_key(host))
             .collect();
         unfinished.extend(waiting.unreleased());
+        unfinished.extend(contested);
         unfinished.sort();
+        unfinished.dedup();
         drop(waiting);
         base.pool_claims.clear();
         base.slot_candidates.clear();
@@ -1936,6 +1976,232 @@ mod tests {
         let target = Target::with_connection("h1", state, conn);
         base.unattached.push(Unattached { target, pool: true });
         assert!(base.leftovers().is_empty());
+    }
+
+    /// A report that left `target` unattached while another session of the same
+    /// update holds the host in-process.
+    fn contested(target: Target) -> MetaReport {
+        let rrid = "SUSE:Maintenance:1:1".to_owned();
+        let arbiter: &'static HostArbiter = Box::leak(Box::new(HostArbiter::new()));
+        assert!(arbiter.try_acquire("h1", &("reg-2".to_owned(), rrid.clone())));
+        let mut base = TestReportBase::new(config());
+        base.arbiter = Some(arbiter);
+        base.owner = Some(("reg-1".to_owned(), rrid));
+        base.unattached.push(Unattached { target, pool: true });
+        MetaReport { base }
+    }
+
+    fn lock_target(conn: &mtui_hosts::MockConnection) -> Target {
+        let state = mtui_types::enums::TargetState::Enabled;
+        Target::with_connection("h1", state, Box::new(conn.clone()))
+    }
+
+    const OP: &str = mtui_hosts::TARGET_LOCK_PATH;
+
+    /// Whoever wrote the operation lock now on the host, only the one this
+    /// report has on record is its to remove.
+    #[tokio::test]
+    async fn a_contested_host_keeps_every_operation_lock_but_the_reports_own() {
+        let me = Config::default().session_user;
+        let pid = std::process::id();
+        for (whose, line) in [
+            ("another tester's", "1700000000:otheruser:99".to_owned()),
+            ("another process's", format!("1700000000:{me}:{}", pid + 1)),
+        ] {
+            let conn = mtui_hosts::MockConnection::new("h1");
+            let mut target = lock_target(&conn);
+            target.lock("testing of x").await.unwrap();
+            let conn = conn.with_file(OP, line.clone());
+
+            let mut r = contested(target);
+            let left = r.release_pool_claims(Duration::from_secs(5)).await;
+
+            assert_eq!(conn.file_contents(OP), Some(line.into_bytes()), "{whose}");
+            assert_eq!(left, Vec::<String>::new(), "{whose} is not ours to finish");
+            assert_eq!(op_left(&r), Some(CloseRelease::TakenOver), "{whose}");
+        }
+
+        // Another target of this process, on record in the shared registry.
+        let conn = mtui_hosts::MockConnection::new("h1");
+        let holders = mtui_hosts::OpLockHolders::default();
+        let mut target = lock_target(&conn);
+        target.set_op_lock_holders(holders.clone());
+        target.lock("testing of x").await.unwrap();
+        let fresh = mtui_hosts::MockConnection::new("h1");
+        let mut sibling = lock_target(&fresh);
+        sibling.set_op_lock_holders(holders);
+        sibling.lock("").await.unwrap();
+        let line = fresh.file_contents(OP).unwrap();
+        let conn = conn.with_file(OP, line.clone());
+
+        let mut r = contested(target);
+        let left = r.release_pool_claims(Duration::from_secs(5)).await;
+
+        assert_eq!(conn.file_contents(OP), Some(line), "a sibling's");
+        assert_eq!(left, Vec::<String>::new());
+        assert_eq!(op_left(&r), Some(CloseRelease::TakenOver));
+    }
+
+    use mtui_hosts::CloseRelease;
+
+    /// Why the report's leftover lines call the operation lock on `h1` left.
+    fn op_left(r: &MetaReport) -> Option<CloseRelease> {
+        r.base()
+            .leftovers()
+            .get("h1")
+            .and_then(|l| l.operation_lock)
+    }
+
+    /// A lock file `target` creates and is cut off from writing.
+    async fn leave_empty_lock(conn: &mtui_hosts::MockConnection) -> Target {
+        let mut target = lock_target(conn);
+        // Cut off while the empty file is given its time to settle.
+        tokio::time::timeout(Duration::from_millis(50), target.lock("testing of x"))
+            .await
+            .expect_err("fixture: still settling");
+        assert_eq!(conn.file_contents(OP), Some(Vec::new()), "fixture");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        conn.set_mtime(OP, now - 10);
+        target
+    }
+
+    #[tokio::test]
+    async fn a_teardown_names_a_contested_host_that_keeps_the_reports_lock() {
+        for failing in [false, true] {
+            let mut conn = mtui_hosts::MockConnection::new("h1");
+            if failing {
+                conn = conn.failing_sftp_remove();
+            }
+            let mut held = lock_target(&conn);
+            held.lock("testing of x").await.unwrap();
+            let unwritten = leave_empty_lock(
+                &mtui_hosts::MockConnection::new("h1")
+                    .with_exclusive_write_left_empty(OP)
+                    .failing_sftp_remove(),
+            )
+            .await;
+
+            let mut r = contested(held);
+            let left = r.release_pool_claims(Duration::from_secs(5)).await;
+            if failing {
+                assert_eq!(left, ["h1"]);
+                assert_eq!(op_left(&r), Some(CloseRelease::Attempted));
+                let mut r = contested(unwritten);
+                let left = r.release_pool_claims(Duration::from_secs(5)).await;
+                assert_eq!(left, ["h1"], "the file it could not write");
+            } else {
+                assert_eq!(left, Vec::<String>::new());
+                assert_eq!(op_left(&r), None);
+            }
+        }
+    }
+
+    /// `add_host -t X -t X` cut off leaves two entries of one host.
+    #[tokio::test]
+    async fn a_teardown_names_a_contested_host_once() {
+        let conn = mtui_hosts::MockConnection::new("h1").failing_sftp_remove();
+        let (mut one, mut two) = (lock_target(&conn), lock_target(&conn));
+        one.lock("testing of x").await.unwrap();
+        two.lock("testing of x").await.unwrap();
+        let mut r = contested(one);
+        let two = Unattached {
+            target: two,
+            pool: true,
+        };
+        r.base_mut().unattached.push(two);
+
+        let left = r.release_pool_claims(Duration::from_secs(5)).await;
+
+        assert_eq!(left, ["h1"]);
+    }
+
+    /// The reason of an earlier, failed release does not outlive a later one
+    /// that hangs.
+    #[tokio::test(start_paused = true)]
+    async fn a_teardown_says_a_hung_release_was_abandoned() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        gate.notify_one();
+        let conn = mtui_hosts::MockConnection::new("h1")
+            .with_blocking_sftp_remove(Arc::clone(&gate))
+            .failing_sftp_remove();
+        let mut target = lock_target(&conn);
+        target.lock("testing of x").await.unwrap();
+        let mut r = contested(target);
+        r.release_pool_claims(Duration::from_secs(5)).await;
+        assert_eq!(op_left(&r), Some(CloseRelease::Attempted), "fixture");
+
+        let left = r.release_pool_claims(Duration::from_secs(5)).await;
+
+        assert_eq!(left, ["h1"]);
+        assert_eq!(op_left(&r), Some(CloseRelease::Unfinished));
+    }
+
+    /// The other session writes its lock file before it records it, so a line of
+    /// this process proves nothing to a report with no lock on record.
+    #[tokio::test]
+    async fn a_contested_host_keeps_an_operation_lock_the_report_never_took() {
+        let me = Config::default().session_user;
+        let line = format!("1700000000:{me}:{}:testing of x", std::process::id());
+        let conn = mtui_hosts::MockConnection::new("h1").with_file(OP, line);
+
+        contested(lock_target(&conn))
+            .release_pool_claims(Duration::from_secs(5))
+            .await;
+
+        assert!(conn.file_contents(OP).is_some());
+    }
+
+    /// A lock file the report created and could not write blocks the other
+    /// session just the same.
+    #[tokio::test]
+    async fn a_contested_host_loses_a_lock_file_the_report_left_empty() {
+        let conn = mtui_hosts::MockConnection::new("h1").with_exclusive_write_left_empty(OP);
+        let target = leave_empty_lock(&conn).await;
+
+        contested(target)
+            .release_pool_claims(Duration::from_secs(5))
+            .await;
+
+        assert_eq!(conn.file_contents(OP), None);
+    }
+
+    /// A host no other session holds is released whole elsewhere.
+    #[tokio::test]
+    async fn an_uncontested_host_is_left_to_the_full_release() {
+        let conn = mtui_hosts::MockConnection::new("h1");
+        let mut target = lock_target(&conn);
+        target.lock("testing of x").await.unwrap();
+        let base = TestReportBase::new(config());
+        base.unattached.push(Unattached { target, pool: true });
+
+        base.unlock_contested(Duration::from_secs(5)).await;
+
+        assert!(conn.file_contents(OP).is_some());
+        assert_eq!(base.unattached.names(), ["h1"]);
+    }
+
+    /// Dropped or out of time, the host stays listed.
+    #[tokio::test(start_paused = true)]
+    async fn a_teardown_bounds_the_release_of_a_contested_host_and_keeps_it() {
+        for cut in [Duration::from_secs(1), Duration::from_secs(60)] {
+            let conn =
+                mtui_hosts::MockConnection::new("h1").with_blocking_sftp_remove(Arc::default());
+            let mut target = lock_target(&conn);
+            target.lock("testing of x").await.unwrap();
+            let mut r = contested(target);
+            let started = tokio::time::Instant::now();
+
+            let teardown = r.release_pool_claims(Duration::from_secs(5));
+            let done = tokio::time::timeout(cut, teardown).await;
+
+            assert_eq!(started.elapsed(), cut.min(Duration::from_secs(5)));
+            let named = (cut > Duration::from_secs(5)).then(|| vec!["h1".to_owned()]);
+            assert_eq!(done.ok(), named);
+            assert_eq!(r.base().unattached.names(), ["h1"]);
+        }
     }
 
     /// `unload` cancelled while a host hangs leaves the template loaded: the

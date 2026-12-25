@@ -1646,6 +1646,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- With two sessions of one process on the same Product Increment, an operation
+  lock that a cut-off `add_host` of one session left on a host made `update`
+  and the other operations refuse in the session that attached the host since.
+  The first session's next `add_host` left the lock there, and so did its
+  `unload`. Both now remove it, if the host answers, and leave the pool claim
+  to the other session. That session does not take a testing lock of its own on
+  the host afterwards (#1298).
 - The package version query no longer depends on the host's locale. On a
   host whose system language rpm has a translation for, such as French or
   Czech, a package that is not installed was reported as `not checked`
