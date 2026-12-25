@@ -590,12 +590,22 @@ impl Target {
         self.slot(kind).is_some_and(TargetLock::may_have_left_file)
     }
 
+    /// [`TargetLock::read_nothing`] of the operation lock.
+    #[must_use]
+    pub(crate) fn read_no_lock(&self) -> bool {
+        self.lock.as_ref().is_some_and(TargetLock::read_nothing)
+    }
+
     /// Settles what is on record of an operation lock file this target created
     /// but could not write: held when the line landed, removed when it did not.
-    /// Best-effort; a file that cannot be settled stays on record.
-    pub(crate) async fn settle_left_lock(&mut self) {
-        if let Some(lock) = self.lock.as_mut() {
-            let _ = lock.clear_unwritten().await;
+    /// Returns whether it removed the file. Reads the host only with such a record.
+    ///
+    /// # Errors
+    /// As [`TargetLock::clear_unwritten`]; the file stays on record.
+    pub(crate) async fn settle_left_lock(&mut self) -> Result<bool> {
+        match self.lock.as_mut() {
+            Some(lock) => lock.clear_unwritten().await,
+            None => Ok(false),
         }
     }
 

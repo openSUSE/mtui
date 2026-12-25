@@ -5018,6 +5018,75 @@ pub(crate) mod tests {
     /// in `commands()`: a fixture that never answered it would prove nothing.
     const INSTALLED_PROBE: &str = "rpm -qa --qf '%{NAME}\\n'";
 
+    /// The re-take after the reboot lands, with neither its reply nor the read
+    /// that would confirm it, and the update's own releases come after it.
+    #[tokio::test]
+    async fn an_update_keeps_a_reservation_whose_retake_after_the_reboot_was_not_confirmed() {
+        const COMMENT: &str = "testing of SUSE:SLFO:1.2:3";
+        let own = format!(
+            "1700000000:{}:{}:{COMMENT}",
+            Config::default().session_user,
+            std::process::id()
+        );
+        for options in [
+            UpdateOptions::default(),
+            UpdateOptions::default().noprepare(),
+        ] {
+            // Creates: the reservation, the first step's lock, then the re-take,
+            // whose reboot took the file away.
+            let retake = MockSftpOp::Write {
+                path: TARGET_LOCK_PATH.into(),
+                exclusive: true,
+            };
+            let conn = MockConnection::new("h1")
+                .with_default(CommandLog::new("", "", "", 0, 0))
+                .with_changing_boot_id()
+                .with_file(TARGET_LOCK_PATH, own.clone().into_bytes())
+                .with_exclusive_write_unanswered(TARGET_LOCK_PATH)
+                .with_open_error_after_create(TARGET_LOCK_PATH)
+                .with_plant_before_nth(retake, 3, TARGET_LOCK_PATH, None, None);
+            let h1 = conn.clone();
+            let mut t = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+            t.set_system(
+                System::new(
+                    SystemProduct::new("SL-Micro", "6.0", "x86_64"),
+                    BTreeSet::new(),
+                    true,
+                ),
+                true,
+            );
+            t.lock(COMMENT).await.expect("reserved");
+            let mut group = HostsGroup::new(vec![t], false);
+            let mut diagnostics = Vec::new();
+
+            let res = perform_update(
+                &mut group,
+                &report_with_rrid(),
+                &["pkg-a".to_owned()],
+                "42",
+                "7",
+                None,
+                options.allow_removal(),
+                &mut diagnostics,
+            )
+            .await;
+
+            let remove = MockSftpOp::Remove(TARGET_LOCK_PATH.into());
+            assert!(!h1.sftp_ops().contains(&remove), "removed: {options:?}");
+            assert!(res.is_ok(), "{options:?}: {res:?}");
+            let lost = degradations(&diagnostics)
+                .iter()
+                .filter(|d| d.contains("h1: re-take of the operation lock"))
+                .count();
+            assert_eq!(lost, 1, "{options:?}: {diagnostics:?}");
+            let line = h1.file_contents(TARGET_LOCK_PATH).expect("still reserved");
+            assert!(
+                String::from_utf8_lossy(&line).ends_with(COMMENT),
+                "{options:?}: {line:?}"
+            );
+        }
+    }
+
     /// An enabled transactional SL-Micro target answering the `--installed`
     /// probe with `stdout`/`exit`, and every other command cleanly.
     ///

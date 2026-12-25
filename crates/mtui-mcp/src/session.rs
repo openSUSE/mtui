@@ -622,9 +622,8 @@ impl AbortUnlock {
                 LockOutcome::Released => self.unlocked.push(host),
                 LockOutcome::Contended(owner) => self.contended.push((host, owner)),
                 LockOutcome::Failed(reason) => self.failed.push((host, reason)),
-                // Unreachable on `unlock_held`'s fan-out: its select predicate
-                // (`Target::holds_unmarked_operation_lock`) already excludes an
-                // unconnected target, so `Skipped` never reaches here either.
+                // Unreachable: `unlock_held` takes no lock and leaves `Skipped`
+                // hosts out.
                 // Ignored rather than folded into a bucket (as the `unlock`
                 // command's own match does) — inventing a verdict for an
                 // impossible outcome is how a reply starts claiming things
