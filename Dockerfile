@@ -68,7 +68,8 @@ ARG BUILD_REVISION=unknown
 # openssh-clients is for debugging only: mtui itself speaks SSH through its
 # russh stack, never through this binary. ca-certificates-mozilla already
 # ships in the base; naming it keeps the TLS trust explicit across refreshes.
-RUN zypper --non-interactive install --no-recommends openssh-clients ca-certificates-mozilla && zypper clean --all
+# --allow-downgrade: the base image can be a snapshot ahead of the repository.
+RUN zypper --non-interactive install --no-recommends --allow-downgrade openssh-clients ca-certificates-mozilla && zypper clean --all
 # Fixed UID so a numeric `run --user` and volume ownership stay predictable.
 RUN useradd --create-home --uid 10001 --user-group mtui
 # Root-owned and mode-pinned: a process running as mtui must not be able to
