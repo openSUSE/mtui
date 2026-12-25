@@ -181,7 +181,11 @@ by timestamp past `stale_age`.
 lock it finds, without attaching or reaping: each holder object gains `lease`
 (`"live"`, `"expired"`, `"unknown"`, or `null` for an unleased line),
 `renewed_secs_ago`, `instance`, `mine` (held by the session user) and
-`this_process`. `list_refhosts` with `mine: true` keeps only the hosts the
+`this_process`. A host held only inside this process has no line at all: `since`
+is `"unknown"`, the lease fields are `null` and `this_process` is `true`. The
+JSON does not tell sessions apart: `pool` is the holding RRID also when another
+session has loaded the same update and holds the host.
+`list_refhosts` with `mine: true` keeps only the hosts the
 session user holds, and `unlock` with `expired: true` removes the session
 user's expired leases on the named hosts, or on every refhost.
 `list_refhosts` with `summary: true` answers "is there a free host for this
@@ -1569,7 +1573,10 @@ and nothing is written there.
   candidate already serving another slot of the update, or a mix of the two,
   no candidate connected (unreachable, `products unreadable: <error>` for a
   host that accepts SSH but whose products or root mode cannot be read,
-  claimed remotely, `operation lock held by <user> since <time>` for another
+  claimed remotely, claimed by a template of the same process (`claimed by
+  <RRID> in this mtui process, freed by remove_host or unload there`, with
+  `another session's <RRID>` for a template of another session),
+  `operation lock held by <user> since <time>` for another
   owner's live operation lock, or refused because the update workflow cannot
   drive it: `no command set for <Product version>, <root mode>` with the root mode as
   detected, such as `transactional` or
@@ -1976,7 +1983,8 @@ and nothing is written there.
   operation lock and pool claim the way `list_refhosts --free` probes, read
   only and without reaping, which can add up to `[connection]
   probe_timeout` seconds to the call. `busy` holds on an operation lock or a
-  pool claim, `locked` on an operation lock only, `down` while the host
+  pool claim, also one that another template of this process holds without a
+  claim on the host, `locked` on an operation lock only, `down` while the host
   does not answer and another probed host does; `<holder>` is not compared.
   A host name matches an inventory host ignoring case, and a short name
   matches its FQDN. The line's product is matched to an entry's

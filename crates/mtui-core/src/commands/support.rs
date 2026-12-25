@@ -1219,6 +1219,26 @@ pub(crate) async fn page_host_output(session: &mut Session, output: &[String]) {
     }
 }
 
+/// The arbiter that decides which template of this process holds a host. With
+/// nothing loaded none is wired, but another session may hold hosts.
+pub(super) fn arbiter_of(session: &Session) -> &'static mtui_hosts::HostArbiter {
+    let wired = session.metadata().base().arbiter;
+    wired.unwrap_or_else(mtui_hosts::get_arbiter)
+}
+
+/// The template that holds a host in this process, as `own` reads it: two
+/// sessions can load the same update, so its RRID alone could name the caller.
+pub(crate) fn holder_name(
+    own: Option<&mtui_hosts::Owner>,
+    (session, rrid): mtui_hosts::Owner,
+) -> String {
+    if own.is_some_and(|(own, _)| *own == session) {
+        rrid
+    } else {
+        format!("another session's {rrid}")
+    }
+}
+
 /// One line per host whose `op` operation lock did not release, also logged as a WARN.
 pub(crate) fn stranded_locks(
     op: &str,

@@ -36,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::attaching::{Attaching, ClaimScope};
+use crate::commands::support::holder_name;
 use crate::display::CommandPromptDisplay;
 use crate::error::CommandError;
 use crate::protocol_store::LogArchive;
@@ -462,6 +463,9 @@ pub(crate) enum HostFailure {
     /// Another process holds the remote pool claim; the claiming RRID when it
     /// could be read back.
     ClaimedBy(Option<String>),
+    /// Another template of this process holds the host; its [`holder_name`]
+    /// unless it let go meanwhile.
+    HeldHere(Option<String>),
     /// The host connected but its remote pool claim could not be taken; the
     /// error as one line, and apart from it that its file may still be there.
     ClaimFailed {
@@ -493,6 +497,10 @@ impl HostFailure {
                 Some(rrid) if !rrid.is_empty() => format!("claimed by {rrid}"),
                 _ => "claimed remotely".to_owned(),
             },
+            Self::HeldHere(Some(holder)) => format!(
+                "claimed by {holder} in this mtui process, freed by remove_host or unload there"
+            ),
+            Self::HeldHere(None) => "claimed in this mtui process".to_owned(),
             Self::ClaimFailed { error, left } => format!("pool claim failed: {error}{left}"),
             Self::Unusable { gap, .. } => gap.to_string(),
             Self::OperationLocked { by, since } => {
@@ -512,9 +520,11 @@ impl HostFailure {
             Self::ProductsUnreadable(_) | Self::Unusable { .. } | Self::OperationLocked { .. } => {
                 true
             }
-            Self::Unreachable | Self::ClaimedBy(_) | Self::ClaimFailed { .. } | Self::Cancelled => {
-                false
-            }
+            Self::Unreachable
+            | Self::ClaimedBy(_)
+            | Self::HeldHere(_)
+            | Self::ClaimFailed { .. }
+            | Self::Cancelled => false,
         }
     }
 }
@@ -547,8 +557,8 @@ pub(crate) enum Unserved {
         arch: String,
     },
     InventoryUnavailable,
-    /// Every candidate is claimed in-process by another RRID,
-    /// `(host, claiming RRID)`, or already serves another slot (`shared`).
+    /// Every candidate is claimed in-process by another owner, each host with
+    /// its [`holder_name`], or already serves another slot (`shared`).
     Busy {
         slot: String,
         holders: Vec<(String, String)>,
@@ -626,7 +636,7 @@ impl Unserved {
                     format!(" or already serving another slot ({})", shared.join(", "))
                 };
                 format!(
-                    "unserved slot {}: all {} candidates claimed ({by}){also}",
+                    "unserved slot {}: all {} candidates claimed in this mtui process ({by}){also}",
                     slot_label(slot),
                     holders.len() + shared.len()
                 )
@@ -2428,8 +2438,8 @@ impl Session {
                 };
                 let Some(host) = drawn else {
                     for c in &remaining {
-                        let by = arbiter.owner_of(c).map(|o| o.1);
-                        slot_failures.push((c.clone(), HostFailure::ClaimedBy(by)));
+                        let by = arbiter.owner_of(c).map(|o| holder_name(Some(&owner), o));
+                        slot_failures.push((c.clone(), HostFailure::HeldHere(by)));
                     }
                     outcome[i] = Some(false);
                     continue;
@@ -2666,10 +2676,10 @@ impl Session {
                 claiming.push(host);
             } else {
                 // A separate lock: the holder may have changed, degrading to
-                // `None` ("claimed remotely") rather than a wrong RRID.
-                let holder = arbiter.owner_of(&host).map(|(_, rrid)| rrid);
+                // `None` rather than a wrong RRID.
+                let holder = arbiter.owner_of(&host).map(|o| holder_name(Some(owner), o));
                 warn!(host = %host, "held by another template, skipping");
-                refused.push((host, HostFailure::ClaimedBy(holder)));
+                refused.push((host, HostFailure::HeldHere(holder)));
             }
         }
         (claiming, refused)
@@ -2958,7 +2968,10 @@ impl Session {
                     );
                     let holders = others
                         .iter()
-                        .filter_map(|c| arbiter.owner_of(c).map(|o| (c.clone(), o.1)))
+                        .filter_map(|c| {
+                            let holder = arbiter.owner_of(c)?;
+                            Some((c.clone(), holder_name(Some(owner), holder)))
+                        })
                         .collect();
                     report[*pos] = Some(Unserved::Busy {
                         slot: slot.clone(),
@@ -4327,7 +4340,7 @@ mod tests {
         assert_eq!(refused.len(), 1);
         assert_eq!(refused[0].0, "held");
         assert!(
-            matches!(&refused[0].1, HostFailure::ClaimedBy(Some(rrid)) if rrid == "SUSE:Maintenance:2:2"),
+            matches!(&refused[0].1, HostFailure::HeldHere(Some(rrid)) if rrid == "SUSE:Maintenance:2:2"),
             "{:?}",
             refused[0].1
         );
@@ -4373,7 +4386,7 @@ mod tests {
         assert_eq!(refused.len(), 1);
         assert_eq!(refused[0].0, "h1");
         assert!(
-            matches!(&refused[0].1, HostFailure::ClaimedBy(Some(rrid)) if rrid == "SUSE:Maintenance:2:2"),
+            matches!(&refused[0].1, HostFailure::HeldHere(Some(rrid)) if rrid == "SUSE:Maintenance:2:2"),
             "{:?}",
             refused[0].1
         );
@@ -5009,7 +5022,9 @@ mod tests {
         let other: Owner = ("reg".to_owned(), "SUSE:Maintenance:2:2".to_owned());
         // Another owner holds both candidates.
         assert!(arbiter.try_acquire("x86-a", &other));
-        assert!(arbiter.try_acquire("x86-b", &other));
+        // The same update in another session is not the caller's own.
+        let elsewhere: Owner = ("theirs".to_owned(), mine.1.clone());
+        assert!(arbiter.try_acquire("x86-b", &elsewhere));
         let tps = vec!["base=sles(major=15,minor=5);arch=[x86_64]".to_owned()];
 
         let (chosen, slot_candidates, unserved) = Session::pool_select(
@@ -5034,7 +5049,10 @@ mod tests {
                 slot,
                 holders: vec![
                     ("x86-a".to_owned(), "SUSE:Maintenance:2:2".to_owned()),
-                    ("x86-b".to_owned(), "SUSE:Maintenance:2:2".to_owned()),
+                    (
+                        "x86-b".to_owned(),
+                        "another session's SUSE:Maintenance:1:1".to_owned()
+                    ),
                 ],
                 shared: Vec::new(),
             }]
@@ -5666,8 +5684,8 @@ mod tests {
         assert_eq!(
             unserved.iter().map(Unserved::render).collect::<Vec<_>>(),
             vec![
-                "unserved slot SLES-LTSS 15-SP5 x86_64: all 2 candidates claimed \
-                 (h2.example.com by SUSE:Maintenance:2:2) or already serving another \
+                "unserved slot SLES-LTSS 15-SP5 x86_64: all 2 candidates claimed in \
+                 this mtui process (h2.example.com by SUSE:Maintenance:2:2) or already serving another \
                  slot (h1.example.com)"
             ]
         );
@@ -7401,6 +7419,14 @@ mod tests {
         );
     }
 
+    /// A busy sibling is no news once another host serves its slot.
+    #[test]
+    fn a_host_held_in_this_process_is_not_named_beside_a_served_slot() {
+        let holder = Some("SUSE:Maintenance:2:2".to_owned());
+        let failures = [("h1".to_owned(), HostFailure::HeldHere(holder))];
+        assert!(refused_hosts(&failures, &[]).is_empty());
+    }
+
     #[test]
     fn a_hostile_claim_is_named_as_one_clean_bounded_line() {
         use mtui_types::fixtures::{hostile_inline, hostile_inline_shown};
@@ -7411,6 +7437,10 @@ mod tests {
         assert_eq!(
             HostFailure::ClaimedBy(Some("\u{202e}".to_owned())).render(),
             "claimed remotely"
+        );
+        assert_eq!(
+            HostFailure::HeldHere(None).render(),
+            "claimed in this mtui process"
         );
     }
 
@@ -8316,11 +8346,20 @@ mod tests {
         let primary = closed_addr();
         let other: Owner = ("reg".to_owned(), "SUSE:Maintenance:2:2".to_owned());
         assert!(arbiter.try_acquire("busy-host", &other));
+        let elsewhere: Owner = ("theirs".to_owned(), rrid.to_owned());
+        assert!(arbiter.try_acquire("busy-too", &elsewhere));
         wire_pool(
             &mut s,
             arbiter,
             &owner,
-            &[("slot", &[primary.clone(), "busy-host".to_owned()])],
+            &[(
+                "slot",
+                &[
+                    primary.clone(),
+                    "busy-host".to_owned(),
+                    "busy-too".to_owned(),
+                ],
+            )],
             &[&primary],
         );
 
@@ -8341,7 +8380,11 @@ mod tests {
                     (primary, HostFailure::Unreachable),
                     (
                         "busy-host".to_owned(),
-                        HostFailure::ClaimedBy(Some("SUSE:Maintenance:2:2".to_owned()))
+                        HostFailure::HeldHere(Some("SUSE:Maintenance:2:2".to_owned()))
+                    ),
+                    (
+                        "busy-too".to_owned(),
+                        HostFailure::HeldHere(Some(format!("another session's {rrid}")))
                     ),
                 ],
             }]
@@ -9779,7 +9822,8 @@ mod tests {
                 err.to_string(),
                 format!(
                     "cancelled: not attached: {FAST} (cancelled), \
-                     {SLOW} (claimed by SUSE:Maintenance:2:2)"
+                     {SLOW} (claimed by SUSE:Maintenance:2:2 in this mtui process, freed by \
+                     remove_host or unload there)"
                 )
             );
         }

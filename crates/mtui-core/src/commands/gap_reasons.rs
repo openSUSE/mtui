@@ -10,8 +10,10 @@ use mtui_types::report_document::lint::{GapReason, StatedGap, same_host, stated_
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
-use super::list_refhosts::{HostState, ProbeStop, Record, probe_locks};
-use super::support::{Connector, ProbeConfig, one_line, read_platform, resolve_inventory};
+use super::list_refhosts::{HostState, ProbeStop, Record, apply_process_claims, probe_locks};
+use super::support::{
+    Connector, ProbeConfig, arbiter_of, one_line, read_platform, resolve_inventory,
+};
 use crate::error::CommandError;
 use crate::session::Session;
 
@@ -22,6 +24,8 @@ pub(super) struct Probe {
     http: Option<mtui_datasources::HttpClient>,
     cancel: CancellationToken,
     connect: Connector,
+    arbiter: &'static mtui_hosts::HostArbiter,
+    owner: Option<mtui_hosts::Owner>,
 }
 
 impl Probe {
@@ -31,6 +35,8 @@ impl Probe {
             http: session.http_client().ok(),
             cancel: session.cancel_token(),
             connect,
+            arbiter: arbiter_of(session),
+            owner: session.metadata().base().owner.clone(),
         }
     }
 }
@@ -159,6 +165,16 @@ pub(super) async fn check_gaps(
             cut.unresolved, cut.probed
         )));
     }
+    // This report's own in-process claim does not make a host busy; a claim file on
+    // the host still does.
+    let own = probe.owner.as_ref();
+    apply_process_claims(
+        &mut rows,
+        probe.arbiter,
+        own,
+        own,
+        &probe.config.session_user,
+    );
     // Only another host answering tells an unreachable host from a failure on this side.
     let answered = rows.iter().any(|r| {
         matches!(
@@ -499,6 +515,31 @@ mod tests {
         for connect in [op_locked as Connector, claimed] {
             let (found, reasons) = judge(Some(FLEET), &[&line], connect).await;
             assert_eq!(messages(&found), Vec::<&str>::new());
+            assert_eq!(reasons, tally(1, 1, Vec::new()));
+        }
+    }
+
+    /// `add_host` would refuse the host, so its lock files do not make it free;
+    /// one that this report holds itself is no reason not to test on it.
+    #[tokio::test]
+    async fn busy_holds_on_a_host_another_template_of_this_process_holds() {
+        let line = gap("aarch64", "busy: host-default-aarch64 (alice)");
+        let own = ("reg".to_owned(), RRID.to_owned());
+        let here = ("reg".to_owned(), "SUSE:Maintenance:2:2".to_owned());
+        let elsewhere = ("theirs".to_owned(), RRID.to_owned());
+        for (holder, holds) in [(&here, true), (&elsewhere, true), (&own, false)] {
+            let (mut s, _dir) = session(Some(FLEET));
+            let arbiter: &'static mtui_hosts::HostArbiter =
+                Box::leak(Box::new(mtui_hosts::HostArbiter::new()));
+            let base = s.metadata_mut().base_mut();
+            base.arbiter = Some(arbiter);
+            base.owner = Some(own.clone());
+            assert!(arbiter.try_acquire("host-default-aarch64", holder));
+
+            let (found, reasons) = check_gaps(&Probe::of(&s, free), &doc(&[&line]))
+                .await
+                .unwrap();
+            assert_eq!(messages(&found).is_empty(), holds, "{holder:?}: {found:?}");
             assert_eq!(reasons, tally(1, 1, Vec::new()));
         }
     }

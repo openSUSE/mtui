@@ -430,18 +430,12 @@ fn bounded_unlock(
 /// Names the template that holds `host` in this process, or is empty. The claim
 /// is not freed here: its holder may be running a command on the host.
 fn still_held_note(session: &Session, host: &str) -> String {
-    let base = session.metadata().base();
-    // With nothing loaded no arbiter is wired, but another session may hold the host.
-    let arbiter = base.arbiter.unwrap_or_else(mtui_hosts::get_arbiter);
-    let Some((registry, rrid)) = arbiter.owner_of(host) else {
+    let Some(holder) = super::support::arbiter_of(session).owner_of(host) else {
         return String::new();
     };
-    let whose = match &base.owner {
-        Some((own, _)) if *own == registry => "",
-        _ => "another session's ",
-    };
+    let holder = super::support::holder_name(session.metadata().base().owner.as_ref(), holder);
     format!(
-        "; {whose}{rrid} still holds the host in this mtui process; remove_host or unload \
+        "; {holder} still holds the host in this mtui process; remove_host or unload \
          there frees it for another template"
     )
 }

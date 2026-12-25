@@ -1732,6 +1732,25 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `add_host` gives the error after `pool claim failed`, and it and the `lock
   file … is invalid` error of a pool claim say how to reach a host that is not
   attached (#1290).
+- `list_refhosts --free` no longer shows a host as free that another template or
+  session of the same mtui process holds without a claim on the host itself,
+  for example after `unlock --pool`: `add_host` refuses it. It now counts as
+  pool-claimed, in the table (`pool <RRID> held by this mtui process`, with
+  `another session's <RRID>` for a template of another session), in
+  `--summary`'s counts and verdict, and for `--mine`; with `--json`, `pool` is
+  the holding RRID and `pool_holder` has `this_process: true` and `since:
+  "unknown"`, whichever session holds the host. A host your own template holds
+  this way shows as taken too, as it does with its claim file, although that
+  template has it attached and can go on using it. `report_check` judges a `Not
+  on host:` line's `busy` the same way, except that an in-process claim of the
+  report's own template does not count.
+  **MCP note:** no key is added or removed (#1311).
+- `add_host` says when a template of the same mtui process holds the host, where
+  `unlock --pool` does not free it: `claimed by <RRID> in this mtui process,
+  freed by remove_host or unload there`, and `all <n> candidates claimed in this
+  mtui process (…)` for a slot. A template of another session reads `another
+  session's <RRID>`, as it can be the caller's own update. Before, neither said
+  so, and with `-t` it read the same as a claim found on the host (#1311).
 - `list_history -e uninstall` lists the `uninstall-sent` and `uninstall` rows
   of a host's history; the value was refused, so they showed only in an
   unfiltered listing. **MCP schema note:** the `event` enum of `list_history`
