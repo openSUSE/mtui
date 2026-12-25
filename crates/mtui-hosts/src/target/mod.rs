@@ -602,21 +602,26 @@ impl Target {
         self.slot(kind).is_some_and(TargetLock::may_have_left_file)
     }
 
-    /// [`TargetLock::read_nothing`] of the operation lock.
-    #[must_use]
-    pub(crate) fn read_no_lock(&self) -> bool {
-        self.lock.as_ref().is_some_and(TargetLock::read_nothing)
+    /// [`TargetLock::left_comment`] of the `kind` lock.
+    pub(crate) fn left_comment(&self, kind: LockKind) -> Option<String> {
+        self.slot(kind)?.left_comment()
     }
 
-    /// Settles what is on record of an operation lock file this target created
+    /// [`TargetLock::read_nothing`] of the `kind` lock.
+    #[must_use]
+    pub(crate) fn read_no_lock(&self, kind: LockKind) -> bool {
+        self.slot(kind).is_some_and(TargetLock::read_nothing)
+    }
+
+    /// Settles what is on record of a `kind` lock file this target created
     /// but could not write: held when the line landed, removed when it did not.
     /// Returns whether it removed the file. Reads the host only with such a record.
     ///
     /// # Errors
-    /// As [`TargetLock::clear_unwritten`]; the file stays on record.
-    pub(crate) async fn settle_left_lock(&mut self) -> Result<bool> {
-        match self.lock.as_mut() {
-            Some(lock) => lock.clear_unwritten().await,
+    /// As [`TargetLock::settle_unwritten`]; the file stays on record.
+    pub(crate) async fn settle_left_lock(&mut self, kind: LockKind) -> Result<bool> {
+        match self.slot_mut(kind) {
+            Some(lock) => lock.settle_unwritten().await,
             None => Ok(false),
         }
     }

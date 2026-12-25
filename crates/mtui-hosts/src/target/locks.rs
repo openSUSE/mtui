@@ -962,6 +962,13 @@ impl<C: Clock> TargetLock<C> {
         self.unwritten.is_some()
     }
 
+    /// The comment of a line this instance may have left on the host without
+    /// holding it, or `None` when there is none, or none with a comment.
+    pub(crate) fn left_comment(&self) -> Option<String> {
+        let line = RemoteLock::from_lockfile(self.unwritten.as_ref()?).ok()?;
+        Some(line.comment_text().to_owned()).filter(|comment| !comment.is_empty())
+    }
+
     /// Whether the last [`load`](Self::load) read no file: there was none, or the
     /// read failed.
     #[must_use]
@@ -1776,6 +1783,31 @@ impl<C: Clock> TargetLock<C> {
             reason,
             left,
         })
+    }
+
+    /// [`clear_unwritten`](Self::clear_unwritten) for a caller that keeps the
+    /// reservation or claim it finds, which is then leased like one just taken. The
+    /// hold stands when that fails.
+    ///
+    /// # Errors
+    /// As [`clear_unwritten`](Self::clear_unwritten).
+    pub(crate) async fn settle_unwritten(&mut self) -> Result<bool> {
+        if self.unwritten.is_none() {
+            return Ok(false);
+        }
+        let gone = self.clear_unwritten().await?;
+        if self
+            .held
+            .as_ref()
+            .is_some_and(|comment| !comment.is_empty())
+            && let Err(e) = self.sync_lease().await
+        {
+            tracing::warn!(
+                host = %self.hostname(), error = %e,
+                "the {} found is kept, but its lease is not renewed", self.kind().label()
+            );
+        }
+        Ok(gone)
     }
 
     /// Removes the file of [`unwritten`](Self::unwritten) and returns whether
