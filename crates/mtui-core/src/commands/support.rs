@@ -1219,6 +1219,19 @@ pub(crate) async fn page_host_output(session: &mut Session, output: &[String]) {
     }
 }
 
+/// One line per host whose `op` operation lock did not release, also logged as a WARN.
+pub(crate) fn stranded_locks(
+    op: &str,
+    outcomes: &std::collections::BTreeMap<String, mtui_hosts::LockOutcome>,
+) -> Vec<String> {
+    mtui_testreport::reports::warn_on_unlock_failures(op, outcomes)
+        .iter()
+        .map(|failure| {
+            mtui_testreport::reports::unlock_failure_message(op, std::slice::from_ref(failure))
+        })
+        .collect()
+}
+
 /// An RRID naming an update that need not be loaded, refused unless it parses
 /// and its canonical form stands in a URL path as one segment. The refusal is
 /// the reason alone; the caller names the argument.

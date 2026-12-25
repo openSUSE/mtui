@@ -237,6 +237,8 @@ pub struct MockConnection {
     size_attrs: HashMap<PathBuf, Option<u64>>,
     /// See [`failing_sftp_remove`](Self::failing_sftp_remove).
     sftp_remove_fails: bool,
+    /// See [`failing_first_sftp_removes`](Self::failing_first_sftp_removes).
+    sftp_removes_to_fail: usize,
     /// See `not_found_sftp_remove`.
     sftp_remove_not_found: bool,
     /// See [`failing_sftp_get`](Self::failing_sftp_get).
@@ -338,6 +340,7 @@ impl MockConnection {
             panic_on_run: None,
             size_attrs: HashMap::new(),
             sftp_remove_fails: false,
+            sftp_removes_to_fail: 0,
             sftp_remove_not_found: false,
             sftp_get_fails: false,
             boot_id_counter: None,
@@ -371,6 +374,14 @@ impl MockConnection {
     #[must_use]
     pub fn failing_sftp_remove(mut self) -> Self {
         self.sftp_remove_fails = true;
+        self
+    }
+
+    /// Makes the first `count` [`sftp_remove`](Connection::sftp_remove) calls
+    /// fail: a lock left behind that a later release still gets off the host.
+    #[must_use]
+    pub fn failing_first_sftp_removes(mut self, count: usize) -> Self {
+        self.sftp_removes_to_fail = count;
         self
     }
 
@@ -1752,7 +1763,9 @@ impl Connection for MockConnection {
                 path: path.display().to_string(),
             });
         }
-        if self.sftp_remove_fails {
+        let fails_once = self.sftp_removes_to_fail > 0;
+        self.sftp_removes_to_fail = self.sftp_removes_to_fail.saturating_sub(1);
+        if self.sftp_remove_fails || fails_once {
             return Err(HostError::Sftp {
                 host: self.hostname.clone(),
                 reason: "scripted sftp_remove failure".to_owned(),

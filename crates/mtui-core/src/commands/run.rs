@@ -1,16 +1,15 @@
 //! The `run` command.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 use async_trait::async_trait;
 use clap::{Arg, ArgMatches};
 use mtui_hosts::{ContendedSurface, LockOutcome, contended_lock_reason};
-use mtui_testreport::reports::{unlock_failure_message, warn_on_unlock_failures};
 
 use super::support::{
     CompletionFlags, add_hosts_arg, complete_fanout_flags, completion_flags, page_host_output,
-    per_host, select_hosts,
+    per_host, select_hosts, stranded_locks,
 };
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
@@ -119,7 +118,10 @@ impl Command for Run {
 
         if !blocked.is_empty() {
             if !acquired.is_empty() {
-                report.extend(stranded_locks(&targets.unlock(Some(&acquired)).await));
+                report.extend(stranded_locks(
+                    "run",
+                    &targets.unlock(Some(&acquired)).await,
+                ));
             }
             for line in &report {
                 session.display.println(line);
@@ -132,7 +134,7 @@ impl Command for Run {
         }
 
         targets.run(per_host(&command, &hosts)).await;
-        let stranded = stranded_locks(&targets.unlock(Some(&selected)).await);
+        let stranded = stranded_locks("run", &targets.unlock(Some(&selected)).await);
 
         let mut output: Vec<String> = Vec::new();
         // A non-zero remote exit is often expected, so this stays `Ok` and the
@@ -260,14 +262,6 @@ impl Command for Run {
         }
         Ok(())
     }
-}
-
-/// One line per host whose operation lock did not release, also logged as a WARN.
-fn stranded_locks(outcomes: &BTreeMap<String, LockOutcome>) -> Vec<String> {
-    warn_on_unlock_failures("run", outcomes)
-        .iter()
-        .map(|failure| unlock_failure_message("run", std::slice::from_ref(failure)))
-        .collect()
 }
 
 /// Renders an optional exit code, printing `None` when absent.

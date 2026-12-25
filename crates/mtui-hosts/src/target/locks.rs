@@ -932,6 +932,13 @@ impl<C: Clock> TargetLock<C> {
         self.held.as_ref().is_some_and(String::is_empty)
     }
 
+    /// Whether the unmarked lock this instance took is still there as far as it
+    /// knows: a last read that failed keeps it, one that found another owner's
+    /// line does not.
+    pub(crate) fn left_behind(&self) -> bool {
+        self.holds_unmarked() && (self.lock.user.is_empty() || !self.held_elsewhere())
+    }
+
     /// Whether **this** instance is holding the lock, marked or not.
     ///
     /// Unlike [`holds_unmarked`](Self::holds_unmarked), a comment-marked (exclusive) hold
@@ -2808,6 +2815,41 @@ mod tests {
             assert!(!lock.adopt_landed().await.unwrap());
             assert!(!lock.holds());
         }
+    }
+
+    #[tokio::test]
+    async fn a_lock_is_left_behind_until_it_is_gone_or_another_owners() {
+        let mut lock = tl(
+            MockConnection::new("h1").failing_sftp_remove(),
+            FakeClock::new(now()),
+        );
+        assert!(!lock.left_behind(), "nothing taken");
+        lock.lock("").await.unwrap();
+        lock.unlock(false).await.unwrap_err();
+        assert!(lock.left_behind(), "the removal failed");
+
+        let mut lock = tl(MockConnection::new("h1"), FakeClock::new(now()));
+        lock.lock("").await.unwrap();
+        lock.unlock(false).await.unwrap();
+        assert!(!lock.left_behind(), "released");
+        lock.lock("reserved").await.unwrap();
+        assert!(!lock.left_behind(), "a reservation is kept on purpose");
+
+        let conn = MockConnection::new("h1");
+        let mut lock = tl(conn.clone(), FakeClock::new(now()));
+        lock.lock("").await.unwrap();
+        let read = crate::MockSftpOp::Open(TARGET_LOCK_PATH.into());
+        let reads = conn.sftp_ops().iter().filter(|op| **op == read).count();
+        let _ = conn.with_file(TARGET_LOCK_PATH, b"1700000000:otheruser:99999".to_vec());
+        lock.unlock(false).await.unwrap_err();
+        assert!(!lock.left_behind(), "another owner's by now");
+
+        // The link dies in the read of the release.
+        let conn = MockConnection::new("h1").with_link_lost_on_open(TARGET_LOCK_PATH, reads + 1);
+        let mut lock = tl(conn, FakeClock::new(now()));
+        lock.lock("").await.unwrap();
+        lock.unlock(false).await.unwrap_err();
+        assert!(lock.left_behind(), "unread, so nothing says it is gone");
     }
 
     #[tokio::test]

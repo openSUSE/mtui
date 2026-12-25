@@ -1005,10 +1005,11 @@ async fn perform_operation_with(
     // No history write here: `Operation::run` writes `install` at dispatch, and
     // `uninstall-sent` at dispatch then `uninstall` once its check and reboot passed.
 
-    // A stranded operation lock does not fail a good install/uninstall; warn only.
+    // A stranded operation lock does not fail a good install/uninstall.
     if !report.unlock_failures.is_empty() {
         warn!("{}", unlock_failure_message(label, &report.unlock_failures));
     }
+    push_stranded_locks(label, &report.unlock_failures, diagnostics);
 
     // A hold lost in the reboot gap is degradation, not failure; the re-apply
     // helper already warned, and the diagnostic is what reaches the display.
@@ -1109,7 +1110,7 @@ async fn abandon_add(
         warn!("{message}");
         diagnostics.push(Diagnostic::degradation(message));
     }
-    warn_on_unlock_failures("update", &targets.unlock(Some(hosts)).await);
+    unlock_step(targets, "update", Some(hosts), diagnostics).await;
 }
 
 /// `hosts` as the comma-separated list log fields and messages use.
@@ -1155,6 +1156,58 @@ pub fn warn_on_unlock_failures(
         warn!("{}", unlock_failure_message(op, &failures));
     }
     failures
+}
+
+/// [`HostsGroup::update_lock`] for one step of a flow. A refusal releases what
+/// it took, so it settles what earlier steps said about those hosts.
+async fn lock_step(
+    targets: &mut HostsGroup,
+    scope: Option<&BTreeSet<String>>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<(), HostError> {
+    let locked = targets.update_lock(scope).await;
+    if let Err(HostError::HostsLocked { unreleased, .. }) = &locked {
+        settle_stranded_locks(targets, unreleased, diagnostics);
+    }
+    locked
+}
+
+/// [`HostsGroup::unlock`] for one step of a flow: a degradation per host whose
+/// `op` operation lock did not release.
+async fn unlock_step(
+    targets: &mut HostsGroup,
+    op: &str,
+    scope: Option<&BTreeSet<String>>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let failures = warn_on_unlock_failures(op, &targets.unlock(scope).await);
+    settle_stranded_locks(targets, &failures, diagnostics);
+    push_stranded_locks(op, &failures, diagnostics);
+}
+
+/// Drops what an earlier step said about a lock that is gone by now, or whose
+/// host `named` names anew, so the reply names each lock left behind once.
+fn settle_stranded_locks(
+    targets: &HostsGroup,
+    named: &[(String, String)],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    diagnostics.retain(|d| {
+        d.stranded_lock.as_ref().is_none_or(|host| {
+            targets
+                .get(host)
+                .is_some_and(mtui_hosts::Target::left_operation_lock)
+                && !named.iter().any(|(h, _)| h == host)
+        })
+    });
+}
+
+/// One degradation per `(host, reason)` whose `op` operation lock did not release.
+fn push_stranded_locks(op: &str, failures: &[(String, String)], diagnostics: &mut Vec<Diagnostic>) {
+    diagnostics.extend(failures.iter().map(|failure| {
+        let text = unlock_failure_message(op, std::slice::from_ref(failure));
+        Diagnostic::stranded_lock(&failure.0, text)
+    }));
 }
 
 /// Renders a [`RebootFailure`] as the operator-facing per-host error.
@@ -1410,7 +1463,7 @@ async fn perform_prepare_classified(
         }
     };
 
-    let locked = targets.update_lock(selected).await;
+    let locked = lock_step(targets, selected, diagnostics).await;
     if let Err(e) = locked {
         // As for a missing preparer; the prefix keeps a non-contention reason
         // (transport error, SFTP timeout) reading as the lock's.
@@ -1450,8 +1503,7 @@ async fn perform_prepare_classified(
     .await;
     // Exactly the set locked above: unlocking another would report a failure
     // for a lock nobody took.
-    let unlocked = targets.unlock(selected).await;
-    warn_on_unlock_failures("prepare", &unlocked);
+    unlock_step(targets, "prepare", selected, diagnostics).await;
     result
 }
 
@@ -2319,7 +2371,7 @@ async fn perform_downgrade_for(
         }
     };
 
-    if let Err(e) = targets.update_lock(Some(hosts)).await {
+    if let Err(e) = lock_step(targets, Some(hosts), diagnostics).await {
         return Err(UpdateError::reason_only(e.to_string()));
     }
 
@@ -2336,7 +2388,7 @@ async fn perform_downgrade_for(
         diagnostics,
     )
     .await;
-    warn_on_unlock_failures("downgrade", &targets.unlock(Some(hosts)).await);
+    unlock_step(targets, "downgrade", Some(hosts), diagnostics).await;
     result
 }
 
@@ -3148,7 +3200,7 @@ pub async fn perform_update(
 
     targets.package_check(false, Some(&eligible)).await;
 
-    if let Err(e) = targets.update_lock(Some(&eligible)).await {
+    if let Err(e) = lock_step(targets, Some(&eligible), diagnostics).await {
         let reason = if noprepare {
             e.to_string()
         } else {
@@ -3190,7 +3242,7 @@ pub async fn perform_update(
             .cloned()
             .collect();
         let reset = reset_default_snapshot(targets, &staged).await;
-        warn_on_unlock_failures("update", &targets.unlock(Some(&failed)).await);
+        unlock_step(targets, "update", Some(&failed), diagnostics).await;
         let blocking: Vec<UpdateError> = blocking
             .into_iter()
             .map(|(host, err)| {
@@ -3398,7 +3450,11 @@ async fn finish_update(
     // excluded host.
     let mut unbooted_add = BTreeSet::new();
     if options.newpackage {
-        let mut own = Vec::new();
+        // With the locks named so far, which this prepare may release.
+        let (mut own, rest): (Vec<_>, Vec<_>) = std::mem::take(diagnostics)
+            .into_iter()
+            .partition(|d| d.stranded_lock.is_some());
+        *diagnostics = rest;
         let result = flatten_prepare_failure(
             perform_prepare_classified(
                 targets,
@@ -3636,7 +3692,7 @@ async fn remove_test_repos(
     report: &dyn SetRepo,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    if let Err(e) = targets.update_lock(Some(hosts)).await {
+    if let Err(e) = lock_step(targets, Some(hosts), diagnostics).await {
         let hosts: Vec<String> = hosts.iter().cloned().collect();
         let clauses = repos_left_clauses(targets, &hosts);
         let left = if clauses.is_empty() {
@@ -3687,13 +3743,7 @@ async fn remove_test_repos(
         )));
     }
 
-    let unlock_failures = warn_on_unlock_failures("update", &targets.unlock(Some(hosts)).await);
-    if !unlock_failures.is_empty() {
-        diagnostics.push(Diagnostic::degradation(unlock_failure_message(
-            "update",
-            &unlock_failures,
-        )));
-    }
+    unlock_step(targets, "update", Some(hosts), diagnostics).await;
 }
 
 /// Records on each dispatched host what its update script's repository
@@ -3931,7 +3981,7 @@ async fn update_run_phase(
         })
     };
 
-    warn_on_unlock_failures("update", &targets.unlock(Some(locked)).await);
+    unlock_step(targets, "update", Some(locked), diagnostics).await;
     result
 }
 
@@ -10422,6 +10472,434 @@ pub(crate) mod tests {
             !unlock_line.contains("unlock --force"),
             "a transport failure is not an ownership problem: {unlock_line}"
         );
+    }
+
+    /// The degradation naming the `op` lock left on `host`.
+    fn stranded(op: &str, host: &str) -> String {
+        format!(
+            "the {op} operation lock did not release on {host}: sftp error on {host}: scripted \
+             sftp_remove failure (check with `list_locks` and retry `unlock` once the host is \
+             reachable)"
+        )
+    }
+
+    /// A SLES host whose commands end in `exit` and whose lock never releases.
+    fn stranding_host(name: &str, exit: i16) -> Target {
+        let conn = MockConnection::new(name)
+            .with_default(CommandLog::new("", "", "", exit, 0))
+            .failing_sftp_remove();
+        sles15_on(name, conn).0
+    }
+
+    #[tokio::test]
+    async fn a_lock_an_operation_leaves_behind_is_reported_and_fails_nothing() {
+        let pkgs = ["pkg-a".to_owned()];
+        for op in ["install", "uninstall", "prepare", "downgrade"] {
+            let (free, _) = sles_target("h2", "");
+            let mut group = HostsGroup::new(
+                vec![stranding_host("h1", 0), free, stranding_host("h3", 0)],
+                false,
+            );
+            let mut diagnostics = Vec::new();
+            let d = &mut diagnostics;
+            let res = match op {
+                "install" => perform_install(&mut group, &pkgs, d).await,
+                "uninstall" => perform_uninstall(&mut group, &pkgs, d).await,
+                "prepare" => {
+                    perform_prepare(&mut group, &NoopRepo, &pkgs, false, false, false, d).await
+                }
+                _ => perform_downgrade(&mut group, &NoopRepo, &pkgs, None, d).await,
+            };
+            assert!(res.is_ok(), "{op}: {res:?}");
+            assert_eq!(
+                degradations(&diagnostics),
+                [stranded(op, "h1"), stranded(op, "h3")],
+                "{op}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_operation_keeps_its_reason_beside_a_lock_left_behind() {
+        let pkgs = ["pkg-a".to_owned()];
+        for (op, reason) in [
+            ("install", "package not found"),
+            ("uninstall", "package not found"),
+            ("prepare", "prepare command failed"),
+            ("downgrade", "package version probe failed"),
+        ] {
+            let mut group = HostsGroup::new(vec![stranding_host("h1", 104)], false);
+            let mut diagnostics = Vec::new();
+            let d = &mut diagnostics;
+            let res = match op {
+                "install" => perform_install(&mut group, &pkgs, d).await,
+                "uninstall" => perform_uninstall(&mut group, &pkgs, d).await,
+                "prepare" => {
+                    perform_prepare(&mut group, &NoopRepo, &pkgs, false, false, false, d).await
+                }
+                _ => perform_downgrade(&mut group, &NoopRepo, &pkgs, None, d).await,
+            };
+            assert_eq!(res.unwrap_err().reason, reason, "{op}");
+            assert_eq!(degradations(&diagnostics), [stranded(op, "h1")], "{op}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_operation_stays_a_cancel_beside_a_lock_left_behind() {
+        let probe = "zypper -x -n in --dry-run -y -l pkg-a";
+        let pkgs = ["pkg-a".to_owned()];
+        for op in ["install", "prepare"] {
+            let token = HostsGroup::new(Vec::new(), false).cancel_token();
+            let conn = dry_run_conn("h1", probe, &dry_run_removing(&[]), "", 0)
+                .with_cancel_on_command(probe, token.clone())
+                .failing_sftp_remove();
+            let mut group = HostsGroup::new(vec![sles15_on("h1", conn).0], false);
+            group.set_cancel_token(token);
+            let mut diagnostics = Vec::new();
+            let d = &mut diagnostics;
+            let res = if op == "install" {
+                super::perform_install(&mut group, &pkgs, false, d).await
+            } else {
+                super::perform_prepare(
+                    &mut group, &NoopRepo, None, &pkgs, false, false, false, false, d,
+                )
+                .await
+            };
+            assert!(res.unwrap_err().is_cancelled(), "{op}");
+            assert_eq!(degradations(&diagnostics), [stranded(op, "h1")], "{op}");
+        }
+    }
+
+    /// The `update` over `targets`, and its degradations about locks.
+    async fn update_stranding(
+        targets: Vec<Target>,
+        report: &dyn SetRepo,
+        options: UpdateOptions,
+    ) -> (Result<(), UpdateFailure>, Vec<String>) {
+        let mut group = HostsGroup::new(targets, false);
+        let mut diagnostics = Vec::new();
+        let res = perform_update(
+            &mut group,
+            report,
+            &["pkg-a".to_owned()],
+            "42",
+            "7",
+            None,
+            options.allow_removal(),
+            &mut diagnostics,
+        )
+        .await;
+        let locks = degradations(&diagnostics)
+            .into_iter()
+            .filter(|d| d.contains("operation lock"))
+            .map(str::to_owned)
+            .collect();
+        (res, locks)
+    }
+
+    #[tokio::test]
+    async fn an_update_reports_a_lock_left_behind_once() {
+        for options in [
+            UpdateOptions::default(),
+            UpdateOptions::default().noprepare(),
+            UpdateOptions::default().newpackage(),
+        ] {
+            let (res, locks) =
+                update_stranding(vec![stranding_host("h1", 0)], &report_with_rrid(), options).await;
+            assert!(res.is_ok(), "{options:?}: {res:?}");
+            assert_eq!(locks, [stranded("update", "h1")], "{options:?}");
+        }
+    }
+
+    /// The prepare's release fails and the patch's works, so nothing is left.
+    #[tokio::test]
+    async fn an_update_does_not_report_a_lock_a_later_step_released() {
+        for failures in [1, 2] {
+            let conn = MockConnection::new("h1")
+                .with_default(CommandLog::new("", "", "", 0, 0))
+                .failing_first_sftp_removes(failures);
+            let (t, h1) = sles15_on("h1", conn);
+            let report = report_with_rrid();
+            let ((res, locks), logs) =
+                capture_logs(update_stranding(vec![t], &report, UpdateOptions::default())).await;
+            assert!(
+                logs.contains("the prepare operation lock did not release on h1"),
+                "the first release must have failed: {logs}"
+            );
+            assert!(res.is_ok(), "{res:?}");
+            assert!(h1.file_contents(TARGET_LOCK_PATH).is_none());
+            assert!(locks.is_empty(), "{failures}: {locks:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_update_that_stops_early_reports_the_locks_it_leaves() {
+        // A failed patch run, whose result is unknown, so nothing rolls back.
+        let packages = ["pkg-a".to_owned()];
+        let patch = zypper_patch_command(&packages);
+        let conn = MockConnection::new("h1")
+            .with_default(CommandLog::new("", "", "", 0, 0))
+            .with_response(patch.clone(), CommandLog::new(&patch, "", "", -1, 0))
+            .failing_sftp_remove();
+        let (res, locks) = update_stranding(
+            vec![sles15_on("h1", conn).0],
+            &report_with_rrid(),
+            UpdateOptions::default().noprepare(),
+        )
+        .await;
+        assert!(matches!(res, Err(UpdateFailure::NotRun(_))), "{res:?}");
+        assert_eq!(locks, [stranded("update", "h1")]);
+
+        // An excluded host, whose repository could not be added.
+        let (free, _) = sles_target("h2", "");
+        let (res, locks) = update_stranding(
+            vec![stranding_host("h1", 1), free],
+            &report_with_rrid(),
+            UpdateOptions::default().noprepare(),
+        )
+        .await;
+        assert!(matches!(res, Err(UpdateFailure::RepoAdd(_))), "{res:?}");
+        assert_eq!(locks, [stranded("update", "h1")]);
+
+        // A cancel after the add, which undoes it.
+        let conn = MockConnection::new("h1")
+            .with_default(CommandLog::new("", "", "", 0, 0))
+            .failing_sftp_remove();
+        let mut group = HostsGroup::new(vec![sles15_on("h1", conn).0], false);
+        let token = group.cancel_token();
+        let repo = CancellingRepo {
+            cancel: Box::new(move || token.cancel()),
+            ops: std::sync::Mutex::new(Vec::new()),
+        };
+        let mut diagnostics = Vec::new();
+        let res = perform_update(
+            &mut group,
+            &repo,
+            &packages,
+            "42",
+            "7",
+            None,
+            UpdateOptions::default().noprepare().allow_removal(),
+            &mut diagnostics,
+        )
+        .await;
+        assert!(matches!(res, Err(UpdateFailure::Cancelled(_))), "{res:?}");
+        assert_eq!(degradations(&diagnostics), [stranded("update", "h1")]);
+    }
+
+    const ALICE: &[u8] = b"1700000000:alice:4242:busy";
+
+    /// The 1-based read of the lock file that follows `conn`'s `release`th release.
+    fn read_after_release(conn: &MockConnection, release: usize) -> usize {
+        let ops = conn.sftp_ops();
+        let released = ops
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| **op == MockSftpOp::Remove(TARGET_LOCK_PATH.into()))
+            .nth(release - 1)
+            .expect("the host is released that often")
+            .0;
+        let read = MockSftpOp::Open(TARGET_LOCK_PATH.into());
+        1 + ops[..released].iter().filter(|op| **op == read).count()
+    }
+
+    /// The `update` over `h1` and `h2`, with its automatic rollback: the first
+    /// `failures` releases on `h1` fail, both patches end in `patch_exit`, alice
+    /// locks `taken.0` once its `taken.1`th release is done, and `h1`'s link dies
+    /// after its `lost`th. Returns every line of the reply that names `h1`'s lock,
+    /// and the hosts' connections.
+    async fn update_losing(
+        options: UpdateOptions,
+        patch_exit: i16,
+        failures: usize,
+        taken: Option<(&str, usize)>,
+        lost: Option<usize>,
+    ) -> (Vec<String>, [MockConnection; 2]) {
+        let mut report = SlReport::new(Config::default());
+        seed_rrid_and_package(&mut report);
+        let packages = report.get_package_list();
+        let patch = zypper_patch_command(&packages);
+        // Which read alice's lock lands before on each host, and which loses h1.
+        let run = async |planted: [Option<usize>; 2], lost: Option<usize>| {
+            let mut targets = Vec::new();
+            let mut handles = Vec::new();
+            for (i, name) in ["h1", "h2"].into_iter().enumerate() {
+                let mut conn = MockConnection::new(name)
+                    .with_default(CommandLog::new("", "", "", 0, 0))
+                    .with_response(
+                        patch.clone(),
+                        CommandLog::new(&patch, "", "", patch_exit, 0),
+                    );
+                if i == 0 {
+                    conn = conn.failing_first_sftp_removes(failures);
+                    if let Some(nth) = lost {
+                        conn = conn.with_link_lost_on_open(TARGET_LOCK_PATH, nth);
+                    }
+                }
+                if let Some(nth) = planted[i] {
+                    conn = conn.with_plant_before_nth(
+                        MockSftpOp::Open(TARGET_LOCK_PATH.into()),
+                        nth,
+                        TARGET_LOCK_PATH,
+                        Some(ALICE.to_vec()),
+                        None,
+                    );
+                }
+                let (t, handle) = sles15_on(name, conn);
+                targets.push(t);
+                handles.push(handle);
+            }
+            let mut group = HostsGroup::new(targets, false);
+            let mut diagnostics = Vec::new();
+            let res = report
+                .perform_update(&mut group, options.allow_removal(), &mut diagnostics)
+                .await;
+            let mut said: Vec<String> = diagnostics.into_iter().map(|d| d.text).collect();
+            said.extend(res.err().map(|e| e.to_string()));
+            said.retain(|l| l.contains("operation lock did not release on h1"));
+            (said, <[MockConnection; 2]>::try_from(handles).unwrap())
+        };
+        // Each read is counted in a run without the event that is to hit it.
+        let mut planted = [None, None];
+        let mut done = run(planted, None).await;
+        if let Some((name, release)) = taken {
+            let i = usize::from(name == "h2");
+            planted[i] = Some(read_after_release(&done.1[i], release));
+            done = run(planted, None).await;
+            assert_eq!(
+                done.1[i].file_contents(TARGET_LOCK_PATH).as_deref(),
+                Some(ALICE),
+                "alice's lock must have landed"
+            );
+        }
+        if let Some(release) = lost {
+            let nth = read_after_release(&done.1[0], release);
+            done = run(planted, Some(nth)).await;
+        }
+        done
+    }
+
+    /// Every step that locks the group again takes h1's own line over and,
+    /// refused on h2, releases it inside `update_lock`.
+    #[tokio::test]
+    async fn an_update_names_a_lock_only_while_it_is_left_and_once() {
+        let steps = [
+            ("patch", UpdateOptions::default(), 0, 1, 1),
+            ("cleanup", UpdateOptions::default().noprepare(), 0, 1, 1),
+            (
+                "newpackage",
+                UpdateOptions::default().noprepare().newpackage(),
+                0,
+                1,
+                1,
+            ),
+            (
+                "cleanup after newpackage",
+                UpdateOptions::default().noprepare().newpackage(),
+                0,
+                2,
+                2,
+            ),
+            ("rollback", UpdateOptions::default().noprepare(), 104, 1, 1),
+        ];
+        for (step, options, patch_exit, release, failures) in steps {
+            let taken = Some(("h2", release));
+            let (said, [h1, _]) = update_losing(options, patch_exit, failures, taken, None).await;
+            assert!(said.is_empty(), "{step}: {said:?}");
+            assert!(h1.file_contents(TARGET_LOCK_PATH).is_none(), "{step}");
+
+            // The release inside the refused step fails too, and its error names h1.
+            let (said, _) = update_losing(options, patch_exit, failures + 1, taken, None).await;
+            assert_eq!(said.len(), 1, "{step}: {said:?}");
+            assert!(
+                said[0].contains("Hosts locked: h2: held by alice"),
+                "{step}: {said:?}"
+            );
+        }
+        // The patch's release fails, the newpackage prepare's works.
+        let newpackage = UpdateOptions::default().noprepare().newpackage();
+        let (said, _) = update_losing(newpackage, 0, 1, Some(("h2", 2)), None).await;
+        assert!(said.is_empty(), "{said:?}");
+    }
+
+    /// The cleanup cannot read h1's lock any more, so it settles nothing the
+    /// newpackage prepare did not.
+    #[tokio::test]
+    async fn a_newpackage_prepare_settles_what_the_patch_said_about_a_lock() {
+        let options = UpdateOptions::default().noprepare().newpackage();
+        let (said, _) = update_losing(options, 0, 2, None, Some(2)).await;
+        assert_eq!(said, [stranded("prepare", "h1")]);
+
+        let (said, _) = update_losing(options, 0, 2, Some(("h2", 1)), Some(2)).await;
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].starts_with("newpackage prepare after update failed (Hosts locked: h2:"),
+            "{said:?}"
+        );
+    }
+
+    /// Two hosts can say the same, and the newpackage prepare drops neither.
+    #[tokio::test]
+    async fn a_newpackage_prepare_keeps_what_two_hosts_say_alike() {
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        let patch = zypper_patch_command(&packages);
+        let out = "Additional rpm output:\nnote\nRetrieving";
+        let targets = ["h1", "h2"].map(|name| {
+            let conn = MockConnection::new(name)
+                .with_default(CommandLog::new("", "", "", 0, 0))
+                .with_response(patch.clone(), CommandLog::new(&patch, out, "", 0, 0));
+            sles15_on(name, conn).0
+        });
+        let mut group = HostsGroup::new(targets.into(), false);
+        let mut diagnostics = Vec::new();
+        perform_update(
+            &mut group,
+            &report,
+            &packages,
+            "42",
+            "7",
+            None,
+            UpdateOptions::default()
+                .noprepare()
+                .newpackage()
+                .allow_removal(),
+            &mut diagnostics,
+        )
+        .await
+        .expect("a clean update");
+        let notes = diagnostics.iter().filter(|d| d.text.contains("note"));
+        assert_eq!(notes.count(), 2, "{diagnostics:?}");
+    }
+
+    #[tokio::test]
+    async fn an_update_does_not_name_a_lock_that_is_another_owners_by_then() {
+        let options = UpdateOptions::default().noprepare();
+        let (said, _) = update_losing(options, 0, 1, Some(("h1", 1)), None).await;
+        assert!(said.is_empty(), "{said:?}");
+    }
+
+    #[tokio::test]
+    async fn a_rolled_back_update_names_the_lock_its_rollback_left() {
+        let options = UpdateOptions::default().noprepare();
+        let (said, [h1, _]) = update_losing(options, 104, usize::MAX, None, None).await;
+        assert_eq!(said, [stranded("downgrade", "h1")]);
+        assert!(h1.file_contents(TARGET_LOCK_PATH).is_some());
+        let (said, _) = update_losing(options, 104, 1, None, None).await;
+        assert!(said.is_empty(), "{said:?}");
+    }
+
+    #[tokio::test]
+    async fn an_operation_does_not_report_a_reservation_it_keeps() {
+        let (t, h1) = sles_target("h1", "");
+        let mut group = HostsGroup::new(vec![t], false);
+        group.lock("mine", None).await;
+        let mut diagnostics = Vec::new();
+        perform_install(&mut group, &["pkg-a".to_owned()], &mut diagnostics)
+            .await
+            .expect("a clean install");
+        assert!(h1.file_contents(TARGET_LOCK_PATH).is_some());
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
 
     #[tokio::test]

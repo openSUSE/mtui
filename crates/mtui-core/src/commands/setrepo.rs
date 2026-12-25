@@ -5,7 +5,6 @@ use std::collections::BTreeSet;
 use async_trait::async_trait;
 use clap::{Arg, ArgAction, ArgGroup, ArgMatches};
 use mtui_hosts::{RepoOp, RepoOutcome};
-use mtui_testreport::reports::warn_on_unlock_failures;
 
 use super::support::{add_hosts_arg, complete_fanout, minimal_report, with_minimal_report};
 use crate::command::{Command, Scope};
@@ -150,8 +149,10 @@ impl Command for SetRepo {
             // Exactly the set locked above: releasing a host never locked
             // would report a failure for a lock nobody took.
             let unlock_outcomes = selected.unlock(Some(&locked)).await;
-            // Report a stranded lock like prepare/update do.
-            warn_on_unlock_failures("set_repo", &unlock_outcomes);
+            // The change was made, so a lock left behind is reported without failing it.
+            for line in super::support::stranded_locks("set_repo", &unlock_outcomes) {
+                session.display.println(&line);
+            }
             if !failed.is_empty() {
                 Err(CommandError::Other(format!(
                     "set_repo failed on: {}",
@@ -685,6 +686,42 @@ mod tests {
                 .filter_map(|c| c.message.clone())
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[tokio::test]
+    async fn set_repo_names_a_lock_it_left_whatever_its_verdict() {
+        for (exit, verdict) in [(0, None), (4, Some("set_repo failed on: h1, h2, h3"))] {
+            let host = |name: &str, stranded: bool| {
+                let conn =
+                    MockConnection::new(name).with_default(CommandLog::new("", "", "", exit, 0));
+                let conn = if stranded {
+                    conn.failing_sftp_remove()
+                } else {
+                    conn
+                };
+                Target::with_connection(name, TargetState::Enabled, Box::new(conn))
+            };
+            let (mut session, buf) = session_with_targets_and_set_repo(
+                "SUSE:Maintenance:1:1",
+                vec![host("h1", true), host("h2", false), host("h3", true)],
+            );
+            let res = SetRepo
+                .call(&mut session, &matches(&SetRepo, &["-A"]))
+                .await
+                .map_err(|e| e.to_string());
+
+            assert_eq!(res.err().as_deref(), verdict, "exit {exit}");
+            let out = buf.contents();
+            let left: Vec<&str> = out.lines().skip(3).collect();
+            let line = |host: &str| {
+                format!(
+                    "the set_repo operation lock did not release on {host}: sftp error on \
+                     {host}: scripted sftp_remove failure (check with `list_locks` and retry \
+                     `unlock` once the host is reachable)"
+                )
+            };
+            assert_eq!(left, [line("h1"), line("h3")], "exit {exit}: {out}");
+        }
     }
 
     #[tokio::test]
