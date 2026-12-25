@@ -566,7 +566,7 @@ async fn a_packed_log_is_marked_and_read_by_its_plain_name() {
         ],
     )
     .await;
-    let text = "zypper -n in foo\ndone\n";
+    let text = "LC_ALL=C zypper -n in foo\ndone\n";
     let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     std::io::Write::write_all(&mut enc, text.as_bytes()).unwrap();
     serve(

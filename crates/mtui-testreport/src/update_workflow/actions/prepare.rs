@@ -26,7 +26,7 @@ const INSTALLED_PROBE: &str = "rpm -qa --qf '%{NAME}\\n'";
 /// parity but unused by zypper.
 fn zypper(force: bool, _testing: bool) -> ActionCommands {
     let parameter = if force { "--force-resolution" } else { "" };
-    ActionCommands::command_only(format!("zypper -n in -y -l {parameter} $package"))
+    ActionCommands::command_only(format!("LC_ALL=C zypper -n in -y -l {parameter} $package"))
         .with_list_command(INSTALLED_PROBE)
 }
 
@@ -40,7 +40,7 @@ fn yum(_force: bool, testing: bool) -> ActionCommands {
     } else {
         "--disablerepo=*testing*"
     };
-    ActionCommands::command_only(format!("yum -y {parameter} install $package"))
+    ActionCommands::command_only(format!("LC_ALL=C yum -y {parameter} install $package"))
         .with_list_command(INSTALLED_PROBE)
 }
 
@@ -48,7 +48,7 @@ fn yum(_force: bool, testing: bool) -> ActionCommands {
 fn slmicro(force: bool, _testing: bool) -> ActionCommands {
     let parameter = if force { "--force-resolution" } else { "" };
     ActionCommands::with_reboot(format!(
-        "transactional-update --continue -n pkg in -l {parameter} $package"
+        "LC_ALL=C transactional-update --continue -n pkg in -l {parameter} $package"
     ))
     .with_list_command(INSTALLED_PROBE)
 }
@@ -87,7 +87,7 @@ mod tests {
         // (parameter == "").
         assert_eq!(
             cmds.render_command(&pkg("kernel")).unwrap(),
-            "zypper -n in -y -l  kernel"
+            "LC_ALL=C zypper -n in -y -l  kernel"
         );
     }
 
@@ -96,7 +96,7 @@ mod tests {
         let cmds = preparer("15", false, true, false).unwrap();
         assert_eq!(
             cmds.render_command(&pkg("kernel")).unwrap(),
-            "zypper -n in -y -l --force-resolution kernel"
+            "LC_ALL=C zypper -n in -y -l --force-resolution kernel"
         );
     }
 
@@ -145,7 +145,7 @@ mod tests {
         assert!(
             cmds.render_command(&pkg("p"))
                 .unwrap()
-                .starts_with("transactional-update --continue -n pkg in -l")
+                .starts_with("LC_ALL=C transactional-update --continue -n pkg in -l")
         );
     }
 

@@ -96,7 +96,7 @@ use crate::update_workflow::{Family, family};
 
 /// yum update command.
 const YUM_UPDATE: &str = "
-export LANG=
+export LC_ALL=C
 yum repolist
 yum -y update $packages
 ";
@@ -109,7 +109,7 @@ macro_rules! zypper_update_script {
     ($refresh:literal, $install:literal) => {
         concat!(
             r#"
-export LANG=
+export LC_ALL=C
 mtui_issue_repo_present() {
   zypper -n lr | awk -F "|" '/$repa\>/ { found = 1 } END { exit !found }'
 }
@@ -220,11 +220,11 @@ mod tests {
         }
         assert_eq!(
             (ZYPPER_UPDATE.len(), fnv1a(ZYPPER_UPDATE)),
-            (1347, 0x6ca73ca5dbebe631)
+            (1350, 0xe5ddd124a6402951)
         );
         assert_eq!(
             (SLM_UPDATE.len(), fnv1a(SLM_UPDATE)),
-            (1358, 0xc890547604ea9053)
+            (1361, 0x225c6c3400e90433)
         );
     }
 

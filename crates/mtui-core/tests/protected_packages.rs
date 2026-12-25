@@ -26,23 +26,23 @@ const RRID: &str = "SUSE:Maintenance:1:1";
 const GUARDED: [(&str, &str, &str); 4] = [
     (
         "install pkg-a",
-        "zypper -x -n in --dry-run -y -l pkg-a",
-        "zypper -n in -y -l pkg-a",
+        "LC_ALL=C zypper -x -n in --dry-run -y -l pkg-a",
+        "LC_ALL=C zypper -n in -y -l pkg-a",
     ),
     (
         "uninstall pkg-a",
-        "zypper -x -n rm --dry-run pkg-a",
-        "zypper -n rm pkg-a",
+        "LC_ALL=C zypper -x -n rm --dry-run pkg-a",
+        "LC_ALL=C zypper -n rm pkg-a",
     ),
     (
         "downgrade",
-        "zypper -x -n in --dry-run -C --oldpackage -y 'pkg-a=1.0-1'",
+        "LC_ALL=C zypper -x -n in --dry-run -C --oldpackage -y 'pkg-a=1.0-1'",
         "--oldpackage",
     ),
     (
         "prepare --force",
-        "zypper -x -n in --dry-run -y -l --force-resolution pkg-a",
-        "zypper -n in -y -l --force-resolution pkg-a",
+        "LC_ALL=C zypper -x -n in --dry-run -y -l --force-resolution pkg-a",
+        "LC_ALL=C zypper -n in -y -l --force-resolution pkg-a",
     ),
 ];
 

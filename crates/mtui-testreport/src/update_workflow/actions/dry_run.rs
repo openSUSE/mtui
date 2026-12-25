@@ -3,6 +3,7 @@
 //! Each resolves the same transaction as its action's command with
 //! `zypper -x … --dry-run`, whose `<to-remove>` list the guard reads, and
 //! interpolates `$packages` (for `downgrade`, the `name=version` specs).
+//! `LC_ALL=C` because zypper translates the "Problem:" the guard looks for.
 //!
 //! On a transactional host (SL Micro, transactional SLES 16) each runs on the
 //! booted root with `--no-refresh` as captured there, since the root is
@@ -31,15 +32,21 @@ use mtui_hosts::target::removal::DryRun;
 use crate::update_workflow::{Family, Role, family};
 
 /// The commands every template starts with; see [`is_dry_run`].
-const DRY_RUN_IN: &str = "zypper -x -n in --dry-run";
-const DRY_RUN_RM: &str = "zypper -x -n rm --dry-run";
-const DRY_RUN_RM_NO_REFRESH: &str = "zypper -x -n --no-refresh rm --dry-run";
-const DRY_RUN_IN_NO_REFRESH: &str = "zypper -x -n --no-refresh in --dry-run";
+const DRY_RUN_IN: &str = "LC_ALL=C zypper -x -n in --dry-run";
+const DRY_RUN_RM: &str = "LC_ALL=C zypper -x -n rm --dry-run";
+const DRY_RUN_RM_NO_REFRESH: &str = "LC_ALL=C zypper -x -n --no-refresh rm --dry-run";
+const DRY_RUN_IN_NO_REFRESH: &str = "LC_ALL=C zypper -x -n --no-refresh in --dry-run";
+
+fn without_locale(command: &str) -> &str {
+    command.strip_prefix("LC_ALL=C ").unwrap_or(command)
+}
 
 /// Whether `command` is one of the removal guard's dry runs, which commit
-/// nothing and so stay out of the exported install logs.
+/// nothing and so stay out of the exported install logs. A `run` command counts
+/// with or without the `LC_ALL=C`.
 #[must_use]
 pub fn is_dry_run(command: &str) -> bool {
+    let command = without_locale(command);
     [
         DRY_RUN_IN,
         DRY_RUN_RM,
@@ -49,7 +56,7 @@ pub fn is_dry_run(command: &str) -> bool {
     .iter()
     .any(|prefix| {
         command
-            .strip_prefix(prefix)
+            .strip_prefix(without_locale(prefix))
             .is_some_and(|rest| rest.starts_with(' '))
     })
 }
@@ -118,26 +125,28 @@ mod tests {
         for release in ["12", "15", "16"] {
             assert_eq!(
                 dry_run(Role::Uninstall, release, false, false),
-                Some(DryRun::new("zypper -x -n rm --dry-run $packages"))
+                Some(DryRun::new("LC_ALL=C zypper -x -n rm --dry-run $packages"))
             );
             assert_eq!(
                 dry_run(Role::Install, release, false, false),
-                Some(DryRun::new("zypper -x -n in --dry-run -y -l $packages"))
+                Some(DryRun::new(
+                    "LC_ALL=C zypper -x -n in --dry-run -y -l $packages"
+                ))
             );
         }
         assert_eq!(
             command(Role::Prepare, "15", false, true).as_deref(),
-            Some("zypper -x -n in --dry-run -y -l --force-resolution $packages")
+            Some("LC_ALL=C zypper -x -n in --dry-run -y -l --force-resolution $packages")
         );
         assert_eq!(
             command(Role::Prepare, "15", false, false).as_deref(),
-            Some("zypper -x -n in --dry-run -y -l $packages")
+            Some("LC_ALL=C zypper -x -n in --dry-run -y -l $packages")
         );
         for force in [false, true] {
             assert_eq!(
                 dry_run(Role::Downgrade, "15", false, force),
                 Some(
-                    DryRun::new("zypper -x -n in --dry-run -C --oldpackage -y $packages")
+                    DryRun::new("LC_ALL=C zypper -x -n in --dry-run -C --oldpackage -y $packages")
                         .refusing_unrequested()
                 )
             );
@@ -150,14 +159,14 @@ mod tests {
             assert_eq!(
                 dry_run(Role::Uninstall, release, true, false),
                 Some(DryRun::on_default_snapshot(
-                    "zypper -x -n --no-refresh rm --dry-run $packages"
+                    "LC_ALL=C zypper -x -n --no-refresh rm --dry-run $packages"
                 ))
             );
             assert_eq!(
                 dry_run(Role::Install, release, true, false),
                 Some(
                     DryRun::on_default_snapshot(
-                        "zypper -x -n --no-refresh in --dry-run -y -l $packages"
+                        "LC_ALL=C zypper -x -n --no-refresh in --dry-run -y -l $packages"
                     )
                     .against_cached_metadata()
                 )
@@ -171,13 +180,13 @@ mod tests {
             assert_eq!(
                 dry_run(Role::Prepare, release, true, false),
                 Some(DryRun::on_chain_base(
-                    "zypper -x -n --no-refresh in --dry-run -y -l $packages"
+                    "LC_ALL=C zypper -x -n --no-refresh in --dry-run -y -l $packages"
                 ))
             );
             assert_eq!(
                 dry_run(Role::Prepare, release, true, true),
                 Some(DryRun::on_chain_base(
-                    "zypper -x -n --no-refresh in --dry-run -y -l --force-resolution $packages"
+                    "LC_ALL=C zypper -x -n --no-refresh in --dry-run -y -l --force-resolution $packages"
                 ))
             );
             for force in [false, true] {
@@ -185,7 +194,7 @@ mod tests {
                     dry_run(Role::Downgrade, release, true, force),
                     Some(
                         DryRun::on_chain_base(
-                            "zypper -x -n --no-refresh in --dry-run --oldpackage -y $packages"
+                            "LC_ALL=C zypper -x -n --no-refresh in --dry-run --oldpackage -y $packages"
                         )
                         .refusing_unrequested()
                     )
@@ -215,12 +224,12 @@ mod tests {
             );
         }
         for command in [
-            "zypper -n in -y -l libfoo",
-            "zypper -n rm libfoo",
-            "zypper -x -n in --dry-runs libfoo",
-            "zypper -x -n --no-refresh rm --dry-runs libfoo",
-            "zypper -x -n --no-refresh in --dry-runs libfoo",
-            "transactional-update -n pkg install libfoo",
+            "LC_ALL=C zypper -n in -y -l libfoo",
+            "LC_ALL=C zypper -n rm libfoo",
+            "LC_ALL=C zypper -x -n in --dry-runs libfoo",
+            "LC_ALL=C zypper -x -n --no-refresh rm --dry-runs libfoo",
+            "LC_ALL=C zypper -x -n --no-refresh in --dry-runs libfoo",
+            "LC_ALL=C transactional-update -n pkg install libfoo",
         ] {
             assert!(!is_dry_run(command), "{command}");
         }

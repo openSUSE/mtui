@@ -82,13 +82,13 @@ async fn unload_and_remove_host_refuse_after_a_prepare_aborted_during_its_instal
         "prepare --update --allow-removal --allow-unassigned",
         "update --allow-removal --allow-unassigned",
     ] {
-        refused_after_an_abort(line, "zypper -n in -y -l  pkg-a", said).await;
+        refused_after_an_abort(line, "LC_ALL=C zypper -n in -y -l  pkg-a", said).await;
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn unload_and_remove_host_name_an_install_that_was_aborted_or_failed_half_way() {
-    const INSTALL: &str = "zypper -n in -y -l pkg-x";
+    const INSTALL: &str = "LC_ALL=C zypper -n in -y -l pkg-x";
     let answering = |exit| conn().with_response(INSTALL, CommandLog::new(INSTALL, "", "", exit, 0));
     let blocked = || conn().with_blocking_command(INSTALL, Arc::new(tokio::sync::Notify::new()));
     for teardown in [format!("unload {RRID}"), "remove_host -t h1".to_owned()] {
