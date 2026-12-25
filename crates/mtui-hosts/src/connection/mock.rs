@@ -175,7 +175,7 @@ pub struct MockConnection {
     /// claiming `/var/lock` while the host is down). Applied synchronously
     /// inside the dispatch — after `update_lock`, before the post-reboot
     /// re-take — so the test is deterministic with no sleep or poll.
-    fire_plants: HashMap<PathBuf, Vec<u8>>,
+    fire_plants: HashMap<PathBuf, Option<Vec<u8>>>,
     /// The `(retry, backoff)` args of the most recent
     /// [`reconnect`](Connection::reconnect) call, so a test can assert the
     /// caller passed the expected budget (reboot's `(retries, true)` vs. a
@@ -780,7 +780,15 @@ impl MockConnection {
         path: impl Into<PathBuf>,
         contents: impl Into<Vec<u8>>,
     ) -> Self {
-        self.fire_plants.insert(path.into(), contents.into());
+        self.fire_plants.insert(path.into(), Some(contents.into()));
+        self
+    }
+
+    /// Removes `path` on every [`fire_and_forget`](Connection::fire_and_forget),
+    /// as a reboot clears a tmpfs.
+    #[must_use]
+    pub fn with_fire_and_forget_wipe(mut self, path: impl Into<PathBuf>) -> Self {
+        self.fire_plants.insert(path.into(), None);
         self
     }
 
@@ -1596,7 +1604,10 @@ impl Connection for MockConnection {
         if !self.fire_plants.is_empty() {
             let mut files = self.files.lock().expect("mock files lock");
             for (path, contents) in &self.fire_plants {
-                files.insert(path.clone(), contents.clone());
+                match contents {
+                    Some(contents) => files.insert(path.clone(), contents.clone()),
+                    None => files.remove(path),
+                };
             }
         }
         self.active = false;

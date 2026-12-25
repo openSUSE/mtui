@@ -34,7 +34,7 @@ use mtui_types::system::System;
 use mtui_types::url_redaction::sanitize_urls_in_text;
 
 use super::actions::{self, BoxTargetFut, Command, boxed};
-use super::locks::{shown_lock_comment, shown_lock_user};
+use super::locks::{lock_holder_phrase, shown_lock_comment, shown_lock_user};
 use super::operation::{
     HostCommandMap, HostPlan, OperationGroup, PlanProvider, RebootFailure, RebootFailureCause,
 };
@@ -120,13 +120,17 @@ pub enum LostHoldProof {
     /// could not write it leaves a record of that file instead, until it is gone. Also
     /// a relock refused where this session held no lock before the reboot.
     Unproven,
+    /// The hold was on record only as a file left, which could not be read before the
+    /// reboot. Either it is a reservation not found afterwards, which is not re-taken, as
+    /// nothing says that the host was ever reserved, or the host did not reconnect.
+    Unread,
 }
 
 /// A hold this session recorded before a reboot that could not be re-taken
 /// afterwards, or a relock comment's lock that could not be taken: another owner
 /// claimed the host in the gap, or the re-take failed and the host may be unlocked.
 ///
-/// The reboot outcome stays `Ok`; the hold is reported through the display layer
+/// A lost hold does not change the reboot outcome; it is reported through the display layer
 /// instead. A proven loss drops its in-memory record, so a later `unlock` stops
 /// claiming it; an unproven one keeps it, or a record of the file the re-take
 /// itself left, since the hold may still be ours and a corrupt file must stay
@@ -140,7 +144,9 @@ pub struct LostHold {
     /// The comment the lost hold carried.
     pub comment: String,
     /// Why the hold is reported: the other owner's lock line for a refusal;
-    /// `{error}; the host may be unlocked` for any other failure.
+    /// `{error}; the host may be unlocked` for any other failure. For an
+    /// [`Unread`](LostHoldProof::Unread) hold, the error of the read and what is known
+    /// of the lock now.
     pub reason: String,
     /// Whether the loss is proven or not; a proven loss drops its record.
     pub proof: LostHoldProof,
@@ -149,10 +155,19 @@ pub struct LostHold {
 impl LostHold {
     /// The operator-facing one-liner. A proven loss reads "reboot cleared …"; an
     /// unproven one reads "re-take … failed" (no wipe is
-    /// claimed).
+    /// claimed), an unread one "reboot may have cleared …".
     #[must_use]
     pub fn describe(&self) -> String {
         let comment = shown_lock_comment(&self.comment);
+        if self.proof == LostHoldProof::Unread {
+            return format!(
+                "{}: reboot may have cleared the {} ({}); {}",
+                self.host,
+                self.kind.as_str(),
+                comment,
+                self.reason
+            );
+        }
         if self.proof == LostHoldProof::Unproven {
             if comment.is_empty() && self.kind == LostHoldKind::OperationLock {
                 return format!(
@@ -286,6 +301,63 @@ async fn reapply_pool_hold(t: &mut Target, lost: &std::sync::Mutex<Vec<LostHold>
     }
 }
 
+/// What this session holds of `t`'s `kind` lock as a reboot is about to wipe it. A
+/// reservation or claim on record only as a file left is read first: held when it
+/// is there, `Err` with its comment and the reason when that cannot be told.
+async fn hold_before_reboot(
+    t: &mut Target,
+    kind: LockKind,
+) -> std::result::Result<Option<String>, UnreadHold> {
+    if let Some(comment) = t.left_comment(kind)
+        && let Err(e) = t.settle_left_lock(kind).await
+        && t.read_no_lock(kind)
+    {
+        return Err(UnreadHold {
+            comment,
+            error: e.to_string(),
+        });
+    }
+    Ok(t.held_comment(kind))
+}
+
+/// Reports a hold that could not be read before the reboot; `now` ends the line.
+fn record_unread_hold(
+    t: &mut Target,
+    lost: &std::sync::Mutex<Vec<LostHold>>,
+    kind: LostHoldKind,
+    UnreadHold { comment, error }: &UnreadHold,
+    now: &str,
+) {
+    record_hold_loss(
+        t,
+        lost,
+        kind,
+        comment.clone(),
+        format!("its file could not be read before ({error}); {now}"),
+        LostHoldProof::Unread,
+    );
+}
+
+/// Who holds `t`'s operation lock as of its last load, for a line about a
+/// reservation that is gone.
+fn operation_lock_now(t: &Target) -> String {
+    if let Some(comment) = t.held_comment(LockKind::Op) {
+        return format!(
+            "this session holds the lock now ({})",
+            shown_lock_comment(&comment)
+        );
+    }
+    let owner = t.loaded_owner(LockKind::Op);
+    if owner.by.is_empty() {
+        "the host may be unlocked".to_owned()
+    } else {
+        format!(
+            "the lock is {} now",
+            lock_holder_phrase(&owner, &t.lock_user())
+        )
+    }
+}
+
 /// What a reboot fan-out took with it: the per-host outcomes plus the holds
 /// the reboot wiped that could not be re-taken.
 #[derive(Debug, Default)]
@@ -294,7 +366,8 @@ pub struct RebootReport {
     pub outcomes: BTreeMap<String, Result<()>>,
     /// One entry per hold the reboot wiped that could not be re-taken (record dropped
     /// if another owner claimed it, kept if the re-take failed or hit a corrupt line),
-    /// or relock comment's lock that could not be taken.
+    /// or relock comment's lock that could not be taken, or hold that could not be
+    /// read before the reboot.
     pub lost_holds: Vec<LostHold>,
 }
 
@@ -320,12 +393,19 @@ impl RebootReport {
 
 /// The `/var/lock` holds one host recorded before a reboot, keyed by
 /// hostname for the post-reboot re-apply.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug)]
 struct HeldHolds {
     /// The operation-lock comment this session stamped, if it holds one.
-    op: Option<String>,
+    op: std::result::Result<Option<String>, UnreadHold>,
     /// The pool-claim comment this session stamped, if it holds one.
-    pool: Option<String>,
+    pool: std::result::Result<Option<String>, UnreadHold>,
+}
+
+/// A hold on record only as a file left, which could not be read.
+#[derive(Debug)]
+struct UnreadHold {
+    comment: String,
+    error: String,
 }
 
 /// A composite over a group of [`Target`]s, keyed by hostname, scoped to a single
@@ -818,8 +898,8 @@ impl HostsGroup {
             boxed(async move {
                 // Unread, the file may hold a reservation, which a failure of this call
                 // would undo as its own.
-                if let Err(e) = t.settle_left_lock().await
-                    && t.read_no_lock()
+                if let Err(e) = t.settle_left_lock(LockKind::Op).await
+                    && t.read_no_lock(LockKind::Op)
                 {
                     tracing::warn!(host = %t.hostname(), error = %e, "lock failed");
                     return Some(LockOutcome::Failed(e.to_string()));
@@ -996,7 +1076,7 @@ impl HostsGroup {
         self.collect_fanout_into("unlock", select, collected, |t| {
             boxed(async move {
                 if !force {
-                    match t.settle_left_lock().await {
+                    match t.settle_left_lock(LockKind::Op).await {
                         Ok(true) => return Some(LockOutcome::Released),
                         Ok(false) => {}
                         Err(e) => {
@@ -1489,29 +1569,28 @@ impl HostsGroup {
     }
 
     /// Snapshots this session's `/var/lock` holds for the selected hosts, so the reboot
-    /// paths can re-apply what the reboot wiped.
-    fn snapshot_holds<S>(&self, select: &S) -> BTreeMap<String, HeldHolds>
+    /// paths can re-apply what the reboot wiped. Reads only a host with a file left on
+    /// record (see [`hold_before_reboot`]).
+    async fn snapshot_holds<S>(&mut self, select: &S) -> BTreeMap<String, HeldHolds>
     where
-        S: Fn(&Target) -> bool,
+        S: Fn(&Target) -> bool + Send + Sync,
     {
-        self.data
-            .values()
-            .filter(|t| select(t))
-            .map(|t| {
-                (
-                    t.hostname().to_owned(),
-                    HeldHolds {
-                        op: t.held_comment(LockKind::Op),
-                        pool: t.held_comment(LockKind::Pool),
-                    },
-                )
+        self.collect_fanout("holds", select, |t| {
+            boxed(async move {
+                Some(HeldHolds {
+                    op: hold_before_reboot(t, LockKind::Op).await,
+                    pool: hold_before_reboot(t, LockKind::Pool).await,
+                })
             })
-            .collect()
+        })
+        .await
     }
 
     /// Re-applies the holds a reboot wiped (`/var/lock` is tmpfs): for every selected
     /// host whose reconnect succeeded, re-take the operation lock and pool claim
-    /// recorded in `held`.
+    /// recorded in `held`. A non-empty `relock_comment` locks a host that holds no
+    /// operation lock. A reservation that was not read before is reported, not re-taken;
+    /// such a claim is re-taken, as the host stays in use.
     ///
     /// Re-taking is idempotent and never overwrites someone else's lock, so the gate is
     /// the reconnect, not the verified reboot. A hold proven gone (taken by someone else
@@ -1520,12 +1599,14 @@ impl HostsGroup {
     /// collected too, but its record is kept: the hold may still be ours, and dropping a
     /// corrupt line would strand it under a later plain `unlock`'s skip. (A file the
     /// re-take created but could not write is on record in place of the hold.) Hosts
-    /// that failed to reconnect, or held nothing, are untouched.
+    /// that failed to reconnect, or held nothing, are untouched; of the former, a hold
+    /// that was not read before is reported, as the next reboot finds its file gone.
     async fn reapply_holds<S>(
         &mut self,
         select: &S,
         reconnected: &std::sync::Mutex<BTreeSet<String>>,
         held: &BTreeMap<String, HeldHolds>,
+        relock_comment: &str,
         lost: &std::sync::Mutex<Vec<LostHold>>,
     ) where
         S: Fn(&Target) -> bool + Send + Sync,
@@ -1533,16 +1614,42 @@ impl HostsGroup {
         self.fanout("relock", select, |t| {
             let (held, lost, reconnected) = (held, lost, reconnected);
             boxed(async move {
-                if !reconnected.lock().unwrap().contains(t.hostname()) {
-                    return;
-                }
                 let Some(HeldHolds { op, pool }) = held.get(t.hostname()) else {
                     return;
                 };
-                if let Some(comment) = op {
-                    reapply_operation_hold(t, lost, comment).await;
+                if !reconnected.lock().unwrap().contains(t.hostname()) {
+                    for (kind, hold) in [
+                        (LostHoldKind::OperationLock, op),
+                        (LostHoldKind::PoolClaim, pool),
+                    ] {
+                        if let Err(unread) = hold {
+                            let now = "the host did not reconnect";
+                            record_unread_hold(t, lost, kind, unread, now);
+                        }
+                    }
+                    return;
                 }
-                if let Some(comment) = pool {
+                let mut cleared = None;
+                // The relock takes the same reservation, or says why not.
+                if let Err(unread) = op
+                    && unread.comment != relock_comment
+                {
+                    // Still there when the host never went down.
+                    let _ = t.settle_left_lock(LockKind::Op).await;
+                    cleared = (!t.holds_operation_lock()).then_some(unread);
+                }
+                // A host's own hold wins over the relock comment.
+                if let Ok(Some(comment)) = op {
+                    reapply_operation_hold(t, lost, comment).await;
+                } else if !relock_comment.is_empty() && !t.holds_operation_lock() {
+                    reapply_operation_hold(t, lost, relock_comment).await;
+                }
+                // Only now is it known who holds the lock.
+                if let Some(unread) = cleared {
+                    let now = operation_lock_now(t);
+                    record_unread_hold(t, lost, LostHoldKind::OperationLock, unread, &now);
+                }
+                if let Ok(Some(comment)) | Err(UnreadHold { comment, .. }) = pool {
                     reapply_pool_hold(t, lost, comment).await;
                 }
             })
@@ -1661,7 +1768,7 @@ impl HostsGroup {
         use std::sync::Mutex;
 
         // Snapshot this session's holds before the reboot wipes `/var/lock`.
-        let mut held = self.snapshot_holds(&select);
+        let held = self.snapshot_holds(&select).await;
 
         // Phase 1: record boot ids before rebooting (concurrently), so phase 4
         // can tell a real reboot from one that was accepted and did nothing.
@@ -1802,17 +1909,13 @@ impl HostsGroup {
 
         if !relock_comment.is_empty() {
             tracing::info!("Re-applying lock after reboot");
-            // A host's own hold wins over the relock comment.
-            for holds in held.values_mut() {
-                holds.op.get_or_insert_with(|| relock_comment.to_owned());
-            }
         }
 
         // Re-apply the holds the reboot wiped for every host whose reconnect succeeded;
         // a hold that could not be re-taken lands in `lost_holds` and never fails the
         // run.
         let lost: Mutex<Vec<LostHold>> = Mutex::new(Vec::new());
-        self.reapply_holds(&select, &reconnected, &held, &lost)
+        self.reapply_holds(&select, &reconnected, &held, relock_comment, &lost)
             .await;
 
         RebootReport {
@@ -4575,6 +4678,480 @@ mod tests {
             assert_eq!(m1.file_contents(TARGET_LOCK_PATH).is_none(), removable);
             // The file left there is still this session's to release.
             assert_eq!(g.leftovers().contains_key("h1"), !removable);
+        }
+    }
+
+    /// A group on `host` whose lock of `path` is on record only as a file left:
+    /// a call for `comment` that created it could neither confirm nor read it.
+    async fn left_unread(host: &MockConnection, path: &str, comment: &str) -> HostsGroup {
+        leaving(
+            host,
+            host.clone().with_exclusive_write_unanswered(path),
+            path,
+            comment,
+        )
+        .await
+    }
+
+    async fn leaving(
+        host: &MockConnection,
+        creating: MockConnection,
+        path: &str,
+        comment: &str,
+    ) -> HostsGroup {
+        let mut earlier = over(&creating.with_open_error_after_create(path));
+        let mut target = over(host);
+        let kind = if path == POOL_LOCK_PATH {
+            for t in [&mut earlier, &mut target] {
+                t.set_rrid(POOL_RRID);
+            }
+            earlier.pool_claim(comment).await.unwrap_err();
+            LockKind::Pool
+        } else {
+            earlier.lock(comment).await.unwrap_err();
+            LockKind::Op
+        };
+        target.inherit_unwritten(&mut earlier);
+        assert!(target.may_have_left_file(kind));
+        HostsGroup::new(vec![target], false)
+    }
+
+    fn wiped_by_reboot(path: &str) -> MockConnection {
+        rebooted_mock("h1").with_fire_and_forget_wipe(path)
+    }
+
+    const BOTH_LOCKS: [(&str, &str); 2] =
+        [(TARGET_LOCK_PATH, OP_HOLD), (POOL_LOCK_PATH, POOL_COMMENT)];
+
+    fn described(report: &RebootReport) -> Vec<String> {
+        report.lost_holds.iter().map(LostHold::describe).collect()
+    }
+
+    fn maybe_cleared() -> String {
+        format!(
+            "h1: reboot may have cleared the operation lock ({OP_HOLD}); its file could not be \
+             read before ("
+        )
+    }
+
+    #[tokio::test]
+    async fn a_reboot_takes_a_reservation_known_only_as_a_file_left_again() {
+        let mut dropped = Vec::new();
+        for (path, comment) in BOTH_LOCKS {
+            for transactional in [false, true] {
+                let m1 = wiped_by_reboot(path);
+                let mut g = left_unread(&m1, path, comment).await;
+
+                let report = if transactional {
+                    g.reboot_transactional(&reboot_map(&["h1"])).await
+                } else {
+                    reboot_named(&mut g, &["h1"]).await
+                };
+
+                let kind = match path {
+                    POOL_LOCK_PATH => LockKind::Pool,
+                    _ => LockKind::Op,
+                };
+                let said = described(&report);
+                let held = g.get("h1").unwrap().held_comment(kind);
+                if comment_at(&m1, path).as_deref() != Some(comment)
+                    || held.as_deref() != Some(comment)
+                    || !said.is_empty()
+                {
+                    dropped.push((path, transactional, m1.file_contents(path), held, said));
+                }
+            }
+        }
+        assert!(dropped.is_empty(), "{dropped:?}");
+    }
+
+    /// The file is read before the reboot or not at all: afterwards it is gone.
+    #[tokio::test]
+    async fn a_reboot_over_a_file_it_could_not_read_says_what_it_may_have_cleared() {
+        for unread_after in [false, true] {
+            // The first read is the one that failed in `left_unread`.
+            let mut m1 =
+                wiped_by_reboot(TARGET_LOCK_PATH).with_nth_open_timeout(TARGET_LOCK_PATH, 2);
+            if unread_after {
+                m1 = m1.with_nth_open_timeout(TARGET_LOCK_PATH, 3);
+            }
+            let mut g = left_unread(&m1, TARGET_LOCK_PATH, OP_HOLD).await;
+
+            let report = reboot_named(&mut g, &["h1"]).await;
+
+            let lines = described(&report);
+            assert_eq!(lines.len(), 1, "{unread_after}: {lines:?}");
+            assert!(lines[0].starts_with(&maybe_cleared()), "{lines:?}");
+            assert!(
+                lines[0].contains("timed out on h1")
+                    && lines[0].ends_with("; the host may be unlocked"),
+                "{lines:?}"
+            );
+            assert_files(&m1, None, None);
+            assert_records(&g, "h1", None, None);
+            // Still unread, the file may be there for all this session knows.
+            assert_eq!(g.leftovers().contains_key("h1"), unread_after);
+        }
+    }
+
+    /// The host stays in use, so its claim is wanted back in any case.
+    #[tokio::test]
+    async fn a_reboot_takes_a_pool_claim_it_could_not_read_again() {
+        for wiped in [true, false] {
+            let m1 = if wiped {
+                wiped_by_reboot(POOL_LOCK_PATH)
+            } else {
+                rebooted_mock("h1").failing_fire_and_forget()
+            };
+            // A claim also looks before it creates.
+            let m1 = m1.with_nth_open_timeout(POOL_LOCK_PATH, 3);
+            let mut g = left_unread(&m1, POOL_LOCK_PATH, POOL_COMMENT).await;
+
+            let report = reboot_named(&mut g, &["h1"]).await;
+
+            assert_eq!(described(&report), Vec::<String>::new(), "{wiped}");
+            assert_files(&m1, None, Some(POOL_COMMENT));
+            assert_records(&g, "h1", None, Some(POOL_COMMENT));
+        }
+
+        let carol = carol_pool_line();
+        let m1 = rebooted_mock("h1")
+            .with_fire_and_forget_plant(POOL_LOCK_PATH, carol.clone())
+            .with_nth_open_timeout(POOL_LOCK_PATH, 3);
+        let mut g = left_unread(&m1, POOL_LOCK_PATH, POOL_COMMENT).await;
+
+        let lines = described(&reboot_named(&mut g, &["h1"]).await);
+
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("pool claim held by carol"), "{lines:?}");
+        assert_eq!(m1.file_contents(POOL_LOCK_PATH), line(&carol));
+        assert_records(&g, "h1", None, None);
+    }
+
+    const LEASE_NOW: u64 = 1_700_000_000;
+
+    fn leasing(instance: &str) -> crate::lease::LeaseKeeper {
+        crate::lease::LeaseKeeper::new(instance, &mtui_config::Config::default())
+            .expect("leasing on")
+    }
+
+    /// [`left_unread`] for a leased reservation on `host`, which has a clock.
+    async fn left_unread_leased(
+        host: &MockConnection,
+        comment: &str,
+    ) -> (HostsGroup, crate::lease::LeaseKeeper) {
+        let keeper = leasing("inst01");
+        let mut earlier = over(
+            &host
+                .clone()
+                .with_exclusive_write_unanswered(TARGET_LOCK_PATH)
+                .with_open_error_after_create(TARGET_LOCK_PATH),
+        );
+        earlier.set_lease(Some(keeper.clone()));
+        earlier.lock(comment).await.unwrap_err();
+        // Without one, the age of a lease is unknown and nothing ever expires it.
+        host.set_mtime(TARGET_LOCK_PATH, LEASE_NOW);
+        let mut target = over(host);
+        target.set_lease(Some(keeper.clone()));
+        target.inherit_unwritten(&mut earlier);
+        (HostsGroup::new(vec![target], false), keeper)
+    }
+
+    fn touches(conn: &MockConnection) -> usize {
+        let commands = conn.commands();
+        commands.iter().filter(|c| c.starts_with("touch ")).count()
+    }
+
+    /// Whether the reservation on `host` outlives its lease under `keeper`'s
+    /// renewals: another mtui of this user may remove an expired one.
+    async fn is_renewed(host: &MockConnection, keeper: &crate::lease::LeaseKeeper) -> bool {
+        host.set_host_time(LEASE_NOW + keeper.lease_age() + 60);
+        keeper.renew_all().await;
+        let mut other = over(host);
+        other.set_lease(Some(leasing("inst02")));
+        other
+            .reap_expired_mine(LockKind::Op)
+            .await
+            .unwrap()
+            .is_none()
+            && host.file_contents(TARGET_LOCK_PATH).is_some()
+    }
+
+    #[tokio::test]
+    async fn a_reservation_found_in_a_file_left_keeps_its_lease() {
+        let mut expired = Vec::new();
+        // After a reboot that did not happen.
+        let m1 = rebooted_mock("h1")
+            .with_host_time(LEASE_NOW)
+            .failing_fire_and_forget()
+            .with_nth_open_timeout(TARGET_LOCK_PATH, 2);
+        let (mut g, keeper) = left_unread_leased(&m1, OP_HOLD).await;
+        reboot_named(&mut g, &["h1"]).await;
+        assert_records(&g, "h1", Some(OP_HOLD), None);
+        if !is_renewed(&m1, &keeper).await {
+            expired.push("reboot");
+        }
+
+        // By the release after an operation, or after an aborted one.
+        for held in [false, true] {
+            let m1 = rebooted_mock("h1").with_host_time(LEASE_NOW);
+            let (mut g, keeper) = left_unread_leased(&m1, OP_HOLD).await;
+            release(&mut g, held).await;
+            assert_records(&g, "h1", Some(OP_HOLD), None);
+            let costs = touches(&m1);
+            if !is_renewed(&m1, &keeper).await {
+                expired.push(if held { "after an abort" } else { "at the end" });
+            }
+            assert_eq!(costs, 1);
+        }
+        assert!(expired.is_empty(), "{expired:?}");
+    }
+
+    /// An operation lock found that way is released at once.
+    #[tokio::test]
+    async fn an_operation_lock_found_in_a_file_left_is_released_without_a_lease() {
+        let m1 = rebooted_mock("h1").with_host_time(LEASE_NOW);
+        let (mut g, _keeper) = left_unread_leased(&m1, "").await;
+        assert_eq!(release(&mut g, false).await, Some(LockOutcome::Released));
+        assert_eq!(touches(&m1), 0);
+        assert_files(&m1, None, None);
+    }
+
+    /// The host cannot renew: the line goes without a lease, or stays as it is.
+    #[tokio::test]
+    async fn a_reservation_found_in_a_file_left_is_kept_where_no_lease_can_be() {
+        for rewritten in [true, false] {
+            let mut m1 = rebooted_mock("h1")
+                .with_host_time(LEASE_NOW)
+                .with_failing_touch();
+            if !rewritten {
+                m1 = m1.with_overwrite_error(TARGET_LOCK_PATH);
+            }
+            let (mut g, _keeper) = left_unread_leased(&m1, OP_HOLD).await;
+
+            let outcome = release(&mut g, false).await;
+
+            let kept = LockOutcome::Skipped("reservation kept".to_owned());
+            assert_eq!(outcome, Some(kept), "{rewritten}");
+            let leased = format!("{OP_HOLD} lease=inst01");
+            let want = if rewritten { OP_HOLD } else { &leased };
+            assert_eq!(comment_at(&m1, TARGET_LOCK_PATH).as_deref(), Some(want));
+            assert_records(&g, "h1", Some(OP_HOLD), None);
+        }
+    }
+
+    /// Nothing is left to settle, and the last read of the host failed.
+    #[tokio::test]
+    async fn settling_nothing_leaves_the_lease_of_a_hold_alone() {
+        let m1 = rebooted_mock("h1")
+            .with_host_time(LEASE_NOW)
+            .with_nth_open_timeout(TARGET_LOCK_PATH, 1);
+        let keeper = leasing("inst01");
+        let mut target = over(&m1);
+        target.set_lease(Some(keeper.clone()));
+        target.lock(OP_HOLD).await.unwrap();
+        m1.set_mtime(TARGET_LOCK_PATH, LEASE_NOW);
+        target.is_locked().await.unwrap_err();
+        let mut g = HostsGroup::new(vec![target], false);
+
+        release(&mut g, false).await;
+
+        assert!(is_renewed(&m1, &keeper).await);
+    }
+
+    /// Unread before a reboot that never reached the host, the reservation is
+    /// found after it, and no relock comment replaces it.
+    #[tokio::test]
+    async fn a_reservation_unread_before_a_reboot_that_did_not_happen_is_kept() {
+        for relock in ["", "PI testing"] {
+            let m1 = rebooted_mock("h1")
+                .failing_fire_and_forget()
+                .with_nth_open_timeout(TARGET_LOCK_PATH, 2);
+            let mut g = left_unread(&m1, TARGET_LOCK_PATH, OP_HOLD).await;
+
+            let report = g
+                .reboot_selected("systemctl reboot", relock, &hosts(&["h1"]))
+                .await;
+
+            assert!(report.outcomes["h1"].is_err());
+            assert_eq!(described(&report), Vec::<String>::new(), "{relock}");
+            assert_eq!(comment_at(&m1, TARGET_LOCK_PATH).as_deref(), Some(OP_HOLD));
+            assert_records(&g, "h1", Some(OP_HOLD), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_relock_covers_a_reservation_unread_before_the_reboot_only_with_its_comment() {
+        for relock in [OP_HOLD, "PI testing"] {
+            let m1 = wiped_by_reboot(TARGET_LOCK_PATH).with_nth_open_timeout(TARGET_LOCK_PATH, 2);
+            let mut g = left_unread(&m1, TARGET_LOCK_PATH, OP_HOLD).await;
+
+            let report = g
+                .reboot_selected("systemctl reboot", relock, &hosts(&["h1"]))
+                .await;
+
+            let lines = described(&report);
+            assert_eq!(lines.len(), usize::from(relock != OP_HOLD), "{lines:?}");
+            for line in &lines {
+                assert!(line.starts_with(&maybe_cleared()), "{line}");
+                assert!(
+                    line.ends_with("); this session holds the lock now (PI testing)"),
+                    "{line}"
+                );
+            }
+            assert_eq!(comment_at(&m1, TARGET_LOCK_PATH).as_deref(), Some(relock));
+            assert_records(&g, "h1", Some(relock), None);
+        }
+    }
+
+    /// The relock comment's lock was not taken, so it is not claimed to be held.
+    #[tokio::test]
+    async fn a_reservation_unread_before_the_reboot_names_the_lock_as_the_relock_left_it() {
+        let refused =
+            rebooted_mock("h1").with_fire_and_forget_plant(TARGET_LOCK_PATH, ALICE_OP_LINE);
+        let wiped = wiped_by_reboot(TARGET_LOCK_PATH);
+        let failed = wiped
+            .clone()
+            .with_exclusive_write_left_empty(TARGET_LOCK_PATH)
+            .with_mtime(TARGET_LOCK_PATH, a_minute_ago());
+        for (creating, m1, holder) in [
+            (refused.clone(), refused, "alice"),
+            (wiped, failed, "the host may be unlocked"),
+        ] {
+            let m1 = m1.with_nth_open_timeout(TARGET_LOCK_PATH, 2);
+            let creating = creating.with_exclusive_write_unanswered(TARGET_LOCK_PATH);
+            let mut g = leaving(&m1, creating, TARGET_LOCK_PATH, OP_HOLD).await;
+
+            let report = g
+                .reboot_selected("systemctl reboot", "PI testing", &hosts(&["h1"]))
+                .await;
+
+            let lines = described(&report);
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            let retake = "h1: re-take of the operation lock (PI testing) failed; ";
+            assert!(lines[0].starts_with(retake), "{lines:?}");
+            assert!(lines[1].starts_with(&maybe_cleared()), "{lines:?}");
+            let (_, now) = lines[1].rsplit_once("; ").unwrap();
+            assert!(now.contains(holder), "{lines:?}");
+            assert_records(&g, "h1", None, None);
+        }
+    }
+
+    /// The next reboot finds the wiped file gone and drops the record, so the
+    /// first one is the last to know of the hold.
+    #[tokio::test]
+    async fn an_unread_hold_is_named_when_the_host_does_not_come_back() {
+        for (path, comment) in BOTH_LOCKS {
+            // A relock that never ran covers nothing.
+            for relock in ["", comment] {
+                // The read before the reboot; a claim also looks before it creates.
+                let read = if path == POOL_LOCK_PATH { 3 } else { 2 };
+                let m1 = wiped_by_reboot(path)
+                    .failing_reconnect()
+                    .with_nth_open_timeout(path, read);
+                let mut g = left_unread(&m1, path, comment).await;
+
+                let report = g
+                    .reboot_selected("systemctl reboot", relock, &hosts(&["h1"]))
+                    .await;
+
+                assert!(report.outcomes["h1"].is_err());
+                let (kind, noun) = match path {
+                    POOL_LOCK_PATH => (LostHoldKind::PoolClaim, "pool claim"),
+                    _ => (LostHoldKind::OperationLock, "operation lock"),
+                };
+                assert_eq!(lost(&report), [("h1", kind, LostHoldProof::Unread)]);
+                let line = report.lost_holds[0].describe();
+                assert!(
+                    line.starts_with(&format!(
+                        "h1: reboot may have cleared the {noun} ({comment}); its file could not \
+                         be read before ("
+                    )),
+                    "{line}"
+                );
+                assert!(line.contains("timed out on h1"), "{line}");
+                assert!(line.ends_with("); the host did not reconnect"), "{line}");
+                assert_files(&m1, None, None);
+                assert!(g.leftovers().contains_key("h1"), "the record is kept");
+
+                let again = reboot_named(&mut g, &["h1"]).await;
+
+                assert_eq!(described(&again), Vec::<String>::new(), "{path}");
+                assert!(!g.leftovers().contains_key("h1"), "the file is gone");
+            }
+        }
+    }
+
+    /// Nothing was reserved, so nothing is restored, and nothing was lost.
+    #[tokio::test]
+    async fn a_reboot_restores_no_file_that_never_held_its_line() {
+        for (path, comment) in BOTH_LOCKS {
+            for removable in [true, false] {
+                let mut m1 = wiped_by_reboot(path).with_mtime(path, a_minute_ago());
+                if !removable {
+                    m1 = m1.failing_sftp_remove();
+                }
+                let creating = m1.clone().with_exclusive_write_left_empty(path);
+                let mut g = leaving(&m1, creating, path, comment).await;
+                assert_eq!(m1.file_contents(path), Some(Vec::new()));
+
+                let report = reboot_named(&mut g, &["h1"]).await;
+
+                assert_eq!(described(&report), Vec::<String>::new(), "{path}");
+                assert_eq!(m1.file_contents(path), None, "{path} {removable}");
+                assert_records(&g, "h1", None, None);
+            }
+        }
+    }
+
+    /// The lock of an operation that is over is not wanted back, so the host is
+    /// not read for it either.
+    #[tokio::test]
+    async fn a_reboot_does_not_restore_an_operation_lock_known_only_as_a_file_left() {
+        let m1 = wiped_by_reboot(TARGET_LOCK_PATH);
+        let mut g = left_unread(&m1, TARGET_LOCK_PATH, "").await;
+        let before = reads(&m1);
+
+        let report = reboot_named(&mut g, &["h1"]).await;
+
+        assert_eq!(described(&report), Vec::<String>::new());
+        assert_eq!(reads(&m1), before);
+        assert_files(&m1, None, None);
+        assert_records(&g, "h1", None, None);
+    }
+
+    #[tokio::test]
+    async fn a_reboot_leaves_another_owners_lock_where_a_file_left_was() {
+        // Taken before the reboot, which then does not happen: nothing of ours.
+        let m1 = rebooted_mock("h1").failing_fire_and_forget();
+        let mut g = left_unread(&m1, TARGET_LOCK_PATH, OP_HOLD).await;
+        plant(&m1, TARGET_LOCK_PATH, ALICE_OP_LINE).await;
+        let report = reboot_named(&mut g, &["h1"]).await;
+        assert_eq!(described(&report), Vec::<String>::new());
+        assert_eq!(m1.file_contents(TARGET_LOCK_PATH), line(ALICE_OP_LINE));
+
+        // Taken in the reboot gap, with the reservation read before it or not.
+        for unread in [false, true] {
+            let mut m1 =
+                rebooted_mock("h1").with_fire_and_forget_plant(TARGET_LOCK_PATH, ALICE_OP_LINE);
+            if unread {
+                m1 = m1.with_nth_open_timeout(TARGET_LOCK_PATH, 2);
+            }
+            let mut g = left_unread(&m1, TARGET_LOCK_PATH, OP_HOLD).await;
+
+            let report = reboot_named(&mut g, &["h1"]).await;
+
+            let lines = described(&report);
+            let cleared = format!("h1: reboot cleared the operation lock ({OP_HOLD}); ");
+            let want = if unread { maybe_cleared() } else { cleared };
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].starts_with(&want), "{lines:?}");
+            assert!(
+                lines[0].contains("alice") && !lines[0].contains("may be unlocked"),
+                "{lines:?}"
+            );
+            assert_eq!(m1.file_contents(TARGET_LOCK_PATH), line(ALICE_OP_LINE));
+            assert_records(&g, "h1", None, None);
         }
     }
 

@@ -472,7 +472,13 @@ lock; a hold the re-take could not reach (transport error, or a corrupt line)
 keeps its record — dropping a corrupt line would strand it under a later plain
 `unlock`'s skip, while the kept record surfaces it on the next release
 attempt. The same goes for a lock file the re-take created but could not write,
-unless mtui has removed it already.
+unless mtui has removed it already. The next reboot reads that file before the
+host goes down and re-takes the reservation or pool claim it holds. When it
+cannot read it, it does not re-take the reservation and says `reboot may have
+cleared the …`, unless the reservation is a Product Increment's testing lock and
+the reboot is the `reboot` command's: that one, and the pool claim after any
+reboot, are taken again once the host is back. When the host does not come back,
+the line names whichever of them could not be read.
 
 Each lock file holds exactly one line, `timestamp:user:pid[:comment]` (Unix
 seconds, user name, numeric process id, optional free text that may contain
