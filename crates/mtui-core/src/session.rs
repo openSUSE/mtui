@@ -1986,7 +1986,8 @@ impl Session {
     }
 
     /// Releases what earlier attaches left on hosts that never joined the group,
-    /// each within [`UNATTACHED_BUDGET`]; a host that does not answer stays listed.
+    /// each within [`UNATTACHED_BUDGET`]; a host that does not answer stays listed,
+    /// as does one another session holds, less the operation lock.
     async fn release_unattached(&mut self) {
         let base = self.metadata().base();
         let mut left: Vec<Attaching> = base
@@ -1998,10 +1999,11 @@ impl Session {
         let releases = left
             .iter_mut()
             .map(|host| tokio::time::timeout(budget, host.release()));
+        let contested = base.unlock_contested(budget);
         tokio::select! {
             biased;
             () = self.cancel.cancelled() => {}
-            _ = futures::future::join_all(releases) => {}
+            _ = futures::future::join(futures::future::join_all(releases), contested) => {}
         }
     }
 
@@ -9286,6 +9288,70 @@ mod tests {
             s.add_named_hosts(Vec::new()).await;
 
             assert!(!holds_a_lock(&fast));
+        }
+
+        /// [`dropped_after_claim`], with the host attached meanwhile by another
+        /// session of the same update, whose testing lock was refused.
+        async fn attached_by_another_session(
+            fast: MockConnection,
+        ) -> (tempfile::TempDir, Session, Target) {
+            let (dir, mut s, _buf) = slots_session(&[(FAST, &fast)]);
+            drop_once(s.add_testplatform_hosts(), || {
+                fast.commands().iter().any(|c| c == AFTER_CLAIM)
+            })
+            .await;
+            let (arbiter, (_, rrid)) = arbitration(&s);
+            assert!(arbiter.try_acquire(FAST, &("other".to_owned(), rrid.clone())));
+            let conn = Box::new(fast.clone());
+            let mut other = Target::with_connection(FAST, TargetState::Enabled, conn);
+            other.set_op_lock_holders(s.op_lock_holders.clone());
+            other.set_rrid(rrid);
+            assert!(other.pool_claim("mtui pool x").await.expect("adopted"));
+            other.lock("mtui pi").await.expect_err("held by the first");
+            (dir, s, other)
+        }
+
+        /// An `update` of the other session needs the operation lock; the pool
+        /// claim is its own by now.
+        #[tokio::test]
+        async fn a_left_operation_lock_does_not_block_another_session() {
+            for teardown in [false, true] {
+                let fast = hanging_after_claim(FAST);
+                let (_dir, mut s, mut other) = attached_by_another_session(fast.clone()).await;
+
+                if teardown {
+                    tear_down(&mut s).await;
+                } else {
+                    s.add_named_hosts(Vec::new()).await;
+                }
+
+                let holder = other.foreign_operation_lock().await.expect("read");
+                assert!(holder.is_none(), "teardown {teardown}: {holder:?}");
+                other.lock("").await.expect("free for the update");
+                assert!(
+                    fast.file_contents(POOL_LOCK_PATH).is_some(),
+                    "teardown {teardown}: the other session's claim is gone"
+                );
+                assert_eq!(s.metadata().base().unattached.names(), [FAST]);
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_dead_host_of_another_session_delays_add_host_by_seconds_only() {
+            let fast = hanging_after_claim(FAST).with_blocking_sftp_remove(Arc::default());
+            let (_dir, mut s, _other) = attached_by_another_session(fast).await;
+            s.config.connect_timeout = 60;
+            let started = tokio::time::Instant::now();
+
+            s.add_named_hosts(Vec::new()).await;
+
+            assert_eq!(started.elapsed(), Duration::from_secs(5));
+            assert_eq!(s.metadata().base().unattached.names(), [FAST]);
+            s.cancel_token().cancel();
+            let started = tokio::time::Instant::now();
+            s.add_named_hosts(Vec::new()).await;
+            assert_eq!(started.elapsed(), Duration::ZERO, "deaf to the cancel");
+            assert_eq!(s.metadata().base().unattached.names(), [FAST]);
         }
 
         /// Naming the claim as ours to clear would cost the other session its host.
