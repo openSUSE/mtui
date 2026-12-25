@@ -247,7 +247,7 @@ pub struct MockConnection {
     /// leaves the probe on the normal response map.
     boot_id_counter: Option<Arc<Mutex<u64>>>,
     /// See [`with_exclusive_write_error`](Self::with_exclusive_write_error).
-    exclusive_write_errors: HashSet<PathBuf>,
+    exclusive_write_errors: HashMap<PathBuf, String>,
     /// See [`with_exclusive_write_timeout`](Self::with_exclusive_write_timeout).
     exclusive_write_timeouts: HashSet<PathBuf>,
     /// See [`with_overwrite_error`](Self::with_overwrite_error).
@@ -352,7 +352,7 @@ impl MockConnection {
             sftp_remove_not_found: false,
             sftp_get_fails: false,
             boot_id_counter: None,
-            exclusive_write_errors: HashSet::new(),
+            exclusive_write_errors: HashMap::new(),
             exclusive_write_timeouts: HashSet::new(),
             overwrite_errors: HashSet::new(),
             exclusive_writes_left_empty: HashSet::new(),
@@ -432,8 +432,22 @@ impl MockConnection {
     /// failure, which must propagate rather than reconcile the way a real
     /// [`HostError::AlreadyExists`] collision does.
     #[must_use]
-    pub fn with_exclusive_write_error(mut self, path: impl Into<PathBuf>) -> Self {
-        self.exclusive_write_errors.insert(path.into());
+    pub fn with_exclusive_write_error(self, path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let reason = format!("scripted exclusive-create failure: {}", path.display());
+        self.with_exclusive_write_error_text(path, reason)
+    }
+
+    /// [`with_exclusive_write_error`](Self::with_exclusive_write_error) with the
+    /// server's own `reason`.
+    #[must_use]
+    pub fn with_exclusive_write_error_text(
+        mut self,
+        path: impl Into<PathBuf>,
+        reason: impl Into<String>,
+    ) -> Self {
+        self.exclusive_write_errors
+            .insert(path.into(), reason.into());
         self
     }
 
@@ -1723,11 +1737,11 @@ impl Connection for MockConnection {
             path: path.to_path_buf(),
             exclusive,
         });
-        if exclusive && self.exclusive_write_errors.contains(path) {
+        if exclusive && let Some(reason) = self.exclusive_write_errors.get(path) {
             // A non-collision create failure must propagate, not reconcile.
             return Err(HostError::Sftp {
                 host: self.hostname.clone(),
-                reason: format!("scripted exclusive-create failure: {}", path.display()),
+                reason: reason.clone(),
             });
         }
         if !exclusive && self.overwrite_errors.contains(path) {

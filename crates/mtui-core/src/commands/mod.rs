@@ -294,6 +294,8 @@ pub(crate) mod testkit {
 
         /// The fields of one captured event that commands' tests care about.
         pub(crate) struct Captured {
+            /// The event's level.
+            pub level: tracing::Level,
             /// The fan-out driver's `succeeded` summary field, if present.
             pub succeeded: Option<String>,
             /// The rendered message, if the event carried a format string.
@@ -346,6 +348,7 @@ pub(crate) mod testkit {
                         event.record(&mut v);
                         if v.succeeded.is_some() || v.message.is_some() {
                             buf.push(Captured {
+                                level: *event.metadata().level(),
                                 succeeded: v.succeeded,
                                 message: v.message,
                                 rrid: v.rrid,

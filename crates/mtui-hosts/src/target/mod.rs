@@ -816,6 +816,13 @@ impl Target {
             .unwrap_or_default()
     }
 
+    /// `held by …` for the operation lock a [`lock`](Self::lock) was just refused
+    /// for with [`HostError::TargetLocked`], with no next step.
+    #[must_use]
+    pub fn refused_lock_holder(&self) -> String {
+        locks::lock_holder_phrase(&self.loaded_owner(LockKind::Op), &self.lock_user())
+    }
+
     /// Resolves this target's current lock ownership into a [`LockRow`], loading the
     /// operation lock (or the pool claim when `pool` is `true`) so the display stays
     /// sync. An unconnected target resolves to the unlocked row, and a read error
