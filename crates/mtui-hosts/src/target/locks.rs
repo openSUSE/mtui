@@ -962,6 +962,13 @@ impl<C: Clock> TargetLock<C> {
         self.unwritten.is_some()
     }
 
+    /// Whether the last [`load`](Self::load) read no file: there was none, or the
+    /// read failed.
+    #[must_use]
+    pub(crate) fn read_nothing(&self) -> bool {
+        !self.invalid && self.loaded.is_empty()
+    }
+
     /// Takes over the record of a file `earlier` created but could not write.
     pub(crate) fn inherit_unwritten(&mut self, earlier: &mut Self) {
         self.unwritten = earlier.unwritten.take();

@@ -273,7 +273,7 @@ pub struct MockConnection {
     /// See `with_open_timeout`.
     sftp_open_timeouts: HashSet<PathBuf>,
     /// See [`with_nth_open_timeout`](Self::with_nth_open_timeout).
-    nth_open_timeout: Option<(PathBuf, usize)>,
+    nth_open_timeouts: HashSet<(PathBuf, usize)>,
     /// See [`with_link_lost_on_open`](Self::with_link_lost_on_open).
     link_lost_on_open: Option<(PathBuf, usize)>,
     /// Set once that loss happened, until a reconnect; shared, as the clones
@@ -365,7 +365,7 @@ impl MockConnection {
             missing_dirs: HashSet::new(),
             sftp_open_errors: HashSet::new(),
             sftp_open_timeouts: HashSet::new(),
-            nth_open_timeout: None,
+            nth_open_timeouts: HashSet::new(),
             link_lost_on_open: None,
             link_lost: Arc::default(),
             listdir_transient_failures: Arc::new(Mutex::new(HashMap::new())),
@@ -1020,10 +1020,10 @@ impl MockConnection {
     }
 
     /// Scripts only the `nth` (1-based) open of `path` to raise
-    /// [`HostError::SftpTimeout`].
+    /// [`HostError::SftpTimeout`]; repeat it for more of them.
     #[must_use]
     pub fn with_nth_open_timeout(mut self, path: impl Into<PathBuf>, nth: usize) -> Self {
-        self.nth_open_timeout = Some((path.into(), nth));
+        self.nth_open_timeouts.insert((path.into(), nth));
         self
     }
 
@@ -1223,9 +1223,10 @@ impl MockConnection {
             self.link_lost
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        let nth_times_out = self.nth_open_timeout.as_ref().is_some_and(|(on, nth)| {
-            on == path && self.sftp_ops().iter().filter(|o| **o == op).count() == *nth
-        });
+        let nth_times_out = !self.nth_open_timeouts.is_empty() && {
+            let nth = self.sftp_ops().iter().filter(|o| **o == op).count();
+            self.nth_open_timeouts.contains(&(path.to_path_buf(), nth))
+        };
         if nth_times_out || self.sftp_open_timeouts.contains(path) {
             return Err(HostError::SftpTimeout {
                 host: self.hostname.clone(),
