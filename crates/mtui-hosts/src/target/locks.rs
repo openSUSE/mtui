@@ -1573,6 +1573,9 @@ impl<C: Clock> TargetLock<C> {
     /// exclusive create**, so a racer in the TOCTOU window wins and we reconcile again
     /// rather than stomping their line.
     ///
+    /// Without a comment, a reservation on record is kept: left as it is on the
+    /// host, or put back with a warning when its file is gone.
+    ///
     /// # Errors
     /// Returns [`HostError::TargetLocked`] when the host is held by another
     /// owner and cannot be acquired, when a sibling `TargetLock`'s deliberate
@@ -1581,8 +1584,31 @@ impl<C: Clock> TargetLock<C> {
     pub async fn lock(&mut self, comment: &str) -> Result<()> {
         // As in `try_claim`.
         let _ = self.clear_unwritten().await;
-        self.acquire(comment).await?;
+        let reserved = self
+            .held
+            .clone()
+            .filter(|held| !held.is_empty() && lockfile_comment(comment).is_empty());
+        let taken = self
+            .acquire(reserved.as_deref().unwrap_or(comment), reserved.is_some())
+            .await;
+        if let (Err(HostError::CreatedNotWritten { .. }), Some(comment)) = (&taken, &reserved) {
+            let now = if self.may_have_left_file() {
+                "whether it is put back could not be read"
+            } else {
+                "it could not be put back"
+            };
+            self.warn_reservation_wiped(comment, now);
+        }
+        taken?;
         self.sync_lease().await
+    }
+
+    fn warn_reservation_wiped(&self, comment: &str, now: &str) {
+        tracing::warn!(
+            host = %self.hostname(), comment = %shown_lock_comment(comment),
+            "the lock file of this session's reservation was gone, as after a reboot, and \
+             others could lock the host meanwhile; {now}"
+        );
     }
 
     /// Registers the held line with the lease keeper when it is leased, and
@@ -1626,8 +1652,9 @@ impl<C: Clock> TargetLock<C> {
         Ok(())
     }
 
-    /// [`lock`](Self::lock) short of the lease registration.
-    async fn acquire(&mut self, comment: &str) -> Result<()> {
+    /// [`lock`](Self::lock) short of the lease registration. With `keep`,
+    /// `comment` is the reservation on record, to be left as it is on the host.
+    async fn acquire(&mut self, comment: &str, keep: bool) -> Result<()> {
         let comment = lockfile_comment(comment);
         let comment = match &self.lease {
             Some(keeper) if !keeper.unleasable(self.connection.hostname()) => {
@@ -1650,7 +1677,12 @@ impl<C: Clock> TargetLock<C> {
                 .create_or_reconcile(&rl, &mut timeout_reconciled)
                 .await?
             {
-                Create::Won => return Ok(()),
+                Create::Won => {
+                    if keep {
+                        self.warn_reservation_wiped(rl.comment_text(), "it is put back");
+                    }
+                    return Ok(());
+                }
                 Create::Freed => continue,
                 Create::Occupied => {}
             }
@@ -1680,12 +1712,12 @@ impl<C: Clock> TargetLock<C> {
                 {
                     return Err(HostError::TargetLocked(self.locked_by_msg().await?));
                 }
-                // An operation re-lock over our own reservation changes
-                // nothing: rewriting it would strip the comment.
-                if rl.comment_text().is_empty()
-                    && self.held.as_ref().is_some_and(|c| !c.is_empty())
-                    && self.held.as_deref() == Some(self.lock.comment_text())
-                {
+                // An operation re-lock over our own reservation changes nothing.
+                if keep && self.held.as_deref() == Some(self.lock.comment_text()) {
+                    // Our create landed although its reply timed out.
+                    if timeout_reconciled && self.lock == rl {
+                        self.warn_reservation_wiped(rl.comment_text(), "it is put back");
+                    }
                     return Ok(());
                 }
                 if timeout_reconciled {
@@ -2946,6 +2978,197 @@ mod tests {
         assert_eq!(handle.file_contents(TARGET_LOCK_PATH).unwrap(), reserved);
         assert!(!lock.holds_unmarked(), "it is still a reservation");
         assert!(lock.holds());
+    }
+
+    /// A lock with the reservation `my test` on record, taken on a host that is
+    /// `conn` by now.
+    async fn reserved_then(conn: &MockConnection) -> TargetLock<FakeClock> {
+        let mut lock = tl(MockConnection::new("h1"), FakeClock::new(now()));
+        lock.lock("my test").await.unwrap();
+        lock.connection = Box::new(conn.clone());
+        lock
+    }
+
+    fn own_op_line(timestamp: u64, comment: &str) -> Vec<u8> {
+        format!("{timestamp}:testuser:{}:{comment}", std::process::id()).into_bytes()
+    }
+
+    async fn lock_and_warnings(
+        lock: &mut TargetLock<FakeClock>,
+        comment: &str,
+    ) -> (Result<()>, String) {
+        let mut taken = Ok(());
+        let events = crate::target::test_support::capture_events(async {
+            taken = lock.lock(comment).await;
+        })
+        .await;
+        (taken, events)
+    }
+
+    const PUT_BACK: &str = " message=the lock file of this session's reservation was gone, as \
+                            after a reboot, and others could lock the host meanwhile; it is put \
+                            back host=h1 comment=my test";
+
+    #[tokio::test]
+    async fn a_lock_without_a_comment_puts_a_wiped_reservation_back_and_says_so() {
+        let timed_out = || MockConnection::new("h1").with_exclusive_write_timeout(TARGET_LOCK_PATH);
+        for conn in [MockConnection::new("h1"), timed_out()] {
+            for blank in ["", " \n"] {
+                let conn = conn.clone();
+                let mut lock = reserved_then(&conn).await;
+                let _ = conn.clone().sftp_remove(Path::new(TARGET_LOCK_PATH)).await;
+
+                let (taken, events) = lock_and_warnings(&mut lock, blank).await;
+
+                taken.unwrap();
+                assert_eq!(events, PUT_BACK);
+                assert_eq!(
+                    conn.file_contents(TARGET_LOCK_PATH).unwrap(),
+                    own_op_line(now(), "my test")
+                );
+                assert_eq!(lock.held_comment().as_deref(), Some("my test"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reservation_still_on_the_host_is_kept_without_a_word() {
+        for (conn, taken_at) in [
+            (MockConnection::new("h1"), now()),
+            (MockConnection::new("h1"), now() - 60),
+            (
+                MockConnection::new("h1").with_exclusive_write_timeout(TARGET_LOCK_PATH),
+                now() - 60,
+            ),
+        ] {
+            let there = own_op_line(taken_at, "my test");
+            let conn = conn.with_file(TARGET_LOCK_PATH, there.clone());
+            let mut lock = reserved_then(&conn).await;
+
+            let (taken, events) = lock_and_warnings(&mut lock, "").await;
+
+            taken.unwrap();
+            assert_eq!(events, "");
+            assert_eq!(conn.file_contents(TARGET_LOCK_PATH).unwrap(), there);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wiped_lock_without_a_comment_is_retaken_without_a_word() {
+        let mut lock = tl(MockConnection::new("h1"), FakeClock::new(now()));
+        lock.lock("").await.unwrap();
+        lock.connection = Box::new(MockConnection::new("h1"));
+
+        let (taken, events) = lock_and_warnings(&mut lock, "").await;
+
+        taken.unwrap();
+        assert_eq!(events, "");
+        assert!(lock.holds_unmarked());
+    }
+
+    #[tokio::test]
+    async fn a_new_comment_over_a_wiped_reservation_replaces_it() {
+        let conn = MockConnection::new("h1");
+        let mut lock = reserved_then(&conn).await;
+
+        let (taken, events) = lock_and_warnings(&mut lock, "other").await;
+
+        taken.unwrap();
+        assert_eq!(events, "");
+        assert_eq!(lock.held_comment().as_deref(), Some("other"));
+    }
+
+    #[tokio::test]
+    async fn a_lock_without_a_comment_restores_the_reservation_over_another_line_of_ours() {
+        let conn = MockConnection::new("h1")
+            .with_file(TARGET_LOCK_PATH, own_op_line(now(), "never confirmed"));
+        let mut lock = reserved_then(&conn).await;
+
+        lock.lock("").await.unwrap();
+
+        assert_eq!(
+            conn.file_contents(TARGET_LOCK_PATH).unwrap(),
+            own_op_line(now(), "my test")
+        );
+        assert_eq!(lock.held_comment().as_deref(), Some("my test"));
+    }
+
+    #[tokio::test]
+    async fn a_wiped_reservation_that_cannot_be_written_is_named() {
+        let conn = MockConnection::new("h1").with_exclusive_write_left_empty(TARGET_LOCK_PATH);
+        let mut lock = reserved_then(&conn).await;
+
+        let (taken, events) = lock_and_warnings(&mut lock, "").await;
+
+        assert!(
+            matches!(taken, Err(HostError::CreatedNotWritten { .. })),
+            "{taken:?}"
+        );
+        let said = PUT_BACK.replace("it is put back", "it could not be put back");
+        assert!(events.ends_with(&said), "{events}");
+        assert!(!lock.holds());
+    }
+
+    #[tokio::test]
+    async fn a_wiped_reservation_another_owner_took_is_refused_until_the_host_is_free() {
+        let foreign = format!("{}:alice:4242:busy", now()).into_bytes();
+        let conn = MockConnection::new("h1").with_file(TARGET_LOCK_PATH, foreign.clone());
+        let mut lock = reserved_then(&conn).await;
+
+        let (taken, events) = lock_and_warnings(&mut lock, "").await;
+
+        assert!(
+            matches!(taken, Err(HostError::TargetLocked(_))),
+            "{taken:?}"
+        );
+        assert_eq!(events, "");
+        assert_eq!(conn.file_contents(TARGET_LOCK_PATH).unwrap(), foreign);
+        assert_eq!(lock.held_comment().as_deref(), Some("my test"));
+
+        conn.clone()
+            .sftp_remove(Path::new(TARGET_LOCK_PATH))
+            .await
+            .unwrap();
+        let (taken, events) = lock_and_warnings(&mut lock, "").await;
+        taken.unwrap();
+        assert_eq!(events, PUT_BACK);
+    }
+
+    #[tokio::test]
+    async fn a_wiped_reservation_is_put_back_once_a_wait_frees_the_host() {
+        // Released during the wait, or stale and reaped by it.
+        for (age, land_on_open) in [(60, Some((3, None))), (200_000, None)] {
+            let line = format!("{}:alice:4242", now() - age).into_bytes();
+            let inner = MockConnection::new("h1").with_file(TARGET_LOCK_PATH, line);
+            let mut lock = reserved_then(&inner).await;
+            lock.connection = Box::new(RacingConnection {
+                inner: inner.clone(),
+                foreign: Arc::default(),
+                on_mtime: Arc::default(),
+                land_on_open: Arc::new(Mutex::new(land_on_open)),
+                forwarded_writes: Arc::default(),
+                forwarded_removes: Arc::default(),
+            });
+            lock.lock_reap_stale = true;
+            lock.lock_stale_age = 86_400;
+            lock.lock_wait = 5;
+            lock.lock_wait_poll = 1;
+
+            let (taken, events) = lock_and_warnings(&mut lock, "").await;
+
+            taken.unwrap();
+            assert!(events.ends_with(PUT_BACK), "{age}: {events}");
+            assert_eq!(
+                events.contains("removing stale lock"),
+                age > 86_400,
+                "{events}"
+            );
+            assert_eq!(
+                inner.file_contents(TARGET_LOCK_PATH).unwrap(),
+                own_op_line(now(), "my test")
+            );
+            assert_eq!(lock.held_comment().as_deref(), Some("my test"));
+        }
     }
 
     #[tokio::test]
@@ -6248,6 +6471,27 @@ mod lease_tests {
             format!("{NOW}:testuser:{}:reservation lease={ME}", pid()),
             "an operation re-lock keeps the reservation"
         );
+    }
+
+    #[tokio::test]
+    async fn a_wiped_reservation_is_put_back_with_its_lease() {
+        let conn = MockConnection::new("h1").with_host_time(NOW);
+        let handle = conn.clone();
+        let mut lock = op(conn);
+        lock.lock("my test").await.unwrap();
+        handle
+            .clone()
+            .sftp_remove(Path::new(TARGET_LOCK_PATH))
+            .await
+            .unwrap();
+
+        lock.lock("").await.unwrap();
+
+        assert_eq!(
+            contents(&handle, TARGET_LOCK_PATH).unwrap(),
+            format!("{NOW}:testuser:{}:my test lease={ME}", pid())
+        );
+        assert_eq!(lock.held_comment().as_deref(), Some("my test"));
     }
 
     #[tokio::test]

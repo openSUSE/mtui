@@ -908,6 +908,7 @@ impl HostsGroup {
                     LockOutcome::Skipped("not connected".to_owned())
                 } else {
                     let held_before = t.holds_operation_lock();
+                    let reserved = t.held_comment(LockKind::Op);
                     match t.lock(&comment).await {
                         Ok(()) => LockOutcome::Acquired,
                         Err(HostError::TargetLocked(msg)) => {
@@ -916,7 +917,9 @@ impl HostsGroup {
                         }
                         Err(e) => {
                             tracing::warn!(host = %t.hostname(), error = %e, "lock failed");
-                            let e = release_whole_line(t, e).await;
+                            let Err(e) = settle_failed_lock(t, e, reserved).await else {
+                                return Some(LockOutcome::Acquired);
+                            };
                             let mut reason = e.to_string();
                             if !held_before
                                 && !matches!(
@@ -1017,7 +1020,8 @@ impl HostsGroup {
     /// connected")`; one connected but not held by this instance reports `Skipped` with a
     /// `list_locks`/`--force` pointer, never attempting the release.
     ///
-    /// A lock file this instance created but could not write is released like a hold.
+    /// A lock file this instance created but could not write is released like a hold. A
+    /// hold found replaced by another owner's lock is dropped from the record.
     ///
     /// The in-memory hold record survives a reboot (only `/var/lock` is wiped) and both
     /// reboot paths re-apply it on reconnect, so the lock stays releasable by a plain
@@ -1046,9 +1050,15 @@ impl HostsGroup {
                             ),
                         })
                     } else {
-                        release_outcome(t.unlock_reporting(LockKind::Op, false).await, || {
-                            t.loaded_owner(LockKind::Op)
-                        })
+                        let outcome =
+                            release_outcome(t.unlock_reporting(LockKind::Op, false).await, || {
+                                t.loaded_owner(LockKind::Op)
+                            });
+                        // Kept, a reservation given up here would come back with the next lock.
+                        if matches!(outcome, LockOutcome::Contended(_)) {
+                            t.forget_hold(LockKind::Op);
+                        }
+                        outcome
                     })
                 })
             },
@@ -1455,6 +1465,7 @@ impl HostsGroup {
                     host: host.clone(),
                     reason,
                 };
+                let reserved = target.held_comment(LockKind::Op);
                 // A read failure means the host's state is unknown: a skip, never an assumption
                 // that it is free.
                 let refused = match target.foreign_operation_lock().await {
@@ -1480,7 +1491,10 @@ impl HostsGroup {
                         }
                         Err(e) => {
                             tracing::warn!(host = %host, error = %e, "update_lock: lock failed");
-                            let e = release_whole_line(target, e).await;
+                            let Err(e) = settle_failed_lock(target, e, reserved).await else {
+                                took();
+                                return;
+                            };
                             let mut reason = e.to_string();
                             if !matches!(
                                 e,
@@ -1943,7 +1957,21 @@ impl HostsGroup {
 /// After a failed [`Target::lock`] that may have left its file: reads the file
 /// once more and releases it when it holds the whole line. Anything else stays
 /// as the error names it; a line released or replaced is no longer named.
-async fn release_whole_line(t: &mut Target, mut e: HostError) -> HostError {
+///
+/// `Ok` when the line is the reservation `held` before the call: it is kept.
+async fn settle_failed_lock(t: &mut Target, mut e: HostError, held: Option<String>) -> Result<()> {
+    let left = t.left_comment(LockKind::Op);
+    if left.is_some() && left == held {
+        let settled = t.settle_left_lock(LockKind::Op).await.is_ok();
+        if t.holds_operation_lock() {
+            tracing::warn!(host = %t.hostname(), "the reservation is put back after all");
+            return Ok(());
+        }
+        if let (true, HostError::CreatedNotWritten { left, .. }) = (settled, &mut e) {
+            left.clear();
+        }
+        return Err(e);
+    }
     if let HostError::CreatedNotWritten { left, .. } = &mut e
         && !left.is_empty()
         && matches!(t.adopt_landed_lock(false).await, Ok(true))
@@ -1957,7 +1985,7 @@ async fn release_whole_line(t: &mut Target, mut e: HostError) -> HostError {
             Err(_) => {}
         }
     }
-    e
+    Err(e)
 }
 
 /// Releases what a failed [`Target::lock`] for `comment` landed on a host this
@@ -5499,6 +5527,177 @@ mod tests {
     async fn a_reservation_a_failed_retake_landed_is_still_the_sessions() {
         let (mut g, m1) = retaken_unread(TARGET_LOCK_PATH, OP_HOLD).await;
         assert_reservation_survives(&mut g, &m1, OP_HOLD).await;
+    }
+
+    #[tokio::test]
+    async fn a_reservation_wiped_from_the_host_is_put_back_by_the_next_operation() {
+        for comment in [OP_HOLD, "testing of SUSE:PI:1.2:5"] {
+            let m1 = MockConnection::new("h1");
+            let mut g = HostsGroup::new(vec![holding(&m1, "h1", Some(comment), None).await], false);
+            wipe(&m1, TARGET_LOCK_PATH).await;
+            assert_reservation_survives(&mut g, &m1, comment).await;
+
+            let mut g = HostsGroup::new(vec![holding(&m1, "h1", Some(comment), None).await], false);
+            wipe(&m1, TARGET_LOCK_PATH).await;
+            assert_eq!(g.lock("", None).await["h1"], LockOutcome::Acquired);
+            g.unlock(None).await;
+            assert_eq!(comment_at(&m1, TARGET_LOCK_PATH).as_deref(), Some(comment));
+            assert_records(&g, "h1", Some(comment), None);
+        }
+    }
+
+    /// A host whose next lock puts the wiped reservation `OP_HOLD` back, with
+    /// neither the reply nor the read that would settle it; `script` adds to that.
+    async fn wiped_landing_unread(
+        script: impl FnOnce(MockConnection) -> MockConnection,
+    ) -> (HostsGroup, MockConnection) {
+        let h1 =
+            script(landed_unread()).with_file(TARGET_LOCK_PATH, own_line(&format!(":{OP_HOLD}")));
+        let g = HostsGroup::new(vec![holding(&h1, "h1", Some(OP_HOLD), None).await], false);
+        wipe(&h1, TARGET_LOCK_PATH).await;
+        (g, h1)
+    }
+
+    #[tokio::test]
+    async fn a_reservation_put_back_unread_is_kept_by_lock() {
+        for comment in ["", OP_HOLD] {
+            let (mut g, h1) = wiped_landing_unread(|h1| h1).await;
+
+            assert_eq!(g.lock(comment, None).await["h1"], LockOutcome::Acquired);
+
+            assert_files(&h1, Some(OP_HOLD), None);
+            assert_records(&g, "h1", Some(OP_HOLD), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reservation_put_back_unread_is_kept_by_update_lock() {
+        let (mut g, h1) = wiped_landing_unread(|h1| h1).await;
+
+        g.update_lock(None).await.expect("the reservation is back");
+
+        assert_files(&h1, Some(OP_HOLD), None);
+        assert_records(&g, "h1", Some(OP_HOLD), None);
+    }
+
+    /// Only the line of the reservation is kept: a new comment's is the call's own.
+    #[tokio::test]
+    async fn a_new_comment_landed_unread_over_a_wiped_reservation_is_released() {
+        let (mut g, h1) = wiped_landing_unread(|h1| h1).await;
+
+        let outcome = g.lock("other", None).await;
+
+        assert!(
+            matches!(outcome["h1"], LockOutcome::Failed(_)),
+            "{outcome:?}"
+        );
+        assert_files(&h1, None, None);
+        assert_records(&g, "h1", None, None);
+    }
+
+    #[tokio::test]
+    async fn a_reservation_put_back_that_stays_unread_is_a_file_left_for_the_next_lock() {
+        // Opens: one in the first hold, one after the create, one in the release.
+        let (mut g, h1) =
+            wiped_landing_unread(|h1| h1.with_nth_open_timeout(TARGET_LOCK_PATH, 3)).await;
+
+        let mut outcome = BTreeMap::new();
+        let events = crate::target::test_support::capture_events(async {
+            outcome = g.lock("", None).await;
+        })
+        .await;
+
+        let LockOutcome::Failed(reason) = &outcome["h1"] else {
+            panic!("{outcome:?}");
+        };
+        assert!(reason.contains("the file may still be there"), "{reason}");
+        assert!(
+            events.contains("whether it is put back could not be read"),
+            "{events}"
+        );
+        assert_files(&h1, Some(OP_HOLD), None);
+        assert!(g.get("h1").unwrap().may_have_left_file(LockKind::Op));
+
+        assert_eq!(g.lock("", None).await["h1"], LockOutcome::Acquired);
+        g.unlock(None).await;
+        assert_files(&h1, Some(OP_HOLD), None);
+    }
+
+    #[tokio::test]
+    async fn a_reservation_not_written_is_cleared_away_and_its_file_no_longer_named() {
+        let h1 = echo("h1")
+            .with_exclusive_write_left_empty(TARGET_LOCK_PATH)
+            .with_open_error_after_create(TARGET_LOCK_PATH)
+            .with_mtime(TARGET_LOCK_PATH, a_minute_ago())
+            .with_file(TARGET_LOCK_PATH, own_line(&format!(":{OP_HOLD}")));
+        let mut g = HostsGroup::new(vec![holding(&h1, "h1", Some(OP_HOLD), None).await], false);
+        wipe(&h1, TARGET_LOCK_PATH).await;
+
+        let outcome = g.lock("", None).await;
+
+        let LockOutcome::Failed(reason) = &outcome["h1"] else {
+            panic!("{outcome:?}");
+        };
+        assert!(!reason.contains("may still be there"), "{reason}");
+        assert_files(&h1, None, None);
+        assert_records(&g, "h1", None, None);
+    }
+
+    #[tokio::test]
+    async fn an_unlock_refused_by_a_siblings_hold_drops_only_our_record() {
+        let conn = MockConnection::new("h1");
+        let holders = OpLockHolders::default();
+        let mut ours = HostsGroup::new(vec![over(&conn)], false);
+        let mut sibling = HostsGroup::new(vec![over(&conn)], false);
+        ours.set_op_lock_holders(holders.clone());
+        sibling.set_op_lock_holders(holders);
+        ours.lock(OP_HOLD, None).await;
+        wipe(&conn, TARGET_LOCK_PATH).await;
+        sibling.lock("theirs", None).await;
+
+        let unlock = ours.unlock_taken(&hosts(&["h1"])).await;
+
+        let LockOutcome::Contended(owner) = &unlock["h1"] else {
+            panic!("{unlock:?}");
+        };
+        assert!(owner.sibling.is_some(), "{owner:?}");
+        assert_files(&conn, Some("theirs"), None);
+        assert_records(&ours, "h1", None, None);
+        assert_records(&sibling, "h1", Some("theirs"), None);
+        assert!(ours.get("h1").unwrap().sibling_operation_holder().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_reservation_given_up_while_another_owner_held_the_host_stays_gone() {
+        let m1 = MockConnection::new("h1");
+        let mut g = HostsGroup::new(vec![holding(&m1, "h1", Some(OP_HOLD), None).await], false);
+        plant(&m1, TARGET_LOCK_PATH, ALICE_OP_LINE).await;
+
+        let unlock = g.unlock_taken(&hosts(&["h1"])).await;
+
+        let LockOutcome::Contended(owner) = &unlock["h1"] else {
+            panic!("{unlock:?}");
+        };
+        assert_eq!(owner.by, "alice");
+        assert_eq!(m1.file_contents(TARGET_LOCK_PATH), line(ALICE_OP_LINE));
+        assert_records(&g, "h1", None, None);
+
+        wipe(&m1, TARGET_LOCK_PATH).await;
+        assert_eq!(g.lock("", None).await["h1"], LockOutcome::Acquired);
+        g.unlock(None).await;
+        assert_eq!(m1.file_contents(TARGET_LOCK_PATH), None);
+    }
+
+    #[tokio::test]
+    async fn an_unlock_refused_over_an_invalid_file_keeps_the_reservation_on_record() {
+        let m1 = MockConnection::new("h1").with_mtime(TARGET_LOCK_PATH, a_minute_ago());
+        let mut g = HostsGroup::new(vec![holding(&m1, "h1", Some(OP_HOLD), None).await], false);
+        plant(&m1, TARGET_LOCK_PATH, CORRUPT_LINE).await;
+
+        let unlock = g.unlock_taken(&hosts(&["h1"])).await;
+
+        assert!(matches!(unlock["h1"], LockOutcome::Failed(_)), "{unlock:?}");
+        assert_records(&g, "h1", Some(OP_HOLD), None);
     }
 
     async fn reserved_unread(conn: &MockConnection) -> HostsGroup {
