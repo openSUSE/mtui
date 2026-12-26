@@ -464,13 +464,18 @@ impl<'a> RepoManager<'a> {
         // the reboot the prepare/update flow performs) and can import an untrusted repo
         // key non-interactively. No `--continue`: it branches off the booted snapshot,
         // dropping any staged leftover.
-        let ref_cmd = if self.target.transactional() {
+        let transactional = self.target.transactional();
+        let ref_cmd = if transactional {
             "transactional-update --non-interactive run \
              zypper --gpg-auto-import-keys -n ref"
         } else {
             "zypper -n ref"
         };
-        self.target.run(ref_cmd).await;
+        let sent = self.target.run(ref_cmd).await;
+        // `sent`, as a disabled host records exit 0 for a command it never got.
+        if sent && transactional && self.target.lastexit() == Some(0) {
+            self.target.note_staged_dropped();
+        }
         // Surface a failed refresh instead of returning silent success.
         if self.target.lastexit() != Some(0) {
             let err = last_error_line(self.target);
@@ -1350,6 +1355,46 @@ mod tests {
                  zypper --gpg-auto-import-keys -n ref"
             )
         );
+    }
+
+    /// Mutations caught: a staged build kept past the refresh that drops it,
+    /// or forgotten where that refresh failed, never ran or was the plain one.
+    #[tokio::test]
+    async fn only_a_transactional_refresh_that_passed_drops_a_staged_build() {
+        use mtui_types::hostlog::CommandLog;
+
+        const REFRESH: &str = "transactional-update --non-interactive run \
+                               zypper --gpg-auto-import-keys -n ref";
+        let micro = product("SL-Micro", "6.1");
+        let repos = BTreeMap::from([(micro.clone(), "https://example/repo".to_owned())]);
+        let mock = || MockConnection::new("h1");
+        let answering =
+            |exit| mock().with_response(REFRESH, CommandLog::new(REFRESH, "", "", exit, 0));
+        for (what, conn, state, transactional, staged) in [
+            ("passed", mock(), TargetState::Enabled, true, false),
+            ("failed", answering(1), TargetState::Enabled, true, true),
+            ("timed out", answering(-1), TargetState::Enabled, true, true),
+            (
+                "never sent",
+                mock().with_unsent(REFRESH),
+                TargetState::Enabled,
+                true,
+                true,
+            ),
+            ("disabled", mock(), TargetState::Disabled, true, true),
+            ("read-write", mock(), TargetState::Enabled, false, true),
+        ] {
+            for cmd in ["ar", "rr"] {
+                let mut t = Target::with_connection("h1", state, Box::new(conn.clone()));
+                t.set_system(system_of(micro.clone(), &[]), true);
+                t.note_build_staged();
+                t.set_system(system_of(micro.clone(), &[]), transactional);
+
+                t.repo_manager().run_zypper(cmd, &repos, &rrid()).await;
+
+                assert_eq!(t.build_staged(), staged, "{what}, {cmd}");
+            }
+        }
     }
 
     #[tokio::test]
