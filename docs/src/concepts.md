@@ -689,7 +689,9 @@ modification time is known it must also be older than `stale_age` /
 `pool_stale_age` by the local clock. An expired lease of your user's, from any
 of your other processes, is reaped at the usual points (connect, `lock` waits,
 pool claims) when `reap_stale` / `pool_reap_stale` is on, by a process that
-leases itself; one with `lease_age = 0` never reaps a lease early. Another user's
+leases itself; one with `lease_age = 0` never reaps a lease early. A pool claim
+that this process took over still names the instance that wrote it; this process
+does not reap it while it renews it. Another user's
 expired lease is only reported: `lease expired` in `list_refhosts --free` and
 `list_locks`, and the contention message points at `unlock --force`, because a
 suspended laptop or a dropped VPN looks the same; it is reaped only once its
@@ -722,7 +724,7 @@ mutex.
 with each lease's state, without attaching anything. `unlock --expired`
 removes your user's expired leases on the `-t` hosts, or on every refhost, and
 prints each line it removed as clean text, with a comment longer than 300
-characters cut.
+characters cut. It leaves the ones this mtui process itself renews.
 
 By default, `lock`/`unlock` act on the whole active template's hosts; pass
 `-t <host>` (repeatable) to scope either to a subset. Plain `unlock` releases

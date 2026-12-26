@@ -13,7 +13,7 @@
 //! once the host holds nothing of this process's.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
@@ -353,6 +353,15 @@ impl LeaseKeeper {
         }
     }
 
+    /// Whether `line`, read from `path` on `host`, is one this keeper renews.
+    pub(crate) fn renews(&self, host: &str, path: &Path, line: &RemoteLock) -> bool {
+        self.hosts().get(host).is_some_and(|slot| {
+            slot.regs()
+                .values()
+                .any(|entry| entry.reg.path == path && entry.reg.owns(line))
+        })
+    }
+
     /// Whether lock `id` is registered on `host`.
     #[cfg(test)]
     pub(crate) fn is_registered(&self, host: &str, id: u64) -> bool {
@@ -539,7 +548,6 @@ fn record(
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
     use std::sync::Arc;
 
     use super::*;
