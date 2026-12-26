@@ -206,6 +206,9 @@ pub enum Build {
     Update,
     /// After a `downgrade`, the update's rollback included.
     RolledBack,
+    /// After a reboot whose outcome mtui did not see, or that may have booted
+    /// into a snapshot left staged earlier.
+    Unknown,
 }
 
 impl Build {
@@ -216,6 +219,7 @@ impl Build {
             Self::Released => "released",
             Self::Update => "update",
             Self::RolledBack => "rolled back",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -257,6 +261,12 @@ impl HostLog {
     /// Records that every entry pushed from now on runs on `build`.
     pub fn mark(&mut self, build: Build) {
         self.builds.push((self.entries.len(), build));
+    }
+
+    /// Takes back a last mark of [`Build::Unknown`]: the entries it covered
+    /// and later ones run on the build before it.
+    pub fn unmark_unknown(&mut self) {
+        self.builds.pop_if(|(_, build)| *build == Build::Unknown);
     }
 
     /// The build the entry at 0-based `index` ran on: the last one marked at
@@ -779,6 +789,24 @@ mod tests {
             ]
         );
         assert_eq!(HostLog::new().build_of(0), Build::Released);
+    }
+
+    /// Mutations caught: a known mark taken back, or more than one mark.
+    #[test]
+    fn only_the_last_unknown_mark_is_taken_back() {
+        let mut log = HostLog::new();
+        log.mark(Build::Update);
+        log.mark(Build::Unknown);
+        log.push(entry("first", 0));
+        log.mark(Build::Unknown);
+        log.push(entry("second", 0));
+        assert_eq!(log.build_of(1), Build::Unknown);
+        log.unmark_unknown();
+        assert_eq!(log.build_of(1), Build::Unknown);
+        log.unmark_unknown();
+        assert_eq!(log.build_of(1), Build::Update);
+        log.unmark_unknown();
+        assert_eq!(log.build_of(1), Build::Update);
     }
 
     /// Mutation caught: a later stamp overwriting the first.

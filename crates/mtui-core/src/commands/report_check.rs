@@ -715,7 +715,8 @@ fn protocol_findings(
         None => Default::default(),
     };
     let mut findings = Vec::new();
-    // The build of each block that matches its entry; `None` for any other.
+    // The build of each block that matches its entry; `None` for an unknown one
+    // and for any other block.
     let mut builds: BTreeMap<&str, Vec<Option<Build>>> = BTreeMap::new();
     let mut by_host: BTreeMap<&str, Vec<&QuotedBlock>> = BTreeMap::new();
     let mut skipped: BTreeMap<(&str, NotCompared), Vec<&QuotedBlock>> = BTreeMap::new();
@@ -774,10 +775,11 @@ fn protocol_findings(
                     findings.extend(mark_finding(b, log));
                     findings.extend(vacuous_finding(b, log));
                 }
+                let build = log.build_of(b.entry - 1);
                 builds
                     .entry(b.pointer.as_str())
                     .or_default()
-                    .push(Some(log.build_of(b.entry - 1)));
+                    .push((build != Build::Unknown).then_some(build));
                 continue;
             }
             builds.entry(b.pointer.as_str()).or_default().push(None);
@@ -3864,6 +3866,25 @@ mod tests {
             1,
             "the same issue without the unknown block is judged"
         );
+    }
+
+    /// A block that matches its entry can still have run on a build mtui could
+    /// not tell. Mutation caught: the unknown build judged like a known one.
+    #[tokio::test]
+    async fn an_issue_quoting_a_run_on_an_unknown_build_is_not_judged() {
+        for before in [Build::Released, Build::Update] {
+            let marks = [(1, before), (2, Build::Unknown)];
+            assert_eq!(
+                one_build(&issue_quoting("FIXED", &[1, 2]), &marks).await,
+                Vec::<Value>::new(),
+                "{before:?}"
+            );
+            assert_eq!(
+                one_build(&issue_quoting("FIXED", &[1]), &marks).await.len(),
+                1,
+                "{before:?}"
+            );
+        }
     }
 
     /// The server copy is never compared with the protocol, so no block's

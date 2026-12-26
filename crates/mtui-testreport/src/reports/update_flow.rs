@@ -1313,6 +1313,26 @@ async fn reboot_transactional(
     report.failures()
 }
 
+/// [`reboot_transactional`] into a snapshot holding `build`: a host's later log
+/// entries run on it once its reboot took. The reboot itself settles the build
+/// of the others (see [`mtui_hosts::Target::note_build_staged`]).
+async fn reboot_into(
+    targets: &mut HostsGroup,
+    reboot: BTreeMap<String, String>,
+    build: Build,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<RebootFailure> {
+    let hosts: Vec<String> = reboot.keys().cloned().collect();
+    let failures = reboot_transactional(targets, reboot, diagnostics).await;
+    targets.mark_build(
+        hosts
+            .iter()
+            .filter(|h| !failures.iter().any(|f| f.host == **h)),
+        build,
+    );
+    failures
+}
+
 /// Runs the prepare step: adds/removes the issue repo, then installs
 /// `packages`.
 ///
@@ -2296,6 +2316,11 @@ async fn reset_default_snapshot<'a>(
             let outcome = targets
                 .get(&h)
                 .map_or(ResetOutcome::Failed, ResetOutcome::of);
+            if !matches!(outcome, ResetOutcome::Failed)
+                && let Some(t) = targets.get_mut(&h)
+            {
+                t.note_staged_dropped();
+            }
             (h, outcome)
         })
         .collect()
@@ -2600,7 +2625,9 @@ async fn downgrade_body(
         }
     }
     if !combined.is_empty() {
-        unsent = targets.run(Command::PerHost(combined.clone())).await;
+        unsent = targets
+            .run_recorded(combined.clone(), mtui_hosts::Target::note_build_staged)
+            .await;
         dispatched.extend(combined.keys().map(|h| (h.clone(), sets[h].names.clone())));
         // Only the hosts that ran the command: a host outside `combined` (e.g.
         // a dead-probe one) still carries a stale `-1` that would trip the
@@ -2666,9 +2693,12 @@ async fn downgrade_body(
             !dead_probes.contains(h)
         })
         .collect();
-    // A failed downgrade, its transactional reboot skipped, leaves the host where it was.
+    // A failed downgrade leaves the host where it was; a transactional one is
+    // still on its booted snapshot until its reboot.
     targets.mark_build(
-        dispatched.keys().filter(|h| !failed_downgrade.contains(*h)),
+        dispatched
+            .keys()
+            .filter(|h| !failed_downgrade.contains(*h) && !transactional_hosts.contains(*h)),
         Build::RolledBack,
     );
     // Recorded after the run started but *before* the reboot: a transactional
@@ -2683,7 +2713,7 @@ async fn downgrade_body(
     }
 
     failures.extend(
-        reboot_transactional(targets, healthy_reboot, diagnostics)
+        reboot_into(targets, healthy_reboot, Build::RolledBack, diagnostics)
             .await
             .into_iter()
             .map(reboot_error),
@@ -3847,6 +3877,7 @@ async fn update_run_phase(
     let unsent = targets
         .run_recorded(commands, |t| {
             t.note_update_applied(id, packages, mtui_hosts::Applied::Partly);
+            t.note_build_staged();
         })
         .await;
     note_inline_cleanup(targets, &dispatched);
@@ -3903,8 +3934,12 @@ async fn update_run_phase(
         .filter(|e| repairable(e))
         .find_map(|e| e.host.clone());
     // The hosts the patch ran on; a `-1` or probe-failed host is still on the
-    // released build.
-    targets.mark_build(&rollback_hosts, Build::Update);
+    // released build, as is a transactional one until its reboot.
+    let patched_live: Vec<&String> = rollback_hosts
+        .iter()
+        .filter(|h| !is_transactional(targets, h))
+        .collect();
+    targets.mark_build(patched_live, Build::Update);
     if let Some(now) = sent {
         let patched = starts.iter().filter(|(h, _)| rollback_hosts.contains(*h));
         targets.mark_install(patched, now);
@@ -3924,7 +3959,7 @@ async fn update_run_phase(
                 .filter(|(h, _)| !failed_hosts.contains(h))
                 .collect()
         };
-        let reboot_failures = reboot_transactional(targets, passed, diagnostics).await;
+        let reboot_failures = reboot_into(targets, passed, Build::Update, diagnostics).await;
         let probe_failed = failures.iter().all(|e| e.probe_failed);
         // Beside a failed probe no host's patch result is unknown, so a reboot
         // that did not take rolls back as it would on success.
@@ -3950,7 +3985,7 @@ async fn update_run_phase(
             }
         })
     } else {
-        let reboot_failures = reboot_transactional(targets, reboot, diagnostics).await;
+        let reboot_failures = reboot_into(targets, reboot, Build::Update, diagnostics).await;
         let rollback = reboot_not_taken(&reboot_failures)
             .map(|failed| RollbackScope::new(failed, rollback_hosts));
         let failures: Vec<UpdateError> = reboot_failures.into_iter().map(reboot_error).collect();
@@ -3973,36 +4008,42 @@ async fn update_run_phase(
     result
 }
 
-/// The update recorded on each enabled host in `dispatched`, for
-/// [`note_applied`].
+/// The update recorded on each enabled host in `dispatched`, and whether a
+/// build was staged there, for [`note_applied`].
 fn applied_on(
     targets: &HostsGroup,
     dispatched: &BTreeSet<String>,
-) -> BTreeMap<String, Option<mtui_hosts::AppliedUpdate>> {
+) -> BTreeMap<String, (Option<mtui_hosts::AppliedUpdate>, bool)> {
     dispatched
         .iter()
         .filter(|h| is_enabled(targets, h))
-        .filter_map(|h| Some((h.clone(), targets.get(h)?.leftovers().applied)))
+        .filter_map(|h| {
+            let t = targets.get(h)?;
+            Some((h.clone(), (t.leftovers().applied, t.build_staged())))
+        })
         .collect()
 }
 
 /// Settles the partly applied record a sent patch left on each host in
 /// `earlier`: confirmed where the patch passed its check, kept where it failed
 /// it, and back to the earlier record where the patch probe failed, so nothing
-/// was patched.
+/// was patched or staged.
 fn note_applied(
     targets: &mut HostsGroup,
-    earlier: BTreeMap<String, Option<mtui_hosts::AppliedUpdate>>,
+    earlier: BTreeMap<String, (Option<mtui_hosts::AppliedUpdate>, bool)>,
     failures: &[UpdateError],
     id: Option<&str>,
     packages: &[String],
 ) {
-    for (host, earlier) in earlier {
+    for (host, (applied, staged)) in earlier {
         let Some(t) = targets.get_mut(&host) else {
             continue;
         };
         match failures.iter().find(|e| e.host.as_ref() == Some(&host)) {
-            Some(e) if e.probe_failed => t.restore_update_applied(earlier),
+            Some(e) if e.probe_failed => {
+                t.restore_update_applied(applied);
+                t.restore_build_staged(staged);
+            }
             Some(_) => {}
             None => t.note_update_applied(id, packages, mtui_hosts::Applied::Confirmed),
         }
@@ -7474,6 +7515,10 @@ pub(crate) mod tests {
         assert_eq!(after_version(&group, "h2").as_deref(), Some("2.0-1"));
         assert_eq!(version_queries(&h3), 1, "{:?}", h3.commands());
         assert!(!rebooted(&h1), "{:?}", h1.fired_commands());
+        for (host, build) in [("h2", Build::Update), ("h3", Build::Unknown)] {
+            let log = group.get(host).unwrap().out();
+            assert_eq!(log.build_of(log.len()), build, "{host}");
+        }
     }
 
     /// A rollback would fire a second transaction at h1, whose first was never
@@ -13035,6 +13080,504 @@ pub(crate) mod tests {
         assert!(handle.commands().iter().any(|c| c.contains("--oldpackage")));
         let log = group.get("h1").unwrap().out();
         assert_eq!(log.build_of(log.len()), Build::Update);
+    }
+
+    /// The build of `host`'s reboot entry, and of what it logs next.
+    fn builds_at_reboot(group: &HostsGroup, host: &str) -> (Build, Build) {
+        let log = group.get(host).unwrap().out();
+        let reboot = log
+            .iter()
+            .position(|e| e.command.contains("reboot"))
+            .unwrap();
+        (log.build_of(reboot), log.build_of(log.len()))
+    }
+
+    /// Mutations caught: marking a transactional host before its reboot,
+    /// marking one whose reboot failed, marking none beside a failed peer, and
+    /// reading a host that did not come back as on either build.
+    #[tokio::test]
+    async fn a_transactional_downgrade_changes_the_build_only_with_its_reboot() {
+        for (how, after) in [
+            (RebootFault::WentNowhere, Build::Update),
+            (RebootFault::Undispatched, Build::Update),
+            (RebootFault::Unreachable, Build::Unknown),
+        ] {
+            let (t1, _) = slmicro_target("h1", "pkg-a = 1.0-1\n", 0);
+            let (t2, h2) = slmicro_reboot_failure("h2", how);
+            let mut group = HostsGroup::new(vec![t1, t2], false);
+            group.mark_build(&names(&["h1", "h2"]), Build::Update);
+            perform_downgrade(
+                &mut group,
+                &NoopRepo,
+                &["pkg-a".to_owned()],
+                None,
+                &mut Vec::new(),
+            )
+            .await
+            .expect_err("h2's reboot failed");
+            assert!(h2.commands().iter().any(|c| c.contains("--oldpackage")));
+            assert_eq!(builds_at_reboot(&group, "h2"), (after, after), "{how:?}");
+            assert_eq!(
+                builds_at_reboot(&group, "h1"),
+                (Build::Update, Build::RolledBack),
+                "{how:?}"
+            );
+        }
+    }
+
+    /// Mutations caught: marking a transactional host before its reboot, and
+    /// marking one whose reboot failed.
+    #[tokio::test]
+    async fn a_transactional_update_changes_the_build_only_with_its_reboot() {
+        let report = report_with_rrid();
+        let (t1, _) = slmicro_target("h1", "", 0);
+        let (t2, _) = slmicro_reboot_failure("h2", RebootFault::Unreachable);
+        let mut group = HostsGroup::new(vec![t1, t2], false);
+        let res = perform_update(
+            &mut group,
+            &report,
+            &report.get_package_list(),
+            "42",
+            "7",
+            None,
+            UpdateOptions::default().noprepare().allow_removal(),
+            &mut Vec::new(),
+        )
+        .await;
+        assert!(matches!(res, Err(UpdateFailure::Reboot(_))), "{res:?}");
+        assert_eq!(
+            builds_at_reboot(&group, "h2"),
+            (Build::Unknown, Build::Unknown)
+        );
+        assert_eq!(
+            builds_at_reboot(&group, "h1"),
+            (Build::Released, Build::Update)
+        );
+    }
+
+    /// A host whose build was unknown stays so when its next reboot does not
+    /// happen. Mutation caught: that reboot read as proof of the build before.
+    #[tokio::test]
+    async fn a_reboot_that_did_not_happen_leaves_an_unknown_build_unknown() {
+        let (t, _) = slmicro_reboot_failure("h1", RebootFault::WentNowhere);
+        let mut group = HostsGroup::new(vec![t], false);
+        group.mark_build(&names(&["h1"]), Build::Unknown);
+        perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("h1 never rebooted");
+        let log = group.get("h1").unwrap().out();
+        assert_eq!(log.build_of(log.len()), Build::Unknown);
+    }
+
+    /// A forced abort drops the future while the host reboots. Mutation
+    /// caught: the build marked unknown only after the reboot.
+    #[tokio::test(start_paused = true)]
+    async fn an_abort_during_the_reboot_leaves_the_build_unknown() {
+        for update in [true, false] {
+            let conn = MockConnection::new("h1")
+                .with_default(CommandLog::new("", "pkg-a = 1.0-1\n", "", 0, 0))
+                .with_changing_boot_id()
+                .with_reconnect_delay(std::time::Duration::from_secs(600));
+            let handle = conn.clone();
+            let mut t = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+            t.set_system(
+                System::new(
+                    SystemProduct::new("SL-Micro", "6.0", "x86_64"),
+                    BTreeSet::new(),
+                    true,
+                ),
+                true,
+            );
+            let mut group = HostsGroup::new(vec![t], false);
+            let limit = std::time::Duration::from_secs(60);
+            let report = report_with_rrid();
+            let packages = report.get_package_list();
+            let mut diagnostics = Vec::new();
+            let dropped = if update {
+                let run = perform_update(
+                    &mut group,
+                    &report,
+                    &packages,
+                    "42",
+                    "7",
+                    None,
+                    UpdateOptions::default().noprepare().allow_removal(),
+                    &mut diagnostics,
+                );
+                tokio::time::timeout(limit, run).await.is_err()
+            } else {
+                let run =
+                    perform_downgrade(&mut group, &NoopRepo, &packages, None, &mut diagnostics);
+                tokio::time::timeout(limit, run).await.is_err()
+            };
+            assert!(dropped, "update {update}: the host must still be away");
+            assert!(rebooted(&handle), "update {update}");
+            let log = group.get("h1").unwrap().out();
+            assert_eq!(
+                log.build_of(log.len() - 1),
+                Build::Released,
+                "update {update}"
+            );
+            assert_eq!(log.build_of(log.len()), Build::Unknown, "update {update}");
+        }
+    }
+
+    /// A transactional host whose boot id changes with its `nth` read of it,
+    /// so every reboot before that did not happen: a reboot reads it twice.
+    fn slmicro_rebooting_from(nth: usize) -> (Target, MockConnection) {
+        slmicro_h1_on(rebooting_from(nth))
+    }
+
+    /// The connection of [`slmicro_rebooting_from`].
+    fn rebooting_from(nth: usize) -> MockConnection {
+        const BOOT_ID: &str = "cat /proc/sys/kernel/random/boot_id";
+        MockConnection::new("h1")
+            .with_default(CommandLog::new("", "pkg-a = 1.0-1\n", "", 0, 0))
+            .with_response_from(BOOT_ID, nth, CommandLog::new(BOOT_ID, "other", "", 0, 0))
+    }
+
+    /// The SL-Micro 6.0 host `h1` on `conn`.
+    fn slmicro_h1_on(conn: MockConnection) -> (Target, MockConnection) {
+        let handle = conn.clone();
+        let mut t = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+        t.set_system(
+            System::new(
+                SystemProduct::new("SL-Micro", "6.0", "x86_64"),
+                BTreeSet::new(),
+                true,
+            ),
+            true,
+        );
+        (t, handle)
+    }
+
+    /// The builds of a command run on `h1`, of the `reboot` command's reboot
+    /// after it, and of a command run after that.
+    async fn builds_across_a_reboot(group: &mut HostsGroup) -> [Build; 3] {
+        let start = group.get("h1").unwrap().out().len();
+        group.run("id").await;
+        let report = group.reboot_selected("reboot", "", &names(&["h1"])).await;
+        assert!(report.outcomes["h1"].is_ok(), "{:?}", report.outcomes);
+        group.run("id").await;
+        let log = group.get("h1").unwrap().out();
+        assert_eq!(log.len(), start + 3);
+        [0, 1, 2].map(|i| log.build_of(start + i))
+    }
+
+    /// Mutation caught: the staged snapshot forgotten once its own reboot did
+    /// not happen.
+    #[tokio::test]
+    async fn a_later_reboot_into_a_staged_downgrade_leaves_the_build_unknown() {
+        let (t, _) = slmicro_rebooting_from(4);
+        let mut group = HostsGroup::new(vec![t], false);
+        group.mark_build(&names(&["h1"]), Build::Update);
+        let err = perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("h1 did not reboot");
+        assert!(err.reason.contains("never rebooted"), "{err:?}");
+        assert_eq!(
+            builds_across_a_reboot(&mut group).await,
+            [Build::Update, Build::Update, Build::Unknown]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_later_reboot_past_a_failed_update_and_rollback_leaves_the_build_unknown() {
+        let (t, handle) = slmicro_rebooting_from(6);
+        let mut group = HostsGroup::new(vec![t], false);
+        let mut report = crate::reports::SlReport::new(Config::default());
+        seed_rrid_and_package(&mut report);
+        report
+            .perform_update(
+                &mut group,
+                UpdateOptions::default().noprepare().allow_removal(),
+                &mut Vec::new(),
+            )
+            .await
+            .expect_err("h1 did not reboot");
+        assert!(handle.commands().iter().any(|c| c.contains("--oldpackage")));
+        assert_eq!(
+            builds_across_a_reboot(&mut group).await,
+            [Build::Released, Build::Released, Build::Unknown]
+        );
+    }
+
+    /// Its command may have staged something before it failed, and no reboot
+    /// followed.
+    #[tokio::test]
+    async fn a_later_reboot_past_a_failed_downgrade_leaves_the_build_unknown() {
+        let (t, _) = slmicro_target_failing_its_downgrade("h1");
+        let mut group = HostsGroup::new(vec![t], false);
+        group.mark_build(&names(&["h1"]), Build::Update);
+        perform_downgrade(
+            &mut group,
+            &NoopRepo,
+            &["pkg-a".to_owned()],
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("the downgrade failed");
+        assert_eq!(
+            builds_across_a_reboot(&mut group).await,
+            [Build::Update, Build::Update, Build::Unknown]
+        );
+    }
+
+    /// The patch script an `update` of `report` sends to an SL-Micro 6.0 host.
+    async fn slmicro_patch(report: &crate::reports::SlReport) -> String {
+        let (t, handle) = slmicro_target("h1", "", 0);
+        let mut group = HostsGroup::new(vec![t], false);
+        perform_update(
+            &mut group,
+            report,
+            &report.get_package_list(),
+            "42",
+            "7",
+            None,
+            UpdateOptions::default().noprepare().allow_removal(),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+        handle
+            .commands()
+            .into_iter()
+            .find(|c| c.contains("-t patch"))
+            .unwrap()
+    }
+
+    /// Unlike a failed probe, a patch that failed or was lost may have staged
+    /// its snapshot. Mutation caught: any failure read as nothing staged.
+    #[tokio::test]
+    async fn a_later_reboot_past_a_failed_patch_leaves_the_build_unknown() {
+        let report = report_with_rrid();
+        let patch = slmicro_patch(&report).await;
+        for exit in [1, -1] {
+            let (t, _) = slmicro_h1_on(
+                rebooting_from(2)
+                    .with_response(patch.clone(), CommandLog::new(&patch, "", "", exit, 0)),
+            );
+            let mut group = HostsGroup::new(vec![t], false);
+            let res = perform_update(
+                &mut group,
+                &report,
+                &report.get_package_list(),
+                "42",
+                "7",
+                None,
+                UpdateOptions::default().noprepare().allow_removal(),
+                &mut Vec::new(),
+            )
+            .await;
+            assert!(
+                matches!(
+                    res,
+                    Err(UpdateFailure::Check(..) | UpdateFailure::NotRun(_))
+                ),
+                "{exit}: {res:?}"
+            );
+            assert_eq!(
+                builds_across_a_reboot(&mut group).await,
+                [Build::Released, Build::Released, Build::Unknown],
+                "{exit}"
+            );
+        }
+    }
+
+    /// Mutations caught: a patch that never ran read as staged, and an earlier
+    /// staged downgrade forgotten with it.
+    #[tokio::test]
+    async fn a_failed_patch_probe_leaves_what_was_staged_before_as_it_was() {
+        use crate::update_workflow::checks::update::PROBE_FAILURE_MARKER;
+
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        let patch = slmicro_patch(&report).await;
+        for (downgrade_staged, nth, after) in [(false, 2, Build::Update), (true, 4, Build::Unknown)]
+        {
+            let stdout = format!("{PROBE_FAILURE_MARKER}: zypper -n patches exited 6");
+            let (t, _) = slmicro_h1_on(rebooting_from(nth).with_response(
+                patch.clone(),
+                CommandLog::new(patch.clone(), stdout, "", 6, 0),
+            ));
+            let mut group = HostsGroup::new(vec![t], false);
+            group.mark_build(&names(&["h1"]), Build::Update);
+            if downgrade_staged {
+                perform_downgrade(&mut group, &NoopRepo, &packages, None, &mut Vec::new())
+                    .await
+                    .expect_err("h1 did not reboot");
+            }
+            let res = perform_update(
+                &mut group,
+                &report,
+                &packages,
+                "42",
+                "7",
+                None,
+                UpdateOptions::default().noprepare().allow_removal(),
+                &mut Vec::new(),
+            )
+            .await;
+            assert!(matches!(res, Err(UpdateFailure::ProbeFailed(_))), "{res:?}");
+            assert_eq!(
+                builds_across_a_reboot(&mut group).await,
+                [Build::Update, Build::Update, after],
+                "downgrade staged: {downgrade_staged}"
+            );
+        }
+    }
+
+    /// A forced abort drops the future while the patch runs. Mutation caught:
+    /// the staged snapshot recorded only once the patch ended.
+    #[tokio::test(start_paused = true)]
+    async fn a_later_reboot_past_an_aborted_patch_leaves_the_build_unknown() {
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        let options = || UpdateOptions::default().noprepare().allow_removal();
+        let patch = slmicro_patch(&report).await;
+        let conn = MockConnection::new("h1")
+            .with_default(CommandLog::new("", "", "", 0, 0))
+            .with_changing_boot_id()
+            .with_blocking_command(patch.clone(), Arc::new(tokio::sync::Notify::new()));
+        let handle = conn.clone();
+        let mut t = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+        t.set_system(
+            System::new(
+                SystemProduct::new("SL-Micro", "6.0", "x86_64"),
+                BTreeSet::new(),
+                false,
+            ),
+            true,
+        );
+        let mut group = HostsGroup::new(vec![t], false);
+        let mut diagnostics = Vec::new();
+        let update = perform_update(
+            &mut group,
+            &report,
+            &packages,
+            "42",
+            "7",
+            None,
+            options(),
+            &mut diagnostics,
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(60), update)
+                .await
+                .is_err()
+        );
+        assert_eq!(handle.commands().last(), Some(&patch));
+        assert_eq!(
+            builds_across_a_reboot(&mut group).await,
+            [Build::Released, Build::Released, Build::Unknown]
+        );
+    }
+
+    /// The reset makes the booted snapshot the default again. Mutations
+    /// caught: a reset that worked still leading to an unknown build, and one
+    /// that failed read as having dropped the staged snapshot.
+    #[tokio::test]
+    async fn a_later_reboot_past_a_snapshot_reset_goes_by_how_the_reset_ended() {
+        let report = report_with_rrid();
+        let packages = report.get_package_list();
+        for (reset, after) in [
+            (
+                CommandLog::new(TRANSACTIONAL_ROLLBACK, "", "", 0, 0),
+                Build::Released,
+            ),
+            (already_default(), Build::Released),
+            (
+                CommandLog::new(TRANSACTIONAL_ROLLBACK, "", "rollback failed", 1, 0),
+                Build::Unknown,
+            ),
+        ] {
+            let (t1, h1) = repo_failing_target("h1", TRANSACTIONAL_REFRESH, 2, reset.clone());
+            let (t2, _, _) = sles_target_with_patch_exit("h2", &packages, 104);
+            let mut group = HostsGroup::new(vec![t1, t2], false);
+            report
+                .perform_update(
+                    &mut group,
+                    UpdateOptions::default().noprepare().allow_removal(),
+                    &mut Vec::new(),
+                )
+                .await
+                .expect_err("h2's patch failed");
+            assert_eq!(resets(&h1), 1, "{reset:?}");
+            assert_eq!(
+                builds_across_a_reboot(&mut group).await,
+                [Build::Released, Build::Released, after],
+                "{reset:?}"
+            );
+        }
+    }
+
+    /// Mutations caught: the staged snapshot remembered past the reboot into
+    /// it, and one recorded on a read-write host.
+    #[tokio::test]
+    async fn a_later_reboot_keeps_the_build_of_a_host_with_nothing_staged() {
+        let report = report_with_rrid();
+        for (t, _) in [slmicro_target("h1", "", 0), {
+            let conn = MockConnection::new("h1")
+                .with_default(CommandLog::new("", "", "", 0, 0))
+                .with_changing_boot_id();
+            sles15_on("h1", conn)
+        }] {
+            let transactional = t.transactional();
+            let mut group = HostsGroup::new(vec![t], false);
+            perform_update(
+                &mut group,
+                &report,
+                &report.get_package_list(),
+                "42",
+                "7",
+                None,
+                UpdateOptions::default().noprepare().allow_removal(),
+                &mut Vec::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                builds_across_a_reboot(&mut group).await,
+                [Build::Update; 3],
+                "transactional {transactional}"
+            );
+        }
+    }
+
+    /// The host never leaves its first boot, so neither the update nor its
+    /// rollback ever runs on it.
+    #[tokio::test]
+    async fn a_host_that_never_reboots_stays_on_the_released_build_past_the_rollback() {
+        let (t, handle) = slmicro_reboot_failure("h1", RebootFault::WentNowhere);
+        let mut group = HostsGroup::new(vec![t], false);
+        let mut report = crate::reports::SlReport::new(Config::default());
+        seed_rrid_and_package(&mut report);
+        report
+            .perform_update(
+                &mut group,
+                UpdateOptions::default().noprepare().allow_removal(),
+                &mut Vec::new(),
+            )
+            .await
+            .expect_err("h1 never rebooted");
+        assert!(handle.commands().iter().any(|c| c.contains("--oldpackage")));
+        let log = group.get("h1").unwrap().out();
+        for i in 0..=log.len() {
+            assert_eq!(log.build_of(i), Build::Released, "entry {i}");
+        }
     }
 
     /// Mutation caught: leaving a failed per-package downgrade out of the

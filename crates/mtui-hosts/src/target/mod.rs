@@ -165,6 +165,9 @@ pub struct Target {
     /// Packages this session's `prepare` installed here that no completed
     /// downgrade or `uninstall` has followed.
     prepared: std::collections::BTreeSet<String>,
+    /// Whether an `update` or `downgrade` may have left a snapshot of another
+    /// build that the next reboot boots into.
+    build_staged: bool,
     /// Updates the host's history recorded as open at connect, newest first.
     earlier_updates: Vec<history::EarlierUpdate>,
     /// The pool claim read with a non-empty history, before this session's own.
@@ -342,6 +345,7 @@ impl Target {
             installed: std::collections::BTreeSet::new(),
             applied: None,
             prepared: std::collections::BTreeSet::new(),
+            build_staged: false,
             earlier_updates: Vec::new(),
             earlier_claim: None,
             package_baseline: None,
@@ -1193,6 +1197,31 @@ impl Target {
         self.prepared.clear();
     }
 
+    /// Records that a patch or downgrade was sent, which a transactional host
+    /// runs into a snapshot its next reboot activates: that reboot leaves the
+    /// host's build unknown, unless the caller then marks it.
+    pub fn note_build_staged(&mut self) {
+        self.build_staged |= self.transactional();
+    }
+
+    /// Whether a sent patch or downgrade may still be staged (see
+    /// [`note_build_staged`](Self::note_build_staged)).
+    #[must_use]
+    pub const fn build_staged(&self) -> bool {
+        self.build_staged
+    }
+
+    /// Puts back the [`build_staged`](Self::build_staged) the host held before
+    /// a patch that turned out not to have run.
+    pub fn restore_build_staged(&mut self, earlier: bool) {
+        self.build_staged = earlier;
+    }
+
+    /// Records that the booted snapshot is the default again.
+    pub fn note_staged_dropped(&mut self) {
+        self.build_staged = false;
+    }
+
     /// Records what an update script's own repository cleanup did, unless
     /// this session added no repositories here.
     pub fn note_inline_repo_cleanup(&mut self, report: CleanupReport) {
@@ -1415,11 +1444,17 @@ impl Target {
             self.installed.clone(),
             self.prepared.clone(),
             self.applied.clone(),
+            self.build_staged,
         );
         note(self);
         let sent = self.run(command).await;
         if !sent {
-            (self.installed, self.prepared, self.applied) = earlier;
+            (
+                self.installed,
+                self.prepared,
+                self.applied,
+                self.build_staged,
+            ) = earlier;
         }
         sent
     }
@@ -3670,13 +3705,16 @@ mod tests {
             t.note_installed(&old);
             t.note_prepared(&old);
             t.note_update_applied(Some("S:M:1:2"), &old, Applied::Confirmed);
+            t.transactional = Transactional::Yes;
             let before = t.leftovers();
             t.run_recorded("c", |t| {
                 t.note_installed(&new);
                 t.note_prepared(&new);
                 t.note_update_applied(Some("S:M:3:4"), &new, Applied::Partly);
+                t.note_build_staged();
             })
             .await;
+            assert_eq!(t.build_staged, kept, "{what}");
             let after = t.leftovers();
             if kept {
                 assert_eq!(after.installed, ["pkg-a", "pkg-z"], "{what}");
