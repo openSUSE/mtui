@@ -80,7 +80,9 @@ pub enum HostError {
 
     /// A channel/transport-level SSH error occurred while running a command
     /// (channel open/exec failure, unexpected EOF, protocol error).
-    #[error("transport error on {host}: {reason}")]
+    ///
+    /// The message shows `reason` as [`Sftp`](Self::Sftp) does.
+    #[error("transport error on {host}: {}", one_line(.reason, Some(MESSAGE_LIMIT)))]
     Transport {
         /// The host the error occurred on.
         host: String,
@@ -519,7 +521,7 @@ mod tests {
     }
 
     #[test]
-    fn an_sftp_error_shows_a_hostile_reason_as_one_bounded_line() {
+    fn an_sftp_or_transport_error_shows_a_hostile_reason_as_one_bounded_line() {
         // A line break, CSI, OSC, C1 CSI and a bidi override.
         let hostile = "a\nb\u{1b}[2Jc\u{1b}]52;c;AAAA\u{7}d\u{9b}31me\u{202e}f";
         for (reason, shown) in [
@@ -541,6 +543,11 @@ mod tests {
                 reason: reason.clone(),
             };
             assert_eq!(err.to_string(), format!("sftp error on h1: {shown}"));
+            let err = HostError::Transport {
+                host: "h1".to_owned(),
+                reason: reason.clone(),
+            };
+            assert_eq!(err.to_string(), format!("transport error on h1: {shown}"));
             let err = HostError::CreatedNotWritten {
                 host: "h1".to_owned(),
                 path: "/f".to_owned(),
