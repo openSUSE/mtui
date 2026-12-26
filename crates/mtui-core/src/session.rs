@@ -1746,9 +1746,7 @@ impl Session {
         // given up on it, before these hosts connected: release them as it does.
         if !rrid.is_empty() && self.load_publisher.as_ref().is_some_and(|p| p.closed()) {
             let report = self.metadata_mut();
-            for host in report.release_pool_claims(HOST_CLOSE_TIMEOUT).await {
-                warn!("remote lock release on {host} did not succeed while closing");
-            }
+            report.release_pool_claims(HOST_CLOSE_TIMEOUT).await;
             let close = report.base_mut().targets.close(None);
             if tokio::time::timeout(HOST_CLOSE_TIMEOUT, close)
                 .await

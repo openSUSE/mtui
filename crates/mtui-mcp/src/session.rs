@@ -4232,14 +4232,7 @@ async fn teardown_unit(
     // Half of what the lock wait left, so a hung release still leaves the
     // close a share.
     let budget = deadline.saturating_duration_since(tokio::time::Instant::now()) / 2;
-    let mut done = true;
-    for host in report.release_pool_claims(budget).await {
-        tracing::warn!(
-            "remote lock release on {host} did not succeed within {} seconds",
-            budget.as_secs()
-        );
-        done = false;
-    }
+    let mut done = report.release_pool_claims(budget).await.is_empty();
     // Snapshotted before the close so a straggling group can still be named.
     let hosts = report.base().targets.names();
     // Plain disconnect: no reboot/poweroff on an eviction, unlike the REPL

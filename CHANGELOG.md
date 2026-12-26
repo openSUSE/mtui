@@ -2146,7 +2146,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   ready, and the locks of one that is not are removed at once or, where that
   fails, by the next `add_host` or the teardown of the template. `unload`
   counts the ones it could not release as `<n> lock release unfinished`, which
-  read `pool-claim release unfinished` before (#1272).
+  read `pool-claim release unfinished` before. The log says `remote lock release
+  on <host> failed`, or `did not succeed within <n> seconds` where it was still
+  running when its time was up; for a pool claim that had not finished it read
+  `pool-claim release on <host> unfinished after <n> seconds` before (#1272,
+  #1324).
 - `add_host` and the autoconnect of `load_template` now stop at a cancel, the
   REPL's Ctrl-C included, and end as cancelled, saying which hosts were added
   or how many are connected. A host whose locks are being taken finishes that

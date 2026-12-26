@@ -206,12 +206,6 @@ impl TemplateRegistry {
             }
             // Before disconnecting; a no-op with no pool claims and no unattached hosts.
             result.release_unfinished = report.release_pool_claims(timeout).await;
-            let secs = timeout.as_secs();
-            for host in &result.release_unfinished {
-                tracing::warn!(
-                    "remote lock release on {host} did not succeed within {secs} seconds"
-                );
-            }
             // So a straggler can still be named per host.
             let hosts = report.base_mut().targets.names();
             let close = report.base_mut().targets.close(None);
@@ -326,7 +320,7 @@ pub(crate) mod tests {
     use mtui_types::hostlog::CommandLog;
 
     use super::*;
-    use crate::commands::testkit::{fake_report, fake_report_from_base, target_with};
+    use crate::commands::testkit::{fake_report, fake_report_from_base, log_capture, target_with};
 
     /// Test-only override for [`remove_close_timeout`], in milliseconds;
     /// `u64::MAX` means the production [`HOST_CLOSE_TIMEOUT`]. Serialised by
@@ -571,8 +565,16 @@ pub(crate) mod tests {
         let mut reg = registry();
         reg.add(fake_report_from_base(base));
 
+        log_capture::start();
         let removed = reg.remove("SUSE:Maintenance:1:1").await.expect("not busy");
+        let logged: Vec<String> = log_capture::take()
+            .into_iter()
+            .filter_map(|c| c.message)
+            .filter(|m| m.starts_with("remote lock release"))
+            .collect();
 
+        assert_eq!(logged, ["remote lock release on h1 failed"]);
+        assert_eq!(removed.release_unfinished, ["h1"]);
         assert_eq!(removed.leftovers.keys().collect::<Vec<_>>(), ["h1"]);
     }
 

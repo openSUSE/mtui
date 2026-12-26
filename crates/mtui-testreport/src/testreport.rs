@@ -19,7 +19,7 @@ use mtui_datasources::obs::gate::ReviewOverview;
 use mtui_datasources::openqa::kernel::KernelOpenQA;
 use mtui_datasources::oqa_search::results::OpenQAOverviewResult;
 use mtui_datasources::qem_dashboard::dashboard_openqa::DashboardAutoOpenQA;
-use mtui_hosts::{HostArbiter, HostsGroup, Owner, SetRepo, Target};
+use mtui_hosts::{CloseRelease, HostArbiter, HostsGroup, Owner, SetRepo, Target};
 use mtui_types::package::Package;
 use mtui_types::report_document::statistics::{
     Dropped, DroppedKind, Name, Seconds, Statistics, Time,
@@ -305,11 +305,11 @@ impl TestReportBase {
     /// for another session: that session could not work under it. The pool claim
     /// stays, as it may be the other session's by now, and so does the entry.
     /// Returns the hosts that keep the operation lock, unless it is another
-    /// owner's by now.
+    /// owner's by now, and how far each release got.
     pub fn unlock_contested(
         &self,
         budget: std::time::Duration,
-    ) -> impl Future<Output = Vec<String>> + Send + use<> {
+    ) -> impl Future<Output = Vec<(String, CloseRelease)>> + Send + use<> {
         let (contested, rest) = self
             .unattached
             .take()
@@ -317,7 +317,10 @@ impl TestReportBase {
             .partition::<Vec<_>, _>(|u| self.held_by_another_session(u.target.hostname()));
         self.unattached.list().extend(rest);
         let mut contested = Releasing {
-            hosts: contested.into_iter().map(|host| (host, false)).collect(),
+            hosts: contested
+                .into_iter()
+                .map(|host| (host, Some(CloseRelease::Unfinished)))
+                .collect(),
             kept: self.unattached.clone(),
             claims: None,
         };
@@ -327,12 +330,11 @@ impl TestReportBase {
                 .iter_mut()
                 .map(|(host, _)| tokio::time::timeout(budget, host.target.unlock_recorded()));
             futures::future::join_all(unlocks).await;
-            let kept = contested.hosts.iter().filter(|(host, _)| {
-                let left = host.target.leftovers().operation_lock;
-                left.is_some_and(|why| why != mtui_hosts::CloseRelease::TakenOver)
+            let kept = contested.hosts.iter().filter_map(|(host, _)| {
+                let left = host.target.leftovers().operation_lock?;
+                (left != CloseRelease::TakenOver).then(|| (host.target.hostname().to_owned(), left))
             });
-            kept.map(|(host, _)| host.target.hostname().to_owned())
-                .collect()
+            kept.collect()
         }
     }
 
@@ -353,7 +355,7 @@ impl TestReportBase {
         let mut left = self.unattached.leftovers();
         for (host, left) in &mut left {
             if left.pool_claim.is_some() && self.held_by_another_session(host) {
-                left.pool_claim = Some(mtui_hosts::CloseRelease::TakenOver);
+                left.pool_claim = Some(CloseRelease::TakenOver);
             }
         }
         left.extend(self.targets.leftovers());
@@ -604,8 +606,8 @@ impl UnattachedHosts {
 /// The unattached hosts a teardown is releasing. Dropped, finished or not, it
 /// frees their in-process claims and lists the ones not released again.
 struct Releasing {
-    /// Each host and whether it is released.
-    hosts: Vec<(Unattached, bool)>,
+    /// Each host and how far its release got, `None` once it is released.
+    hosts: Vec<(Unattached, Option<CloseRelease>)>,
     kept: UnattachedHosts,
     claims: Option<(&'static HostArbiter, Owner)>,
 }
@@ -616,7 +618,7 @@ impl Releasing {
             hosts: base
                 .take_unattached()
                 .into_iter()
-                .map(|host| (host, false))
+                .map(|host| (host, Some(CloseRelease::Unfinished)))
                 .collect(),
             kept: base.unattached.clone(),
             claims: base.arbiter.zip(base.owner.clone()),
@@ -624,29 +626,28 @@ impl Releasing {
     }
 
     async fn release(&mut self, budget: std::time::Duration) {
-        futures::future::join_all(self.hosts.iter_mut().map(|(host, released)| async move {
-            *released = tokio::time::timeout(budget, host.release())
-                .await
-                .unwrap_or(false);
+        futures::future::join_all(self.hosts.iter_mut().map(|(host, left)| async move {
+            if let Ok(released) = tokio::time::timeout(budget, host.release()).await {
+                *left = (!released).then_some(CloseRelease::Attempted);
+            }
         }))
         .await;
     }
 
-    fn unreleased(&self) -> impl Iterator<Item = String> + '_ {
+    fn unreleased(&self) -> impl Iterator<Item = (String, CloseRelease)> + '_ {
         self.hosts
             .iter()
-            .filter(|(_, released)| !released)
-            .map(|(host, _)| host.target.hostname().to_owned())
+            .filter_map(|(host, left)| Some((host.target.hostname().to_owned(), (*left)?)))
     }
 }
 
 impl Drop for Releasing {
     fn drop(&mut self) {
-        for (host, released) in self.hosts.drain(..) {
+        for (host, left) in self.hosts.drain(..) {
             if let Some((arbiter, owner)) = &self.claims {
                 arbiter.release(host.target.hostname(), owner);
             }
-            if !released {
+            if left.is_some() {
                 self.kept.push(host);
             }
         }
@@ -760,7 +761,8 @@ pub trait TestReport {
     /// stops answering costs at most `budget` and never holds up the others.
     /// The in-process state is cleared regardless. Returns, sorted, the claimed
     /// hosts whose release had not finished when the budget ran out and the
-    /// unattached ones that could not be released, failed or not finished.
+    /// unattached ones that could not be released, failed or not finished, and
+    /// logs a warning for each that says which.
     ///
     /// The hosts of [`TestReportBase::unattached`] are released and disconnected
     /// here, under the same budget, and never join the group: the caller may
@@ -787,14 +789,27 @@ pub trait TestReport {
         );
         let (_, (), contested) = tokio::join!(unlock, waiting.release(budget), contested);
         let finished = collected.into_inner().unwrap_or_else(|e| e.into_inner());
-        let mut unfinished: Vec<String> = claims
+        let mut unfinished: BTreeMap<String, CloseRelease> = claims
             .into_iter()
             .filter(|host| !finished.contains_key(host))
+            .map(|host| (host, CloseRelease::Unfinished))
             .collect();
-        unfinished.extend(waiting.unreleased());
-        unfinished.extend(contested);
-        unfinished.sort();
-        unfinished.dedup();
+        for (host, why) in waiting.unreleased().chain(contested) {
+            let named = unfinished.entry(host).or_insert(why);
+            if why == CloseRelease::Unfinished {
+                *named = why;
+            }
+        }
+        for (host, why) in &unfinished {
+            if *why == CloseRelease::Unfinished {
+                let secs = budget.as_secs();
+                tracing::warn!(
+                    "remote lock release on {host} did not succeed within {secs} seconds"
+                );
+            } else {
+                tracing::warn!("remote lock release on {host} failed");
+            }
+        }
         drop(waiting);
         base.pool_claims.clear();
         base.slot_candidates.clear();
@@ -802,7 +817,7 @@ pub trait TestReport {
         if let (Some(arbiter), Some(owner)) = (base.arbiter.as_ref(), base.owner.as_ref()) {
             arbiter.release_owner(owner);
         }
-        unfinished
+        unfinished.into_keys().collect()
     }
 
     /// Releases one host's in-process arbiter claim and prunes it from the
@@ -2041,8 +2056,6 @@ mod tests {
         assert_eq!(left, Vec::<String>::new());
         assert_eq!(op_left(&r), Some(CloseRelease::TakenOver));
     }
-
-    use mtui_hosts::CloseRelease;
 
     /// Why the report's leftover lines call the operation lock on `h1` left.
     fn op_left(r: &MetaReport) -> Option<CloseRelease> {
