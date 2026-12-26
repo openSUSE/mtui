@@ -1629,6 +1629,19 @@ impl<C: Clock> TargetLock<C> {
     /// [`lock`](Self::lock) short of the lease registration.
     async fn acquire(&mut self, comment: &str) -> Result<()> {
         let comment = lockfile_comment(comment);
+        // An empty operation-lock request is a serialization lock, but a target
+        // that already holds a comment-marked reservation must keep that marker
+        // if the remote file disappeared. Recreate the reservation itself rather
+        // than replacing it with an unmarked lock.
+        let comment = if comment.is_empty() {
+            self.held
+                .as_ref()
+                .filter(|held| !held.is_empty())
+                .cloned()
+                .unwrap_or(comment)
+        } else {
+            comment
+        };
         let comment = match &self.lease {
             Some(keeper) if !keeper.unleasable(self.connection.hostname()) => {
                 leased_comment(&comment, keeper.instance())

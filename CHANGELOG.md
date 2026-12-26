@@ -1749,6 +1749,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   It said nothing before, also not when another tester held the host. A testing
   lock whose file was created but whose lease write then failed stays on the
   host, and a plain `unlock` releases it (#1288).
+- `reboot` now takes the operation lock on every selected host before it
+  reboots any of them. If another tester holds one selected host, the entire
+  reboot is refused and the lock owner is named; locks acquired on other
+  selected hosts are released. After reboot, temporary locks are released,
+  while comment-marked reservations stay held (#1305).
 - A lock file whose line could not be written, for example on a full disk, no
   longer stays on the host. The file names no owner, so it kept every tester
   off the host, the mtui that made it included, until someone removed it by
