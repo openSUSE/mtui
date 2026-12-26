@@ -165,12 +165,14 @@ fn on_escalate(on_press: OnPress) -> ReplExit {
     match on_press {
         OnPress::Cancel => tracing::error!(
             "forcing exit mid-command; operation locks may remain on the update's hosts — \
-             release them with `unlock --force` from a new session"
+             release them from a new session with `unlock -t <host> --force` once the host is \
+             attached (`add_host -t <host>` with no update loaded)"
         ),
         OnPress::EscalateOnly => tracing::error!(
             "forcing exit mid-teardown; pool claims and operation locks may remain on the \
-             update's hosts — release them with `unlock --force` and `unlock --pool` from a new \
-             session"
+             update's hosts — release them from a new session with `unlock -t <host> --force` and \
+             `unlock -t <host> --pool` once the host is attached (`add_host -t <host>` with no \
+             update loaded)"
         ),
     }
     ReplExit::ForceQuit
@@ -2021,9 +2023,11 @@ mod tests {
             "must outrank `set_log_level error`, got: {out:?}"
         );
         assert!(out.contains("mid-command"), "{out:?}");
-        assert!(out.contains("unlock --force"), "{out:?}");
+        let attached = "once the host is attached (`add_host -t <host>` with no update loaded)";
+        assert!(out.contains("`unlock -t <host> --force`"), "{out:?}");
+        assert!(out.contains(attached), "{out:?}");
         assert!(
-            !out.contains("unlock --pool"),
+            !out.contains("--pool"),
             "a mid-command exit strands no pool claim: {out:?}"
         );
 
@@ -2035,9 +2039,10 @@ mod tests {
         );
         assert!(out.contains("mid-teardown"), "{out:?}");
         assert!(
-            out.contains("unlock --force") && out.contains("unlock --pool"),
+            out.contains("`unlock -t <host> --force`") && out.contains("`unlock -t <host> --pool`"),
             "a teardown abandons both kinds of lock: {out:?}"
         );
+        assert!(out.contains(attached), "{out:?}");
     }
 
     /// `quit`'s `Break` survives the interruptible wrapper — the loop must still
