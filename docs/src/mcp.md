@@ -3357,13 +3357,16 @@ by whom (check with `list_locks`; `unlock --force` releases the whole group of
 every loaded template); which release failed (check with `list_locks` and retry
 `unlock -t <host>` once the host is reachable); which hosts an unfinished
 `add_host` or load left with a lock possibly written, which the next `add_host`
-or `unload` tries to release; and which hosts did not finish inside the release
+or `unload` tries to release; which hosts the cancelled `add_host` or load
+attached without a confirmed testing lock, and why (`<host>: attached without a
+confirmed testing lock (<why>)`, unless the host is already named with a lock
+that may still be there); and which hosts did not finish inside the release
 budget, whose lock state is therefore unknown (`lock state unknown on <hosts> of
 <rrid>`; the RRID alone for a template the release did not get to). Release those
 one host at a time, with `unlock -T <rrid> -t <host>`: unlike the release above,
 `unlock` also removes a reservation or testing lock on the hosts it acts on, and
-without `-t` it acts on every host of the template. A cancel with no held lock to
-act on says nothing extra.
+without `-t` it acts on every host of the template. A cancel with none of these
+says nothing extra.
 
 The release covers the templates the job's dispatch resolved once it held its
 lock, so a job that ran on one template leaves the others alone; a job cancelled

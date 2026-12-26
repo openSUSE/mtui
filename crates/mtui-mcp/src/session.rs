@@ -619,6 +619,9 @@ pub(crate) struct AbortUnlock {
     null_hosts_unknown: Vec<String>,
     /// Hosts an attach left out of their group with a lock possibly written.
     unattached: Vec<String>,
+    /// Hosts the call attached without a confirmed testing lock, with why
+    /// ([`Target::missing_lock`](mtui_hosts::Target::missing_lock)).
+    unconfirmed: Vec<(String, String)>,
 }
 
 impl AbortUnlock {
@@ -642,6 +645,17 @@ impl AbortUnlock {
             }
         }
         open
+    }
+
+    /// Whether a clause on a lock that may still be there names `host`.
+    fn names(&self, host: &str) -> bool {
+        self.contended.iter().any(|(h, _)| h == host)
+            || self.failed.iter().any(|(h, _)| h == host)
+            || self.unattached.iter().any(|h| h == host)
+            || self
+                .unknown
+                .iter()
+                .any(|(_, hosts)| hosts.iter().any(|h| h == host))
     }
 
     /// The clause appended to the forced-cancel reply, or `None` when there was
@@ -672,6 +686,11 @@ impl AbortUnlock {
                 "may still be locked: {}, left by an unfinished `add_host` or load; the \
                  next `add_host`, or `unload`, tries to release it",
                 self.unattached.join(", ")
+            ));
+        }
+        for (host, why) in self.unconfirmed.iter().filter(|(h, _)| !self.names(h)) {
+            parts.push(format!(
+                "{host}: attached without a confirmed testing lock ({why})"
             ));
         }
         if !self.unknown.is_empty() {
@@ -752,6 +771,8 @@ struct TemplateRelease {
     outcomes: StdMutex<HeldOutcomes>,
     /// The hosts an attach left out of the group with a lock possibly written.
     unattached: StdMutex<Vec<String>>,
+    /// See [`AbortUnlock::unconfirmed`].
+    unconfirmed: StdMutex<Vec<(String, String)>>,
 }
 
 /// Whether a post-abort release takes each template's holds itself, or runs
@@ -4083,6 +4104,9 @@ impl McpSession {
             summary
                 .unattached
                 .append(&mut lock_unpoisoned(&release.unattached));
+            summary
+                .unconfirmed
+                .append(&mut lock_unpoisoned(&release.unconfirmed));
             if timed_out {
                 tracing::warn!(rrid = %rrid, ?open, ?budget, "post-abort unlock timed out");
                 summary.unknown.push((rrid, open));
@@ -4134,7 +4158,18 @@ impl McpSession {
         let mut report = entry.lock().await;
         *lock_unpoisoned(&release.unattached) = report.base().unattached.names();
         let targets = &mut report.base_mut().targets;
+        for target in targets.targets_mut() {
+            if let Some(why) = target.missing_lock() {
+                let entry = (target.hostname().to_owned(), why.to_owned());
+                lock_unpoisoned(&release.unconfirmed).push(entry);
+            }
+            // Told once: a later aborted call did not attach it.
+            target.set_missing_lock(None);
+        }
         targets.unlock_held(&release.outcomes).await;
+        // The release can have found the lock on the host after all.
+        lock_unpoisoned(&release.unconfirmed)
+            .retain(|(host, _)| targets.get(host).is_some_and(|t| !t.holds_operation_lock()));
     }
 
     /// Look up a job record by id, or the refusal naming why it is not here:
@@ -9783,6 +9818,144 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), vec![None]);
         let jobs = sess.jobs.lock().unwrap();
         assert_eq!(jobs[&ids[0]].lock().unwrap().scope, CallScope::None);
+    }
+
+    /// A probe that leaves each host as an attach without a testing lock does,
+    /// then parks for good.
+    struct AttachAndPark;
+
+    #[async_trait::async_trait]
+    impl mtui_core::Command for AttachAndPark {
+        fn name(&self) -> &'static str {
+            "attach_and_park_probe"
+        }
+        fn scope(&self) -> mtui_core::Scope {
+            mtui_core::Scope::Fanout
+        }
+        async fn call(
+            &self,
+            session: &mut Session,
+            _args: &clap::ArgMatches,
+        ) -> mtui_core::CommandResult {
+            for target in session.targets_mut().targets_mut() {
+                let _ = target.lock("testing of x").await;
+                target.set_missing_lock(Some("why".to_owned()));
+            }
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            Ok(())
+        }
+    }
+
+    /// Only the abort of the call that attached the host names it, and only
+    /// where no lock came of the attach and no other clause names it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn forced_cancel_names_a_host_attached_without_a_testing_lock_once() {
+        let path = TARGET_LOCK_PATH;
+        let refused = MockConnection::new("refused").with_exclusive_write_error(path);
+        let stuck = MockConnection::new("stuck")
+            .with_exclusive_write_left_empty(path)
+            .with_mtime(path, 1)
+            .failing_sftp_remove();
+        // Its line landed, which only the release gets to read.
+        let landed = MockConnection::new("landed")
+            .with_exclusive_write_unanswered(path)
+            .with_open_error_after_create(path);
+        let locked = MockConnection::new("z-locked");
+        let sess = session(Config::default());
+        load_with_hosts(
+            &sess,
+            LOCK_RRID_A,
+            &[
+                ("landed", landed),
+                ("refused", refused.clone()),
+                ("stuck", stuck),
+                ("z-locked", locked.clone()),
+            ],
+        )
+        .await;
+        let mut registry = register_all();
+        registry.register(Arc::new(AttachAndPark));
+        registry.register(Arc::new(LockAndPark::new(Park::Forever)));
+        let registry = Arc::new(registry);
+        let abort = async |probe: &str, seen: &MockConnection| {
+            let creates = |c: &MockConnection| {
+                let create = |op: &MockSftpOp| {
+                    matches!(
+                        op,
+                        MockSftpOp::Write {
+                            exclusive: true,
+                            ..
+                        }
+                    )
+                };
+                c.sftp_ops().iter().filter(|op| create(op)).count()
+            };
+            let before = creates(seen);
+            let ids = sess
+                .start_jobs(Arc::clone(&registry), probe, vec![])
+                .await
+                .expect("start_jobs succeeds");
+            while creates(seen) == before {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            sess.job_cancel(&ids[0]).await.expect("cancel succeeds")
+        };
+
+        let msg = abort("attach_and_park_probe", &locked).await;
+
+        assert!(
+            msg.contains("; refused: attached without a confirmed testing lock (why)"),
+            "{msg}"
+        );
+        assert_eq!(msg.matches("attached without").count(), 1, "{msg}");
+        assert!(msg.contains("unlock FAILED on stuck ("), "{msg}");
+
+        let msg = abort("lock_and_park_probe", &refused).await;
+
+        assert!(msg.contains("forced abort"), "fixture: {msg}");
+        assert!(!msg.contains("attached without"), "{msg}");
+    }
+
+    #[test]
+    fn a_host_another_clause_names_is_not_named_as_attached_without_a_lock() {
+        let why = || vec![("h1".to_owned(), "why".to_owned())];
+        let named = |summary: AbortUnlock| {
+            let summary = AbortUnlock {
+                unconfirmed: why(),
+                ..summary
+            };
+            summary
+                .clause()
+                .expect("a clause")
+                .contains("attached without")
+        };
+        let hosts = || vec!["h1".to_owned()];
+        for summary in [
+            AbortUnlock {
+                contended: vec![("h1".to_owned(), LockOwner::default())],
+                ..Default::default()
+            },
+            AbortUnlock {
+                failed: why(),
+                ..Default::default()
+            },
+            AbortUnlock {
+                unattached: hosts(),
+                ..Default::default()
+            },
+            AbortUnlock {
+                unknown: vec![(LOCK_RRID_A.to_owned(), hosts())],
+                ..Default::default()
+            },
+        ] {
+            assert!(!named(summary));
+        }
+        assert!(named(AbortUnlock::default()));
+        // Its leftover file is gone, and so is the only lock it had.
+        assert!(named(AbortUnlock {
+            unlocked: hosts(),
+            ..Default::default()
+        }));
     }
 
     /// #405 headline: a job force-aborted mid host-operation has its lock
