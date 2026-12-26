@@ -16,7 +16,11 @@ fn host(name: &str) -> MockConnection {
 }
 
 fn session_over(conns: &[MockConnection]) -> Session {
-    let display = CommandPromptDisplay::with_sink(Box::new(Buffer::default()), ColorMode::Never);
+    session_writing_to(conns, Buffer::default())
+}
+
+fn session_writing_to(conns: &[MockConnection], out: Buffer) -> Session {
+    let display = CommandPromptDisplay::with_sink(Box::new(out), ColorMode::Never);
     let mut session = Session::with_display(mtui_config::Config::default(), false, display);
     session
         .templates
@@ -107,5 +111,41 @@ async fn a_blocked_run_keeps_the_reservation_it_found_on_the_other_host() {
         lockfile(&h1).as_deref(),
         Some(reserved.as_str()),
         "the partial rollback removed the reservation"
+    );
+}
+
+#[tokio::test]
+async fn the_unlock_a_stranded_lock_asks_for_keeps_the_reservation_of_another_host() {
+    let registry = register_all();
+    let h1 = host("h1").failing_first_sftp_removes(1);
+    let h2 = host("h2");
+    let out = Buffer::default();
+    let mut session = session_writing_to(&[h1.clone(), h2.clone()], out.clone());
+
+    dispatch_line(&registry, &mut session, "lock -t h2 -c reserved")
+        .await
+        .expect("lock");
+    let reserved = lockfile(&h2).expect("reservation taken");
+    dispatch_line(&registry, &mut session, "run sh -c true")
+        .await
+        .expect("run");
+    assert!(lockfile(&h1).is_some(), "the lock of h1 stays");
+
+    let reply = out.contents();
+    let advised = reply
+        .split_once("retry `")
+        .and_then(|(_, rest)| rest.split_once('`'))
+        .unwrap_or_else(|| panic!("no advice in {reply}"))
+        .0
+        .replace("<host>", "h1");
+    dispatch_line(&registry, &mut session, &advised)
+        .await
+        .expect("the advised unlock");
+
+    assert_eq!(lockfile(&h1), None, "`{advised}` left the lock of h1");
+    assert_eq!(
+        lockfile(&h2).as_deref(),
+        Some(reserved.as_str()),
+        "`{advised}` removed the reservation of h2"
     );
 }

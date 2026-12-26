@@ -717,7 +717,7 @@ mod tests {
                 format!(
                     "the set_repo operation lock did not release on {host}: sftp error on \
                      {host}: scripted sftp_remove failure (check with `list_locks` and retry \
-                     `unlock` once the host is reachable)"
+                     `unlock -t <host>` once the host is reachable)"
                 )
             };
             assert_eq!(left, [line("h1"), line("h3")], "exit {exit}: {out}");

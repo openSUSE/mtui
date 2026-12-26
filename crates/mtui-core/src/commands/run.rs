@@ -819,7 +819,8 @@ mod tests {
             line.starts_with(&format!(
                 "the run operation lock did not release on {host}: "
             )) && line.ends_with(
-                " (check with `list_locks` and retry `unlock` once the host is reachable)"
+                " (check with `list_locks` and retry `unlock -t <host>` once the host is \
+                 reachable)"
             ),
             "{line}"
         );
@@ -955,8 +956,8 @@ mod tests {
             buf.contents(),
             "h1: lock FAILED (sftp error on h1: scripted overwrite failure: \
              /var/lock/mtui.lock; the operation lock did not release on h1: sftp error on h1: \
-             scripted sftp_remove failure (check with `list_locks` and retry `unlock` once the \
-             host is reachable))\n"
+             scripted sftp_remove failure (check with `list_locks` and retry `unlock -t <host>` \
+             once the host is reachable))\n"
         );
         assert!(conn.file_contents(LOCK_PATH).is_some());
     }

@@ -6477,7 +6477,7 @@ mod tests {
             format!(
                 "{ALICE_ON_H2}; the operation lock did not release on h1: sftp error on h1: \
                  scripted sftp_remove failure; h3: sftp error on h3: scripted sftp_remove failure (check \
-                 with `list_locks` and retry `unlock` once the host is reachable)"
+                 with `list_locks` and retry `unlock -t <host>` once the host is reachable)"
             )
         );
     }

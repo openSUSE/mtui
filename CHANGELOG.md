@@ -1647,6 +1647,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- When an operation lock does not release, the advice of `run`, `lock`,
+  `set_repo`, `update`, `prepare`, `downgrade`, `install` and `uninstall` is now
+  to retry `unlock -t <host>`, for each host named. It was to retry `unlock`,
+  which acts on every enabled host of the template and so also removed the
+  reservations and testing locks this session held on the others (#1322).
 - Advice to remove one host's lock by force now names the host, as in
   `unlock -t <host> --force` (`unlock -t <host> --pool --force` for a pool
   claim). Without `-t` the command removes the operation locks, or the pool
@@ -1719,9 +1724,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   each host whose operation lock did not release when they give up because
   another host could not be locked: ``Hosts locked: h2: held by alice since …;
   the operation lock did not release on h1: <reason> (check with `list_locks`
-  and retry `unlock` once the host is reachable)``. The reply named only the
-  host that could not be locked, while the lock left on the other one could
-  keep other testers off it. A lock file that a failed attempt left on the
+  and retry `unlock -t <host>` once the host is reachable)``. The reply named
+  only the host that could not be locked, while the lock left on the other one
+  could keep other testers off it. A lock file that a failed attempt left on the
   refused host itself and could not remove is named too, with how to remove it
   (#1271).
 - The same commands no longer remove a commented lock (`lock -c`) that another
@@ -1739,9 +1744,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   without a word and could keep other testers off it. Where the release fails,
   the reply names it, for `run` as ``h1: lock FAILED (<error>; the operation
   lock did not release on h1: <reason> (check with `list_locks` and retry
-  `unlock` once the host is reachable))``. A lock held from before is kept.
-  Where the creation itself gets no answer, an empty lock file can stay: the
-  reply names it, with how to remove it, but gives only the error where the
+  `unlock -t <host>` once the host is reachable))``. A lock held from before is
+  kept. Where the creation itself gets no answer, an empty lock file can stay:
+  the reply names it, with how to remove it, but gives only the error where the
   host cannot be read afterwards (#1288).
 - `reboot` names each host that came back but on which it could not take a
   Product Increment's testing lock again where the session held no lock before
@@ -1819,8 +1824,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `run` names each host whose operation lock did not release, after the
   command or when it gives up because another host could not be locked:
   ``the run operation lock did not release on <host>: <reason> (check with
-  `list_locks` and retry `unlock` once the host is reachable)``. The reply
-  said nothing before, while the lock could keep other testers off the host.
+  `list_locks` and retry `unlock -t <host>` once the host is reachable)``. The
+  reply said nothing before, while the lock could keep other testers off the host.
   Whether `run` succeeds does not change (#1262).
 - `update`, `prepare`, `downgrade`, `install`, `uninstall` and `set_repo` say
   the same about each host they leave with their operation lock, also when

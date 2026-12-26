@@ -372,8 +372,8 @@ pub(crate) fn unreleased_clause(unreleased: &[(String, String)]) -> String {
         .map(|(host, reason)| format!("{host}: {reason}"))
         .collect();
     format!(
-        "; the operation lock did not release on {} (check with `list_locks` and retry `unlock` \
-         once the host is reachable)",
+        "; the operation lock did not release on {} (check with `list_locks` and retry \
+         `unlock -t <host>` once the host is reachable)",
         hosts.join("; ")
     )
 }
