@@ -1672,9 +1672,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   call past its grace, a panic or a server shutdown, is now recorded as one
   that may be partly applied, since the patch may finish on the host. `unload`
   and `remove_host` now refuse on such a host and name the update; before,
-  nothing said that it may be on the host. The abort still leaves no `update`
-  row in the host's history, so a later session is warned only of what earlier
-  rows record, such as its `prepare` (#1279).
+  nothing said that it may be on the host. A host whose
+  turn had not come, or that mtui could not reconnect to, is not recorded
+  (#1326). The abort still leaves no `update` row in the host's history, so a
+  later session is warned only of what earlier rows record, such as its
+  `prepare` (#1279).
 - An `update`, `prepare`, `downgrade`, `install`, `uninstall`, `set_repo` or
   `remove_host` that is aborted mid-operation, by a `job_cancel` or a
   cancelled call past its grace, a panic or a server shutdown, no longer
@@ -1765,7 +1767,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   other teardowns warn that `install` ran for them, as after a completed one.
   Before, such a host was let go without a word. An `install` whose exit code
   or output shows that it installed nothing, such as for a package not found,
-  is still not recorded (#1299).
+  is still not recorded, nor is one that was never sent to the host, because
+  mtui could not reconnect to it or the abort came before its turn (#1299,
+  #1326).
 - `run` names each host whose operation lock did not release, after the
   command or when it gives up because another host could not be locked:
   ``the run operation lock did not release on <host>: <reason> (check with
@@ -2194,11 +2198,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   --installed`), so `remove_host` and `unload` refuse, and a teardown warns,
   until a completed `downgrade` or `uninstall` follows. A `prepare` whose exit
   code or output shows that it installed nothing, such as for a package not
-  found or a locked update stack, is still not recorded, and a `downgrade` that
-  finds a recorded package absent drops it from the record, except on a
-  transactional or RHEL host or where its repository step or version probe
-  failed. Transactional and RHEL hosts still count any exit code but 0 as a
-  failure (#1280).
+  found or a locked update stack, is still not recorded, nor is one on a host
+  whose turn had not come or that mtui could not reconnect to (#1326). A
+  `downgrade` that finds a recorded package absent drops it from the record,
+  except on a transactional or RHEL host or where its repository step or
+  version probe failed. Transactional and RHEL hosts still count any exit code
+  but 0 as a failure (#1280).
 - A URL from a document or a server that holds a control or invisible
   character is no longer shown with the text after an `@` in its path,
   query or fragment as its host, for example in `show_update_repos`,

@@ -132,6 +132,8 @@ pub struct MockConnection {
     responses: HashMap<String, Outcome>,
     /// See [`with_response_from`](Self::with_response_from).
     responses_from: HashMap<String, (usize, Outcome)>,
+    /// The command [`with_unsent`](Self::with_unsent) keeps from the host.
+    unsent: Option<String>,
     /// See [`with_response_after_reboot`](Self::with_response_after_reboot).
     responses_after_reboot: HashMap<String, Outcome>,
     /// Fallback outcome when a command has no scripted response.
@@ -305,6 +307,7 @@ impl MockConnection {
             hostname: hostname.into(),
             responses: HashMap::new(),
             responses_from: HashMap::new(),
+            unsent: None,
             responses_after_reboot: HashMap::new(),
             default: Outcome::Ok(CommandLog::new("", "", "", 0, 0)),
             run_delay: std::time::Duration::ZERO,
@@ -575,6 +578,15 @@ impl MockConnection {
     #[must_use]
     pub(crate) fn with_run_error(mut self, command: impl Into<String>) -> Self {
         self.responses.insert(command.into(), Outcome::RunError);
+        self
+    }
+
+    /// Scripts `command` never to reach the host: its run fails with
+    /// [`HostError::ReconnectFailed`], and [`commands`](Self::commands) does not
+    /// list it.
+    #[must_use]
+    pub fn with_unsent(mut self, command: impl Into<String>) -> Self {
+        self.unsent = Some(command.into());
         self
     }
 
@@ -1422,6 +1434,12 @@ impl Connection for MockConnection {
     }
 
     async fn run(&mut self, command: &str) -> Result<CommandLog> {
+        if self.unsent.as_deref() == Some(command) {
+            return Err(HostError::ReconnectFailed {
+                host: self.hostname.clone(),
+            });
+        }
+
         // Counted under the push's lock, before any await, so concurrent runs
         // on clones each see their own index.
         let runs = {

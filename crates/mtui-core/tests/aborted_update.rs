@@ -11,7 +11,7 @@ use std::time::Duration;
 use mtui_config::Config;
 use mtui_core::display::{ColorMode, CommandPromptDisplay};
 use mtui_core::{Session, dispatch_line, register_all};
-use mtui_hosts::{HostsGroup, MockConnection, Target};
+use mtui_hosts::{Connection, HostsGroup, MockConnection, Target};
 use mtui_testreport::{SlReport, TestReport};
 use mtui_types::RequestReviewID;
 use mtui_types::enums::TargetState;
@@ -24,9 +24,21 @@ const UPDATE: &str = "update --noprepare --allow-unassigned";
 
 /// A session with a loaded SL report shipping `pkg-a`, over one SLES host.
 fn session(buf: &Buffer, conn: MockConnection) -> Session {
-    let mut target = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+    session_over(buf, vec![conn])
+}
+
+/// [`session`] over one SLES host per connection, which run one at a time.
+fn session_over(buf: &Buffer, conns: Vec<MockConnection>) -> Session {
     let product = SystemProduct::new("SLES", "15.5", "x86_64");
-    target.set_system(System::new(product.clone(), BTreeSet::new(), false), false);
+    let targets = conns
+        .into_iter()
+        .map(|conn| {
+            let host = conn.hostname().to_owned();
+            let mut t = Target::with_connection(host, TargetState::Enabled, Box::new(conn));
+            t.set_system(System::new(product.clone(), BTreeSet::new(), false), false);
+            t
+        })
+        .collect();
     let config = Config::default();
     let mut report = SlReport::new(config.clone());
     let base = report.base_mut();
@@ -37,7 +49,8 @@ fn session(buf: &Buffer, conn: MockConnection) -> Session {
     );
     base.update_repos
         .insert(product, "https://example/repo".to_owned());
-    base.targets = HostsGroup::new(vec![target], false);
+    base.targets = HostsGroup::new(targets, false);
+    base.targets.set_max_parallel(1);
     let display = CommandPromptDisplay::with_sink(Box::new(buf.clone()), ColorMode::Never);
     let mut session = Session::with_display(config, false, display);
     session.templates.add(Box::new(report));
@@ -45,7 +58,11 @@ fn session(buf: &Buffer, conn: MockConnection) -> Session {
 }
 
 fn conn() -> MockConnection {
-    MockConnection::new("h1").with_default(CommandLog::new("", "", "", 0, 0))
+    conn_to("h1")
+}
+
+fn conn_to(host: &str) -> MockConnection {
+    MockConnection::new(host).with_default(CommandLog::new("", "", "", 0, 0))
 }
 
 /// The patch script an uninterrupted `update` sends.
@@ -125,6 +142,53 @@ async fn unload_and_remove_host_name_an_install_that_was_aborted_or_failed_half_
             );
         }
     }
+}
+
+/// A host whose turn never came before the abort, or whose redial failed, was
+/// not sent the command, so no teardown may say that it ran there.
+#[tokio::test(start_paused = true)]
+async fn a_host_the_command_was_never_sent_to_is_not_named_as_carrying_it() {
+    let patch = patch_script().await;
+    let mut wrong = Vec::new();
+    for (line, sent, says) in [
+        (
+            "install pkg-x --allow-removal --allow-unassigned",
+            "LC_ALL=C zypper -n in -y -l pkg-x",
+            "`install` ran for pkg-x",
+        ),
+        (
+            "prepare --allow-removal --allow-unassigned",
+            "LC_ALL=C zypper -n in -y -l  pkg-a",
+            "`prepare` ran for pkg-a",
+        ),
+        (UPDATE, patch.as_str(), RRID),
+    ] {
+        for queued in [true, false] {
+            let (h1, h2) = if queued {
+                let gate = Arc::new(tokio::sync::Notify::new());
+                (conn().with_blocking_command(sent, gate), conn_to("h2"))
+            } else {
+                (conn(), conn_to("h2").with_unsent(sent))
+            };
+            let buf = Buffer::default();
+            let mut session = session_over(&buf, vec![h1.clone(), h2.clone()]);
+            let registry = register_all();
+            let command = dispatch_line(&registry, &mut session, line);
+            let ended = tokio::time::timeout(Duration::from_secs(60), command).await;
+            assert_eq!(ended.is_err(), queued, "{line}: {ended:?}");
+            assert!(h1.commands().iter().any(|c| c == sent), "{line}");
+            assert!(!h2.commands().iter().any(|c| c == sent), "{line}");
+
+            let said = buf.contents().len();
+            let _ = dispatch_line(&registry, &mut session, &format!("unload {RRID}")).await;
+            let said = buf.contents()[said..].to_owned();
+            assert!(said.contains(&format!("h1: {says}")), "{line}: {said}");
+            if said.contains(&format!("h2: {says}")) {
+                wrong.push(format!("{line}, queued: {queued}: {said}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Drops `line` while `sent` runs on the host, then expects both teardowns to

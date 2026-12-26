@@ -1382,12 +1382,30 @@ impl Target {
     /// logged and recorded with the `-1` exit-code sentinel, never propagated, so one bad
     /// host never aborts a group fan-out. [`Disabled`](TargetState::Disabled) records an
     /// empty entry and does nothing else.
-    async fn run(&mut self, command: &str) {
-        let log = match self.state {
+    ///
+    /// Returns whether the command may have reached the host.
+    async fn run(&mut self, command: &str) -> bool {
+        let (log, sent) = match self.state {
             TargetState::Enabled => self.execute(command).await,
-            TargetState::Disabled => CommandLog::new("", "", "", 0, 0),
+            TargetState::Disabled => (CommandLog::new("", "", "", 0, 0), false),
         };
         self.out.push(log);
+        sent
+    }
+
+    /// [`run`](Self::run) that lets `note` record what the command may leave on the
+    /// host before it is sent, for an abort that drops the run. The records are put
+    /// back when the command was never sent.
+    async fn run_recorded(&mut self, command: &str, note: impl FnOnce(&mut Self)) {
+        let earlier = (
+            self.installed.clone(),
+            self.prepared.clone(),
+            self.applied.clone(),
+        );
+        note(self);
+        if !self.run(command).await {
+            (self.installed, self.prepared, self.applied) = earlier;
+        }
     }
 
     /// Runs `command` like [`run`](Self::run) on an enabled host but records
@@ -1411,7 +1429,8 @@ impl Target {
         }
         let log = tokio::time::timeout(limit, self.execute(command))
             .await
-            .ok();
+            .ok()
+            .map(|(log, _)| log);
         if let Some(conn) = self.connection.as_mut() {
             conn.set_command_timeout(configured);
         }
@@ -1420,8 +1439,9 @@ impl Target {
 
     /// Runs `command` over the connection; a [`HostError::Timeout`] and
     /// **any** other connection error is logged and returned with the `-1`
-    /// exit-code sentinel, never propagated.
-    async fn execute(&mut self, command: &str) -> CommandLog {
+    /// exit-code sentinel, never propagated. The flag is `false` when the
+    /// command certainly never reached the host.
+    async fn execute(&mut self, command: &str) -> (CommandLog, bool) {
         // The command may embed repository credentials: it runs as
         // given, but only masked copies are stored and logged.
         let stored = sanitize_urls_in_text(command);
@@ -1433,14 +1453,15 @@ impl Target {
         tracing::debug!(host = %self.hostname, command = %shown, "running");
         match self.connection.as_mut() {
             Some(conn) => match conn.run(command).await {
-                Ok(log) => log.with_urls_masked(),
+                Ok(log) => (log.with_urls_masked(), true),
                 Err(HostError::Timeout { .. }) => {
                     tracing::error!(
                         host = %self.hostname, command = %shown, "command timed out"
                     );
-                    CommandLog::new(stored, "", "", -1, waited())
+                    let log = CommandLog::new(stored, "", "", -1, waited())
                         .with_flags(false, true)
-                        .with_started(stamped)
+                        .with_started(stamped);
+                    (log, true)
                 }
                 Err(e) => {
                     tracing::error!(
@@ -1448,7 +1469,8 @@ impl Target {
                         error = %one_line(&sanitize_text(&e.to_string()), None),
                         "failed to run command"
                     );
-                    CommandLog::new(stored, "", "", -1, waited()).with_started(stamped)
+                    let log = CommandLog::new(stored, "", "", -1, waited()).with_started(stamped);
+                    (log, !matches!(e, HostError::ReconnectFailed { .. }))
                 }
             },
             None => {
@@ -1456,7 +1478,8 @@ impl Target {
                     host = %self.hostname, command = %shown,
                     "run on unconnected target"
                 );
-                CommandLog::new(stored, "", "", -1, 0).with_started(stamped)
+                let log = CommandLog::new(stored, "", "", -1, 0).with_started(stamped);
+                (log, false)
             }
         }
     }
@@ -2014,7 +2037,10 @@ mod tests {
             let handle = conn.clone();
             let mut t = enabled_with(conn);
 
-            let events = capture_events(async { t.run(&cmd).await }).await;
+            let events = capture_events(async {
+                t.run(&cmd).await;
+            })
+            .await;
 
             assert!(
                 events.contains("command timed out"),
@@ -2035,7 +2061,10 @@ mod tests {
         async fn unconnected_run_is_logged_and_stored_masked() {
             let mut t = Target::new(&cfg(), "h1", TargetState::Enabled);
 
-            let events = capture_events(async { t.run(&format!("zypper rr {URL}")).await }).await;
+            let events = capture_events(async {
+                t.run(&format!("zypper rr {URL}")).await;
+            })
+            .await;
 
             assert!(
                 events.contains("run on unconnected target"),
@@ -2051,7 +2080,10 @@ mod tests {
             let cmd = format!("zypper rr {URL}");
             let mut t = enabled_with(MockConnection::new("h1").with_run_error(cmd.clone()));
 
-            let events = capture_events(async { t.run(&cmd).await }).await;
+            let events = capture_events(async {
+                t.run(&cmd).await;
+            })
+            .await;
 
             assert!(
                 events.contains("failed to run command"),
@@ -2094,7 +2126,10 @@ mod tests {
                     format!(" message=run on unconnected target {host} command={shown}"),
                 ),
             ] {
-                let events = capture_events(async { t.run(&command).await }).await;
+                let events = capture_events(async {
+                    t.run(&command).await;
+                })
+                .await;
                 assert_eq!(
                     events,
                     format!(" message=running {host} command={shown}\n{last}")
@@ -3591,6 +3626,54 @@ mod tests {
                 applied: Applied::Confirmed,
             })
         );
+    }
+
+    /// Only a command that certainly never reached the host takes its record back.
+    #[tokio::test]
+    async fn a_recorded_run_keeps_its_record_unless_the_command_was_never_sent() {
+        let mock = || MockConnection::new("h1");
+        let mut off = enabled_with(mock());
+        off.set_state(TargetState::Disabled);
+        for (what, mut t, kept) in [
+            ("ran", enabled_with(mock()), true),
+            ("timed out", enabled_with(mock().with_timeout("c")), true),
+            (
+                "failed in transport",
+                enabled_with(mock().with_run_error("c")),
+                true,
+            ),
+            ("never sent", enabled_with(mock().with_unsent("c")), false),
+            (
+                "not connected",
+                Target::new(&cfg(), "h1", TargetState::Enabled),
+                false,
+            ),
+            ("disabled", off, false),
+        ] {
+            let (old, new) = (["pkg-z".to_owned()], ["pkg-a".to_owned()]);
+            t.note_installed(&old);
+            t.note_prepared(&old);
+            t.note_update_applied(Some("S:M:1:2"), &old, Applied::Confirmed);
+            let before = t.leftovers();
+            t.run_recorded("c", |t| {
+                t.note_installed(&new);
+                t.note_prepared(&new);
+                t.note_update_applied(Some("S:M:3:4"), &new, Applied::Partly);
+            })
+            .await;
+            let after = t.leftovers();
+            if kept {
+                assert_eq!(after.installed, ["pkg-a", "pkg-z"], "{what}");
+                assert_eq!(after.prepared, ["pkg-a", "pkg-z"], "{what}");
+                assert_eq!(
+                    after.applied.and_then(|a| a.rrid).as_deref(),
+                    Some("S:M:3:4"),
+                    "{what}"
+                );
+            } else {
+                assert_eq!(after, before, "{what}");
+            }
+        }
     }
 
     #[test]

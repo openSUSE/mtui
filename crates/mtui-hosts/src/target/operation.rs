@@ -186,21 +186,14 @@ pub trait OperationGroup: Send {
     /// another owner.
     async fn update_lock(&mut self) -> Result<(), HostError>;
 
-    /// Records `packages` as installed on each enabled host in `hosts`, before the
-    /// install is sent. Returns those hosts, each with the packages recorded before,
-    /// for [`settle_install`](Self::settle_install).
-    fn note_install_sent(
-        &mut self,
-        hosts: &BTreeSet<String>,
-        packages: &[String],
-    ) -> BTreeMap<String, Vec<String>>;
-
-    /// Puts the `earlier` record back on each host whose last command cannot have
-    /// installed anything ([`PlanProvider::may_have_installed`]).
-    fn settle_install(&mut self, earlier: BTreeMap<String, Vec<String>>);
-
     /// Runs the per-host command map.
     async fn run(&mut self, commands: HostCommandMap);
+
+    /// [`run`](Self::run)s an install of `packages`, recording them as installed on
+    /// each enabled host before its command is sent. A host keeps its earlier record
+    /// where the command was never sent, or ended so that it cannot have installed
+    /// anything ([`PlanProvider::may_have_installed`]).
+    async fn run_install(&mut self, commands: HostCommandMap, packages: &[String]);
 
     /// Appends one colon-joined row to the remote history file of each enabled host in
     /// `hosts`.
@@ -541,12 +534,9 @@ async fn dispatch(
         .filter(|(host, _)| !refused.contains(host))
         .collect();
     let dispatched: BTreeSet<String> = commands.iter().map(|(h, _)| h.clone()).collect();
-    // A forced abort drops this future at an await while the package manager may go on.
-    let earlier = installing.map(|packages| group.note_install_sent(&dispatched, packages));
-    group.run(commands).await;
-    // Before the history write, which redials a lost host and can be aborted there.
-    if let Some(earlier) = earlier {
-        group.settle_install(earlier);
+    match installing {
+        Some(packages) => group.run_install(commands, packages).await,
+        None => group.run(commands).await,
     }
 
     // Record history after the command dispatched but before the reboot: a host that
@@ -878,15 +868,9 @@ mod tests {
             self.events.lock().unwrap().push(Event::Run(commands));
         }
 
-        fn note_install_sent(
-            &mut self,
-            _hosts: &BTreeSet<String>,
-            _packages: &[String],
-        ) -> BTreeMap<String, Vec<String>> {
-            BTreeMap::new()
+        async fn run_install(&mut self, commands: HostCommandMap, _packages: &[String]) {
+            self.run(commands).await;
         }
-
-        fn settle_install(&mut self, _earlier: BTreeMap<String, Vec<String>>) {}
 
         fn cancel_requested(&self) -> bool {
             self.cancel_on_first_run && self.ran

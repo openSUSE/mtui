@@ -83,7 +83,9 @@ pub trait Connection: Send + Sync {
     /// # Errors
     ///
     /// [`HostError::Timeout`](crate::HostError::Timeout) on a timeout with no
-    /// output, or a connection/reconnect error if the link is lost.
+    /// output, [`HostError::ReconnectFailed`](crate::HostError::ReconnectFailed)
+    /// only when the command was never sent, or another connection error, after
+    /// which it may have been.
     async fn run(&mut self, command: &str) -> Result<CommandLog>;
 
     /// Replaces the per-command no-output window on the live connection.
