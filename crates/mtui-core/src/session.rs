@@ -212,6 +212,9 @@ pub struct Session {
     /// read. `false` (the live check) unless a testkit builder seeds it.
     #[cfg(test)]
     pub(crate) hold_assumed: bool,
+    /// The `(rrid, host)` pairs this dispatch attached without a confirmed
+    /// testing lock and printed so.
+    pub(crate) missing_locks: Vec<(String, String)>,
     /// Per-slot candidate shuffle, so pool selection spreads load across
     /// interchangeable refhosts. Tests override it with the identity.
     shuffle: ShuffleFn,
@@ -438,9 +441,8 @@ pub(crate) struct Reseed {
     pub(crate) kept: Vec<String>,
 }
 
-/// An attached host: its target, its `(host, drift)` entry, and why its testing
-/// lock is not confirmed, if it is not.
-type Attached = (Target, (String, Option<Vec<String>>), Option<String>);
+/// An attached host: its target and its `(host, drift)` entry.
+type Attached = (Target, (String, Option<Vec<String>>));
 
 /// Records a host's product drift on the report, or clears a stale entry.
 fn record_drift(
@@ -833,6 +835,7 @@ impl Session {
             log_level_sink: None,
             notify_sink: None,
             prompter: None,
+            missing_locks: Vec::new(),
             shuffle: random_shuffle,
             cancel: CancellationToken::new(),
             http_client: Arc::new(Mutex::new(None)),
@@ -897,6 +900,7 @@ impl Session {
             log_level_sink: None,
             notify_sink: None,
             prompter: None,
+            missing_locks: Vec::new(),
             shuffle: self.shuffle,
             // Cancelling either side must be observable on both.
             cancel: self.cancel.clone(),
@@ -1925,10 +1929,10 @@ impl Session {
         targets.set_op_lock_holders(holders.clone());
         let base = self.metadata_mut().base_mut();
         let connected = Self::connect_bounded(connect_futs, bound, |result| {
-            result.map(|(target, drift_entry, unlocked)| {
+            result.map(|(target, drift_entry)| {
                 base.targets.add(target);
                 record_drift(base, &drift_entry);
-                (drift_entry, unlocked)
+                drift_entry
             })
         })
         .await;
@@ -1938,8 +1942,8 @@ impl Session {
             std::collections::HashMap::new();
         for result in connected {
             match result {
-                Ok((drift_entry, unlocked)) => {
-                    self.show_missing_lock(&drift_entry.0, unlocked);
+                Ok(drift_entry) => {
+                    self.show_missing_lock(&drift_entry.0);
                     drift.push(drift_entry);
                 }
                 Err((host, failure)) => {
@@ -2206,9 +2210,10 @@ impl Session {
             let _ = tokio::time::timeout(UNATTACHED_BUDGET, attaching.release()).await;
             return Err((host, HostFailure::Cancelled));
         }
-        let target = attaching.attached();
+        let mut target = attaching.attached();
+        target.set_missing_lock(unlocked.map(|why| one_line(&why, Some(MESSAGE_LIMIT))));
         let drift = Self::verify_target_products(store, &target);
-        Ok((target, (host, drift), unlocked))
+        Ok((target, (host, drift)))
     }
 
     /// The part of [`connect_one`](Self::connect_one) that writes nothing on the
@@ -2484,13 +2489,13 @@ impl Session {
             )
             .await
             {
-                Ok((target, drift_entry, unlocked)) => {
-                    self.show_missing_lock(&chosen, unlocked);
+                Ok((target, drift_entry)) => {
                     self.metadata_mut()
                         .base_mut()
                         .pool_slots
                         .insert(chosen.clone(), slot);
                     self.targets_mut().add(target);
+                    self.show_missing_lock(&chosen);
                     record_drift(self.metadata_mut().base_mut(), &drift_entry);
                     new_drift.push(drift_entry);
                     outcome[i] = Some(true);
@@ -2635,14 +2640,27 @@ impl Session {
     }
 
     /// Prints that `host` was attached without a confirmed testing lock, when
-    /// `why` says so.
-    fn show_missing_lock(&mut self, host: &str, why: Option<String>) {
-        if let Some(why) = why {
-            let why = one_line(&why, Some(MESSAGE_LIMIT));
+    /// [`Target::missing_lock`] says so.
+    fn show_missing_lock(&mut self, host: &str) {
+        if let Some(why) = self.targets().get(host).and_then(Target::missing_lock) {
             let line =
                 format!("warning: {host}: attached without a confirmed testing lock ({why})");
             self.display
                 .println(&self.display.yellow(&one_line(&line, None)));
+            let attached = (self.metadata().id(), host.to_owned());
+            self.missing_locks.push(attached);
+        }
+    }
+
+    /// Clears the [`Target::missing_lock`] of the hosts this dispatch attached and
+    /// named in its output, once it ended by itself. Another call's stay.
+    pub(crate) fn settle_missing_locks(&mut self) {
+        for (rrid, host) in std::mem::take(&mut self.missing_locks) {
+            let _ = self.with_report_mut(&rrid, |report| {
+                if let Some(target) = report.base_mut().targets.get_mut(&host) {
+                    target.set_missing_lock(None);
+                }
+            });
         }
     }
 
@@ -7897,7 +7915,11 @@ mod tests {
         let (_refhosts_dir, config) = config_with_path_refhosts();
         let (mut s, buf) = locking_session(config, &[], &[]);
 
-        s.show_missing_lock("h1\nh9", Some("denied\nh2: ok\u{1b}[2J".to_owned()));
+        let conn = Box::new(MockConnection::new("h1"));
+        let mut target = Target::with_connection("h1\nh9", TargetState::Enabled, conn);
+        target.set_missing_lock(Some("denied\nh2: ok\u{1b}[2J".to_owned()));
+        s.targets_mut().add(target);
+        s.show_missing_lock("h1\nh9");
 
         let (lead, rest) = no_testing_lock("h1 h9", "denied h2: ok");
         assert_eq!(buf.contents(), format!("{lead}{rest}"));
@@ -9290,6 +9312,170 @@ mod tests {
 
             assert_eq!(arbiter.owner_of(FAST), None);
             assert_eq!(arbiter.owner_of(SLOW), Some(other));
+        }
+
+        /// `add_host` of FAST, whose testing lock fails with a long text, and of
+        /// SLOW, whose lock someone else holds and `[lock] wait` waits for.
+        fn adding_beside_a_wait() -> (tempfile::TempDir, Session, Buffer, MockConnection) {
+            let path = mtui_hosts::TARGET_LOCK_PATH;
+            let fast = healthy(FAST).with_exclusive_write_error_text(path, "x".repeat(100_000));
+            let slow = locked_host(SLOW, op_lock_line("otheruser", 99, 60));
+            let (dir, config) = config_with_path_refhosts();
+            let (mut s, buf) = locking_session(config, &[], &[]);
+            s.config.lock_wait = 600;
+            s.hold_assumed = true;
+            s.inject_mock_connection(FAST, fast.clone());
+            s.inject_mock_connection(SLOW, slow);
+            (dir, s, buf, fast)
+        }
+
+        #[tokio::test]
+        async fn a_dropped_call_leaves_why_a_host_has_no_testing_lock_on_the_host() {
+            use crate::Command;
+            let (_dir, mut s, buf, fast) = adding_beside_a_wait();
+            let args = crate::commands::testkit::matches(
+                &crate::commands::AddHost,
+                &["-t", FAST, "-t", SLOW],
+            );
+
+            drop_once(crate::commands::AddHost.run(&mut s, &args), || {
+                fast.commands().iter().any(|c| c == AFTER_CLAIM)
+            })
+            .await;
+
+            assert!(!buf.contents().contains("testing lock"), "fixture: printed");
+            assert_eq!(s.targets().names(), [FAST]);
+            let why = format!("sftp error on {FAST}: {}", "x".repeat(MESSAGE_LIMIT));
+            let why = format!("{}…[truncated]", &why[..MESSAGE_LIMIT]);
+            let fast = s.targets().get(FAST).expect("attached");
+            assert_eq!(fast.missing_lock(), Some(why.as_str()));
+        }
+
+        /// Its output named the host, so a later aborted call has nothing to add.
+        #[tokio::test]
+        async fn a_finished_call_leaves_no_missing_lock_on_the_host() {
+            use crate::Command;
+            let (_dir, mut s, buf, _fast) = adding_beside_a_wait();
+            let args = crate::commands::testkit::matches(&crate::commands::AddHost, &["-t", FAST]);
+
+            crate::commands::AddHost
+                .run(&mut s, &args)
+                .await
+                .expect("attached");
+
+            assert!(buf.contents().contains("without a confirmed testing lock"));
+            let fast = s.targets().get(FAST).expect("attached");
+            assert_eq!(fast.missing_lock(), None);
+        }
+
+        const FIRST: &str = "SUSE:Maintenance:1:1";
+        const SECOND: &str = "SUSE:Maintenance:2:2";
+
+        /// Why `host` of `rrid` is recorded as attached without its testing lock.
+        fn missing_lock_of(s: &Session, rrid: &str, host: &str) -> Option<String> {
+            s.with_report(rrid, |r| {
+                let target = r.base().targets.get(host).expect("attached");
+                target.missing_lock().map(str::to_owned)
+            })
+            .expect("loaded")
+        }
+
+        /// [`adding_beside_a_wait`] with a second template, where only the first
+        /// has SLOW already, so that a fan-out waits on the second.
+        fn adding_to_two_templates() -> (tempfile::TempDir, Session, Buffer) {
+            let (dir, mut s, buf, _fast) = adding_beside_a_wait();
+            seed_active_report(&mut s, SECOND, &[], &[]);
+            for (rrid, slow) in [(FIRST, true), (SECOND, false)] {
+                s.with_report_mut(rrid, |r| {
+                    let base = r.base_mut();
+                    // One host for both, which the in-process claim refuses.
+                    (base.arbiter, base.owner) = (None, None);
+                    base.lock_comment = "mtui pi".to_owned();
+                    if slow {
+                        let conn = Box::new(healthy(SLOW));
+                        base.targets
+                            .add(Target::with_connection(SLOW, TargetState::Enabled, conn));
+                    }
+                })
+                .expect("loaded");
+            }
+            (dir, s, buf)
+        }
+
+        /// `argv` parsed with the template flags, which `matches` lacks.
+        fn parsed(command: &dyn crate::Command, argv: &[&str]) -> clap::ArgMatches {
+            crate::engine::command_parser(command)
+                .no_binary_name(true)
+                .try_get_matches_from(argv)
+                .expect("argv should parse")
+        }
+
+        async fn run_to_its_end(s: &mut Session, command: &dyn crate::Command, argv: &[&str]) {
+            let args = parsed(command, argv);
+            command.run(s, &args).await.expect("the command succeeds");
+        }
+
+        #[tokio::test]
+        async fn a_finished_fan_out_leaves_no_missing_lock_on_any_template() {
+            let (_dir, mut s, buf) = adding_to_two_templates();
+
+            let argv = ["-t", FAST, "--all-templates"];
+            run_to_its_end(&mut s, &crate::commands::AddHost, &argv).await;
+
+            let printed = buf.contents();
+            assert_eq!(printed.matches("confirmed testing lock").count(), 2);
+            for rrid in [FIRST, SECOND] {
+                assert_eq!(missing_lock_of(&s, rrid, FAST), None, "{rrid}");
+            }
+        }
+
+        /// A client looking into a stuck `add_host` queues behind it, and runs
+        /// before the abort's release reads the record.
+        #[tokio::test]
+        async fn another_call_leaves_the_missing_lock_of_a_dropped_one() {
+            const OTHER: &str = "other.invalid";
+            let (_dir, mut s, _buf, fast) = adding_beside_a_wait();
+            let path = mtui_hosts::TARGET_LOCK_PATH;
+            s.inject_mock_connection(OTHER, healthy(OTHER).with_exclusive_write_error(path));
+            let args = parsed(&crate::commands::AddHost, &["-t", FAST, "-t", SLOW]);
+            drop_once(
+                crate::Command::run(&crate::commands::AddHost, &mut s, &args),
+                || fast.commands().iter().any(|c| c == AFTER_CLAIM),
+            )
+            .await;
+            assert!(missing_lock_of(&s, FIRST, FAST).is_some(), "fixture");
+
+            run_to_its_end(&mut s, &crate::commands::ListHosts, &[]).await;
+            assert!(missing_lock_of(&s, FIRST, FAST).is_some());
+
+            run_to_its_end(&mut s, &crate::commands::AddHost, &["-t", OTHER]).await;
+            assert!(missing_lock_of(&s, FIRST, FAST).is_some());
+            assert_eq!(missing_lock_of(&s, FIRST, OTHER), None);
+        }
+
+        #[tokio::test]
+        async fn a_fan_out_dropped_on_its_second_template_keeps_the_first_ones_record() {
+            let (_dir, mut s, buf) = adding_to_two_templates();
+            let args = parsed(
+                &crate::commands::AddHost,
+                &["-t", FAST, "-t", SLOW, "--all-templates"],
+            );
+
+            drop_once(
+                crate::Command::run(&crate::commands::AddHost, &mut s, &args),
+                || buf.contents().contains(SECOND),
+            )
+            .await;
+
+            let printed = buf.contents();
+            assert_eq!(
+                printed.matches("confirmed testing lock").count(),
+                1,
+                "{printed}"
+            );
+            assert!(missing_lock_of(&s, FIRST, FAST).is_some());
+            run_to_its_end(&mut s, &crate::commands::ListHosts, &["-T", FIRST]).await;
+            assert!(missing_lock_of(&s, FIRST, FAST).is_some());
         }
 
         #[tokio::test]

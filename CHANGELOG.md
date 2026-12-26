@@ -1732,7 +1732,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   attached without a confirmed testing lock, because someone else holds it or
   mtui could not write it: `warning: <host>: attached without a confirmed
   testing lock (<why>)`. The host was reported as attached like any other, and
-  only the log hinted at it (#1310).
+  only the log hinted at it. The reply to a forced abort of such a call, whose
+  own output is lost, names the host in the same words (#1310, #1338).
 - `run` and `lock` release the operation lock on a host they report as failed
   to lock, where the lock file had been created before a later step failed,
   such as the write that finishes its lease. The lock stayed on the host

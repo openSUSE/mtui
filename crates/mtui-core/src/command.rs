@@ -321,6 +321,8 @@ pub trait Command: Send + Sync {
     /// `show_log --timing`.
     async fn run(&self, session: &mut Session, args: &ArgMatches) -> CommandResult {
         session.check_cancelled()?;
+        // What an aborted call left here is for the abort's reply to tell.
+        session.missing_locks.clear();
         let scope = resolved_scope(self, args, session.is_repl)?;
         if self.unloaded_target(args).is_some() {
             session.release_active_guard();
@@ -357,6 +359,7 @@ pub trait Command: Send + Sync {
             }
             let out = self.call(session, args).await;
             session.unsaved_logs(target_rrid).write().await;
+            session.settle_missing_locks();
             restore_active(session, restore);
             return out;
         }
@@ -455,6 +458,8 @@ pub trait Command: Send + Sync {
             }
         }
 
+        // Not per template: an abort on a later one loses all the output.
+        session.settle_missing_locks();
         restore_active(session, restore);
         // How far the fan-out got: the `Cancelled` payload, or the `FanOut`
         // aggregate's `stop` note when a real failure outranks the cancel.
