@@ -605,8 +605,11 @@ it can quote client text.
 A panic is handled like a forced [`job_cancel`](#background-jobs): before the
 call's locks are given up, the operation locks the call held on its own hosts
 are released and named in `(<release>)`, as `unlocked: <hosts>` or the
-`still locked`/`unlock FAILED`/`lock state unknown` clauses a forced cancel
-uses. Pool claims, connections and history stay as they are, and a call
+`still locked`/`unlock FAILED`/`lock state unknown`/`attached without a
+confirmed testing lock` clauses a forced cancel uses. For a `load_template` that
+panics, these are the hosts of the template it was loading, or, for a full
+reload of a loaded one, of every loaded template and those added with none
+loaded. Pool claims, connections and history stay as they are, and a call
 interrupted by the server's shutdown leaves the release to the shutdown. A
 background job that panics ends `failed` with the same text. The audit
 record's `outcome` is `panic`, for a call and for a job's `terminal` record.
@@ -3360,13 +3363,16 @@ by whom (check with `list_locks`; `unlock --force` without `-t` releases every
 enabled host of its template); which release failed (check with `list_locks` and
 retry `unlock -t <host>` once the host is reachable); which hosts an unfinished
 `add_host` or load left with a lock possibly written, which the next `add_host`
-or `unload` tries to release; and which hosts did not finish inside the release
+or `unload` tries to release; which hosts the cancelled `add_host` or load
+attached without a confirmed testing lock, and why (`<host>: attached without a
+confirmed testing lock (<why>)`, unless the host is already named with a lock
+that may still be there); and which hosts did not finish inside the release
 budget, whose lock state is therefore unknown (`lock state unknown on <hosts> of
 <rrid>`; the RRID alone for a template the release did not get to). Release those
 one host at a time, with `unlock -T <rrid> -t <host>`: unlike the release above,
 `unlock` also removes a reservation or testing lock on the hosts it acts on, and
-without `-t` it acts on every host of the template. A cancel with no held lock to
-act on says nothing extra.
+without `-t` it acts on every enabled host of the template. A cancel with none of these
+says nothing extra.
 
 The release covers the templates the job's dispatch resolved once it held its
 lock, so a job that ran on one template leaves the others alone; a job cancelled

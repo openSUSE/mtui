@@ -177,6 +177,8 @@ pub struct Target {
     /// How far the last [`close`](Target::close) got with releasing the pool
     /// claim.
     pool_release: CloseRelease,
+    /// See [`missing_lock`](Self::missing_lock).
+    missing_lock: Option<String>,
 }
 
 /// How far [`Target::close`] got with releasing one of this session's holds.
@@ -347,6 +349,7 @@ impl Target {
             package_baseline: None,
             lock_release: CloseRelease::Unfinished,
             pool_release: CloseRelease::Unfinished,
+            missing_lock: None,
         }
     }
 
@@ -595,6 +598,20 @@ impl Target {
     #[must_use]
     pub fn holds_operation_lock(&self) -> bool {
         self.lock.as_ref().is_some_and(TargetLock::holds)
+    }
+
+    /// Why this target was attached without a confirmed testing lock, until a reply
+    /// has said so; `None` while it holds an operation lock.
+    #[must_use]
+    pub fn missing_lock(&self) -> Option<&str> {
+        self.missing_lock
+            .as_deref()
+            .filter(|_| !self.holds_operation_lock())
+    }
+
+    /// Records or clears [`missing_lock`](Self::missing_lock).
+    pub fn set_missing_lock(&mut self, why: Option<String>) {
+        self.missing_lock = why;
     }
 
     /// Whether a `kind` lock file this target created but could not write may
@@ -3316,6 +3333,18 @@ mod tests {
     }
 
     // --- pool_claim_rrid -----------------------------------------------------
+
+    #[tokio::test]
+    async fn a_missing_lock_counts_only_while_no_operation_lock_is_held() {
+        let mut t = enabled_with(MockConnection::new("h1"));
+        assert_eq!(t.missing_lock(), None);
+        t.set_missing_lock(Some("why".to_owned()));
+        assert_eq!(t.missing_lock(), Some("why"));
+
+        t.lock("").await.expect("locked");
+
+        assert_eq!(t.missing_lock(), None);
+    }
 
     #[tokio::test]
     async fn pool_claim_rrid_none_when_unclaimed() {
