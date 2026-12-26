@@ -619,6 +619,9 @@ pub(crate) struct AbortUnlock {
     null_hosts_unknown: Vec<String>,
     /// Hosts an attach left out of their group with a lock possibly written.
     unattached: Vec<String>,
+    /// Hosts the call attached without a confirmed testing lock, with why
+    /// ([`Target::missing_lock`](mtui_hosts::Target::missing_lock)).
+    unconfirmed: Vec<(String, String)>,
 }
 
 impl AbortUnlock {
@@ -642,6 +645,17 @@ impl AbortUnlock {
             }
         }
         open
+    }
+
+    /// Whether a clause on a lock that may still be there names `host`.
+    fn names(&self, host: &str) -> bool {
+        self.contended.iter().any(|(h, _)| h == host)
+            || self.failed.iter().any(|(h, _)| h == host)
+            || self.unattached.iter().any(|h| h == host)
+            || self
+                .unknown
+                .iter()
+                .any(|(_, hosts)| hosts.iter().any(|h| h == host))
     }
 
     /// The clause appended to the forced-cancel reply, or `None` when there was
@@ -672,6 +686,11 @@ impl AbortUnlock {
                 "may still be locked: {}, left by an unfinished `add_host` or load; the \
                  next `add_host`, or `unload`, tries to release it",
                 self.unattached.join(", ")
+            ));
+        }
+        for (host, why) in self.unconfirmed.iter().filter(|(h, _)| !self.names(h)) {
+            parts.push(format!(
+                "{host}: attached without a confirmed testing lock ({why})"
             ));
         }
         if !self.unknown.is_empty() {
@@ -752,6 +771,8 @@ struct TemplateRelease {
     outcomes: StdMutex<HeldOutcomes>,
     /// The hosts an attach left out of the group with a lock possibly written.
     unattached: StdMutex<Vec<String>>,
+    /// See [`AbortUnlock::unconfirmed`].
+    unconfirmed: StdMutex<Vec<(String, String)>>,
 }
 
 /// Whether a post-abort release takes each template's holds itself, or runs
@@ -3099,7 +3120,13 @@ impl McpSession {
                 if self.is_shutting_down() {
                     AbortUnlock::default()
                 } else {
-                    self.release_after_panic(&scope, exclusive).await
+                    // A load addresses no template, but holds the lock of the one
+                    // it published, which was not loaded before.
+                    let released = match loading {
+                        Some(rrid) => CallScope::Templates(vec![rrid]),
+                        None => scope,
+                    };
+                    self.release_after_panic(&released, exclusive).await
                 }
             }
             Ok(_) => AbortUnlock::default(),
@@ -4079,10 +4106,17 @@ impl McpSession {
             };
             let timed_out = tokio::time::timeout(left, unlock).await.is_err();
             let outcomes = std::mem::take(&mut *lock_unpoisoned(&release.outcomes));
+            // A kept reservation is the testing lock, on the host after all.
+            lock_unpoisoned(&release.unconfirmed).retain(|(host, _)| {
+                !matches!(outcomes.get(host), Some(Some(LockOutcome::Skipped(_))))
+            });
             let open = summary.absorb(outcomes);
             summary
                 .unattached
                 .append(&mut lock_unpoisoned(&release.unattached));
+            summary
+                .unconfirmed
+                .append(&mut lock_unpoisoned(&release.unconfirmed));
             if timed_out {
                 tracing::warn!(rrid = %rrid, ?open, ?budget, "post-abort unlock timed out");
                 summary.unknown.push((rrid, open));
@@ -4134,6 +4168,15 @@ impl McpSession {
         let mut report = entry.lock().await;
         *lock_unpoisoned(&release.unattached) = report.base().unattached.names();
         let targets = &mut report.base_mut().targets;
+        for target in targets.targets_mut() {
+            if let Some(why) = target.missing_lock() {
+                let entry = (target.hostname().to_owned(), why.to_owned());
+                lock_unpoisoned(&release.unconfirmed).push(entry);
+            }
+            // Before the await, which a timeout can end; and told once, as a
+            // later aborted call did not attach it.
+            target.set_missing_lock(None);
+        }
         targets.unlock_held(&release.outcomes).await;
     }
 
@@ -9368,6 +9411,80 @@ mod tests {
         }
     }
 
+    /// `conn` as an attach whose testing lock failed leaves it.
+    async fn unconfirmed_host(name: &str, conn: MockConnection) -> mtui_hosts::Target {
+        let state = mtui_types::enums::TargetState::Enabled;
+        let mut target = mtui_hosts::Target::with_connection(name, state, Box::new(conn));
+        target.lock("testing of x").await.expect_err("no lock");
+        target.set_missing_lock(Some("why".to_owned()));
+        target
+    }
+
+    /// What a release tells of `target` beside a host that outlasts its budget.
+    async fn cut_off_note(target: mtui_hosts::Target) -> String {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let hanging = MockConnection::new("hanging").with_blocking_sftp_remove(gate);
+        let targets = vec![target, locked_host("hanging", hanging).await];
+        let sess = McpSession::new(Config::default());
+        {
+            let mut guard = sess.session().lock().await;
+            let report = report_on(guard.config.clone(), LOCK_RRID_A, targets);
+            guard.templates.add(Box::new(report));
+        }
+        let scope = CallScope::Templates(vec![LOCK_RRID_A.to_owned()]);
+        let note = forced_abort_note(&sess.unlock_after_abort(&scope, ABORT_UNLOCK_BUDGET).await);
+        assert!(
+            note.contains("lock state unknown on hanging of "),
+            "fixture: {note}"
+        );
+        let later = forced_abort_note(&sess.unlock_after_abort(&scope, ABORT_UNLOCK_BUDGET).await);
+        assert!(!later.contains("attached without"), "{later}");
+        note
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_release_cut_off_still_names_a_host_without_a_testing_lock() {
+        let refused = MockConnection::new("refused").with_exclusive_write_error(TARGET_LOCK_PATH);
+
+        let note = cut_off_note(unconfirmed_host("refused", refused).await).await;
+
+        assert!(
+            note.contains("; refused: attached without a confirmed testing lock (why); "),
+            "{note}"
+        );
+    }
+
+    /// The file it left is gone, which leaves it without any lock.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_that_removes_a_leftover_file_still_names_the_host() {
+        let left = MockConnection::new("left")
+            .with_exclusive_write_left_empty(TARGET_LOCK_PATH)
+            .with_mtime(TARGET_LOCK_PATH, 1)
+            .failing_first_sftp_removes(1);
+
+        let note = cut_off_note(unconfirmed_host("left", left.clone()).await).await;
+
+        assert!(!still_locked(&left), "fixture: the file stayed");
+        assert!(note.contains("unlocked: left; "), "{note}");
+        assert!(
+            note.contains("; left: attached without a confirmed testing lock (why); "),
+            "{note}"
+        );
+    }
+
+    /// The release found its line on the host before it was cut off.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_cut_off_does_not_call_a_lock_that_turned_up_missing() {
+        let landed = MockConnection::new("landed")
+            .with_exclusive_write_unanswered(TARGET_LOCK_PATH)
+            .with_open_error_after_create(TARGET_LOCK_PATH);
+
+        let note = cut_off_note(unconfirmed_host("landed", landed.clone()).await).await;
+
+        assert!(still_locked(&landed), "fixture: no lock on the host");
+        assert!(!note.contains("landed"), "{note}");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_hanging_host_hides_no_other_host_attached_without_a_report() {
         let (targets, hanging) = hosts_beside_a_hanging_one().await;
@@ -9785,6 +9902,144 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), vec![None]);
         let jobs = sess.jobs.lock().unwrap();
         assert_eq!(jobs[&ids[0]].lock().unwrap().scope, CallScope::None);
+    }
+
+    /// A probe that leaves each host as an attach without a testing lock does,
+    /// then parks for good.
+    struct AttachAndPark;
+
+    #[async_trait::async_trait]
+    impl mtui_core::Command for AttachAndPark {
+        fn name(&self) -> &'static str {
+            "attach_and_park_probe"
+        }
+        fn scope(&self) -> mtui_core::Scope {
+            mtui_core::Scope::Fanout
+        }
+        async fn call(
+            &self,
+            session: &mut Session,
+            _args: &clap::ArgMatches,
+        ) -> mtui_core::CommandResult {
+            for target in session.targets_mut().targets_mut() {
+                let _ = target.lock("testing of x").await;
+                target.set_missing_lock(Some("why".to_owned()));
+            }
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            Ok(())
+        }
+    }
+
+    /// Only the abort of the call that attached the host names it, and only
+    /// where no lock came of the attach and no other clause names it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn forced_cancel_names_a_host_attached_without_a_testing_lock_once() {
+        let path = TARGET_LOCK_PATH;
+        let refused = MockConnection::new("refused").with_exclusive_write_error(path);
+        let stuck = MockConnection::new("stuck")
+            .with_exclusive_write_left_empty(path)
+            .with_mtime(path, 1)
+            .failing_sftp_remove();
+        // Its line landed, which only the release gets to read.
+        let landed = MockConnection::new("landed")
+            .with_exclusive_write_unanswered(path)
+            .with_open_error_after_create(path);
+        let locked = MockConnection::new("z-locked");
+        let sess = session(Config::default());
+        load_with_hosts(
+            &sess,
+            LOCK_RRID_A,
+            &[
+                ("landed", landed),
+                ("refused", refused.clone()),
+                ("stuck", stuck),
+                ("z-locked", locked.clone()),
+            ],
+        )
+        .await;
+        let mut registry = register_all();
+        registry.register(Arc::new(AttachAndPark));
+        registry.register(Arc::new(LockAndPark::new(Park::Forever)));
+        let registry = Arc::new(registry);
+        let abort = async |probe: &str, seen: &MockConnection| {
+            let creates = |c: &MockConnection| {
+                let create = |op: &MockSftpOp| {
+                    matches!(
+                        op,
+                        MockSftpOp::Write {
+                            exclusive: true,
+                            ..
+                        }
+                    )
+                };
+                c.sftp_ops().iter().filter(|op| create(op)).count()
+            };
+            let before = creates(seen);
+            let ids = sess
+                .start_jobs(Arc::clone(&registry), probe, vec![])
+                .await
+                .expect("start_jobs succeeds");
+            while creates(seen) == before {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            sess.job_cancel(&ids[0]).await.expect("cancel succeeds")
+        };
+
+        let msg = abort("attach_and_park_probe", &locked).await;
+
+        assert!(
+            msg.contains("; refused: attached without a confirmed testing lock (why)"),
+            "{msg}"
+        );
+        assert_eq!(msg.matches("attached without").count(), 1, "{msg}");
+        assert!(msg.contains("unlock FAILED on stuck ("), "{msg}");
+
+        let msg = abort("lock_and_park_probe", &refused).await;
+
+        assert!(msg.contains("forced abort"), "fixture: {msg}");
+        assert!(!msg.contains("attached without"), "{msg}");
+    }
+
+    #[test]
+    fn a_host_another_clause_names_is_not_named_as_attached_without_a_lock() {
+        let why = || vec![("h1".to_owned(), "why".to_owned())];
+        let named = |summary: AbortUnlock| {
+            let summary = AbortUnlock {
+                unconfirmed: why(),
+                ..summary
+            };
+            summary
+                .clause()
+                .expect("a clause")
+                .contains("attached without")
+        };
+        let hosts = || vec!["h1".to_owned()];
+        for summary in [
+            AbortUnlock {
+                contended: vec![("h1".to_owned(), LockOwner::default())],
+                ..Default::default()
+            },
+            AbortUnlock {
+                failed: why(),
+                ..Default::default()
+            },
+            AbortUnlock {
+                unattached: hosts(),
+                ..Default::default()
+            },
+            AbortUnlock {
+                unknown: vec![(LOCK_RRID_A.to_owned(), hosts())],
+                ..Default::default()
+            },
+        ] {
+            assert!(!named(summary));
+        }
+        assert!(named(AbortUnlock::default()));
+        // Its leftover file is gone, and so is the only lock it had.
+        assert!(named(AbortUnlock {
+            unlocked: hosts(),
+            ..Default::default()
+        }));
     }
 
     /// #405 headline: a job force-aborted mid host-operation has its lock
@@ -14018,6 +14273,114 @@ mod tests {
             }
             panic!("{PANIC_MARKER} under the operation lock");
         }
+    }
+
+    /// Panics as a load of `rrid` that published `entry`, or as one that found
+    /// the template loaded.
+    struct LoadAndPanic {
+        rrid: &'static str,
+        published: Option<(Arc<dyn LoadPublisher>, ReportEntry)>,
+    }
+
+    #[async_trait::async_trait]
+    impl mtui_core::Command for LoadAndPanic {
+        fn name(&self) -> &'static str {
+            "load_and_panic_probe"
+        }
+        fn scope(&self) -> mtui_core::Scope {
+            mtui_core::Scope::Single
+        }
+        fn reads_resolved_report(&self) -> bool {
+            false
+        }
+        fn requires_canonical_session(&self, _argv: &[String]) -> bool {
+            true
+        }
+        fn repoints_active(&self) -> bool {
+            true
+        }
+        fn loaded_target(&self, _args: &clap::ArgMatches) -> Option<String> {
+            Some(self.rrid.to_owned())
+        }
+        fn reactivates_loaded(&self, _args: &clap::ArgMatches) -> bool {
+            true
+        }
+        async fn call(
+            &self,
+            _session: &mut Session,
+            _args: &clap::ArgMatches,
+        ) -> mtui_core::CommandResult {
+            if let Some((publisher, entry)) = &self.published {
+                let _held = Arc::clone(entry).lock_owned().await;
+                let published = publisher.publish(self.rrid.to_owned(), Arc::clone(entry));
+                assert!(published.await, "fixture: not published");
+                panic!("{PANIC_MARKER} while loading");
+            }
+            panic!("{PANIC_MARKER} while activating");
+        }
+    }
+
+    /// The load of B panics while a host of A is locked, as by a running call:
+    /// only B is released, and its host is told of once.
+    #[tokio::test]
+    async fn a_panicked_load_names_its_own_host_and_no_later_abort_does() {
+        let alpha = MockConnection::new("alpha");
+        let refused = MockConnection::new("refused").with_exclusive_write_error(TARGET_LOCK_PATH);
+        let beta = MockConnection::new("beta");
+        let sess = session(test_config());
+        let targets = vec![locked_host("alpha", alpha.clone()).await];
+        let report = report_on(test_config(), LOCK_RRID_A, targets);
+        sess.session().lock().await.templates.add(Box::new(report));
+        let targets = vec![
+            unconfirmed_host("refused", refused).await,
+            locked_host("beta", beta.clone()).await,
+        ];
+        let report = report_on(test_config(), LOCK_RRID_B, targets);
+        let entry: ReportEntry = Arc::new(Mutex::new(Box::new(report)));
+        let registry = registry_with(LoadAndPanic {
+            rrid: LOCK_RRID_B,
+            published: Some((sess.load_publisher(), entry)),
+        });
+
+        let err = sess
+            .run_command(&registry, "load_and_panic_probe", &[])
+            .await
+            .expect_err("a panicked call fails");
+
+        assert!(
+            err.stderr.contains(
+                "(unlocked: beta; refused: attached without a confirmed testing lock (why))"
+            ),
+            "{err:?}"
+        );
+        assert!(!still_locked(&beta));
+        assert!(still_locked(&alpha), "released another call's template");
+        let scope = CallScope::Templates(vec![LOCK_RRID_B.to_owned()]);
+        let later = sess.unlock_after_abort(&scope, ABORT_UNLOCK_BUDGET).await;
+        assert_eq!(later.clause(), None);
+    }
+
+    /// A template loaded before the call is not the call's to release.
+    #[tokio::test]
+    async fn a_panicked_reactivation_releases_nothing() {
+        let alpha = MockConnection::new("alpha");
+        let sess = session(test_config());
+        let targets = vec![locked_host("alpha", alpha.clone()).await];
+        let report = report_on(test_config(), LOCK_RRID_A, targets);
+        sess.session().lock().await.templates.add(Box::new(report));
+        let registry = registry_with(LoadAndPanic {
+            rrid: LOCK_RRID_A,
+            published: None,
+        });
+
+        let err = sess
+            .run_command(&registry, "load_and_panic_probe", &[])
+            .await
+            .expect_err("a panicked call fails");
+
+        assert!(err.stderr.contains("panicked at"), "{err:?}");
+        assert!(!err.stderr.contains("alpha"), "{err:?}");
+        assert!(still_locked(&alpha));
     }
 
     /// The exclusive lockfile creates and removals on `mock`, in order.
