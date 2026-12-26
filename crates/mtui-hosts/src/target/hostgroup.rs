@@ -1744,6 +1744,9 @@ impl HostsGroup {
     /// confirmed reconnect — pushed after verification with the exit from the
     /// final outcome (0 only if the reboot was confirmed), so `show_log` and
     /// host time attribute it like any command.
+    ///
+    /// A host with a staged build (see [`Target::note_build_staged`]) is on an
+    /// unknown one from here on, unless it never rebooted.
     async fn reboot_phases<S, C>(
         &mut self,
         select: S,
@@ -1758,6 +1761,15 @@ impl HostsGroup {
 
         // Snapshot this session's holds before the reboot wipes `/var/lock`.
         let held = self.snapshot_holds(&select).await;
+
+        // First, as a forced abort drops this future at any await below.
+        let mut staged = Vec::new();
+        for t in self.data.values_mut() {
+            if t.build_staged && select(t) {
+                t.out.mark(Build::Unknown);
+                staged.push(t.hostname().to_owned());
+            }
+        }
 
         // Phase 1: record boot ids before rebooting (concurrently), so phase 4
         // can tell a real reboot from one that was accepted and did nothing.
@@ -1893,6 +1905,23 @@ impl HostsGroup {
             if let Some(t) = self.data.get_mut(&hostname) {
                 t.out
                     .push(CommandLog::new(shown, "", "", exit, runtime).with_started(at));
+            }
+        }
+
+        for hostname in staged {
+            let Some(t) = self.data.get_mut(&hostname) else {
+                continue;
+            };
+            match outcomes.lock().unwrap().get(&hostname) {
+                Some(Ok(())) => {
+                    // Taken back and marked again, so the reboot's own entry
+                    // counts for the build it started from.
+                    t.out.unmark_unknown();
+                    t.out.mark(Build::Unknown);
+                    t.build_staged = false;
+                }
+                Some(Err(e)) if !reboot_failure_cause(e).host_still_reachable() => {}
+                _ => t.out.unmark_unknown(),
             }
         }
 
@@ -3700,6 +3729,60 @@ mod tests {
             String::from_utf8_lossy(&contents).ends_with(":operator hold"),
             "reservation comment restored: {contents:?}"
         );
+    }
+
+    /// Mutations caught: the build marked unknown only once the reboot ended,
+    /// a reboot that did not happen read as one, and a host left out of the
+    /// reboot marked with the others.
+    #[tokio::test(start_paused = true)]
+    async fn a_reboot_of_a_host_with_a_staged_build_leaves_it_unknown_unless_it_did_not_happen() {
+        let ok = || CommandLog::new("", "same", "", 0, 0);
+        let hour = std::time::Duration::from_secs(3600);
+        let mocks = [
+            MockConnection::new("aborted")
+                .with_changing_boot_id()
+                .with_reconnect_delay(hour),
+            MockConnection::new("left-out").with_changing_boot_id(),
+            MockConnection::new("lost")
+                .with_changing_boot_id()
+                .failing_reconnect(),
+            MockConnection::new("not-rebooted").with_default(ok()),
+            MockConnection::new("not-sent")
+                .with_changing_boot_id()
+                .failing_fire_and_forget(),
+        ];
+        let targets = mocks
+            .into_iter()
+            .map(|conn| {
+                let host = conn.hostname().to_owned();
+                let mut t = Target::with_connection(host, TargetState::Enabled, Box::new(conn));
+                t.set_system(t.system().clone(), true);
+                t.note_build_staged();
+                t
+            })
+            .collect();
+        let mut g = HostsGroup::new(targets, false);
+        let build = |g: &HostsGroup, host: &str| {
+            let log = g.get(host).unwrap().out();
+            log.build_of(log.len())
+        };
+
+        let rest = hosts(&["lost", "not-rebooted", "not-sent"]);
+        g.reboot_selected("reboot", "", &rest).await;
+        let aborted = hosts(&["aborted"]);
+        let reboot = g.reboot_selected("reboot", "", &aborted);
+        assert!(tokio::time::timeout(hour / 2, reboot).await.is_err());
+
+        for (host, expected) in [
+            ("aborted", Build::Unknown),
+            ("left-out", Build::Released),
+            ("lost", Build::Unknown),
+            ("not-rebooted", Build::Released),
+            ("not-sent", Build::Released),
+        ] {
+            assert_eq!(build(&g, host), expected, "{host}");
+            assert!(g.get(host).unwrap().build_staged, "{host}");
+        }
     }
 
     /// A transactional reboot counts with the command that drove it, never

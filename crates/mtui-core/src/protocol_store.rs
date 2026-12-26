@@ -124,6 +124,7 @@ enum StoredBuild {
     Released,
     Update,
     RolledBack,
+    Unknown,
 }
 
 impl From<Build> for StoredBuild {
@@ -132,6 +133,7 @@ impl From<Build> for StoredBuild {
             Build::Released => Self::Released,
             Build::Update => Self::Update,
             Build::RolledBack => Self::RolledBack,
+            Build::Unknown => Self::Unknown,
         }
     }
 }
@@ -142,6 +144,7 @@ impl From<StoredBuild> for Build {
             StoredBuild::Released => Self::Released,
             StoredBuild::Update => Self::Update,
             StoredBuild::RolledBack => Self::RolledBack,
+            StoredBuild::Unknown => Self::Unknown,
         }
     }
 }
@@ -856,6 +859,28 @@ mod tests {
         text[1].truncate(10);
         let torn = parse(&text.join("\n"), Path::new("f"));
         assert_eq!(torn["h"][0].len(), 1);
+    }
+
+    /// Mutation caught: an unknown build stored or read back as a known one.
+    #[test]
+    fn an_unknown_build_is_read_back_as_unknown() {
+        let mut archive = LogArchive::default();
+        let mut live = log(&[("a", "")]);
+        live.mark(Build::Unknown);
+        live.push(CommandLog::new("b", "", "", 0, 1));
+        live.mark(Build::RolledBack);
+        live.push(CommandLog::new("c", "", "", 0, 1));
+        let text: Vec<String> = archive
+            .claim("R", "h", &live, 1)
+            .iter()
+            .map(|l| serde_json::to_string(l).unwrap())
+            .collect();
+        assert!(text[1].contains(r#""build":"unknown""#), "{}", text[1]);
+        let read = &parse(&text.join("\n"), Path::new("f"))["h"][0];
+        assert_eq!(
+            (read.build_of(0), read.build_of(1), read.build_of(2)),
+            (Build::Released, Build::Unknown, Build::RolledBack)
+        );
     }
 
     #[test]
