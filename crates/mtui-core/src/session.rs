@@ -472,6 +472,7 @@ pub(crate) enum HostFailure {
     HeldHere(Option<String>),
     /// The host connected but its remote pool claim could not be taken; the
     /// error as one line, and apart from it that its file may still be there.
+    /// [`HostError`] limits the host's text in both; a cut here could drop the advice.
     ClaimFailed {
         error: String,
         left: String,
@@ -4729,6 +4730,34 @@ mod tests {
         assert!(
             !error.contains('\n') && !left.contains('\n'),
             "{error}{left}"
+        );
+    }
+
+    /// Longer than the limit on a host's text, and none of it is that: a cut
+    /// would take the advice.
+    #[tokio::test]
+    async fn a_failed_claim_keeps_the_whole_advice_on_a_damaged_claim_file() {
+        let path = mtui_hosts::POOL_LOCK_PATH;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let conn = MockConnection::new("h1")
+            .with_file(path, b"garbage".to_vec())
+            .with_host_time(now)
+            .with_mtime(path, now - 60);
+        let mut target = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
+
+        let failure = Session::lock_connected_target(&mut target, "h1", "R", "", true)
+            .await
+            .unwrap_err();
+
+        let line = failure.render();
+        assert!(line.chars().count() > MESSAGE_LIMIT, "{line}");
+        assert!(
+            line.contains("`unlock -t h1 --pool --force` removes it once the host is attached")
+                && line.ends_with("older than `[lock] pool_stale_age`"),
+            "{line}"
         );
     }
 
