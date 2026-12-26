@@ -672,8 +672,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   operation lock is read before each of them (never taken or reaped): where
   another session holds it, that probe is not sent and its check is
   `unknown`, naming the holder and its lock time and saying that, if no other
-  mtui is claiming it, `unlock --force` removes it, or it is reaped once older
-  than `[lock] stale_age`. Each runs under the host's
+  mtui is claiming it, `unlock -t <host> --force` removes it, or it is reaped
+  once older than `[lock] stale_age`. Each runs under the host's
   `timeout --kill-after=5 50` where it has one (SLES 11-SP4's coreutils 8.12
   does), which sends zypper SIGTERM
   after 50 s and SIGKILL 5 s later, before mtui stops waiting at 60 s; that
@@ -1647,6 +1647,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- Advice to remove one host's lock by force now names the host, as in
+  `unlock -t <host> --force` (`unlock -t <host> --pool --force` for a pool
+  claim). Without `-t` the command removes the operation locks, or the pool
+  claims, of every enabled host of the template, those of other testers too.
+  This changes the error for an empty or damaged lock or claim file and the
+  line of `unlock` for a host this session has not locked (#1328).
 - A host that an `update`, `prepare`, `downgrade`, `install` or `uninstall`
   was never sent to, because mtui could not reconnect to it, no longer gets a
   row for that command in its history when it answers again by the time the

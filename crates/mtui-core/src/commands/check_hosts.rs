@@ -723,11 +723,87 @@ mod tests {
             buf.contents().lines().any(|l| l
                 == "  dependencies      unknown not run: the operation lock is held by alice \
                     since Tuesday, 14.11.2023 22:13 UTC; if no other mtui is claiming it, \
-                    `unlock --force` removes it, or `[lock] stale_age` reaps it; meanwhile a \
-                    zypper probe…[truncated]"),
+                    `unlock -t <host> --force` removes it, or `[lock] stale_age` reaps it; \
+                    meanwhile a zy…[truncated]"),
             "{}",
             buf.contents()
         );
+    }
+
+    #[tokio::test]
+    async fn the_unlock_a_skipped_probe_asks_for_keeps_the_lock_of_another_host() {
+        use crate::commands::HostsUnlock;
+
+        let line = b"1700000000:alice:4242:their update\n".to_vec();
+        let locked = |name: &str| {
+            let conn = sles_mock(name, &[], "").with_file(TARGET_LOCK_PATH, line.clone());
+            let t = target(
+                name,
+                conn.clone(),
+                system("SLES", "15-SP5"),
+                Transactional::No,
+            );
+            (t, conn)
+        };
+        let ((h1, h1_conn), (h2, h2_conn)) = (locked("h1"), locked("h2"));
+        let (mut session, buf) = session_with_targets(RRID, vec![h1, h2]);
+
+        CheckHosts
+            .call(&mut session, &matches(&CheckHosts, &["-t", "h1"]))
+            .await
+            .unwrap_err();
+        let out = buf.contents();
+        let advised = out
+            .split_once("`unlock ")
+            .and_then(|(_, rest)| rest.split_once('`'))
+            .unwrap_or_else(|| panic!("no advice in {out}"))
+            .0
+            .replace("<host>", "h1");
+        let args: Vec<&str> = advised.split(' ').collect();
+        HostsUnlock
+            .call(&mut session, &matches(&HostsUnlock, &args))
+            .await
+            .unwrap();
+
+        assert_eq!(h1_conn.file_contents(TARGET_LOCK_PATH), None);
+        assert_eq!(h2_conn.file_contents(TARGET_LOCK_PATH), Some(line));
+    }
+
+    /// The detail is cut to a length, wherever in the advice that falls.
+    #[tokio::test]
+    async fn no_holder_name_cuts_the_advised_unlock_down_to_one_for_every_host() {
+        const ADVICE: &str = "-t <host> --force";
+        let (mut whole, mut cut) = (0, 0);
+        for len in 1..=200 {
+            let line = format!("1700000000:{}:4242", "u".repeat(len)).into_bytes();
+            let conn = sles_mock("h1", &[], "").with_file(TARGET_LOCK_PATH, line);
+            let t = target("h1", conn, system("SLES", "15-SP5"), Transactional::No);
+            let (mut session, buf) = session_with_targets(RRID, vec![t]);
+            for args in [&[][..], &["--json"]] {
+                CheckHosts
+                    .call(&mut session, &matches(&CheckHosts, args))
+                    .await
+                    .unwrap_err();
+            }
+
+            let out = buf.contents();
+            for (at, _) in out.match_indices("unlock ") {
+                let shown = &out[at + "unlock ".len()..];
+                if shown.starts_with(ADVICE) {
+                    whole += 1;
+                    continue;
+                }
+                let (shown, _) = shown.split_once('…').expect("a cut is marked");
+                assert!(ADVICE.starts_with(shown), "{len}: unlock {shown}");
+                cut += 1;
+            }
+            assert_eq!(
+                out.matches("--force").count(),
+                out.matches(&format!("unlock {ADVICE}")).count(),
+                "{len}: {out}"
+            );
+        }
+        assert!(whole > 0 && cut > 0, "{whole} whole, {cut} cut");
     }
 
     /// The probes stay out of the host log, which `show_log` prints and

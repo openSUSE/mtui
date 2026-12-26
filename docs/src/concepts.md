@@ -489,16 +489,17 @@ seconds for up to five seconds, and only a file still invalid then is reported.
 [`list_locks`](cli.md#list_locks) reports it as `invalid lock file`, and
 `lock` and pool claims refuse the host with an error naming it, the file and
 the way out (`unlock -f` is only right if no other mtui is claiming the host).
-`unlock -f` removes it (`unlock -p -f` for the pool claim); a plain `unlock`
-leaves it alone, unless this session left it there. The next `add_host` in the
-session that left a claim file removes it. Otherwise, as `unlock` reaches
-attached hosts only and `add_host` does not attach a host whose pool claim it
-cannot take, attach the host from an mtui with no update loaded, which takes no
-claim, and unlock it there. The file is also reaped like any stale lock once
-older than `[lock] stale_age` (`pool_stale_age` for the pool claim), except
-that the age is the file's modification time, since there is no timestamp
-inside; a file whose modification time is missing or in the future is never
-reaped.
+`unlock -f -t <host>` removes it (`unlock -p -f -t <host>` for the pool claim);
+without `-t` they remove the locks or claims of every enabled host, those of
+other testers too. A plain `unlock` leaves it alone, unless this session left it
+there. The next `add_host` in the session that left a claim file removes it.
+Otherwise, as `unlock` reaches attached hosts only and `add_host` does not
+attach a host whose pool claim it cannot take, attach the host from an mtui with
+no update loaded, which takes no claim, and unlock it there. The file is also
+reaped like any stale lock once older than `[lock] stale_age` (`pool_stale_age`
+for the pool claim), except that the age is the file's modification time, since
+there is no timestamp inside; a file whose modification time is missing or in
+the future is never reaped.
 
 `remove_host` and `unload` refuse while an update this session applied, or
 packages its `prepare` ran for, are still recorded on a host they would drop

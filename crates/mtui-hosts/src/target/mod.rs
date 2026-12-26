@@ -386,9 +386,11 @@ impl Target {
         let mut lock = TargetLock::new(conn.clone_box(), &self.config);
         lock.set_holders(self.op_lock_holders.clone());
         lock.set_label(self.rrid.clone());
+        lock.set_name(self.hostname.clone());
         lock.set_lease(self.lease.clone());
         self.lock = Some(lock);
         let mut pool = TargetLock::pool(conn.clone_box(), &self.config, self.rrid.clone());
+        pool.set_name(self.hostname.clone());
         pool.set_lease(self.lease.clone());
         self.pool_lock = Some(pool);
         self.connection = Some(conn);

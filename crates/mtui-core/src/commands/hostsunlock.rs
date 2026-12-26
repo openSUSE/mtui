@@ -811,7 +811,7 @@ mod tests {
         HostsUnlock.call(&mut session, &args).await.unwrap();
         assert!(
             buf.contents().contains(
-                "h1: skipped, not locked by this session; check list_locks, or unlock --force"
+                "h1: skipped, not locked by this session; check list_locks, or unlock -t h1 --force\n"
             ),
             "{}",
             buf.contents()
@@ -859,7 +859,7 @@ mod tests {
         let out = buf.contents();
         assert!(
             out.contains("h1: FAILED (h1: lock file /var/lock/mtui-pool.lock is invalid")
-                && out.contains("unlock --pool --force"),
+                && out.contains("unlock -t h1 --pool --force"),
             "{out}"
         );
         assert!(conn.file_contents(POOL_LOCK_PATH).is_some());
@@ -886,7 +886,7 @@ mod tests {
         HostsUnlock.call(&mut session, &args).await.unwrap();
         assert!(
             buf.contents().contains(
-                "h1: skipped, not locked by this session; check list_locks, or unlock --force"
+                "h1: skipped, not locked by this session; check list_locks, or unlock -t h1 --force\n"
             ),
             "{}",
             buf.contents()

@@ -228,7 +228,7 @@ mod tests {
         let out = buf.contents();
         assert!(
             out.contains("h1: FAILED (h1: lock file /var/lock/mtui.lock is invalid")
-                && out.contains("unlock --force"),
+                && out.contains("unlock -t h1 --force"),
             "{out}"
         );
         assert_eq!(conn.file_contents(TARGET_LOCK_PATH), Some(Vec::new()));
