@@ -729,13 +729,30 @@ impl Target {
         self.slot(kind)?.held_comment()
     }
 
+    /// [`TargetLock::reservation`] of the operation lock.
+    #[must_use]
+    pub(crate) fn reservation(&self) -> Option<String> {
+        self.lock.as_ref()?.reservation()
+    }
+
+    /// [`TargetLock::unlock_own`]; `true` when not connected.
+    ///
+    /// # Errors
+    /// As [`TargetLock::unlock_own`].
+    pub(crate) async fn unlock_own(&mut self) -> Result<bool> {
+        match self.lock.as_mut() {
+            Some(lock) => lock.unlock_own().await,
+            None => Ok(true),
+        }
+    }
+
     /// Drops this session's in-memory record of its `kind` lock after the remote lock
     /// proved to be another owner's (a hold lost across a reboot that a re-take refused
     /// to overwrite). The remote file is untouched; a later plain `unlock` then reports
     /// the session holds nothing instead of releasing someone else's lock.
     pub(crate) fn forget_hold(&mut self, kind: LockKind) {
         if let Some(lock) = self.slot_mut(kind) {
-            lock.mark_released();
+            lock.forget();
         }
     }
 
