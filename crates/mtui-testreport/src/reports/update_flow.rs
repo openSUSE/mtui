@@ -11246,6 +11246,33 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_reservation_a_reboot_wiped_is_back_and_kept_after_an_operation() {
+        use mtui_hosts::Connection as _;
+
+        let pkgs = ["pkg-a".to_owned()];
+        for op in ["install", "uninstall", "prepare", "downgrade"] {
+            let (t, mut h1) = sles_target("h1", "");
+            let mut group = HostsGroup::new(vec![t], false);
+            group.lock("mine", None).await;
+            h1.sftp_remove(std::path::Path::new(TARGET_LOCK_PATH))
+                .await
+                .unwrap();
+            let d = &mut Vec::new();
+            let res = match op {
+                "install" => perform_install(&mut group, &pkgs, d).await,
+                "uninstall" => perform_uninstall(&mut group, &pkgs, d).await,
+                "prepare" => {
+                    perform_prepare(&mut group, &NoopRepo, &pkgs, false, false, false, d).await
+                }
+                _ => perform_downgrade(&mut group, &NoopRepo, &pkgs, None, d).await,
+            };
+            assert!(res.is_ok(), "{op}: {res:?}");
+            let line = String::from_utf8(h1.file_contents(TARGET_LOCK_PATH).unwrap_or_default());
+            assert!(line.as_ref().unwrap().ends_with(":mine"), "{op}: {line:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn perform_install_reports_a_hold_lost_in_the_reboot_gap() {
         // A hold another tester claimed in the reboot gap must surface as a
         // degradation diagnostic: the run stays a success, and the loss does

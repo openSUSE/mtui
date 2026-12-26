@@ -1647,6 +1647,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- A reservation (`lock -c`) or a Product Increment's testing lock is put back
+  after a reboot outside mtui. The reboot removes the lock file, and the next
+  `run`, `set_repo`, `update`, `prepare`, `downgrade`, `install` or
+  `uninstall` took a lock of its own instead and released it at its end, so
+  the host was free for others without a word. The next of these commands, or a
+  `lock` without a comment, now restores the reservation with its comment and
+  logs a warning, because others could lock the host in the meantime. A plain
+  `unlock` that finds another owner's lock in its place now also forgets the
+  reservation, so that it does not come back later (#1341).
 - Advice to remove one host's lock by force now names the host, as in
   `unlock -t <host> --force` (`unlock -t <host> --pool --force` for a pool
   claim). Without `-t` the command removes the operation locks, or the pool

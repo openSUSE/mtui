@@ -448,7 +448,11 @@ cooperate rather than clobber one another.
   `prepare` on the host; `unlock` or the end of the session removes it. The
   comment is written on one line: each newline becomes a space and white space
   at its end is dropped, so a blank comment makes no reservation. `lock` says
-  so, unless an earlier reservation still stands on the host.
+  so, unless this session already has a reservation on the host, which stays.
+  When the reservation's lock file is gone, as after a reboot outside mtui, the
+  next command that takes the operation lock, or a `lock` without a comment,
+  puts the reservation back and logs a warning, because others could lock the
+  host meanwhile. A host another owner has locked by then is refused.
   Templates loaded in the same process, and the sessions of one `mtui-mcp` server, hold the operation lock
   against each other like separate users: a second template's `run` or `update`
   waits for (or, at `[lock] wait = 0`, refuses on) the first one's hold.
@@ -744,7 +748,9 @@ only the operation lock **this session took**: a lock it never took — another
 user's, or a live sibling template's on a refhost shared inside the same
 process — is left alone and reported `skipped`. A foreign lock points at
 `list_locks` or `--force`; a sibling's is named as held by this mtui process and
-is released from the template that took it. `unlock -f` force-removes a lock held by another user or
+is released from the template that took it. When another owner's lock has
+replaced the one this session took, `unlock` leaves it alone and forgets its
+own. `unlock -f` force-removes a lock held by another user or
 session regardless of who took it. mtui also reaps a pre-existing lock older
 than `[lock] stale_age` on connect (almost always left over from a crashed
 session); see [Configuration](configuration.md) for `reap_stale`, `stale_age`,

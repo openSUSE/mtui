@@ -382,6 +382,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_reservation_a_reboot_wiped_is_back_and_kept_after_the_run() {
+        use mtui_hosts::Connection as _;
+        for comment in ["testing of SUSE:PI:1.2:5", "my test"] {
+            let mut conn = MockConnection::new("h1");
+            let mut target =
+                Target::with_connection("h1", TargetState::Enabled, Box::new(conn.clone()));
+            target.lock(comment).await.unwrap();
+            conn.sftp_remove(std::path::Path::new(LOCK_PATH))
+                .await
+                .unwrap();
+            let (mut session, _buf) = session_with_targets("SUSE:Maintenance:1:1", vec![target]);
+
+            Run.call(&mut session, &matches(&Run, &["true"]))
+                .await
+                .unwrap();
+
+            let line = String::from_utf8(conn.file_contents(LOCK_PATH).unwrap_or_default());
+            assert!(line.as_ref().unwrap().ends_with(comment), "{line:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn runs_across_all_hosts_and_aggregates_output() {
         let (mut session, buf) = session_with_hosts("SUSE:Maintenance:1:1", &["h1", "h2"], "linux");
         let args = matches(&Run, &["uname", "-a"]);
