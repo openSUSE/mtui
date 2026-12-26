@@ -761,6 +761,15 @@ adds a `pool` key (the RRID the claim names, or `null` when unclaimed),
 `since`); each holder is `null` when nothing is held or the lock file is
 invalid. `pool` and `locked+pool` are table-only labels.
 
+[`reboot`](cli.md#reboot) takes an operation lock on every selected host before
+it reboots any of them. If another tester holds any selected host, or an
+operation lock cannot be acquired, it refuses the whole selection and names
+the blocked host. Locks taken only to serialize the reboot are released after
+the reboot; pre-existing comment-marked reservations and a Product
+Increment's testing lock are restored when the host reconnects. Hosts that do
+not reconnect keep the local hold record for later cleanup, and any reservation
+that could not be restored is reported.
+
 A host that a template of this mtui process holds without a claim on the host
 itself, for example after `unlock --pool`, is refused by any other template's
 `add_host` and so counts as pool-claimed here too: the table reads `pool <RRID>

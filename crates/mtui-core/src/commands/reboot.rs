@@ -4,12 +4,12 @@ use async_trait::async_trait;
 use clap::ArgMatches;
 use mtui_hosts::{ContendedSurface, LockOutcome, contended_lock_reason};
 
-use super::support::{add_hosts_arg, complete_fanout, named_hosts};
+use super::support::{add_hosts_arg, complete_fanout, named_hosts, stranded_locks};
 use crate::command::{Command, Scope};
 use crate::error::{CommandError, CommandResult};
 use crate::session::Session;
 
-/// Reboots reference hosts and reconnects once they are back up.
+/// Reboots reference hosts under their operation locks and reconnects once they are back up.
 ///
 /// Reboots every connected host (or only those given with `-t`), dispatching
 /// without waiting since the SSH connection is expected to drop, then
@@ -20,6 +20,12 @@ use crate::session::Session;
 /// this session held are re-applied once the host is back; another owner's lock
 /// is never overwritten. A hold that could not be re-taken is reported on its own
 /// line naming the host and the hold, and the reboot outcome stays a success.
+///
+/// Before rebooting, the command takes an operation lock on every selected host.
+/// If a selected host is locked by another tester, or any lock cannot be acquired,
+/// it refuses the entire selection and names the blocked host. Locks it acquired
+/// only for this reboot are not re-taken after reconnect; pre-existing reservations
+/// and the report's testing lock are restored by the reboot lifecycle.
 pub struct Reboot;
 
 #[async_trait]
@@ -29,7 +35,9 @@ impl Command for Reboot {
     }
 
     fn about(&self) -> Option<&'static str> {
-        Some("Reboots reference hosts and reconnects once they are back up.")
+        Some(
+            "Locks every selected reference host before rebooting any, then reconnects them once they are back up.",
+        )
     }
 
     fn scope(&self) -> Scope {
@@ -81,7 +89,7 @@ impl Command for Reboot {
             .iter()
             .filter(|host| {
                 targets
-                    .get(*host)
+                    .get(host)
                     .is_some_and(|target| !target.holds_operation_lock())
             })
             .cloned()
@@ -111,11 +119,9 @@ impl Command for Reboot {
             }
         }
         if !blocked.is_empty() {
-            // Check the target's recorded ownership rather than only the
-            // `Acquired` outcomes: a lock write can land before a later lease
-            // registration error is reported as `Failed`.
-            lock_lines.extend(reboot_stranded_locks(
-                &targets.unlock_held_selected(&temporary).await,
+            lock_lines.extend(stranded_locks(
+                "reboot",
+                &targets.unlock_taken(&temporary).await,
             ));
             for line in &lock_lines {
                 session.display.println(line);
@@ -127,14 +133,27 @@ impl Command for Reboot {
             )));
         }
 
-        let report = targets.reboot_selected("reboot", &relock, &selected).await;
-        // reboot_selected normally applies this comment to hosts that had no
-        // operation hold. The temporary lock above is now in its hold snapshot,
-        // so restore that behavior explicitly for the hosts initially unlocked.
-        if !relock.is_empty() && !temporary.is_empty() {
-            let _ = targets.lock(&relock, Some(&temporary)).await;
-        }
-        let unlock_lines = reboot_stranded_locks(&targets.unlock_held_selected(&temporary).await);
+        let report = targets
+            .reboot_selected("reboot", &relock, &selected, &temporary)
+            .await;
+        lock_lines.extend(report.lost_holds.iter().map(|loss| loss.describe()));
+        // Release only temporary locks still owned by this target. A PI
+        // reservation re-applied during reconnect is comment-marked and is
+        // deliberately excluded. This also cleans up hosts that never rebooted
+        // and therefore still have the temporary lock file.
+        let cleanup: std::collections::BTreeSet<String> = temporary
+            .iter()
+            .filter(|host| {
+                targets
+                    .get(host)
+                    .is_some_and(|target| target.holds_unmarked_operation_lock())
+            })
+            .cloned()
+            .collect();
+        lock_lines.extend(stranded_locks(
+            "reboot",
+            &targets.unlock_taken(&cleanup).await,
+        ));
         let outcomes = &report.outcomes;
 
         // `Err` is a failed reconnect *or* an unchanged boot id (the host never
@@ -166,13 +185,10 @@ impl Command for Reboot {
         for line in &failed_lines {
             session.display.println(line);
         }
-        // A lost hold is degradation, not failure: the host did reboot, but
-        // the reservation or pool claim it carried is gone. Each gets its own
-        // display line so an unattended MCP caller sees it.
-        for loss in &report.lost_holds {
-            session.display.println(&loss.describe());
-        }
-        for line in &unlock_lines {
+        // Lock losses are degradation, not reboot failure. They use the same
+        // line collection as preflight lock messages so MCP sees every re-take
+        // failure as well.
+        for line in &lock_lines {
             session.display.println(line);
         }
 
@@ -185,18 +201,6 @@ impl Command for Reboot {
             )))
         }
     }
-}
-
-/// One line per selected host whose operation lock did not release.
-fn reboot_stranded_locks(
-    outcomes: &std::collections::BTreeMap<String, LockOutcome>,
-) -> Vec<String> {
-    use mtui_testreport::reports::{unlock_failure_message, warn_on_unlock_failures};
-
-    warn_on_unlock_failures("reboot", outcomes)
-        .iter()
-        .map(|failure| unlock_failure_message("reboot", std::slice::from_ref(failure)))
-        .collect()
 }
 
 #[cfg(test)]
@@ -436,6 +440,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reboot_restores_comment_marked_hold_when_remote_lock_file_was_missing() {
+        use crate::commands::testkit::session_with_targets;
+
+        use mtui_hosts::{Connection, MockConnection, Target};
+        use mtui_types::enums::TargetState;
+        use mtui_types::hostlog::CommandLog;
+
+        let conn = MockConnection::new("h1")
+            .with_default(CommandLog::new("", "", "", 0, 0))
+            .with_changing_boot_id();
+        let mut target =
+            Target::with_connection("h1", TargetState::Enabled, Box::new(conn.clone()));
+        target.lock("operator hold").await.unwrap();
+        let mut handle = conn.clone();
+        handle
+            .sftp_remove(std::path::Path::new(OP_LOCK_PATH))
+            .await
+            .expect("remove remote lock before reboot");
+        let (mut session, _buf) = session_with_targets("SUSE:Maintenance:1:1", vec![target]);
+
+        Reboot
+            .call(&mut session, &matches(&Reboot, &[]))
+            .await
+            .unwrap();
+
+        assert!(
+            session
+                .targets_mut()
+                .get_mut("h1")
+                .unwrap()
+                .is_locked()
+                .await
+                .unwrap()
+        );
+        assert!(
+            String::from_utf8(conn.file_contents(OP_LOCK_PATH).unwrap())
+                .unwrap()
+                .contains("operator hold")
+        );
+    }
+
+    #[tokio::test]
     async fn reboot_preserves_an_existing_unmarked_operation_lock() {
         use crate::commands::testkit::session_with_targets;
 
@@ -493,7 +539,7 @@ mod tests {
         // A reservation lost in the reboot gap must reach the display (and so
         // an MCP caller), not only the server log — while the reboot outcome
         // itself stays a success.
-        use mtui_hosts::{Connection, MockConnection, TARGET_LOCK_PATH, Target};
+        use mtui_hosts::{MockConnection, TARGET_LOCK_PATH, Target};
         use mtui_types::enums::TargetState;
         use mtui_types::hostlog::CommandLog;
 
@@ -501,22 +547,10 @@ mod tests {
 
         let mock = MockConnection::new("h1")
             .with_default(CommandLog::new("", "", "", 0, 0))
-            .with_changing_boot_id();
-        let mut handle = mock.clone();
+            .with_changing_boot_id()
+            .with_fire_and_forget_plant(TARGET_LOCK_PATH, b"1700000000:alice:4242:busy".to_vec());
         let mut target = Target::with_connection("h1", TargetState::Enabled, Box::new(mock));
         target.lock("operator hold").await.expect("setup lock held");
-        handle
-            .sftp_remove(std::path::Path::new(TARGET_LOCK_PATH))
-            .await
-            .expect("wipe");
-        handle
-            .sftp_write(
-                std::path::Path::new(TARGET_LOCK_PATH),
-                b"1700000000:alice:4242:busy",
-                false,
-            )
-            .await
-            .expect("foreign claim");
         let (mut session, buf) = session_with_targets("SUSE:Maintenance:1:1", vec![target]);
 
         let args = matches(&Reboot, &[]);
@@ -543,7 +577,7 @@ mod tests {
         let conn = MockConnection::new("h1")
             .with_default(CommandLog::new("", "", "", 0, 0))
             .with_changing_boot_id()
-            .with_exclusive_write_error(TARGET_LOCK_PATH);
+            .with_fire_and_forget_plant(TARGET_LOCK_PATH, b"1700000000:alice:4242:busy".to_vec());
         let target = Target::with_connection("h1", TargetState::Enabled, Box::new(conn));
         let (mut session, buf) = session_with_targets("SUSE:PI:1.2:5", vec![target]);
         session.metadata_mut().base_mut().lock_comment = "testing of SUSE:PI:1.2:5".to_owned();
@@ -556,9 +590,8 @@ mod tests {
         assert_eq!(
             buf.contents(),
             "h1: rebooted & reconnected\n\
-             h1: re-take of the operation lock (testing of SUSE:PI:1.2:5) failed; sftp error on \
-             h1: scripted exclusive-create failure: /var/lock/mtui.lock; the host may be \
-             unlocked\n"
+             h1: re-take of the operation lock (testing of SUSE:PI:1.2:5) failed; h1 is locked by \
+             alice (busy).; the host may be unlocked\n"
         );
     }
 

@@ -150,7 +150,12 @@ Options:
 
 ## `reboot`
 
-Reboots reference hosts and reconnects once they are back up.
+Takes an operation lock on every selected reference host before rebooting any
+of them, then reconnects once they are back up. If any selected host is locked
+by another tester or its operation lock cannot be acquired, the whole reboot
+is refused and the owner or failure is reported. Temporary locks are released
+afterward; comment-marked reservations and the Product Increment testing lock
+are restored when the host reconnects.
 
 ```text
 Usage: reboot [OPTIONS]

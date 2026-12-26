@@ -1003,21 +1003,6 @@ impl HostsGroup {
         .await;
     }
 
-    /// Releases only unmarked operation locks this group holds on the named hosts.
-    ///
-    /// A reboot takes a temporary unmarked lock but must leave comment-marked holds
-    /// (such as a PI assignment) intact after reapplying them on reconnect. Restricting
-    /// the cleanup to `names` also leaves unrelated hosts in the group untouched.
-    pub async fn unlock_held_selected(
-        &mut self,
-        names: &BTreeSet<String>,
-    ) -> BTreeMap<String, LockOutcome> {
-        self.unlock_collecting(|t| {
-            names.contains(t.hostname()) && t.holds_unmarked_operation_lock()
-        })
-        .await
-    }
-
     /// Releases the named hosts' operation lock **only where this group's own
     /// [`Target`] object took it** ([`Target::holds_operation_lock`]),
     /// best-effort, otherwise identical to [`unlock`](Self::unlock).
@@ -1552,7 +1537,10 @@ impl HostsGroup {
     /// re-applies the lock afterwards, since a reboot clears `/var/lock` (tmpfs). Works
     /// for transactional and non-transactional hosts; a no-op for an empty group. All
     /// phases and the relock restrict to `names`, honouring `-t/--target`, so an
-    /// operator never reboots hosts they did not ask for.
+    /// operator never reboots hosts they did not ask for. `temporary_locks` names
+    /// operation locks the caller took only to serialize this reboot; they are
+    /// not re-taken after reconnect. A non-empty `relock_comment` is still
+    /// applied as a persistent hold to those hosts.
     ///
     /// Returns a [`RebootReport`] with an outcome per named host that exists in the group
     /// (unknown names are skipped), keyed by hostname: `Ok(())` when the host rebooted
@@ -1567,22 +1555,35 @@ impl HostsGroup {
         command: &str,
         relock_comment: &str,
         names: &std::collections::BTreeSet<String>,
+        temporary_locks: &BTreeSet<String>,
     ) -> RebootReport {
-        self.reboot_where(command, relock_comment, |t| names.contains(t.hostname()))
-            .await
+        self.reboot_where(command, relock_comment, temporary_locks, |t| {
+            names.contains(t.hostname())
+        })
+        .await
     }
 
     /// Snapshots this session's `/var/lock` holds for the selected hosts, so the reboot
-    /// paths can re-apply what the reboot wiped. Reads only a host with a file left on
-    /// record (see [`hold_before_reboot`]).
-    async fn snapshot_holds<S>(&mut self, select: &S) -> BTreeMap<String, HeldHolds>
+    /// paths can re-apply what the reboot wiped. Temporary operation locks need no
+    /// operation-lock snapshot; pool claims are still probed for every selected host.
+    /// Reads only a host with a file left on record (see [`hold_before_reboot`]).
+    async fn snapshot_holds<S>(
+        &mut self,
+        select: &S,
+        temporary_locks: &BTreeSet<String>,
+    ) -> BTreeMap<String, HeldHolds>
     where
         S: Fn(&Target) -> bool + Send + Sync,
     {
         self.collect_fanout("holds", select, |t| {
+            let temporary_locks = temporary_locks;
             boxed(async move {
                 Some(HeldHolds {
-                    op: hold_before_reboot(t, LockKind::Op).await,
+                    op: if temporary_locks.contains(t.hostname()) {
+                        Ok(None)
+                    } else {
+                        hold_before_reboot(t, LockKind::Op).await
+                    },
                     pool: hold_before_reboot(t, LockKind::Pool).await,
                 })
             })
@@ -1611,6 +1612,7 @@ impl HostsGroup {
         reconnected: &std::sync::Mutex<BTreeSet<String>>,
         held: &BTreeMap<String, HeldHolds>,
         relock_comment: &str,
+        temporary_locks: &BTreeSet<String>,
         lost: &std::sync::Mutex<Vec<LostHold>>,
     ) where
         S: Fn(&Target) -> bool + Send + Sync,
@@ -1618,42 +1620,59 @@ impl HostsGroup {
         self.fanout("relock", select, |t| {
             let (held, lost, reconnected) = (held, lost, reconnected);
             boxed(async move {
-                let Some(HeldHolds { op, pool }) = held.get(t.hostname()) else {
+                let Some(holds) = held.get(t.hostname()) else {
                     return;
                 };
                 if !reconnected.lock().unwrap().contains(t.hostname()) {
                     for (kind, hold) in [
-                        (LostHoldKind::OperationLock, op),
-                        (LostHoldKind::PoolClaim, pool),
+                        (LostHoldKind::OperationLock, &holds.op),
+                        (LostHoldKind::PoolClaim, &holds.pool),
                     ] {
                         if let Err(unread) = hold {
-                            let now = "the host did not reconnect";
-                            record_unread_hold(t, lost, kind, unread, now);
+                            record_unread_hold(t, lost, kind, unread, "the host did not reconnect");
                         }
                     }
                     return;
                 }
-                let mut cleared = None;
-                // The relock takes the same reservation, or says why not.
-                if let Err(unread) = op
-                    && unread.comment != relock_comment
-                {
-                    // Still there when the host never went down.
-                    let _ = t.settle_left_lock(LockKind::Op).await;
-                    cleared = (!t.holds_operation_lock()).then_some(unread);
+                if temporary_locks.contains(t.hostname()) {
+                    if !relock_comment.is_empty() {
+                        // This lock only serialized the reboot. Do not re-take
+                        // it after reconnect; replace it with the optional
+                        // persistent report reservation instead.
+                        t.forget_hold(LockKind::Op);
+                        reapply_operation_hold(t, lost, relock_comment).await;
+                    } else {
+                        // This was only a serialization lock. Clear our local
+                        // record after reconnect regardless of what the remote
+                        // probe says; forgetting it never changes a foreign
+                        // lock, and an unreadable probe must not retain stale
+                        // temporary ownership either.
+                        t.forget_hold(LockKind::Op);
+                    }
+                } else {
+                    let op = &holds.op;
+                    let mut cleared = None;
+                    // The relock takes the same reservation, or says why not.
+                    if let Err(unread) = op
+                        && unread.comment != relock_comment
+                    {
+                        // Still there when the host never went down.
+                        let _ = t.settle_left_lock(LockKind::Op).await;
+                        cleared = (!t.holds_operation_lock()).then_some(unread);
+                    }
+                    // A host's own hold wins over the relock comment.
+                    if let Ok(Some(comment)) = op {
+                        reapply_operation_hold(t, lost, comment).await;
+                    } else if !relock_comment.is_empty() && !t.holds_operation_lock() {
+                        reapply_operation_hold(t, lost, relock_comment).await;
+                    }
+                    // Only now is it known who holds the lock.
+                    if let Some(unread) = cleared {
+                        let now = operation_lock_now(t);
+                        record_unread_hold(t, lost, LostHoldKind::OperationLock, unread, &now);
+                    }
                 }
-                // A host's own hold wins over the relock comment.
-                if let Ok(Some(comment)) = op {
-                    reapply_operation_hold(t, lost, comment).await;
-                } else if !relock_comment.is_empty() && !t.holds_operation_lock() {
-                    reapply_operation_hold(t, lost, relock_comment).await;
-                }
-                // Only now is it known who holds the lock.
-                if let Some(unread) = cleared {
-                    let now = operation_lock_now(t);
-                    record_unread_hold(t, lost, LostHoldKind::OperationLock, unread, &now);
-                }
-                if let Ok(Some(comment)) | Err(UnreadHold { comment, .. }) = pool {
+                if let Ok(Some(comment)) | Err(UnreadHold { comment, .. }) = &holds.pool {
                     reapply_pool_hold(t, lost, comment).await;
                 }
             })
@@ -1667,6 +1686,7 @@ impl HostsGroup {
         &mut self,
         command: &str,
         relock_comment: &str,
+        temporary_locks: &BTreeSet<String>,
         select: S,
     ) -> RebootReport
     where
@@ -1687,8 +1707,13 @@ impl HostsGroup {
             return RebootReport::default();
         }
         tracing::info!(hosts = %names.join(", "), "Rebooting");
-        self.reboot_phases(select, |_host| command.to_owned(), relock_comment)
-            .await
+        self.reboot_phases(
+            select,
+            |_host| command.to_owned(),
+            relock_comment,
+            temporary_locks,
+        )
+        .await
     }
 
     /// Reboots the *transactional* hosts named in `reboot` and reconnects each.
@@ -1740,6 +1765,7 @@ impl HostsGroup {
             selected,
             |host| reboot.get(host).cloned().unwrap_or_default(),
             "",
+            &BTreeSet::new(),
         )
         .await
     }
@@ -1749,7 +1775,10 @@ impl HostsGroup {
     ///
     /// `command_for` yields each selected host's reboot command; a non-empty
     /// `relock_comment` locks the reconnected hosts that held no operation lock, with the
-    /// same loss reporting as the holds. Outcomes
+    /// same loss reporting as the holds. `temporary_locks` are cleared from the local
+    /// hold record after a successful reconnect and are not re-taken; a `relock_comment`
+    /// remains persistent. Hosts that do not reconnect keep their local record so a later
+    /// unlock can still clean up if the old lock file survived. Outcomes
     /// are collected per phase so the map is deterministic. A host that could not be sent
     /// the reboot is reported as such unless its reconnect also failed, which outranks
     /// it; a verify verdict never replaces an earlier failure.
@@ -1764,6 +1793,7 @@ impl HostsGroup {
         select: S,
         command_for: C,
         relock_comment: &str,
+        temporary_locks: &BTreeSet<String>,
     ) -> RebootReport
     where
         S: Fn(&Target) -> bool + Send + Sync,
@@ -1772,7 +1802,7 @@ impl HostsGroup {
         use std::sync::Mutex;
 
         // Snapshot this session's holds before the reboot wipes `/var/lock`.
-        let held = self.snapshot_holds(&select).await;
+        let held = self.snapshot_holds(&select, temporary_locks).await;
 
         // Phase 1: record boot ids before rebooting (concurrently), so phase 4
         // can tell a real reboot from one that was accepted and did nothing.
@@ -1919,8 +1949,15 @@ impl HostsGroup {
         // a hold that could not be re-taken lands in `lost_holds` and never fails the
         // run.
         let lost: Mutex<Vec<LostHold>> = Mutex::new(Vec::new());
-        self.reapply_holds(&select, &reconnected, &held, relock_comment, &lost)
-            .await;
+        self.reapply_holds(
+            &select,
+            &reconnected,
+            &held,
+            relock_comment,
+            temporary_locks,
+            &lost,
+        )
+        .await;
 
         RebootReport {
             outcomes: outcomes.into_inner().unwrap(),
@@ -3002,6 +3039,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn temporary_lock_is_cleared_after_successful_reconnect_without_foreign_lock() {
+        let conn = rebooted_mock("h1").with_fire_and_forget_wipe(TARGET_LOCK_PATH);
+        let mut target =
+            Target::with_connection("h1", TargetState::Enabled, Box::new(conn.clone()));
+        target.lock("").await.expect("temporary lock acquired");
+        let mut g = HostsGroup::new(vec![target], false);
+        let selected = hosts(&["h1"]);
+
+        let report = g
+            .reboot_selected("systemctl reboot", "", &selected, &selected)
+            .await;
+
+        assert!(report.outcomes["h1"].is_ok());
+        assert!(
+            !g.get("h1").unwrap().holds_operation_lock(),
+            "successful reconnect must clear the temporary local hold"
+        );
+        assert!(conn.file_contents(TARGET_LOCK_PATH).is_none());
+    }
+
+    #[tokio::test]
     async fn reboot_fires_reconnects_and_verifies_all_hosts() {
         let (m1, m2) = (rebooted_mock("h1"), rebooted_mock("h2"));
         let (h1, h2) = (m1.clone(), m2.clone());
@@ -3016,7 +3074,7 @@ mod tests {
         let all: std::collections::BTreeSet<String> =
             ["h1".to_owned(), "h2".to_owned()].into_iter().collect();
         let outcomes = g
-            .reboot_selected("systemctl reboot", "", &all)
+            .reboot_selected("systemctl reboot", "", &all, &BTreeSet::new())
             .await
             .outcomes;
 
@@ -3073,7 +3131,9 @@ mod tests {
             ["h1".to_owned(), "h2".to_owned(), "h3".to_owned()]
                 .into_iter()
                 .collect();
-        let report = g.reboot_selected("systemctl reboot", "", &all).await;
+        let report = g
+            .reboot_selected("systemctl reboot", "", &all, &BTreeSet::new())
+            .await;
         assert!(report.outcomes["h1"].is_ok());
         assert!(report.outcomes["h2"].is_err());
         assert!(report.outcomes["h3"].is_err());
@@ -3105,7 +3165,7 @@ mod tests {
 
         let only_h1: std::collections::BTreeSet<String> = ["h1".to_owned()].into_iter().collect();
         let outcomes = g
-            .reboot_selected("systemctl reboot", "", &only_h1)
+            .reboot_selected("systemctl reboot", "", &only_h1, &BTreeSet::new())
             .await
             .outcomes;
 
@@ -3133,7 +3193,7 @@ mod tests {
         );
 
         let all: std::collections::BTreeSet<String> = ["h1".to_owned()].into_iter().collect();
-        g.reboot_selected("systemctl reboot", "PI testing", &all)
+        g.reboot_selected("systemctl reboot", "PI testing", &all, &BTreeSet::new())
             .await;
 
         // The relock wrote a lock file: the host now reports locked.
@@ -3168,7 +3228,7 @@ mod tests {
 
         let all: std::collections::BTreeSet<String> = ["h1".to_owned()].into_iter().collect();
         let outcomes = g
-            .reboot_selected("systemctl reboot", "", &all)
+            .reboot_selected("systemctl reboot", "", &all, &BTreeSet::new())
             .await
             .outcomes;
         assert!(outcomes["h1"].is_ok());
@@ -3212,7 +3272,7 @@ mod tests {
 
         let all: std::collections::BTreeSet<String> = ["h1".to_owned()].into_iter().collect();
         let outcomes = g
-            .reboot_selected("systemctl reboot", "", &all)
+            .reboot_selected("systemctl reboot", "", &all, &BTreeSet::new())
             .await
             .outcomes;
         assert!(outcomes["h1"].is_ok());
@@ -3261,7 +3321,9 @@ mod tests {
         .expect("foreign claim");
 
         let all: std::collections::BTreeSet<String> = ["h1".to_owned()].into_iter().collect();
-        let report = g.reboot_selected("systemctl reboot", "", &all).await;
+        let report = g
+            .reboot_selected("systemctl reboot", "", &all, &BTreeSet::new())
+            .await;
         assert!(
             report.outcomes["h1"].is_ok(),
             "a lost hold warns, it does not fail the reboot"
@@ -3435,7 +3497,9 @@ mod tests {
         .expect("foreign claim");
 
         let all: std::collections::BTreeSet<String> = ["h1".to_owned()].into_iter().collect();
-        let report = g.reboot_selected("systemctl reboot", "", &all).await;
+        let report = g
+            .reboot_selected("systemctl reboot", "", &all, &BTreeSet::new())
+            .await;
         assert!(
             report.outcomes["h1"].is_ok(),
             "a lost pool claim warns, it does not fail the reboot"
@@ -3491,7 +3555,9 @@ mod tests {
             .expect("foreign claim");
 
         let all = BTreeSet::from(["h1".to_owned()]);
-        let report = g.reboot_selected("systemctl reboot", "", &all).await;
+        let report = g
+            .reboot_selected("systemctl reboot", "", &all, &BTreeSet::new())
+            .await;
         let since = crate::RemoteLock::from_lockfile(&foreign)
             .unwrap()
             .display_time();
@@ -3546,7 +3612,9 @@ mod tests {
         .expect("corrupt line");
 
         let all: std::collections::BTreeSet<String> = ["h1".to_owned()].into_iter().collect();
-        let report = g.reboot_selected("systemctl reboot", "", &all).await;
+        let report = g
+            .reboot_selected("systemctl reboot", "", &all, &BTreeSet::new())
+            .await;
         assert!(
             report.outcomes["h1"].is_ok(),
             "a corrupt line never fails the reboot"
@@ -3629,7 +3697,9 @@ mod tests {
         .expect("stale foreign claim");
 
         let all: std::collections::BTreeSet<String> = ["h1".to_owned()].into_iter().collect();
-        let report = g.reboot_selected("systemctl reboot", "", &all).await;
+        let report = g
+            .reboot_selected("systemctl reboot", "", &all, &BTreeSet::new())
+            .await;
         assert!(
             report.outcomes["h1"].is_ok(),
             "an unreadable claim never fails the reboot"
@@ -3781,7 +3851,9 @@ mod tests {
             .expect("wipe");
 
         let all: std::collections::BTreeSet<String> = ["h1".to_owned()].into_iter().collect();
-        let report = g.reboot_selected("systemctl reboot", "", &all).await;
+        let report = g
+            .reboot_selected("systemctl reboot", "", &all, &BTreeSet::new())
+            .await;
         assert!(report.outcomes["h1"].is_err(), "failed verify must surface");
         assert!(
             report.lost_holds.is_empty(),
@@ -3826,7 +3898,9 @@ mod tests {
             .expect("wipe");
 
         let all: std::collections::BTreeSet<String> = ["h1".to_owned()].into_iter().collect();
-        let report = g.reboot_selected("systemctl reboot", "", &all).await;
+        let report = g
+            .reboot_selected("systemctl reboot", "", &all, &BTreeSet::new())
+            .await;
         assert!(
             report.outcomes["h1"].is_err(),
             "a failed reconnect must surface"
@@ -3875,7 +3949,7 @@ mod tests {
 
         let all: std::collections::BTreeSet<String> = ["h1".to_owned()].into_iter().collect();
         let report = g
-            .reboot_selected("systemctl reboot", "PI testing", &all)
+            .reboot_selected("systemctl reboot", "PI testing", &all, &BTreeSet::new())
             .await;
         assert!(report.outcomes["h1"].is_ok());
 
@@ -3925,7 +3999,7 @@ mod tests {
 
         let all: std::collections::BTreeSet<String> = ["h1".to_owned()].into_iter().collect();
         let report = g
-            .reboot_selected("systemctl reboot", "PI testing", &all)
+            .reboot_selected("systemctl reboot", "PI testing", &all, &BTreeSet::new())
             .await;
         assert!(report.outcomes["h1"].is_ok());
 
@@ -3990,7 +4064,9 @@ mod tests {
         .expect("foreign claim");
 
         let all: std::collections::BTreeSet<String> = ["h1".to_owned()].into_iter().collect();
-        let report = g.reboot_selected("systemctl reboot", "", &all).await;
+        let report = g
+            .reboot_selected("systemctl reboot", "", &all, &BTreeSet::new())
+            .await;
         assert!(
             report.outcomes["h1"].is_ok(),
             "an unreadable hold never fails the reboot"
@@ -4072,7 +4148,9 @@ mod tests {
         .expect("corrupt line");
 
         let all: std::collections::BTreeSet<String> = ["h1".to_owned()].into_iter().collect();
-        let report = g.reboot_selected("systemctl reboot", "", &all).await;
+        let report = g
+            .reboot_selected("systemctl reboot", "", &all, &BTreeSet::new())
+            .await;
         assert!(
             report.outcomes["h1"].is_ok(),
             "a corrupt line never fails the reboot"
@@ -4128,7 +4206,7 @@ mod tests {
         // Must not panic; nothing to reboot, no per-host outcomes.
         let none: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         assert!(
-            g.reboot_selected("systemctl reboot", "relock", &none)
+            g.reboot_selected("systemctl reboot", "relock", &none, &BTreeSet::new())
                 .await
                 .outcomes
                 .is_empty()
@@ -4153,7 +4231,7 @@ mod tests {
         );
         let all: std::collections::BTreeSet<String> = ["h1".to_owned()].into_iter().collect();
         let outcomes = g
-            .reboot_selected("systemctl reboot", "", &all)
+            .reboot_selected("systemctl reboot", "", &all, &BTreeSet::new())
             .await
             .outcomes;
         assert_eq!(h1.reconnect_count(), 1);
@@ -4183,7 +4261,7 @@ mod tests {
         );
         let all: std::collections::BTreeSet<String> = ["h1".to_owned()].into_iter().collect();
         let outcomes = g
-            .reboot_selected("systemctl reboot", "", &all)
+            .reboot_selected("systemctl reboot", "", &all, &BTreeSet::new())
             .await
             .outcomes;
         assert_eq!(h1.reconnect_count(), 1);
@@ -4213,7 +4291,7 @@ mod tests {
         );
         let all: std::collections::BTreeSet<String> = ["h1".to_owned()].into_iter().collect();
         let outcomes = g
-            .reboot_selected("systemctl reboot", "", &all)
+            .reboot_selected("systemctl reboot", "", &all, &BTreeSet::new())
             .await
             .outcomes;
         assert_eq!(h1.reconnect_count(), 1);
@@ -4315,7 +4393,9 @@ mod tests {
         );
         let all: BTreeSet<String> = ["h1".to_owned()].into();
 
-        let report = g.reboot_selected("systemctl reboot", "", &all).await;
+        let report = g
+            .reboot_selected("systemctl reboot", "", &all, &BTreeSet::new())
+            .await;
 
         assert!(
             matches!(
@@ -4375,7 +4455,7 @@ mod tests {
 
         let only_h1: std::collections::BTreeSet<String> = ["h1".to_owned()].into_iter().collect();
         let outcomes = g
-            .reboot_selected("systemctl reboot", "", &only_h1)
+            .reboot_selected("systemctl reboot", "", &only_h1, &BTreeSet::new())
             .await
             .outcomes;
         assert!(
@@ -4632,7 +4712,7 @@ mod tests {
     }
 
     async fn reboot_named(g: &mut HostsGroup, names: &[&str]) -> RebootReport {
-        g.reboot_selected("systemctl reboot", "", &hosts(names))
+        g.reboot_selected("systemctl reboot", "", &hosts(names), &BTreeSet::new())
             .await
     }
 
@@ -4651,7 +4731,12 @@ mod tests {
         let mut g = HostsGroup::new(vec![target], false);
 
         let report = g
-            .reboot_selected("systemctl reboot", "PI testing", &hosts(&["h1"]))
+            .reboot_selected(
+                "systemctl reboot",
+                "PI testing",
+                &hosts(&["h1"]),
+                &BTreeSet::new(),
+            )
             .await;
 
         assert!(report.outcomes["h1"].is_ok());
@@ -4686,7 +4771,12 @@ mod tests {
             let mut g = HostsGroup::new(vec![holding(&m1, "h1", None, None).await], false);
 
             let report = g
-                .reboot_selected("systemctl reboot", "PI testing", &hosts(&["h1"]))
+                .reboot_selected(
+                    "systemctl reboot",
+                    "PI testing",
+                    &hosts(&["h1"]),
+                    &BTreeSet::new(),
+                )
                 .await;
 
             assert_eq!(report.lost_holds.len(), 1);
@@ -4998,7 +5088,12 @@ mod tests {
             let mut g = left_unread(&m1, TARGET_LOCK_PATH, OP_HOLD).await;
 
             let report = g
-                .reboot_selected("systemctl reboot", relock, &hosts(&["h1"]))
+                .reboot_selected(
+                    "systemctl reboot",
+                    relock,
+                    &hosts(&["h1"]),
+                    &BTreeSet::new(),
+                )
                 .await;
 
             assert!(report.outcomes["h1"].is_err());
@@ -5015,7 +5110,12 @@ mod tests {
             let mut g = left_unread(&m1, TARGET_LOCK_PATH, OP_HOLD).await;
 
             let report = g
-                .reboot_selected("systemctl reboot", relock, &hosts(&["h1"]))
+                .reboot_selected(
+                    "systemctl reboot",
+                    relock,
+                    &hosts(&["h1"]),
+                    &BTreeSet::new(),
+                )
                 .await;
 
             let lines = described(&report);
@@ -5051,7 +5151,12 @@ mod tests {
             let mut g = leaving(&m1, creating, TARGET_LOCK_PATH, OP_HOLD).await;
 
             let report = g
-                .reboot_selected("systemctl reboot", "PI testing", &hosts(&["h1"]))
+                .reboot_selected(
+                    "systemctl reboot",
+                    "PI testing",
+                    &hosts(&["h1"]),
+                    &BTreeSet::new(),
+                )
                 .await;
 
             let lines = described(&report);
@@ -5080,7 +5185,12 @@ mod tests {
                 let mut g = left_unread(&m1, path, comment).await;
 
                 let report = g
-                    .reboot_selected("systemctl reboot", relock, &hosts(&["h1"]))
+                    .reboot_selected(
+                        "systemctl reboot",
+                        relock,
+                        &hosts(&["h1"]),
+                        &BTreeSet::new(),
+                    )
                     .await;
 
                 assert!(report.outcomes["h1"].is_err());
@@ -5191,7 +5301,12 @@ mod tests {
         let mut g = HostsGroup::new(vec![holding(&m1, "h1", None, None).await], false);
 
         let report = g
-            .reboot_selected("systemctl reboot", "PI testing", &hosts(&["h1"]))
+            .reboot_selected(
+                "systemctl reboot",
+                "PI testing",
+                &hosts(&["h1"]),
+                &BTreeSet::new(),
+            )
             .await;
 
         assert!(report.outcomes["h1"].is_ok());
@@ -6083,7 +6198,12 @@ mod tests {
         let (before2, before3) = (seen(&m2), seen(&m3));
 
         let report = g
-            .reboot_selected("systemctl reboot", "PI testing", &hosts(&["h1", "h4"]))
+            .reboot_selected(
+                "systemctl reboot",
+                "PI testing",
+                &hosts(&["h1", "h4"]),
+                &BTreeSet::new(),
+            )
             .await;
 
         assert_eq!(
