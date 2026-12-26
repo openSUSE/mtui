@@ -504,16 +504,17 @@ command starts with a clean slate.
 
 A second Ctrl-C **force-quits** (exit status 130). This is the escape hatch for a
 host that has stopped responding, and it comes at a cost: the running command is
-abandoned where it stands, so the operation locks it holds are left behind. Your
-command history is still saved. mtui warns when this happens; see the next entry
-for the cleanup.
+abandoned where it stands and the teardown is skipped, so the operation locks it
+holds and the pool claims of the loaded updates are left behind. Your command
+history is still saved. mtui reports this as an error; `unlock -t <host> --force`
+and `unlock -t <host> --pool` release them once the host is attached
+(`add_host -t <host>` with no update loaded).
 
 Ctrl-C during the **teardown** behaves the same way but cancels nothing: the
 teardown is what releases the pool claims and closes the hosts, so it always runs
 to completion. A press there warns that it is in progress, and a second one
-force-quits — leaving both the operation locks and the pool claims
-(`unlock -t <host> --force` and `unlock -t <host> --pool` release them once the
-host is attached: `add_host -t <host>` with no update loaded).
+force-quits, leaving the operation locks and pool claims not yet released, with
+the same error and cleanup.
 This holds however you asked to leave: Ctrl-D and a typed `quit`/`exit` dispatch
 the same teardown and get the same protection.
 
@@ -557,8 +558,8 @@ claims and locks left on the host need `unlock --pool -t <host>` and
 without attaching the host. A session that ends normally — `quit`, Ctrl-D,
 `SIGHUP` or `SIGTERM` in the REPL, or any end of an `mtui-mcp` session — removes
 its own locks, commented or not, so a lock that outlives its session means that
-session crashed or was killed (`SIGKILL`, a container stop) before its teardown
-reached the host.
+session crashed, was force-quit or was killed (`SIGKILL`, a container stop)
+before its teardown reached the host.
 
 Reconnect to the host and run `unlock -f -t <host>` (force) to remove a lock left
 by another user or session. Without `-t` it removes the locks of every enabled

@@ -1647,6 +1647,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- A second Ctrl-C while a command runs now says that pool claims, not only
+  operation locks, may remain on the update's hosts, and how to release them
+  (`unlock -t <host> --pool`). Such an exit skips the teardown that releases
+  the claims of the loaded updates. The notice of the first Ctrl-C names them
+  too (#1336).
 - The warning about an operation lock or pool claim left on a host by
   `remove_host`, `unload`, `quit` or a reload now names the host in the command
   that removes it, `unlock -t <host> -f` (`unlock -t <host> -p -f`), and says

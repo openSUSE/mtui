@@ -236,7 +236,8 @@ next actionable task before working on a subsystem.
   the seam's second producer: a Ctrl-C *during* a command (the terminal is
   cooked then, so it is a real SIGINT rather than reedline's key event) is
   forwarded onto the session token instead of killing the process, and a second
-  press force-exits 130 with a warning about the locks that may be left behind.
+  press force-exits 130 without the teardown, with an error naming the pool
+  claims and operation locks that may be left behind.
   It installs a **fresh token per dispatched line, unconditionally** — the token
   is one-shot, so a cancelled one left in place would kill every later dispatch
   at the pre-flight check, `quit`'s teardown included, stranding exactly the
