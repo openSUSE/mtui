@@ -530,10 +530,18 @@ client sees it too):
   with why — `link down` (the release was skipped), `release failed`, or
   `teardown abandoned` (the close ran out of time) — and how it goes away: a
   reboot clears it, otherwise it stays until it is older than
-  `[lock] stale_age` (`pool_stale_age`) or someone runs `unlock -f`
-  (`unlock -f -p`). A lock or claim that now belongs to another owner (this
-  session's hold lapsed, e.g. it was reaped as stale and taken) is named as
-  such: the close did not release it, and there is no `unlock -f` advice;
+  `[lock] stale_age` (`pool_stale_age`) or someone runs `unlock -t <host> -f`
+  (`unlock -t <host> -p -f`). `unlock` reaches attached hosts only, so attach
+  the host first, with no update loaded (`add_host -t <host>`): a claim left
+  there refuses it while another update is loaded. With the same update loaded
+  the attach takes the claim over, and in the same mtui a Product Increment's
+  testing lock too, so that `remove_host` or `unload` releases it as usual. A
+  reload that attaches the host again does the same. What it took over is
+  then this session's, so do not run the `unlock` for it; after a reload,
+  check with `list_hosts` first whether it is attached again. A lock or claim
+  that now belongs to another owner (this session's hold lapsed, e.g. it was
+  reaped as stale and taken) is named as such: the close did not release it, and
+  there is no `unlock -f` advice;
 - the test update repositories this session added, from the host's record
   of them, which has four states:
   - *not added* or *removed*: nothing is said;
