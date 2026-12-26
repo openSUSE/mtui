@@ -1113,7 +1113,7 @@ pub fn unlock_failure_message(op: &str, unlock_failures: &[(String, String)]) ->
         .collect();
     format!(
         "the {op} operation lock did not release on {} (check with `list_locks` and retry \
-         `unlock` once the host is reachable)",
+         `unlock -t <host>` once the host is reachable)",
         detail.join("; ")
     )
 }
@@ -10808,7 +10808,7 @@ pub(crate) mod tests {
         );
         assert!(
             unlock_line.contains("`list_locks`")
-                && unlock_line.contains("retry `unlock` once the host is reachable"),
+                && unlock_line.contains("retry `unlock -t <host>` once the host is reachable"),
             "the WARN must steer at list_locks + retry, not --force: {unlock_line}"
         );
         assert!(
@@ -10821,8 +10821,8 @@ pub(crate) mod tests {
     fn stranded(op: &str, host: &str) -> String {
         format!(
             "the {op} operation lock did not release on {host}: sftp error on {host}: scripted \
-             sftp_remove failure (check with `list_locks` and retry `unlock` once the host is \
-             reachable)"
+             sftp_remove failure (check with `list_locks` and retry `unlock -t <host>` once the \
+             host is reachable)"
         )
     }
 
@@ -17134,7 +17134,7 @@ pub(crate) mod tests {
         assert_eq!(
             msg,
             "the install operation lock did not release on h1: boom; h2: bang \
-             (check with `list_locks` and retry `unlock` once the host is reachable)"
+             (check with `list_locks` and retry `unlock -t <host>` once the host is reachable)"
         );
         assert!(!msg.contains("succeeded"));
         assert!(
@@ -19987,7 +19987,7 @@ pub(crate) mod tests {
                 "prepare failed on h1, h2 (h1: operation lock not taken: held by alice since \
                  Tuesday, 14.11.2023 22:13 UTC; the prepare operation lock did not release on \
                  h3: sftp error on h3: scripted sftp_remove failure (check with `list_locks` and \
-                 retry `unlock` once the host is reachable); {H2_REFUSED})"
+                 retry `unlock -t <host>` once the host is reachable); {H2_REFUSED})"
             )
         );
     }

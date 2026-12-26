@@ -1643,8 +1643,10 @@ and nothing is written there.
   not the tool's success/failure status, is the signal to check. Each host
   whose operation lock did not release afterwards is named on a line of its own
   below it: ``the run operation lock did not release on h2: <reason> (check
-  with `list_locks` and retry `unlock` once the host is reachable)``. That does
-  not fail `run` either. `set_repo` prints the same line below its per-host
+  with `list_locks` and retry `unlock -t <host>` once the host is reachable)``.
+  Without `-t`, `unlock` acts on every enabled host of the template and also
+  removes the reservations and testing locks this session took there. A lock left
+  behind does not fail `run` either. `set_repo` prints the same line below its per-host
   lines, and `update`, `prepare`, `downgrade`, `install` and `uninstall` report
   it as a degradation, on success, failure and cancel. When `run` gives up
   because another host could not be locked, the same line follows the `skipped`
