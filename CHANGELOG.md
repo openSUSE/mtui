@@ -1652,6 +1652,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   to retry `unlock -t <host>`, for each host named. It was to retry `unlock`,
   which acts on every enabled host of the template and so also removed the
   reservations and testing locks this session held on the others (#1322).
+- The warning about an operation lock or pool claim left on a host by
+  `remove_host`, `unload`, `quit` or a reload now names the host in the command
+  that removes it, `unlock -t <host> -f` (`unlock -t <host> -p -f`), and says
+  that the host has to be attached first, by `add_host -t <host>` with no update
+  loaded. The errors of a forced exit (a second Ctrl-C) now do the same, with
+  `<host>` to fill in.
+  Without `-t`, `unlock -f` removes the operation locks, and `unlock -f -p` the
+  pool claims, of every enabled host of the template, those of other testers
+  too (#1332).
 - Advice to remove one host's lock by force now names the host, as in
   `unlock -t <host> --force` (`unlock -t <host> --pool --force` for a pool
   claim). Without `-t` the command removes the operation locks, or the pool

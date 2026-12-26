@@ -156,7 +156,8 @@ mod tests {
 
     const LOCK_LEFT_LINK_DOWN: &str = "warning: h1: operation lock not released (link down); \
         unless the host reboots, it stays until it is older than [lock] stale_age or someone \
-        runs `unlock -f`";
+        runs `unlock -t h1 -f` once the host is attached (`add_host -t h1` with \
+        no update loaded)";
 
     /// A target over `conn` that took the operation lock.
     async fn locked(host: &str, conn: MockConnection) -> Target {
@@ -224,7 +225,8 @@ mod tests {
             out.contains(
                 "warning: h1: operation lock not released (release failed); unless the host \
                  reboots, it stays until it is older than [lock] stale_age or someone runs \
-                 `unlock -f`"
+                 `unlock -t h1 -f` once the host is attached (`add_host -t h1` with \
+                 no update loaded)"
             ),
             "{out}"
         );
@@ -232,10 +234,160 @@ mod tests {
             out.contains(
                 "warning: h1: pool claim not released (release failed); unless the host \
                  reboots, it stays until it is older than [lock] pool_stale_age or someone runs \
-                 `unlock -f -p`"
+                 `unlock -t h1 -p -f` once the host is attached (`add_host -t h1` with \
+                 no update loaded)"
             ),
             "{out}"
         );
+    }
+
+    /// The host is named as `-t` takes it, port included.
+    const NAME: &str = "h1:2222";
+    const RRID: &str = "SUSE:Maintenance:1:1";
+
+    /// The removal of `NAME`, whose release fails, from a session on `RRID`:
+    /// the host's connection for a later attach, and the warning.
+    async fn left_on_removal(path: &str) -> (MockConnection, String) {
+        let h1 = testkit::product_host("h1", "SLES", "15", "6", false);
+        let mut left = target_with(NAME, h1.clone().failing_sftp_remove());
+        left.set_rrid(RRID);
+        if path == mtui_hosts::POOL_LOCK_PATH {
+            assert!(left.pool_claim(&format!("mtui pool {RRID}")).await.unwrap());
+        } else {
+            left.lock("").await.unwrap();
+        }
+        let (mut session, buf) = session_with_targets(RRID, vec![left]);
+        remove_all(&mut session).await;
+        assert!(
+            h1.file_contents(path).is_some(),
+            "fixture must leave {path}"
+        );
+        let out = buf.contents();
+        let warning = out.lines().find(|l| l.contains("not released"));
+        (h1, warning.expect("a warning").to_owned())
+    }
+
+    /// A session on `rrid` that attaches `NAME` over `h1`.
+    fn session_reaching(rrid: Option<&str>, h1: &MockConnection) -> Session {
+        let mut session = match rrid {
+            Some(rrid) => {
+                let (mut session, _) = session_with_targets(rrid, Vec::new());
+                let base = session.metadata_mut().base_mut();
+                base.arbiter = Some(Box::leak(Box::new(mtui_hosts::HostArbiter::new())));
+                base.owner = Some(("reg".to_owned(), rrid.to_owned()));
+                session
+            }
+            None => testkit::empty_session().0,
+        };
+        session.config.refhosts_resolvers = "path".to_owned();
+        session.config.refhosts_path = "/nonexistent/refhosts.yml".into();
+        session.inject_mock_connection(NAME, h1.clone());
+        session
+    }
+
+    /// Runs `command` as a user would type it.
+    async fn typed(session: &mut Session, command: &str) -> Result<(), String> {
+        let registry = crate::register_all();
+        match crate::dispatch_line(&registry, session, command).await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_advice_over_a_left_lock_works_as_written_and_spares_another_host() {
+        use mtui_hosts::{POOL_LOCK_PATH, TARGET_LOCK_PATH};
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let theirs = format!("{now}:alice:4242:mtui pool SUSE:Maintenance:9:9").into_bytes();
+        for (path, on_forced_exit) in [(TARGET_LOCK_PATH, "--force"), (POOL_LOCK_PATH, "--pool")] {
+            for (is_repl, as_warned) in [(true, true), (false, true), (true, false)] {
+                let (h1, warning) = left_on_removal(path).await;
+                assert!(warning.contains("with no update loaded"), "{warning}");
+                let command = |name: &str| {
+                    warning
+                        .split('`')
+                        .find(|c| c.starts_with(name))
+                        .unwrap_or_else(|| panic!("no {name} in {warning}"))
+                        .to_owned()
+                };
+                let unlock = if as_warned {
+                    command("unlock")
+                } else {
+                    format!("unlock -t {NAME} {on_forced_exit}")
+                };
+                let mut session = session_reaching(None, &h1);
+                session.is_repl = is_repl;
+                let h2 = MockConnection::new("h2").with_file(path, theirs.clone());
+                session.targets_mut().add(target_with("h2", h2.clone()));
+
+                let detached = typed(&mut session, &unlock).await.unwrap_err();
+                assert!(detached.contains("not connected"), "{detached}");
+                typed(&mut session, &command("add_host")).await.unwrap();
+                assert!(
+                    h1.file_contents(path).is_some(),
+                    "the attach alone does not clear {path}"
+                );
+                typed(&mut session, &unlock).await.unwrap();
+
+                assert_eq!(h1.file_contents(path), None, "`{unlock}`");
+                assert_eq!(
+                    h2.file_contents(path).as_ref(),
+                    Some(&theirs),
+                    "`{unlock}` removed another tester's {path} on h2"
+                );
+            }
+        }
+    }
+
+    /// Why the advice says "with no update loaded".
+    #[tokio::test]
+    async fn an_attach_with_the_same_update_makes_the_left_lock_a_live_one() {
+        use mtui_hosts::{POOL_LOCK_PATH, TARGET_LOCK_PATH};
+
+        for (path, flags) in [(TARGET_LOCK_PATH, "-f"), (POOL_LOCK_PATH, "-p -f")] {
+            for forced in [false, true] {
+                let (h1, _) = left_on_removal(path).await;
+                let mut session = session_reaching(Some(RRID), &h1);
+                if path == TARGET_LOCK_PATH {
+                    // As a Product Increment sets it.
+                    session.metadata_mut().base_mut().lock_comment = format!("testing of {RRID}");
+                }
+                typed(&mut session, &format!("add_host -t {NAME}"))
+                    .await
+                    .unwrap();
+                let held = |s: &Session| {
+                    let left = s.targets().leftovers().remove(NAME).unwrap_or_default();
+                    match path {
+                        TARGET_LOCK_PATH => left.operation_lock.is_some(),
+                        _ => left.pool_claim.is_some(),
+                    }
+                };
+                assert!(held(&session), "the attach takes {path} over");
+                if forced {
+                    typed(&mut session, &format!("unlock -t {NAME} {flags}"))
+                        .await
+                        .unwrap();
+                    assert!(!held(&session), "still attached, without {path}");
+                } else {
+                    remove_all(&mut session).await;
+                }
+                assert_eq!(h1.file_contents(path), None, "{path}, forced: {forced}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_left_claim_refuses_the_host_under_another_update() {
+        let (h1, _) = left_on_removal(mtui_hosts::POOL_LOCK_PATH).await;
+        let mut session = session_reaching(Some("SUSE:Maintenance:2:1"), &h1);
+        let refused = typed(&mut session, &format!("add_host -t {NAME}"))
+            .await
+            .unwrap_err();
+        assert!(refused.contains(RRID), "{refused}");
     }
 
     /// The release wedges past the budget, so the close never finishes it.
@@ -251,7 +403,8 @@ mod tests {
             out.contains(
                 "warning: h1: operation lock not released (teardown abandoned); unless the \
                  host reboots, it stays until it is older than [lock] stale_age or someone runs \
-                 `unlock -f`"
+                 `unlock -t h1 -f` once the host is attached (`add_host -t h1` with \
+                 no update loaded)"
             ),
             "{out}"
         );

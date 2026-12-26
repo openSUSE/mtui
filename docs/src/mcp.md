@@ -173,10 +173,11 @@ and each template with uncommitted document edits: where the saved copy is, or
 that they were never saved and are lost. Nothing runs
 on `SIGKILL` or a crash: those holds stay until a later session reaps them
 past `[lock] stale_age` / `pool_stale_age` (one day by default) or someone runs
-`unlock -f` / `unlock -p -f`, or the hold's lease expires (`[lock] lease_age`,
-15 minutes by default) and a later session of the same user reaps it. A live
-lease is never reaped by a release that reads leases; older releases still reap
-by timestamp past `stale_age`.
+`unlock -t <host> -f` / `unlock -t <host> -p -f` on the attached host
+(`add_host -t <host>` with no update loaded), or the hold's lease
+expires (`[lock] lease_age`, 15 minutes by default) and a later session of the
+same user reaps it. A live lease is never reaped by a release that reads leases; older
+releases still reap by timestamp past `stale_age`.
 `list_refhosts --free` names the holder, start time, comment and lease of every
 lock it finds, without attaching or reaping: each holder object gains `lease`
 (`"live"`, `"expired"`, `"unknown"`, or `null` for an unleased line),
