@@ -1821,15 +1821,24 @@ and nothing is written there.
   `update` ran the patch and where a `downgrade`, the update's rollback
   included, succeeded (a patch that timed out, lost the host or found nothing
   to patch, and a failed downgrade, move no host to another build, though a
-  patch that failed its check still counts as run until the rollback), so an
-  entry before the host's first update
+  patch that failed its check still counts as run until the rollback). A
+  transactional host changes build only with the reboot into the new snapshot
+  (one whose boot id could not be read counts as taken). If it did not reboot,
+  it stays on the build it was on, but the new snapshot may still be staged:
+  after the next reboot by the `reboot` command, `prepare`, `install` or
+  `uninstall` its build is unknown, unless the patch never ran because its probe
+  failed, or mtui made the booted snapshot the default again. A reboot mtui does
+  not see as one, such as a `run` of `systemctl reboot`, changes no build. If it
+  did not come back, or the command was aborted during the reboot, its build is
+  unknown at once. An unknown build stays so until an `update` or `downgrade` of
+  the host completes. So an entry before the host's first update
   (or on a host this session never updated) ran on the released build, one
   after it on the update, and one after a downgrade on the rolled-back build,
   until a later update. It warns on an issue with status `FIXED` whose
   comment quotes blocks none of which ran on the update, or all of which did,
   so no released and update pair is quoted. An issue quoting a block that was
-  not compared or did not match its entry, or any block on the `server`
-  copy, is not judged: its build is unknown.
+  not compared or did not match its entry, that ran on an unknown build, or
+  any block on the `server` copy, is not judged.
   `leftover-mark-after-prepare` (a warning) judges each
   compared block that matches its entry and whose entry holds a
   `host_baseline_check.sh --leftover` run (a stdout line starting
