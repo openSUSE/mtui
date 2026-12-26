@@ -1003,6 +1003,21 @@ impl HostsGroup {
         .await;
     }
 
+    /// Releases only unmarked operation locks this group holds on the named hosts.
+    ///
+    /// A reboot takes a temporary unmarked lock but must leave comment-marked holds
+    /// (such as a PI assignment) intact after reapplying them on reconnect. Restricting
+    /// the cleanup to `names` also leaves unrelated hosts in the group untouched.
+    pub async fn unlock_held_selected(
+        &mut self,
+        names: &BTreeSet<String>,
+    ) -> BTreeMap<String, LockOutcome> {
+        self.unlock_collecting(|t| {
+            names.contains(t.hostname()) && t.holds_unmarked_operation_lock()
+        })
+        .await
+    }
+
     /// Releases the named hosts' operation lock **only where this group's own
     /// [`Target`] object took it** ([`Target::holds_operation_lock`]),
     /// best-effort, otherwise identical to [`unlock`](Self::unlock).

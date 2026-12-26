@@ -2830,6 +2830,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   **MCP schema note:** the description of `update`'s
   `allow_removal` changes; no property is added or removed.
 
+### Fixed
+
+- `reboot` now takes the operation lock on every selected host before it
+  reboots any of them. If another tester holds one selected host, the entire
+  reboot is refused and the lock owner is named; locks acquired on other
+  selected hosts are released. After reboot, its temporary locks are released
+  while comment-marked reservations stay held.
+
 ### Security
 
 - `serde_json` is updated to 1.0.157, fixing `RUSTSEC-2026-0649` and
