@@ -512,14 +512,16 @@ Ctrl-C during the **teardown** behaves the same way but cancels nothing: the
 teardown is what releases the pool claims and closes the hosts, so it always runs
 to completion. A press there warns that it is in progress, and a second one
 force-quits — leaving both the operation locks and the pool claims
-(`unlock --force` and `unlock --pool`). This holds however you asked to leave:
-Ctrl-D and a typed `quit`/`exit` dispatch the same teardown and get the same
-protection.
+(`unlock -t <host> --force` and `unlock -t <host> --pool` release them once the
+host is attached: `add_host -t <host>` with no update loaded).
+This holds however you asked to leave: Ctrl-D and a typed `quit`/`exit` dispatch
+the same teardown and get the same protection.
 
 Two carve-outs. Ctrl-C during the **initial load** at startup (`-a`/`-k`/`--sut`,
 before the first prompt appears) still exits immediately, without teardown. Any
 locks or pool claims that partial load had already taken need
-`unlock --force`/`unlock --pool`, as after any crash.
+`unlock -t <host> --force`/`unlock -t <host> --pool` on the host, attached with
+no update loaded, as after any crash.
 
 And in a **non-interactive (piped) session** — mtui reading commands from a pipe
 rather than a terminal — there is no line editor holding the keyboard, so a
@@ -547,7 +549,8 @@ releasing its pool claim and closing it each give up after 45 seconds, and mtui
 names the host. The close retries the hung release, so each loaded template
 can take up to 90 seconds, and templates are torn down one after another. The
 claims and locks left on the host need `unlock --pool -t <host>` and
-`unlock --force -t <host>` once it answers again.
+`unlock --force -t <host>` once it answers again and is attached
+(`add_host -t <host>` with no update loaded).
 
 ## How do I remove a dangling lock left by a crashed session?
 
@@ -558,12 +561,13 @@ its own locks, commented or not, so a lock that outlives its session means that
 session crashed or was killed (`SIGKILL`, a container stop) before its teardown
 reached the host.
 
-Reconnect to the host and run `unlock -f -t <host>` (force) to remove a lock left
-by another user or session. Without `-t` it removes the locks of every enabled
+Attach the host with no update loaded (`add_host -t <host>`) and run
+`unlock -t <host> -f` (force) to remove a lock left by another user or session.
+Without `-t` it removes the locks of every enabled
 host, those other testers still use included. mtui also reaps locks older than
 `[lock] stale_age` automatically on connect (see
-[Configuration](configuration.md)); `unlock -p` removes a pool-claim lock instead
-of the operation lock.
+[Configuration](configuration.md)); `unlock -t <host> -p -f` removes a pool claim
+instead of the operation lock.
 
 ## Which update should I pick up next?
 

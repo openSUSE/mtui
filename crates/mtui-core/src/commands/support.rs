@@ -1472,20 +1472,10 @@ pub fn leftover_notices(
         }
         let host = clean(host);
         let holds = [
-            (
-                left.operation_lock,
-                "operation lock",
-                "stale_age",
-                "unlock -f",
-            ),
-            (
-                left.pool_claim,
-                "pool claim",
-                "pool_stale_age",
-                "unlock -f -p",
-            ),
+            (left.operation_lock, "operation lock", "stale_age", "-f"),
+            (left.pool_claim, "pool claim", "pool_stale_age", "-p -f"),
         ];
-        for (why, what, age, unlock) in holds {
+        for (why, what, age, flags) in holds {
             let why = match why {
                 None => continue,
                 Some(CloseRelease::TakenOver) => {
@@ -1501,7 +1491,9 @@ pub fn leftover_notices(
             };
             lines.push(format!(
                 "warning: {host}: {what} not released ({why}); unless the host reboots, it \
-                 stays until it is older than [lock] {age} or someone runs `{unlock}`"
+                 stays until it is older than [lock] {age} or someone runs \
+                 `unlock -t {host} {flags}` once the host is attached (`add_host -t \
+                 {host}` with no update loaded)"
             ));
         }
         if left.test_repos.is_left() {
@@ -1892,7 +1884,8 @@ mod tests {
             [
                 "warning: h1: operation lock not released (teardown abandoned); unless the host \
               reboots, it stays until it is older than [lock] stale_age or someone runs \
-              `unlock -f`"
+              `unlock -t h1 -f` once the host is attached (`add_host -t h1` with \
+              no update loaded)"
             ]
         );
         let one = std::collections::BTreeMap::from([(
