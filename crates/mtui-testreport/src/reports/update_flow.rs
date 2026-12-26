@@ -1671,12 +1671,19 @@ async fn prepare_body(
         if !cmd.is_empty() {
             starts = targets.log_ends(cmd.keys());
             sent = epoch_secs();
-            // A forced abort drops this future at the await while zypper may go on.
             // `--installed` narrows each list to what the host already had.
-            if !installed_only {
-                earlier = note_prepare_sent(targets, cmd.keys(), &lists);
+            if installed_only {
+                targets.run(Command::PerHost(cmd.clone())).await;
+            } else {
+                earlier = prepared_on(targets, cmd.keys());
+                targets
+                    .run_recorded(cmd.clone(), |t| {
+                        if let Some(list) = lists.get(t.hostname()) {
+                            t.note_prepared(list);
+                        }
+                    })
+                    .await;
             }
-            targets.run(Command::PerHost(cmd.clone())).await;
         }
         note_dispatch(targets, &cmd, &mut dispatched, &mut inert);
         note_check(
@@ -1914,22 +1921,15 @@ fn note_skipped_repos<'a>(
     }
 }
 
-/// Records each of `hosts`' packages in `lists` as prepared, before the install
-/// is sent. Returns the prepared packages each host held before, to put back
-/// where nothing was installed.
-fn note_prepare_sent<'a>(
-    targets: &mut HostsGroup,
+/// The packages recorded as prepared on each of `hosts`, to put back where a
+/// prepare installed nothing.
+fn prepared_on<'a>(
+    targets: &HostsGroup,
     hosts: impl Iterator<Item = &'a String>,
-    lists: &BTreeMap<String, Vec<String>>,
 ) -> BTreeMap<String, Vec<String>> {
-    let mut earlier = BTreeMap::new();
-    for host in hosts {
-        if let (Some(list), Some(t)) = (lists.get(host), targets.get_mut(host)) {
-            earlier.insert(host.clone(), t.leftovers().prepared);
-            t.note_prepared(list);
-        }
-    }
-    earlier
+    hosts
+        .filter_map(|h| Some((h.clone(), targets.get(h)?.leftovers().prepared)))
+        .collect()
 }
 
 /// [`may_have_installed`] on the prepare that is `target`'s last command.
@@ -3838,9 +3838,12 @@ async fn update_run_phase(
     let dispatched: BTreeSet<String> = commands.keys().cloned().collect();
     let starts = targets.log_ends(&dispatched);
     let sent = epoch_secs();
-    // A forced abort drops this future at the await while the patch may finish.
-    let earlier = note_patch_sent(targets, &dispatched, id, packages);
-    targets.run(Command::PerHost(commands)).await;
+    let earlier = applied_on(targets, &dispatched);
+    targets
+        .run_recorded(commands, |t| {
+            t.note_update_applied(id, packages, mtui_hosts::Applied::Partly);
+        })
+        .await;
     note_inline_cleanup(targets, &dispatched);
 
     // Before the reboot: a host that never comes back cannot be written to
@@ -3964,31 +3967,23 @@ async fn update_run_phase(
     result
 }
 
-/// Records the patch as partly applied on each enabled host in `dispatched`,
-/// before it is sent. Returns those hosts, each with the record it held
-/// before, for [`note_applied`].
-fn note_patch_sent(
-    targets: &mut HostsGroup,
+/// The update recorded on each enabled host in `dispatched`, for
+/// [`note_applied`].
+fn applied_on(
+    targets: &HostsGroup,
     dispatched: &BTreeSet<String>,
-    id: Option<&str>,
-    packages: &[String],
 ) -> BTreeMap<String, Option<mtui_hosts::AppliedUpdate>> {
-    let mut earlier = BTreeMap::new();
-    for host in dispatched {
-        if is_enabled(targets, host)
-            && let Some(t) = targets.get_mut(host)
-        {
-            earlier.insert(host.clone(), t.leftovers().applied);
-            t.note_update_applied(id, packages, mtui_hosts::Applied::Partly);
-        }
-    }
-    earlier
+    dispatched
+        .iter()
+        .filter(|h| is_enabled(targets, h))
+        .filter_map(|h| Some((h.clone(), targets.get(h)?.leftovers().applied)))
+        .collect()
 }
 
-/// Settles the record [`note_patch_sent`] made on each host in `earlier`:
-/// confirmed where the patch passed its check, partly where it failed it, and
-/// back to the earlier record where the patch probe failed, so nothing was
-/// patched.
+/// Settles the partly applied record a sent patch left on each host in
+/// `earlier`: confirmed where the patch passed its check, kept where it failed
+/// it, and back to the earlier record where the patch probe failed, so nothing
+/// was patched.
 fn note_applied(
     targets: &mut HostsGroup,
     earlier: BTreeMap<String, Option<mtui_hosts::AppliedUpdate>>,

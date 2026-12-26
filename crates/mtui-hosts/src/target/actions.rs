@@ -213,7 +213,9 @@ pub(crate) async fn run_command(
                 .for_host(t.hostname())
                 .expect("host was filtered to be covered")
                 .to_owned();
-            boxed(async move { t.run(&cmd).await })
+            boxed(async move {
+                t.run(&cmd).await;
+            })
         },
     )
     .await;

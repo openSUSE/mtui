@@ -3081,6 +3081,15 @@ mod tests {
         drop(listener);
     }
 
+    #[tokio::test]
+    async fn a_run_whose_redial_fails_says_that_nothing_was_sent() {
+        let err = dead_port_connection(BASE)
+            .run("true")
+            .await
+            .expect_err("dead port fails");
+        assert!(matches!(err, HostError::ReconnectFailed { .. }), "{err:?}");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn poll_mode_reconnect_fails_after_the_budget_on_a_dead_port() {
         let mut conn =

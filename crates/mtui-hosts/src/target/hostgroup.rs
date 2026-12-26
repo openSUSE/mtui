@@ -641,6 +641,31 @@ impl HostsGroup {
         actions::run_command(&mut self.data, cmd, self.is_repl, self.max_parallel).await;
     }
 
+    /// Runs a per-host command map like [`run`](Self::run), with `note` recording on
+    /// each enabled host what its command may leave there.
+    ///
+    /// The record is made as the host's turn comes, so an abort leaves none on a host
+    /// still queued, and one on a host still being redialled. A host whose command was
+    /// never sent keeps the records it had.
+    pub async fn run_recorded(
+        &mut self,
+        commands: BTreeMap<String, String>,
+        note: impl Fn(&mut Target) + Sync,
+    ) {
+        let (commands, note) = (&commands, &note);
+        self.fanout(
+            "run",
+            |t| commands.contains_key(t.hostname()),
+            |t| {
+                let command = commands
+                    .get(t.hostname())
+                    .expect("host was filtered to be covered");
+                boxed(t.run_recorded(command, note))
+            },
+        )
+        .await;
+    }
+
     /// Drives `op` over every target `select` admits, in parallel, under a
     /// spinner labelled `desc`.
     async fn fanout<'t, S, F>(&'t mut self, desc: &str, select: S, op: F)
@@ -1924,22 +1949,13 @@ impl OperationGroup for HostsGroup {
         HostsGroup::update_lock(self, None).await
     }
 
-    fn note_install_sent(
-        &mut self,
-        hosts: &BTreeSet<String>,
-        packages: &[String],
-    ) -> BTreeMap<String, Vec<String>> {
-        let mut earlier = BTreeMap::new();
-        for target in self.data.values_mut().filter(|t| {
-            t.state() == mtui_types::enums::TargetState::Enabled && hosts.contains(t.hostname())
-        }) {
-            earlier.insert(target.hostname().to_owned(), target.leftovers().installed);
-            target.note_installed(packages);
-        }
-        earlier
-    }
-
-    fn settle_install(&mut self, earlier: BTreeMap<String, Vec<String>>) {
+    async fn run_install(&mut self, commands: HostCommandMap, packages: &[String]) {
+        let map: BTreeMap<String, String> = commands.into_iter().collect();
+        let earlier: Vec<(String, Vec<String>)> = map
+            .keys()
+            .filter_map(|h| Some((h.clone(), self.data.get(h)?.leftovers().installed)))
+            .collect();
+        self.run_recorded(map, |t| t.note_installed(packages)).await;
         for (host, installed) in earlier {
             let Some(target) = self.data.get_mut(&host) else {
                 continue;
