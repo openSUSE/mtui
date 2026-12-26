@@ -33,6 +33,8 @@ mod pairs_fixtures;
 mod pi_report;
 #[path = "products.rs"]
 mod products;
+#[path = "release_warnings.rs"]
+mod release_warnings;
 #[path = "repoparse.rs"]
 mod repoparse;
 #[path = "report_flows.rs"]

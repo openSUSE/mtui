@@ -113,12 +113,7 @@ impl Command for Quit {
                 session.display.println(&line);
             }
             // Best-effort, and a no-op with no pool claims and no unattached hosts.
-            for host in report.release_pool_claims(timeout).await {
-                let secs = timeout.as_secs();
-                tracing::warn!(
-                    "remote lock release on {host} did not succeed within {secs} seconds"
-                );
-            }
+            report.release_pool_claims(timeout).await;
 
             // Snapshotted before the close so a straggling group can still be
             // named per host.
@@ -370,8 +365,15 @@ mod tests {
             pool: false,
         });
 
+        log_capture::start();
         Quit.call(&mut session, &matches(&Quit, &[])).await.unwrap();
+        let logged: Vec<String> = log_capture::take()
+            .into_iter()
+            .filter_map(|c| c.message)
+            .filter(|m| m.starts_with("remote lock release"))
+            .collect();
 
+        assert_eq!(logged, ["remote lock release on h2 failed"]);
         assert!(
             buf.contents()
                 .contains("h2: operation lock not released (release failed)"),

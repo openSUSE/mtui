@@ -1566,6 +1566,11 @@ mod tests {
             logs.contains("h1: operation lock not released (release failed)"),
             "{logs}"
         );
+        let releases: Vec<&str> = logs
+            .lines()
+            .filter(|l| l.starts_with("remote lock release"))
+            .collect();
+        assert_eq!(releases, ["remote lock release on h1 failed"]);
 
         assert!(reg.close_handle(&session).await, "nothing is left to retry");
         assert!(reg.mint_handle_session().is_ok(), "the slot is free");
