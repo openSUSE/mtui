@@ -1189,7 +1189,7 @@ impl<C: Clock> TargetLock<C> {
             match judged.state {
                 LeaseState::Live => return Ok(false),
                 // Its keeper only lost the host for a while; the hold is still live here.
-                LeaseState::Expired if self.leased_here() => return Ok(false),
+                LeaseState::Expired if self.kept_here() => return Ok(false),
                 // A guessed lease length must never hasten a reap, so only a keeper's counts.
                 LeaseState::Expired if self.lease.is_some() && self.lock.user == self.i_am_user => {
                     tracing::warn!(
@@ -1262,7 +1262,7 @@ impl<C: Clock> TargetLock<C> {
         if self.invalid
             || self.lock.user != self.i_am_user
             || self.lock.lease_instance().is_none()
-            || self.leased_here()
+            || self.kept_here()
         {
             return Ok(None);
         }
@@ -1283,6 +1283,16 @@ impl<C: Clock> TargetLock<C> {
         self.lock
             .lease_instance()
             .is_some_and(|i| self.lease.as_ref().is_some_and(|k| k.instance() == i))
+    }
+
+    /// Whether the loaded line is leased or renewed by this process: an adopted
+    /// pool claim still names the instance that wrote it.
+    fn kept_here(&self) -> bool {
+        self.leased_here()
+            || self
+                .lease
+                .as_ref()
+                .is_some_and(|k| k.renews(self.connection.hostname(), &self.path, &self.lock))
     }
 
     /// The lockfile's modification time, `None` when unreported or the file
@@ -5671,6 +5681,94 @@ mod lease_tests {
         assert!(!lock.reap_if_stale().await.unwrap());
         assert_eq!(lock.reap_expired_mine().await.unwrap(), None);
         assert_eq!(contents(&handle, TARGET_LOCK_PATH).unwrap(), line);
+    }
+
+    /// A process holding the claim it adopted from `other1`, unrenewed past the
+    /// lease, with a second lock of `rrid` in the same process.
+    async fn lapsed_adopted_claim(
+        rrid: &str,
+    ) -> (
+        MockConnection,
+        String,
+        TargetLock<FakeClock>,
+        TargetLock<FakeClock>,
+    ) {
+        let line = format!("{NOW}:testuser:4242:mtui pool {RRID} [x] lease=other1");
+        let conn = host_with(POOL_LOCK_PATH, &line, NOW);
+        let mut adopter = pool(conn.clone(), RRID);
+        adopter.lock("ignored").await.unwrap();
+        let mut second = pool(conn.clone(), rrid);
+        second.set_lease(adopter.lease.clone());
+        conn.set_host_time(NOW + 901);
+        (conn, line, adopter, second)
+    }
+
+    #[tokio::test]
+    async fn an_expired_sweep_keeps_the_adopted_claim_this_process_renews() {
+        let (conn, line, adopter, mut sweep) = lapsed_adopted_claim("").await;
+
+        assert_eq!(sweep.reap_expired_mine().await.unwrap(), None);
+        assert_eq!(contents(&conn, POOL_LOCK_PATH).as_ref(), Some(&line));
+
+        drop(adopter);
+        let removed = sweep.reap_expired_mine().await.unwrap().unwrap();
+        assert_eq!(removed.to_lockfile(), line, "no longer held here");
+        assert!(conn.file_paths().is_empty(), "{:?}", conn.file_paths());
+    }
+
+    #[tokio::test]
+    async fn a_claim_on_another_rrid_keeps_the_adopted_claim_this_process_renews() {
+        let (conn, line, adopter, mut other) = lapsed_adopted_claim("SUSE:Maintenance:9:9").await;
+
+        assert!(!other.try_claim("mtui pool x").await.unwrap());
+        assert_eq!(contents(&conn, POOL_LOCK_PATH).as_ref(), Some(&line));
+
+        drop(adopter);
+        assert!(other.try_claim("mtui pool x").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_expired_claim_that_replaced_the_adopted_one_is_removed() {
+        let (conn, _, _adopter, mut sweep) = lapsed_adopted_claim("").await;
+        let theirs = "1:testuser:4242:mtui pool SUSE:Maintenance:9:9 [x] lease=dead01";
+        let conn = conn
+            .with_file(POOL_LOCK_PATH, theirs.as_bytes().to_vec())
+            .with_mtime(POOL_LOCK_PATH, NOW);
+
+        let removed = sweep.reap_expired_mine().await.unwrap().unwrap();
+        assert_eq!(removed.to_lockfile(), theirs);
+        assert!(conn.file_paths().is_empty(), "{:?}", conn.file_paths());
+    }
+
+    #[tokio::test]
+    async fn an_adopted_claim_spares_no_expired_claim_on_another_host() {
+        let (_, _, adopter, _) = lapsed_adopted_claim("").await;
+        let theirs = format!("1:testuser:4242:mtui pool {RRID} [x] lease=dead01");
+        let h2 = MockConnection::new("h2")
+            .with_host_time(NOW + 901)
+            .with_file(POOL_LOCK_PATH, theirs.into_bytes())
+            .with_mtime(POOL_LOCK_PATH, NOW);
+        let mut sweep = pool(h2.clone(), "");
+        sweep.set_lease(adopter.lease.clone());
+
+        assert!(sweep.reap_expired_mine().await.unwrap().is_some());
+        assert!(h2.file_paths().is_empty(), "{:?}", h2.file_paths());
+    }
+
+    #[tokio::test]
+    async fn an_adopted_claim_spares_no_expired_operation_lock_beside_it() {
+        let claim = format!("{NOW}:testuser:4242:mtui pool {RRID} [x] lease=other1");
+        let conn = host_with(POOL_LOCK_PATH, &claim, NOW)
+            .with_file(TARGET_LOCK_PATH, b"1:testuser:4242:lease=dead01".to_vec())
+            .with_mtime(TARGET_LOCK_PATH, NOW - 901);
+        let mut adopter = pool(conn.clone(), "");
+        adopter.lock("ignored").await.unwrap();
+        let mut sweep = op(conn.clone());
+        sweep.set_lease(adopter.lease.clone());
+
+        assert!(sweep.reap_expired_mine().await.unwrap().is_some());
+        assert_eq!(contents(&conn, TARGET_LOCK_PATH), None);
+        assert_eq!(contents(&conn, POOL_LOCK_PATH), Some(claim));
     }
 
     #[tokio::test]

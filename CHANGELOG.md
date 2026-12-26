@@ -538,8 +538,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   comment's last word, renewed every `[lock] lease_age / 5` seconds by a
   `touch` on the host (new key, default 900; `0` turns leasing off). A lease
   unrenewed for longer, by the host's clock, is expired: your user's expired
-  leases are reaped when met, while another user's is only reported, until
-  its timestamp passes `stale_age`. A live lease is never reaped by a
+  leases are reaped when met, but not one this process still renews, such as
+  a pool claim it took over (#1320), while another user's is only reported,
+  until its timestamp passes `stale_age`. A live lease is never reaped by a
   release that reads leases; older releases still reap by timestamp past
   `stale_age`. A reap runs under a `<lockfile>.reap` mutex file and removes
   the lock in place. A leased operation lock belongs to its process, not
