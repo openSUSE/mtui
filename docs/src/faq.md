@@ -504,22 +504,25 @@ command starts with a clean slate.
 
 A second Ctrl-C **force-quits** (exit status 130). This is the escape hatch for a
 host that has stopped responding, and it comes at a cost: the running command is
-abandoned where it stands, so the operation locks it holds are left behind. Your
-command history is still saved. mtui warns when this happens; see the next entry
-for the cleanup.
+abandoned where it stands and the teardown is skipped, so the operation locks it
+holds and the pool claims of the loaded updates are left behind. Your command
+history is still saved. mtui reports this as an error; `unlock -t <host> --force`
+and `unlock -t <host> --pool` release them once the host is attached
+(`add_host -t <host>` with no update loaded).
 
 Ctrl-C during the **teardown** behaves the same way but cancels nothing: the
 teardown is what releases the pool claims and closes the hosts, so it always runs
 to completion. A press there warns that it is in progress, and a second one
-force-quits — leaving both the operation locks and the pool claims
-(`unlock --force` and `unlock --pool`). This holds however you asked to leave:
-Ctrl-D and a typed `quit`/`exit` dispatch the same teardown and get the same
-protection.
+force-quits, leaving the operation locks and pool claims not yet released, with
+the same error and cleanup.
+This holds however you asked to leave: Ctrl-D and a typed `quit`/`exit` dispatch
+the same teardown and get the same protection.
 
 Two carve-outs. Ctrl-C during the **initial load** at startup (`-a`/`-k`/`--sut`,
 before the first prompt appears) still exits immediately, without teardown. Any
 locks or pool claims that partial load had already taken need
-`unlock --force`/`unlock --pool`, as after any crash.
+`unlock -t <host> --force`/`unlock -t <host> --pool` on the host, attached with
+no update loaded, as after any crash.
 
 And in a **non-interactive (piped) session** — mtui reading commands from a pipe
 rather than a terminal — there is no line editor holding the keyboard, so a
@@ -555,8 +558,8 @@ claims and locks left on the host need `unlock --pool -t <host>` and
 without attaching the host. A session that ends normally — `quit`, Ctrl-D,
 `SIGHUP` or `SIGTERM` in the REPL, or any end of an `mtui-mcp` session — removes
 its own locks, commented or not, so a lock that outlives its session means that
-session crashed or was killed (`SIGKILL`, a container stop) before its teardown
-reached the host.
+session crashed, was force-quit or was killed (`SIGKILL`, a container stop)
+before its teardown reached the host.
 
 Reconnect to the host and run `unlock -f -t <host>` (force) to remove a lock left
 by another user or session. Without `-t` it removes the locks of every enabled

@@ -13,10 +13,10 @@
 //! forwarded onto the session's cancellation seam (`spawn_interrupt_forwarder` →
 //! `step_interruptible`) instead of killing the process, which would skip every
 //! teardown and strand a dead-pid operation lock on each locked host. The first press
-//! cancels at the next checkpoint, the second force-quits with a record of the locks
-//! left behind. During the teardown (Ctrl-D or a typed `quit`/`exit`) presses
-//! escalate but never *cancel*, since cancelling the cleanup is what strands the
-//! locks (`OnPress`).
+//! cancels at the next checkpoint, the second force-quits, without the teardown,
+//! with a record of the pool claims and locks left behind. During the teardown
+//! (Ctrl-D or a typed `quit`/`exit`) presses escalate but never *cancel*, since
+//! cancelling the cleanup is what strands the locks (`OnPress`).
 //!
 //! `SIGHUP` and `SIGTERM` ride the same seam (`Interrupt::Terminate`): a running
 //! command is cancelled as by the first Ctrl-C, then the `quit` teardown runs and the
@@ -143,8 +143,8 @@ impl OnPress {
         match self {
             Self::Cancel => {
                 "cancelling — the command stops at its next checkpoint (a host operation already \
-                 under way finishes first); press Ctrl-C again to force-quit, which may strand \
-                 operation locks"
+                 under way finishes first); press Ctrl-C again to force-quit, which may leave \
+                 pool claims and operation locks behind"
             }
             Self::EscalateOnly => {
                 "teardown in progress (releasing pool claims, closing hosts) — it cannot be \
@@ -157,22 +157,16 @@ impl OnPress {
 
 /// Records the force-quit and reports the ending.
 ///
-/// The two kinds name different remedies because they abandon different things: a
-/// command its operation locks, a teardown the pool claims as well. Extracted from the
-/// loop's arms so that pairing is testable. `error!`, not `warn!`: the only record
-/// that mtui is walking away from locks it holds must survive `set_log_level error`.
-fn on_escalate(on_press: OnPress) -> ReplExit {
-    match on_press {
-        OnPress::Cancel => tracing::error!(
-            "forcing exit mid-command; operation locks may remain on the update's hosts — \
-             release them with `unlock --force` from a new session"
-        ),
-        OnPress::EscalateOnly => tracing::error!(
-            "forcing exit mid-teardown; pool claims and operation locks may remain on the \
-             update's hosts — release them with `unlock --force` and `unlock --pool` from a new \
-             session"
-        ),
-    }
+/// One text for a command and for the teardown: either way the claims and locks the
+/// teardown had yet to release stay on the hosts. `error!`, not `warn!`: the only
+/// record that mtui is walking away from them must survive `set_log_level error`.
+fn on_escalate() -> ReplExit {
+    tracing::error!(
+        "forcing exit; pool claims and operation locks may remain on the hosts — \
+         release them from a new session with `unlock -t <host> --force` and \
+         `unlock -t <host> --pool` once the host is attached (`add_host -t <host>` with no \
+         update loaded)"
+    );
     ReplExit::ForceQuit
 }
 
@@ -391,8 +385,8 @@ impl Repl {
                             }
                         }
                         // A second Ctrl-C: the operator declined to wait for the cooperative stop. Loud,
-                        // since this path can leave locks a clean stop would release.
-                        StepOutcome::Escalate => return Ok(on_escalate(on_press)),
+                        // since this path skips the teardown that releases claims and locks.
+                        StepOutcome::Escalate => return Ok(on_escalate()),
                         StepOutcome::Terminated(termination) => {
                             let mut session = self
                                 .session
@@ -437,7 +431,7 @@ impl Repl {
                     // Same escape hatch as mid-command; whatever the teardown
                     // had not reached stays claimed/locked.
                     match outcome {
-                        StepOutcome::Escalate => return Ok(on_escalate(OnPress::EscalateOnly)),
+                        StepOutcome::Escalate => return Ok(on_escalate()),
                         StepOutcome::Terminated(termination) => {
                             return Ok(ReplExit::Signalled(termination));
                         }
@@ -526,7 +520,7 @@ async fn after_read_error(
 ) -> anyhow::Result<ReplExit> {
     tracing::warn!("cannot read the next line; releasing pool claims and closing hosts");
     match step_interruptible(registry, session, "EOF", interrupts, OnPress::EscalateOnly).await {
-        StepOutcome::Escalate => Ok(on_escalate(OnPress::EscalateOnly)),
+        StepOutcome::Escalate => Ok(on_escalate()),
         StepOutcome::Terminated(termination) => Ok(ReplExit::Signalled(termination)),
         StepOutcome::Flow(_) => match pending_termination(interrupts) {
             Some(termination) => Ok(ReplExit::Signalled(termination)),
@@ -581,7 +575,7 @@ async fn terminate(
         termination.name()
     );
     match step_interruptible(registry, session, "EOF", interrupts, OnPress::EscalateOnly).await {
-        StepOutcome::Escalate => on_escalate(OnPress::EscalateOnly),
+        StepOutcome::Escalate => on_escalate(),
         StepOutcome::Flow(_) | StepOutcome::Terminated(_) => ReplExit::Signalled(termination),
     }
 }
@@ -1464,6 +1458,49 @@ mod tests {
         );
     }
 
+    /// The session's pool claims are left to the teardown, which a forced exit
+    /// skips, whatever command it lands on.
+    #[test]
+    fn a_forced_exit_mid_command_names_the_pool_claim_it_leaves() {
+        use mtui_hosts::{MockConnection, POOL_LOCK_PATH, Target};
+        use mtui_types::enums::TargetState;
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let mut r = Registry::new();
+        r.register(Arc::new(DeafCmd {
+            started: Mutex::new(Some(started_tx)),
+        }));
+        let (mut s, _buf) = session_with_buffer();
+        let (tx, mut rx) = mpsc::channel(INTERRUPT_QUEUE);
+        let probe = MockConnection::new("h1");
+        let conn = Box::new(probe.clone());
+
+        let dispatch = async move {
+            let mut target = Target::with_connection("h1", TargetState::Enabled, conn);
+            assert!(target.pool_claim("mtui pool x").await.expect("claimed"));
+            s.targets_mut().add(target);
+            let on_press = press_policy(&r, "deaf");
+            let outcome = step_interruptible(&r, &mut s, "deaf", &mut rx, on_press).await;
+            assert_eq!(on_escalate(), ReplExit::ForceQuit);
+            outcome
+        };
+        let driver = async move {
+            press_once(started_rx, tx.clone()).await;
+            let _ = tx.send(Interrupt::Press).await;
+        };
+        let (outcome, out) = capturing_log(dispatch, driver);
+
+        assert_eq!(outcome, StepOutcome::Escalate);
+        assert!(
+            probe.file_contents(POOL_LOCK_PATH).is_some(),
+            "even dropping the session releases no claim"
+        );
+        let (notice, record) = out.split_once("error: ").expect("a forced-exit record");
+        assert!(notice.contains("pool claims"), "{notice:?}");
+        assert!(record.contains("pool claims"), "{record:?}");
+        assert!(record.contains("`unlock -t <host> --pool`"), "{record:?}");
+    }
+
     /// A dead forwarder must not take the dispatch down with it: the closed
     /// channel yields `None` forever and the loop has to see the command through
     /// rather than abandon it or spin. The probe parks so the branch is actually
@@ -1968,7 +2005,7 @@ mod tests {
 
     /// A **typed** `quit` dispatches the very teardown Ctrl-D does, so a press
     /// must not cancel it there either: unrouted, the first press cancels the
-    /// cleanup's token and the second's advice omits the stranded pool claim.
+    /// cleanup's token.
     #[test]
     fn a_typed_quit_is_never_cancelled_by_a_press() {
         let (go_tx, go_rx) = oneshot::channel();
@@ -2009,34 +2046,27 @@ mod tests {
         );
     }
 
-    /// Each force-quit record names the remedy for what *that* arm abandons — a
-    /// command its operation locks, a teardown the pool claims too — and both
-    /// must survive `set_log_level error`, hence `error!` not `warn!`.
+    /// The force-quit record names the remedy for both kinds of lock and must
+    /// survive `set_log_level error`, hence `error!` not `warn!`.
     #[test]
-    fn each_escalation_names_the_remedy_for_what_it_abandons() {
-        let (exit, out) = capture_log(|| on_escalate(OnPress::Cancel));
+    fn a_forced_exit_names_the_remedy_for_what_it_abandons() {
+        let (exit, out) = capture_log(on_escalate);
         assert_eq!(exit, ReplExit::ForceQuit);
         assert!(
             out.starts_with("error: "),
             "must outrank `set_log_level error`, got: {out:?}"
         );
-        assert!(out.contains("mid-command"), "{out:?}");
-        assert!(out.contains("unlock --force"), "{out:?}");
         assert!(
-            !out.contains("unlock --pool"),
-            "a mid-command exit strands no pool claim: {out:?}"
+            out.contains("pool claims and operation locks may remain"),
+            "{out:?}"
         );
-
-        let (exit, out) = capture_log(|| on_escalate(OnPress::EscalateOnly));
-        assert_eq!(exit, ReplExit::ForceQuit);
         assert!(
-            out.starts_with("error: "),
-            "must outrank `set_log_level error`, got: {out:?}"
+            out.contains("`unlock -t <host> --force`") && out.contains("`unlock -t <host> --pool`"),
+            "{out:?}"
         );
-        assert!(out.contains("mid-teardown"), "{out:?}");
         assert!(
-            out.contains("unlock --force") && out.contains("unlock --pool"),
-            "a teardown abandons both kinds of lock: {out:?}"
+            out.contains("once the host is attached (`add_host -t <host>` with no update loaded)"),
+            "{out:?}"
         );
     }
 

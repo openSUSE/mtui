@@ -4131,7 +4131,8 @@ mod tests {
             buf.contents().contains(
                 "warning: h1: operation lock not released (link down); unless the host \
                  reboots, it stays until it is older than [lock] stale_age or someone runs \
-                 `unlock -f`"
+                 `unlock -t h1 -f` once the host is attached (`add_host -t h1` with \
+                 no update loaded)"
             ),
             "{}",
             buf.contents()
